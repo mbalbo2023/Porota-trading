@@ -11,6 +11,8 @@ from co_market_sessions_hf6 import TZ, byma_eod_publication_floor
 
 
 DIAGNOSTIC_SCHEMA = "rc6.iol.daily-normalization-diagnostic.v1"
+FUND_DIAGNOSTIC_SCHEMA = "rc6.iol.daily-normalization-diagnostic.v2"
+_FUND_REJECTIONS = ("FCI_DAILY_NAV_PROVENANCE_INVALID", "FCI_DAILY_NAV_CONFLICTING_SAME_DATE")
 DAILY_BAR_POLICY_VERSION = "rc6.iol.daily-bar-clock.v3"
 MAX_DAILY_SOURCE_ROWS = 366
 ROOT_FIELDS = ("symbol", "market", "currency", "total_bars", "bars")
@@ -171,8 +173,91 @@ def _financial_tuple(row, fields):
     return tuple(values)
 
 
+_INTERVALS = ("DAILY", "INTRADAY", "UNSPECIFIED", "INVALID")
+_FINALITIES = ("FINAL", "NONFINAL", "UNSPECIFIED", "INVALID")
+_PROFILE_COUNTS = ("non_intraday_nav_values", "non_intraday_post_floor_rows", "non_intraday_post_floor_nav_values",
+                   "class_id_rows", "distinct_class_ids", "settlement_term_rows", "distinct_settlement_terms")
+
+
+def _interval_label(row):
+    try:
+        return bar_interval(row) or "UNSPECIFIED"
+    except (TypeError, ValueError, RecursionError):
+        return "INVALID"
+
+
+def _finality_label(row):
+    # Only is_final=True declares finality. A lone is_partial=False is insufficient.
+    flags = ("is_final", "is_provisional", "provisional", "is_partial")
+    if any(type(row[key]) is not bool for key in flags if key in row):
+        return "INVALID"
+    if any(row.get(key) for key in flags[1:]):
+        return "INVALID" if row.get("is_final") else "NONFINAL"
+    if "is_final" in row:
+        return "FINAL" if row["is_final"] else "NONFINAL"
+    return "UNSPECIFIED"
+
+
+def _fund_profile(raw, samples):
+    """Count declarations on this date, including padding. No selection or NAV authority."""
+    intervals, finalities = dict.fromkeys(_INTERVALS, 0), dict.fromkeys(_FINALITIES, 0)
+    non_intraday, post_floor = set(), set()
+    post_rows = 0
+    for row, before, nav in samples:
+        interval = _interval_label(row)
+        intervals[interval] += 1
+        finalities[_finality_label(row)] += 1
+        if interval in ("DAILY", "UNSPECIFIED"):
+            post_rows += int(not before)
+            if nav is not None:
+                non_intraday.add(nav)
+                if not before:
+                    post_floor.add(nav)
+    profile = dict(root_interval=_interval_label(raw), root_finality=_finality_label(raw),
+                   interval_rows=intervals, finality_rows=finalities,
+                   non_intraday_nav_values=len(non_intraday), non_intraday_post_floor_rows=post_rows,
+                   non_intraday_post_floor_nav_values=len(post_floor))
+    # Count only explicit scalar labels. Never export the tokens or infer a class.
+    for key in ("class_id", "settlement_term"):
+        tokens = [row[key] for row, _, _ in samples if type(row.get(key)) in (str, int) and row[key] != ""]
+        profile[key + "_rows"] = len(tokens)
+        profile["distinct_" + key + "s"] = len(set(tokens))
+    return profile
+
+
+def _valid_fund_profile(row):
+    profile = row["fund_profile"]
+    count = row["rows"]
+    if (not isinstance(profile, dict) or set(profile) != {
+            "root_interval", "root_finality", "interval_rows", "finality_rows", *_PROFILE_COUNTS}
+            or profile["root_interval"] not in _INTERVALS or profile["root_finality"] not in _FINALITIES
+            or any(type(profile[k]) is not int or not 0 <= profile[k] <= count for k in _PROFILE_COUNTS)):
+        return False
+    for key, labels in (("interval_rows", _INTERVALS), ("finality_rows", _FINALITIES)):
+        counts = profile[key]
+        if (not isinstance(counts, dict) or set(counts) != set(labels)
+                or any(type(v) is not int or not 0 <= v <= count for v in counts.values())
+                or sum(counts.values()) != count):
+            return False
+    for key in ("class_id", "settlement_term"):
+        present, distinct = profile[key + "_rows"], profile["distinct_" + key + "s"]
+        if distinct > present or bool(distinct) != bool(present):
+            return False
+    # Removing N rows can eliminate at most N distinct values.
+    intervals = profile["interval_rows"]
+    retained = intervals["DAILY"] + intervals["UNSPECIFIED"]
+    post = profile["non_intraday_post_floor_rows"]
+    # This pre-existing clock summary is optional. The NAV reader never
+    # reconstructs a missing preliminary count from interval metadata.
+    before = row.get("before_publication_rows")
+    nav, post_nav = profile["non_intraday_nav_values"], profile["non_intraday_post_floor_nav_values"]
+    return (post <= retained and (before is None or retained - post <= before <= count - post)
+            and row["distinct_nav_values"] - (count - retained) <= nav <= min(retained, row["distinct_nav_values"])
+            and nav - (retained - post) <= post_nav <= min(post, nav))
+
+
 def daily_bar_layout(raw, *, fund_clocks=False):
-    """Bounded cardinality diagnostics: dates/counts only, no quote values."""
+    """Bounded dates, counts and declaration categories without quote values."""
     rows = raw.get("bars") if isinstance(raw, dict) else None
     rows = rows if isinstance(rows, list) else []
     groups, invalid = {}, 0
@@ -191,25 +276,32 @@ def daily_bar_layout(raw, *, fund_clocks=False):
             group["before_publication_rows"] = group.get("before_publication_rows", 0) + int(before)
         for name, fields in (("nav", ("close",)), ("ohlcv", ("open", "high", "low", "close", "volume"))):
             values = _financial_tuple(row, fields)
+            if fund_clocks and name == "nav":
+                group.setdefault("samples", []).append((row, before, values))
             if values is not None:
                 group[name].add(values)
     return {"scanned_rows": min(len(rows), MAX_DAILY_SOURCE_ROWS), "invalid_clock_rows": invalid,
         "unique_native_dates": len(groups), "truncated": len(rows) > MAX_DAILY_SOURCE_ROWS or len(groups) > 12,
         "dates": [{"valuation_date": key, "rows": group["rows"], "unique_source_clocks": len(group["clocks"]),
                    "distinct_nav_values": len(group["nav"]), "distinct_ohlcv_values": len(group["ohlcv"]),
-                   **({"before_publication_rows": group["before_publication_rows"]} if fund_clocks else {})}
+                   **({"before_publication_rows": group["before_publication_rows"],
+                       "fund_profile": _fund_profile(raw, group["samples"])} if fund_clocks else {})}
                   for key, group in sorted(groups.items())[:12]]}
 
 
-def valid_bar_layout(value):
+def valid_bar_layout(value, *, fund_profiles=None):
     if not isinstance(value, dict) or set(value) != {"scanned_rows", "invalid_clock_rows", "unique_native_dates", "truncated", "dates"}:
         return False
     if (any(type(value[k]) is not int or not 0 <= value[k] <= MAX_DAILY_SOURCE_ROWS
             for k in ("scanned_rows", "invalid_clock_rows", "unique_native_dates")) or type(value["truncated"]) is not bool
             or not isinstance(value["dates"], list) or len(value["dates"]) > 12):
         return False
+    if fund_profiles is None:
+        fund_profiles = any(isinstance(r, dict) and "fund_profile" in r for r in value["dates"])
     for row in value["dates"]:
         columns = {"valuation_date", "rows", "unique_source_clocks", "distinct_nav_values", "distinct_ohlcv_values"}
+        if fund_profiles:
+            columns.add("fund_profile")
         if not isinstance(row, dict) or set(row) not in (columns, columns | {"before_publication_rows"}):
             return False
         try:
@@ -217,9 +309,24 @@ def valid_bar_layout(value):
                 return False
         except (TypeError, ValueError):
             return False
-        if any(type(v) is not int or not 0 <= v <= MAX_DAILY_SOURCE_ROWS for k, v in row.items() if k != "valuation_date"):
+        if any(type(v) is not int or not 0 <= v <= MAX_DAILY_SOURCE_ROWS
+               for k, v in row.items() if k not in ("valuation_date", "fund_profile")):
             return False
         if row.get("before_publication_rows", 0) > row["rows"]:
+            return False
+        if fund_profiles and (not 1 <= row["unique_source_clocks"] <= row["rows"]
+                or max(row["distinct_nav_values"], row["distinct_ohlcv_values"]) > row["rows"]
+                or not _valid_fund_profile(row)):
+            return False
+    if fund_profiles:
+        dates = value["dates"]
+        keys = [row["valuation_date"] for row in dates]
+        covered = sum(row["rows"] for row in dates) + value["invalid_clock_rows"]
+        hidden = value["unique_native_dates"] - len(dates)
+        if (keys != sorted(set(keys)) or len(dates) != min(value["unique_native_dates"], 12)
+                or covered + hidden > value["scanned_rows"] or not hidden and covered != value["scanned_rows"]
+                or any(len({row["fund_profile"][key] for row in dates}) > 1
+                       for key in ("root_interval", "root_finality"))):
             return False
     return True
 
@@ -266,7 +373,7 @@ def _clock_flags(row):
 
 
 def normalization_diagnostic(raw, reason):
-    """Export structure/booleans/hash only; never values or provider strings."""
+    """Export structure, controlled categories and a digest without provider values."""
     response_hash = None
     try:
         encoded = json.dumps(raw, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -278,15 +385,15 @@ def normalization_diagnostic(raw, reason):
     rows = source.get("bars")
     sample = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
     count = source.get("total_bars")
-    return {"schema": DIAGNOSTIC_SCHEMA,
+    fund = reason in _FUND_REJECTIONS and isinstance(rows, list)
+    return {"schema": FUND_DIAGNOSTIC_SCHEMA if fund else DIAGNOSTIC_SCHEMA,
         "specific_validation_reason": reason if type(reason) is str and REASON.fullmatch(reason) else "IOL_DAILY_NORMALIZATION_UNVERIFIED",
         "hash_scope": "CANONICAL_DECODED_DAILY_RESPONSE", "response_sha256": response_hash,
         "row_count": len(rows) if isinstance(rows, list) else None,
         "declared_row_count": count if type(count) is int and 0 <= count <= 1048576 else None,
         "root_field_types": {key: _kind(source[key]) if key in source else "ABSENT" for key in ROOT_FIELDS},
         "first_bar_field_types": {key: _kind(sample[key]) if key in sample else "ABSENT" for key in BAR_FIELDS},
-        "clock_flags": _clock_flags(sample), "bar_layout": daily_bar_layout(raw, fund_clocks=(
-            reason in ("FCI_DAILY_NAV_PROVENANCE_INVALID", "FCI_DAILY_NAV_CONFLICTING_SAME_DATE")))}
+        "clock_flags": _clock_flags(sample), "bar_layout": daily_bar_layout(raw, fund_clocks=fund)}
 
 
 def valid_normalization_diagnostic(value):
@@ -294,14 +401,23 @@ def valid_normalization_diagnostic(value):
             "row_count", "declared_row_count", "root_field_types", "first_bar_field_types", "clock_flags"}
     if not isinstance(value, dict) or set(value) not in (base, base | {"bar_layout"}):
         return False
-    if "bar_layout" in value and not valid_bar_layout(value["bar_layout"]):
+    fund = value["schema"] == FUND_DIAGNOSTIC_SCHEMA
+    if "bar_layout" in value and not valid_bar_layout(value["bar_layout"], fund_profiles=fund):
         return False
-    if (value["schema"] != DIAGNOSTIC_SCHEMA or value["hash_scope"] != "CANONICAL_DECODED_DAILY_RESPONSE"
+    if (value["schema"] not in (DIAGNOSTIC_SCHEMA, FUND_DIAGNOSTIC_SCHEMA)
+            or value["hash_scope"] != "CANONICAL_DECODED_DAILY_RESPONSE"
             or type(value["specific_validation_reason"]) is not str or not REASON.fullmatch(value["specific_validation_reason"])
             or value["response_sha256"] is not None and (type(value["response_sha256"]) is not str or not HASH.fullmatch(value["response_sha256"]))):
         return False
     if any(v is not None and (type(v) is not int or not 0 <= v <= 1048576) for v in (value["row_count"], value["declared_row_count"])):
         return False
+    if fund:
+        layout, count = value.get("bar_layout"), value["row_count"]
+        if (value["specific_validation_reason"] not in _FUND_REJECTIONS or not layout or count is None
+                or value["declared_row_count"] != count
+                or layout["scanned_rows"] != min(count, MAX_DAILY_SOURCE_ROWS)
+                or layout["truncated"] != (count > MAX_DAILY_SOURCE_ROWS or layout["unique_native_dates"] > 12)):
+            return False
     for key, fields in (("root_field_types", ROOT_FIELDS), ("first_bar_field_types", BAR_FIELDS)):
         if (not isinstance(value[key], dict) or set(value[key]) != set(fields)
                 or any(type(v) is not str or v not in KINDS for v in value[key].values())):

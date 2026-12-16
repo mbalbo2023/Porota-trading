@@ -1,11 +1,76 @@
 """Causal scanner receipts. Neither queue ordering nor these receipts grant entry."""
 from collections import Counter
+from decimal import Decimal
+import re
 
 from .common import digest, stamp
 
 FAMILY_ERROR = "IOL_ASSET_FAMILY_UNVERIFIED"
 DOLLAR_VENUE_ERROR = "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED"
 DEFERRED = "IOL_SERVICE_WINDOW_DEFERRED"
+ETF_QUANTITY_ERROR = "IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED"
+_DIGEST = re.compile("[a-f0-9]{64}")
+
+
+def etf_quantity_conflict(field, value):
+    """Classify a positive native term against MERV's one-unit PAPER model."""
+    if field == "lot_size" and 1 % value:
+        return "LOT_STEP_CONFLICT"
+    if field == "minimum_quantity" and value > 1:
+        return "QUANTITY_ABOVE_ONE"
+    if field == "minimum_investment":
+        return "AMOUNT_MINIMUM_PRESENT"
+    return None
+
+
+def etf_quantity_digest(generation, identity, evidence):
+    """Closed, exact-variant diagnostic shared by the owner, reader and replay."""
+    from rc6_etf_native_paper_model import exact_variant
+
+    if (not isinstance(identity, (list, tuple)) or not all(type(x) is str for x in identity)
+            or not exact_variant(identity) or not isinstance(evidence, dict)
+            or set(evidence) != {"quantity_field", "quantity_condition", "quantity_value",
+                                 "term", "asset_at", "asset_sha256"}
+            or evidence["term"] != identity[4] or type(evidence["asset_at"]) is not str
+            or not all(type(d) is str and _DIGEST.fullmatch(d) for d in (generation, evidence["asset_sha256"]))):
+        return None
+    field, cause, raw = (evidence[k] for k in ("quantity_field", "quantity_condition", "quantity_value"))
+    if (field not in ("trading_info", "lot_size", "minimum_quantity", "minimum_investment")
+            or (field == "trading_info" and cause != "INVALID_TYPE")):
+        return None
+    try:
+        stamp(evidence["asset_at"])
+        if raw is None:
+            if cause not in ("INVALID_TYPE", "NEGATIVE", "NON_FINITE", "INVALID_VALUE"):
+                return None
+        else:
+            if type(raw) not in (int, float):
+                return None
+            value = Decimal(str(raw))
+            if (not value.is_finite() or value <= 0 or not cause
+                    or cause != etf_quantity_conflict(field, value)):
+                return None
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+    return digest({"provider": "IOL_REST", "session_generation": generation, "consumer": "scanner",
+                   "endpoint": "asset", "identity": list(identity), "state": ETF_QUANTITY_ERROR,
+                   "scanner_evidence": evidence})
+
+
+def verified_etf_quantity(identity, evidence, at, generation, *, started_at=None):
+    """The asset clock belongs to the original read, never to a repeated skip."""
+    if not isinstance(evidence, dict) or evidence.get("generation") != generation:
+        return None
+    fields = {k: v for k, v in evidence.items() if k not in ("generation", "proof_sha256")}
+    proof = etf_quantity_digest(generation, identity, fields)
+    try:
+        if proof and proof == evidence.get("proof_sha256"):
+            asset_at = stamp(fields["asset_at"])
+            if asset_at <= stamp(at) and (started_at is None or stamp(started_at) <= asset_at):
+                return fields
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 
 def _asset_rejection(identity, reason):
@@ -13,7 +78,7 @@ def _asset_rejection(identity, reason):
     if (not isinstance(identity, (tuple, list)) or len(identity) != 5
             or not all(isinstance(part, str) and part for part in identity)):
         return False
-    if reason == "IOL_LOCAL_ETF_UNIT_UNVERIFIED":
+    if reason in ("IOL_LOCAL_ETF_UNIT_UNVERIFIED", ETF_QUANTITY_ERROR):
         from rc6_etf_native_paper_model import exact_variant
         return exact_variant(identity)
     return reason == FAMILY_ERROR or (
@@ -36,6 +101,12 @@ def family_rechecks(previous, catalog, opened, *, at, generation, ttl):
             if not _asset_rejection(row["identity"], row["reason"]):
                 continue
             key = tuple(row["identity"])
+            if row["reason"] == ETF_QUANTITY_ERROR:
+                fact = verified_etf_quantity(key, row.get("source_evidence"), row["at"], generation)
+                if not fact or fact["quantity_value"] is None or row["at"] != fact["asset_at"]:
+                    continue
+            elif isinstance(row.get("source_evidence"), dict) and "quantity_condition" in row["source_evidence"]:
+                continue  # A quantity witness cannot be replayed under another veto.
             if (row["generation"] == generation and key in catalog
                     and (key[0], key[1], key[4]) not in opened and key not in opened
                     and 0 <= (stamp(at) - stamp(row["at"])).total_seconds() < ttl
@@ -93,13 +164,24 @@ class Dispatch:
         row = self.rows[request]
         row.update(at=at, stage=stage, reason=reason, **evidence)
         key, scope = row["identity"], self.scopes.get(request, {})
+        witness = {}
+        if reason == ETF_QUANTITY_ERROR:
+            fact = verified_etf_quantity(key, row.get("source_evidence"), at, self.generation,
+                                         started_at=row.get("started_at"))
+            if not fact:
+                row.pop("source_evidence", None)
+                return
+            if fact["quantity_value"] is None:
+                return  # Malformed metadata is a veto, never grounds to postpone a fresh lookup.
+            at = fact["asset_at"]
+            witness["source_evidence"] = row["source_evidence"]
         if (stage == "QUOTE_READ" and row["read_started"] is True and self.generation
                 and row["priority"] in ("DISCOVERY", "WARM", "HOT", "STRATEGY_HOT")
                 and _asset_rejection(key, reason)
                 and (key[0], key[1], key[4]) == request and tuple(key) == tuple(scope.get("identity") or ())
                 and scope.get("catalog_digest")):
             self.plan["iol_family_rechecks"].append(dict(identity=key, at=at, reason=reason,
-                generation=self.generation, catalog_digest=scope["catalog_digest"]))
+                generation=self.generation, catalog_digest=scope["catalog_digest"], **witness))
 
     def finish(self, at, *, stopped=False):
         for request, row in self.rows.items():

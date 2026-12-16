@@ -5,6 +5,8 @@ from decimal import Decimal
 import time
 import re
 
+from rc6_sector_evidence import sector_would_block
+
 from .projection import Page, UNKNOWN, age, decimal_amount, json_object
 
 PROFILE_REASONS = {
@@ -202,12 +204,14 @@ def _clock(value):
 
 
 def _would_block(detail,key):
+    if key == 'SECTOR_CONCENTRATION':
+        return sector_would_block(detail)
     if key=='ECONOMIC_GATE':
         value=json_object(detail.get('economics')).get('passed')
         return not value if type(value) is bool else None
     evaluation=json_object(detail.get('policy_evaluation') or detail.get('rc4_policy_evaluation'))
     gate=json_object(json_object(evaluation.get('gates')).get({
-        'EXPECTANCY':'expectancy','MARKET_REGIME':'regime','SECTOR_CONCENTRATION':'sector_concentration'}[key]))
+        'EXPECTANCY':'expectancy','MARKET_REGIME':'regime'}[key]))
     value=gate.get('would_block')
     return value if type(value) is bool else None
 

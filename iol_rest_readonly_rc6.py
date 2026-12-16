@@ -506,6 +506,23 @@ class IOLRestReadOnly:
             raise IOLRestError("IOL_REST_ASSET_IDENTITY_UNVERIFIED")
         trading = _object(data.get("trading_info"))
         raw_type = str(data.get("asset_type") or data.get("type") or "")
+        # Only the local MERV model relies on these minima as binding guards.
+        # An omitted constraint and an uninterpretable one are not equivalent.
+        # Keep the reason, never copy malformed provider values into receipts.
+        invalid = {}
+        if (symbol, market, data.get("currency")) == ("MERV", "BCBA", "ARS"):
+            if "trading_info" in data and not isinstance(data["trading_info"], dict):
+                invalid["trading_info"] = "INVALID_TYPE"
+            for field in ("lot_size", "minimum_quantity", "minimum_investment"):
+                if field not in trading:
+                    continue
+                value = trading[field]
+                if type(value) not in (int, float):
+                    invalid[field] = "INVALID_TYPE"
+                elif type(value) is float and not math.isfinite(value):
+                    invalid[field] = "NON_FINITE"
+                elif value < 0:
+                    invalid[field] = "NEGATIVE"
         links = data.get("related_symbols")
         # A malformed map and an omitted one have different diagnostic value.
         # Keep no arbitrary strings from a malformed provider payload.
@@ -518,6 +535,7 @@ class IOLRestReadOnly:
                 "description": data.get("description") or data.get("name"),
                 "units_per_lot": data.get("units_per_lot"),
                 "term": data.get("default_settlement_term"),
+                **({"provider_trading_info_invalid": invalid} if invalid else {}),
                 "provider_trading_info": {key: trading[key] for key in
                     ("lot_size", "minimum_quantity", "minimum_investment") if _positive(trading.get(key))}}
 

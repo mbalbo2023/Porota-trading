@@ -5,7 +5,6 @@ change a policy, does not write SQLite and does not authorize real money.
 """
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import datetime
 import json
 from pathlib import Path
@@ -14,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from cg_paper_workspace import database_path
 from es_shadow_binding_contract_rc6 import summarize_counterfactuals, current_learning_contracts
+from rc6_sector_evidence import sector_would_block
 
 TZ=ZoneInfo('America/Argentina/Buenos_Aires')
 POLICY_KEYS=('ECONOMIC_GATE','EXPECTANCY','MARKET_REGIME','SECTOR_CONCENTRATION')
@@ -36,20 +36,24 @@ def _date_ar(value):
 
 
 def _policy_would_block(detail, key):
+    if not isinstance(detail, dict):
+        return None
+    if key == 'SECTOR_CONCENTRATION':
+        return sector_would_block(detail)
     if key=='ECONOMIC_GATE':
         economics=detail.get('economics')
-        if isinstance(economics,dict) and 'passed' in economics:
-            return not bool(economics.get('passed'))
+        if isinstance(economics,dict) and type(economics.get('passed')) is bool:
+            return not economics['passed']
         return None
     evaluation=detail.get('policy_evaluation') or detail.get('rc4_policy_evaluation')
     if not isinstance(evaluation,dict): return None
     gates=evaluation.get('gates')
     if not isinstance(gates,dict): return None
-    lookup={'EXPECTANCY':'expectancy','MARKET_REGIME':'regime','SECTOR_CONCENTRATION':'sector_concentration'}[key]
+    lookup={'EXPECTANCY':'expectancy','MARKET_REGIME':'regime'}[key]
     gate=gates.get(lookup)
     if not isinstance(gate,dict): return None
     value=gate.get('would_block')
-    return bool(value) if value is not None else None
+    return value if type(value) is bool else None
 
 
 def collect(path=None, limit=25000):

@@ -23,6 +23,7 @@ from iol_shadow_collector_rc6 import (
     is_verified_t1_reference_window,
 )
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
+from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_digest
 from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
 from rc6_fixed_income_iol_evidence import create_iol_book, iol_contract_reason, iol_quote_book_fields
@@ -134,6 +135,8 @@ def _venue_rejection_digest(generation, consumer, endpoint, identity, state, evi
             or not isinstance(evidence.get("asset_sha256"), str)
             or not re.fullmatch("[a-f0-9]{64}", evidence["asset_sha256"])):
         return None
+    if state == ETF_QUANTITY_ERROR:
+        return etf_quantity_digest(generation, identity, evidence)
     if state == "IOL_LOCAL_ETF_UNIT_UNVERIFIED":
         from rc6_etf_native_paper_model import exact_variant
         if (not exact_variant(tuple(identity))
@@ -1138,7 +1141,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 try:
                     validate_asset_identity(payload, identity)
                 except IOLRestError as exc:
-                    if consumer == "scanner" and str(exc) in ("IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED"):
+                    if consumer == "scanner" and str(exc) in (
+                            "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED", ETF_QUANTITY_ERROR):
                         evidence = {**exc.scanner_evidence, "asset_at": received.isoformat(),
                                     "asset_sha256": _sha(payload)}
                         proof = _venue_rejection_digest(self._generation, consumer, endpoint, identity,
@@ -1797,13 +1801,15 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
                 raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
             error = IOLRestError(state, status_code=response.get("http_status"),
                                  retry_after=response.get("retry_after_seconds"))
-            if "scanner_evidence" in response or "scanner_evidence_sha256" in response:
+            quantity_veto = consumer == "scanner" and state == ETF_QUANTITY_ERROR
+            if quantity_veto or "scanner_evidence" in response or "scanner_evidence_sha256" in response:
                 evidence = response.get("scanner_evidence")
                 proof = _venue_rejection_digest(generation, consumer, endpoint, identity, state, evidence)
                 if (not proof or proof != response.get("scanner_evidence_sha256")
                         or type(response.get("wire_calls")) is not int or response["wire_calls"] < 1):
                     raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
-                error.scanner_evidence = evidence
+                error.scanner_evidence = ({**evidence, "generation": generation, "proof_sha256": proof}
+                                          if quantity_veto else evidence)
             raise error
         proof = {key: response.get(key) for key in
                  ("provider", "session_generation", "endpoint", "identity", "received_at", "payload")}
