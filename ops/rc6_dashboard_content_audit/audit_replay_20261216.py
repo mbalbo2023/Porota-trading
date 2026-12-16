@@ -88,14 +88,18 @@ def report(r):
     emit("SECTOR",dict(seen=len(b['rows']),expected=len(base),truncated=b['truncated'],issues=b["issues"],
         comparison=dict(issues),groups=[[list(k),v] for k,v in groups.items()]))
     emit("SALES",b["sales"][:30])
-    x=r["fi_proof"]
-    emit("PART",dict(book_rows=x.get("book_rows"),book_limit=x.get("book_limit"),book_ms=x.get("book_ms"),seen=x['fi_seen'],coverage=x['coverage'],truncated=x['truncated'],after=x.get('after'),next=x.get('next_after')))
-    for z in x['rows']:
-        if z['stage']!='VERIFIED':emit("GAP",[z["id"],z['stage'],z.get("error")]);continue
-        a=z.get('actual') or {}
-        if a:
-            emit('BUY',[z['id'],z['key'],z['debit'],a["opened"],a.get('closed'),a.get('cause'),a.get('net'),a.get('reviews'),stress(a)])
-    emit('MARKS',[[z['id'],z['key'][0],z.get('mark',{}).get('status'),z.get('mark',{}).get('net_at_bid')] for z in x['rows'][:80]])
+    x=r.get("fi_proof") or {}
+    complete=not x.get("error") and {"fi_seen","coverage","truncated","rows"}<=set(x)
+    if not complete:
+        emit("GAP",["FI_UNVERIFIED",x.get("sqlite_code"),x.get("location")])
+    else:
+        emit("PART",dict(book_rows=x.get("book_rows"),book_limit=x.get("book_limit"),book_ms=x.get("book_ms"),seen=x['fi_seen'],coverage=x['coverage'],truncated=x['truncated'],after=x.get('after'),next=x.get('next_after')))
+        for z in x['rows']:
+            if z['stage']!='VERIFIED':emit("GAP",[z["id"],z['stage'],z.get("error")]);continue
+            a=z.get('actual') or {}
+            if a:
+                emit('BUY',[z['id'],z['key'],z['debit'],a["opened"],a.get('closed'),a.get('cause'),a.get('net'),a.get('reviews'),stress(a)])
+        emit('MARKS',[[z['id'],z['key'][0],z.get('mark',{}).get('status'),z.get('mark',{}).get('net_at_bid')] for z in x['rows'][:80]])
     emit('FILLS',[[v["id"],v['key'],v["side"],v["at"],v["quantity"],v["price"],v["costs"],v["net_pnl"]] for v in d["fills"][:40]])
     emit('INCIDENTS',r.get('incidents'))
     emit('PASSIVE',r.get('merv_passive'))
@@ -119,6 +123,7 @@ def report(r):
             for reason,hits in e["why"].items():
                 identities[(e["key"][2],reason)]+=hits
     emit("WHY",[[list(k),v] for k,v in identities.most_common(80)])
+    if not complete:raise ValueError("FI_PROOF_UNVERIFIED")
 
 
 if __name__=="__main__":

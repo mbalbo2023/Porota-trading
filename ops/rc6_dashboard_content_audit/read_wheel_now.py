@@ -865,29 +865,51 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         def fee(key,at):
             return paper_cost_contract(key[1],key[3],at,symbol=key[0],market=key[2],settlement=key[4],market_data_channel="IOL_REST")
         session=PaperSessionPolicy()
-        # A single time range across all keys beats repeated reverse scans of
-        # their entire histories. Filter exact datetimes after SQLite's ms index.
+        # Intersect two narrow indexes before reading the book. The ID is a
+        # join key, never a proxy for observation order. Recheck exact clocks.
         def near_marks(db, cases, age, now, horizon):
-            due=[dt(t)+horizon for _,_,t,_ in cases if dt(t)+horizon<=now]
-            if not due:return {},0,False
-            lo=min(due)-timedelta(seconds=age);hi=max(due)
-            args=((lo-timedelta(milliseconds=1)).isoformat(),(hi+timedelta(milliseconds=1)).isoformat())
-            rows=db.execute("""SELECT id,symbol,asset_class,market,currency,settlement,observed_at
-                  FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
-                  WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
-                  AND source='PRODUCTION_PAPER' AND asset_class IN ('BONOS','LETRAS','OBLIGACIONES')
-                  ORDER BY julianday(observed_at),id LIMIT 20001""",args).fetchall()
-            if len(rows)>20000:return {},len(rows),True
-            grouped=defaultdict(list)
-            keys={tuple(v[-1]) for v in cases}
-            for rid,sym,fam,mkt,ccy,term,clock in rows:
-                key=(sym,fam,mkt,ccy,term)
-                if key in keys and lo<=dt(clock)<=hi:grouped[key].append((dt(clock),rid))
-            result={}
-            for key,rows1 in grouped.items():
-                points=sorted(rows1)
-                result[key]=([p[0] for p in points],points)
-            return result,len(rows),False
+            due=defaultdict(list)
+            for _,_,t,key in cases:
+                at=dt(t)+horizon
+                if at<=now:due[tuple(key)].append(at)
+            result={};total=0;budget=0
+            for key,deadlines in due.items():
+                periods=[]
+                for end in sorted(deadlines):
+                    lo=end-timedelta(seconds=age)
+                    if periods and periods[-1][1]>=lo:periods[-1][1]=end
+                    else:periods.append([lo,end])
+                ids=set()
+                for lo,hi in periods:
+                    args=((lo-timedelta(milliseconds=1)).isoformat(),(hi+timedelta(milliseconds=1)).isoformat())
+                    for rid, in db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+                              WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?) LIMIT 30001""",args):
+                        ids.add(rid)
+                        budget+=1
+                        if len(ids)>30000 or budget>250000:return {},total,True
+                if not ids:continue
+                sym,fam,mkt,ccy,term=key
+                assert fam in ("BONOS","LETRAS","OBLIGACIONES")
+                points=[]
+                args=(sym,fam,term,ccy,mkt,min(ids),max(ids))
+                cnt=0
+                for rid, in db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_snapshot_identity
+                     WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
+                     AND id BETWEEN ? AND ? LIMIT 50001""",args):
+                    budget+=1
+                    cnt+=1
+                    if cnt>50000 or budget>250000:return {},total,True
+                    if rid not in ids:continue
+                    row=db.execute("SELECT observed_at FROM market_snapshots WHERE id=? AND source='PRODUCTION_PAPER'",(rid,)).fetchone()
+                    if not row:continue
+                    total+=1
+                    if total>20000:return {},total,True
+                    when=dt(row[0])
+                    if any(lo<=when<=hi for lo,hi in periods):points.append((when,rid))
+                if points:
+                    points.sort()
+                    result[key]=([p[0] for p in points],points)
+            return result,total,False
         tstart=time.monotonic()
         window,nbook,excess=near_marks(db,cases[:250],age,now,HORIZON)
         result.update(book_rows=nbook,book_limit=excess,book_ms=round(1000*(time.monotonic()-tstart),2))
@@ -1226,6 +1248,39 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(basis=floor,cycles=count,counts=by,gaps=gaps,events=rows,entry_authority=False)
     deadline=time.monotonic()+4
     observe("venue_receipts",venue_receipts)
+    def experiment_proof():
+        from cg_paper_workspace import artifact_root
+        from rc6_shadow_runtime.persistence import read_committed_generation
+        cut=read_committed_generation(artifact_root(path)/"dynamic-shadow",require_current_status=False)
+        report=cut["report"]
+        assert report["real_orders_sent"]==report["provider_requests"]==0
+        lab=report.get("entry_signal_lab") or {}
+        proof=dict(source=stamp(report["as_of"]),digest=cut["pointer"]["manifest_sha256"],
+                   phase=code(report["phase"]),state=code(lab.get("status")),as_of=stamp(lab.get("as_of")),cards=[],
+                   measured_groups=lab.get("cohort_total"),seen=lab.get("native_decisions_observed"),
+                   registered=lab.get("registered"),partial=lab.get("source_read_truncated") is True,entry_authority=False)
+        cov=lab.get("experiment_coverage")
+        if not cov:
+            proof["missing"]=True
+            return proof
+        assert datetime.fromisoformat(lab["as_of"])<=datetime.fromisoformat(report["as_of"])<=now
+        for group in cov["groups"]:
+            n=group["cases"]
+            assert type(n)==int and n>0 and 0<=group["scored"]<=group["evaluations"]
+            horizons={}
+            for s,val in group["horizons"].items():
+                assert int(s)>0
+                counts=[val[t] for t in ("measured","unavailable","other")]
+                assert all(type(x)==int and x>=0 for x in counts) and sum(counts)==n
+                horizons[s]=counts
+            proof["cards"].append(dict(n=n,scored=group["scored"],assessed=group["evaluations"],horizons=horizons,
+                     family=code(group["family"]),strategy=code(group["strategy"])))
+        proof["retained"]=sum(g["n"] for g in proof["cards"])
+        assert proof["retained"]==cov["retained"]<=proof["registered"]<=proof["seen"]
+        assert len(json.dumps(proof).encode())<65000
+        return proof
+    deadline=time.monotonic()+3
+    observe("experiment_proof",experiment_proof)
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1995,6 +2050,7 @@ def main():
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
     if "venue_review" not in report:missing.append("venue")
     if "venue_receipts" not in report:missing.append("venue_receipts")
+    if "experiment_proof" not in report:missing.append("lab")
     if "merv" not in report:missing.append("etf")
     if "exit_history" not in report:missing.append("exit_decisions")
     if "exit_latency" not in report:missing.append("latency")

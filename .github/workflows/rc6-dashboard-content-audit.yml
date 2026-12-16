@@ -1,4 +1,4 @@
-name: RC6 · Reuse reconciled decision keys for MERV and verify dollar link receipts READ_ONLY
+name: RC6 · Match indexed clock and instrument receipts for debt and verify the experiment cohort READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
