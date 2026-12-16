@@ -21,7 +21,7 @@ os.nice(8)
 started = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-16T17:00"<=started.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T18:00"
+assert "2026-12-16T18:00"<=started.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T19:00"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -66,7 +66,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     now=pin_snapshot(db, lambda: datetime.now(timezone.utc))
     assert started<=now
     local=now.astimezone(TZ)
-    assert local.date().isoformat()=="2026-12-16" and 17<=local.hour<18
+    assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
     check=admission.paper_admission_check(now=now)
     report=dict(weekday=calendar.es_dia_habil_operativo(local.date()),spot=byma_paper_spot_phase(now),
              futures=paper_session_state(now),admission=[check.allowed,safe(check.reason),safe(check.source)])
@@ -860,21 +860,35 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert sum(Decimal(r["net"]) for r in results)==sum(Decimal(v["net_pnl"]) for v in sales)
         assert sum(Decimal(r["fees"]) for r in results)==sum(Decimal(v["costs"]) for v in fills)
         funds=[]
+        book=[]
         for op in ("<>","="):
-            records=db.execute("""SELECT instrument,state FROM paper_family_lifecycle WHERE family='FCI'
+            records=db.execute("""SELECT instrument,state,lifecycle_id,ledger_total FROM paper_family_lifecycle WHERE family='FCI'
                 AND state"""+op+"""'REDEEMED' AND rc6_instant_us(updated_at)<=rc6_instant_us(?)
-                ORDER BY rc6_instant_us(updated_at) DESC,lifecycle_id LIMIT 10""",(asof,)).fetchall()
-            funds.extend([[safe(x),safe(s)] for x,s in records])
+                ORDER BY rc6_instant_us(updated_at) DESC,lifecycle_id LIMIT 21""",(asof,)).fetchall()
+            assert len(records)<=(10 if op=="<>" else 20)
+            funds.extend([[safe(x),safe(s)] for x,s,*_ in records[:10]])
+            for sym,state,key,total in records:
+                parts=db.execute("""SELECT to_state,amount,occurred_at FROM paper_family_lifecycle_events WHERE lifecycle_id=?
+                    AND family='FCI' AND rc6_instant_us(occurred_at)<=rc6_instant_us(?) ORDER BY rowid LIMIT 21""",(key,asof)).fetchall()
+                assert 0<len(parts)<=20 and parts[0][0]=="SUBSCRIBE_REQUESTED" and parts[-1][0]==state
+                amounts=[Decimal(x[1]) for x in parts]
+                assert all(v.is_finite() for v in amounts) and sum(amounts)==Decimal(total) and amounts[0]<0
+                closed=state=="REDEEMED"
+                assert all(v==0 for v in (amounts[1:-1] if closed else amounts[1:]))
+                assert sum(x[0]=="REDEEMED" for x in parts)==int(closed)
+                book.append(dict(symbol=safe(sym),state=safe(state),principal=str(-amounts[0]),opened=stamp(parts[0][2]),
+                        realized=str(sum(amounts)) if closed else None,credit=str(amounts[-1]) if closed else None,
+                        credited=stamp(parts[-1][2]) if closed else None))
         counts=report["exposure_now"]["by_fund_state"]
         totals=[sum(v for k,v in counts.items() if k!="REDEEMED"),counts.get("REDEEMED",0)]
-        assert sum(min(k,10) for k in totals)==len(funds)
+        assert sum(min(k,10) for k in totals)==len(funds) and sum(totals)==len(book)
         assert db.total_changes==0
         return dict(balances={"cash":str(cash),"equity":str(equity),"exposure":str(exposure)},open=opened,
-                    results=results,funds=funds,totals=totals,entry_authority=False)
+                    results=results,funds=funds,book=book,totals=totals,entry_authority=False)
     deadline=time.monotonic()+4
     observe("home_reference",home_reference)
     def rollover():
-        assert local.date().isoformat()=="2026-12-16" and 17<=local.hour<18
+        assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         rows=db.execute("""SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk
             WHERE day=? AND currency='ARS' LIMIT 2""",(local.date().isoformat(),)).fetchall()
