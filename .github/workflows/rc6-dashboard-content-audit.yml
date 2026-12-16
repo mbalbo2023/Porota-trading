@@ -1,4 +1,4 @@
-name: RC6 · Control por moneda y lotes históricos del 14 y 15 en 301 READ_ONLY
+name: RC6 · Conciliación del realizado con anulación administrativa y coberturas 301 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

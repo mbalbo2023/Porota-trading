@@ -289,8 +289,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             times[unit][kind]=max(times[unit].get(kind,at),at)
             pnl[unit]+=value
         spot=db.execute("SELECT currency,net_pnl,closed_at,status FROM paper_positions LIMIT 1001").fetchall()
-        assert 0<len(spot)<=1000 and all(r[3]=="CLOSED" for r in spot)
-        for unit,value,when,_ in spot:record(unit,"closed",when,Decimal(value))
+        assert 0<len(spot)<=1000 and all(r[3]=="CLOSED" or (r[3]=="CANCELLED_ADMIN" and Decimal(r[1] or "0")==0) for r in spot)
+        for unit,value,when,status in spot:
+            record(unit,"closed",when,Decimal(value if status=="CLOSED" else 0))
         repos=[dict(r) for r in db.execute("SELECT * FROM paper_cauciones LIMIT 129")]
         assert len(repos)<=128
         for r in paper_caucion_economic_projection(db,repos,as_of=now) if repos else []:
@@ -663,7 +664,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 state=safe(extension.get("state")),inventory_reason=safe(extension.get("inventory_reason")),
                 sessions={safe(k):safe(v) for k,v in (extension.get("sessions") or {}).items()},
                 reason_counts={safe(k):v for k,v in (extension.get("reason_counts") or {}).items() if type(v) is int},
-                by_family={safe(k):progress_counts(v) for k,v in (extension.get("by_family") or {}).items()})
+                by_family={(k if re.fullmatch(r"BCBA\|(ACCIONES|BONOS|CEDEARS|ETFS|OBLIGACIONES|LETRAS|OPCIONES)",k) else safe(k)):
+                    dict(progress_counts(v),reason_counts={safe(code):count for code,count in (v.get("reason_counts") or {}).items() if type(count)is int})
+                    for k,v in (extension.get("by_family") or {}).items()})
             diag=e.get("batch_diagnostic")or{}
             item["progress"]={k:v if type(v) in (bool,int) else safe(v)for k,v in diag.items() if k in ("catalog_attempted","catalog_unattempted","next_turn","stop_reason","backpressure","http_status","last_family","next_family")}
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
