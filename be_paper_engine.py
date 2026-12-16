@@ -72,6 +72,42 @@ ZERO = Decimal("0")
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
 
+def _specialized_failure_detail(error, stage, checked_at):
+    """Only enumerated diagnostics. No exception text or additional clock read."""
+    codes = {
+        "FI_MODEL_CHANGED_BEFORE_ADMISSION", "FI_MODEL_HORIZON_CHANGED_BEFORE_ADMISSION",
+        "FI_MODEL_TERMS_CHANGED_BEFORE_ADMISSION", "FI_MODEL_PROPOSAL_BROKER_UNVERIFIED",
+        "FI_MODEL_PROPOSAL_POLICY_UNVERIFIED", "FI_MODEL_PAPER_COST_UNVERIFIED",
+        "FI_IOL_ENTRY_BOOK_OR_TRADE_STALE", "FI_IOL_ENTRY_TRADE_GENERATION_UNVERIFIED",
+        "FI_IOL_ENTRY_TRADE_PROOF_MISMATCH", "FI_IOL_ENTRY_WRONG_MARKET_SESSION",
+        "FI_IOL_GATEWAY_BOOK_STALE", "FI_IOL_GATEWAY_BOOK_CROSSED",
+        "FI_IOL_GATEWAY_BOOK_DEPTH_OR_CLOCK_UNVERIFIED", "FI_IOL_NATIVE_NOMINAL_UNITS_INVALID",
+        "FI_IOL_QUOTE_BOOK_MISMATCH", "FI_IOL_HELD_NOMINAL_CONTRACT_MISMATCH",
+        "FI_IOL_MARKET_POLICY_UNVERIFIED", "FI_IOL_MARKET_POLICY_EXACT_IDENTITY_UNVERIFIED",
+    }
+    reason = "UNCLASSIFIED"
+    if isinstance(error, sqlite3.Error):
+        code = getattr(error, "sqlite_errorcode", None)
+        reason = "SQLITE_ERROR"
+        if type(code) is int:
+            reason = {sqlite3.SQLITE_BUSY: "SQLITE_BUSY", sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
+                      sqlite3.SQLITE_FULL: "SQLITE_FULL", sqlite3.SQLITE_IOERR: "SQLITE_IOERR",
+                      sqlite3.SQLITE_CORRUPT: "SQLITE_CORRUPT"}.get(code & 255, reason)
+    elif isinstance(error, json.JSONDecodeError):
+        reason = "INVALID_JSON"
+    elif type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str and error.args[0] in codes:
+        reason = error.args[0]
+    elif isinstance(error, (OSError, TypeError, KeyError)):
+        reason = "IO_ERROR" if isinstance(error, OSError) else "TYPE_ERROR" if isinstance(error, TypeError) else "MISSING_FIELD"
+    at = None
+    if isinstance(checked_at, (str, datetime)):
+        try:
+            at = aware_datetime(checked_at).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return {"stage": stage, "reason": reason, "checked_at": at, "entry_authority": False}
+
+
 class NativeSignalPrices(list):
     """Unchanged factual price vector with its contemporaneous source evidence."""
     def __init__(self, values, observations, *, vector_selection=None):
@@ -2518,6 +2554,7 @@ class PaperBroker:
         bypasses the exact specialized family signal. This runs inside the
         same BEGIN IMMEDIATE transaction as the eventual PAPER ledger insert.
         """
+        stage, checked_at = "CONTEXT", None
         try:
             family = family_name(q.asset_class)
             if family not in {"OPCIONES", "BONOS", "LETRAS", "OBLIGACIONES"}:
@@ -2554,6 +2591,7 @@ class PaperBroker:
                         f"{q.currency}:{q.market}:{q.observed_at[:16]}:BUY")
             if not isinstance(key, str) or key != expected:
                 return "PAPER_SPECIALIZED_DECISION_KEY_MISMATCH"
+            stage = "FROZEN_DECISION"
             row = connection.execute("""SELECT source,decided_at,symbol,action,score,
                     features_json FROM paper_decisions WHERE decision_key=?""",
                     (key,)).fetchone()
@@ -2567,6 +2605,7 @@ class PaperBroker:
                     frozen.get("real_routes_used") != []):
                 return "PAPER_SPECIALIZED_FROZEN_DECISION_MISMATCH"
             if family == "OPCIONES":
+                stage = "OPTION_IDENTITY"
                 fields = ("quantity", "underlying_identity", "trade_window",
                           "cost_policy_sha256", "maximum_simulated_loss")
                 if any(frozen.get(name) is None or
@@ -2581,6 +2620,7 @@ class PaperBroker:
                         or underlying[2:] != ["BYMA", "ARS", PPI_OPTION_UNDERLYING_SETTLEMENT]):
                     return "OPTION_NATIVE_UNDERLYING_IDENTITY_MISMATCH"
             if income_plan is not None:
+                stage = "FI_SIGNAL"
                 from rc6_fixed_income_runtime import _digest, quote_sha256
                 evidence = features.get("fixed_income_runtime_evidence")
                 if (frozen.get("fixed_income_exit_plan") != income_plan
@@ -2593,7 +2633,9 @@ class PaperBroker:
                 if income_plan.get("paper_model") == MODEL:
                     if "quantity_proposal" in evidence and frozen.get("model_entry") != features.get("model_entry"):
                         return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
-                    verify_admission(self.store, q, income_plan, evidence, self.execution_time(q),
+                    stage = "FI_MODEL"
+                    checked_at = self.execution_time(q)
+                    verify_admission(self.store, q, income_plan, evidence, checked_at,
                                      proposal_broker=self, model_entry=features.get("model_entry"))
                 else:
                     if _digest(evidence.get("manifest_sha256")) != os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256"):
@@ -2602,18 +2644,23 @@ class PaperBroker:
                 if q.metadata_source == "IOL_REST" and income_plan.get("paper_model") != MODEL:
                     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence, iol_reviewed_policy
 
-                    at = self.execution_time(q)
+                    stage = "FI_MARKET"
+                    at = checked_at = self.execution_time(q)
                     iol_entry_market_evidence(q, q.contract.key, at)
                     _, _, policy_pin = iol_reviewed_policy(self.store, q.contract.key, q.contract, at)
                     if evidence.get("market_policy_sha256") != policy_pin:
                         return "FI_IOL_MARKET_POLICY_CHANGED_BEFORE_ADMISSION"
+                stage, checked_at = "FI_EXIT", None
+                checked_at = self.execution_time(q)
                 if not self.fixed_income_native_exit_authorized(
-                        q, income_plan, self.execution_time(q), connection=connection):
+                        q, income_plan, checked_at, connection=connection):
                     return ("FI_NATIVE_MATURITY_LIFECYCLE_MISSING" if family == "LETRAS"
                             else "FI_NATIVE_EVENT_EXIT_ENGINE_NOT_BOUND")
             return ""
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError,
-                json.JSONDecodeError):
+                json.JSONDecodeError) as error:
+            if type(features) is dict:
+                features["specialized_verification"] = _specialized_failure_detail(error, stage, checked_at)
             return "PAPER_SPECIALIZED_DECISION_VERIFICATION_FAILED"
 
     def _candidate_economics(self, q, features, *, quantity=None):
@@ -3617,6 +3664,8 @@ class PaperBroker:
                                         "Futures supervision requires durable contract")
 
     def _open(self, q: Quote, score: Decimal, features: dict):
+        if type(features) is dict:
+            features.pop("specialized_verification", None)
         gate_error = self._preopen_admission_error(q)
         if gate_error:
             return False, gate_error, None
