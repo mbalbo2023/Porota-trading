@@ -1,4 +1,4 @@
-name: RC6 · Resolve paired FI review clock ranges and inspect writer timing around TXAR and PLC4O READ_ONLY
+name: RC6 · Link S26F7 and AL30, review post-open decisions and economic exits READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
