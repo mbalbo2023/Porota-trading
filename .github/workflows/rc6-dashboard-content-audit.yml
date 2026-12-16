@@ -1,4 +1,4 @@
-name: RC6 · Verify final Scalping joins, EXIT clocks and pinned build dependencies offhost READ_ONLY
+name: RC6 · Test pinned builder under blocked registry conditions without a release build READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -24,42 +24,89 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: b1bec04e0d86cee9635c2e4869aba41ab20e121c
           persist-credentials: false
-      - name: Bind the 16 December snapshots with no host access
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check the two proposed blobs and compare their tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17044371510/zip > "$RUNNER_TEMP/312.zip"
-          echo "4541998bce53ed6f6aa372171a7cbc2d5ba01cdd43cb41c82b70e08e20e175b3  $RUNNER_TEMP/312.zip" | sha256sum --check -
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17044975044/zip > "$RUNNER_TEMP/313.zip"
-          echo "bbf969fa157ccbe6234e71e5ac07560e3a5dbb52320e850385d8856221a67803  $RUNNER_TEMP/313.zip" | sha256sum --check -
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17046441477/zip > "$RUNNER_TEMP/316.zip"
-          echo "8a3f74d5b80254c01507d62b71569d0a19ff0fb59eb9f629dac9817503d25943  $RUNNER_TEMP/316.zip" | sha256sum --check -
-          audit=ops/rc6_dashboard_content_audit
-          python3 -B "$audit/conciliar_20261216.py" "$audit" "$RUNNER_TEMP" "$RUNNER_TEMP/evidence"
-      - name: Check published manifest hashes without building a candidate
+          test "$(git rev-parse HEAD)" = b1bec04e0d86cee9635c2e4869aba41ab20e121c
+          test "$(git rev-parse 'HEAD^{tree}')" = 9b0433647c015bd17494882cf32049872627d1f0
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/ffe78c9aa219fdafa3f10f4c8d72b25e0503553e --jq .content | base64 --decode > tests/test_rc6_305_buildkit_origin.py
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/274e675b7423768ca436c3a410baa320ae718e31 --jq .content | base64 --decode > "$RUNNER_TEMP/proposed.yml"
+          test "$(git hash-object tests/test_rc6_305_buildkit_origin.py)" = ffe78c9aa219fdafa3f10f4c8d72b25e0503553e
+          test "$(git hash-object "$RUNNER_TEMP/proposed.yml")" = 274e675b7423768ca436c3a410baa320ae718e31
+      - name: Exercise the old contract, verify the new source and run the related CI tests
         run: |
           set -Eeuo pipefail
-          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -m pip install --disable-pip-version-check -q -r requirements.lock.txt
+          mkdir -p "$RUNNER_TEMP/evidence"
+          set +e
+          python3 -B -m unittest discover -s tests -p test_rc6_305_buildkit_origin.py > "$RUNNER_TEMP/before" 2>&1
+          rc=$?
+          set -e
+          test "$rc" = 1 && grep -q 'FAILED (failures=7)' "$RUNNER_TEMP/before" || exit 1
+          cp "$RUNNER_TEMP/proposed.yml" .github/workflows/porota-predeploy-v2.yml
+          git add -- tests/test_rc6_305_buildkit_origin.py .github/workflows/porota-predeploy-v2.yml
+          git diff --cached --check
+          test "$(git write-tree)" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
+          python3 -B scripts/porota_secret_scan.py --repo-root .
+          python3 -B -m pytest -o addopts= -q --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/check.xml" \
+            tests/test_rc6_305_buildkit_origin.py tests/test_ci_productive_predeploy_contract.py tests/test_rc6_ci_predeploy_24x7.py tests/test_rc6_predeploy_incremental.py tests/test_rc6_r162_predeploy_resource_lifecycle.py tests/test_rc6_r254_trusted_predeploy_bridge.py tests/test_porota_predeploy_impact.py
+      - name: Select a digest-verified BuildKit origin
+        id: buildkit_origin
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Same multi-platform manifest as the validated #1599 runner.
+          digest=806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          manifest="$RUNNER_TEMP/rc6-buildkit.manifest"
+          for registry in mirror.gcr.io docker.io; do
+            image="$registry/moby/buildkit@sha256:$digest"
+            if ! timeout 30 docker buildx imagetools inspect --raw "$image" > "$manifest"; then
+              continue
+            fi
+            echo "$digest  $manifest" | sha256sum --check --status
+            if timeout 120 docker pull "$image"; then
+              echo "image=$image" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::No verified BuildKit image available"
+          exit 1
+
+      - name: Set up reusable dependency layers
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: image=${{ steps.buildkit_origin.outputs.image }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - name: Check the selected builder without building or accessing the host
+        env:
+          CHOSEN: ${{ steps.buildkit_origin.outputs.image }}
+        run: |
+          set -Eeuo pipefail
+          docker buildx inspect --bootstrap > "$RUNNER_TEMP/inspection"
+          grep -q 'v0.35.2' "$RUNNER_TEMP/inspection"
           python3 -B - <<'PY'
-          import hashlib,json,subprocess,os,pathlib
-          state=dict(host_access=False,pushed=False,installed=False,checks=[])
-          for registry in ("mirror.gcr.io","docker.io"):
-              for ref in ["moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c","library/python@sha256:da047cb8f9d1d98e5c070f5300ba9f7274e33b8fc0e5be5ed88740aed1b95ba9","library/python@sha256:5887f265d8d44d8b4734d3658b21d668edf5aaf92e4945bc0c984afbfab105d3"]:
-                  digest=ref.split("@sha256:")[-1]
-                  try:
-                      p=subprocess.run(["docker","buildx","imagetools","inspect","--raw",registry+"/"+ref],capture_output=True,timeout=23)
-                      matched=p.returncode==0 and hashlib.sha256(p.stdout).hexdigest()==digest
-                      why="MATCH" if matched else ("DIGEST_MISMATCH" if p.returncode==0 else "UNAVAILABLE")
-                      if p.returncode and b"toomanyrequests" in p.stderr.lower():why="RATE_LIMIT"
-                  except subprocess.TimeoutExpired:
-                      why="TIMEOUT"
-                  state["checks"].append([registry,ref,why])
-          print("DIGEST_PROBES",json.dumps(state,sort_keys=True))
-          (pathlib.Path(os.environ['RUNNER_TEMP'])/'evidence'/'dependency-probe.json').write_text(json.dumps(state,sort_keys=True))
+          import json,os,pathlib,xml.etree.ElementTree as ET
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          img=os.environ['CHOSEN']
+          assert img in ('mirror.gcr.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c','docker.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c')
+          cases=ET.parse(p/'check.xml').findall('.//testcase')
+          assert len(cases)>7 and not any(x.find(tag) is not None for x in cases for tag in ('skipped','failure','error'))
+          assert sum("test_rc6_305_buildkit_origin" in x.get("classname") for x in cases)==7
+          receipt=dict(candidate="5d5dbdab403dcf2b3bf579441b7fd9779738d596",tree="38e8ceca31a6c5ae869c575c0912a636e44e50eb",buildkit=img,version="v0.35.2",red=7,
+              passed=len(cases),host_access=False,release_built=False)
+          print("BUILDER_VERIFIED",json.dumps(receipt,sort_keys=True))
+          (p/'evidence'/'builder.json').write_text(json.dumps(receipt,sort_keys=True))
           PY
-      - name: Preserve the independent reconciliation
+      - name: Preserve the independent checks
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}
