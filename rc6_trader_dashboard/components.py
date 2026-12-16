@@ -95,6 +95,7 @@ def badge(value, *, reason=None):
               "SHADOW_RECOMMENDATION": "Medición SHADOW", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
               "OBSERVATION_ONLY": "Observación de señal", "OBSERVATION_PAIR_UNVERIFIED": "Observación sin par confirmado",
               "ECONOMICS_UNAVAILABLE": "Cálculo no disponible",
+              "FI_LIQUIDITY_EXPERIMENT_ONLY": "Prueba de liquidez PAPER",
               "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL"}
     if key == "HOT":
         tone, icon = "hot", "◆"

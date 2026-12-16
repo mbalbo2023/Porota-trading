@@ -903,7 +903,12 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                 if error or q.monetary_identity() != (p["currency"], p["market"]):
                     raise ValueError(error or "IOL_EXIT_BOOK_IDENTITY_MISMATCH")
             if iol_observation is not None and getattr(iol_observation, "reads", ()):
-                store.add_quote(q, iol_exit_observation=(p["paper_id"], iol_observation))
+                if store.add_quote(q, iol_exit_observation=(p["paper_id"], iol_observation)) is False:
+                    # Portfolio changed in flight. The writer recorded the
+                    # exclusion. No book, expiry or credit for this reader.
+                    failures += 1
+                    pause()
+                    continue
             else:
                 store.add_quote(q)
             stage = "VALIDATE_QUOTE"

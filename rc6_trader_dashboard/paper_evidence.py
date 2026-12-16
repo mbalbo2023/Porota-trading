@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 
 from bs_instrument_contracts import aware_datetime
 from fc_mfe_mae_provenance_rc6 import Identity, PriceObservation, TradeWindow, measure
+from rc6_fixed_income_paper_model import FAMILIES as FI_FAMILIES, SCHEMA as FI_MODEL
 
 FIELDS = ("symbol", "asset_class", "market", "currency", "settlement")
 ABSENT = {"", "UNKNOWN", "NO_VERIFICADO", "UNAVAILABLE"}
@@ -251,6 +252,24 @@ def _fixed_income_hold_terms(row, facts, reason):
         row["signal"] = "NOT_EVALUATED"
 
 
+def _fi_liquidity_amounts(row, detail):
+    """A permitted liquidity experiment has no forecast of a profitable exit."""
+    if (row.get("family") not in FI_FAMILIES or row.get("currency") != "ARS"
+            or row.get("market") != "BYMA" or row.get("settlement") != "A-24HS"
+            or detail.get("scenario_is_forecast") is not False or detail.get("passed") is not True):
+        return None
+    amounts = {}
+    for key in ("entry_outlay", "full_principal_risk", "observed_liquidation_cash", "observed_liquidation_net"):
+        raw = detail.get(key)
+        if not isinstance(raw, str) or not re.fullmatch(r"-?[0-9]{1,16}(?:\.[0-9]{1,10})?", raw):
+            return None
+        amounts[key] = raw
+    debit, reserve, cash, net = map(Decimal, amounts.values())
+    if debit <= 0 or debit != reserve or cash < 0 or cash - debit != net:
+        return None
+    return dict(amounts, paper_model=FI_MODEL, scenario_is_forecast=False)
+
+
 def _economics_terms(row, gate):
     detail = gate.get("economics")
     if not isinstance(detail, dict) or not detail:
@@ -267,11 +286,23 @@ def _economics_terms(row, gate):
         elif not row.get("economics_reason"):
             row["economics_reason"] = "El registro no acredita el resultado de la evaluación económica de entrada PAPER."
         return
+    observed = None
     if detail.get("error"):
         state = "ECONOMICS_UNAVAILABLE"
         row["economics_reason"] = "El evaluador económico rechazó los insumos y no produjo un cálculo."
     elif detail.get("quantity_pending") is True:
         state = "PENDING_QUANTITY"
+    elif detail.get("paper_model") == FI_MODEL and detail.get("passed") is not False:
+        observed = _fi_liquidity_amounts(row, detail)
+        if observed:
+            state = "FI_LIQUIDITY_EXPERIMENT_ONLY"
+            row["economics_reason"] = (
+                "Permiso para probar liquidez en PAPER, sin pronóstico de ganancia. "
+                f"Liquidar al precio comprador observado daría {observed['observed_liquidation_net']} ARS netos."
+            )
+        else:
+            state = "ECONOMICS_UNAVAILABLE"
+            row["economics_reason"] = "El recibo de la prueba de liquidez no permite conciliar los importes."
     elif type(detail.get("passed")) is bool:
         state = "PASS" if detail["passed"] else "FAIL"
     else:
@@ -280,6 +311,8 @@ def _economics_terms(row, gate):
         "reason_code", "state", "passed", "quantity_pending", "expected_cost", "entry_cost", "stop_exit_cost",
         "target_exit_cost", "full_leg_rate", "rebated_leg_rate", "net_reward_risk", "minimum_net_reward_risk",
         "modeled_tariff", "error") if detail.get(k) is not None})
+    if observed:
+        row["economics_detail"].update(observed)
     if gate.get("economics_mode"):
         row["economics_detail"]["modo"] = gate["economics_mode"]
     row["expected_cost"] = detail.get("expected_cost")

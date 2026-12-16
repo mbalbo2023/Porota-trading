@@ -1,0 +1,161 @@
+"""One checked ledger cut per locked valuation. No cash reuse across calls."""
+from contextlib import closing
+from decimal import Decimal
+import sqlite3
+
+import pytest
+
+import be_paper_engine as engine
+from bs_instrument_contracts import CASH_CURRENCIES, aware_datetime
+from bt_caucion_paper import pending_proceeds
+import test_production_paper_v1634 as spot
+import test_rc6_fi_market_sale_authority as native
+from test_rc6_fixed_income_event_ledger import BOOKED, KNOWN, apply, lot, receipt
+
+
+partial_spot = spot.partial_spot
+
+
+def checked_mark(broker, cutoff, monkeypatch):
+    """Count actual reconciliations and compare to separate cash and settlement reads."""
+    positions, settlements = [], []
+    project = broker._positions_at
+
+    def observed_positions(at, connection):
+        assert connection.in_transaction and at == aware_datetime(cutoff)
+        with closing(sqlite3.connect(broker.store.path, timeout=0)) as rival:
+            with pytest.raises(sqlite3.OperationalError) as blocked:
+                rival.execute("BEGIN IMMEDIATE")
+            assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        positions.append(connection)
+        return project(at, connection)
+
+    def observed_pending(store, at, currency, *, connection):
+        assert connection.in_transaction and aware_datetime(at) == aware_datetime(cutoff)
+        settlements.append((currency, connection))
+        return pending_proceeds(store, at, currency, connection=connection)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(broker, "_positions_at", observed_positions)
+        watch.setattr(engine, "pending_proceeds", observed_pending)
+        result = broker.mark_equity({}, as_of=cutoff)
+    assert len(positions) == 1
+    assert settlements == [(name, positions[0]) for name in sorted(CASH_CURRENCIES)]
+    assert set(result) == CASH_CURRENCIES
+    with closing(broker.store.connect()) as db:
+        for currency, amounts in result.items():
+            assert amounts["cash"] == broker._cash(cutoff, currency)
+            assert amounts["pending_proceeds"] == pending_proceeds(broker.store, cutoff, currency)
+            row = db.execute("""SELECT * FROM paper_equity_by_currency
+                WHERE currency=? ORDER BY id DESC LIMIT 1""", (currency,)).fetchone()
+            assert row["measured_at"] == cutoff
+            assert {key: Decimal(row[key]) for key in amounts} == amounts
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    return result
+
+
+@pytest.mark.parametrize("currency", ["ARS", "USD_MEP", "USD_CCL"])
+@pytest.mark.parametrize("settlement", ["A-24HS", "INMEDIATA"])
+def test_partial_sales_preserve_history_and_unsettled_proceeds(partial_spot, monkeypatch, currency, settlement):
+    broker, position, quote, sell = partial_spot(settlement, currency)
+    assert broker._close(position, sell(), "TEST")
+    assert broker._close(broker.store.open_positions()[0], sell(2, "100", "105"), "TEST")
+    # Revisit earlier cuts after the entire lot has closed.
+    for cutoff, proceeds, equity in (
+            (sell(2).observed_at, "1060.3760", "10051.3060"),
+            (quote.observed_at, "0", "9992.1300"),
+            (sell().observed_at, "436.0520", "10027.7020")):
+        amounts = checked_mark(broker, cutoff, monkeypatch)[currency]
+        pending = Decimal(proceeds) if settlement == "A-24HS" else Decimal(0)
+        assert amounts["pending_proceeds"] == pending
+        assert amounts["cash"] == Decimal("8990.9300") + Decimal(proceeds) - pending
+        assert amounts["equity"] == Decimal(equity)
+    with pytest.raises(ValueError, match="CASH_CLOCK_ROLLBACK"):
+        broker._cash(quote.observed_at, currency, for_execution=True)
+
+
+@pytest.mark.parametrize("depth,remaining,equity", [(320, "68", "998.503600"), (1000, "0", "998.760000")])
+def test_native_sale_keeps_signed_depth_and_cash_pending(tmp_path, monkeypatch, depth, remaining, equity):
+    store, paper_id, key, decision, book, _, _ = native.setup(
+        tmp_path, monkeypatch, ticker="AL30", family="BONOS", settlement="A-24HS", bid_qty=depth)
+    book(30, 100)
+    proof = native.authority.attest_market_sale_book2(
+        store.path, decision_key=decision, signing_key_path=key, release=native.RELEASE)
+    cutoff = (native.AT + 50 * native.MILLISECOND).isoformat()
+    broker = engine.PaperBroker(store, initial_cash="1000")
+    sale = native.apply_paper_market_sale(store, broker, paper_id=paper_id, applied_at=cutoff, witness=proof)
+    assert Decimal(sale["residual_after"]) == Decimal(remaining)
+    amounts = checked_mark(broker, cutoff, monkeypatch)["ARS"]
+    assert amounts["pending_proceeds"] == Decimal(sale["net_proceeds"])
+    assert amounts["cash"] == Decimal("899.39")
+    assert amounts["equity"] == Decimal(equity)
+
+
+def test_same_cut_rechecks_coupon_currency_and_execution_clock(tmp_path, monkeypatch):
+    store, settled = lot(tmp_path)
+    broker = engine.PaperBroker(store, initial_cash="1000", initial_cash_usd="100")
+    assert checked_mark(broker, BOOKED, monkeypatch)["USD"]["cash"] == 100
+    apply(store, receipt(settled))
+    values = checked_mark(broker, BOOKED, monkeypatch)
+    assert values["ARS"]["cash"] == Decimal("899.39")
+    assert values["USD"]["cash"] == 102
+    assert values["USD_MEP"]["cash"] == values["USD_CCL"]["cash"] == 0
+    assert checked_mark(broker, KNOWN, monkeypatch)["USD"]["cash"] == 100
+    with pytest.raises(ValueError, match="CASH_CLOCK_ROLLBACK"):
+        broker._cash(KNOWN, "USD", for_execution=True)
+    with closing(store.connect()) as db, db:
+        db.execute("UPDATE paper_fi_cash_entries SET amount='999'")
+    with pytest.raises(ValueError, match="FI_PORTFOLIO_EVENT_CASH_CONFLICT"):
+        broker.mark_equity({}, as_of=BOOKED)
+
+
+def test_repeated_mark_cannot_reuse_a_corrupt_settlement(partial_spot, monkeypatch):
+    broker, position, _, sell = partial_spot("A-24HS")
+    assert broker._close(position, sell(), "TEST")
+    cutoff = sell().observed_at
+    assert checked_mark(broker, cutoff, monkeypatch)["ARS"]["pending_proceeds"] > 0
+    with closing(broker.store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        assert broker._cash(cutoff, "ARS", connection=db, for_execution=True) == Decimal("8990.9300")
+        db.execute("UPDATE paper_spot_sales SET basis='UNKNOWN'")
+        with pytest.raises(ValueError) as execution:
+            broker._cash(cutoff, "ARS", connection=db, for_execution=True)
+    with pytest.raises(ValueError) as direct:
+        broker._cash(cutoff, "ARS")
+    with pytest.raises(ValueError) as valuation:
+        broker.mark_equity({}, as_of=cutoff)
+    assert str(valuation.value) == str(direct.value) == str(execution.value)
+    with closing(broker.store.connect()) as db:
+        assert db.execute("SELECT COUNT(*) FROM paper_equity_by_currency").fetchone()[0] == len(CASH_CURRENCIES)
+
+
+@pytest.mark.parametrize("stage", ["before_cash", "last_settlement"])
+def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monkeypatch, stage):
+    broker, position, quote, _ = partial_spot()
+    original = broker.cauciones.valuation
+
+    def mutate(db):
+        db.execute("UPDATE paper_positions SET entry_price='555' WHERE paper_id=?", (position["paper_id"],))
+
+    def changed_valuation(at, currency, *, connection):
+        result = original(at, currency, connection=connection)
+        if currency == "ARS":
+            mutate(connection)
+        return result
+
+    def changed_pending(store, at, currency, *, connection):
+        result = pending_proceeds(store, at, currency, connection=connection)
+        if currency == max(CASH_CURRENCIES):
+            mutate(connection)
+        return result
+
+    if stage == "before_cash":
+        monkeypatch.setattr(broker.cauciones, "valuation", changed_valuation)
+    else:
+        monkeypatch.setattr(engine, "pending_proceeds", changed_pending)
+    with pytest.raises(ValueError, match="PAPER_EQUITY_LEDGER_CHANGED"):
+        broker.mark_equity({}, as_of=quote.observed_at)
+    with closing(broker.store.connect()) as db:
+        assert db.execute("SELECT entry_price FROM paper_positions").fetchone()[0] == position["entry_price"]
+        for table in ("paper_equity", "paper_equity_by_currency", "paper_equity_reconciliation"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0

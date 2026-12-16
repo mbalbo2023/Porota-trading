@@ -655,6 +655,36 @@ class PaperStore:
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
             yield c
 
+    @contextmanager
+    def _exit_quote_connection(self):
+        c = self.connect()
+        # An outer transaction belongs to its caller. Never count a book
+        # before its own commit, or commit/close somebody else's work.
+        if c.in_transaction:
+            raise ValueError("IOL_EXIT_WRITER_TRANSACTION_ALREADY_OPEN")
+        with closing(c), c:
+            yield c
+
+    @staticmethod
+    def _acquire_exit_writer(c):
+        """Acquire once before the snapshot. Report only observed SQLite BUSY."""
+        budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            c.execute("PRAGMA busy_timeout=0")
+            try:
+                c.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if (not budget or c.in_transaction
+                        or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY):
+                    raise
+            else:
+                return False
+        finally:
+            c.execute(f"PRAGMA busy_timeout={budget}")
+        # Retry only acquisition with the original timeout, before any DML.
+        c.execute("BEGIN IMMEDIATE")
+        return True
+
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
                   iol_exit_observation=None, iol_catalog_receipt=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
@@ -663,14 +693,13 @@ class PaperStore:
         trace_exit = iol_exit_observation is not None
         if trace_exit:
             connect_start = monotonic_ns()
-        with self.connect() as c:
+        with (self._exit_quote_connection() if trace_exit else self.connect()) as c:
             if trace_exit:
                 connected = monotonic_ns()
             statement = """INSERT INTO market_snapshots
               (source,observed_at,symbol,asset_class,settlement,last,bid,ask,bid_size,ask_size,currency,market,
                book_at,trade_at,last_kind,contract_json,metadata_source,opening_block_reason,ppi_native_rest_book,
-               iol_trade_evidence,iol_native_rest_book)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+               iol_trade_evidence,iol_native_rest_book)"""
             values = (SOURCE, q.observed_at, q.symbol, q.asset_class, q.settlement,
                       str(q.last), str(q.bid), str(q.ask), str(q.bid_size), str(q.ask_size),
                       currency, market, q.book_at, q.trade_at, q.last_kind,
@@ -680,10 +709,33 @@ class PaperStore:
                       json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
                       json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None)
             if trace_exit:
+                paper_id, observation = iol_exit_observation
+                if (not paper_id or observation.quote != q or q.metadata_source != "IOL_REST"
+                        or q.opening_block_reason != "IOL_EXIT_OBSERVATION_ONLY"
+                        or tuple(read["endpoint"] for read in observation.reads) != ("asset", "depth")
+                        or observation.book.received_at != q.observed_at):
+                    raise ValueError("IOL_EXIT_SNAPSHOT_RECEIPT_MISMATCH")
+                # A sale can commit while the network request or SQLite writer
+                # is waiting. Bind the insert to the original open lot, never
+                # to a new position in the same symbol.
+                statement += """ SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    FROM paper_positions WHERE paper_id=? AND source=? AND status='OPEN'
+                    AND closed_at IS NULL AND symbol=? AND asset_class=? AND market=?
+                    AND currency=? AND settlement=? AND rc6_instant_us(opened_at)<=rc6_instant_us(?)"""
+                values += (paper_id, SOURCE, q.symbol, q.asset_class, market, currency, q.settlement, q.observed_at)
                 insert_start = monotonic_ns()
+                writer_busy = self._acquire_exit_writer(c)
+                acquired = monotonic_ns()
+            else:
+                statement += " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             snapshot = c.execute(statement, values)
             if trace_exit:
                 inserted = monotonic_ns()
+                if snapshot.rowcount != 1:
+                    c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                              (now_iso(), SOURCE, "IOL_EXIT_BOOK_SCOPE_CHANGED", paper_id,
+                               "NO_MATCHING_OPEN_POSITION"))
+                    return False
             if iol_catalog_receipt is not None:
                 from rc6_iol_catalog_receipt import persist
 
@@ -724,17 +776,17 @@ class PaperStore:
                                None, f"{q.symbol}: {code}"))
                 c.execute("RELEASE iol_candle_sample")
             if iol_exit_observation is not None:
-                paper_id, observation = iol_exit_observation
-                if (not paper_id or observation.quote != q or q.metadata_source != "IOL_REST"
-                        or q.opening_block_reason != "IOL_EXIT_OBSERVATION_ONLY"
-                        or tuple(read["endpoint"] for read in observation.reads) != ("asset", "depth")
-                        or observation.book.received_at != q.observed_at):
-                    raise ValueError("IOL_EXIT_SNAPSHOT_RECEIPT_MISMATCH")
                 receipt = {"snapshot_id": snapshot.lastrowid, "reader": "exit_reader",
                            "book_at": observation.book.provider_at, "received_at": observation.book.received_at,
                            "book_sha256": observation.book.data_sha256, "reads": observation.reads}
-                # Existing event, same transaction. The first INSERT includes
-                # writer acquisition and execution, never the subsequent COMMIT.
+                # Keep the inclusive first-write clock. Acquisition covers
+                # the probe, timeout restoration and any wait, not just sleep.
+                # Neither split includes the event INSERT or later COMMIT.
+                receipt["writer_busy"] = writer_busy
+                receipt["writer_us"] = {
+                    "acquire": (acquired - insert_start) // 1000,
+                    "execute": (inserted - acquired) // 1000,
+                }
                 receipt["store_us"] = {
                     "connect": (connected - connect_start) // 1000,
                     "serialize": (insert_start - connected) // 1000,
@@ -1558,6 +1610,11 @@ class PaperBroker:
                 (currency, at.isoformat())).fetchone():
                 raise ValueError('CASH_CLOCK_ROLLBACK')
         opened, closed = self._positions_at(at, connection)
+        cash, _ = self._cash_and_pending_from_positions(connection, at, currency, opened, closed)
+        return cash
+
+    def _cash_and_pending_from_positions(self, connection, at, currency, opened, closed):
+        """Reconcile one currency from the positions checked at this same ledger cut."""
         from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason, sale_cash_effect
         native_sale_roots = connection.execute("""SELECT * FROM paper_positions
             WHERE currency=? AND paper_id IN (SELECT paper_id FROM paper_fi_native_sales)""", (currency,)).fetchall()
@@ -1584,10 +1641,11 @@ class PaperBroker:
         # repayments and coupons are credited exactly once in payout currency,
         # after immutable receipt/lot reconciliation, never via implicit FX.
         fixed_income = cash_effect_checked(connection, currency, at)
-        return (self.initial_balances[currency] + realized - committed
-                + self.cauciones.cash_effect(currency,at,connection=connection)
-                + futures + funds + fixed_income + sale_cash_effect(connection,currency,at,pending=None)
-                - pending_proceeds(self.store, at, currency, connection=connection))
+        gross = (self.initial_balances[currency] + realized - committed
+                 + self.cauciones.cash_effect(currency,at,connection=connection)
+                 + futures + funds + fixed_income + sale_cash_effect(connection,currency,at,pending=None))
+        receivable = pending_proceeds(self.store, at, currency, connection=connection)
+        return gross - receivable, receivable
 
     def place_caucion(self, offer, principal, request_id, as_of=None, *, reserve="0"):
         """Colocación PAPER explícita; no coloca órdenes reales ni elige plazo."""
@@ -4319,7 +4377,16 @@ class PaperBroker:
 
     def _mark_equity_locked(self, quotes, as_of, c):
         measured_at = as_of or now_iso()
-        opened, closed = self._positions_at(aware_datetime(measured_at), c)
+        at = aware_datetime(measured_at)
+        # BEGIN IMMEDIATE excludes other writers. Reject any local write during
+        # projection before using the same partition or publishing the marks.
+        changes = c.total_changes
+
+        def require_same_cut():
+            if not c.in_transaction or c.total_changes != changes:
+                raise ValueError("PAPER_EQUITY_LEDGER_CHANGED")
+
+        opened, closed = self._positions_at(at, c)
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in sorted(CASH_CURRENCIES):
@@ -4401,14 +4468,16 @@ class PaperBroker:
             exposure += futures["collateral"] + funds["committed"] + funds["exposure"] + funds["redeeming"]
             if futures["stale"] or futures["carry"] or funds["stale"]:
                 stale += 1
-            cash = self._cash(as_of=measured_at, currency=currency, connection=c)
-            receivable = pending_proceeds(self.store, measured_at, currency, connection=c)
+            require_same_cut()
+            cash, receivable = self._cash_and_pending_from_positions(
+                c, at, cash_currency(currency), opened, closed)
             equity = (cash + exposure + receivable + caucion["principal"]
                       + caucion["accrued"] + futures["unrealized"])
             results[currency] = {"cash": cash, "exposure": exposure, "pending_proceeds": receivable,
                                  "caucion_principal": caucion["principal"], "caucion_accrued": caucion["accrued"],
                                  "unrealized_pnl": unrealized, "realized_pnl": realized, "equity": equity}
             quality[currency] = ("STALE_MARKS" if stale else "CURRENT", stale)
+        require_same_cut()
         c.executemany("INSERT OR REPLACE INTO paper_position_marks VALUES(?,?,?,?)",new_marks)
         for currency, values in results.items():
             c.execute("INSERT OR REPLACE INTO paper_valuation_quality VALUES(?,?,?,?)",
