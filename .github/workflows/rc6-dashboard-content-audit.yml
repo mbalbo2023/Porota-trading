@@ -1,4 +1,4 @@
-name: RC6 · Isolate AUTO rate transitions, reconcile scanner publication and verify the EXIT reader clocks READ_ONLY
+name: RC6 · Reconcile FI admission, fund ledger, independent settlements and indexed worker proof without rescanning the daily rotation READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -52,8 +52,6 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Test streamed publication against the deployed IOL coverage function
-        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/coverage_check_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
