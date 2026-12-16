@@ -834,60 +834,43 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return out
     deadline=time.monotonic()+7
     observe("postclose_evidence",postclose_evidence)
-    def focus_review():
-        from be_paper_engine import PaperStore
-        from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
-        from rc6_fixed_income_runtime import quote_sha256
-        from datetime import timedelta
-        dt=datetime.fromisoformat
-        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
-        row=db.execute("""SELECT d.decision_key,d.decided_at,d.symbol,g.final_result,g.reason,
-          CASE WHEN length(CAST(g.detail_json AS BLOB))<=524288 THEN g.detail_json END,
-          e.payload_sha256,CASE WHEN length(CAST(e.payload_json AS BLOB))<=1048576 THEN e.payload_json END
-          FROM paper_decisions d JOIN trade_gate_evaluations g USING(decision_key)
-            JOIN decision_evidence_snapshots e USING(decision_key)
-          WHERE d.id=150659 AND d.source='PRODUCTION_PAPER' AND d.action='BUY'""").fetchone()
-        key,at,sym,gate,cause,detail,h,doc=row
-        assert sym=="YMCJO" and gate=="BLOCKED" and cause=="PAPER_SPECIALIZED_DECISION_VERIFICATION_FAILED"
-        assert hashlib.sha256(doc.encode()).hexdigest()==h and hashlib.sha256(detail.encode()).hexdigest()=="d762d250c3d447c4cd6aea6b9e6b56c6892c3db82a1e5496e93f967470094628"
-        b=json.loads(doc);d=json.loads(detail);v=b["inputs_used"];q=b["quote_used"]
-        assert b["decision_key"]==key and b["runtime"]["real_money_authorized"] is False and at==q["observed_at"]
-        p=v["fixed_income_exit_plan"];ev=v["fixed_income_runtime_evidence"]
-        assert ev["identity"]==p["identity"]==["YMCJO","OBLIGACIONES","BYMA","ARS","A-24HS"]
-        t0=dt(at);t1=dt(ev["decision_at"]);t2=dt(d["exit_admission"]["evaluated_at"])
-        assert t0<=t1<=t2<=now
-        dates={n:stamp(q.get(n)) for n in ("trade_at","book_at","observed_at")}
-        timing={n:round((t2-dt(t)).total_seconds(),6) for n,t in dates.items() if t}
-        ref=dict(proof=h,stage="HISTORICAL_ONLY",observed=dates,age_at_exit_check=timing,
-            model=t1.isoformat(),precheck=t2.isoformat(),intraday_review=bool(ev.get("intraday_review")),
-            plan_end=stamp(p.get("exit_at")),model_end=stamp(ev.get("exit_at")),minutes=p.get("max_hold_minutes"),
-            horizon_matches=dt(ev["exit_at"])==t1+timedelta(minutes=30) and p.get("exit_at")==ev["exit_at"] and p.get("max_hold_minutes")==30,
-            terms_match=ev["terms_sha256"]==p["model_terms_sha256"],reader_locked=d["exit_admission"].get("locked"),
-            verified_gate_fields={k:code(d[k]) for k in ("reason","verification_reason","specialized_error","admission_reason","veto") if k in d},
-            entry_authority=False)
-        sid=db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_snapshot_identity
-            WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=? AND observed_at=?
-            AND source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT 3""",(sym,"OBLIGACIONES","A-24HS","ARS","BYMA",at)).fetchall()
-        ref["same_time_rows"]=len(sid)
-        checks=[]
-        for rid, in sid:
-            sample=db.execute("""SELECT * FROM market_snapshots WHERE id=? AND length(CAST(contract_json AS BLOB))<=65536 AND
-                length(CAST(iol_native_rest_book AS BLOB))<=16384""",(rid,)).fetchone()
-            if not sample:continue
-            quote=PaperStore.quote_from_snapshot(sample)
-            if quote_sha256(quote)!=ev['quote_sha256']:continue
-            if quote.iol_native_rest_book['receipt_sha256']!=ev['book_receipt_sha256']:continue
-            for t in (t1,t2):
-                try:
-                    iol_entry_market_evidence(quote,quote.contract.key,t)
-                    result="OK"
-                except ValueError as err:
-                    result=safe(str(err))
-                checks.append([rid,t.isoformat(),result])
-        ref["read_only_checks"]=checks
-        return ref
-    deadline=time.monotonic()+4
-    observe("focus_review",focus_review)
+    def trace_scalping():
+        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1 and db.total_changes==0
+        expected=[[4789,"2026-12-16T15:51:30.206321+00:00","2026-12-16T15:51:56.512906+00:00",""],[5145,"2026-12-16T18:42:57.674039+00:00","2026-12-16T18:43:10.480903+00:00",""],[5283,"2026-12-16T19:50:16.221056+00:00","2026-12-16T19:50:51.681684+00:00","6ecb8aaab325d5320e426c851368db8bb3634f31bd419fc3382643f23248881d"]]
+        result=[]
+        for ref,start,stop,want in expected:
+            source=db.execute("""SELECT attempted_at, completed_at, evaluated_count,
+              CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
+              FROM intraday_scalping_iol_cycles WHERE rowid=?""",(ref,)).fetchone()
+            a,b,count,raw=source
+            assert (stamp(a),stamp(b))==(start,stop) and raw and 0<=count<=512
+            digest=hashlib.sha256(raw.encode()).hexdigest()
+            if want: assert digest==want
+            p=json.loads(raw[raw.index("{"):])
+            linked=[p.get("source_sha"),p.get("source_tree")]==sys.argv[1:3]
+            assert p.get("evaluated_count")==count
+            keys=p.get("evaluated") or []
+            rows=p.get("variant_results") or []
+            assert len(keys)<=512 and len(rows)<=512
+            native=[]
+            for i,at,sym,asset,market,currency,term,action,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,settlement,action,reason
+             FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
+             WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<=julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 4""",(a,b)):
+                if not datetime.fromisoformat(a)<=datetime.fromisoformat(at)<=datetime.fromisoformat(b):continue
+                k=[sym,asset,market,currency,term]
+                variants=[r for r in rows if r.get("identity")==k]
+                native.append(dict(id=i,key=[safe(t) for t in k],at=stamp(at),action=safe(action),reason=safe(reason),
+                    exact_clock=stamp(at)==stamp(p.get("evaluated_at")),exact_key=k in keys,
+                    variants=[safe(r.get("result")) for r in variants[:2]],same_attempt=p.get("attempted_key")==k))
+            assert len(native)<=2
+            result.append(dict(cycle=ref,at=stamp(p.get("evaluated_at")),sha256=digest,release_match=linked,
+                present=[bool(p.get(v)) for v in ("source_sha","source_tree")],incomplete=p.get("incomplete") is True,
+                code=safe(p.get("reason")),stage=safe(p.get("phase")),error=safe(p.get("sqlite_errorname")),
+                count=count,completed_keys=len(keys),variants=len(rows),native=native,entry_authority=False))
+        assert db.total_changes==0
+        return result
+    deadline=time.monotonic()+2
+    observe("scalping_cut",trace_scalping)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 17<=local.hour<18
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -1263,7 +1246,8 @@ def main():
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
     summary("PROJECTION",report.get("postclose_evidence"))
-    summary("FOCUS",report.get("focus_review"))
+    summary("EXACT_CYCLES",report.get("scalping_cut"))
+    if not isinstance(report.get("scalping_cut"),list):missing.append("scalping_cut")
     summary("INCIDENTS_END",{k:report.get("incidents",{}).get(k) for k in ("health_at","open_incident","delay_max")})
     summary("PREOPEN",dict(records=[x for x in sched.get("journal",{}).get("receipts",[])
          if x.get("unit")=="porota-preopen-rc6.service" and x.get("at","")>="2026-12-16T03:00"]))

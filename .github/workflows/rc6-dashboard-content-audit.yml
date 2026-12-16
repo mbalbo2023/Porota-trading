@@ -1,4 +1,4 @@
-name: RC6 · Reproduce generic FI veto and verify exact gate attribution offline READ_ONLY
+name: RC6 · Reconcile three Scalping receipts and two missing observations READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -20,59 +20,62 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 294c1a0028baa86965fb97e31a8a9d965bf492a6
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          python-version: '3.11'
-      - name: Verify proposed blobs against exact base and final tree
+          ref: 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(git rev-parse HEAD)" = 294c1a0028baa86965fb97e31a8a9d965bf492a6
-          test "$(git rev-parse 'HEAD^{tree}')" = aa668c41d8b0b03d4caa6c561294658e06668dc7
-          gh api repos/mbalbo2023/Porota-trading/git/blobs/7a5e605abb23b6c615b4729c7d25e56e4a8de212 --jq .content | base64 --decode > tests/test_rc6_305_verification_detail.py
-          gh api repos/mbalbo2023/Porota-trading/git/blobs/11d0278ade123cb109972c0f14489e0994bf9435 --jq .content | base64 --decode > "$RUNNER_TEMP/proposed.py"
-          test "$(git hash-object tests/test_rc6_305_verification_detail.py)" = 7a5e605abb23b6c615b4729c7d25e56e4a8de212
-          test "$(git hash-object "$RUNNER_TEMP/proposed.py")" = 11d0278ade123cb109972c0f14489e0994bf9435
-      - name: Test the archived code and run the same fixture on the proposed tree
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-17) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          test "$(git -C installed-code rev-parse HEAD)" = 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
+          gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
-          python3 -m pip install --disable-pip-version-check -q -r requirements.lock.txt
+          umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          set +e
-          python3 -B -m pytest -o addopts= -q -p no:cacheprovider --tb=short tests/test_rc6_305_verification_detail.py -k test_verified_hold_persists_cause_in_gate_and_evidence > "$RUNNER_TEMP/previous" 2>&1
-          code=$?
-          set -e
-          if [[ "$code" != 1 ]] || ! grep -q "3 failed" "$RUNNER_TEMP/previous" || ! grep -q "KeyError: 'specialized_verification'" "$RUNNER_TEMP/previous"; then
-            tail -40 "$RUNNER_TEMP/previous"
-            exit 1
-          fi
-          echo "REPRODUCED=3"
-          cp "$RUNNER_TEMP/proposed.py" be_paper_engine.py
-          git add -- be_paper_engine.py tests/test_rc6_305_verification_detail.py
-          test "$(git write-tree)" = 9b0433647c015bd17494882cf32049872627d1f0
-          git diff --cached --check
-          python3 -B -m pytest -o addopts= -q -p no:cacheprovider --tb=short --strict-markers --junitxml="$RUNNER_TEMP/out.xml" \
-            tests/test_rc6_305_verification_detail.py tests/test_rc6_305_worker_lock.py tests/test_rc6_299_service_receipts.py tests/test_rc6_302_debt_capacity.py tests/test_rc6_native_fixed_income_paper_model.py
-          python3 -B - <<'PY'
-          import json,os,xml.etree.ElementTree as ET
-          from pathlib import Path
-          root=Path(os.environ["RUNNER_TEMP"])
-          cases=list(ET.parse(root/"out.xml").iter("testcase"))
-          specific=[v for v in cases if "305_verification_detail" in v.get("classname","")]
-          assert all(not len(c) for c in cases) and len(specific)==18
-          receipt=dict(failed_before=3,passed=len(cases),specific=len(specific),tree="9b0433647c015bd17494882cf32049872627d1f0",
-                       sha="b1bec04e0d86cee9635c2e4869aba41ab20e121c",host_access=False,real_orders_sent=0)
-          (root/"evidence"/"regression.json").write_text(json.dumps(receipt,sort_keys=True))
-          print("REGRESSION_VERIFIED",json.dumps(receipt,sort_keys=True))
-          PY
-      - name: Preserve regression receipt
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/post_release_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}
