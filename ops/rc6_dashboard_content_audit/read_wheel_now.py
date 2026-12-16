@@ -860,20 +860,37 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         def fee(key,at):
             return paper_cost_contract(key[1],key[3],at,symbol=key[0],market=key[2],settlement=key[4],market_data_channel="IOL_REST")
         session=PaperSessionPolicy()
-        @lru_cache(None)
-        def snapshots(key):
-            a,b,m,c,s=key
-            rows=db.execute("""SELECT id,observed_at FROM market_snapshots INDEXED BY idx_snapshot_identity
-        WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=? AND source='PRODUCTION_PAPER'
-        AND julianday(observed_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id DESC LIMIT 4097""",
-              (a,b,s,c,m,start.isoformat(),now.isoformat())).fetchall()
-            points=sorted((dt(x[1]),x[0]) for x in rows)
-            return [p[0] for p in points],points
+        # A single time range across all keys beats repeated reverse scans of
+        # their entire histories. Filter exact datetimes after SQLite's ms index.
+        def near_marks(db, cases, age, now, horizon):
+            due=[dt(t)+horizon for _,_,t,_ in cases if dt(t)+horizon<=now]
+            if not due:return {},0,False
+            lo=min(due)-timedelta(seconds=age);hi=max(due)
+            args=((lo-timedelta(milliseconds=1)).isoformat(),(hi+timedelta(milliseconds=1)).isoformat())
+            rows=db.execute("""SELECT id,symbol,asset_class,market,currency,settlement,observed_at
+                  FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
+                  WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?)
+                  AND source='PRODUCTION_PAPER' AND asset_class IN ('BONOS','LETRAS','OBLIGACIONES')
+                  ORDER BY julianday(observed_at),id LIMIT 20001""",args).fetchall()
+            if len(rows)>20000:return {},len(rows),True
+            grouped=defaultdict(list)
+            keys={tuple(v[-1]) for v in cases}
+            for rid,sym,fam,mkt,ccy,term,clock in rows:
+                key=(sym,fam,mkt,ccy,term)
+                if key in keys and lo<=dt(clock)<=hi:grouped[key].append((dt(clock),rid))
+            result={}
+            for key,rows1 in grouped.items():
+                points=sorted(rows1)
+                result[key]=([p[0] for p in points],points)
+            return result,len(rows),False
+        tstart=time.monotonic()
+        window,nbook,excess=near_marks(db,cases[:250],age,now,HORIZON)
+        result.update(book_rows=nbook,book_limit=excess,book_ms=round(1000*(time.monotonic()-tstart),2))
         def mark(at,review,spec,qty,debit,pin):
             if review>=session.bounds(at)[1]-timedelta(minutes=session.exit_minutes):return dict(status="SESSION_CUTOFF")
             if review>now:return dict(status="PENDING")
-            times,points=snapshots(spec.key)
-            if len(times)>4096:return dict(status="ROW_BUDGET")
+            times,points=window.get(spec.key,([],[]))
+            if excess:return dict(status="ROW_BUDGET")
             i=bisect_right(times,review)-1
             if i<0 or review-times[i]>timedelta(seconds=age):return dict(status="NO_RECENT_RECEIPT")
             if i and times[i-1]==times[i]:return dict(status="SIMULTANEOUS_RECEIPTS")
@@ -1013,7 +1030,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:item["mark"]=mark(at,review,spec,qty,debit,fee_pin)
             except errors as exc:item["mark"]=dict(status="BOOK_UNVERIFIED",error=type(exc).__name__)
         used=len(json.dumps(result,allow_nan=False))
-        for did,k,t,key in cases[:250]:
+        for did,k,t,key in sorted(cases[:250], key=lambda z:z[0]):
             if time.monotonic()>deadline-.35:
                 result["truncated"]=True
                 break
@@ -1289,6 +1306,42 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         raise ValueError("FUTURES_REPLAY_LIMIT")
     deadline=time.monotonic()+10
     observe("futures_replay",futures_replay)
+    def insert_window():
+        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
+        out=dict(ddl=[],books=[],events=[],mode=db.execute("PRAGMA journal_mode").fetchone()[0].upper(),
+            page=db.execute("PRAGMA page_size").fetchone()[0],sizes=[],entry_authority=False)
+        for p in (path,Path(str(path)+"-wal")):
+            out["sizes"].append(p.stat().st_size if p.is_file() and not p.is_symlink() else None)
+        windows=[("2026-12-16T13:52:03+00:00","2026-12-16T13:52:37+00:00"),
+                 ("2026-12-16T14:12:01+00:00","2026-12-16T14:12:29+00:00")]
+        out["equity"]=[]
+        sample=list(db.execute("SELECT id,measured_at,currency FROM paper_equity_by_currency ORDER BY id DESC LIMIT 4097"))
+        out["earliest_equity"]=stamp(sample[-1][1]) if sample else None
+        for number,at,ccy in sample:
+            if at and any(datetime.fromisoformat(t0)<=datetime.fromisoformat(at)<=datetime.fromisoformat(t1) for t0,t1 in windows):
+                out["equity"].append([number,stamp(at),code(ccy)])
+        assert len(out["equity"])<=128
+        out["risk"]=[[stamp(t),code(st)] for t,st in db.execute("""SELECT evaluated_at,state
+                    FROM paper_daily_risk WHERE day='2026-12-16' AND currency='ARS'""")]
+        out["marks"]=[[v['id'],v['at'],v['side']] for v in report["decisions_today"]["fills"]
+                    if any(datetime.fromisoformat(t0)<=datetime.fromisoformat(v["at"])<=datetime.fromisoformat(t1) for t0,t1 in windows)]
+        for ty,name,table,sql in db.execute("""SELECT type,name,tbl_name,sql FROM sqlite_schema
+             WHERE tbl_name IN ('market_snapshots','paper_events') AND type IN ('trigger','index') ORDER BY name LIMIT 65"""):
+            out["ddl"].append([code(ty),code(name),code(table),hashlib.sha256((sql or '').encode()).hexdigest()])
+        assert len(out["ddl"])<65
+        spans=[(400795,400807,745580,745610),(401899,401919,746530,746560)]
+        for a,b,c,d in spans:
+            for rid,sym,fam,at,src,why,sz in db.execute("""SELECT id,symbol,asset_class,observed_at,metadata_source,
+                    opening_block_reason,length(CAST(iol_native_rest_book AS BLOB)) FROM market_snapshots
+                    WHERE id BETWEEN ? AND ? AND source='PRODUCTION_PAPER' ORDER BY id""",(a,b)):
+                out["books"].append([rid,code(sym),code(fam),stamp(at),safe(src),safe(why) if why else None,sz])
+            for i,kind,t in db.execute("""SELECT id,event_type,event_at FROM paper_events WHERE id BETWEEN ? AND ?
+                    AND source='PRODUCTION_PAPER' ORDER BY id""",(c,d)):
+                out["events"].append([i,code(kind),stamp(t)])
+        assert db.total_changes==0
+        return out
+    deadline=time.monotonic()+2
+    observe("insert_window",insert_window)
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1349,6 +1402,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 mapping=codeonly(sector.get("sector")),source=codeonly(sector.get("source")),
                 exit=pulse(d.get("exit_admission")),frozen_exit=pulse(v.get("exit_admission")),
                 signal=pulse(d.get("signal_exit_admission")))
+            if val.get("reason","")=="EXIT_READER_UNAVAILABLE" or ident in (148174,148349):
+                fr=db.execute("SELECT prepared_before_commit_at FROM paper_causal_decision_freezes WHERE decision_key=?",(row['decision_key'],)).fetchone()
+                lv=d.get("performance_lineage") or {}
+                val["clock"]=dict(before_commit=stamp(fr[0]) if fr else None,scalping=row["decision_key"].startswith("SCALPING:"),
+                   style=codeonly(d.get("execution_style")),
+                   checks={k:d.get(k) is not None for k in ("concurrent_risk_before","concurrent_risk_preview","concurrent_risk_locked","candidate_stop_risk")},
+                   timing={k:stamp(lv[k]) for k in ("decision_at","intent_at","entry_fill_committed_at") if lv.get(k)})
         for intent in sorted(byid,key=lambda x:x['id'])[:320]:
             if time.monotonic()>deadline-.30:out["truncated"]=True;break
             ident=intent['id']
@@ -1472,6 +1532,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     def incidents():
         from rc6_operational_alerts import _CAUSES, IOL_AUTH, IOL_MARKET
         labels=defaultdict(set)
+        labels["Sesión o conexión sin verificar."].add("IOL_AUTH_OR_LINK_UNVERIFIED")
+        labels["El ciclo no obtuvo cotizaciones útiles."].add("IOL_NO_USEFUL_QUOTES")
         for code,text in _CAUSES.items():
             labels[text].add(code.removesuffix("_HOLD"))
         rows=db.execute("""SELECT kind,event_key,created_at,state,sent_at,
@@ -1989,6 +2051,7 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
+    if "insert_window" not in report:missing.append("insert_window")
     if "gates_cut" not in report:missing.append("gates_cut")
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")

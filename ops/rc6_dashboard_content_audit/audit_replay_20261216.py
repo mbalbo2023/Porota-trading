@@ -89,7 +89,7 @@ def report(r):
         comparison=dict(issues),groups=[[list(k),v] for k,v in groups.items()]))
     emit("SALES",b["sales"][:30])
     x=r["fi_proof"]
-    emit("PART",dict(seen=x['fi_seen'],coverage=x['coverage'],truncated=x['truncated'],after=x.get('after'),next=x.get('next_after')))
+    emit("PART",dict(book_rows=x.get("book_rows"),book_limit=x.get("book_limit"),book_ms=x.get("book_ms"),seen=x['fi_seen'],coverage=x['coverage'],truncated=x['truncated'],after=x.get('after'),next=x.get('next_after')))
     for z in x['rows']:
         if z['stage']!='VERIFIED':emit("GAP",[z["id"],z['stage'],z.get("error")]);continue
         a=z.get('actual') or {}
@@ -102,6 +102,23 @@ def report(r):
     emit('LATENCY',{k:lat.get(k)for k in ('bounded','issues','history_truncated','indexed_events','origin')})
     emit('TURNS',[[x['cut'],x['slots'],x.get('reason')] for x in r.get('capacity_history',{}).get('cuts',[])])
     emit('PROGRESS',r['performance_progress'].get('polls'))
+    if 'insert_window' in r:emit("INSERT",r['insert_window'])
+    important={"BONOS","LETRAS","OBLIGACIONES"}
+    counts=Counter();last={}
+    for z in d["intents"]:
+        if z["action"]=="BUY" and len(z["key"])==6:
+            counts[(z["key"][2],z.get("veto") or z.get("gate"))]+=1
+            if z["key"][2] not in important or z.get("gate")=="OPENED_SIMULATED":last[z["id"]]=z
+    emit("NEW_ORDERS",list(last.values())[-25:])
+    emit("GATE_COUNTS",[[k,n]for k,n in counts.items()])
+    emit("SERVICE",r.get("worker_evidence",{}).get("candles"))
+    emit("PUBLISH",{k:v for k,v in r['performance_progress'].get("rows",{}).items() if k in ('universe_cycle_metrics','decision_evidence_snapshots','paper_fills')})
+    identities=Counter()
+    for e in d["holds"]:
+        if len(e["key"])==6:
+            for reason,hits in e["why"].items():
+                identities[(e["key"][2],reason)]+=hits
+    emit("WHY",[[list(k),v] for k,v in identities.most_common(80)])
 
 
 if __name__=="__main__":
