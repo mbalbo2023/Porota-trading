@@ -124,7 +124,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         start="2026-12-15T03:00:00+00:00"; end="2026-12-16T03:00:00+00:00"
         units=("ARS","USD","USD_MEP","USD_CCL")
-        wire=Counter();distinct=defaultdict(set);lanes=Counter();causes=Counter();contracts=defaultdict(set);unique=defaultdict(set)
+        failed_ids=defaultdict(set);wire=Counter();distinct=defaultdict(set);lanes=Counter();causes=Counter();contracts=defaultdict(set);unique=defaultdict(set)
         first=last=None; n=0
         for i,dt,body in db.execute("""SELECT id,started_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
              FROM universe_cycle_metrics WHERE id>0 ORDER BY id DESC LIMIT 120"""):
@@ -136,6 +136,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 if (not isinstance(key,list) or len(key)!=5 or not all(isinstance(x,str) for x in key)
                         or key[3] not in units or key[2] not in ("BYMA","A3")):return
                 name=scope+"."+key[3]
+                if scope=="cycle_paper_family_scan" and tag=="IOL_ASSET_DOLLAR_VENUE_UNVERIFIED" and key[3] in ("USD_MEP","USD_CCL"):
+                    failed_ids[key[3]].add(tuple(map(safe,key)))
                 lanes[name]+=1
                 unique[name].add(tuple(key))
                 contracts[name+"."+safe(key[1])].add(tuple(key))
@@ -176,7 +178,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             catalog[safe(family)+"."+safe(ccy)+"."+safe(flag)]+=total
         assert len(catalog)<=180
         return dict(cycles=n,first=first,last=last,appearances=dict(lanes.most_common(140)),identities={k:len(v)for k,v in unique.items()},
-                non_ars_by_family={k:len(v) for k,v in contracts.items() if ".ARS." not in k},top=causes.most_common(60),catalog=catalog,entry_authority=False,link_reasons=wire,distinct_payloads={k:len(v) for k,v in distinct.items()})
+                non_ars_by_family={k:len(v) for k,v in contracts.items() if ".ARS." not in k},top=causes.most_common(60),catalog=catalog,entry_authority=False,link_reasons=wire,failed_ids={k:sorted(v)[:64] for k,v in failed_ids.items()},distinct_payloads={k:len(v) for k,v in distinct.items()})
     deadline=time.monotonic()+5
     observe("dollar_funnel",dollar_funnel)
 

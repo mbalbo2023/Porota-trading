@@ -1,4 +1,4 @@
-name: RC6 · Distinguish missing and contradictory dollar venue links READ_ONLY
+name: RC6 · Identify retained venue rejections for complementary reference comparison READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
