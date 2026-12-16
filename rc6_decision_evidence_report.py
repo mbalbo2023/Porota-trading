@@ -21,7 +21,7 @@ from rc6_counterfactual_close import materialize, source_reader, _error as learn
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
-                                          postclose_eod_receipt,
+                                          observe_close_source, postclose_eod_receipt, same_close_source,
                                           verified_current_source)
 from rc6_postclose_review import paper_safety_findings, verified_snapshot_paper_safety
 
@@ -231,6 +231,20 @@ def write_counterfactual(payload: dict[str, Any], *, root: Path | str | None = N
     return target
 
 
+def _close_scalping(*, materialize, reserve, **source):
+    """Bound postclose publication separately and resume a durable cursor once."""
+    try:
+        return materialize(**source, budget_seconds=45, publication_reserve_seconds=reserve)
+    except ValueError as exc:
+        if str(exc) != "SCALPING_RETROSPECTIVE_TIME_BUDGET":
+            raise
+    # A completed census may still need the report or atomic compaction.
+    # Keep the original cutoff. The writer rechecks the dataset, roster and
+    # PAPER guard. A second failure is reported and still stops the job.
+    receipt = materialize(**source, budget_seconds=20, publication_reserve_seconds=reserve)
+    return {**receipt, "resumed_after_timeout": True}
+
+
 def publish(**kwargs) -> dict[str, Any]:
     root = kwargs.pop("root", None)
     postclose = bool(kwargs.pop("postclose", False))
@@ -259,8 +273,10 @@ def publish(**kwargs) -> dict[str, Any]:
         }
     if postclose:
         at = source_at or datetime.now(timezone.utc)
-        source = postclose_eod_receipt(at, db_path=kwargs.get("db_path"))
-        # A newly arrived PPI receipt cannot retroactively certify an earlier
+        at, source = observe_close_source(
+            at, lambda cut: postclose_eod_receipt(cut, db_path=kwargs.get("db_path")),
+            None if source_at is not None else lambda: datetime.now(timezone.utc))
+        # A newly arrived receipt cannot retroactively certify an earlier
         # provisional snapshot: all three reports must agree on the session.
         snapshot_ready = False
         snapshot_paper_red = False
@@ -278,9 +294,7 @@ def publish(**kwargs) -> dict[str, Any]:
                 snapshot.get("status") == "VERIFIED" and
                 verified_snapshot_paper_safety(snapshot) and
                 isinstance(snapshot.get("postclose_eod_source"), dict) and
-                snapshot["postclose_eod_source"].get("paper_dataset_id") == source.get("paper_dataset_id") and
-                snapshot["postclose_eod_source"].get("source_detail_sha256") == source.get("source_detail_sha256") and
-                snapshot["postclose_eod_source"].get("source_success_at") == source.get("source_success_at") and
+                same_close_source(snapshot["postclose_eod_source"], source) and
                 seen.tzinfo is not None and seen.utcoffset() is not None and
                 seen.astimezone(ART).date() == at.astimezone(ART).date() and
                 seen <= at and
@@ -322,13 +336,16 @@ def publish(**kwargs) -> dict[str, Any]:
                 payload[key] = {"state": "BLOCKED", "reason": "POSTCLOSE_SNAPSHOT_PAPER_RED"}
         else:
             from rc6_paper_retrospective import materialize as paper_retrospective
-            from rc6_scalping_retrospective import materialize_until_complete as scalping_retrospective
-            for key, producer, options in (("paper_retrospective", paper_retrospective, {}),
-                                           ("scalping", scalping_retrospective, {"budget_seconds": 45})):
+            from rc6_scalping_retrospective import MAX_PUBLICATION_RESERVE, materialize_until_complete
+            for key, producer, options in (
+                    ("paper_retrospective", paper_retrospective, {}),
+                    ("scalping", _close_scalping, {"materialize": materialize_until_complete,
+                                                    "reserve": MAX_PUBLICATION_RESERVE})):
                 try:
                     published = producer(at=at, db_path=kwargs.get("db_path"), root=root, **options)
                     summary = {name: published[name] for name in
-                               ("state", "path", "sha256", "bytes", "reason", "counts", "coverage", "issues")
+                               ("state", "path", "sha256", "bytes", "reason", "counts", "coverage", "issues",
+                                "resumed_after_timeout")
                                if name in published}
                     if len(json.dumps(summary, allow_nan=False).encode()) > LEARNING_RECEIPT_MAX_BYTES:
                         raise ValueError("POSTCLOSE_LEARNING_RECEIPT_BYTE_BUDGET")

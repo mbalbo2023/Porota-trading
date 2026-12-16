@@ -439,7 +439,28 @@ def read_release_revalidation(output, code):
     return summary
 
 
-def publish_validation(manager, current, root, identity):
+def recover_failed_close(expected, *, root=Path("/opt/porota-trading"), identity=None):
+    """Explicit controller repair. Never invoked by a timer or by installation."""
+    identity = identity or Identity.current()
+    require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected), "SCHEDULER_UNIT_SCOPE")
+    with scheduler_lock(identity), user_lock(identity.state / "postclose-recovery.lock"):
+        manager, current, _ = verified_host(root, identity)
+        before = database_snapshot(root / DB_RELATIVE)
+        require(before == current.get("database") and current.get("market_provider") == "IOL_REST"
+                and (current.get("health") or {}).get("orders_guard") == "BLOCKED",
+                "PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED")
+        role, commands = DOCKER_JOBS[POSTCLOSE]
+        archive = ("python", "-B", "-m", "rc6_postclose_recovery", "--archive-failed", expected)
+        execute_commands(manager, current, role, (archive, *commands), timeout=150)
+        require(database_snapshot(root / DB_RELATIVE) == before, "PAPER_RELEASE_DATABASE_IDENTITY_CHANGED")
+        result = publish_validation(manager, current, root, identity, recovery=expected)
+        require(result.get("result") in {"PUBLISHED", "UNCHANGED"} and result.get("records") == 12,
+                "VALIDATION_PUBLICATION_UNVERIFIED")
+        return {"state": result["result"], "session_date": result["session_date"], "records": result["records"],
+                "failed_sha256": expected, "source_sha": current["source_sha"], "on_time": False}
+
+
+def publish_validation(manager, current, root, identity, *, recovery=None):
     """Pass the already verified rootless identity to the fixed container command."""
     health = current.get("health") or {}
     controller = current.get("controller") or {}
@@ -457,8 +478,9 @@ def publish_validation(manager, current, root, identity):
         "docker_free_bytes": disk_usage(identity.store).free,
     }
     cid = current["roles"]["dashboard"]
+    extra = ("--recover-failed-close", recovery) if recovery is not None else ()
     raw = manager.docker.call("container", "exec", cid, "python", "-B", "/app/rc6_validation_publish.py",
-                              "--runtime-proof", json.dumps(proof, separators=(",", ":")), timeout=60)
+                              "--runtime-proof", json.dumps(proof, separators=(",", ":")), *extra, timeout=60)
     receipt = json.loads(raw)
     state = receipt.get("state")
     require(state in {"PUBLISHED", "UNCHANGED", "NOT_DUE"}, "VALIDATION_PUBLICATION_UNVERIFIED")

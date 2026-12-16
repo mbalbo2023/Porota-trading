@@ -1017,6 +1017,12 @@ def read_receipt(database, at):
             or payload.get("coverage_state") != complete):
         raise ValueError("IOL_EOD_COVERAGE_UNVERIFIED")
     return {key: value for key, value in payload.items() if key not in {"entries", "targets", "catalog_progress", "catalog_cursor"}} | {
+        # Compute only after all native captures, identities, counts, clocks and
+        # the wire digest passed. Extra catalog pages have a separate lifecycle.
+        "required_native_sha256": digest({
+            "session": payload["session"], "dataset": dataset, "source": payload["source_sha"],
+            "required": {k: [v, entries.get(k)] for k, v in required_scope(targets).items()},
+        }),
         "source_success_at": max(clocks).isoformat() if clocks else None,
         "reference_coverage_state": _reference_coverage(
             reference_verified, len(targets)-required, payload.get("catalog_extension"))}
