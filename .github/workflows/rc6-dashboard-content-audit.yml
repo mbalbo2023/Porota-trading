@@ -1,4 +1,4 @@
-name: RC6 · Measure idle capture recovery and catalog coverage after 302 READ_ONLY
+name: RC6 · Reconcile sale clocks by family, local ETF selection and native terms READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

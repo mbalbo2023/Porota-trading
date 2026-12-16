@@ -1107,25 +1107,103 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(through=cut.isoformat(),recent=vals,current_limit=rep["safe_limit"],status=safe(rep["status"]),causes=[safe(v)for v in rep["reason_codes"]])
     observe("latest",latest)
     db.rollback()
-    def read_catalog_once():
-        from rc6_iol_eod_catalog import _Reader,_read_inventory,READ_SECONDS,WALL_SECONDS
-        start=time.monotonic()
+    def exits_by_family():
+        from rc6_spot_carry import _next_day
+        rows=db.execute("""SELECT p.paper_id,p.asset_class,p.currency,p.status,p.opened_at,p.closed_at,
+           p.close_reason,p.gross_pnl,p.net_pnl,p.entry_cost,p.exit_cost,p.quantity,
+           json_extract(p.features_json,'$.execution_style') AS style,
+           json_extract(p.features_json,'$.fixed_income_exit_plan.mode') AS fi_mode,
+           json_extract(p.features_json,'$.exit_policy.max_hold_minutes') AS hold,
+           json_extract(p.features_json,'$.exit_policy.end_of_day') AS eod
+           FROM paper_positions p WHERE p.source='PRODUCTION_PAPER' LIMIT 1025""").fetchall()
+        assert len(rows)<1025
+        fills=defaultdict(list)
+        for pid,side,t,n in db.execute("SELECT paper_id,side,filled_at,quantity FROM paper_fills WHERE source='PRODUCTION_PAPER' ORDER BY id LIMIT 4097"):
+            fills[pid].append((side,t,Decimal(n)))
+        assert sum(map(len,fills.values()))<4097
+        stats={}
+        for row in rows:
+            label='.'.join(safe(x) or 'UNKNOWN' for x in (row['asset_class'],row['currency'],row['style'] or row['fi_mode'] or 'OTHER',row['close_reason'] or row['status']))
+            obj=stats.setdefault(label,dict(n=0,negative=0,net='0',matched=0,same_session_date=0,next_business=0,clocks={}))
+            obj['n']+=1
+            plan=str(row['hold'])+'m.'+str(row['eod'])
+            if not re.fullmatch(r'(None|[0-9.]{1,12})m\.(None|1|0)',plan):plan='UNKNOWN'
+            obj['clocks'][plan]=obj['clocks'].get(plan,0)+1
+            if row['status']!='CLOSED':continue
+            seq=fills[row['paper_id']]
+            b=sum((n for side,t,n in seq if side=='BUY_SIMULATED'),Decimal(0))
+            a=sum((n for side,t,n in seq if side=='SELL_SIMULATED'),Decimal(0))
+            if (not seq or seq[-1][1]!=row['closed_at'] or b<=0 or b!=a or row['net_pnl'] is None
+                or Decimal(row['gross_pnl'])-Decimal(row['entry_cost'])-Decimal(row['exit_cost'])!=Decimal(row['net_pnl'])):continue
+            obj['matched']+=1
+            opened=datetime.fromisoformat(row['opened_at']).astimezone(TZ).date()
+            closed=datetime.fromisoformat(row['closed_at']).astimezone(TZ).date()
+            obj['negative']+=int(Decimal(row['net_pnl'])<0)
+            obj['net']=str(Decimal(obj['net'])+Decimal(row['net_pnl']))
+            obj['same_session_date']+=int(opened==closed)
+            obj['next_business']+=int(_next_day(opened)==closed)
+        repos=[[safe(k),d,n] for k,d,n in db.execute("SELECT status,interest_days,count(*) FROM paper_cauciones GROUP BY 1,2 LIMIT 32")]
+        return dict(by_case=stats,repos=repos,total=len(rows))
+    deadline=time.monotonic()+2
+    observe("exits_by_family",exits_by_family)
+    def merv():
+        from bu_instrument_catalog import iol_spot_catalog,quote_terms
+        from rc6_performance.costs import local_etf_reference_keys
+        from rc6_iol_reference_inventory import visible
+        from rc6_iol_eod_catalog import _Reader
+        import es_policy_context_rc6 as sector
+        root=Path(os.environ.get("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
+        references=local_etf_reference_keys(now)
+        records=visible(db,root,now,references)
         reader=_Reader(path)
-        reasons=Counter()
-        identities=Counter()
-        result=dict(read_limit_s=READ_SECONDS,wall_limit_s=WALL_SECONDS)
-        try:
-            scan,refs=_read_inventory(reader,datetime.now(timezone.utc),False,reasons,identities)
-            result.update(scan=len(scan),references=len(refs))
-            reader.check()
-            result["result"]="COMPLETED"
-        except sqlite3.OperationalError as error:
-            result["result"]="INCOMPLETE"
-            result["reason"]=safe(str(error)) if str(error) in ("EOD_INVENTORY_WALL_LIMIT","EOD_INVENTORY_READ_LIMIT") else safe(getattr(error,"sqlite_errorname",None))
-        result["wall_ms"]=round((time.monotonic()-start)*1000,1)
-        result["read_ms"]=round((READ_SECONDS-reader.remaining)*1000,1)
-        return result
-    observe("read_catalog_once",read_catalog_once)
+        sectors=sector._explicit_sector_map(db,symbols=['MERV'],at=now)
+        etf=[]
+        for key in references:
+            symbol,family,market,ccy,term=key
+            proof=records.get(key,{})
+            lane=iol_spot_catalog(reader,now=now,identity=key,include_contracts=True)
+            cfg=quote_terms(lane.get(key),now=now,iol_live_settlement=True)
+            _,why=sector._resolve(sectors,dict(symbol=symbol,family=family,market=market,currency=ccy,settlement=term))
+            etf.append(dict(term=safe(term),in_scope=key in lane,sector=safe(why),buy_model=safe(cfg.get("opening_block_reason")) or "PRESENT",
+                inventory=safe(proof.get("state")),inventory_reason=safe(proof.get("reason")),at=stamp(proof.get("checked_at"))))
+        cat=[[safe(x)for x in rr]for rr in db.execute("""SELECT instrument_type,market,currency,settlement,status,settlement_source,capability FROM financial_instrument_catalog WHERE ticker='MERV' LIMIT 32""")]
+        receipts=[[safe(x)for x in rr[:4]]+[stamp(x)for x in rr[4:]] for rr in db.execute("""SELECT instrument_type,market,currency,settlement,asset_received_at,settlement_received_at,rejected_at FROM iol_catalog_receipts WHERE ticker='MERV' LIMIT 32""")]
+        books=Counter()
+        snapshot_at=None
+        for family,sc,dt,why in db.execute("SELECT asset_class,settlement,observed_at,opening_block_reason FROM market_snapshots INDEXED BY idx_snap_symbol WHERE symbol='MERV' AND source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT 10001"):
+            point=datetime.fromisoformat(dt)
+            if not snapshot_at:snapshot_at=stamp(dt)
+            if point.astimezone(TZ).date()==local.date():
+                books['.'.join([safe(family),safe(sc),safe(why) or 'NO_BLOCK'])]+=1
+        holds=Counter()
+        for field,extra in (("HOLD","idx_decision_hold_session"),("TRADE","idx_paper_retrospective_intents")):
+            clause="action='HOLD'" if field=="HOLD" else "action IN ('BUY','SELL')"
+            for key,ac,why in db.execute("""SELECT decision_key,action,reason FROM paper_decisions INDEXED BY """+extra+
+                " WHERE source='PRODUCTION_PAPER' AND "+clause+" AND julianday(decided_at)>=julianday(?) AND symbol='MERV' LIMIT 2049",("2026-12-15T03:00:00+00:00",)):
+                holds['.'.join([safe(key.split(':',6)[2]),safe(ac),safe(why) or 'MISSING'])]+=1
+        metrics=db.execute("""SELECT id,started_at,detail FROM universe_cycle_metrics
+             WHERE id>0 ORDER BY id DESC LIMIT 120""")
+        n=present=0
+        counts=Counter()
+        for i,start_at,data in metrics:
+            if datetime.fromisoformat(start_at).astimezone(TZ).date()!=local.date():continue
+            n+=1
+            if '"MERV"' not in data:continue
+            present+=1
+            def dive(x,scope):
+                if isinstance(x,list):
+                    for item in x:dive(item,scope)
+                elif isinstance(x,dict):
+                    if 'MERV' in x.values():
+                        detail=next((x.get(key) for key in ('reason','code','status','reason_code','state','hold_reason','exclusion_reason') if isinstance(x.get(key),str)),None)
+                        counts[scope+':'+(safe(detail) or 'NO_CODE')]+=1
+                    for name,value in x.items():
+                        if isinstance(value,(list,dict)):dive(value,scope+'.'+(name if re.fullmatch('[a-z_]{1,50}',name) else '_'))
+            dive(json.loads(data),'scanner')
+        assert sum(books.values())<10001
+        return dict(checked=etf,catalog=cat,receipts=receipts,books=books,latest=snapshot_at,decisions=holds,cycles=n,mentioned=present,fields=counts.most_common(20))
+    deadline=time.monotonic()+5
+    observe("merv",merv)
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
