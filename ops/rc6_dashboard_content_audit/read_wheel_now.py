@@ -525,6 +525,27 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return lots
     deadline=time.monotonic()+4
     observe("debt_lots",debt_lots)
+    def hold_census():
+        holds=defaultdict(Counter)
+        samples=defaultdict(set)
+        clocks=[];visits=0
+        for key,why,dt in db.execute("""SELECT decision_key,reason,decided_at FROM paper_decisions INDEXED BY idx_decision_hold_session
+           WHERE source='PRODUCTION_PAPER' AND action='HOLD'
+             AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday('2026-12-15T20:30:00+00:00') LIMIT 20001""",(start,)):
+            visits+=1
+            tag=key.split(":",6)
+            if len(tag)<6:holds["UNKNOWN"]["IDENTITY"]+=1;continue
+            family=safe(tag[2]); symbol=safe(tag[1])
+            lane=("SCALPING." if tag[0]=="SCALPING" else "")+family
+            samples[lane].add(symbol)
+            code=safe(why) or "MISSING"
+            holds[lane][code]+=1
+            if family=="LETRAS" and len(clocks)<20:
+                clocks.append([symbol,stamp(dt),code])
+        assert visits<=20000
+        return dict(visited=visits,letras=clocks,holds={k:dict(rows=sum(v.values()),symbols=len(samples[k]),reasons=v.most_common(20)) for k,v in holds.items()})
+    deadline=time.monotonic()+6
+    observe("hold_census",hold_census)
     def letras():
         holds=Counter()
         for k,r in db.execute("""SELECT decision_key,reason FROM paper_decisions INDEXED BY idx_decision_hold_session
@@ -1093,7 +1114,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("hold_census","letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

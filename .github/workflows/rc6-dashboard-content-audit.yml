@@ -1,4 +1,4 @@
-name: RC6 · Fuente nominal DNC5O, principal por FCI y publicación NAV 301 READ_ONLY
+name: RC6 · Relojes de señal por familia y control independiente del canal NAV 301 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
