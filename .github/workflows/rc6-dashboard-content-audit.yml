@@ -1,4 +1,4 @@
-name: RC6 · Compare DB 280 with live desktop, tablet dialogs and review states READ_ONLY
+name: RC6 · Reuse reconciled decision keys for MERV and verify dollar link receipts READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -20,7 +20,7 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 11
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -40,17 +40,25 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
           gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17015036359/zip > "$RUNNER_TEMP/observed.zip"
-          echo "27c8f3dd6838d218e246bb70f5c960c2739f8f2e49b31f1d6053c61c313ad9cf  $RUNNER_TEMP/observed.zip" | sha256sum --check -
-          unzip -p "$RUNNER_TEMP/observed.zip" inspect.json > "$RUNNER_TEMP/observed.json"
-          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = 19215c94ff2f6f665c245602fc2fcf6f58b8357c
-      - name: Check the report boundaries and rendering outside the host
+      - name: Check probe syntax and embedded Python before the read
         run: |
-          python3 -m venv "$RUNNER_TEMP/treasury"
-          "$RUNNER_TEMP/treasury/bin/pip" install --disable-pip-version-check playwright==1.55.0
-          command -v google-chrome >/dev/null
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/treasury/bin/python" -B ops/rc6_dashboard_content_audit/vista_guard_20261216.py
-      - name: Read the attested UI through the release proxy using GET only
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Check evidence projection and separate exact ETF terms
+        run: python3 -B ops/rc6_dashboard_content_audit/gates_guard_20261216.py
+      - name: Test exact snapshot boundaries, source index and quote ordering
+        run: python3 -B ops/rc6_dashboard_content_audit/near_marks_guard_20261216.py
+      - name: Verify MERV reconciliation and dollar venue bindings
+        run: python3 -B ops/rc6_dashboard_content_audit/venue_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -60,7 +68,17 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/treasury/bin/python" -B ops/rc6_dashboard_content_audit/vista_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/observed.json" "$RUNNER_TEMP/evidence/panel.json"
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/audit_replay_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json" CURRENT
       - name: Preserve sanitized observations by session
         if: success() || failure()
         uses: actions/upload-artifact@v4

@@ -125,7 +125,7 @@ def export(q,origin,detail=False):
         cols=q['pattern_order'].split()
         rows=[[v['engine'],v['id'],v['start'],v['end'],v['digest'],v['complete'],i,*k,*[p[c] for c in cols]]
               for (eng,k),events in groups.items() for v,i,p in events]
-        write(Path('eventos_'+DAY+'_'+label+'.csv'),['plan','id','start','end','digest','complete','ordinal',*KEY,*cols],rows)
+        write(Path('eventos_'+DAY+'_'+label+'.csv'),['component','id','start','end','digest','complete','ordinal',*KEY,*cols],rows)
         write(Path('nativos_'+DAY+'_'+label+'.csv'),[*KEY,'id','at','action','score','points','reason'],
               [[*k,*item] for k,sub in native.items() for item in sub])
     cycle_columns='engine id start end n complete trigger reason digest'.split()
