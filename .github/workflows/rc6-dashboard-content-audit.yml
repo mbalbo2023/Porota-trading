@@ -1,4 +1,4 @@
-name: RC6 · Verify 251 venue identity and knowledge clock OFFLINE SHADOW
+name: RC6 · Reconcile day change without a fabricated risk baseline READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  replay:
+  authenticated-content:
     if: >-
       github.repository == 'mbalbo2023/Porota-trading' &&
       github.ref == 'refs/heads/audit/rc6-287-continuity-20261214' &&
@@ -30,18 +30,48 @@ jobs:
           ref: ef02acfae219aefa06a0ec576c1bd0d0764a068d
           path: installed-code
           persist-credentials: false
-      - name: Bind the audited tree and #251 source artifact
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-0[0-7]) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ef02acfae219aefa06a0ec576c1bd0d0764a068d
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 83606834e13aac65d8f88ea2bca8bd2a6d674368
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/runs/49706088030/artifacts --jq '.artifacts[] | select(.id==16957376331) | .workflow_run.head_sha')" = 934af367392be72ea5554e87248da432364f7564
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/16957376331/zip > "$RUNNER_TEMP/check251.zip"
-      - name: Compare native validation with reciprocal connector metadata, no retroactive approvals
+          gh run download 49702472469 --name porota-runtime-49702472469-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+      - name: Check liabilities and distinguish previous and new risk baselines
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
-          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
-          python3 -B ops/rc6_dashboard_content_audit/venue_replay_20261216.py "$RUNNER_TEMP/check251.zip" | tee "$RUNNER_TEMP/result.json"
-          sha256sum "$RUNNER_TEMP/result.json"
-          cat "$RUNNER_TEMP/result.json" >> "$GITHUB_STEP_SUMMARY"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-wheel-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 30
+          if-no-files-found: error
