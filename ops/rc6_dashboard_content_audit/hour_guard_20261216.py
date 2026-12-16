@@ -28,18 +28,18 @@ def check():
     """)
     source,tree='b'*40,'c'*40
     identity=["TEST","ACCIONES","BYMA","ARS","A-24HS"]
-    db.execute("INSERT INTO universe_cycle_metrics VALUES (20939,'2026-12-16T13:59:53+00:00','2026-12-16T13:59:54.701021+00:00',NULL)")
-    db.execute("INSERT INTO intraday_scalping_iol_cycles(rowid,attempted_at,completed_at) VALUES (4585,'2026-12-16T13:59:46+00:00','2026-12-16T13:59:48.304757+00:00')")
-    for i,(hh,t,tag) in enumerate([("13:59:59","FULL_SELECTION",source),("14:00:00","FULL_SELECTION",source),
-                                  ("14:59:58","REST_CONFIRMATION",source),("14:59:59","FULL_SELECTION","a"*40),
-                                  ("15:00:00","REST_CONFIRMATION",source)]):
+    db.execute("INSERT INTO universe_cycle_metrics VALUES (21068,'2026-12-16T14:59:45.237458+00:00','2026-12-16T14:59:45.237458+00:00',NULL)")
+    db.execute("INSERT INTO intraday_scalping_iol_cycles(rowid,attempted_at,completed_at) VALUES (4697,'2026-12-16T14:59:21.482235+00:00','2026-12-16T14:59:21.482235+00:00')")
+    for i,(hh,t,tag) in enumerate([("14:59:59","FULL_SELECTION",source),("15:00:00","FULL_SELECTION",source),
+                                  ("15:59:58","REST_CONFIRMATION",source),("15:59:59","FULL_SELECTION","a"*40),
+                                  ("16:00:00","REST_CONFIRMATION",source)]):
         at="2026-12-16T"+hh+"+00:00"
         ref=dict(source_sha=tag,source_tree=tree)
         it=dict(identity=identity,request=["TEST","ACCIONES","A-24HS"],read_started=True,first_veto="VETO",fresh_pair=False)
         item=dict(identity=[*identity[:-1],"INMEDIATA"],result="EVALUATED")
         scanner={"paper_family_scan":dict(ref,complete=True,outcomes=[it])}
         scalper=dict(ref,incomplete=False,cycle_trigger=t,variant_results=[item])
-        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(20940+i,at,at,'log '+json.dumps(scanner)))
+        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(21069+i,at,at,'log '+json.dumps(scanner)))
         db.execute("INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,?)",(at,at,json.dumps(scalper)))
         db.execute("INSERT INTO scalping_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (i,at,*item["identity"],"HOLD","0.34",7,"LIMIT"))
@@ -49,7 +49,7 @@ def check():
     db.backup(read)
     read.execute("PRAGMA query_only=ON")
     read.execute("BEGIN")
-    now=datetime.fromisoformat("2026-12-16T15:01:00Z")
+    now=datetime.fromisoformat("2026-12-16T16:01:00Z")
     env=dict(globals(),db=read,now=now,local=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")))
     exec(compile(ast.Module(body=fs,type_ignores=[]),"census","exec"),env)
     argv=sys.argv
@@ -64,11 +64,23 @@ def check():
     assert [z[2] for z in out['turns']]==[0,0,1,1]
     assert {out['patterns'][z[3]][1] for z in out['turns'][2:]}=={"REST_CONFIRMATION","FULL_SELECTION"}
     assert read.total_changes==0
-    assert out["anchor"]==[20939,4585] and out["minimum_id"]==[20739,4385]
-    for table,column,minimum in (("universe_cycle_metrics","id",20739),("intraday_scalping_iol_cycles","rowid",4385)):
+    assert out["anchor"]==[21068,4697] and out["minimum_id"]==[20868,4497]
+    for table,column,minimum in (("universe_cycle_metrics","id",20868),("intraday_scalping_iol_cycles","rowid",4497)):
         plan=read.execute("EXPLAIN QUERY PLAN SELECT * FROM "+table+" WHERE "+column+">=?",(minimum,)).fetchone()[3]
         assert "SEARCH" in plan and "PRIMARY KEY" in plan
     print("PASS native clock boundaries, separate terms, REST confirmations and earlier build")
+    sub,=[x for x in ast.walk(ast.parse(body))if isinstance(x,ast.FunctionDef) and x.name=="prefix"]
+    exec(compile(ast.Module(body=[sub],type_ignores=[]),"prefix","exec"),env)
+    old=dict(id=4,at="2026-12-16T14:05:30+00:00",key=["BB","BONOS","BYMA","ARS","A-24HS"],
+             proof="d"*64,gate="BLOCKED",eq=True,reason="VETO")
+    pin=hashlib.sha256(json.dumps([[4,old['at'],old['key'],old['proof'],'BLOCKED','VETO']],separators=(",",":")).encode()).hexdigest()
+    assert env['prefix']([old,dict(old,id=6),dict(old,id=3,gate="OPENED_SIMULATED")],6,1,pin)=={4}
+    for bad in ([],[dict(old,eq=False)],[dict(old,at="2026-12-16T14:05:31+00:00")],[dict(old,proof="f"*64)],
+                [dict(old,gate="OPENED_SIMULATED")],[dict(old,reason="NEW")],[old,old]):
+        try:env['prefix'](bad,6,1,pin)
+        except AssertionError:pass
+        else:raise AssertionError("accepted an unbound prefix")
+    print("PASS reused decisions require the same ID, binding, time, gate, reason and digest")
     read.close()
     db.close()
 

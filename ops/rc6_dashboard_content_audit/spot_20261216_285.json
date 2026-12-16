@@ -1,0 +1,188 @@
+{
+  "report": {
+    "decisions_today": {
+      "fills": [
+        {
+          "at": "2026-12-16T15:26:07.023837+00:00",
+          "closed": null,
+          "costs": "374.17",
+          "id": 424,
+          "key": [
+            "GGAL",
+            "ACCIONES",
+            "A-24HS",
+            "ARS",
+            "BYMA"
+          ],
+          "net_pnl": null,
+          "opened": "2026-12-16T15:26:07.023837+00:00",
+          "price": "5286.0570",
+          "quantity": "9",
+          "reason": null,
+          "ref": "3719f2bd45ffcb6e9bf06c39",
+          "side": "BUY_SIMULATED",
+          "slippage": "1.0570",
+          "state": "OPEN"
+        }
+      ]
+    },
+    "gates_cut": {
+      "entry_authority": false,
+      "issues": {},
+      "rows": [
+        {
+          "alias": {},
+          "at": "2026-12-16T15:25:56.880078+00:00",
+          "clock": {
+            "before_commit": "2026-12-16T15:26:02.750408+00:00",
+            "checks": {
+              "candidate_stop_risk": true,
+              "concurrent_risk_before": true,
+              "concurrent_risk_locked": true,
+              "concurrent_risk_preview": true
+            },
+            "scalping": false,
+            "style": null,
+            "timing": {
+              "decision_at": "2026-12-16T15:26:01.196006+00:00",
+              "entry_fill_committed_at": "2026-12-16T15:26:08.943045+00:00",
+              "intent_at": "2026-12-16T15:26:08.496241+00:00"
+            }
+          },
+          "detail_digest": "2ff0822e09ae9e616551ab275461a44e408caf603a90c544ff95e539c0cfa1c6",
+          "eq": true,
+          "evaluation_equal": true,
+          "exit": {
+            "evaluated_at": "2026-12-16T15:26:07.023837+00:00",
+            "locked": true,
+            "reader_heartbeat_at": "2026-12-16T15:26:04.323008+00:00",
+            "reader_state": "READY",
+            "reason": "READY",
+            "supervisor_heartbeat_at": "2026-12-16T15:25:59.077181+00:00",
+            "supervisor_state": "RUNNING",
+            "timing": {
+              "budget_round": "COMPLETE",
+              "critical_cadence_seconds": "5",
+              "open_positions": "3",
+              "round_seconds": "3.137250",
+              "verified_books": "3"
+            }
+          },
+          "frozen_exit": {
+            "evaluated_at": "2026-12-16T15:26:07.023837+00:00",
+            "locked": true,
+            "reader_heartbeat_at": "2026-12-16T15:26:04.323008+00:00",
+            "reader_state": "READY",
+            "reason": "READY",
+            "supervisor_heartbeat_at": "2026-12-16T15:25:59.077181+00:00",
+            "supervisor_state": "RUNNING",
+            "timing": {
+              "budget_round": "COMPLETE",
+              "critical_cadence_seconds": "5",
+              "open_positions": "3",
+              "round_seconds": "3.137250",
+              "verified_books": "3"
+            }
+          },
+          "gate": "OPENED_SIMULATED",
+          "id": 148947,
+          "key": [
+            "GGAL",
+            "ACCIONES",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "locked": {
+            "limit": 2,
+            "open_positions": 0,
+            "reason": "SECTOR_CAPACITY_AVAILABLE",
+            "sector": "FINANCIERO",
+            "state": "PASS",
+            "would_block": false
+          },
+          "lot": {
+            "admitted": "2026-12-16T15:26:07.023837+00:00",
+            "ask": "5285",
+            "ask_size": "5672",
+            "atomic": "c95bdb6a87156cf01ae7e996d8b66a23dc55de486487791073b42d6dddddf765",
+            "bid": "5270",
+            "bid_size": "5740",
+            "book": "2026-12-16T15:25:53.626621+00:00",
+            "book_limit": 120,
+            "buys": [
+              [
+                "9",
+                "2026-12-16T15:26:07.023837+00:00"
+              ]
+            ],
+            "committed": "2026-12-16T15:26:08.943045+00:00",
+            "contract_cash_multiplier": "1",
+            "contract_quantity_step": "1",
+            "cost": "d02134ddd26e8848ad84dbc16e2f8987631a83a66a8b47b161c1fc3bb614d1f8",
+            "equal": true,
+            "failed": [],
+            "fill": 424,
+            "full_leg_rate": "0.00786500",
+            "kind": "TRADE",
+            "last": "5270",
+            "max_position_pct": "0.25",
+            "max_total_exposure_pct": "0.60",
+            "minimum_quantity": "1",
+            "mode": "SHADOW",
+            "observed": "2026-12-16T15:25:56.880078+00:00",
+            "per_trade_risk_budget": "1809.1225174872208780",
+            "qty_by_cash": "159",
+            "qty_by_liquidity": "567",
+            "qty_by_position_cap": "42",
+            "qty_by_risk": "9",
+            "qty_by_total_cap": "99",
+            "recorded": "2026-12-16T15:26:08.497454+00:00",
+            "ref": "3719f2bd45ffcb6e9bf06c39",
+            "risk_budget": "1809.1225174872208780",
+            "risk_capital": "904561.2587436104390",
+            "same_clock": true,
+            "same_quote": true,
+            "trade": "2026-12-16T15:25:33+00:00",
+            "trade_limit": 900
+          },
+          "mapping": "FINANCIERO",
+          "proof": "12568a7cf2e45b690fddf9a07a372b810ecfd3b2528a3908f25ee8018a05e0df",
+          "published": {
+            "authority": "BINDING",
+            "evidence_block": false,
+            "execute_block": false,
+            "limit": 2,
+            "open_positions": 0,
+            "reason": "SECTOR_CAPACITY_AVAILABLE",
+            "sector": "FINANCIERO",
+            "state": "PASS",
+            "would_block": false
+          },
+          "reason": "PAPER_SIMULATED_BUY",
+          "signal": {
+            "evaluated_at": "2026-12-16T15:25:56.907004+00:00",
+            "reader_heartbeat_at": "2026-12-16T15:25:53.197894+00:00",
+            "reader_state": "READY",
+            "supervisor_heartbeat_at": "2026-12-16T15:25:53.227767+00:00",
+            "supervisor_state": "RUNNING",
+            "timing": {
+              "budget_round": "COMPLETE",
+              "critical_cadence_seconds": "5",
+              "open_positions": "3",
+              "round_seconds": "2.063985",
+              "verified_books": "3"
+            }
+          },
+          "size": 20962,
+          "source": null,
+          "sym": "GGAL",
+          "verdict": "PASS"
+        }
+      ],
+      "truncated": false
+    }
+  },
+  "sha": "sha256:6dc0b036b3de7d67fe08bc6e5d3d45fb711b6ff30e43d32bda2bea6907224981",
+  "source": "08f9a136deb51a80b087960865fd1d7a6cb4c71b"
+}
