@@ -1,4 +1,4 @@
-name: RC6 · Validate postclose evidence 331 on isolated fixtures
+name: RC6 · Validate postclose evidence 332 on isolated fixtures
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -38,14 +38,6 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
           python3 -m pip install --disable-pip-version-check -q -r requirements.lock.txt
           mkdir -p "$RUNNER_TEMP/evidence"
-          gh api repos/mbalbo2023/Porota-trading/git/blobs/080e1a01ad0cb80622e17f1384717cbc038a996a --jq .content | base64 --decode > tests/test_rc6_306_postclose.py
-          test "$(git hash-object tests/test_rc6_306_postclose.py)" = 080e1a01ad0cb80622e17f1384717cbc038a996a
-          set +e
-          python3 -B -m pytest -o addopts= -q --tb=short -p no:cacheprovider tests/test_rc6_306_postclose.py > "$RUNNER_TEMP/red" 2>&1
-          rc=$?
-          set -e
-          tail -8 "$RUNNER_TEMP/red"
-          test "$rc" = 1 && grep -q "5 failed" "$RUNNER_TEMP/red"
           gh api repos/mbalbo2023/Porota-trading/git/blobs/2ded741bbb1d836dc98ba0b00c39a5b438f0a583 --jq .content | base64 --decode > rc6_iol_daily_eod.py
           test "$(git hash-object rc6_iol_daily_eod.py)" = 2ded741bbb1d836dc98ba0b00c39a5b438f0a583
           gh api repos/mbalbo2023/Porota-trading/git/blobs/8fb64729b0da317b6287368f217a6779428e2b8d --jq .content | base64 --decode > rc6_postclose_source_contract.py
@@ -54,9 +46,17 @@ jobs:
           test "$(git hash-object rc6_snapshot.py)" = ada36619bf920e470cf064c0dd095e173a00af52
           gh api repos/mbalbo2023/Porota-trading/git/blobs/2bca86e005962db6e6753b2718411ababbbf48a3 --jq .content | base64 --decode > rc6_decision_evidence_report.py
           test "$(git hash-object rc6_decision_evidence_report.py)" = 2bca86e005962db6e6753b2718411ababbbf48a3
-          git add -- rc6_iol_daily_eod.py rc6_postclose_source_contract.py rc6_snapshot.py rc6_decision_evidence_report.py tests/test_rc6_306_postclose.py
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/8b58befb68feeff17b993b3b146a288d7e008c34 --jq .content | base64 --decode > tests/test_rc6_306_postclose.py
+          test "$(git hash-object tests/test_rc6_306_postclose.py)" = 8b58befb68feeff17b993b3b146a288d7e008c34
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/7593172ae81a8accf8a317e5505e7ba7013cbbd8 --jq .content | base64 --decode > rc6_postclose_recovery.py
+          test "$(git hash-object rc6_postclose_recovery.py)" = 7593172ae81a8accf8a317e5505e7ba7013cbbd8
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/48c5e5774cd55608d73687f2cd2e694bcae90d9e --jq .content | base64 --decode > rc6_validation_publish.py
+          test "$(git hash-object rc6_validation_publish.py)" = 48c5e5774cd55608d73687f2cd2e694bcae90d9e
+          gh api repos/mbalbo2023/Porota-trading/git/blobs/61b11163a2f6360f543b09a80ed64e1f0a040077 --jq .content | base64 --decode > scripts/porota_rootless_jobs.py
+          test "$(git hash-object scripts/porota_rootless_jobs.py)" = 61b11163a2f6360f543b09a80ed64e1f0a040077
+          git add -- rc6_iol_daily_eod.py rc6_postclose_source_contract.py rc6_snapshot.py rc6_decision_evidence_report.py tests/test_rc6_306_postclose.py rc6_postclose_recovery.py rc6_validation_publish.py scripts/porota_rootless_jobs.py
           git diff --cached --check
-          test "$(git write-tree)" = d3688336a14e20b68ea9cf6f59dadc854ac2c9cc
+          test "$(git write-tree)" = 204c027bd786e73fc5e731e6986faabb714eb625
       - name: Exercise bounded close and rotating catalog at the observed census size
         run: |
           set -Eeuo pipefail
@@ -99,7 +99,7 @@ jobs:
           PY
           python3 -B scripts/porota_secret_scan.py --repo-root .
           set +e
-          python3 -B -m pytest -o addopts= -s -q --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/check.xml" tests/test_rc6_306_postclose.py tests/test_rc6_iol_daily_eod.py tests/test_rc6_postclose_retrospective_wiring.py tests/test_rc6_postclose_source_contract.py tests/test_rc6_postclose_validation_publish.py tests/test_rc6_decision_evidence_report.py tests/test_rc6_snapshot.py tests/test_rc6_scalping_retrospective.py tests/test_porota_rootless_jobs.py  "$RUNNER_TEMP/test_ledger.py" > "$RUNNER_TEMP/tested" 2>&1
+          python3 -B -m pytest -o addopts= -s -q --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/check.xml" tests/test_rc6_306_postclose.py tests/test_rc6_iol_daily_eod.py tests/test_rc6_postclose_retrospective_wiring.py tests/test_rc6_postclose_source_contract.py tests/test_rc6_postclose_validation_publish.py tests/test_rc6_decision_evidence_report.py tests/test_rc6_snapshot.py tests/test_rc6_scalping_retrospective.py tests/test_porota_rootless_jobs.py tests/test_rc6_postclose_schedule_stagger.py tests/test_rc6_postclose_cooldown.py tests/test_rc6_postclose_sqlite_full.py tests/test_rc6_action4_audit.py tests/test_rc6_postclose_review.py "$RUNNER_TEMP/test_ledger.py" > "$RUNNER_TEMP/tested" 2>&1
           rc=$?
           set -e
           tail -34 "$RUNNER_TEMP/tested"
@@ -108,7 +108,7 @@ jobs:
           p=pathlib.Path(os.environ["RUNNER_TEMP"])
           cases=list(ET.parse(p/"check.xml").iter("testcase"))
           fails=[x.attrib["name"] for x in cases if any(x.find(k) is not None for k in ("failure","error","skipped"))]
-          receipt=dict(candidate="2bf300af07e9aed5284c9c06987e15762215a2ac",tree="d3688336a14e20b68ea9cf6f59dadc854ac2c9cc",host_access=False,tests=len(cases),failures=fails)
+          receipt=dict(candidate="23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b",tree="204c027bd786e73fc5e731e6986faabb714eb625",host_access=False,tests=len(cases),failures=fails)
           print("POSTCLOSE_CHECK",json.dumps(receipt))
           (p/'evidence'/'close.json').write_text(json.dumps(receipt))
           assert len(cases)>135 and not fails
