@@ -7,7 +7,7 @@ from zipfile import ZipFile
 from audit_replay_20261216 import read,verified
 from control_20261216 import instant,index
 from sensibilidad_20261216 import verify_source,costs
-from rueda_20261216 import KEY,write
+from rueda_20261216 import KEY,write,TZ
 
 FAMILIES={'ACCIONES','CEDEARS','ETFS'}
 
@@ -54,12 +54,20 @@ def check(g,flow):
     fee=cost.leg_cost(gross,decision_at=instant(at))
     assert fee==D(purchase["costs"])
     sold=proceeds=D(0)
-    for sell in flow:
+    for sell in sorted(flow,key=lambda f:(instant(f["at"]),f["id"])):
         if sell==purchase:continue
         assert sell["side"]=="SELL_SIMULATED" and age(at,sell['at'])>=0
-        sold+=D(sell['quantity'])
-        value=D(sell['price'])*multiplier*D(sell["quantity"])
-        assert D(sell['costs'])==tariff(key,sell["at"]).leg_cost(value,decision_at=instant(sell["at"]))
+        qty=D(sell["quantity"])
+        assert 0<qty<=amount-sold
+        value=D(sell["price"])*multiplier*qty
+        assert type(p["eligible"]) is bool
+        close=instant(sell["at"])
+        same=instant(at).astimezone(TZ).date()==close.astimezone(TZ).date()
+        charged,discount=cost.sale_cost(buy_notional=gross,sell_notional=value,buy_quantity=amount,
+                sell_quantity=qty,sold_quantity=sold,bought_at=instant(at),decision_at=close,
+                intraday_eligible=p["eligible"] and same)
+        assert charged==D(sell["costs"]) and discount>=0
+        sold+=qty
         proceeds+=value-D(sell['costs'])
     assert sold<=amount
     pnl=None

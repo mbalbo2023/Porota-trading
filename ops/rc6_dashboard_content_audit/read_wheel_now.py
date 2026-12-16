@@ -994,7 +994,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             charge=cost.leg_cost(cash,decision_at=review)
             obs.update(status="SHADOW_MARK",price=num(price),fee_out=num(charge),net_at_bid=num(cash-charge-debit))
             return obs
-        def admission(item,pid,k,v,qty,debit,model):
+        def admission(item,pid,k,v,qty,debit,model,spec):
             pos,entry=ledger[pid]
             assert list(item["key"])==[pos[x] for x in ("symbol","asset_class","market","currency","settlement")]
             opened=dt(pos["opened_at"])
@@ -1112,7 +1112,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if risk:
                 assert D(risk["soft_stop_pct"])==soft
                 if pid:assert D(risk["candidate_stop_risk"])==debit
-            cut=admission(item,pid,k,v,qty,debit,model) if pid else model
+            cut=admission(item,pid,k,v,qty,debit,model,spec) if pid else model
             item.update(stage="BOOK")
             item.update(before=before(cut,pid),stage="VERIFIED")
             try:item["mark"]=mark(at,review,spec,qty,debit,fee_pin)
@@ -1136,6 +1136,20 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["coverage"]=Counter(r["stage"] for r in result["rows"])
         assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
         return result
+    def retry_flags():
+        table=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='complementary_contract_retry'").fetchone()
+        if not table:return dict(available=False)
+        rows=db.execute("""SELECT ticker,instrument_type,reason FROM complementary_contract_retry
+          WHERE length(coalesce(ticker,''))<=100 AND length(coalesce(instrument_type,''))<=100
+          AND length(coalesce(reason,''))<=5000 LIMIT 50001""").fetchall()
+        total=db.execute("SELECT count(*) FROM complementary_contract_retry").fetchone()[0]
+        assert len(rows)==total<=50000
+        only=[(a,b) for a,b,why in rows if "AMBIG" in str(why or "").upper()]
+        invalid=[(a,b) for a,b in only if any(v!=str(v or "").strip().upper() for v in (a,b))]
+        return dict(available=True,total=total,ambiguous=len(only),noncanonical=len(invalid),entry_authority=False)
+    deadline=time.monotonic()+2
+    observe("retry_flags",retry_flags)
+
     def venue_review():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         from rc6_family_readiness import CANONICAL_PAPER_FAMILIES,EXPLORATORY_FAMILIES,family_role
@@ -1312,7 +1326,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     atomic=PaperStore.financial_admission_snapshot(db,v["financial_admission_snapshot_key"],pin,paper_id=pid)
                     ref=hashlib.sha256(pid.encode()).hexdigest()[:24]
                     bought,=[z for z in report["decisions_today"]["fills"] if z["ref"]==ref and z["side"]=="BUY_SIMULATED"]
-                    lot.update(fill=bought["id"],ref=ref,atomic=pin,admitted=stamp(atomic["admission_at"]),
+                    assert atomic["inputs_used"]["economics"]==e and type(e["intraday_rebate_eligible"]) is bool
+                    lot.update(eligible=e["intraday_rebate_eligible"],fill=bought["id"],ref=ref,atomic=pin,admitted=stamp(atomic["admission_at"]),
                         recorded=stamp(atomic["entry_fill_recorded_at"]),committed=stamp(snap["runtime"].get("entry_fill_committed_at")),
                         same_clock=bought["at"]==stamp(atomic["admission_at"])==val["exit"]["evaluated_at"],
                         same_quote=all(atomic["quote_used"].get(k)==q.get(k) for k in
@@ -2032,6 +2047,8 @@ def main():
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
     if "venue_review" not in report:missing.append("venue")
+    if "retry_flags" not in report:missing.append("retry")
+    if any(s.get("series_error") for row in report.get("fi_proof",{}).get("rows",[]) for s in (row.get("actual") or {}).get("scenario",[])):missing.append("series")
     if "exit_history" not in report:missing.append("exit_decisions")
     if "exit_latency" not in report:missing.append("latency")
     if "fi_progress" in report:summary("PROBE_CLOCKS",report["fi_progress"])

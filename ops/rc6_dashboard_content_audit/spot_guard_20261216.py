@@ -38,6 +38,23 @@ def check(runtime=None,path=None,digest=None):
     assert grid_fill(D("100"),"BUY",D("1"),D("0.0002"))==101
     assert grid_fill(D("100"),"SELL",D("1"),D("0.0002"))==99
     print("PASS stop, fees, grid, admission and payout binding")
+    if not runtime:
+        # Frozen GGAL opening as a fixture with synthetic disposition and both fee policies.
+        synthetic=copy.deepcopy(base)
+        g,=[g for g in synthetic["gates_cut"]["rows"] if g["id"]==148947]
+        flow=synthetic["decisions_today"]["fills"]
+        buy,=[f for f in flow if f["id"]==424]
+        buy.update(state="CLOSED",net_pnl="-1366.2070",reason="STOP_PAPER")
+        flow.append(dict(buy,id=437,side="SELL_SIMULATED",price="5178.964",costs="28.20",
+                         slippage="1.036",at="2026-12-16T16:34:14.408002Z"))
+        g["lot"]["eligible"]=True
+        assert audit(synthetic)[0][-3]==D("-1366.2070")
+        for invalid in (False,1,"true",None):
+            g["lot"]["eligible"]=invalid
+            try:audit(synthetic)
+            except (AssertionError,ValueError):continue
+            raise AssertionError(invalid)
+        print("PASS frozen intraday fee eligibility and mutations")
     for field,val in (("book_limit",13),("trade_limit",34),("same_quote",False),("same_clock",False),
                       ("qty_by_risk","8"),("cost","0"*64),("buys",[]),("committed","2026-12-16T15:26:05Z"),
                       ("kind","PRICE"),("key","wrong"),("orphan",None),("duplicate",None)):

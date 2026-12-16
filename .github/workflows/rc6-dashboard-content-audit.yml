@@ -1,4 +1,4 @@
-name: RC6 · Verify debt bids at original review clocks and simultaneous spot risk READ_ONLY
+name: RC6 · Bind intraday fee eligibility to the frozen entry and replay debt bid spacing READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
