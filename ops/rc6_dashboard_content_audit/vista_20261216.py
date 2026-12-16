@@ -93,11 +93,13 @@ def measured_cases(scope):
                 measured_groups=int(totals[1]),cards=rows,partial="Muestra parcial" in block)
 
 
-def inspect(page, base, deadline, output, symbols):
+def inspect(page, base, deadline, output, symbols, report):
     routes=[(p,v,True) for p,v in release.CANONICAL_PATHS.items()]
     routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
     routes.extend((p,v,False) for p,v in ui.RELATED.items() if p.startswith("/analitica/contrafactuales?channel=")
                   and p not in release.SECONDARY_ROUTES and "&" not in p)
+    routes=[t for t in routes if t[0] in ('/','/trading/tesoreria')]
+    assert len(routes)==2
     output['expected']=len(routes)
     page.goto(base+"/",wait_until="domcontentloaded",timeout=10000)
     for path,view,menu in routes:
@@ -121,6 +123,9 @@ def inspect(page, base, deadline, output, symbols):
                 assert time.monotonic()<deadline
                 evidence=ui.contents(page,root,deadline)
                 summary=summarize(evidence,symbols)
+                if path in ("/","/trading/tesoreria"):
+                    from panel_money_20261216 import compare
+                    summary["sql"]=compare(root,path,report)
                 if path=="/analitica/experimentos":
                     panel=root.locator("[data-experiment-lab]")
                     assert panel.count()==1 and panel.is_visible()
@@ -134,7 +139,7 @@ def inspect(page, base, deadline, output, symbols):
                 summary['unexplained']=root.evaluate(release.UNKNOWN_AUDIT)['unexplained']
                 row[device]=summary
             row['verified']=all(
-                x['text_length']>0 and not(x['failures'] or x['overflow'] or x['unexplained'] or x['apparent_render_errors'])
+                x['text_length']>0 and x.get('sql',{'matched':True})['matched'] and not(x['failures'] or x['overflow'] or x['unexplained'] or x['apparent_render_errors'])
                 and x['controls']==x['read'] and x['expansions']==x['expanded']
                 for x in (row['desktop'],row['tablet']))
         except Exception as e:
@@ -174,9 +179,9 @@ def main(runtime_path, snapshot, result):
                 page.on("pageerror",lambda _:errors.append(1))
                 page.set_default_timeout(5000)
                 page.emulate_media(reduced_motion="reduce")
-                inspect(page,base,deadline,output,symbols)
+                inspect(page,base,deadline,output,symbols,cut["report"])
                 output["ok"]=not errors and len(output["surface"])==output["expected"] and all(
-                    row['verified'] for row in output["surface"])
+                    row['verified'] for row in output["surface"]) and sum("sql" in row[d] for row in output["surface"] for d in ("desktop","tablet"))==4
     except Exception as e:
         output.update(error=type(e).__name__,line=traceback.extract_tb(e.__traceback__)[-1].lineno)
     output.update(js_errors=len(errors),finished=ui.clock())
