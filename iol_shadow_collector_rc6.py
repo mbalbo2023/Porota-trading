@@ -240,6 +240,11 @@ class RateGovernor:
         self._rate_reason = "INITIAL_PROFILE" if adaptive else "FIXED_CONFIGURATION"
         self._rate_changes = 0
         self._last_window = None
+        # Evidence only. A successful window at an unchanged rate does not
+        # constitute a rate adjustment or erase the cause of the last one.
+        self._transport_failure = 0
+        self._clean_start = self._recovery = None
+        self._clean_last = 0
         self._unfunded_reads = 0
         self._unfunded_at = None
         self.last: float | None = None
@@ -267,6 +272,8 @@ class RateGovernor:
             self._rate = reduced
             self._last_backoff = now
         self._rate_reason = reason
+        self._transport_failure = self.calls_total if reason == "TRANSPORT_OR_SERVER_ERROR" and not self.calls_429 else 0
+        self._clean_start = self._recovery = None
         self._unfunded_reads = 0
         self._reset_window(now)
 
@@ -289,12 +296,26 @@ class RateGovernor:
             if status == "TRANSPORT_ERROR" or (status.isdecimal() and 500 <= int(status) < 600):
                 self._backoff(now, "TRANSPORT_OR_SERVER_ERROR")
                 return
+            success = (market_read and valid and status.isdecimal() and 200 <= int(status) < 300
+                       and isfinite(elapsed) and elapsed > 0)
+            if self._transport_failure:
+                # Only consecutive, completed physical market reads count.
+                # No idle minute, missing callback or cache hit can repair a receipt.
+                if status == "429":
+                    self._transport_failure = 0
+                if (not success or now < self.open_until or self._last_feedback is None
+                        or not 0 < now - self._last_feedback < 60
+                        or self.calls_total != self._clean_last + 1):
+                    self._clean_start = self._recovery = None
+                if success and now >= self.open_until:
+                    if self._clean_start is None:
+                        self._clean_start = (now, self.calls_total)
+                    self._clean_last = self.calls_total
             if status in {"401", "403", "429"}:
                 self._unfunded_reads = 0
                 self._reset_window(now)
                 return
-            if not (market_read and valid and status.isdecimal() and 200 <= int(status) < 300
-                    and isfinite(elapsed) and elapsed > 0):
+            if not success:
                 return
             if self._last_feedback is None or now - self._last_feedback > max(60, 2 * self.min_interval_seconds):
                 self._reset_window(now)
@@ -319,6 +340,16 @@ class RateGovernor:
             self._last_window = {"successful_reads": self._successes, "paced_successful_reads": self._pressured,
                                  "mean_service_ms": round(1000 * self._service_seconds / self._successes, 3),
                                  "unfunded_ws_read_demand": unfunded, "before_per_minute": before, "after_per_minute": self._rate}
+            self._recovery = None
+            if before != self._rate:
+                self._transport_failure = 0
+            elif self._transport_failure and self._clean_start:
+                since, first = self._clean_start
+                if (now - since >= 60 and first > self._transport_failure
+                        and 2 <= self._successes <= self.calls_total - first + 1):
+                    self._recovery = dict(failed_attempt=self._transport_failure, first_attempt=first,
+                                          through_attempt=self.calls_total, clean_ms=floor((now - since) * 1000),
+                                          rate_changes_total=self._rate_changes)
             self._unfunded_reads = 0
             self._reset_window(now)
 
@@ -329,6 +360,10 @@ class RateGovernor:
             self._minute.expire(now)
             used = self._minute.used
             cooldown = max(0.0, self.open_until - now)
+            recovery = {}
+            if (self._recovery and not cooldown and not self.calls_429
+                    and self._clean_last == self.calls_total and 0 <= now - self._last_feedback < 60):
+                recovery["transport_recovery"] = dict(self._recovery, observed_attempt=self._clean_last)
             return {
                 "capacity_per_minute": capacity, "used_last_minute": used,
                 "min_interval_seconds": self.min_interval_seconds,
@@ -336,6 +371,7 @@ class RateGovernor:
                 "initial_calls_per_minute": self.policy.max_calls_per_minute,
                 "rate_reason": self._rate_reason, "rate_changes_total": self._rate_changes,
                 "last_rate_window": self._last_window,
+                **recovery,
                 "reserved_exit": reserved_exit, "reserved_auth": reserved_auth,
                 "available_non_exit": 0 if cooldown else max(0, capacity - used - reserved_exit - reserved_auth),
                 "cooldown_seconds": cooldown,

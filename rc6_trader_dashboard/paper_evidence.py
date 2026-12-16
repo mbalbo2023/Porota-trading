@@ -1,6 +1,7 @@
 """Read PAPER evidence at its decision, fill and order-book clocks."""
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from collections import defaultdict
@@ -114,6 +115,25 @@ def frozen_decision_quotes(store, rows):
     return quotes
 
 
+def _reader_veto(receipt):
+    """Describe the original EXIT round. A later heartbeat cannot explain this decision."""
+    state = receipt.get("reader_state")
+    if state == "WAITING_MARKET":
+        return "El lector de salidas esperaba la apertura del mercado de contado."
+    if state == "DEGRADED":
+        detail = receipt.get("reader_detail")
+        match = re.fullmatch(
+            r"\d{1,6} errores de lectura de abiertas; round_seconds=([0-9]{1,6}\.[0-9]{6}); "
+            r"critical_cadence_seconds=([1-9][0-9]{0,4}(?:\.[0-9]{1,6})?); provider=IOL_REST; "
+            r"open_positions=\d{1,6}; verified_books=\d{1,6}; budget_round=NO_VERIFICADO",
+            detail if isinstance(detail, str) else "")
+        if match and Decimal(match[1]) > Decimal(match[2]):
+            elapsed, limit = (value.replace(".", ",") for value in match.groups())
+            return f"La ronda de salidas duró {elapsed} s y superó el límite de {limit} s."
+        return "La ronda de salidas quedó degradada. Faltó acreditar la cobertura para una nueva entrada."
+    return None
+
+
 def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
     quote = object_terms(pit.get("quote_used"))
     source = "paper_decisions + decision_evidence_snapshots"
@@ -182,6 +202,9 @@ def decision_terms(row, facts, gate, pit, *, frozen_quote=None):
         row["exit_admission"] = retained
         if retained.get("reader_state") == "VERIFYING" and code == "EXIT_READER_UNAVAILABLE":
             row["first_filter"] = "El lector recorría posiciones abiertas. Esa ronda aún no acreditaba nuevas entradas."
+        if (trusted and row.get("action") == "HOLD" and code == gate_reason == "EXIT_READER_UNAVAILABLE"
+                and inputs.get("exit_admission") == retained):
+            row["first_filter"] = _reader_veto(retained) or row["first_filter"]
         if row.get("action") == "HOLD" and row.get("signal") == "NO_VERIFICADO" and str(code).startswith("EXIT_"):
             row["signal"] = "NOT_EVALUATED"
     elif str(gate_reason).startswith("EXIT_"):

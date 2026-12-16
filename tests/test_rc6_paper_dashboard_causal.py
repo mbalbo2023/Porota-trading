@@ -417,3 +417,37 @@ def test_decision_drawer_renders_the_five_identity_parts_and_first_filter(ledger
         html = render(Projection(ro),BY_KEY["en-vivo"],"decisiones")
     for text in ("GGAL","ACCIONES","BYMA","ARS","A-24HS","Sin evaluar","El lector de salidas"):
         assert text in html
+
+
+@pytest.mark.parametrize("state, detail, explanation", [
+    ("WAITING_MARKET", "", "esperaba la apertura del mercado de contado"),
+    ("DEGRADED", "0 errores de lectura de abiertas; round_seconds=5.251490; critical_cadence_seconds=5; "
+     "provider=IOL_REST; open_positions=2; verified_books=2; budget_round=NO_VERIFICADO",
+     "5,251490 s y superó el límite de 5 s"),
+    ("DEGRADED", "0 errores de lectura de abiertas; round_seconds=1.664421; critical_cadence_seconds=5; "
+     "provider=IOL_REST; open_positions=1; verified_books=1; budget_round=NO_VERIFICADO",
+     "ronda de salidas quedó degradada"),
+    ("DEGRADED", "round_seconds=9; critical_cadence_seconds=5; round_seconds=1; token=hidden",
+     "ronda de salidas quedó degradada"),
+    ("DEGRADED", "malformed", "ronda de salidas quedó degradada"),
+])
+def test_exit_reader_round_clock_from_native_receipt(ledger, state, detail, explanation):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+
+    q = event("ALUA", seconds=1)
+    with ledger.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,'RUNNING','')", (q.observed_at,))
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,?,?)", (q.observed_at,state,detail))
+    PaperBroker(ledger, require_supervisor=True).on_quote(q)
+    with ledger.connect() as db:
+        db.execute("UPDATE paper_exit_reader_state SET state='READY',detail=''")
+    row = decision_rows(ledger)["ALUA"]
+    assert row["reason"] == "EXIT_READER_UNAVAILABLE" and row["signal"] == "NOT_EVALUATED"
+    assert explanation in row["first_filter"]
+    with Store(ledger.path, now=at(15)) as store:
+        html = render(Projection(store), BY_KEY["en-vivo"], "decisiones")
+        assert explanation in html and "token=hidden" not in html
+    with ledger.connect() as db:
+        db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='broken'")
+    assert explanation not in decision_rows(ledger)["ALUA"]["first_filter"]

@@ -120,6 +120,10 @@ def _iol_gaps(check):
         return "El desglose de causas no concilia con el total de solicitudes pendientes."
     summary = [f"{total} sin observación válida"]
     summary.extend(f"{groups[key]} {label}" for key, label in labels.items() if groups.get(key))
+    failed = check.get("previous_refresh_failed_keys")
+    if failed is not None and groups.get("PREVIOUS") and check.get("status") == "OBSERVADO":
+        summary.append(f"De las anteriores, {failed} con actualización fallida registrada "
+                       "en la misma generación y fecha ART de publicación")
     remaining = total - sum(groups.values())
     if remaining:
         summary.append(f"{remaining} sin desglose en este recibo")
@@ -184,6 +188,7 @@ def _evidence_item(name, check, kind, *, key=None):
     measurement_attrs = "".join(
         f" data-{name.replace('_', '-')}='{e(check[name])}'"
         for name in ("observed", "target", "missing_keys", "extra_keys", "previous_keys", "ambiguous_keys",
+                     "target_total", "unresolved_target_total", "remaining_target_total",
                      "unresolved_keys", "generation", "generation_started_at", "evaluated_at",
                      "session_date", "date_ar", "expected_session_date", "reference_verified_native_series",
                      "reference_required_native_series", "review_source", "previous_observed_at")

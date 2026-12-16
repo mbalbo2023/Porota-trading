@@ -55,6 +55,9 @@ def test_ohlc_depth_uses_one_currency_one_basis_and_complete_candles(tmp_path,mo
     ambiguous=freshness_qualified_metrics(observer,db,expected_session_date=date(2026,10,21))
     assert not ambiguous["available"]
     assert ambiguous["reason"]=="TARGET_CURRENCY_AMBIGUOUS_OR_MISSING"
+    assert ambiguous["expected_session_date"]=="2026-10-21"
+    assert ambiguous["unresolved_target_total"]==ambiguous["target_total"]==1
+    assert ambiguous["fresh_total"] is None and ambiguous["stale_ge90_count"] is None
 
 
 def test_legacy_or_close_only_cannot_mark_fresh_ohlc(tmp_path):

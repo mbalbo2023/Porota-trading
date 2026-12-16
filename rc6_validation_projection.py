@@ -16,7 +16,7 @@ from rc6_dynamic_universe.common import digest
 from rc6_scheduler_snapshot import instant
 from rc6_validation_runtime import IDENTITY, bind_deploy, criterion, read_object, technical_observations
 from rc6_validation_review import current_review
-from rc6_preopen_freshness_audit import previous_expected_byma_session
+from rc6_preopen_freshness_audit import PREOPEN_SCOPE, previous_expected_byma_session
 from rc6_postclose_source_contract import observed_current_source, postclose_eod_receipt, verified_current_source
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN, byma_eod_publication_floor
 from scripts.rc6_source_cycle_dispatch import phase_status
@@ -60,6 +60,23 @@ def _latched_rows(previous):
     return [{"milestone": code, **row} for code, row in previous["milestones"].items() if isinstance(row, dict)]
 
 
+def _blocked_currency_counts(audit, metrics):
+    """Report the blocked join only. The producer never read OHLC for the remainder."""
+    target, unresolved = metrics.get("target_total"), metrics.get("unresolved_target_total")
+    if (audit["state"] != "UNAVAILABLE" or metrics.get("available") is not False
+            or metrics.get("reason") != "TARGET_CURRENCY_AMBIGUOUS_OR_MISSING"
+            or audit.get("scope") != list(PREOPEN_SCOPE) or audit.get("history_writes") is not False
+            or any(row.get(key) != "NONE" for row in (audit, metrics)
+                   for key in ("readiness_implication", "execution_price_implication"))
+            or type(target) is not int or type(audit.get("target_total")) is not int
+            or target != audit["target_total"] or type(unresolved) is not int or not 0 < unresolved <= target
+            or any(row.get(key) is not None for row in (audit, metrics) for key in ("fresh_total", "stale_ge90_count"))
+            or any(metrics.get(key) is not None for key in ("fresh_ge30", "fresh_ge90", "fresh_ge180"))
+            or any(metrics.get(key) for key in ("depth_counts", "freshness_counts", "instrument_rows", "stale_ge90"))):
+        return None
+    return target, unresolved
+
+
 def _freshness_pulse(root=None, *, now=None, release=None):
     """Interpret the preopen publication using the producer's own session."""
     now = now or datetime.now(timezone.utc)
@@ -86,7 +103,7 @@ def _freshness_pulse(root=None, *, now=None, release=None):
     if (expected is None or not observed or observed > now
             or observed.astimezone(TZ_AR).time() >= BYMA_PAPER_SPOT_OPEN
             or audit.get("source") != "rc6-preopen-freshness-audit/read-only"
-            or audit.get("state") not in {"READY", "DEGRADED", "UNAVAILABLE"}):
+            or audit.get("state") not in ("READY", "DEGRADED", "UNAVAILABLE")):
         return result("NO_VERIFICADO", "Falta un pulso de freshness preapertura con reloj acreditado.")
     # Validate the expected date against the original preopen receipt. A
     # later cutoff on the same day never replaces its previous-session target.
@@ -95,6 +112,8 @@ def _freshness_pulse(root=None, *, now=None, release=None):
         target_day = previous_expected_byma_session(observed_day).isoformat()
     except (RuntimeError, ValueError):
         target_day = None
+    if not audit.get("session_date_ar") or not audit.get("expected_session_date") or not metrics.get("expected_session_date"):
+        return result("NO_VERIFICADO", "Falta una fecha de sesión en el recibo de preapertura o sus métricas.")
     if (not target_day or audit.get("session_date_ar") != observed_day.isoformat()
             or audit.get("expected_session_date") != target_day or metrics.get("expected_session_date") != target_day):
         return result("NO_VERIFICADO", "La sesión esperada difiere del calendario de la preapertura.")
@@ -104,8 +123,22 @@ def _freshness_pulse(root=None, *, now=None, release=None):
         return {**result("STALE", "Pulso de otra rueda o de otro release.", observed),
                 "expected_session_date": target_day, "date_ar": observed_day.isoformat(),
                 "source_sha": audit.get("candidate_sha"), "deployment_sha": audit.get("deployment_sha")}
-    target, fresh, stale = (metrics.get(key) for key in ("target_total", "fresh_total", "stale_ge90_count"))
-    if (metrics.get("available") is not True or not all(type(n) is int for n in (target, fresh, stale))
+    if counts := _blocked_currency_counts(audit, metrics):
+        target, unresolved = counts
+        remaining = target - unresolved
+        detail = f"Moneda ambigua o ausente en {unresolved} de {target} claves de acciones y CEDEAR."
+        if remaining:
+            rest = "la clave restante" if remaining == 1 else f"las {remaining} restantes"
+            detail += f" Queda sin verificar la vigencia histórica de {rest}."
+        else:
+            detail += " La vigencia histórica queda sin verificar."
+        return {**result("NO_VERIFICADO", detail, observed, release), "reason": metrics["reason"], "fresh_total": None,
+                "target_total": target, "unresolved_target_total": unresolved, "remaining_target_total": remaining}
+    fields = ("target_total", "fresh_total", "stale_ge90_count")
+    target, fresh, stale = (metrics.get(key) for key in fields)
+    if (metrics.get("available") is not True or metrics.get("reason", "OK") != "OK"
+            or "unresolved_target_total" in metrics or not all(type(n) is int for n in (target, fresh, stale))
+            or any(key in audit and (type(audit[key]) is not int or audit[key] != metrics[key]) for key in fields)
             or target <= 0 or not 0 <= fresh <= target or not 0 <= stale <= target
             or audit["state"] != ("READY" if fresh == target else "DEGRADED")):
         return result("NO_VERIFICADO", "El recibo preapertura no acredita métricas válidas.", observed, release)
@@ -235,6 +268,8 @@ def _apply_daily_operational_audit(rows, *, now, root, db, release, operational,
         if preopen["depth_counts"]:
             criteria["depth/density"] = {**preopen, "status": "OBSERVADO",
                                          "detail": "Barras por clave exacta, por rango de profundidad."}
+    elif preopen.get("reason"):
+        criteria["freshness"] = preopen
     if postclose:
         closing = _postclose_pulse(now, db, release)
         m3["context_evidence"]["postclose"] = closing

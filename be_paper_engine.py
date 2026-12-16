@@ -2877,7 +2877,7 @@ class PaperBroker:
         error = self._future_market_source_error(q, at)
         if error:
             return error
-        error = self._runtime_preopen_error(q)
+        error = self._runtime_preopen_error(q, connection=connection)
         if error:
             return error
         error = q.time_error(
@@ -2934,6 +2934,17 @@ class PaperBroker:
         future_exposure = self._future_exposure(q.currency, connection=connection, as_of=at)
         if spot_exposure + future_exposure + fund_exposure + candidate_notional > capital * self.max_total_exposure_pct:
             return "FUTURES_TOTAL_EXPOSURE_CAP"
+        # Sizing can outlive a READY pulse. Preserve the earlier vetoes and
+        # recheck EXIT at the same locked instant as price, contract and risk.
+        if self.require_supervisor:
+            from bm_exit_supervisor import admission_error
+            if connection is None or not connection.in_transaction:
+                return "EXIT_ADMISSION_TRANSACTION_REQUIRED"
+            receipt = {}
+            error = admission_error(self.store, at, connection=connection, evidence=receipt)
+            if features is not None:
+                features["exit_admission"] = {**receipt, "reason": error or "READY", "locked": True}
+            return error
         return ""
 
     def _future_market_source_error(self, q, at=None):
@@ -3119,13 +3130,16 @@ class PaperBroker:
         if "entry_signal_inputs" in features:
             features["entry_signal_inputs"]["quantity"] = str(qty)
 
+        locked_at = None
+
         def locked_guard(connection):
+            nonlocal locked_at
             key_error=self._decision_key_error(connection,features)
             if key_error:
                 return key_error
-            fresh_at = self.execution_time(q)
+            locked_at = self.execution_time(q)
             error = self._future_locked_admission(
-                q, fresh_at, notional, emergency_cap,
+                q, locked_at, notional, emergency_cap,
                 stop_loss_one * qty / step, connection=connection, features=features)
             if not error:
                 mark_lineage(features, "intent", self)
@@ -3135,7 +3149,7 @@ class PaperBroker:
             error = self._future_market_source_error(q)
             if error:
                 raise ValueError(error)
-            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, at,
+            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, locked_at,
                 self.execution_time(q), score, financial_commit=result)
             sha = _insert_evidence_snapshot(connection, evidence)
             features.update(financial_admission_snapshot_key=evidence["decision_key"],

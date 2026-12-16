@@ -38,7 +38,7 @@ _GROWTH_REASONS = {"PACED_DEMAND_AND_SUCCESSFUL_SERVICE", "PENDING_WS_CONFIRMATI
 def _rate_receipt(wire):
     if not isinstance(wire, dict) or "rate_mode" not in wire:
         return None
-    receipt = {key: wire[key] for key in (*_RATE_FIELDS, "cooldown_seconds") if key in wire}
+    receipt = {key: wire[key] for key in (*_RATE_FIELDS, "cooldown_seconds", "transport_recovery") if key in wire}
     window = wire.get("last_rate_window")
     if isinstance(window, dict):
         receipt["last_rate_window"] = {key: window[key] for key in (
@@ -205,8 +205,11 @@ def read_cycles(connection, *, through=None):
             # Release #245 recorded the full rate transition in the same SQLite
             # row as its compact end-of-cycle owner receipt.
             rate = _rate_receipt(recorded.get("iol_wire_budget"))
+            compact = item.get("rate_control")
+            if (any(isinstance(r, dict) and "transport_recovery" in r for r in (rate, compact))
+                    and digest(compact) != digest(rate)):
+                raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
             if rate is not None and "rate_control" in item:
-                compact = item["rate_control"]
                 if (not isinstance(compact, dict) or not all(key in compact for key in _RATE_FIELDS)
                         or any(rate.get(key) != value for key, value in compact.items())):
                     raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
@@ -376,7 +379,11 @@ def _configuration(cycle):
         if not effective or not seed or (type(cooldown) not in (float, int)
                 or not math.isfinite(cooldown) or cooldown != 0):
             raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
-        if rate["rate_mode"] == "FIXED":
+        if "transport_recovery" in rate:
+            valid = (rate["rate_mode"] == "AUTO" and rate.get("rate_reason") == "TRANSPORT_OR_SERVER_ERROR"
+                     and revisions > 0 and effective == calls and "exit_scope_sha256" in budget
+                     and _proven_stable_recovery(cycle, rate))
+        elif rate["rate_mode"] == "FIXED":
             valid = effective == calls == seed and not revisions and rate["rate_reason"] == "FIXED_CONFIGURATION"
         elif rate["rate_mode"] == "AUTO":
             reason = rate.get("rate_reason")
@@ -394,6 +401,30 @@ def _configuration(cycle):
     funded_limit = min(limit, remaining // (cost * batch_count))
     return {"schema": SCHEMA, "generation": generation, "budget": budget,
             "rate_control": rate, "funded_batch_limit": funded_limit}
+
+
+def _proven_stable_recovery(cycle, rate):
+    """An unchanged AUTO rate needs its own clean proof after a transport backoff."""
+    proof, window = rate["transport_recovery"], rate.get("last_rate_window")
+    if (not isinstance(proof, dict) or set(proof) != {
+            "failed_attempt", "first_attempt", "through_attempt", "observed_attempt", "clean_ms", "rate_changes_total"}
+            or not isinstance(window, dict) or any(type(v) is not int for v in proof.values())):
+        return False
+    first, end = proof["first_attempt"], proof["through_attempt"]
+    calls = rate["capacity_per_minute"]
+    mean = window.get("mean_service_ms")
+    demand = _wire_count(window["unfunded_ws_read_demand"])
+    return (0 < proof["failed_attempt"] < first < end <= proof["observed_attempt"] == _wire_count(cycle["wire_attempts"])
+            and _wire_count(cycle["rate_limited_attempts"]) == 0
+            and 60000 <= proof["clean_ms"] < (end - first) * 60000
+            and proof["rate_changes_total"] == rate["rate_changes_total"]
+            and _wire_count(window["before_per_minute"]) == _wire_count(window["after_per_minute"]) == calls
+            and 2 <= _wire_count(window["successful_reads"]) <= end - first + 1
+            and _wire_count(window["paced_successful_reads"]) <= window["successful_reads"]
+            and type(mean) in (float, int) and math.isfinite(mean) and mean >= .001
+            and math.floor(60000 / (mean - .0005)) >= calls
+            and (not (window["paced_successful_reads"] or demand)
+                 or math.floor(60000 / (mean + .0005)) <= calls))
 
 
 def _proven_increase(rate, before):
@@ -425,6 +456,16 @@ def _follows(previous, current):
     if current["budget"]["calls_per_minute"] < before:
         return False
     if after == before:
+        if "transport_recovery" in rate:
+            proof, earlier = rate["transport_recovery"], prior.get("transport_recovery", {})
+            if any(proof[k] != earlier.get(k) for k in ("failed_attempt", "first_attempt")):
+                return False
+            if proof["through_attempt"] == earlier["through_attempt"]:
+                if proof["clean_ms"] != earlier["clean_ms"] or rate["last_rate_window"] != prior["last_rate_window"]:
+                    return False
+            elif (proof["through_attempt"] - earlier["through_attempt"] < rate["last_rate_window"]["successful_reads"]
+                  or proof["clean_ms"] - earlier["clean_ms"] < 60000):
+                return False
         return revision == 0 and rate["rate_reason"] == prior["rate_reason"]
     return revision == 1 and _proven_increase(rate, before)
 
@@ -730,7 +771,8 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
     try:
         measured = _configuration(latest)
         live_rate = _rate_receipt(metrics.get("wire_budget"))
-        live = _configuration({**latest, "budget": budget, "rate_control": live_rate})
+        live = _configuration({**latest, "budget": budget, "rate_control": live_rate,
+                               "wire_attempts": metrics["wire_attempts"]})
         if _policy_basis(live) != _policy_basis(measured) or not _follows(measured, live):
             return hold(owner_changed)
         funded = live["funded_batch_limit"]

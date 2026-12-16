@@ -25,7 +25,7 @@ from iol_shadow_collector_rc6 import (
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
 from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
-from rc6_fixed_income_iol_evidence import create_iol_book, iol_quote_book_fields
+from rc6_fixed_income_iol_evidence import create_iol_book, iol_contract_reason, iol_quote_book_fields
 from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
@@ -68,6 +68,9 @@ DAILY_ASSET_TTL_SECONDS = 120.0
 REFERENCE_OPTION_LIMIT = 1024
 SCANNER_ASSET_TTL_SECONDS = 120.0
 SCANNER_ASSET_LIMIT = 1024
+# FI native books permit 30 seconds from asset to depth. Keep the original
+# clocks, reserve one RPC for depth and enforce a stricter bound at completion.
+FI_EXIT_ASSET_SECONDS = 20.0
 TRADE_COVERAGE_STATES = frozenset({"TRADE_OBSERVED", "IOL_TRADE_SAMPLE_ABSENT", "SUBSCRIPTION_PENDING",
                                    "NOT_READY", "SCOPE_DENIED"})
 SALE_BOOK2_FIELDS = {"op", "consumer", "identity", "session_generation", "book1_receipt_sha256",
@@ -289,6 +292,25 @@ class _AssetReceipt:
     bearer_renew_at: float
 
 
+def _nominal_exit(consumer, priority, identity):
+    return (consumer == "exit_reader" and priority == "EXIT_CRITICAL"
+            and identity[1] in FIXED_INCOME_FAMILIES and identity[2:] == ("BYMA", "ARS", "A-24HS"))
+
+
+@dataclass(frozen=True)
+class _FIExitAsset:
+    fields: tuple
+    received_at: datetime
+    received_tick: float
+    scope: _CatalogScope
+    binding: tuple
+    book_sha256: str = ""
+
+    @property
+    def payload(self):
+        return dict(self.fields)
+
+
 def exit_wire_demand(open_count):
     """Budget the physical worst case, even when equity metadata is cached."""
     read_count = len(ROLE_ENDPOINTS["exit_reader"])
@@ -362,6 +384,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._last_scanner_books = {}
         self._last_unfunded_trade = {}
         self._assets = {}
+        # Separate from equity receipts. FI must never discount the wire plan.
+        self._fi_exit_assets = {}
         self._scanner_asset_reuses = 0
         self._exit_asset_reuses = 0
         self._scanner_wire = None
@@ -442,6 +466,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                                         daily_only, dict(daily_symbols))
             self._live_candidates = live_candidates
             self._assets.clear()
+            self._fi_exit_assets.clear()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
                            if stream_identities.get(key) != identity}
@@ -473,6 +498,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         with self._scope_lock:
             self._scope = replace(self._scope, state="LAST_VERIFIED")
             self._assets.clear()
+            self._fi_exit_assets.clear()
 
     def _exit_wire_plan(self, scope):
         """Fund every depth read and a full cold round. Credit only unexpired EXIT metadata."""
@@ -884,6 +910,35 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 return entry
         return None
 
+    def _fi_exit_binding(self, scope, identity, peer_pid):
+        governor = self._rest.governor
+        bearer = self._rest.stream_bearer()
+        if (not bearer or scope is not self._scope or scope.state != "CURRENT"
+                or identity not in scope.opened or governor.clock() < governor.open_until):
+            return None
+        return (self._generation, peer_pid, identity, sha256(bearer.encode()).digest(),
+                self._rest.active["renew_at"], governor.open_until)
+
+    def _fi_exit_current(self, asset, identity, peer_pid, *, reserve=0):
+        limit = FI_EXIT_ASSET_SECONDS - reserve
+        return (asset.binding == self._fi_exit_binding(asset.scope, identity, peer_pid)
+                and 0 <= self._rest.governor.clock() - asset.received_tick < limit
+                and 0 <= (aware_datetime(self._clock()) - asset.received_at).total_seconds() < limit)
+
+    def _fi_exit_candidate(self, scope, identity, peer_pid, payload, received, tick):
+        binding = self._fi_exit_binding(scope, identity, peer_pid)
+        if binding is None or payload.get("term") not in (None, TERMS[identity[4]]):
+            return None
+        validate_asset_identity(payload, identity)
+        # Keep only scalar metadata, including all original family labels and
+        # the provider's unit if published. Never retain quote or depth data.
+        fields = tuple((key, payload[key]) for key in (
+            "symbol", "market", "currency", "type", "asset_type", "provider_asset_type",
+            "units_per_lot", "term") if key in payload)
+        if any(value is not None and type(value) not in (str, int, float) for _, value in fields):
+            return None
+        return _FIExitAsset(fields, received, tick, scope, binding)
+
     def _matched_quote_trade(self, key, payload, received, started, preceding, *, clocks=None):
         latest, hold = self.trade_stream.observation(key)
         if clocks is not None:
@@ -939,7 +994,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 pass
         return None, hold or "IOL_TRADE_QUOTE_MISMATCH"
 
-    def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True):
+    def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True,
+                 prior_fi_book=None):
         reference = arguments is not None
         scope = self._scope
         if reference:
@@ -994,6 +1050,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 proof = {"provider": SOURCE, "session_generation": self._generation, **body}
                 return wire_response("OK", receipt_sha256=_sha(proof), **body)
             fixed_income = identity[1] in FIXED_INCOME_FAMILIES
+            nominal_exit = _nominal_exit(consumer, priority, identity)
             if fixed_income and endpoint == "asset":
                 self._fi_assets.pop(consumer, None)
             trade_key = None
@@ -1010,6 +1067,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             reusable = (consumer in ROLE_ENDPOINTS and endpoint == "asset"
                         and identity[1] in EQUITY_FAMILIES and scope.state == "CURRENT")
             asset = self._cached_asset(consumer, identity, scope) if reusable else None
+            if nominal_exit and endpoint == "asset":
+                # Consume once. Only a validated, freshly read depth may rearm
+                # this entry, and the reader must confirm the resulting book.
+                with self._scope_lock:
+                    previous = self._fi_exit_assets.pop(identity, None)
+                if (previous is not None and previous.book_sha256 == prior_fi_book
+                        and self._fi_exit_current(previous, identity, peer_pid, reserve=NATIVE_RPC_WAIT_SECONDS)):
+                    validate_asset_identity(previous.payload, identity)
+                    asset = previous
             if consumer == "scanner" and endpoint == "asset":
                 needed = len(ROLE_ENDPOINTS["scanner"]) - int(asset is not None)
                 budget = governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
@@ -1018,6 +1084,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if asset is None:
                 payload = read_iol_market_payload(self._rest, endpoint, identity)
                 received = aware_datetime(self._clock()).astimezone(timezone.utc)
+                if nominal_exit and endpoint == "asset":
+                    received_tick = governor.clock()
             else:
                 payload, received = asset.payload, asset.received_at
             received_ns = time.monotonic_ns()
@@ -1091,7 +1159,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             proof = {"provider": "IOL_REST", "session_generation": self._generation, **body}
             fields = {}
             if fixed_income and endpoint == "asset":
-                self._fi_assets[consumer] = (identity, payload, received.isoformat())
+                candidate = None
+                if nominal_exit:
+                    candidate = asset or self._fi_exit_candidate(
+                        scope, identity, peer_pid, payload, received, received_tick)
+                self._fi_assets[consumer] = (identity, payload, received.isoformat(), candidate)
             if fixed_income and endpoint == "depth":
                 asset_entry = self._fi_assets.pop(consumer, None)
                 if asset_entry is None or asset_entry[0] != identity:
@@ -1107,6 +1179,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if len(_canonical_bytes({**body, **fields})) > 126_000:
                     raise IOLRestError("IOL_FI_BOOK_RECEIPT_OVERSIZE")
                 if consumer == "exit_reader":
+                    candidate = asset_entry[3]
+                    if candidate is not None:
+                        with self._scope_lock:
+                            if self._fi_exit_current(candidate, identity, peer_pid):
+                                self._fi_exit_assets[identity] = replace(
+                                    candidate, book_sha256=receipt["receipt_sha256"])
+                            elif candidate.book_sha256:
+                                raise IOLRestError("IOL_FI_EXIT_ASSET_EXPIRED")
                     with self._fi_exit_books_lock:
                         self._fi_exit_books.append(receipt)
             if endpoint == "depth":
@@ -1145,6 +1225,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         except (ValueError, TypeError, OSError):
             return wire_response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
+            if consumer == "exit_reader" and endpoint == "depth":
+                self._fi_assets.pop(consumer, None)
             # An asset rejection consumed a turn too. Do not charge an OAuth-only
             # failure, cache hit or a reservation denied before the wire.
             if (consumer == "scanner" and endpoint in ROLE_ENDPOINTS["scanner"]
@@ -1513,7 +1595,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     result["local_ipc"] = {"peer_closed": dict(self._peer_closed),
                                            "peer_closed_max_ms": dict(self._peer_closed_max_ms)}
             return result
-        if operation != "iol_market_read" or set(request) != REQUEST_FIELDS:
+        if operation != "iol_market_read" or set(request) not in (
+                REQUEST_FIELDS, REQUEST_FIELDS | {"prior_fi_book"}):
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
         role, endpoint, priority = (request[k] for k in ("consumer", "endpoint", "priority"))
         if (type(role) is not str or role not in ROLE_PRIORITIES
@@ -1530,8 +1613,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return self._response("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
         if identity not in self.allowed[role]:
             return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+        if "prior_fi_book" in request and (
+                endpoint != "asset" or not _nominal_exit(role, priority, identity)
+                or type(request["prior_fi_book"]) is not str
+                or not re.fullmatch("[a-f0-9]{64}", request["prior_fi_book"])):
+            return self._response("IOL_GATEWAY_REQUEST_DENIED")
         return self._demand(endpoint=endpoint, identity=identity, priority=priority,
-                            consumer=role, peer_pid=peer_pid)
+                            consumer=role, peer_pid=peer_pid, prior_fi_book=request.get("prior_fi_book"))
 
 
 class IOLGatewayClient(ReadOnlyUnixFeedClient):
@@ -1684,14 +1772,18 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
             raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
         return rows, generation
 
-    def market_read(self, endpoint, identity, *, consumer, priority, native_books=None, read_receipts=None):
+    def market_read(self, endpoint, identity, *, consumer, priority, native_books=None, read_receipts=None,
+                    prior_fi_book=None):
         if self._pinned_owner is None:
             raise IOLRestError("IOL_GATEWAY_OWNER_NOT_PINNED")
         identity = _identity(identity)
         owner_pid, generation = self._pinned_owner
         started = time.monotonic()
+        acknowledge = (prior_fi_book is not None and endpoint == "asset"
+                       and _nominal_exit(consumer, priority, identity))
         response = self._request({"op": "iol_market_read", "consumer": consumer,
             "endpoint": endpoint, "identity": list(identity), "priority": priority,
+            **({"prior_fi_book": prior_fi_book} if acknowledge else {}),
             "session_generation": generation}, require_owner_identity=True)
         if (response.get("schema") != DATA_SCHEMA or response.get("provider") != "IOL_REST"
                 or response.get("paper_ready") is not False or response.get("order_route") != "NOT_PRESENT"):
@@ -1719,7 +1811,7 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         if response.get("asset_reused") is True:
             proof["asset_reused"] = True
             valid_wire = (consumer in ROLE_ENDPOINTS and endpoint == "asset"
-                          and identity[1] in EQUITY_FAMILIES and wire_calls == 0)
+                          and (identity[1] in EQUITY_FAMILIES or acknowledge) and wire_calls == 0)
         else:
             valid_wire = "asset_reused" not in response and type(wire_calls) is int and wire_calls >= 1
         if (proof["endpoint"] != endpoint or proof["identity"] != list(identity)
@@ -1771,6 +1863,7 @@ class IOLGatewayMarketReader:
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
         self.client, self.consumer = client, consumer
         self.trade_clock, self.clock = trade_clock, clock
+        self._fi_confirmed = {}
 
     def prepare_trades(self, identities):
         if self.consumer != "scanner":
@@ -1815,6 +1908,12 @@ class IOLGatewayMarketReader:
         native_books = [] if identity[1] in FIXED_INCOME_FAMILIES else None
         if native_books is not None:
             capture = partial(capture, native_books=native_books)
+        confirm = _nominal_exit(self.consumer, priority, tuple(identity))
+        if confirm:
+            prior = self._fi_confirmed.pop(tuple(identity), None)
+            confirm = not iol_contract_reason(identity, contract)
+            if confirm and prior is not None and contract == prior[0]:
+                capture = partial(capture, prior_fi_book=prior[1])
         observed = IOLMarketReader(None, capture=capture, trade_clock=self.trade_clock,
                                    clock=self.clock, gateway_evidence=True, catalog_received=catalog_callback).observe(
                                        identity, contract=contract, exit_only=exit_only)
@@ -1826,6 +1925,17 @@ class IOLGatewayMarketReader:
             raise IOLRestError("IOL_FI_BOOK_RECEIPT_UNVERIFIED")
         quote = replace(observed.quote, iol_native_rest_book=native_books[0])
         iol_quote_book_fields(quote, identity, consumer=self.consumer)
+        if confirm:
+            # Never acknowledge a failed or interrupted observation. Bind the
+            # original asset and clock to the immutable held nominal contract.
+            book = native_books[0]
+            original = (book["asset_received_at_utc"], _sha(book["asset"]))
+            if (read_receipts[0]["received_at"] != original[0]
+                    or (read_receipts[0]["asset_reused"] and (prior is None or original != prior[2]))):
+                raise IOLRestError("IOL_FI_BOOK_RECEIPT_UNVERIFIED")
+            self._fi_confirmed[tuple(identity)] = (contract, book["receipt_sha256"], original)
+            if len(self._fi_confirmed) > SCANNER_ASSET_LIMIT:
+                self._fi_confirmed.pop(next(iter(self._fi_confirmed)))
         return replace(observed, quote=quote)
 
     @property

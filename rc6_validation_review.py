@@ -32,7 +32,11 @@ def _current_check(check, marker, now, origin, fallback):
         return {**fallback, "review_source": "UNAVAILABLE"}
     status = check["status"]
     measured = status in {"VERIFICADO", "DEGRADADO", "INCUMPLIDO", "OBSERVADO", "PUBLISHED"}
-    if measured:
+    # A bound preopen diagnostic identifies the source of a missing
+    # measurement. It keeps NO_VERIFICADO and grants no criterion credit.
+    diagnostic = (origin == "LIVE_SESSION" and status == "NO_VERIFICADO" and check.get("scope") == "PREOPEN"
+                  and check.get("reason") == "TARGET_CURRENCY_AMBIGUOUS_OR_MISSING")
+    if measured or diagnostic:
         clock, installed = instant(check.get("observed_at")), instant(marker.get("recorded_at"))
         if (not clock or not installed or not installed <= clock <= now
                 or not isinstance(check.get("source"), str) or not check["source"].strip()
@@ -40,7 +44,7 @@ def _current_check(check, marker, now, origin, fallback):
                 or check.get("deployment_sha") != marker.get("deployment_sha")):
             return {**fallback, "review_source": "UNAVAILABLE",
                     "detail": "La fuente, el reloj o la versión del recibo no concilian con la instalación."}
-    if status == "NO_VERIFICADO":
+    if status == "NO_VERIFICADO" and not diagnostic:
         return {**check, "review_source": "UNAVAILABLE", "detail": check.get("detail") or fallback["detail"]}
     return {**check, "review_source": origin}
 
