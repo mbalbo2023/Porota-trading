@@ -274,6 +274,44 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
+    def realized_clocks():
+        from rc6_fund_paper_runtime import validate_native_lifecycle
+        from bt_caucion_paper import paper_caucion_economic_projection,CaucionBook
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        assert not db.execute("SELECT 1 FROM paper_future_positions LIMIT 1").fetchone()
+        assert not db.execute("SELECT 1 FROM paper_fi_cash_entries LIMIT 1").fetchone()
+        pnl=defaultdict(Decimal)
+        times=defaultdict(dict)
+        def record(unit,kind,when,value):
+            assert unit in ("ARS","USD_MEP","USD","USD_CCL")
+            at=datetime.fromisoformat(when)
+            assert at<=now and value.is_finite()
+            times[unit][kind]=max(times[unit].get(kind,at),at)
+            pnl[unit]+=value
+        spot=db.execute("SELECT currency,net_pnl,closed_at,status FROM paper_positions LIMIT 1001").fetchall()
+        assert 0<len(spot)<=1000 and all(r[3]=="CLOSED" for r in spot)
+        for unit,value,when,_ in spot:record(unit,"closed",when,Decimal(value))
+        repos=[dict(r) for r in db.execute("SELECT * FROM paper_cauciones LIMIT 129")]
+        assert len(repos)<=128
+        for r in paper_caucion_economic_projection(db,repos,as_of=now) if repos else []:
+            assert CaucionBook.state_at(r,now)=="MATURED"
+            record(r["currency"],"repo",r["settled_at"],Decimal(r["gross_interest"])-Decimal(r["total_fees"]))
+        funds=db.execute("SELECT lifecycle_id,currency,state,updated_at FROM paper_family_lifecycle WHERE family='FCI' LIMIT 257").fetchall()
+        assert len(funds)<=256
+        for key,unit,st,when in funds:
+            native=validate_native_lifecycle(db,key,now)
+            assert st==native["state"]
+            record(unit,"redeemed" if st=="REDEEMED" else "pending",when,native["realized"] if st=="REDEEMED" else Decimal(0))
+        result={}
+        for unit,clocks in times.items():
+            row=db.execute("SELECT measured_at,realized_pnl FROM paper_equity_by_currency WHERE currency=? ORDER BY id DESC LIMIT 1",(unit,)).fetchone()
+            result[unit]=dict(clocks={k:v.isoformat() for k,v in clocks.items()},
+                 measured=stamp(row[0]) if row else None,same_realized=bool(row and Decimal(row[1])==pnl[unit]),
+                 covers_all=bool(row and max(clocks.values())<=datetime.fromisoformat(row[0])<=now))
+        return dict(spot=len(spot),repos=len(repos),funds=len(funds),currencies=result)
+    deadline=time.monotonic()+3
+    observe("realized_clocks",realized_clocks)
+    deadline=time.monotonic()+4
     def performance_progress():
         from contextlib import closing
         from types import SimpleNamespace
@@ -458,6 +496,29 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                   ('per_position',features.get('qty_by_position_cap')),('total',features.get('qty_by_total_cap'))]:
                 if re.fullmatch(r'-?[0-9]{1,24}(?:[.][0-9]{1,42})?(?:E[+-]?[0-9]{1,2})?',str(value)):
                     item[field]=str(value)
+            # SHADOW replay of the two dates with NO_LOT_RIESGO. Reuse the
+            # already hash-checked decision receipt, no provider or DB calls.
+            if day in ('2026-12-14','2026-12-15') and 'size' in item:
+                risk=features.get('concurrent_risk_before') or {}
+                terms=q.get('financial_contract') or {}
+                fees=econ.get('cost_contract') or {}
+                if not all(isinstance(obj,dict) for obj in (risk,terms,fees)):continue
+                lot=dict(reason=safe(why),currency=safe(q.get('currency')),
+                         settlement=safe(q.get('settlement')),market=safe(q.get('market')),
+                         exit=safe((features.get('exit_admission')or{}).get('reason')))
+                if re.fullmatch('[a-f0-9]{64}',str(fees.get('policy_sha256'))):
+                    lot['fee_digest']=fees['policy_sha256']
+                for field,value in [('ask',q.get('ask')),('stop',(features.get('exit_policy')or{}).get('stop_loss_price')),
+                        ('full_rate',econ.get('full_leg_rate')),('tick',terms.get('price_tick')),
+                        ('factor',features.get('contract_cash_multiplier')),('step',features.get('contract_quantity_step')),
+                        ('minimum',terms.get('minimum_quantity')),('emergency',features.get('emergency_position_cap')),
+                        ('soft_pct',risk.get('soft_stop_pct')),('budget',risk.get('soft_stop_budget')),
+                        ('open',risk.get('open_stop_risk')),('loss',risk.get('realized_loss_consumed')),
+                        ('remaining',risk.get('remaining_before_candidate'))]:
+                    if re.fullmatch(r'-?[0-9]{1,24}(?:[.][0-9]{1,42})?(?:E[+-]?[0-9]{1,2})?',str(value)):
+                        lot[field]=str(value)
+                assert len(json.dumps(lot))<=2048
+                item['lot']=lot
         assert len(links)<=190 and len(equity)<=600
         return dict(latest_buy=daylast,links=links,integrity=missing,non_equity=labels,equity=equity)
     observe("causal",causal)
@@ -940,7 +1001,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
