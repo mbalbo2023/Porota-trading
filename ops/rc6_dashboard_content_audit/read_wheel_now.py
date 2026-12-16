@@ -276,6 +276,49 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
     report["model_events"]=[[safe(k),n,m] for k,n,m in db.execute("""SELECT to_state,COUNT(*),SUM(CASE WHEN json_extract(detail_json,'$.execution')='SIMULATION' THEN 1 ELSE 0 END) FROM paper_family_lifecycle_events WHERE family='FCI' AND lifecycle_id GLOB 'paper-fci-parking:v1:*' AND to_state<>'SUBSCRIBE_REQUESTED' GROUP BY to_state""")]
+    def treasury_ledger():
+        import rc6_fund_treasury as treasury
+        from rc6_fixed_income_paper_model import PROPOSAL_POLICY
+        from rc6_fund_paper_runtime import validate_native_lifecycle
+        from types import SimpleNamespace
+        from decimal import ROUND_DOWN
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        assert treasury.enabled() and treasury.share()==Decimal("0.50")
+        assert os.getenv('PAPER_FI_PROPOSAL_POLICY')==PROPOSAL_POLICY=="PRE_REVIEW_FULL_PRINCIPAL_V1"
+        limits=[Decimal(os.getenv(field)) for field in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE")]
+        assert limits==list(map(Decimal,("2","2.5","0.002","0.001")))
+        daily=db.execute("SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk WHERE day=? AND currency='ARS'",("2026-12-15",)).fetchone()
+        assert daily and Decimal(daily[1])>0 and datetime.fromisoformat(daily[2])<=now
+        soft=Decimal(daily[1])*limits[0]/100
+        cap=soft*treasury.share()
+        retained=Decimal(0);proof=[]
+        for ident,symbol,st,amt,raw in db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.amount,e.detail_json
+           FROM paper_family_lifecycle AS l JOIN paper_family_lifecycle_events AS e USING(lifecycle_id)
+           WHERE l.family='FCI' AND l.currency='ARS' AND l.state<>'REDEEMED' AND e.to_state='SUBSCRIBE_REQUESTED' LIMIT 33"""):
+            entry=json.loads(raw)['fci_entry_v1']; assert entry['symbol']==symbol
+            assert validate_native_lifecycle(db,ident,now)['state']==st
+            money=-Decimal(amt);assert money>0
+            retained+=money
+            try:
+                row=treasury.classify(symbol,entry['description'],entry['redemption_terms'],now)
+                eligible=row.get("policy")==treasury.POLICY
+                reason="CLASSIC_ARS_T0" if eligible else "UNKNOWN"
+            except ValueError as exc:
+                reason=safe(str(exc))
+            proof.append(dict(symbol=safe(symbol),state=safe(st),classification=reason,principal=str(money)))
+        assert len(proof)<33
+        def check(amount):
+            try:
+                treasury.family_allocation(retained, SimpleNamespace(soft_stop_budget=soft),amount)
+                return "PASSES_FAMILY_CAP_ONLY"
+            except ValueError as exc:
+                return safe(str(exc))
+        assert check(soft)=="FCI_SHARED_RISK_RESERVE"
+        return dict(state=safe(daily[0]),base=str(Decimal(daily[1])),soft=str(soft),hard=str(Decimal(daily[1])*limits[1]/100),ceiling=str(cap),
+          latched=bool(daily[3]),last_mark=stamp(daily[2]),retained=str(retained),classifications=proof,one_cent=check(Decimal(".01")),
+          per_trade=str(limits[2]),per_scalp=str(limits[3]),increment=str(Decimal(daily[1])*Decimal("0.005")))
+    deadline=time.monotonic()+4
+    observe("treasury_ledger",treasury_ledger)
     def realized_clocks():
         from rc6_fund_paper_runtime import validate_native_lifecycle
         from bt_caucion_paper import paper_caucion_economic_projection,CaucionBook
@@ -321,6 +364,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     covers_cash=at>=max(v for k,v in clocks.items() if k!="pending"))
             result[unit]["retrospective"]=dict(cutoff=cutoff.isoformat(),before=sample([x for x in samples if x[1]<=cutoff]),
                 after=sample([x for x in reversed(samples) if x[1]>cutoff]))
+            from rc6_paper_retrospective import _realized_at_cutoff
+            class Reader:
+                conn=db
+                def check(self):
+                    if time.monotonic()>deadline: raise TimeoutError
+            event=max(v for k,v in clocks.items() if k!="pending")
+            if event<=cutoff:
+                observed=_realized_at_cutoff(Reader(),unit,event,cutoff,pnl[unit])
+                result[unit]["engine_at_prior_cutoff"]=observed
+                assert datetime.fromisoformat(observed["measured_at"])<=cutoff
+            result[unit]["engine_now"]=_realized_at_cutoff(Reader(),unit,event,now,pnl[unit])
         return dict(spot=len(spot),repos=len(repos),funds=len(funds),currencies=result)
     deadline=time.monotonic()+3
     observe("realized_clocks",realized_clocks)
@@ -677,6 +731,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                        u.get("observation_only"),u.get("available_trades"),u.get("sample_count"),amount(q["bid"]),amount(q["ask"])])
                     continue
                 sig=f["entry_signal_inputs"]; t=sig["temporal_contract"]; cut=sig["available_at"]
+                lineage=f.get("performance_lineage") or {}
+                sha=lineage.get("git_sha") or lineage.get("source_sha") or lineage.get("build_sha")
+                seen["FUTURES_BUILD"][sha if re.fullmatch("[a-f0-9]{40}",str(sha)) else "UNKNOWN"]+=1
+                seen["VISOR_MATCH"][str(all(p.get("visor_snapshot_matches") for p in sig['price_samples']))]+=1
                 samples=sig["price_samples"]; ids=[x["source_row_id"] for x in samples]
                 assert ids and all(type(n) is int and n>0 for n in ids) and len(ids)==t.get("samples",sig["samples"])<=64
                 assert not book_clock_error(q,cut,book_seconds=maxage,trade_seconds=maxtrade)
@@ -1159,8 +1217,12 @@ def on_host():
         container=manager.check_role(current,role)
         state=container["State"]
         assert state["Running"] and container.get("Image")==IMAGE
+        if role in {"observer","dashboard"}:
+            expected={"EXECUTION_MODE":"SIMULATION","REAL_ORDER_CAPABILITY":"BLOCKED","PAPER_DAILY_SOFT_STOP_PCT":"2.0","PAPER_FCI_MAX_BUDGET_SHARE":"0.50","PAPER_FCI_TREASURY_POLICY":"ARS_CLASSIC_T0_REVIEW_V1","PAPER_FI_PROPOSAL_POLICY":"PRE_REVIEW_FULL_PRINCIPAL_V1","PAPER_SPOT_CARRY_POLICY":"RISK_CHECKED_NEXT_SESSION"}
+            for k,v in expected.items():
+                assert [setting for setting in container["Config"]["Env"] if setting.startswith(k+"=")]==[k+"="+v]
         config=container["HostConfig"]
-        hosts[role]=dict(started=state.get("StartedAt"),oom=state.get("OOMKilled"),
+        hosts[role]=dict(allocation_verified=(role in {"observer","dashboard"}),started=state.get("StartedAt"),oom=state.get("OOMKilled"),
             restarts=container.get("RestartCount"),memory=config.get("Memory"),
             nano_cpus=config.get("NanoCpus"),cpu_quota=config.get("CpuQuota"))
     mem={k:int(v)*1024 for k,v in re.findall(r"^(MemAvailable|MemTotal|SwapTotal|SwapFree):\s+(\d+) kB$",
@@ -1282,13 +1344,13 @@ def main():
         value = coordinates[key]
         assert re.fullmatch(pattern, value) is not None
         source += f"\n{label}={value!r}\n"
-    assert coordinates["deployment_sha"] == "53c27c250cb1684becd2a279b96a0d1e1ee6ea10" and coordinates["source_tree"] == "6649a63fc5de1bce58ebdef760f0cf9f555776aa"
-    assert coordinates["source_sha"] == "81b5f75bb998fddcf81f14eb0ee8a86517ac6e5b" and coordinates["real_orders_sent"] == 0
-    assert coordinates["image_id"] == "sha256:916732230ccc773c19e8048936ac7b94d67fd3b071443b95324667c308b0b4bc" and coordinates["attempt"]=="49669068438-1"
+    assert coordinates["deployment_sha"] == "cb35cd48e462500c5b08e94cedc051ab9fe110d3" and coordinates["source_tree"] == "28e535a096a576c816e8f4193a4eca109f7890cc"
+    assert coordinates["source_sha"] == "0b2dc2e64e09787456e8f998cda58499df98b2f0" and coordinates["real_orders_sent"] == 0
+    assert coordinates["image_id"] == "sha256:f9eaf9567da3b23e5c0594810ade129b66130b2ad92a251e22724b4de4ea323a" and coordinates["attempt"]=="49691511096-1"
     from datetime import datetime
     transfer=coordinates["paper_exit_continuity"]
     assert transfer["native_prefixes_verified_after_start"] and transfer["writer_reserved_through_retire"]
-    assert transfer["predecessor_source_sha"]=="2f8f9107181dbaa80a859fcf5ed169e3a7440e0a" and transfer["predecessor_attempt"]=="49657254636-1"
+    assert transfer["predecessor_source_sha"]=="81b5f75bb998fddcf81f14eb0ee8a86517ac6e5b" and transfer["predecessor_attempt"]=="49669068438-1"
     expected=transfer["native_ledger_sha256"]
     assert re.fullmatch("[0-9a-f]{64}",expected)
     cut=datetime.fromisoformat(transfer["checked_at"]).isoformat()
@@ -1315,7 +1377,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("rejected_clocks","marks_census","futures_replay","hold_census","letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("treasury_ledger","rejected_clocks","marks_census","futures_replay","hold_census","letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))

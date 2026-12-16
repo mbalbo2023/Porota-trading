@@ -1,4 +1,4 @@
-name: RC6 · Bound decision events against adjacent position snapshots 301 READ_ONLY
+name: RC6 · Verify deployed allocation, immutable FCI ledger and P7 marks 302 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 53c27c250cb1684becd2a279b96a0d1e1ee6ea10
+          ref: cb35cd48e462500c5b08e94cedc051ab9fe110d3
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -36,9 +36,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-15-1[89]|2026-12-15-2[0-3]) ;; *) exit 1 ;; esac
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 53c27c250cb1684becd2a279b96a0d1e1ee6ea10
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 6649a63fc5de1bce58ebdef760f0cf9f555776aa
-          gh run download 49669068438 --name porota-runtime-49669068438-1 --dir "$RUNNER_TEMP/rc6-attestation"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = cb35cd48e462500c5b08e94cedc051ab9fe110d3
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 28e535a096a576c816e8f4193a4eca109f7890cc
+          gh run download 49691511096 --name porota-runtime-49691511096-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
       - name: Cross-check scheduler, scanner and PAPER evidence
         env:
