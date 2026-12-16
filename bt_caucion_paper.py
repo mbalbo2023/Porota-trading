@@ -255,6 +255,14 @@ class CaucionOffer:
             raise ValueError("El vencimiento debe ser posterior a la fecha de inicio")
 
     @property
+    def placement_limit(self):
+        evidence = self.paper_model_evidence or {}
+        if "provider_maximum_principal" in evidence:
+            return min(self.available_principal, decimal_value(
+                evidence["provider_maximum_principal"], "máximo de caución", positive=True))
+        return self.available_principal
+
+    @property
     def interest_days(self):
         # Días corridos reales entre fechas; un viernes a lunes devenga 3,
         # aunque el mercado identifique el plazo como un día hábil.
@@ -264,7 +272,7 @@ class CaucionOffer:
         principal = decimal_value(principal, "capital", positive=True)
         if principal != money(principal) or principal % self.principal_step:
             raise ValueError("Capital incompatible con centavos o paso mínimo")
-        if not self.minimum_principal <= principal <= self.available_principal:
+        if not self.minimum_principal <= principal <= self.placement_limit:
             raise ValueError("Capital fuera del mínimo o de la profundidad disponible")
         interest = money(principal * self.annual_rate_fraction * self.interest_days / self.day_count_basis)
         if self.quoted_total_fees is not None:
@@ -323,7 +331,7 @@ def automatic_liquidity_cap(offer, participation):
         return offer.available_principal
     # Exact live PPI depth stays provider evidence; PAPER participates
     # only up to the configured conservative fraction.
-    return offer.available_principal * participation
+    return min(offer.available_principal * participation, offer.placement_limit)
 
 
 def _runtime_caucion_market_error(at):

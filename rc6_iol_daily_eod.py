@@ -619,6 +619,37 @@ def _resume_pending(payload, at):
     return False
 
 
+def _catalog_asset_retry(entry, previous, failed_at):
+    """Confirm a missing optional asset twice before daily negative caching.
+
+    Catalog.progress already matches the session and full set of identities.
+    A previously valid asset, ambiguous legacy error, absent bars, changed
+    identity or other incident cannot attest consecutive asset misses.
+    """
+    if entry.get("http_status") != 404 or entry["reason"] != "IOL_EOD_ASSET_NOT_FOUND":
+        return False
+    day = failed_at.astimezone(TZ).date()
+    if previous is not None and not (len(previous) == 5 and previous[1] == entry["reason"]
+                                     and previous[3] == 404):
+        return False
+    entry["asset_absence_date"] = day.isoformat()
+    if previous is None or previous[4] != day.isoformat():
+        return False
+    # Same next-ART-day boundary as missing native fund identities. A new
+    # session or new identity discards this optional checkpoint earlier.
+    midnight = datetime.combine(day + timedelta(days=1), datetime.min.time(), TZ)
+    entry["retry_after"] = max(aware_datetime(entry["retry_after"]), midnight).isoformat()
+    return True
+
+
+def _reference_coverage(verified, selected, extension):
+    # Losing the rotating inventory must not turn a partial batch into a
+    # successful one simply because the fixed reference rows were retained.
+    if not isinstance(extension, dict) or extension.get("state") != "OBSERVED":
+        return "NO_VERIFICADO"
+    return "COMPLETE" if verified == selected else "PARTIAL"
+
+
 def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS, budget_seconds=8,
              periodic=False, resume=False):
     """Resume native references under the existing owner's budget and checkpoint."""
@@ -639,6 +670,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
     except (OSError, ValueError):
         previous = {}
     same_dataset = (previous.get("schema") == SCHEMA and previous.get("paper_dataset_id") == dataset
+            and previous.get("source") == "IOL_REST" and previous.get("scope") == SCOPE
             and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
                 {key: value for key, value in previous.items() if key != "receipt_sha256"}))
     if same_dataset:
@@ -680,7 +712,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         entries[key] = value
     deadline, attempted = time.monotonic() + budget_seconds, set()
     batch = dict(stop_reason="BATCH_COMPLETE", http_status=None, rate_cause=None, resume_after=None,
-                 retried=0, gateway_requests=0, deferred=0, held=0, observed=0,
+                 retried=0, gateway_requests=0, deferred=0, held=0, observed=0, catalog_asset_404_deferred=0,
                  http_status_counts=Counter(), backpressure=False)
     for key, target in targets.items():
         if len(attempted) >= max_steps or time.monotonic() >= deadline:
@@ -765,6 +797,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
                 break
             entries[key] = {"state": "HOLD", **error,
                             "retry_after": (failed_at + timedelta(seconds=RETRY_SECONDS)).isoformat()}
+            if key in catalog.batch and _catalog_asset_retry(entries[key], catalog.progress.get(key), failed_at):
+                batch["catalog_asset_404_deferred"] += 1
             if reason in NORMALIZATION_FAILURES:
                 entries[key]["normalization_policy"] = DAILY_BAR_POLICY_VERSION
                 entries[key]["query_policy"] = EOD_QUERY_POLICY
@@ -824,7 +858,8 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         **scope, "verified_native_series": verified,
         "reference_verified_native_series": len(observed)-verified,
         "coverage_state": "COMPLETE" if verified and verified == required_count else "PARTIAL",
-        "reference_coverage_state": "COMPLETE" if len(observed)-verified == scope["reference_required_native_series"] else "PARTIAL",
+        "reference_coverage_state": _reference_coverage(
+            len(observed)-verified, scope["reference_required_native_series"], extension),
         "state": "NATIVE_BARS_OBSERVED" if verified else "NO_VERIFICADO",
         "attempted_this_run": len(attempted), "batch_diagnostic": batch, "pending_series": required_count - verified,
         "reason_counts": dict(reasons), "reference_reason_counts": dict(reference_reasons),
@@ -939,7 +974,9 @@ def read_receipt(database, at):
             or payload.get("coverage_state") != complete):
         raise ValueError("IOL_EOD_COVERAGE_UNVERIFIED")
     return {key: value for key, value in payload.items() if key not in {"entries", "targets", "catalog_progress", "catalog_cursor"}} | {
-        "source_success_at": max(clocks).isoformat() if clocks else None}
+        "source_success_at": max(clocks).isoformat() if clocks else None,
+        "reference_coverage_state": _reference_coverage(
+            reference_verified, len(targets)-required, payload.get("catalog_extension"))}
 
 
 def main():

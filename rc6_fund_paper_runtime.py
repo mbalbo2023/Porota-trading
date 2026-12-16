@@ -32,6 +32,7 @@ from rc6_fund_source_quarantine import (
     FundSourceFact, SETTLEMENT_RECEIPT_REQUIRED, _settlement_authority_pins, inspect_fund_source_bundle,
 )
 from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX as PREFIX
+import rc6_fund_treasury as treasury
 from rc6_paper_runtime_safety import MAX_OPEN_PER_FAMILY
 from rc6_ppi_native_request_receipt import release_coordinates
 from scripts import rc6_operator_paper_rearm as operator
@@ -250,6 +251,8 @@ def locked_decision(broker, db, source, at):
     capacity = portfolio_capacity(broker, "ARS", at, candidate_risk=amount, connection=db)
     if not capacity.admitted:
         raise ValueError(capacity.reason)
+    # The signed channel has already excluded every other open FCI.
+    position_limits.update(treasury.family_allocation(Decimal(0), capacity, amount))
     detail = {"account_scope_sha256": mandate["account_scope_sha256"],
               "class_evidence": asdict(ce), "class_evidence_sha256": fund_evidence_digest(ce),
               "source_sha256": digest(mandate), "binding_sha256": binding.binding_sha256,
@@ -445,6 +448,7 @@ def _native_source(ref, symbol, at):
     if not release:
         raise ValueError("FCI_NATIVE_RELEASE_UNVERIFIED")
     return {"schema": NATIVE_SCHEMA, "symbol": symbol, "market": "BCBA", "currency": "ARS",
+            **treasury.entry_filter(symbol, asset["description"], terms, marks, mark, at),
             "description": asset["description"], "identity_known_at": asset["observed_at"],
             "mark": mark, "source_min_required_date": day.isoformat(),
             "redemption_terms": terms, "release": release,
@@ -505,6 +509,7 @@ def _native_locked_decision(broker, db, source, at):
     capacity = portfolio_capacity(broker, "ARS", at, candidate_risk=amount, connection=db)
     if not capacity.admitted:
         raise ValueError(capacity.reason)
+    position_limits.update(treasury.family_allocation(fund["realized"] - fund["cash_effect"], capacity, amount))
     receipt = {**source, "calendar_date": at.astimezone(TZ).date().isoformat(),
                "paper_policy_sha256": digest(policy),
                "risk_inputs": {"source": "EXISTING_PAPER_BROKER_ENVIRONMENT_POLICY",
@@ -606,7 +611,7 @@ def _redemption_window(at, request_day, due, policy):
             and local.strftime("%H:%M") >= policy["settlement_hhmm"])
 
 
-def native_advancement(store, db, lifecycle_id, at, ref):
+def native_advancement(store, db, lifecycle_id, at, ref, *, assessment=None):
     """Produce deterministic model transitions under the existing ledger lock."""
     rows = [dict(row) for row in db.execute("SELECT * FROM paper_family_lifecycle_events WHERE lifecycle_id=? ORDER BY rowid",
                                            (lifecycle_id,))]
@@ -616,7 +621,7 @@ def native_advancement(store, db, lifecycle_id, at, ref):
     state = rows[-1]["to_state"]
     if entry.get("schema") != NATIVE_SCHEMA:
         raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
-    validate_native_lifecycle(db, lifecycle_id, at)
+    validated = validate_native_lifecycle(db, lifecycle_id, at)
     if aware_datetime(rows[-1]["occurred_at"]) > at:
         raise ValueError("FCI_NATIVE_CLOCK_REWIND")
     proposed = []
@@ -650,13 +655,30 @@ def native_advancement(store, db, lifecycle_id, at, ref):
             # The established holding supplies the units. The next step
             # requires the exact redemption-date NAV before any cash is credited.
             latest_mark = None
-        last_mark = next(json.loads(row["detail_json"])["mark"] for row in reversed(rows)
-                         if "mark" in json.loads(row["detail_json"]))
+        last_mark = validated["mark"]
+        decision = {}
+        if request_due and treasury.enabled():
+            # A rebuilt cache may have lost the first observation. A review
+            # cannot reprice a date already booked or regress over a newer NAV.
+            if latest_mark is not None:
+                if latest_mark["valuation_date"] < last_mark["valuation_date"]:
+                    latest_mark = None
+                elif latest_mark["valuation_date"] == last_mark["valuation_date"]:
+                    if Decimal(latest_mark["nav"]) != Decimal(last_mark["nav"]):
+                        raise ValueError(SAME_DAY_NAV_CONFLICT)
+                    latest_mark = last_mark
+            net = ((_native_value(settled, latest_mark) - Decimal(policy["redemption_fee_ars"]))
+                   .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if latest_mark else None)
+            review = treasury.review(store, db, entry, at, -Decimal(opening["amount"]), net, latest_mark)
+            request_due = review["request"]
+            decision["review"] = review
+            if assessment is not None:
+                assessment.update(review)
         if latest_mark is not None and latest_mark["valuation_date"] > last_mark["valuation_date"]:
-            add("NAV_MARKED", mark=latest_mark)
+            add("NAV_MARKED", mark=latest_mark, **decision)
         if request_due:
             due = business_date(today, entry["redemption_terms"]["business_days"])
-            add("REDEEM_REQUESTED", units=settled["units"], due_date=due.isoformat())
+            add("REDEEM_REQUESTED", units=settled["units"], due_date=due.isoformat(), **decision)
         return proposed
     if state == "REDEEM_REQUESTED":
         requested = rows[-1]
@@ -726,11 +748,17 @@ def validate_native_lifecycle(db, lifecycle_id, at):
                 or state not in TRANSITIONS["FCI"].get(row["from_state"], ())
                 or aware_datetime(row["occurred_at"]) < aware_datetime(prior["occurred_at"])
                 or event.get("schema") != NATIVE_EVENT or event.get("paper_only") is not True
+                or event.get("execution") != "SIMULATION"
                 or event.get("source") != "LOCAL_PAPER_MODEL_NOT_BROKER_RECEIPT"
                 or event.get("policy_sha256") != digest(policy) or event.get("real_routes_used") != []
                 or (state != "REDEEMED" and Decimal(row["amount"]) != 0)):
             raise ValueError("FCI_NATIVE_EVENT_INVALID")
-        if "mark" in event:
+        # A missing mark must never reuse the previous valuation. A
+        # request alone has no authority to introduce a different NAV.
+        requires_mark = state in {"NAV_APPLIED", "SETTLED", "NAV_MARKED", "REDEEMED"}
+        if requires_mark != ("mark" in event) or requires_mark and not isinstance(event["mark"], dict):
+            raise ValueError("FCI_NATIVE_MARK_INVALID")
+        if requires_mark:
             prior_mark = mark
             mark = event["mark"]
             nav_text(mark["nav"])
@@ -873,6 +901,8 @@ def _native_tick(store, at, ref, report):
                 result = executor.advance_native_fund(lifecycle["lifecycle_id"])
                 state = result["state"]
                 item.update(state=state, lifecycle_id=lifecycle["lifecycle_id"], code="FCI_NATIVE_PAPER_" + state)
+                if result.get("review"):
+                    item.update(code=result["review"]["code"], review=result["review"])
                 if state in {"SUBSCRIBE_REQUESTED", "PENDING"} and result["idempotent"]:
                     valuation_day = aware_datetime(lifecycle["opening_at"]).astimezone(TZ).date()
                     item.update(code=SUBSCRIPTION_WAITING_NAV, lifecycle_state=state,

@@ -78,15 +78,17 @@ def _read_inventory(reader, now, include_candidates, routes, identity_counts):
     from bv_paper_runtime import iol_reference_inventory
     from rc6_iol_market_gateway import iol_gateway_identities
     with closing(reader.connect()) as read:
-        overflow = frozenset()
-        if include_candidates:
-            overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
-                SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
-                WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
         present = read.execute("""SELECT 1 FROM sqlite_master
                 WHERE type='table' AND name='financial_instrument_catalog'""").fetchone()
         if present:
             present = read.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone()
+        # The candidate-only fallback cannot widen a live inventory. Avoid
+        # scanning and parsing it when the Gateway supplies the read scope.
+        overflow = frozenset()
+        if not present and include_candidates:
+            overflow = iol_gateway_identities((tuple(row) for row in read.execute("""
+                SELECT ticker,instrument_type,market,currency,settlement FROM candidate_identity_v2
+                WHERE can_simulate=1 AND status='AVAILABLE' AND market='BYMA'""")), daily_reference=True)
     reader.check()
     if not present:
         return (), overflow
@@ -289,6 +291,8 @@ class Catalog:
                     self.cursor["resume_daily"] = label
             elif entry.get("retry_after"):
                 self.progress[label] = [fingerprint, entry["reason"], entry["retry_after"], entry.get("http_status")]
+                if "asset_absence_date" in entry:
+                    self.progress[label].append(entry["asset_absence_date"])
             else:
                 continue
             key = ("retry|" if retry else "") + family

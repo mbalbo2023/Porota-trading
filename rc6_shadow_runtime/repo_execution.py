@@ -14,7 +14,7 @@ from bs_instrument_contracts import aware_datetime, decimal_value
 from bt_caucion_paper import CaucionOffer, TZ, caucion_cash_amounts, money
 from df_caucion_end_of_day_sweep_hf6 import plan_sweep
 from di_caucion_cash_sweep_runtime_hf6 import paper_schedule
-from rc6_caucion_repo_book import MAX_BOOK_AGE_SECONDS
+from rc6_caucion_repo_book import MAX_BOOK_AGE_SECONDS, reference_maximum
 from rc6_cauciones_contract import (COLOCADORA_CLOSE, COLOCADORA_OPEN, gross_interest,
                                     parse_ticker, theoretical_liquidity_date)
 
@@ -104,7 +104,7 @@ def _plan(offers, at, currency, participation, deadline):
 
 
 def _allocation(currency, days, due, rate, minimum, capacity, observation, entry, *,
-                basis, reference, provenance):
+                basis, reference, provenance, maximum=None):
     ticker = PREFIX[currency] + str(days)
     funds, reserve = FUNDING[currency]
     start = observation.astimezone(TZ).date()
@@ -124,7 +124,11 @@ def _allocation(currency, days, due, rate, minimum, capacity, observation, entry
         raise _Hold("REPO_MINIMUM_EXCEEDS_FREE_CASH")
     if capacity * participation < minimum:
         raise _Hold("REPO_BID_PARTICIPATION_BELOW_MINIMUM")
-    principal = min(funds - reserve, capacity * participation).to_integral_value(rounding=ROUND_DOWN)
+    capital = min(funds - reserve, capacity * participation)
+    if maximum is not None:
+        capital = min(capital, maximum)
+        provenance = {**provenance, "provider_maximum_principal": str(maximum)}
+    principal = capital.to_integral_value(rounding=ROUND_DOWN)
     fee, cost_provenance = _fees(currency, ticker, principal, rate, days)
     # A fixed scenario fee for this exact principal lets the pure allocator check
     # affordability in either currency. The source and journal identify it as modeled.
@@ -289,6 +293,10 @@ def _observed(row, currency, section, at):
         raise _Hold("REPO_BID_FIELDS_DISAGREE")
     minimum = _amount(row.get("minimum_amount"), "REPO_MINIMUM_UNVERIFIED")
     try:
+        maximum = reference_maximum(row, minimum)
+    except ValueError as exc:
+        raise _Hold(str(exc)) from None
+    try:
         due = datetime.fromisoformat(row["due_date"].replace("Z", "+00:00")).date()
     except (TypeError, ValueError, AttributeError, KeyError):
         raise _Hold("REPO_MATURITY_UNVERIFIED") from None
@@ -296,7 +304,7 @@ def _observed(row, currency, section, at):
     reference = f"IOL_REST:{currency}:{observed.astimezone(TZ).date()}:{native_id}:{due}:COLOCADORA"
     return _allocation(
         currency, days, due, rate, minimum, available, observed, at,
-        basis="OBSERVED_INPUT_MODEL", reference=reference,
+        basis="OBSERVED_INPUT_MODEL", reference=reference, maximum=maximum,
         provenance={"source": "IOL_REST", "source_path": "/broker/market-data/repos/quotes",
                     "clock_basis": "LOCAL_HTTP_RECEIPT", "section_at": section.isoformat(),
                     "term_id": native_id, "provider_due_date": row["due_date"],

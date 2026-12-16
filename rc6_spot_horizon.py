@@ -320,7 +320,9 @@ def record_path(db, supervisor, p, q, at, assessment, previous, cause, attempted
                 "scope": "OBSERVED_BIDS_FULL_LOT_BEFORE_PARTIAL_SALES"}
     observed = _observe(db, supervisor.broker, p, q, at, assessment, path, cause,
                         previous and previous["cause"])
-    if not observed and not cause:
+    # A MaxHold revalidation can see the same book twice. Updating its
+    # receipt must preserve the already observed path without double counting.
+    if not observed and not cause and not assessment.get("max_hold_review"):
         return False
     assessment["shadow_path"] = path
     if observed and path.get("last_status") == "FULL_LOT_MARK":
@@ -342,6 +344,14 @@ def record_path(db, supervisor, p, q, at, assessment, previous, cause, attempted
                         first_deadline=continuation["deadline_at"], first_clock="OVERNIGHT_CARRY_EXIT",
                         seconds_to_deadline=(aware_datetime(continuation["deadline_at"])
                                              - aware_datetime(p["opened_at"])).total_seconds())
+        elif "max_hold_review" in json.loads(p["features_json"]).get("exit_policy", {}):
+            first = db.execute("""SELECT detail FROM paper_events
+                WHERE event_type='PAPER_MAX_HOLD_REVIEW' AND paper_id=?""", (p["paper_id"],)).fetchone()
+            if first:
+                deadline = json.loads(first[0])["deadline_at"]
+                plan.update(original_deadline=plan["first_deadline"], original_clock=plan["first_clock"],
+                            first_deadline=deadline, first_clock="INTRADAY_REVIEW_LIMIT",
+                            seconds_to_deadline=(aware_datetime(deadline) - aware_datetime(p["opened_at"])).total_seconds())
         intent = previous["due_at"] if previous and previous["cause"] else at
         lag = (aware_datetime(intent) - aware_datetime(plan["first_deadline"])).total_seconds()
         heartbeat = db.execute("SELECT heartbeat_at,state FROM paper_supervisor_state WHERE id=1").fetchone()
@@ -407,6 +417,11 @@ def settlement_comparison(db, p, reason, at, total_net):
                        (p["paper_id"],)).fetchone()
     if carry:
         result["actual_minus_eod_mark"] = str(total_net - Decimal(json.loads(carry[0])["immediate_exit_net"]))
+    if "max_hold_review" in features.get("exit_policy", {}):
+        review = db.execute("""SELECT detail FROM paper_events
+            WHERE event_type='PAPER_MAX_HOLD_REVIEW' AND paper_id=?""", (p["paper_id"],)).fetchone()
+        if review:
+            result["actual_minus_max_hold_mark"] = str(total_net - Decimal(json.loads(review[0])["immediate_exit_net"]))
     db.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                (at,"PRODUCTION_PAPER","PAPER_SPOT_SHADOW_COMPARISON",p["paper_id"],
                 json.dumps(result, separators=(",", ":"))))

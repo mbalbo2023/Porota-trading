@@ -506,11 +506,15 @@ class IOLRestReadOnly:
             raise IOLRestError("IOL_REST_ASSET_IDENTITY_UNVERIFIED")
         trading = _object(data.get("trading_info"))
         raw_type = str(data.get("asset_type") or data.get("type") or "")
+        links = data.get("related_symbols")
+        # A malformed map and an omitted one have different diagnostic value.
+        # Keep no arbitrary strings from a malformed provider payload.
+        related = ({key: links.get(key) for key in ("ars", "dollar", "cable")}
+                   if isinstance(links, dict) else [])
         return {"symbol": symbol, "market": market, "currency": data.get("currency"),
                 "type": ASSET_TYPES.get(raw_type.strip().upper(), raw_type),
                 "provider_asset_type": raw_type,
-                **({"related_symbols": {key: data["related_symbols"].get(key)
-                    for key in ("ars", "dollar", "cable")}} if isinstance(data.get("related_symbols"), dict) else {}),
+                **({"related_symbols": related} if links is not None else {}),
                 "description": data.get("description") or data.get("name"),
                 "units_per_lot": data.get("units_per_lot"),
                 "term": data.get("default_settlement_term"),
@@ -630,8 +634,13 @@ class IOLRestReadOnly:
         if resolution and diagnostic is not None:
             diagnostic["first_level_resolution"] = resolution
         bid = sides.get("bid", {})
+        # Keep missing distinct from explicitly invalid without forwarding
+        # arbitrary provider text into the persisted reference.
+        maximum = term.get("max_amount")
         return {"term_days": days, "term_id": term["term_id"], "side": "COLOCADORA", "currency": currency,
                 "due_date": term.get("due_date"), "minimum_amount": term.get("min_amount"),
+                **({"maximum_amount": maximum if type(maximum) in (int, float) else None}
+                   if "max_amount" in term else {}),
                 "tna": bid.get("rate"), "available_amount": bid.get("amount"),
                 "provider_book_sides": sides, "book_position": best.get("position"), **comparison,
                 "received_at": datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),

@@ -739,9 +739,38 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         and saved.bearer_renew_at == self._rest.active["renew_at"]
                         and saved.bearer_sha256 == sha256(bearer.encode()).digest()):
                     partial = saved
-            asset = partial.payload if partial else self._rest.call(
-                "get_asset_info", {"symbol": symbol, "market": market})
-            validate_asset_identity(asset, keys[0])
+            def daily_read(stage, read, *args):
+                # OAuth can fail inside either call. Only a confirmed market
+                # request on this exact owner scope can identify a missing
+                # asset or history endpoint.
+                before = self._rest.wire_attempts - self._rest.oauth_attempts
+                try:
+                    return read(*args)
+                except IOLRestError as exc:
+                    if (exc.status_code == 404 and str(exc) == "IOL_REST_HTTP_ERROR"
+                            and self._rest.wire_attempts - self._rest.oauth_attempts == before + 1
+                            and self._scope is scope):
+                        raise IOLRestError(f"IOL_EOD_{stage}_NOT_FOUND", status_code=404,
+                                           retry_after=exc.retry_after) from exc
+                    raise
+
+            asset = partial.payload if partial else daily_read(
+                "ASSET", self._rest.call, "get_asset_info", {"symbol": symbol, "market": market})
+            try:
+                validate_asset_identity(asset, keys[0])
+            except IOLRestError as exc:
+                # EOD persists a reason code, not the scanner's rejection
+                # payload. Distinguish currency conflicts from missing links.
+                if str(exc) == "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED":
+                    venue = {"USD_MEP": "MEP", "USD_CCL": "CCL"}.get(keys[0][3])
+                    evidence = getattr(exc, "scanner_evidence", {})
+                    cause = evidence.get("venue_reason")
+                    if asset.get("currency") not in ("USD", keys[0][3]):
+                        raise IOLRestError("IOL_ASSET_CURRENCY_UNVERIFIED") from exc
+                    if venue and cause in ("LINKS_ABSENT", "LINKS_INVALID", "LINK_MISSING",
+                                          "LINK_MISMATCH", "LINK_DUPLICATE"):
+                        raise IOLRestError(f"IOL_EOD_{venue}_{cause}") from exc
+                raise
             # The provider can spell LETRAS as Letras. Only bind the type
             # after the native identity matched the unique catalog family.
             received = partial.received_at if partial else aware_datetime(self._clock())
@@ -750,7 +779,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 partial = _AssetReceipt(asset, received, governor.clock() + DAILY_ASSET_TTL_SECONDS,
                                         sha256(bearer.encode()).digest(), self._rest.active["renew_at"])
             try:
-                raw = read_session_envelope(self._rest, symbol, market, session)
+                raw = daily_read("BARS", read_session_envelope, self._rest, symbol, market, session)
             except CircuitOpenError as exc:
                 if partial and scope is self._scope and partial.expires_at > governor.clock():
                     self._pending_daily_asset = (scope, key, partial)
@@ -1898,6 +1927,15 @@ class IOLGatewayReferenceClient(IOLGatewayClient):
                 except IOLRestError as exc:
                     if exc.status_code != 404:
                         self.repo_observation["failure"] = _repo_read_cause("BOOK", exc)
+                        # The aggregate BOOK_UNVERIFIED alone cannot distinguish
+                        # local scheduling from transport or native format errors.
+                        if str(exc) in (
+                                "IOL_GATEWAY_RATE_HOLD", "IOL_GATEWAY_SCHEDULER_HOLD",
+                                "IOL_GATEWAY_READ_DEADLINE", "IOL_GATEWAY_IPC_UNAVAILABLE",
+                                "IOL_GATEWAY_REPO_TERM_UNVERIFIED", "IOL_GATEWAY_RECEIPT_UNVERIFIED",
+                                "IOL_GATEWAY_MARKET_WINDOW_CLOSED", "IOL_REST_TRANSPORT_UNAVAILABLE",
+                                "IOL_REST_RESPONSE_UNVERIFIED", "IOL_REST_AUTH_ON_HOLD"):
+                            attempt["read_reason"] = str(exc)
                         raise  # Keep auth, rate and shared source failures on the existing circuit.
                     attempt["status"] = "TENOR_NOT_FOUND"
                     continue  # A vanished tenor does not void the other exact books.

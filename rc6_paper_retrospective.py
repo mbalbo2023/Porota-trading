@@ -26,6 +26,7 @@ NAME = "rc6_paper_retrospective_latest.json"
 MAX_POSITIONS = 10000
 MAX_FILLS = 50000
 MAX_DECISIONS = 200000
+MAX_VALUATIONS_PER_CURRENCY = 50000
 MAX_SECONDS = 5
 MAX_JSON_BYTES = 65536
 MAX_BODY_BYTES = 24 * 1024 * 1024
@@ -38,6 +39,15 @@ CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}\Z")
 
 class ReadBudget(ValueError):
     pass
+
+
+class ValuationIssue(ValueError):
+    """Safe diagnostic metadata for an unreconciled currency."""
+
+    def __init__(self, reason, unit, last_movement, measured=None):
+        super().__init__(reason)
+        self.detail = {"currency": unit, "last_movement_at": last_movement.isoformat(),
+                       "measured_at": measured.isoformat() if measured else None}
 
 
 def _object(raw):
@@ -350,6 +360,47 @@ def _specialized(reader, at):
             "futures": future_rows, "fixed_income_cash_entries": fi_cash}
 
 
+def _realized_at_cutoff(reader, unit, last_movement, at, realized):
+    """Keep native publication order and skip only demonstrably later marks.
+
+    The postclose cutoff precedes the WAL snapshot. Use the existing
+    (currency, id DESC) index and compare aware instants in Python: native
+    stamps mix UTC and ART and SQLite date functions lose microseconds.
+    Never search past a stale, malformed or contradictory eligible mark.
+    """
+    seen = 0
+    rows = reader.conn.execute("""SELECT id,
+        CASE WHEN length(CAST(measured_at AS BLOB))<=256 THEN measured_at END AS measured_at
+        FROM paper_equity_by_currency WHERE currency=? ORDER BY id DESC LIMIT ?""",
+        (unit, MAX_VALUATIONS_PER_CURRENCY + 1))
+    for seen, row in enumerate(rows, 1):
+        reader.check()
+        if seen > MAX_VALUATIONS_PER_CURRENCY:
+            raise ValuationIssue("PAPER_REALIZED_VALUATION_ROW_BUDGET", unit, last_movement)
+        try:
+            measured = _clock(row["measured_at"])
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValuationIssue("PAPER_REALIZED_VALUATION_CLOCK_UNVERIFIED", unit, last_movement) from exc
+        if measured > at:
+            continue
+        if measured < last_movement:
+            raise ValuationIssue("PAPER_REALIZED_VALUATION_PRECEDES_MOVEMENT", unit, last_movement, measured)
+        # Read the amount only for the selected row in this same snapshot.
+        value = reader.conn.execute("""SELECT CASE WHEN length(CAST(realized_pnl AS BLOB))<=256
+            THEN realized_pnl END FROM paper_equity_by_currency WHERE currency=? AND id=?""",
+            (unit, row["id"])).fetchone()
+        try:
+            pnl = _decimal(value[0])
+        except (ValueError, TypeError, DecimalException) as exc:
+            raise ValuationIssue("PAPER_REALIZED_VALUATION_AMOUNT_UNVERIFIED", unit, last_movement, measured) from exc
+        if pnl != realized:
+            raise ValuationIssue("PAPER_REALIZED_VALUATION_PNL_MISMATCH", unit, last_movement, measured)
+        return {"equity_id": row["id"], "measured_at": row["measured_at"],
+                "last_movement_at": last_movement.isoformat()}
+    reason = "PAPER_REALIZED_VALUATION_FUTURE_ONLY" if seen else "PAPER_REALIZED_VALUATION_MISSING"
+    raise ValuationIssue(reason, unit, last_movement)
+
+
 def _specialized_realized(reader, at, spot, specialized, operations):
     """Reconcile realized PAPER net, never purchasing power, broker cash or unrealized marks."""
     from rc6_fund_paper_runtime import validate_native_lifecycle
@@ -399,16 +450,17 @@ def _specialized_realized(reader, at, spot, specialized, operations):
             raise ValueError("SPECIALIZED_FCI_CASH_UNRECONCILED")
         cash[unit] += expected_cash
         funds[unit] += realized
+    columns = {row[1]: row for row in reader.conn.execute("PRAGMA table_info(paper_equity_by_currency)")}
+    if (not {"id", "currency", "measured_at", "realized_pnl"} <= columns.keys()
+            or [name for name, col in columns.items() if col[5]] != ["id"]
+            or columns["id"][2].upper() != "INTEGER"):
+        raise ValueError("PAPER_REALIZED_VALUATION_SCHEMA_UNVERIFIED")
     proof = {}
     for unit in sorted(latest):
         reader.check()
-        value = reader.conn.execute("""SELECT measured_at,realized_pnl FROM paper_equity_by_currency
-            WHERE currency=? ORDER BY id DESC LIMIT 1""", (unit,)).fetchone()
         realized = spot.get(unit, Decimal(0)) + funds[unit] + repos[unit]
-        if (not value or not latest[unit] <= _clock(value["measured_at"]) <= at
-                or _decimal(value["realized_pnl"]) != realized):
-            raise ValueError("PAPER_REALIZED_VALUATION_UNRECONCILED")
-        proof[unit] = {"measured_at": value["measured_at"], "fund_cash_effect": str(cash[unit]),
+        mark = _realized_at_cutoff(reader, unit, latest[unit], at, realized)
+        proof[unit] = {**mark, "fund_cash_effect": str(cash[unit]),
                        "fund_realized": str(funds[unit]), "caucion_realized": str(repos[unit]),
                        "paper_realized": str(realized)}
     return proof
@@ -543,6 +595,7 @@ def _build(reader, identity, at, source):
     proof = {}
     account_net = None
     account_state = "NO_VERIFICADO"
+    account_detail = None
     account_reason = "SPECIALIZED_CASH_OR_UNRECONCILED_POSITION_REQUIRES_SEPARATE_ACCOUNT_PROOF"
     books = ("paper_cauciones", "paper_family_lifecycle", "paper_family_lifecycle_events",
              "paper_future_positions", "paper_fi_cash_entries")
@@ -553,7 +606,9 @@ def _build(reader, identity, at, source):
         if not any(specialized.values()):
             account_net = {key: str(value) for key, value in net.items()}
             account_state, account_reason = "RECONCILED_SPOT_ACCOUNT", ""
-        elif "paper_equity_by_currency" in reader.tables:
+        elif "paper_equity_by_currency" not in reader.tables:
+            account_reason = "PAPER_REALIZED_VALUATION_SOURCE_MISSING"
+        else:
             reader.phase = "PAPER_REALIZED_RECONCILIATION"
             try:
                 proof = _specialized_realized(reader, at, net, specialized, operations)
@@ -561,6 +616,8 @@ def _build(reader, identity, at, source):
                 account_state, account_reason = "RECONCILED_PAPER_REALIZED", ""
             except ReadBudget:
                 raise
+            except ValuationIssue as exc:
+                account_reason, account_detail = _error(exc), exc.detail
             except (KeyError, TypeError, AttributeError, IndexError, ArithmeticError, ValueError) as exc:
                 account_reason = _error(exc)
     reader.check()
@@ -575,6 +632,7 @@ def _build(reader, identity, at, source):
             "invalid_clock_counts": invalid, "historical_trajectory_state": "HISTORICAL_INPUTS_NOT_RETAINED",
             "external_audits": "ACTIONS_ARTIFACTS_NOT_MOUNTED_NOT_USED_TO_RESTRICT_NATIVE_DENOMINATOR"},
         "limits": {"positions": MAX_POSITIONS, "fills_and_family_events": MAX_FILLS,
+                   "valuations_per_currency": MAX_VALUATIONS_PER_CURRENCY,
                    "actionable_decisions": MAX_DECISIONS, "query_seconds": MAX_SECONDS, "json_bytes": MAX_BODY_BYTES},
         "roster": roster, "operations": operations, "orphan_fills": orphans, "specialized": specialized,
         "legacy_gate_reason_cases": _legacy_gate_reasons(reader),
@@ -583,6 +641,7 @@ def _build(reader, identity, at, source):
             "spot_realized_fees_by_currency": {key: str(value) for key, value in fees.items()},
             "account_realized_net_by_currency": account_net, "specialized_proof": proof,
             "account_net_state": account_state, "account_net_reason": account_reason,
+            "account_net_detail": account_detail,
             "open_positions": sum(row.get("effective_state") == "OPEN" for row in operations),
             "original_exit_assessments": len(originals), "first_triggers": len(triggers),
             "no_optimality_claim": True}}
@@ -654,6 +713,8 @@ def materialize(*, at, db_path=None, root=None):
             "reason": payload.get("reason"), "counts": {key: payload.get("coverage", {}).get(key)
                 for key in ("positions", "fills", "simulated_order_intents")},
             "coverage": {"all_retained_rows_read": payload["coverage"]["all_retained_rows_read"],
+                         "account_net_state": payload["totals"]["account_net_state"] if payload["totals"] else "NO_VERIFICADO",
+                         "account_net_reason": payload["totals"]["account_net_reason"] if payload["totals"] else payload["reason"],
                          "sessions": len(payload.get("roster", [])),
                          "first_session": payload["roster"][0]["session_date_art"] if payload.get("roster") else None,
                          "last_session": payload["roster"][-1]["session_date_art"] if payload.get("roster") else None,

@@ -7,7 +7,7 @@ from cr_pending_settlement_diagnostics_hf6 import TZ, receipt_page
 
 from .components import definition_list, e, fields, notice
 from .paper_evidence import clock
-from .projection import Page, age, utc_clock
+from .projection import Page, age, decimal_amount, utc_clock
 from .view_common import (render_table, BALANCES, BALANCE_DETAIL, DAILY_RISK,
                           POSITIONS, POSITION_DETAIL, PERFORMANCE, PERFORMANCE_DETAIL)
 
@@ -125,7 +125,6 @@ def exposure_breakdown(p, balance):
     """Reproduce the broker's capital decomposition at the valuation clock in the same RO transaction."""
     import sqlite3
     from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot
-    from .projection import decimal_amount
 
     store = p.store
     value = decimal_amount(balance.get("exposure"))
@@ -198,6 +197,134 @@ def portfolio_bridge(p):
             "<a href='/trading/cauciones'>Vencimientos de cauciones</a></p></section>")
 
 
+def _reserved_funds(p):
+    """Match portfolio_capacity's unpaid subscriptions, never the latest parent state alone."""
+    from decimal import Decimal
+    from bs_instrument_contracts import decimal_value
+    from rc6_fund_paper_runtime import NATIVE_SCHEMA, validate_native_lifecycle
+    from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
+    from rc6_paper_runtime_safety import MAX_OPEN_PER_FAMILY
+
+    cut = utc_clock(p.now)
+    errors = len(p.store.errors)
+    # Resolve only the open automatic ARS cycles. A future payment must not
+    # erase yesterday's reserve. Skip closed histories before reading any NAV.
+    rows = p.store.query("""
+        SELECT l.lifecycle_id, l.state, l.updated_at, l.ledger_total, s.amount,
+               utc_clock(s.occurred_at) AS opened, json_valid(s.detail_json) AS valid,
+               CASE WHEN json_valid(s.detail_json)
+                    THEN json_extract(s.detail_json,'$.fci_entry_v1.schema') END AS model,
+               (SELECT v.to_state FROM paper_family_lifecycle_events v
+                WHERE v.family='FCI' AND v.lifecycle_id=l.lifecycle_id AND utc_clock(v.occurred_at)<=?
+                ORDER BY v.rowid DESC LIMIT 1) AS phase
+        FROM paper_family_lifecycle l LEFT JOIN paper_family_lifecycle_events s
+            ON s.lifecycle_id=l.lifecycle_id AND s.family='FCI' AND s.to_state='SUBSCRIBE_REQUESTED'
+        WHERE l.family='FCI' AND l.currency='ARS' AND l.lifecycle_id GLOB ?
+          AND COALESCE(utc_clock(s.occurred_at),'')<=?
+          AND (l.state!='REDEEMED' OR COALESCE(utc_clock(l.updated_at),'Z')>? OR NOT EXISTS (
+              SELECT 1 FROM paper_family_lifecycle_events r
+              WHERE r.family='FCI' AND r.lifecycle_id=l.lifecycle_id AND r.to_state='REDEEMED'
+                AND utc_clock(r.occurred_at)=utc_clock(l.updated_at) AND decimal_sign(r.amount)=1))
+        LIMIT ?""", (cut, FCI_PARKING_PREFIX + "*", cut, cut, MAX_OPEN_PER_FAMILY + 1))
+    if (len(p.store.errors) != errors or len(rows) > MAX_OPEN_PER_FAMILY
+            or len({r["lifecycle_id"] for r in rows}) != len(rows)):
+        raise ValueError("FCI_RESERVE_UNVERIFIED")
+    result = dict.fromkeys(("pending", "held", "redeeming", "principal", "marked"), Decimal(0))
+    phases = {"SUBSCRIBE_REQUESTED": "pending", "PENDING": "pending", "NAV_APPLIED": "pending",
+              "SETTLED": "held", "NAV_MARKED": "held", "REDEEM_REQUESTED": "redeeming"}
+    dates = set()
+    for row in rows:
+        group = phases[row["phase"]]
+        principal = -decimal_value(row["amount"], "FCI debit")
+        if not row["opened"] or not row["valid"] or principal <= 0 or (utc_clock(row["updated_at"]) <= cut and
+                (row["phase"] != row["state"] or decimal_amount(row["ledger_total"]) != -principal)):
+            raise ValueError("FCI_PRINCIPAL_MISMATCH")
+        result[group] += principal
+        result["principal"] += principal
+        if row["model"] == NATIVE_SCHEMA:
+            fact = validate_native_lifecycle(p.store.connection, row["lifecycle_id"], p.now)
+            if fact["state"] != row["phase"] or fact["paid"] != principal:
+                raise ValueError("FCI_RECEIPT_MISMATCH")
+            if group != "pending" and result["marked"] is not None:
+                result["marked"] += fact["value"]
+                dates.add(fact["mark"]["valuation_date"])
+        elif group != "pending":
+            result["marked"] = None
+    if dates and result["marked"] is not None:
+        result["dates"] = " · ".join(sorted(dates))
+    return dict(result, currency="ARS", count=len(rows), cut=p.now.isoformat())
+
+
+def _fund_budget(p, principal):
+    """What today's admission settings would imply on the dated ARS base."""
+    import os
+    from rc6_fund_treasury import enabled, share as budget_share
+
+    if p.market_provider != "IOL_REST" or not p.store.columns("paper_daily_risk"):
+        return {}
+    rows = p.store.query("""SELECT day,baseline_equity,limit_pct,loss_budget,evaluated_at,state
+        FROM paper_daily_risk WHERE currency='ARS' AND day<=? ORDER BY day DESC LIMIT 2""",
+        (p.now.astimezone(TZ).date().isoformat(),))
+    if not rows or (len(rows) > 1 and rows[0]["day"] == rows[1]["day"]):
+        return {}
+    row = rows[0]
+    at = clock(row["evaluated_at"])
+    base, hard, loss = (decimal_amount(row[k]) for k in ("baseline_equity", "limit_pct", "loss_budget"))
+    soft = decimal_amount(os.getenv("PAPER_DAILY_SOFT_STOP_PCT"))
+    current_hard = decimal_amount(os.getenv("MAX_DAILY_LOSS_PCT"))
+    share = budget_share() if enabled() else None
+    if (not at or at > p.now or at.astimezone(TZ).date().isoformat() != row["day"]
+            or row["state"] not in {"READY", "LATCHED", "STALE_MARKS"}
+            or None in (base, hard, soft, share, current_hard)
+            or not (0 < soft <= current_hard <= 100 and 0 < share <= 1)
+            or not (base > 0 and 0 < hard <= 100 and loss == base * hard / 100)):
+        return {}
+    budget = base * soft / 100
+    return dict(baseline=base, evaluated=row["evaluated_at"], soft=soft, budget=budget,
+                fraction=100 * principal / budget, maximum=100 * share, ceiling=budget * share)
+
+
+def fund_risk_panel(p):
+    import sqlite3
+
+    if p.filters.get("currency") not in (None, "", "ARS"):
+        return ""
+    heading = "<section class='panel' data-fci-risk><h2>Riesgo de FCI automáticos · ARS</h2>"
+    try:
+        if not all(p.store.columns(table) for table in ("paper_family_lifecycle", "paper_family_lifecycle_events")):
+            raise ValueError("FCI_LEDGER_MISSING")
+        data = _reserved_funds(p)
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+        return heading + notice("Falta conciliar las suscripciones y los pagos de fondos en ARS.") + "</section>"
+    columns = fields("cut|Corte de fondos|datetime;count|Suscripciones sin pago de rescate|count;"
+                     "principal|Principal reservado hasta el pago|exact_cash;pending|Pendiente de liquidar|exact_cash;"
+                     "held|Principal de tenencias liquidadas|exact_cash;redeeming|Principal en rescate|exact_cash")
+    if data.get("dates"):
+        columns += fields("marked|Valor de tenencias y rescates a las últimas cuotapartes|money;dates|Fechas de valuación")
+    try:
+        budget = _fund_budget(p, data["principal"])
+    except (ArithmeticError, ValueError, TypeError):
+        budget = {}
+    if budget:
+        columns += fields("evaluated|Evaluación de referencia|datetime;baseline|Capital base diario|money;"
+                          "soft|Freno de aperturas vigente|percent;budget|Presupuesto proyectado de riesgo|money;"
+                          "fraction|Porción ocupada por FCI|percent;maximum|Tope de FCI para nuevas suscripciones|percent;"
+                          "ceiling|Tope proyectado de principal FCI|money")
+        note = ("La simulación aplica la política vigente al último capital base indicado. "
+                "Para conocer el límite histórico y el margen de otras operaciones hace falta verificar "
+                "las reglas de esa rueda y el resto de la cartera.")
+        if data["principal"] >= budget["ceiling"]:
+            note += " El principal ya alcanza o supera el tope para nuevas suscripciones."
+    else:
+        note = "Falta una base diaria de ARS conciliada con fecha y límites verificables para calcular la proporción."
+    if data["marked"] is None:
+        note += " Falta una cuotaparte verificada para calcular el valor conjunto de las tenencias y rescates."
+    return (heading + definition_list({**data, **budget}, columns) +
+            "<p>Porota reserva el importe suscripto hasta acreditar el rescate, aunque cambie el valor de las "
+            "cuotapartes. Un rescate solicitado aún no devuelve efectivo a la caja.</p>"
+            f"<p>{note}</p><a href='/trading/tesoreria#fondos'>Ver suscripciones y rescates</a></section>")
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         balances = p.balances()
@@ -214,7 +341,7 @@ def render(p, destination, tab):
         return render_table(p, destination, tab, balances, "Patrimonio y caja PAPER por moneda", BALANCES, balance_detail,
                             identity=False, evidence=False,
                             note="Cada patrimonio se coteja con caja disponible, cobros a liquidar, exposición, capital y "
-                                 "devengamiento de cauciones y PnL no realizado de futuros del mismo asiento.") + links
+                                 "devengamiento de cauciones y PnL no realizado de futuros del mismo asiento.") + links + fund_risk_panel(p)
     if tab == "limites":
         def detail(row):
             columns = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio evaluado|money;daily_loss|Pérdida neta diaria medida|money;latch_state|Activación del límite;detail|Motivo de DailyRisk;evaluated_at|Evaluado|datetime;source|Fuente")
@@ -223,7 +350,7 @@ def render(p, destination, tab):
             return columns
         return render_table(p, destination, tab, p.risk(), "Límites diarios PAPER por moneda", DAILY_RISK, detail,
                             identity=False, evidence=False,
-                            note="DailyRisk evalúa la pérdida diaria de valuación y el resultado realizado por moneda. Los topes de estrategia y familia figuran en los recibos de admisión de cada operación (trade_gate_evaluations).")
+                            note="DailyRisk evalúa la pérdida diaria de valuación y el resultado realizado por moneda. Los topes de estrategia y familia figuran en los recibos de admisión de cada operación (trade_gate_evaluations).") + fund_risk_panel(p)
     if tab == "exposicion":
         currency = p.filters.get("currency")
         scope = (f"Moneda de la exposición <strong>{e(currency)}</strong> · "

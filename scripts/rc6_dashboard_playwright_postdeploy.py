@@ -70,11 +70,52 @@ if sys.argv[1] in {'paper_retrospective','scalping'}:
  sys.stdout.buffer.write(read_release_report(sys.argv[1],expected_sha=sys.argv[2]))
 elif sys.argv[1]=='validation':
  print(json.dumps(milestone_source_contract(read()),separators=(',',':')))
+elif sys.argv[1]=='daily_hold_plan':
+ from scripts.rc6_dashboard_playwright_postdeploy import daily_hold_plan
+ print(json.dumps(daily_hold_plan(database_path()),separators=(',',':')))
 else:
  with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
   db.execute('PRAGMA query_only=ON')
   print(json.dumps(fci_source_receipt(db,sys.argv[2]),separators=(',',':')))
 """
+
+
+def daily_hold_plan(database, *, now=None):
+    """Compile the actual closing-view projections without reading the ledger twice."""
+    from rc6_trader_dashboard.daily import hold_reasons
+    from rc6_trader_dashboard.projection import Projection, Store, TZ
+
+    tables = ("paper_decisions", "trade_gate_evaluations")
+    access = dict.fromkeys(tables, "NO_VERIFICADO")
+    indexed = dict.fromkeys(tables, False)
+
+    class Plans(Store):
+        def query(self, sql, params=()):
+            if sql.startswith("PRAGMA table_info("):
+                return super().query(sql, params)
+            # The producer owns the SQL, predicates and clock bindings. A scan
+            # of an aggregate CTE is not a scan of the underlying ledger.
+            rows = super().query("EXPLAIN QUERY PLAN " + sql, params)
+            for row in rows:
+                words = row["detail"].split()
+                if len(words) < 2 or words[0] not in ("SEARCH", "SCAN"):
+                    continue
+                method, table = words[:2]
+                if table in access and access[table] != "SCAN":
+                    access[table] = method
+                    indexed[table] = "INDEX" in words
+            return []
+
+    with Plans(database, now=now) as store:
+        session = store.now.astimezone(TZ).date()
+        hold_reasons(Projection(store), session)
+        return {"session_art": session.isoformat(), "access": access, "indexed": indexed, "errors": len(store.errors)}
+
+
+def check_daily_hold_plan(plan):
+    require(plan.get("access") == {"paper_decisions": "SEARCH", "trade_gate_evaluations": "SEARCH"}
+            and isinstance(plan.get("indexed"), dict) and all(plan["indexed"].get(table) is True for table in plan["access"])
+            and type(plan.get("errors")) is int and plan["errors"] == 0, "DASHBOARD_DAILY_HOLD_PLAN_UNVERIFIED")
 
 
 def fci_source_receipt(db, evaluated_at):
@@ -100,7 +141,7 @@ def semantic_request(target):
     require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme
             and all(len(values) == 1 for values in query.values()), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     kind, stamp = query.get("kind", [""])[0], query.get("at", [""])[0]
-    require(kind in {"validation", "fci", *RELEASE_REPORTS}
+    require(kind in {"validation", "fci", "daily_hold_plan", *RELEASE_REPORTS}
             and set(query) == ({"kind", "at"} if kind == "fci" else {"kind"})
             and (kind != "fci" or re.fullmatch(r"[0-9T:.+Z-]{20,40}", stamp)), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     return kind, stamp
@@ -458,26 +499,61 @@ def daily_risk_detail_matches(dialog):
 
 
 def audit_row_details(page, deadline):
-    from playwright.sync_api import Error
+    from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout
 
     buttons = page.locator("#terminal-content tr[data-row='true'] button[data-detail-dialog]")
-    observed = {"available": buttons.count(), **dict.fromkeys(DETAIL_CHECKS, 0)}
+    # Snapshot the original references once. A real click must still reach
+    # that same target on every row, even if a table was replaced meanwhile.
+    targets = buttons.evaluate_all("rows => rows.map(b => b.getAttribute('aria-controls'))")
+    observed = {"available": len(targets), **dict.fromkeys(DETAIL_CHECKS, 0)}
     findings = []
-    for button in buttons.all()[:DETAIL_LIMIT]:
-        if time.monotonic() >= deadline:
+
+    def failed(stage, reason):
+        if "first_failure" in observed:
+            return
+        failure = observed["first_failure"] = {"row": ordinal, "stage": stage, "reason": reason,
+                                                "elapsed_ms": round((time.monotonic() - started) * 1000)}
+        if stage == "CLICK":
+            # A single non-waiting read after a failed pointer action. Never
+            # log selectors, HTML, labels, Playwright errors or a second click.
+            try:
+                failure["after_click"] = buttons.evaluate_all("""(rows, i) => {
+                    const b = rows[i], d = b && document.getElementById(b.dataset.detailDialog);
+                    const box = b?.getBoundingClientRect();
+                    const hit = box && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+                    return {trigger: !!b, enabled: !!b && !b.disabled, center_hit: !!hit && b.contains(hit),
+                            linked: !!d && b.getAttribute('aria-controls') === d.id, modal: !!d?.matches(':modal')};
+                }""", ordinal - 1)
+            except Error:
+                failure["after_click"] = None
+
+    for ordinal, target in enumerate(targets[:DETAIL_LIMIT], 1):
+        started = time.monotonic()
+        if started >= deadline:
+            failed("BEFORE_CLICK", "DEADLINE")
             break
         observed["attempted"] += 1
-        target = button.get_attribute("aria-controls")
         if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", target):
+            failed("TRIGGER", "INVALID_TARGET")
             continue
-        dialog = page.locator("dialog[id=" + json.dumps(target) + "]")
+        button = buttons.nth(ordinal - 1)
+        stage = "CLICK"
         try:
-            button.click(timeout=1_200)
-            if dialog.count() != 1 or not dialog.evaluate("d => d.open && d.matches(':modal')"):
-                continue
-            observed["opened"] += 1
-            parity = button.evaluate(r"""button => {
-                const dialog = document.getElementById(button.getAttribute('aria-controls'));
+            # The delegated handler calls showModal() synchronously. No
+            # document navigation follows a row click. Inspect its effect
+            # immediately, without waiting for unrelated navigation signals.
+            button.click(timeout=1_200, no_wait_after=True)
+            stage = "DIALOG"
+            # Check the modal and its complete fields against one DOM state.
+            parity = button.evaluate(r"""(button, target) => {
+                if (button.getAttribute('aria-controls') !== target || button.dataset.detailDialog !== target)
+                    return {error: 'TRIGGER_CHANGED'};
+                const matches = document.querySelectorAll('#' + CSS.escape(target));
+                if (matches.length > 1) return {error: 'AMBIGUOUS_TARGET'};
+                const dialog = matches[0];
+                if (!(dialog instanceof HTMLDialogElement)) return {error: 'MISSING_TARGET'};
+                if (!dialog.open || !dialog.matches(':modal')) return {error: 'NOT_OPEN'};
+                if (!dialog.contains(document.activeElement)) return {error: 'NOT_FOCUSED'};
                 const normalize = text => (text || '').replace(/\s+/g, ' ').trim();
                 const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
                 const withinViewport = element => {
@@ -489,21 +565,40 @@ def audit_row_details(page, deadline):
                     normalize(d.querySelector(':scope > dt')?.textContent), normalize(d.querySelector(':scope > dd')?.textContent)]);
                 const rows = [...button.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')];
                 return {label: !!title && normalize(button.textContent) === normalize(title.textContent),
+                    dailyRisk: button.innerText.trim().endsWith('· Riesgo diario'),
                     layout: withinViewport(dialog) && withinViewport(dialog.querySelector('.dialog-heading button')),
                     fields: facts.length > 0 && rows.every(cell => facts.some(([field, value]) =>
                         field === normalize(cell.dataset.label) && value === normalize(cell.textContent)))};
-            }""")
+            }""", target)
+            if "error" in parity:
+                failed(stage, parity["error"])
+                continue
+            observed["opened"] += 1
+            stage = "PARITY"
             observed["labels_match"] += int(parity["label"])
             observed["fields_match"] += int(parity["fields"])
             observed["layout_match"] += int(parity["layout"])
-            if button.inner_text().strip().endswith("· Riesgo diario"):
+            if not all(parity[field] for field in ("label", "fields", "layout")):
+                failed(stage, "MISMATCH")
+            dialog = page.locator("dialog[id=" + json.dumps(target) + "]")
+            if parity["dailyRisk"]:
+                stage = "DAILY_RISK"
                 observed["daily_risk_contract"] = daily_risk_detail_matches(dialog)
+                if not observed["daily_risk_contract"]:
+                    failed(stage, "MISMATCH")
+            stage = "LABEL_AUDIT"
             findings.append(dialog.evaluate(UNKNOWN_AUDIT))
-        except Error:
-            pass
+        except Error as error:
+            failed(stage, "TIMEOUT" if isinstance(error, PlaywrightTimeout) else "INTERACTION")
         finally:
-            page.keyboard.press("Escape")
-            observed["focus_restored"] += int(button.evaluate("b => document.activeElement === b"))
+            try:
+                page.keyboard.press("Escape")
+                restored = button.evaluate("b => document.activeElement === b")
+                observed["focus_restored"] += int(restored)
+                if not restored:
+                    failed("RESTORE_FOCUS", "MISMATCH")
+            except Error as error:
+                failed("RESTORE_FOCUS", "TIMEOUT" if isinstance(error, PlaywrightTimeout) else "INTERACTION")
     observed["unverified_labels"] = unknown_rollup(findings)
     return observed
 
@@ -556,14 +651,31 @@ def click_document(page, link, target, proof):
 def menu_document(page, link, target, proof, timeout_error):
     """Retry one timed-out document GET. A direct visit never proves a click."""
     origin = page.url
+
+    def attempt():
+        start = time.monotonic()
+
+        def observe(request):
+            if (request.method == "GET" and request.url == target and request.is_navigation_request()
+                    and request.frame == page.main_frame):
+                proof.setdefault("request_ms", round((time.monotonic() - start) * 1000))
+
+        page.on("request", observe)
+        try:
+            return click_document(page, link, target, proof)
+        finally:
+            proof["attempt_ms"] = round((time.monotonic() - start) * 1000)
+            page.remove_listener("request", observe)
+
     try:
-        return click_document(page, link, target, proof)
+        return attempt()
     except timeout_error:
         if (proof.get("stage") != "GET_RESPONSE" or "click_ms" not in proof
                 or page.url not in (origin, target) or origin == target
                 or urlsplit(origin)[:2] != urlsplit(target)[:2]):
             raise
-        proof["retry_after"] = {"stage": proof["stage"], "click_ms": proof.pop("click_ms")}
+        proof["retry_after"] = {key: proof.pop(key) for key in
+                                ("stage", "click_ms", "request_ms", "attempt_ms") if key in proof}
         proof["stage"] = "RESTORE_ORIGIN"
         # Cancel the outstanding navigation and bind the existing locator to
         # the same menu, with identical filters, before a second real click.
@@ -572,7 +684,7 @@ def menu_document(page, link, target, proof, timeout_error):
                 or link.count() != 1 or not link.is_visible()
                 or urljoin(origin, link.get_attribute("href") or "") != target):
             raise
-        return click_document(page, link, target, proof)
+        return attempt()
 
 
 def audit_route(page, base_url, path, view, row):
@@ -1452,6 +1564,8 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             page.on("pageerror", lambda _error: errors.append(True))
             health = page.goto(base_url + "/health", timeout=10_000)
             require(health is not None and health.ok and health.json().get("status") == "ok", "DASHBOARD_HEALTH_FAILED")
+            if installed:
+                receipt["daily_hold_plan"] = source_evidence(page, base_url, "daily_hold_plan")
             page.goto(base_url + "/", wait_until="domcontentloaded", timeout=8_000)
             for path, view in CANONICAL_PATHS.items():
                 started = time.monotonic()
@@ -1584,6 +1698,8 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             audit_cash_receipts(page, base_url, receipt)
             receipt["javascript_error_count"] = len(errors)
             require(all(secondary_results.values()) and not errors, "DASHBOARD_ROUTES_FAILED")
+            if installed:
+                check_daily_hold_plan(receipt["daily_hold_plan"])
 
 
 def require_full_coverage(receipt):
@@ -1602,8 +1718,9 @@ def require_full_coverage(receipt):
     selection = receipt["selected_identity"]
     require(selection["state"] == "CHECKED" and len(selection["routes"]) == 4,
             "DASHBOARD_EXACT_IDENTITY_UNVERIFIED")
-    for counts in (detail_counts, tablet_details, *later, *(row["details"] for row in selection["routes"])):
-        require(all(counts[key] == counts["available"] for key in DETAIL_CHECKS),
+    first = [row[key] for row in receipt["routes"] for key in ("first_page_details", "tablet_first_page_details")]
+    for counts in (detail_counts, tablet_details, *first, *later, *(row["details"] for row in selection["routes"])):
+        require("first_failure" not in counts and all(counts[key] == counts["available"] for key in DETAIL_CHECKS),
                 "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
     require(all(row["controls"]["filters"] == 0 for row in receipt["routes"] if row["path"] in UNFILTERED_DESKS),
             "DASHBOARD_RETIRED_SEARCH_CONTROLS_VISIBLE")

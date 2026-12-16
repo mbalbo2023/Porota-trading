@@ -596,11 +596,17 @@ def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=Fals
         emit("UNAVAILABLE" if due.get("status") == "BLOCKED" else "NOT_DUE",
              reason=due["reason"])
         return 0
-    client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=True)
+    # The after-hours health job owns renewal. Its RPC can remain in
+    # flight after a timeout. Pending NAV work must never issue a second
+    # grant, even when the token expires between the asset and bars reads.
+    client = IOLGatewayReferenceClient(DEFAULT_DB, consumer="collector", allow_renew=not pending_only)
     try:
-        client.owner_status()
+        owner = client.owner_status()
     except SharedFeedUnavailable:
         emit("UNAVAILABLE", reason="IOL_GATEWAY_UNAVAILABLE", client=client, remaining=True)
+        return 0
+    if pending_only and (not isinstance(owner, dict) or owner.get("authenticated") is not True):
+        emit("DEFERRED", reason="IOL_REST_AUTH_ON_HOLD", client=client, remaining=True)
         return 0
     steps = observed = unavailable = nav_values = 0
     while steps < max_steps and due["due"]:

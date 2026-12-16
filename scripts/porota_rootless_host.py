@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
 import grp
@@ -306,11 +306,22 @@ def install_preserved_sources(plan):
 
 def read_release_state(identity):
     """Read the current private release without loading an archive per timer."""
+    return _read_bound_release(identity)
+
+
+def _read_bound_release(identity, *, stopped_transfer=None):
+    """Only a stopped fix-forward owner can use its previous private manifest."""
     current_path = identity.state / "current.json"
     current = decode(read_regular(current_path))
     meta = current_path.stat()
+    valid_state = current.get("state") == "VALIDADO_RUNTIME"
+    if not valid_state and stopped_transfer is not None:
+        valid_state = (current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True
+                       and isinstance(stopped_transfer, NativeFundTransfer)
+                       and stopped_transfer.identity == identity and stopped_transfer.current == current
+                       and stopped_transfer.confirm_stopped())
     require(meta.st_uid == identity.uid and not meta.st_mode & 0o077 and
-            current.get("schema") == "porota.rootless.deploy.v1" and current.get("state") == "VALIDADO_RUNTIME" and
+            current.get("schema") == "porota.rootless.deploy.v1" and valid_state and
             SHA.fullmatch(str(current.get("source_sha", ""))) and SHA.fullmatch(str(current.get("source_tree", ""))) and
             IMAGE_ID.fullmatch(str(current.get("image_id", ""))) and
             current.get("operating_mode") == "PRODUCTION_PAPER" and current.get("execution_mode") == "SIMULATION" and
@@ -598,6 +609,12 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
         # Equity Spot can earn one bounded continuation on its own evidence.
         common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
         common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
+        # Both processes consume the same release-owned PAPER allocation.
+        # Hard stop and per-trade caps stay pinned by paper_settings.
+        common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
+        common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
+        common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
+        common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
@@ -739,11 +756,24 @@ class NativeFundTransfer:
     current: dict
     successor: dict
     prefixes: tuple = ()
+    stopped_host: object = field(default=None, init=False, repr=False)
+
+    def confirm_stopped(self):
+        """Repeat the actual labelled-container check under the DB reservation."""
+        if self.stopped_host is None:
+            return False
+        require(isinstance(self.stopped_host, Host) and self.stopped_host.identity == self.identity
+                and self.current.get("market_provider") == self.successor.get("market_provider") == "IOL_REST"
+                and "observer" in self.current["roles"], _FUND_OWNER)
+        state = self.stopped_host.check_role(self.current, "observer")["State"]
+        require(state.get("Running") is False and state.get("Restarting") is False,
+                "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
+        return True
 
     def verify_owner(self, connection):
         # Re-read both the private deployment receipt and its hash-bound manifest.
         # check_inventory/observer_owns_exit verify the actual container labels.
-        owner, _ = read_release_state(self.identity)
+        owner, _ = _read_bound_release(self.identity, stopped_transfer=self)
         roles = owner.get("roles")
         db_path = next((item[2] for item in connection.execute("PRAGMA database_list") if item[1] == "main"), "")
         require(owner == self.current and owner.get("market_provider") == self.successor.get("market_provider")
@@ -828,8 +858,10 @@ def pending_native_fund_handoff(connection, at, *, predecessor=None, transfer_re
     due_redemptions = prior_subscriptions = 0
     for fund in liabilities:
         state = fund["state"]
-        require(state in {"SUBSCRIBE_REQUESTED", "SETTLED", "REDEEM_REQUESTED"},
-                "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+        # A marked holding has already crossed at least one valuation date.
+        # It needs a verified IOL successor and the same cutoff guard as SETTLED.
+        require(state in {"SUBSCRIBE_REQUESTED", "SETTLED", "REDEEM_REQUESTED"}
+                or (state == "NAV_MARKED" and transfer), "PAPER_EXIT_CONTINUITY_OPEN_FUND")
         require(transfer or business_today or state == "SETTLED", window_error)
         entry, opened_at, events = _fund_chain(connection, fund, at)
         prefixes.append((fund["lifecycle_id"], len(events), _fund_digest(events)))
@@ -870,6 +902,19 @@ def pending_native_fund_handoff(connection, at, *, predecessor=None, transfer_re
     return len(liabilities)
 
 
+def _fund_handoff_counts(total, states):
+    """NAV_MARKED is a revalued holding, never another subscription."""
+    marked = states.get("NAV_MARKED", 0)
+    settled = states.get("SETTLED", 0) + marked
+    redeeming = states.get("REDEEM_REQUESTED", 0)
+    pending = total - settled - redeeming
+    require(pending >= 0 and (not states or pending == states.get("SUBSCRIBE_REQUESTED", 0)), _FUND_LEDGER)
+    return {"pending_native_fund_subscriptions": pending,
+            "pending_native_fund_redemptions": redeeming,
+            "settled_native_fund_holdings": settled,
+            "nav_marked_holdings_subset": marked}
+
+
 @contextmanager
 def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None,
                        read_only=False, predecessor=None, transfer_receipt=None):
@@ -891,19 +936,28 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
             require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
             deadline = time.monotonic() + 3
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            for family, table, active in EXPOSURES:
-                row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
-                require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+            # A stopped observer already had a separate fix-forward path for
+            # spot, repos and futures. Keep that path, but never skip verification
+            # of outstanding native debits or release the writer before retire.
+            recovering = isinstance(predecessor, NativeFundTransfer) and predecessor.confirm_stopped()
+            if not recovering:
+                for family, table, active in EXPOSURES:
+                    row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
+                    require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
             fund = connection.execute("SELECT 1 FROM paper_family_lifecycle "
                                       "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
             if fund is not None:
                 require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
                 pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc),
                                                            predecessor=predecessor, transfer_receipt=transfer_receipt)
+                if recovering and transfer_receipt is not None:
+                    transfer_receipt["stopped_observer_rechecked"] = True
                 if carried_by_state is not None:
                     carried_by_state.update(connection.execute(
                         "SELECT state,COUNT(*) FROM paper_family_lifecycle "
                         "WHERE family='FCI' AND state<>'REDEEMED' GROUP BY state"))
+            elif recovering:
+                pending_funds = None  # No transfer. Never assert a flat non-FCI book here.
         except sqlite3.Error as exc:
             raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
         yield pending_funds
@@ -1460,6 +1514,17 @@ class Host:
         require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
         return running or predecessor.get("Restarting") is True
 
+    def exit_handoff(self, current, before, *, same_iol, predecessor, **options):
+        active = self.observer_owns_exit(current)
+        if predecessor is not None:
+            # Both phases take a fresh observation. Stopping during image
+            # load must not make an open native ledger invisible at cutover.
+            predecessor.stopped_host = None if active else self
+        elif not active:
+            return nullcontext()
+        return paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
+                                  predecessor=predecessor, **options)
+
     def resume_cleanup(self, current, current_path):
         pending = current.get("cleanup_pending")
         if not pending:
@@ -1800,11 +1865,9 @@ class Host:
             try:
                 if transition is None:
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
-                    if self.observer_owns_exit(current):
-                        with paper_exit_handoff(self.root / DB_RELATIVE, before,
-                                                allow_native_fund_handoff=same_iol, read_only=True,
-                                                predecessor=predecessor):
-                            pass
+                    with self.exit_handoff(current, before, same_iol=same_iol, read_only=True,
+                                           predecessor=predecessor):
+                        pass
                 self.receipt["phase"] = "LOAD"
                 self.docker.call("image", "load", "--input", release_dir / "porota-predeploy-image.tar.gz", timeout=600)
                 self.receipt["phase"] = "IMAGE_INSPECT"
@@ -1833,24 +1896,19 @@ class Host:
                     guard()
                 if first_iol:
                     require_iol_cutover_flat(self.root / DB_RELATIVE)
-                protect_exit = False
-                if transition is None:
-                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
-                    protect_exit = self.observer_owns_exit(current)
+                handoff = nullcontext()
                 carried_by_state = {}
                 transfer_receipt = {}
-                handoff = (paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
-                                              carried_by_state=carried_by_state, predecessor=predecessor,
-                                              transfer_receipt=transfer_receipt)
-                           if protect_exit else nullcontext())
+                if transition is None:
+                    self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
+                    handoff = self.exit_handoff(current, before, same_iol=same_iol,
+                                                carried_by_state=carried_by_state, predecessor=predecessor,
+                                                transfer_receipt=transfer_receipt)
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
                             **transfer_receipt,
-                            "pending_native_fund_subscriptions": (carried_funds
-                                - carried_by_state.get("REDEEM_REQUESTED", 0) - carried_by_state.get("SETTLED", 0)),
-                            "pending_native_fund_redemptions": carried_by_state.get("REDEEM_REQUESTED", 0),
-                            "settled_native_fund_holdings": carried_by_state.get("SETTLED", 0),
+                            **_fund_handoff_counts(carried_funds, carried_by_state),
                             "paper_book_flat": carried_funds == 0,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }

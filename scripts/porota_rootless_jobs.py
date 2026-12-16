@@ -1023,7 +1023,12 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]
-            if (unit == IOL_HEALTH and not verify_rest and result["exit_code"] == 0
+            # A queued health RPC can miss its deadline while the owner
+            # still has a valid session. Keep the failed receipt and exit
+            # code. Only the independent, no-renew NAV job may then run.
+            health_deadline = (result.get("result") == "IOL_GATEWAY_READ_DEADLINE"
+                               and result.get("http_status") is None and result["exit_code"] == 2)
+            if (unit == IOL_HEALTH and not verify_rest and (result["exit_code"] == 0 or health_deadline)
                     and current.get("market_provider") == "IOL_REST"):
                 pending_funds = refresh_pending_fund_nav(manager, current, root, identity,
                                                          now=datetime.now(timezone.utc))

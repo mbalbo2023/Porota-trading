@@ -381,6 +381,18 @@ def fund_paper_status(p):
         "FCI_NATIVE_REDEMPTION_UNITS_INVALID": "Las cuotapartes solicitadas para rescate no concilian con la tenencia PAPER.",
         "FCI_NATIVE_REDEMPTION_SEQUENCE_INVALID": "La secuencia de suscripción y rescate no concilia con el ledger PAPER.",
         "FCI_NATIVE_REDEMPTION_CASH_INVALID": "El efectivo, el costo o la fecha de acreditación del rescate no concilian.",
+        "FCI_TREASURY_NAV_DECLINING": "La última cuotaparte diaria verificada es menor que la anterior.",
+        "FCI_TREASURY_POLICY_INVALID": "Porota no pudo validar la política de tesorería PAPER de esta versión.",
+        "FCI_TREASURY_SHARE_INVALID": "La proporción del presupuesto de riesgo asignada a fondos es inválida.",
+        "FCI_TREASURY_CLASS_UNVERIFIED": "La ficha disponible aún no acredita la clase del fondo para tesorería.",
+        "FCI_TREASURY_CLASS_INELIGIBLE": "La clase queda fuera de la política de tesorería, que sólo admite fondos de dinero clásicos en ARS con rescate T+0.",
+        "FCI_TREASURY_AWAIT_SPOT": "Porota espera la apertura de la rueda spot antes de suscribir.",
+        "FCI_TREASURY_KEEP_LIQUID": "La tenencia cumple el objetivo de liquidez. Se conserva el fondo hasta la próxima revisión.",
+        "FCI_TREASURY_REVIEW_NAV_REQUIRED": "Para revisar la tenencia hace falta una cuotaparte con fecha verificada.",
+        "FCI_TREASURY_EXIT_MANDATE": "La tenencia queda fuera del mandato de tesorería. El rescate se solicita en su ventana operativa.",
+        "FCI_TREASURY_EXIT_BUDGET": "Se solicita el rescate para cubrir la reserva de caja o respetar el tope de riesgo de tesorería.",
+        "FCI_TREASURY_EXIT_NAV_EROSION": "El valor neto de la tenencia cayó por debajo del principal suscripto y motiva el rescate.",
+        "FCI_SHARED_RISK_RESERVE": "Se posterga la nueva suscripción para reservar capacidad de riesgo a otras familias.",
         "FCI_FULL_PRINCIPAL_RISK_LIMIT": "El capital completo a suscribir supera el riesgo PAPER permitido.",
         "FCI_POSITION_CAP": "Este recibo registró el tope anterior de posiciones PAPER.",
         "FCI_EMERGENCY_POSITION_CAP": "La cartera alcanzó el límite técnico de emergencia PAPER.",
@@ -523,8 +535,25 @@ def fund_paper_status(p):
                        "</ul></details>")
     policy = ""
     if tick.get("paper_policy"):
+        import os
         from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
+        from rc6_fund_treasury import POLICY
         if tick["paper_policy"] == NATIVE_PAPER_POLICY["schema"]:
+            strategy = os.getenv("PAPER_FCI_TREASURY_POLICY")
+            days = NATIVE_PAPER_POLICY["holding_horizon_business_days"]
+            horizon = f"{days} día hábil" if days == 1 else f"{days} días hábiles"
+            if strategy == POLICY:
+                review = ("<p>La tesorería admite fondos de dinero clásicos en ARS con rescate T+0. "
+                          f"La primera revisión ocurre al cabo de {e(horizon)}. "
+                          "Porota vuelve a evaluar la tenencia con cada nueva valuación. "
+                          "Puede solicitar el rescate en su ventana si el fondo queda fuera del mandato, falta caja "
+                          "para las obligaciones previstas, se excede el presupuesto de riesgo o el valor neto cae "
+                          "por debajo del principal. La revisión vigente "
+                          "incluye las tenencias anteriores y conserva sus recibos de ingreso.</p>")
+            elif strategy is None:
+                review = f"<p>Permanencia de {e(horizon)} más el plazo de rescate observado.</p>"
+            else:
+                review = notice("Falta verificar la política de revisión de tesorería de esta versión.")
             policy = ("<details data-fci-policy='" + e(tick["paper_policy"]) + "'><summary class='button'>"
                       "Ver supuestos del modelo PAPER</summary><p>Política de simulación del release · "
                       "presupuesto por suscripción = capital PAPER verificado × fracción de riesgo por operación del motor" +
@@ -533,10 +562,11 @@ def fund_paper_status(p):
                       " · costo de rescate ARS " + e(NATIVE_PAPER_POLICY["redemption_fee_ars"]) +
                       " · ventana " + e(NATIVE_PAPER_POLICY["open_hhmm"]) + "–" +
                       e(NATIVE_PAPER_POLICY["cutoff_hhmm"]) +
-                      " ART · permanencia " + e(NATIVE_PAPER_POLICY["holding_horizon_business_days"]) +
-                      " día hábil más el plazo de rescate observado. Son supuestos PAPER, no términos comerciales del bróker. "
-                      "El valor diario de la fecha de rescate se acredita desde la siguiente rueda hábil cuando IOL lo publica. "
-                      "La identidad, cuotaparte y plazo de rescate conservan su fuente y fecha IOL.</p></details>")
+                      " ART. Son supuestos PAPER, no términos comerciales del bróker.</p>"
+                      + review +
+                      "<p>La solicitud mantiene el principal reservado. El efectivo se acredita sólo con la cuotaparte "
+                      "verificada de la fecha de rescate y al cumplirse el plazo. La identidad, la cuotaparte y el "
+                      "plazo de rescate conservan su fuente y fecha IOL.</p></details>")
         else:
             policy = notice("El recibo declara una política PAPER que esta versión no puede interpretar.")
     attrs = {"paper": fresh, "code": code, "state": state, "at": at,

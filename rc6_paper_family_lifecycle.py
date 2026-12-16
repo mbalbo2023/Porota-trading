@@ -533,7 +533,8 @@ class FamilyPaperExecutor:
             if not root or root["family"] != "FCI":
                 raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
             ref, path, version = _reference(self.store)
-            proposed = native_advancement(self.store, db, lifecycle_id, at, ref)
+            review = {}
+            proposed = native_advancement(self.store, db, lifecycle_id, at, ref, assessment=review)
             latest = path.stat(follow_symlinks=False)
             if (version.st_ino, version.st_dev, version.st_mtime_ns, version.st_size) != (
                     latest.st_ino, latest.st_dev, latest.st_mtime_ns, latest.st_size):
@@ -549,6 +550,7 @@ class FamilyPaperExecutor:
                     detail=event["detail"], connection=db, _financial_authority=_FCI_LOCKED_SETTLEMENT)
             validate_native_lifecycle(db, lifecycle_id, at)
             return {"state": state, "idempotent": not proposed, "real_routes_used": [],
+                    **({"review": review} if review else {}),
                     "updated_at": at.isoformat() if proposed else root["updated_at"]}
 
     def record_fund_settlement(self, evidence, *, lifecycle_id, receipts, proof):

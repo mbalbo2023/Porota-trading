@@ -567,7 +567,7 @@ def _dated_price_scenarios(case, key, receipt):
         scenario_trade_at=trade_at.isoformat(), scenario_unit_price=str(unit))
 
 
-def _step(case, key, terms, at, book, opened=None):
+def _step(case, key, terms, at, book, opened=None, *, propose=None):
     """Open on an eligible liquid book. Exit against a later bid at the target, stop or time limit."""
     if _source_date(terms["known_at"]) > at:
         raise ValueError("FI_SHADOW_TERMS_NOT_KNOWN")
@@ -646,6 +646,15 @@ def _step(case, key, terms, at, book, opened=None):
     qty = (qty / step).to_integral_value(rounding=ROUND_FLOOR) * step
     if qty < terms.get("minimum_quantity", Decimal(1)):
         raise ValueError("FI_SHADOW_DEPTH_INSUFFICIENT")
+    if propose is not None:
+        # The optional native PAPER strategy chooses the lot before pricing
+        # the signal and freezing any exit plan. SHADOW keeps its own sizing.
+        proposal = propose(qty)
+        proposed = _number(proposal["quantity_vn"])
+        if proposed > qty or proposed % step or proposed < terms.get("minimum_quantity", Decimal(1)):
+            raise ValueError("FI_MODEL_PROPOSAL_INVALID")
+        qty = proposed
+        meta["quantity_proposal"] = proposal
     gross = (ask * qty / lot).quantize(CENTS)
     fee = cost.leg_cost(gross, decision_at=costed_at)
     entered = gross + fee
@@ -683,6 +692,38 @@ def _replay(key, terms, receipt, known_at):
             return result
         opened = result
     return None
+
+
+def _holding_comparison(key, case, terms, at):
+    """Entry-time sensitivity at the same bid. No future price or income is known."""
+    detail = case["detail"]
+    qty = _number(detail["quantity_vn"])
+    gross = (_number(detail["bid"]) * qty / terms["lot"]).quantize(CENTS)
+    cash = _number(case["entry_cash"])
+    fee, _ = _fee_contract(key, at)
+    intraday = fee.leg_cost(gross, decision_at=at, rebated=True)
+    later = fee.leg_cost(gross, decision_at=at)
+    flow = detail["projected_payment"]
+    payment = date.fromisoformat(flow["payment_date"])
+    result = {"review_event": {"BONOS": "BOND_PAYMENT", "OBLIGACIONES": "CORPORATE_PAYMENT",
+                              "LETRAS": "BILL_PAYMENT"}[key[1]],
+              "known_at": at.isoformat(), "quote_currency": key[3], "payment_currency": flow["currency"],
+              "days_to_payment": (payment - at.astimezone(TZ).date()).days,
+              "payment_date": flow["payment_date"], "entitlement_verified": False,
+              "intraday_same_bid_pnl": _money(gross - intraday - cash),
+              "later_same_bid_pnl": _money(gross - later - cash),
+              "projected_income_included": False, "entry_authority": False, "overnight_authority": False}
+    # Only fixed, independently checked Treasury bullets can be compared
+    # to the entry cash. Never convert currencies or treat a coupon as par.
+    ref = debt_issuer.single_payment(key, at)
+    if (ref and terms.get("issuer_check", {}).get("digest") == ref["issuer_digest"]
+            and len(terms["flows"]) == 1 and flow["currency"] == key[3] == ref["payment_currency"]
+            and flow["payment_date"] == ref["maturity"]
+            and abs(_number(flow["amount"]) - ref["final_per_vn"]) <= Decimal("1e-12")):
+        result.update(review_event="FIXED_TREASURY_MATURITY",
+                      maturity_difference_before_fees=_money(qty * ref["final_per_vn"] - cash),
+                      redemption_fees_verified=False)
+    return result
 
 
 def evaluate(sources, as_of):
@@ -799,6 +840,17 @@ def evaluate(sources, as_of):
                 case["reason"] = reason
         hold = case["reason"] if case["state"] == "HOLD" else case["detail"].get("last_hold_reason")
         review = debt_issuer.investment_review(key, at, day, terms, receipt, hold, issuer_conflict)
+        if case["state"] == "OPEN" and not opened:
+            review["holding_comparison"] = _holding_comparison(key, case, terms, at)
+        elif len(opened) == 1 and not issuer_conflict and terms:
+            old = opened[0]["detail"].get("investment_review")
+            evidence = opened[0].get("evidence")
+            if (isinstance(old, dict) and isinstance(evidence, dict)
+                    and evidence.get("schedule") == terms["reference"]
+                    and isinstance(old.get("holding_comparison"), dict)
+                    and old["holding_comparison"].get("overnight_authority") is False
+                    and old["holding_comparison"].get("entry_authority") is False):
+                review["holding_comparison"] = old["holding_comparison"]
         case["detail"]["investment_review"] = review
         if issuer_conflict:
             case["source_at"] = review["known_at"]

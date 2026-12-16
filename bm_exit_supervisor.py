@@ -219,7 +219,7 @@ class PositionExitSupervisor:
                   (paper_id,cause,evaluated_at,book_at,received_at,threshold_price,bid,bid_size,market_source)
                   VALUES(?,?,?,?,?,?,?,?,?)""", (p["paper_id"], cause, at, *trigger))
             observed = False
-            if (assessment is not None and p.get("asset_class") in {"ACCIONES", "CEDEARS"}
+            if (assessment is not None and p.get("asset_class") in {"ACCIONES", "CEDEARS", "ETFS"}
                     and (cause or assessment.get("book_at"))):
                 try:
                     from rc6_spot_horizon import record_path
@@ -227,7 +227,7 @@ class PositionExitSupervisor:
                 except Exception as exc:
                     # A missing mark must never suppress a stop, retry or SELL.
                     assessment["shadow_error"] = type(exc).__name__
-            if (cause or observed) and assessment is not None:
+            if assessment is not None and (cause or observed or assessment.get("max_hold_review")):
                 evidence = json.dumps({**assessment, "state": verdict.state, "detail": verdict.reason},
                                       ensure_ascii=False, separators=(",", ":"))
                 clock_us = utc_microseconds(at)
@@ -354,7 +354,7 @@ class PositionExitSupervisor:
                     if reviewed_hold <= 0:
                         return verdict("WATCH_INVALID_CLOCK", "Horizonte auditado anterior a la apertura")
                     hold_limit = min(hold_limit, reviewed_hold)
-            if family in {"ACCIONES", "CEDEARS"}:
+            if family in {"ACCIONES", "CEDEARS", "ETFS"}:
                 # A restart may tighten an exit clock but cannot silently
                 # lengthen the policy frozen with the BUY. Legacy positions
                 # without a valid receipt retain the live safety limits.
@@ -424,7 +424,7 @@ class PositionExitSupervisor:
                 return verdict(prefix + "INVALID_BOOK", "Libro cruzado")
         except (ValueError, TypeError):
             return verdict(prefix + "NO_LIQUIDITY", "Puntas inválidas o sin precio")
-        if family in {"BONOS", "OBLIGACIONES"} and q.metadata_source == "IOL_REST":
+        if family in {"BONOS", "LETRAS", "OBLIGACIONES"} and q.metadata_source == "IOL_REST":
             from rc6_fixed_income_iol_evidence import iol_reviewed_position_book
 
             try:
@@ -448,6 +448,23 @@ class PositionExitSupervisor:
             assessment["price_state"] = "THRESHOLDS_UNVERIFIED"
             if not cause:
                 return verdict("WATCH_INVALID_LEDGER", "Umbrales de salida inválidos")
+        # Only fresh, matching books can review a soft clock frozen at BUY.
+        # A prior exit intent, price trigger or session cutoff always wins.
+        if (family in {"ACCIONES", "CEDEARS", "ETFS"} and cause and cause == assessment["hold_cause"]
+                and not (previous and previous["cause"]) and not assessment["eod_due"]
+                and isinstance(frozen, dict) and isinstance(frozen.get("max_hold_review"), dict)):
+            if price_cause:
+                cause = None  # latch the actual price trigger below
+            elif assessment["price_state"] == "WITHIN_THRESHOLDS":
+                review = assessment["max_hold_review"] = {}
+                try:
+                    from rc6_spot_carry import review_max_hold
+                    review_max_hold(self, p, q, at, hold_limit, review)
+                    if review["decision"] == "HOLD":
+                        cause = None
+                except Exception as exc:
+                    review.update(decision="EXIT", reason=str(exc) if isinstance(exc, ValueError)
+                                  else type(exc).__name__)
         # Take Profit shadow: evalúa neto/costos/impuesto configurado sin
         # cambiar el disparador vigente ni cerrar por sí mismo.
         if not cause and price_cause == "TAKE_PROFIT_PAPER":
@@ -466,7 +483,7 @@ class PositionExitSupervisor:
             except Exception as exc:
                 self.store.event("TAKE_PROFIT_SHADOW_ERROR",
                                  f"{p['paper_id']}: {type(exc).__name__}")
-        if cause or price_cause or family in {"ACCIONES", "CEDEARS"}:
+        if cause or price_cause or family in {"ACCIONES", "CEDEARS", "ETFS"}:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
             source = "IOL_REST" if q.metadata_source == "IOL_REST" else None

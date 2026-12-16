@@ -189,6 +189,8 @@ def worker_report_bytes(path, cycle, *, segment_limit, disk_reserve):
         value = os.getenv(key, "")
         report["publication"][field] = value if re.fullmatch(r"[0-9a-f]{40}", value) else None
     report["capture"] = {"status": cycle["status"], "rows": cycle["rows"]}
+    if "polls" in cycle:
+        report["capture"]["polls"] = cycle["polls"]
     report["storage"] = {
         "segments": len(shards), "active_bytes": sizes[-1], "retained_bytes": sum(sizes),
         "segment_limit_bytes": segment_limit, "disk_reserve_bytes": disk_reserve,
