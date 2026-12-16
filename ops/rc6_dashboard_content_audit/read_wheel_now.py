@@ -88,277 +88,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 reason=str(exc) if re.fullmatch(r"[A-Z_0-9]{4,96}",str(exc)) else None)
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
-    # The same short read transaction pins the admission and all ledger checks.
-    deadline=time.monotonic()+4
-    def performance_progress():
-        from contextlib import closing
-        from types import SimpleNamespace
-        from scripts.porota_rootless_host import read_performance_capture
-        from rc6_performance.capture import BoundedCapture,REPORT_TABLES
-        from rc6_performance.segments import evidence_paths
-        base=Path(str(path)+".performance.sqlite")
-        receipt=read_performance_capture(Path(str(base)+".latest.json"))
-        assert receipt and [receipt["source_sha"],receipt["source_tree"]]==sys.argv[1:3]
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        evidence=evidence_paths(base)[-1]
-        assert evidence.is_file() and not evidence.is_symlink()
-        descriptor=BoundedCapture(path,SimpleNamespace(path=base),report_only=True)
-        with closing(sqlite3.connect(evidence.as_uri()+"?mode=ro",uri=True,timeout=.2)) as store:
-            store.execute("PRAGMA query_only=ON")
-            assert store.execute("PRAGMA query_only").fetchone()==(1,)
-            cursors=dict(store.execute("SELECT source_table,last_rowid FROM cursors WHERE source_key=?",(descriptor.source_key,)))
-        assert evidence==evidence_paths(base)[-1]
-        out={}
-        for table in REPORT_TABLES:
-            if table not in {"paper_fills","decision_evidence_snapshots","universe_cycle_metrics"}:continue
-            high=db.execute("SELECT COALESCE(MAX(rowid),0) FROM "+table).fetchone()[0]
-            cursor=cursors.get(table)
-            out[table]=dict(high=high,cursor=cursor,unread=db.execute(
-                "SELECT count(*) FROM (SELECT rowid FROM "+table+" WHERE rowid>? LIMIT 1001)",(cursor,)).fetchone()[0] if cursor is not None else None)
-        import stat
-        pointer=Path(str(base)+".latest.json")
-        assert not pointer.is_symlink() and stat.S_ISREG(pointer.stat().st_mode) and pointer.stat().st_size<=1048576
-        latest=json.loads(pointer.read_bytes())
-        polls=(latest.get("capture") or {}).get("polls") or {}
-        small={k:v for k,v in polls.items() if type(v)==int and re.fullmatch(r"[a-z_]{2,40}",k)}
-        small["deadlines"]={safe(k):v for k,v in polls.get("deadlines",{}).items() if type(v)==int}
-        return dict(polls=small,status=safe(receipt["status"]),at=stamp(receipt["observed_at"]),segments=receipt["segments"],
-                    rows=out,bytes=receipt["retained_bytes"])
-    observe("performance_progress",performance_progress)
-    def fund_dates():
-        from types import SimpleNamespace
-        from rc6_fund_paper_runtime import pending_native_observation,validate_native_lifecycle
-        from rc6_fund_nav_history import nav_attempt
-        from rc6_fixed_income_paper_model import reference_snapshot
-        from rc6_iol_family_reference import fund_daily_read_due
-        assert db.execute('PRAGMA query_only').fetchone()[0]==1
-        cut=datetime.fromisoformat(sys.argv[6]) if sys.argv[6] else now
-        assert cut<=now
-        ref=reference_snapshot(SimpleNamespace(path=path))
-        root=Path(os.environ.get("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
-        planned=fund_daily_read_due(root=root,db_path=str(path),now=now,pending_only=True)
-        plan={k:(v if type(v) in (int,bool) else stamp(v) if k=="retry_not_before" else safe(v)) for k,v in planned.items()
-              if k in ("due","status","reason","symbol","required_valuation_date","retry_interval_seconds","pending_symbol","retry_not_before","waiting_obligations")}
-        def digest_of(obj):
-            return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
-        rows=db.execute("""SELECT lifecycle_id, instrument, state FROM paper_family_lifecycle
-            WHERE family='FCI' AND (state<>'REDEEMED' OR julianday(updated_at)>=julianday(?))
-            ORDER BY lifecycle_id LIMIT 65""",(cut.isoformat(),)).fetchall()
-        assert len(rows)<=64
-        items=[]
-        prefix=[]
-        active=[]
-        for key,sym,st in rows:
-            events=[dict(r) for r in db.execute("""SELECT * FROM paper_family_lifecycle_events
-                      WHERE lifecycle_id=? ORDER BY rowid LIMIT 257""",(key,))]
-            assert 0<len(events)<=256 and events[-1]["to_state"]==st
-            if st!="REDEEMED":active.append((key,len(events),digest_of(events)))
-            prior=[r for r in events if datetime.fromisoformat(r["occurred_at"])<=cut]
-            assert prior==events[:len(prior)]
-            if prior and prior[-1]["to_state"]!="REDEEMED":
-                prefix.append((key,len(prior),digest_of(prior)))
-            valid=validate_native_lifecycle(db,key,now)
-            assert valid["entry"]["symbol"]==sym and valid["state"]==st
-            opened=events[0]
-            red=next((r for r in events if r['to_state']=='REDEEM_REQUESTED'),None)
-            req=red or opened
-            date=datetime.fromisoformat(req["occurred_at"]).astimezone(TZ).date().isoformat()
-            liab=dict(instrument=sym,detail_json=opened["detail_json"],state=st,
-                      opening_at=opened["occurred_at"],redemption_at=red["occurred_at"] if red else None)
-            pending=pending_native_observation(liab,now,ref)
-            history=ref.get("fci_nav_histories",{}).get(sym)
-            read=ref.get("fci_nav_reads",{}).get(sym)
-            attempt=nav_attempt(read,sym,"ARS",now,history)
-            proof={k:(stamp(v) if k.endswith("_at") else safe(v)) for k,v in attempt.items()
-                if k in ("nav_attempt_at","nav_attempt_valuation_date","nav_attempt_state","nav_attempt_reason","nav_attempt_provider_at")}
-            if type(attempt.get("nav_attempt_preliminary_rows")) is int:
-                proof["preliminary_rows"]=attempt["nav_attempt_preliminary_rows"]
-            if isinstance(read,dict):
-                proof["exact_day_requested"]=read.get("requested_valuation_date")==date
-                diagnostic=read.get("normalization_diagnostic")
-                if isinstance(diagnostic,dict) and valid_normalization_diagnostic(diagnostic):
-                    proof["diagnostic"]=safe(diagnostic.get("specific_validation_reason"))
-                    proof["declared_rows"]=diagnostic.get("declared_row_count")
-                    proof["returned_rows"]=diagnostic.get("row_count")
-                    dates_seen=diagnostic.get("bar_layout",{}).get("dates",[])
-                    proof["shape"]=[{k:t[k] for k in ("rows","unique_source_clocks","distinct_nav_values","distinct_ohlcv_values","before_publication_rows") if type(t.get(k))is int} for t in dates_seen if t.get("valuation_date")==date]
-            mark=next((json.loads(r["detail_json"])["mark"] for r in events if r["to_state"]=="NAV_APPLIED"),{})
-            if mark:
-                assert mark["valuation_date"]==datetime.fromisoformat(opened["occurred_at"]).astimezone(TZ).date().isoformat()
-            conf=mark.get("nav_confirmation") or {}
-            payouts=[r for r in events if r["to_state"]=="REDEEMED"]
-            assert len(payouts)==int(st=="REDEEMED") and sum(r["to_state"]=="REDEEM_REQUESTED" for r in events)<=1
-            observed_events=[dict(state=safe(r["to_state"]),at=stamp(r["occurred_at"]),amount=str(Decimal(r["amount"])),
-                             review=safe((json.loads(r["detail_json"]).get("review") or {}).get("code")))
-                             for r in events if datetime.fromisoformat(r["occurred_at"]).astimezone(TZ).date()==local.date()]
-            items.append(dict(symbol=safe(sym),events_today=observed_events,credits=len(payouts),
-                principal=str(valid["paid"]),net=str(valid["realized"]) if payouts else None,state=safe(st),requested_day=safe(date),before=len(prior),after=len(events),
-                before_state=safe(prior[-1]['to_state']) if prior else None,
-                attempt=proof,clock=safe(pending.get("obligation_clock")),nav=safe(pending.get("obligation_nav")),
-                due_date=safe(pending.get("redemption_due_date")),applied=safe(mark.get("valuation_date")),
-                known=stamp(mark.get("known_at")),native_time=stamp(mark.get("provider_bar_at")),
-                confirmation=safe(conf.get("match")),first=stamp(conf.get("first_received_at"))))
-        inventory=ref.get("fci_nav_reads",{}) or {}
-        assert len(inventory)<=5000
-        hash_value=digest_of(prefix)
-        return dict(snapshot_at=now.isoformat(),active_digest=digest_of(active),records=items,selected=plan,cut=cut.isoformat(),prior_liabilities=len(prefix),
-                    prior_events=sum(i[1] for i in prefix),sha256=hash_value,
-                    runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
-    deadline=time.monotonic()+4
-    observe("fund_dates",fund_dates)
-    def current_budget():
-        import rc6_fund_treasury as treasury
-        from rc6_fixed_income_paper_model import PROPOSAL_POLICY
-        from rc6_fund_paper_runtime import validate_native_lifecycle
-        from types import SimpleNamespace
-        from decimal import ROUND_DOWN
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        assert treasury.enabled() and treasury.share()==Decimal("0.50")
-        assert os.getenv('PAPER_FI_PROPOSAL_POLICY')==PROPOSAL_POLICY=="PRE_REVIEW_FULL_PRINCIPAL_V1"
-        limits=[Decimal(os.getenv(field)) for field in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE")]
-        assert limits==list(map(Decimal,("2","2.5","0.002","0.001")))
-        daily=db.execute("SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk WHERE day=? AND currency='ARS'",(local.date().isoformat(),)).fetchone()
-        assert daily and Decimal(daily[1])>0 and datetime.fromisoformat(daily[2])<=now
-        soft=Decimal(daily[1])*limits[0]/100
-        cap=soft*treasury.share()
-        retained=Decimal(0);proof=[]
-        for ident,symbol,st,amt,raw in db.execute("""SELECT l.lifecycle_id,l.instrument,l.state,e.amount,e.detail_json
-           FROM paper_family_lifecycle AS l JOIN paper_family_lifecycle_events AS e USING(lifecycle_id)
-           WHERE l.family='FCI' AND l.currency='ARS' AND l.state<>'REDEEMED' AND e.to_state='SUBSCRIBE_REQUESTED' LIMIT 33"""):
-            entry=json.loads(raw)['fci_entry_v1']; assert entry['symbol']==symbol
-            assert validate_native_lifecycle(db,ident,now)['state']==st
-            money=-Decimal(amt);assert money>0
-            retained+=money
-            try:
-                row=treasury.classify(symbol,entry['description'],entry['redemption_terms'],now)
-                eligible=row.get("policy")==treasury.POLICY
-                reason="CLASSIC_ARS_T0" if eligible else "UNKNOWN"
-            except ValueError as exc:
-                reason=safe(str(exc))
-            proof.append(dict(symbol=safe(symbol),state=safe(st),classification=reason,principal=str(money)))
-        assert len(proof)<33
-        def check(amount):
-            try:
-                treasury.family_allocation(retained, SimpleNamespace(soft_stop_budget=soft),amount)
-                return "PASSES_FAMILY_CAP_ONLY"
-            except ValueError as exc:
-                return safe(str(exc))
-        assert check(soft)=="FCI_SHARED_RISK_RESERVE"
-        return dict(state=safe(daily[0]),base=str(Decimal(daily[1])),soft=str(soft),hard=str(Decimal(daily[1])*limits[1]/100),ceiling=str(cap),
-          latched=bool(daily[3]),last_mark=stamp(daily[2]),retained=str(retained),classifications=proof,one_cent=check(Decimal(".01")),
-          per_trade=str(limits[2]),per_scalp=str(limits[3]),increment=str(Decimal(daily[1])*Decimal("0.005")))
-    deadline=time.monotonic()+4
-    observe("budget",current_budget)
-    def review_clocks():
-        from types import SimpleNamespace
-        from rc6_fund_paper_runtime import _reference, validate_native_lifecycle, _native_mark, NATIVE_PAPER_POLICY
-        from rc6_fund_nav_history import business_date
-        import rc6_fund_treasury as treasury
-        from bs_instrument_contracts import utc_microseconds
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1 and treasury.enabled()
-        db.create_function("rc6_instant_us",1,utc_microseconds,deterministic=True)
-        before=db.total_changes
-        store=SimpleNamespace(path=path)
-        ref,location,stat=_reference(store)
-        desired=business_date(local.date(),-1)
-        assert desired.isoformat()=="2026-12-15" and local.date().isoformat()=="2026-12-16"
-        assert NATIVE_PAPER_POLICY["open_hhmm"]==NATIVE_PAPER_POLICY["settlement_hhmm"]=="10:00"
-        focus=("ADBAICA","ADBARFA","ADRDOLA","CNXPOPA","CONIOLA","CONRETO","PRCPPEB")
-        rows=db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' AND currency='ARS' AND state<>'REDEEMED' LIMIT 40").fetchall()
-        output={}
-        for key,sym,st in rows:
-            assert safe(sym)==sym and sym not in output
-            observed=validate_native_lifecycle(db,key,now)
-            entry=observed["entry"]
-            held=(observed.get("mark") or {}).get("valuation_date")
-            info=dict(state=safe(st),booked=held)
-            try:
-                exact=_native_mark(ref,entry,desired,now)
-                assert datetime.fromisoformat(exact["known_at"])<=now
-                info.update(exact=exact["valuation_date"],known=stamp(exact["known_at"]))
-            except (KeyError,ValueError,TypeError) as exc:
-                info["exact_error"]=safe(str(exc))
-            try:
-                treasury.classify(sym,entry["description"],entry["redemption_terms"],now)
-                info["mandate"]="CLASSIC"
-            except ValueError as exc:
-                info["mandate"]=safe(str(exc))
-            # Use the actual worker receipt. No executor, connection
-            # factory or order client, no writes to the attached read-only book.
-            output[sym]=info
-        end=location.stat(follow_symlinks=False)
-        assert (end.st_dev,end.st_ino,end.st_size,end.st_mtime_ns)==(stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns)
-        assert before==db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
-        latest=db.execute("""SELECT event_at,CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
-                     FROM paper_events WHERE event_type='FCI_PAPER_TICK' ORDER BY rowid DESC LIMIT 1""").fetchone()
-        tick=json.loads(latest[1]) if latest and latest[1] else {}
-        return dict(last_tick=stamp(latest[0]) if latest else None,match=tick.get("release")==sys.argv[1:3],count=len(rows),
-            rows=output,changes=db.total_changes,hold_reasons={safe(r.get("symbol")):safe(r.get("code")) for r in tick.get("instrument_results",[]) if r.get("symbol") in focus})
-    deadline=time.monotonic()+4
-    observe("review_clocks",review_clocks)
-    def committed_after_roll():
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        from rc6_paper_family_lifecycle import fund_risk_snapshot
-        from rc6_fund_paper_runtime import validate_native_lifecycle
-        from rc6_fund_nav_history import valid_nav_confirmation
-        from bt_caucion_paper import pending_proceeds
-        from decimal import ROUND_HALF_UP
-        book=fund_risk_snapshot(None,"ARS",now,connection=db)
-        row=db.execute("""SELECT e.measured_at,e.cash,e.pending_proceeds,e.equity,r.baseline_equity,r.state,r.latched_at
-            FROM paper_equity_by_currency e JOIN paper_equity_reconciliation x ON x.currency=e.currency AND x.equity_id=e.id
-            JOIN paper_daily_risk r ON r.currency=e.currency AND r.day=? WHERE e.currency='ARS'""",(local.date().isoformat(),)).fetchone()
-        mark_time=datetime.fromisoformat(row[0])
-        assert mark_time<=now and pending_proceeds(None,mark_time,"ARS",connection=db)==Decimal(row[2])
-        delta=Decimal(row[1])-Decimal("867392.071320")
-        soft=Decimal(row[4])*Decimal(os.getenv("PAPER_DAILY_SOFT_STOP_PCT"))/100 if row[4] else None
-        total=Decimal(0);outside=Decimal(0);proof={}
-        keys=db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' AND currency='ARS' AND state<>'REDEEMED' LIMIT 40").fetchall()
-        assert len(keys)<40
-        for ident,sym,st in keys:
-            f=validate_native_lifecycle(db,ident,now)
-            total+=f["paid"]
-            if st not in ("NAV_MARKED","SETTLED"):continue
-            if report["review_clocks"]["rows"][sym]["mandate"]=="FCI_TREASURY_CLASS_INELIGIBLE":
-                outside+=f["paid"]
-            if st!="NAV_MARKED":continue
-            mark=f["mark"]
-            assert valid_nav_confirmation(sym,"ARS",mark)
-            cert=mark.get("nav_confirmation",{})
-            proof[safe(sym)]=dict(day=mark["valuation_date"],known=stamp(mark["known_at"]),mode=safe(cert.get("match")),
-               first=stamp(cert.get("first_received_at")),provider=stamp(mark["provider_bar_at"]))
-        return dict(measured_at=stamp(row[0]),cash=str(Decimal(row[1])),pending=str(Decimal(row[2])),delta_cash=str(delta),
-            equity=str(Decimal(row[3])),base=str(Decimal(row[4])) if row[4] else None,nominal_soft=str(soft) if soft else None,
-            current_state=safe(row[5]),latched=bool(row[6]),active_principal=str(total),outside_mandate_held=str(outside),
-            exposures={k:str(v) for k,v in book.items() if isinstance(v,Decimal)},stale=book["stale"],committed=str(book["committed"]),redeeming=str(book["redeeming"]),proof=proof)
-    deadline=time.monotonic()+4
-    observe("after_roll",committed_after_roll)
-    def mark_day():
-        from bs_instrument_contracts import utc_microseconds
-        from rc6_fund_paper_runtime import validate_native_lifecycle
-        from rc6_paper_family_lifecycle import fund_risk_snapshot
-        from rc6_fund_nav_history import business_date
-        assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        db.create_function("rc6_instant_us",1,utc_microseconds,deterministic=True)
-        settle=business_date(local.date(),-1).isoformat()
-        current=db.execute("SELECT state,baseline_equity,evaluated_at FROM paper_daily_risk WHERE currency='ARS' AND day=?",(local.date().isoformat(),)).fetchone()
-        mark=db.execute("SELECT state,stale_positions,measured_at FROM paper_valuation_quality WHERE currency='ARS'").fetchone()
-        rows=db.execute("SELECT lifecycle_id,instrument,state FROM paper_family_lifecycle WHERE family='FCI' AND currency='ARS' AND state<>'REDEEMED' LIMIT 40").fetchall()
-        dates={}
-        for key,sym,st in rows:
-            check=validate_native_lifecycle(db,key,now)
-            dates[safe(sym)]=(check.get("mark") or {}).get("valuation_date")
-        result=dict(required=settle,marks=dates,stale=[k for k,v in dates.items() if v and v<settle],
-            risk_state=safe(current[0]),has_base=current[1] is not None,risk_at=stamp(current[2]),
-            quality=safe(mark[0]),stale_positions=mark[1],measured=stamp(mark[2]),
-            open_spot=db.execute("SELECT COUNT(*) FROM paper_positions WHERE currency='ARS' AND status='OPEN'").fetchone()[0])
-        try:
-            snap=fund_risk_snapshot(None,"ARS",now,connection=db)
-            result["projection"]=[bool(snap[k]) for k in ("stale","unpriced")]
-        except Exception as exc:
-            result["projection_error"]=type(exc).__name__
-        return result
-    deadline=time.monotonic()+3
-    observe("mark_day",mark_day)
     def read_eod():
         result={}
         try:
@@ -366,6 +95,21 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             result["eod"]={k:(v if type(v) is int else safe(v))for k in ("session","coverage_state","verified_native_series","required_native_series","reference_verified_native_series","reference_required_native_series")if (v:=e.get(k)) is not None}
             result["eod"].update(at=stamp(e.get("known_at")),current=e.get("source_sha")==sys.argv[1])
             item=result["eod"]
+            raw=_read(receipt_path(path))
+            assert raw["receipt_sha256"]==e["receipt_sha256"]==digest({k:v for k,v in raw.items() if k!="receipt_sha256"})
+            by_symbol=[]
+            for k,t in sorted(raw["targets"].items()):
+                entry=raw["entries"].get(k,{})
+                cap=entry.get("capture") or {}
+                good=cap.get("state")=="NATIVE_BAR_OBSERVED" and bool(cap.get("bar"))
+                assert type(t["keys"]) is list and len(t["keys"])<=128
+                by_symbol.append(dict(symbol=safe(t["symbol"]),market=safe(t["market"]),required=t["required"],
+                   identities=[[safe(value) for value in row[1:]] for row in t["keys"]],observed=good,
+                   at=stamp(entry.get("last_query_at")),reason=None if good else safe(entry.get("reason","NOT_QUERIED"))))
+            assert len(by_symbol)==e["required_native_series"]+e["reference_required_native_series"]
+            assert sum(bool(x["observed"] and x["required"]) for x in by_symbol)==e["verified_native_series"]
+            item["contracts"]=by_symbol
+            item["receipt_sha256"]=e["receipt_sha256"]
             item.update(reference_coverage_state=safe(e.get("reference_coverage_state")),authority=e.get("paper_entry_authority") is True)
             for nk in ("reason_counts","reference_reason_counts"):
                 item[nk]={safe(k):v for k,v in (e.get(nk)or{}).items() if type(v)is int}
@@ -388,29 +132,76 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return result
     deadline=time.monotonic()+3
     observe("eod", read_eod)
-    def rollover():
-        assert local.date().isoformat()=="2026-12-16" and 9<=local.hour<10
+    def deliveries():
+        # No notification bodies, destinations, message IDs or keys in the receipt.
+        # Read only terminal counters and the embedded public gate code.
+        worker=db.execute("SELECT heartbeat_at,state,cooldown_until FROM paper_notification_worker WHERE id=1").fetchone()
+        since="2026-12-15T03:00:00+00:00"
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
-        rows=db.execute("""SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk
-            WHERE day=? AND currency='ARS' LIMIT 2""",(local.date().isoformat(),)).fetchall()
-        assert len(rows)<=1
-        balances=db.execute("""SELECT e.measured_at,e.cash,e.pending_proceeds FROM paper_equity_by_currency e
-              JOIN paper_equity_reconciliation r ON r.currency=e.currency AND r.equity_id=e.id
-              WHERE e.currency='ARS' LIMIT 2""").fetchall()
-        assert len(balances)==1 and datetime.fromisoformat(balances[0][0])<=now
-        at,cash,waiting=balances[0]
-        origin="2026-12-16T03:00:00+00:00"
-        events=db.execute("""SELECT to_state,COUNT(*) FROM paper_family_lifecycle_events
-              WHERE family='FCI' AND julianday(occurred_at)>=julianday(?) GROUP BY to_state LIMIT 32""",(origin,)).fetchall()
-        assert len(events)<32
-        return dict(current_day=local.date().isoformat(),daily_rows=len(rows),daily_state=safe(rows[0][0]) if rows else None,
-            asof=stamp(at),prior_cash_matches=Decimal(cash)==Decimal("834674.611680"),
-            prior_receivables_match=Decimal(waiting)==Decimal("57424.462200"),
-            events={safe(k):n for k,n in events})
+        rows=db.execute("""SELECT created_at,state,kind,attempts,sent_at,
+                   CASE WHEN message_id IS NULL OR length(message_id)=0 THEN 0 ELSE 1 END,
+                   CASE WHEN state IN ('DEAD','PENDING') AND length(last_error)<=48 THEN last_error END
+            FROM paper_notification_outbox WHERE julianday(created_at)>=julianday(?) AND julianday(created_at)<=julianday(?)
+            ORDER BY id DESC LIMIT 4001""",(since,now.isoformat())).fetchall()
+        assert len(rows)<=4000
+        counts=Counter();events=Counter();errors=Counter();retries=0;unack=0
+        for created,state,kind,attempts,sent,ack,error in rows:
+            day=datetime.fromisoformat(created).astimezone(TZ).date().isoformat()
+            counts[day+"/"+safe(state)]+=1
+            events[day+"/"+safe(kind)+"/"+safe(state)]+=1
+            if state=="SENT" and (not ack or not sent or not datetime.fromisoformat(created)<=datetime.fromisoformat(sent)<=now):unack+=1
+            if error:errors[error if re.fullmatch(r"[A-Z_0-9]{1,44}",error) else "UNCLASSIFIED"]+=1
+            retries+=int(attempts>1)
+        backlog=db.execute("""SELECT state,COUNT(*),MIN(created_at),MAX(created_at)
+              FROM paper_notification_outbox WHERE state IN ('PENDING','SENDING','DEAD') GROUP BY state""").fetchall()
+        phases=[]
+        for day in ("2026-12-15","2026-12-16"):
+            row=db.execute("""SELECT created_at,state,sent_at,CASE WHEN length(body)<2048 THEN body END
+                FROM paper_notification_outbox WHERE event_key=? AND kind='SESSION_PHASE'""",("session-phase:OPEN:"+day,)).fetchone()
+            if not row:continue
+            match=re.search(r"Admisión PAPER (GO|HOLD) · ([A-Z_0-9]{1,100}) · (\d{2}:\d{2}:\d{2} ART)\.",row[3] or "")
+            phases.append(dict(day=day,created=stamp(row[0]),result=safe(row[1]),sent=stamp(row[2]),
+                               gate=list(match.groups()) if match else None))
+        return dict(hb=stamp(worker[0]) if worker else None,worker=safe(worker[1]) if worker else None,
+            counts=counts,kinds=events,invalid_sent=unack,retries=retries,errors=errors,opening=phases,
+            backlog=[(safe(s),n,stamp(f),stamp(l)) for s,n,f,l in backlog])
+    deadline=time.monotonic()+2
+    observe("deliveries",deliveries)
     deadline=time.monotonic()+3
-    observe("rollover",rollover)
-
-
+    def worker_evidence():
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        item=db.execute("""SELECT event_at,CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
+                          FROM paper_events WHERE event_type='FCI_PAPER_TICK' ORDER BY rowid DESC LIMIT 1""").fetchone()
+        ticks={}
+        if item:
+            tick=json.loads(item[1])
+            details=tick.get("instrument_results") or []
+            assert tick["real_routes_used"]==[] and all(x.get("real_routes_used")==[] for x in details)
+            ticks=dict(at=stamp(item[0]),evaluated=stamp(tick["evaluated_at"]),match=tick["release"]==sys.argv[1:3],
+                       code=safe(tick.get("code")),classes=len(details),truncated=tick.get("truncated_instruments",0),
+                       skipped=tick.get("unevaluated_instruments"),effects=Counter(safe(x.get("code")) for x in details),
+                       tracked=[[safe(x["symbol"]),safe(x.get("state")),safe(x.get("code")),
+                                 safe(x.get("obligation_clock")),safe(x.get("obligation_nav"))]
+                         for x in details if x.get("symbol") in {"ADBARFA","ADBAICA","CONIOLA","CONRETO","CNXPOPA","ADRDOLA","PRCPPEB"}])
+        worker=db.execute("SELECT heartbeat_at,state FROM candle_worker_state WHERE id=1").fetchone()
+        counts=db.execute("""SELECT count(*),count(CASE WHEN julianday(bar_end) IS NULL THEN 1 END),
+            count(CASE WHEN julianday(bar_end)<=julianday(?) THEN 1 END) FROM candle_dirty""",(now.isoformat(),)).fetchone()
+        owned={}
+        import stat
+        parent=Path("/tmp/.porota-iol-collector")
+        if parent.exists():
+            meta=parent.lstat()
+            owned["private_dir"]=(stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode)==0o700 and meta.st_uid==os.getuid())
+            if owned["private_dir"]:
+                for label in ("owner.lock","claimed"):
+                    p=parent/label
+                    if p.exists():
+                        m=p.lstat()
+                        owned[label]=(stat.S_ISREG(m.st_mode) and m.st_uid==os.getuid() and m.st_nlink==1
+                                     and stat.S_IMODE(m.st_mode)==0o600 and (label!="claimed" or m.st_size==20))
+        return dict(fund=ticks,candles=dict(hb=stamp(worker[0]),state=safe(worker[1]),dirty=counts[0],
+                   invalid=counts[1],due=counts[2]),collector=owned)
+    observe("worker_evidence",worker_evidence)
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -683,7 +474,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("eod","performance_progress","rollover","review_clocks","after_roll","mark_day","budget","fund_dates","scheduler")}
+    required={35:("eod","worker_evidence","deliveries","scheduler")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
@@ -692,14 +483,11 @@ def main():
     def summary(name,data):
         print(name,json.dumps(data,sort_keys=True,allow_nan=False,separators=(",",":")))
     summary("CUT",{k:receipt[k] for k in ("postflight","operating_mode","execution_mode","orders_guard","shadow_isolated","provider_requests","roles_running","scheduler_lock_seconds","deployment_sha","source_tree")})
-    summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
+    summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures")})
     summary("EOD",report.get("eod"))
-    summary("FUNDS",{k:report.get(k) for k in ("budget","after_roll","review_clocks","mark_day")})
-    nav=report.get("fund_dates",{})
-    if nav.get("runtime_receipt_match") is not True:missing.append("fund_prefix")
-    summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
-    for row in nav.get("records",[]):
-        summary("NAV",row)
+    if not (report.get("eod") or {}).get("eod",{}).get("contracts"):missing.append("eod/contracts")
+    summary("BUS",report.get("deliveries"))
+    summary("WORKERS",report.get("worker_evidence"))
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})

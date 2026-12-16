@@ -1,4 +1,4 @@
-name: RC6 · Reconcile the ARS read clock, preopen receipts and EOD coverage READ_ONLY
+name: RC6 · Explain each EOD reference and check notification acknowledgements READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
