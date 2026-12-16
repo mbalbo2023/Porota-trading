@@ -1143,7 +1143,20 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             obj['same_session_date']+=int(opened==closed)
             obj['next_business']+=int(_next_day(opened)==closed)
         repos=[[safe(k),d,n] for k,d,n in db.execute("SELECT status,interest_days,count(*) FROM paper_cauciones GROUP BY 1,2 LIMIT 32")]
-        return dict(by_case=stats,repos=repos,total=len(rows))
+        debt=[]
+        for rr in db.execute("""SELECT p.symbol,p.currency,p.settlement,p.opened_at,p.closed_at,p.net_pnl,x.due_at,x.cause,
+                 json_extract(p.features_json,'$.fixed_income_exit_plan.exit_at') AS planned,
+                 json_extract(a.evidence_json,'$.price_state') AS price_state
+            FROM paper_positions p LEFT JOIN paper_exit_intents x USING(paper_id)
+            LEFT JOIN paper_exit_assessments a ON p.paper_id=a.paper_id AND a.phase='ORIGINAL'
+            WHERE p.source='PRODUCTION_PAPER' AND p.asset_class IN ('BONOS','LETRAS','OBLIGACIONES')
+            ORDER BY p.opened_at LIMIT 129"""):
+            assert len(debt)<128
+            debt.append(dict(symbol=safe(rr["symbol"]),ccy=safe(rr["currency"]),settlement=safe(rr["settlement"]),
+                opened=stamp(rr["opened_at"]),closed=stamp(rr["closed_at"]),intent_at=stamp(rr["due_at"]),intent=safe(rr["cause"]),
+                planned=stamp(rr["planned"]),trigger=safe(rr["price_state"]),
+                net=str(Decimal(rr["net_pnl"])) if rr["net_pnl"] is not None else None))
+        return dict(by_case=stats,repos=repos,total=len(rows),debt=debt)
     deadline=time.monotonic()+2
     observe("exits_by_family",exits_by_family)
     def merv():
@@ -1199,7 +1212,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                         counts[scope+':'+(safe(detail) or 'NO_CODE')]+=1
                     for name,value in x.items():
                         if isinstance(value,(list,dict)):dive(value,scope+'.'+(name if re.fullmatch('[a-z_]{1,50}',name) else '_'))
-            dive(json.loads(data),'scanner')
+            dive(json.loads(data[data.index('{'):]),'scanner')
         assert sum(books.values())<10001
         return dict(checked=etf,catalog=cat,receipts=receipts,books=books,latest=snapshot_at,decisions=holds,cycles=n,mentioned=present,fields=counts.most_common(20))
     deadline=time.monotonic()+5
