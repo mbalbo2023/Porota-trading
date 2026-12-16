@@ -1,4 +1,4 @@
-name: RC6 · Verify installed debt plans and cash by maturity after 303 READ_ONLY
+name: RC6 · Verify capture recovery and retained scanner venue evidence READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
