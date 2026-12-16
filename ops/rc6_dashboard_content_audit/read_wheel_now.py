@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),149347,121,"029ac29d712ea91fda4b8bd2eb1d49bc12ed530e58bea470c26b287a429b98e0")
+        prior=prefix(prev.get("prior",[]),149419,123,"7be3feadd2d9be55a309b57b0e9b7a93cc2a947882a71bd6ef8f3eb8103dbded")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:02769a89b7afdebb43b569311bc0c2b91dfb7d4718faa1067686009433bb023e",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:4074526fa6cb01627caec43ea41a8ee6917763d7b6768ebbcd726160695f5512",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -1141,80 +1141,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             engine,symbol,*_=it["key"]
             if symbol=="MERV":holds[".".join((engine,it["action"],it["reason"] or "MISSING"))]+=1
         return holds
-    def hour_census():
-        assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
-        lower=local.replace(hour=13,minute=0,second=0,microsecond=0)
-        upper=lower.replace(hour=14,minute=0)
-        assert lower.date().isoformat()=="2026-12-16" and now>=upper
-        stamps=(lower.astimezone(timezone.utc).isoformat(),upper.astimezone(timezone.utc).isoformat())
-        out=dict(span=list(stamps),key_order="symbol family market currency term",basis="COMPLETED",cycles=[],keys=[],patterns=[],turns=[],
-                 pattern_order="engine trigger stage plan turn result veto reason budget action gate gate_veto decision source started fresh",
-                 row_order="cycle_index ordinal key_index pattern_index",native=[],native_order="id at key_index action score points reason",
-                 gaps=Counter(),entry_authority=False)
-        keys={};patterns={}
-        def add_key(identity,request):
-            if not identity:
-                if not request or len(request)!=3:return -1
-                identity=[request[0],request[1],None,None,request[2]]
-            if len(identity)!=5:return -1
-            key=tuple(code(x) for x in identity)
-            if request:assert [key[0],key[1],key[4]]==[code(x) for x in request]
-            if key not in keys:
-                keys[key]=len(keys);out["keys"].append(key)
-            return keys[key]
-        # Last complete rows before 13:00 ART from #288. Bind the lower
-        # bound to both IDs and native clocks. Include the preceding 200 IDs as overlap.
-        anchor=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=21194").fetchone()
-        previous=db.execute("SELECT completed_at FROM intraday_scalping_iol_cycles WHERE rowid=4810").fetchone()
-        assert stamp(anchor[0])=="2026-12-16T15:59:50.767037+00:00"
-        assert stamp(previous[0])=="2026-12-16T15:59:42.917984+00:00"
-        out.update(anchor=[21194,4810],minimum_id=[20994,4610])
-        for component,sql in (
-            ("SCANNER","""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-             FROM universe_cycle_metrics WHERE id>=20994 AND julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
-            ("SCALPING","""SELECT rowid,attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-             FROM intraday_scalping_iol_cycles WHERE rowid>=4610 AND julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
-            for rid,begin,end,raw in db.execute(sql,stamps):
-                idx=len(out["cycles"])
-                event=dict(id=rid,engine=component,start=stamp(begin),end=stamp(end))
-                out["cycles"].append(event)
-                assert lower<=datetime.fromisoformat(end)<upper and datetime.fromisoformat(begin)<=datetime.fromisoformat(end)
-                if not raw or "{" not in raw:
-                    out["gaps"][component+"_UNREADABLE"]+=1;continue
-                obj=json.loads(raw[raw.index("{"):])
-                p=(obj.get("paper_family_scan") or {}) if component=="SCANNER" else obj
-                if (p.get("source_sha"),p.get("source_tree"))!=tuple(sys.argv[1:3]):
-                    out["gaps"][component+"_SOURCE"]+=1;continue
-                rows=p.get("outcomes" if component=="SCANNER" else "variant_results") or []
-                assert len(rows)<=512
-                event.update(digest=hashlib.sha256(raw.encode()).hexdigest(),n=len(rows),
-                    complete=p.get("complete") if component=="SCANNER" else p.get("incomplete") is False,
-                    trigger=code(p.get("cycle_trigger")),reason=code(p.get("hold_reason") or p.get("reason")))
-                if not rows:out["gaps"][component+"_WITHOUT_ROWS"]+=1
-                for number,v in enumerate(rows,1):
-                    m=add_key(v.get("identity"),v.get("request"))
-                    if m<0:out["gaps"][component+"_KEY"]+=1
-                    fs=v.get("first_veto")
-                    pattern=tuple(code(z) if z else None for z in (v.get("engine") or component,p.get("cycle_trigger"),v.get("stage"),
-                      v.get("planned_turn"),v.get("scanner_turn"),v.get("result"),fs,v.get("reason"),v.get("budget_cause"),
-                      v.get("action"),v.get("gate_result") or v.get("admission_result"),v.get("gate_veto"),v.get("decision_state"),v.get("source")))
-                    pattern+=tuple(v.get(k) if type(v.get(k)) is bool else None for k in ("read_started","fresh_pair"))
-                    if pattern not in patterns:
-                        patterns[pattern]=len(patterns);out["patterns"].append(pattern)
-                    out["turns"].append([idx,number,m,patterns[pattern]])
-                    assert len(out["turns"])<=30000
-        for rid,at,sym,fam,mkt,ccy,term,action,score,pts,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,
-               settlement,action,score,points,reason FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-               WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 5001""",stamps):
-            number=Decimal(score)
-            assert number.is_finite() and len(str(number))<=48
-            out["native"].append([rid,stamp(at),add_key([sym,fam,mkt,ccy,term],None),code(action),str(number),pts,safe(reason)])
-        assert len(out["native"])<=5000 and len(out["cycles"])<360 and len(json.dumps(out).encode())<=1850000
-        assert db.total_changes==0
-        return out
-    deadline=time.monotonic()+4
-    observe("hour_census",hour_census)
-
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1328,7 +1254,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<149347 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149419 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
@@ -1676,33 +1602,72 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return out
     deadline=time.monotonic()+4
     observe("exit_latency",exit_latency)
-    def timings16():
-        ids={21176,21177,*range(21245,21259),*(x[0] for x in db.execute("SELECT id FROM universe_cycle_metrics WHERE id>0 ORDER BY id DESC LIMIT 35"))}
+    def refresh16():
+        from datetime import timedelta
+        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
+        def utc(x):
+            t=datetime.fromisoformat(x)
+            assert t.tzinfo
+            return t.astimezone(timezone.utc)
+        start=utc("2026-12-16T13:30:00+00:00")
+        base=utc("2026-12-16T14:02:29.732204+00:00")
+        cuts=[("BAD",utc(p["BAD"])) for p in report["incidents"]["pairs"] if "BAD" in p][-24:]
+        cuts+=[("GRID",base+timedelta(seconds=840*k)) for k in range(-2,20)]
+        clocks=[(i,utc(s),utc(e)) for i,s,e in db.execute("SELECT id,started_at,finished_at FROM universe_cycle_metrics WHERE id>=20871 ORDER BY id DESC LIMIT 1200") if s and e and start<=utc(s)<=utc(e)<=now][::-1]
+        assert clocks and clocks[0][0]==20871
+        ids={i for i,_,_ in clocks[:3]+clocks[-5:]}
+        windows=[]
+        for kind,t in cuts:
+            if not start<=t<=now:continue
+            j=min(range(len(clocks)),key=lambda n:abs(clocks[n][2]-t))
+            i,s,e=clocks[j]
+            windows.append([kind,t.isoformat(),i,round((t-e).total_seconds(),3)])
+            ids.update(x[0] for x in clocks[max(0,j-2):j+3])
+        def num(x):
+            return x if type(x)==int and 0<=x<10**10 else None
+        def tag(x):
+            return x if x in ("WAITING_FOR_SESSION","WAITING_FOR_BEARER","SUBSCRIBED","SUBSCRIBING","DEGRADED","IOL_WS_ROTATION_CAPACITY","IOL_WS_AUTH_REJECTED","IOL_WS_RATE_LIMITED","IOL_SERVICE_WINDOW_DEFERRED","IOL_SESSION_UNVERIFIED","IOL_GATEWAY_RATE_HOLD","IOL_HTTP_401","IOL_HTTP_403","IOL_HTTP_429",None,"") else "OTHER"
         rows=[]
         prev={}
-        def nums(d,k):
-            return [v if type(v) in (float,int) and 0<=v<1e9 else None for v in map(d.get,k.split())]
-        q="SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END FROM universe_cycle_metrics WHERE id IN ("+",".join("?"*len(ids))+") ORDER BY id"
-        for i,s,e,r in db.execute(q,tuple(ids)):
-            row=[i,stamp(s),stamp(e)]
+        for i,s,e in clocks:
+            if i not in ids:continue
+            row=[i,s.isoformat(),e.isoformat()]
             rows.append(row)
-            if not s or not e or not r or "{" not in r or not s.startswith("2026-12-16") or not datetime.fromisoformat(s)<=datetime.fromisoformat(e)<=now:continue
-            p=json.loads(r[r.index("{"):])
-            b=p.get("paper_family_scan",{})
-            ok=[b.get("source_sha"),b.get("source_tree")]==sys.argv[1:3]
-            row.append(ok)
-            if not ok:continue
-            a=p.get("active_plan",{})
-            t=p.get("iol_scan_timings_ms",{})
-            g=t.get("generation")
-            if type(g)==str and re.fullmatch("[0-9a-f]{64}",g):prev[i]=g
-            row.extend([t.get("measured_at")==e,g==prev[i-1] if i in prev and i-1 in prev else None])
-            row+=nums(t,"ws_priority_read readiness dispatch_setup")+nums(a.get("iol_catalog_timings_ms",{}),"wall cpu")+nums(a.get("iol_adaptive_batch",{}),"setup_ms")
-            for k in ("dispatched_key_ms","entry_work_ms","position_work_ms","contract_lookup_ms"):
-                row+=nums(t.get("stages",{}).get(k,{}),"p95 total")
-        return dict(entry_authority=False,rows=rows,order="id start end source clock same_prev ws readiness dispatch wall cpu setup key95 keySum entry95 entrySum pos95 posSum contract95 contractSum")
+            raw=db.execute("SELECT CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END FROM universe_cycle_metrics WHERE id=?",(i,)).fetchone()[0]
+            if not raw or "{" not in raw:continue
+            try:p=json.loads(raw[raw.index("{"):])
+            except ValueError:continue
+            b=p.get("paper_family_scan") or {}
+            if [b.get("source_sha"),b.get("source_tree")]!=sys.argv[1:3]:continue
+            a=p.get("iol_capacity_cycle") or {}
+            c=p.get("iol_trade_coverage") or {}
+            d=c.get("depth_shadow") or {}
+            g=a.get("generation")
+            n=num(d.get("generation"))
+            if not(type(g)==str and re.fullmatch("[0-9a-f]{64}",g)):g=None
+            old,last,_=prev.get(i-1,(None,None,None))
+            prev[i]=g,n,s.isoformat()
+            same=g==old if old and g else None
+            step=n-last if same and n and last else None
+            row+=[same,step==0 if step is not None else None,step==1 if step is not None else None,num(d.get("generation_ms"))]
+            row+=[x if type(x)==bool else None for x in map(a.get,"authenticated subscribed complete".split())]
+            row+=[tag(b.get("hold_reason")),tag(c.get("pool_state")),tag(c.get("degradation_reason"))]
+            row+=[num(x) for x in map(c.get,"open_connections protected_desired protected_subscribed continuous_subscribed rotating_subscribed".split())]
+            u=p.get("iol_wire_usage") or {}
+            h=Counter()
+            for k,v in (u.get("http_results") or {}).items():
+                if not num(v):continue
+                if re.fullmatch("(collector|health|exit_reader|scanner)/oauth/200",k):h[k]+=v
+                elif re.fullmatch(".+/(401|403|404|429|TRANSPORT_ERROR)",k):h[k.split("/")[-1]]+=v
+                elif re.fullmatch(".+/5[0-9]{2}",k):h["5xx"]+=v
+                else:h["other"]+=v
+            obs=b.get("outcomes") or []
+            r=[x.get("reason") for x in obs if x.get("read_started") is True]
+            row+=[num(u.get("attempts_last_minute")),h,len(a.get("pairs") or []),len(r),r.count("IOL_TRADE_STREAM_NOT_READY"),len(obs),num(a.get("wire_attempts")),num(a.get("rate_limited_attempts")),b.get("previous_scanner_started_at")==prev[i-1][2] if i-1 in prev else None]
+            row+=[r.count("IOL_TRADE_"+k) for k in ("SAMPLE_ABSENT","SUBSCRIPTION_PENDING","QUOTE_MISMATCH")]
+        return dict(entry_authority=False,start=start.isoformat(),windows=windows,clock="UTC",window_order="kind at id at_minus_end_s",rows=rows,order="id start end sameOwner sameWS nextWS ageMs auth sub complete hold pool cause open wanted protected continuous rotating calls http pairs reads notReady selected cumulative limited linked absent pending mismatch")
     deadline=time.monotonic()+3
-    observe("timings16",timings16)
+    observe("refresh16",refresh16)
 
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 14<=local.hour<15
@@ -2056,8 +2021,7 @@ def main():
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
-    if "timings16" not in report:missing.append("timings16")
-    if "hour_census" not in report:missing.append("hour_census")
+    if "refresh16" not in report:missing.append("refresh16")
     if "exit_history" not in report:missing.append("exit_decisions")
     if "exit_latency" not in report:missing.append("latency")
     if "fi_progress" in report:summary("PROBE_CLOCKS",report["fi_progress"])

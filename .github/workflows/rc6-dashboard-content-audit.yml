@@ -1,4 +1,4 @@
-name: RC6 · Audit 13 to 14 ART and reconcile prior denials READ_ONLY
+name: RC6 · Compare health episodes and traffic with surrounding PAPER cycles READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -63,8 +63,6 @@ jobs:
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/spot_guard_20261216.py
       - name: Verify equity books with a nullable FI-only receipt
         run: python3 -B ops/rc6_dashboard_content_audit/exit_view_guard_20261216.py
-      - name: Check session boundary and independent engine anchors
-        run: python3 -B ops/rc6_dashboard_content_audit/hour_guard_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
