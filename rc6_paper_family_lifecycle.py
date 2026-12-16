@@ -11,7 +11,7 @@ import json
 import os
 from types import SimpleNamespace
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from zoneinfo import ZoneInfo
@@ -1951,13 +1951,37 @@ def _fund_allocation_value(opening, nav_event, allocation_event, paid):
     return value, nav_at
 
 
-def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False):
+def fund_redemption_prior_net(connection, lifecycle_id, start):
+    """Native fund P&L already in the opening equity of the payment day.
+
+    An intraday mark may precede the payment. Use only the immutable prefix
+    strictly before local midnight, just as the daily equity baseline does.
+    A pending subscription and the legacy principal model contribute no mark.
+    """
+    from rc6_fund_paper_runtime import NATIVE_SCHEMA, validate_native_lifecycle
+
+    opened = connection.execute("""SELECT occurred_at,detail_json FROM paper_family_lifecycle_events
+        WHERE family='FCI' AND lifecycle_id=? AND to_state='SUBSCRIBE_REQUESTED'""",
+        (lifecycle_id,)).fetchone()
+    if not opened:
+        raise ValueError("FCI_RISK_OPENING_INVALID")
+    if (aware_datetime(opened[0]) >= start
+            or json.loads(opened[1]).get("fci_entry_v1", {}).get("schema") != NATIVE_SCHEMA):
+        return Decimal(0)
+    prior = validate_native_lifecycle(connection, lifecycle_id, start - timedelta(microseconds=1))
+    if prior["state"] == "REDEEMED":
+        raise ValueError("FCI_NATIVE_REDEMPTION_SEQUENCE_INVALID")
+    return prior["value"] - prior["paid"]
+
+
+def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False, redemption_start=None):
     """FCI assets and PnL as known at the cutoff, without re-crediting cash."""
     point = aware_datetime(at)
     if connection is None:
         ensure_initialized(store)
         with store.connect() as owned:
-            return fund_risk_snapshot(store, currency, point, connection=owned, exclusive=exclusive)
+            return fund_risk_snapshot(store, currency, point, connection=owned, exclusive=exclusive,
+                                      redemption_start=redemption_start)
     register_exact_time_sql(connection)
     runtime_book, safety_error = _projection_runtime_context(store, connection)
     if safety_error:
@@ -1972,6 +1996,8 @@ def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False)
         (cash_currency(currency), utc_microseconds(point)))
     amounts = dict.fromkeys(("cash_effect", "committed", "exposure", "redeeming", "realized", "unrealized"),
                             Decimal("0"))
+    if redemption_start is not None:
+        amounts["redeemed_prior_net"] = Decimal(0)
     stale = unpriced = False
     for _, history in groupby(rows, key=lambda row: row["lifecycle_id"]):
         events = list(history)
@@ -1989,6 +2015,9 @@ def fund_risk_snapshot(store, currency, at, *, connection=None, exclusive=False)
                 payout = decimal_value(latest["amount"], "FCI rescate", positive=True)
                 amounts["cash_effect"] += payout
                 amounts["realized"] += native["realized"]
+                if redemption_start is not None and aware_datetime(latest["occurred_at"]) >= redemption_start:
+                    amounts["redeemed_prior_net"] += fund_redemption_prior_net(
+                        connection, opening["lifecycle_id"], redemption_start)
             elif native["state"] in {"SETTLED", "NAV_MARKED", "REDEEM_REQUESTED"}:
                 value = native["value"]
                 amounts["redeeming" if native["state"] == "REDEEM_REQUESTED" else "exposure"] += value

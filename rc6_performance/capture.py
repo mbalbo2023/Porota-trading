@@ -46,6 +46,14 @@ def _scanner_projection(payload, original):
             fields["feasible"] = budget["feasible"]
             fields["active_plan"] = {k: budget["active_plan"][k]
                                      for k in ("active_budget", "full_catalog_budget")}
+        # A later worker can publish the same cursor. Keep the scanner's own
+        # coordinates, never the release of the process compacting the row.
+        if "paper_family_scan" in budget:
+            scan = budget["paper_family_scan"]
+            fields["paper_family_scan"] = {
+                key: scan[key] for key in ("source_sha", "source_tree")
+                if isinstance(scan, dict) and isinstance(scan.get(key), str) and len(scan[key]) == 40
+            }
         kept = {k: payload[k] for k in ("_rowid", "id", "started_at", "finished_at") if k in payload}
         kept["detail"] = canonical(fields)
         kept["scanner_projection"] = {"schema": "scanner-budget.v1", "source_bytes": len(original),

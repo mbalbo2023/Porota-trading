@@ -214,9 +214,10 @@ def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes
     # already verified the signed payment and includes net P&L in equity.
     # Capacity reserves principal until that payment, then only losing lots
     # from today's session. Do not debit settled cash a second time.
-    from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX
-    for entry, paid_at, payout in c.execute("""
-            SELECT e.amount,p.occurred_at,p.amount FROM paper_family_lifecycle l
+    from rc6_paper_family_lifecycle import FCI_PARKING_PREFIX, fund_redemption_prior_net
+    start = _day_start(at)
+    for key, entry, paid_at, payout in c.execute("""
+            SELECT e.lifecycle_id,e.amount,p.occurred_at,p.amount FROM paper_family_lifecycle l
             JOIN paper_family_lifecycle_events e ON e.lifecycle_id=l.lifecycle_id
               AND e.to_state='SUBSCRIBE_REQUESTED'
             LEFT JOIN paper_family_lifecycle_events p ON p.lifecycle_id=l.lifecycle_id
@@ -229,8 +230,9 @@ def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes
             raise ConcurrentRiskGateError("FCI_PARKING_PRINCIPAL_INVALID")
         if paid_at is None:
             open_risk += principal
-        elif aware_datetime(paid_at) >= _day_start(at):
-            realized_loss += max(ZERO, principal - decimal_value(payout, "FCI pago", positive=True))
+        elif aware_datetime(paid_at) >= start:
+            prior_net = fund_redemption_prior_net(c, key, start)
+            realized_loss += max(ZERO, principal + prior_net - decimal_value(payout, "FCI pago", positive=True))
     from rc6_paper_family_lifecycle import future_positions, future_position_contract
     for position in future_positions(broker.store, currency, connection=c, as_of=at):
         if aware_datetime(position['opened_at']) > at:

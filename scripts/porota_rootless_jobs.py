@@ -896,6 +896,8 @@ def refresh_pending_fund_nav(manager, current, root, identity, *, now):
     plan = fund_daily_read_due(root=root / "data/market", db_path=str(root / DB_RELATIVE),
                                now=now, pending_only=True)
     if not plan["due"]:
+        if plan.get("status") == "BLOCKED":
+            return {"state": "DEFERRED", "reason": plan["reason"]}
         return None
     try:
         with source_cycle_lock(identity.state / "iol-source-cycle.lock"):

@@ -285,7 +285,7 @@ class DailyRisk:
                     self.store, currency, at, connection=c,
                     max_mark_age_seconds=self.broker.quote_max_age_seconds)
                 fund_before = fund_risk_snapshot(self.store, currency, start, connection=c, exclusive=True)
-                fund_now = fund_risk_snapshot(self.store, currency, at, connection=c)
+                fund_now = fund_risk_snapshot(self.store, currency, at, connection=c, redemption_start=start)
                 before = realized = today_realized = unrealized = ZERO
                 missing_spot_reference = False
                 carry = future_before["carry"] or future_before["stale"] or fund_before["unpriced"]
@@ -379,7 +379,9 @@ class DailyRisk:
                 unrealized += future_now["unrealized"]
                 before += fund_before["realized"] + fund_before["unrealized"]
                 realized += fund_now["realized"]
-                today_realized += fund_now["realized"] - fund_before["realized"]
+                # A paid fund's prior mark is already in the midnight base.
+                # Keep lifetime realized P&L intact for equity and cash.
+                today_realized += fund_now["realized"] - fund_before["realized"] - fund_now["redeemed_prior_net"]
                 unrealized += fund_now["unrealized"]
                 candidate = capital + before + sum((caucion_pnl(p,start,exclusive=True) for p in cauciones),ZERO)
                 baseline = ((Decimal(previous['baseline_equity']) if previous['baseline_equity'] is not None else None)

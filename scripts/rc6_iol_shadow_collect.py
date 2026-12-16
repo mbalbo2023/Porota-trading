@@ -637,6 +637,10 @@ def collect_funds(now: datetime | None = None, *, max_steps=1, pending_only=Fals
         # A returned NAV is known after its provider read. Production must
         # re-plan against the current clock, never the pre-GET start instant.
         due = plan()
+        if due.get("status") == "BLOCKED":
+            emit("DEFERRED", reason=due["reason"], client=client, remaining=True,
+                 steps=steps, observed=observed, unavailable=unavailable, nav_values=nav_values)
+            return 0
     state = "UPDATED" if observed else "UNAVAILABLE" if steps else "NOT_DUE"
     emit(state, reason="FCI_NATIVE_STEP_OBSERVED" if observed else "FCI_NATIVE_SOURCE_UNAVAILABLE" if steps else due["reason"],
          client=client, remaining=due["due"], steps=steps, observed=observed,
