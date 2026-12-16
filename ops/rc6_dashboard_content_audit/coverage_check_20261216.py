@@ -39,6 +39,7 @@ if __name__=="__main__":
         rows[0]["currency"]="OTHER"
         rows[1]["quote"]["last"]=0
         rows[2]["captured_at"]=prev
+        rows[2].update(last_refresh_failed_at=at,state="CACHE_STALE",source_state="SOURCE_UNAVAILABLE")
         rows[3]["state"]="UNAVAILABLE"
         rows.append(rows[4])
         data=dict(progress=p,symbols=rows,refreshed_at=at,market="BCBA",term="t1",mode="SHADOW",source=v.IOL_REST,decision_effect="OBSERVE_ONLY")
@@ -47,6 +48,7 @@ if __name__=="__main__":
         c=v.iol_coverage_from_payload(data,now=now,release=marker)
         assert c["observed"]==4494 and c["missing_keys"]==6, c.get("missing_by_reason")
         expected=source_matrix()
+        assert expected["retried"]==[[universe[2],at,"SOURCE_UNAVAILABLE","CACHE_STALE"]]
         assert expected["coverage"]["missing_by_reason"]==c["missing_by_reason"]
         assert len(expected["rows"])==4500 and [r[1] for r in expected["rows"][:5]]==["IDENTITY","PRICE","PREVIOUS","UNAVAILABLE","DUPLICATE"]
         assert expected["rows"][-1][1]=="ABSENT" and not expected["view_receipt"]
