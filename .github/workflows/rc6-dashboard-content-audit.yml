@@ -1,4 +1,4 @@
-name: RC6 · Distinguish missing scheduled observations from native PAPER activity READ_ONLY
+name: RC6 · Read and authenticate the original failed set and closing balances 335 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -20,32 +20,62 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify the three runs on the control branch and independent receipts
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5d5dbdab403dcf2b3bf579441b7fd9779738d596
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          mkdir -p "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/sources"
-          for id in 49911455115 49764304623 49735045218; do
-            gh api repos/mbalbo2023/Porota-trading/actions/runs/$id/jobs > "$RUNNER_TEMP/jobs-$id.json"
-            jq -e '[.jobs[] | select(.name=="watch") | .steps[] | select(.name=="Collect bounded read-only host truth") | .conclusion] == ["skipped"]' "$RUNNER_TEMP/jobs-$id.json" >/dev/null
-            gh api repos/mbalbo2023/Porota-trading/actions/runs/$id > "$RUNNER_TEMP/sources/$id.json"
-          done
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17044975044/zip > "$RUNNER_TEMP/sources/313.zip"
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17046441477/zip > "$RUNNER_TEMP/sources/316.zip"
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17051279978/zip > "$RUNNER_TEMP/sources/a358.zip"
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17051682761/zip > "$RUNNER_TEMP/sources/a386.zip"
-      - name: Measure every interval without a new observation of the server
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-19) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = bb273c3fb27c405d6db1c228341ea316df5a9166
+          test "$(git -C installed-code rev-parse HEAD)" = 5d5dbdab403dcf2b3bf579441b7fd9779738d596
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
+          gh run download 49906216114 --name porota-runtime-49906216114-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
-          python3 -B ops/rc6_dashboard_content_audit/slots_20261216.py ops/rc6_dashboard_content_audit/ "$RUNNER_TEMP/sources" "$RUNNER_TEMP/evidence"
-          cmp ops/rc6_dashboard_content_audit/slots_20261216.csv "$RUNNER_TEMP/evidence/slots.csv"
-      - name: Preserve the independent checks
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/post_release_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}

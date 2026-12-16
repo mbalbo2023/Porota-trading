@@ -21,7 +21,7 @@ os.nice(8)
 started = datetime.now(timezone.utc)
 path = database_path()
 from zoneinfo import ZoneInfo
-assert "2026-12-16T18:00"<=started.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T19:00"
+assert "2026-12-16T19:00"<=started.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat()<"2026-12-16T20:00"
 with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("PRAGMA query_only=ON")
     assert db.execute("PRAGMA query_only").fetchone()==(1,)
@@ -66,7 +66,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     now=pin_snapshot(db, lambda: datetime.now(timezone.utc))
     assert started<=now
     local=now.astimezone(TZ)
-    assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
+    assert local.date().isoformat()=="2026-12-16" and 19<=local.hour<20
     check=admission.paper_admission_check(now=now)
     report=dict(weekday=calendar.es_dia_habil_operativo(local.date()),spot=byma_paper_spot_phase(now),
              futures=paper_session_state(now),admission=[check.allowed,safe(check.reason),safe(check.source)])
@@ -167,6 +167,13 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(scanner=provenance,polls=small,status=safe(receipt["status"]),at=stamp(receipt["observed_at"]),segments=receipt["segments"],
                     rows=out,bytes=receipt["retained_bytes"])
     observe("performance_progress",performance_progress)
+    def code(x):
+        if isinstance(x,str) and re.fullmatch(r"[A-Za-z_0-9./$&+%()\-]{1,128}",x):return x
+        return safe(x)
+    def whitelist(d,fields):
+        return {k:(v if type(v) in (int,bool,float) else code(v)) for k,v in d.items() if k in fields.split()}
+    def tally(d):
+        return {code(k):v for k,v in (d or {}).items() if type(v) in (int,bool)}
     def fund_dates():
         from types import SimpleNamespace
         from rc6_fund_paper_runtime import pending_native_observation,validate_native_lifecycle
@@ -243,6 +250,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 diagnostic=read.get("normalization_diagnostic")
                 if isinstance(diagnostic,dict) and valid_normalization_diagnostic(diagnostic):
                     proof["diagnostic"]=safe(diagnostic.get("specific_validation_reason"))
+                    proof["schema"]=code(diagnostic.get("schema"))
+                    profiles=[d.get("fund_profile") for d in diagnostic.get("bar_layout",{}).get("dates",[]) if d.get("valuation_date")==date]
+                    if len(profiles)==1 and type(profiles[0]) is dict:
+                        m=profiles[0]
+                        evidence=whitelist(m,"non_intraday_nav_values non_intraday_post_floor_rows non_intraday_post_floor_nav_values class_id_rows distinct_class_ids settlement_term_rows distinct_settlement_terms root_interval root_finality")
+                        evidence["interval_rows"]=tally(m.get("interval_rows"))
+                        evidence["finality_rows"]=tally(m.get("finality_rows"))
+                        proof["classification"]=evidence
                     h=diagnostic.get("response_sha256")
                     if isinstance(h,str) and re.fullmatch("[0-9a-f]{64}",h):proof["response_sha256"]=h
                     proof["declared_rows"]=diagnostic.get("declared_row_count")
@@ -543,13 +558,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
     observe("exit_check",exit_check)
-    def code(x):
-        if isinstance(x,str) and re.fullmatch(r"[A-Za-z_0-9./$&+%()\-]{1,128}",x):return x
-        return safe(x)
-    def whitelist(d,fields):
-        return {k:(v if type(v) in (int,bool,float) else code(v)) for k,v in d.items() if k in fields.split()}
-    def tally(d):
-        return {code(k):v for k,v in (d or {}).items() if type(v) in (int,bool)}
     def contract(row):
         return [code(x) for x in row] if isinstance(row,(list,tuple)) and len(row) in (3,5) else None
     def decisions_today():
@@ -1054,7 +1062,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     deadline=time.monotonic()+8
     observe("recovery_check",recovery_check)
     def rollover():
-        assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
+        assert local.date().isoformat()=="2026-12-16" and 19<=local.hour<20
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         rows=db.execute("""SELECT state,baseline_equity,evaluated_at,latched_at FROM paper_daily_risk
             WHERE day=? AND currency='ARS' LIMIT 2""",(local.date().isoformat(),)).fetchall()
