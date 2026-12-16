@@ -1,4 +1,4 @@
-name: RC6 · Reconcile ARS receivables and discriminate equity asset calls from depth READ_ONLY
+name: RC6 · Verify debt bids at original review clocks and simultaneous spot risk READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -63,6 +63,8 @@ jobs:
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/spot_guard_20261216.py
       - name: Verify equity books with a nullable FI-only receipt
         run: python3 -B ops/rc6_dashboard_content_audit/exit_view_guard_20261216.py
+      - name: Exercise triple selection against exhaustive combinations
+        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/ternas_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}

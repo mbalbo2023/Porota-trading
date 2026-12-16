@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),148711,64,"571da4ac17d0da648c72aa2615b3bdc39516f5ccdd2d063977a4dbeeaca66970")
+        prior=prefix(prev.get("prior",[]),149227,113,"c0235489825d1641ac26eed6adfc2eddb6243ce9b266b98a5c4ff680d9c1865f")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:da3343ee1186d74870eee1a30f7a2935ef8d32836089e023d62c7decf2febd5a",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:0429abe008978c364f9a32b6a27dba6215fa1fea77b21cd7d8671e65000d3728",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -786,7 +786,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if len(raw)>5000:result["next_after"]=raw[4999][0]
             return result
         ps=db.execute("""SELECT paper_id,source,symbol,asset_class,market,currency,settlement,status,opened_at,closed_at,
-        quantity,entry_price,entry_cost,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,currency_source,
+        quantity,entry_price,entry_cost,stop_price,target_price,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,currency_source,
         CASE WHEN length(CAST(features_json AS BLOB))<=262144 THEN features_json END AS features_json
         FROM paper_positions WHERE rowid>0 AND source='PRODUCTION_PAPER' AND julianday(opened_at)<=julianday(?)
         AND (closed_at IS NULL OR julianday(closed_at)>=julianday(?)) ORDER BY rowid LIMIT 1001""",
@@ -808,6 +808,12 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 multiplier=num(features.get("contract_cash_multiplier",1)),opened=stamp(p["opened_at"]),
                 closed=stamp(p["closed_at"]),slices=[])
             if features.get("candidate_stop_risk"):item["opening_risk"]=num(features["candidate_stop_risk"])
+            if fam in ("ACCIONES","CEDEARS","ETFS") and dt(p["opened_at"])>=start:
+                from be_paper_engine import PaperBroker
+                grid=PaperBroker._position_spot_grid(dict(p))
+                item.update(stop=num(p["stop_price"]),tick=num(grid.price_tick) if grid else None,
+                    known=stamp(grid.price_tick_known_at) if grid else None,
+                    effective=stamp(grid.price_tick_effective_at) if grid else None)
             for z in closed:
                 net=D(z["net_pnl"])
                 today=None
@@ -885,6 +891,30 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         session=PaperSessionPolicy()
         # Intersect two narrow indexes before reading the book. The ID is a
         # join key, never a proxy for observation order. Recheck exact clocks.
+        def review_series(spec,pos,pr):
+            at=dt(pr["evaluated_at"])
+            last=dt(pr["book_at"])
+            qty=D(pos["quantity"])
+            first=max(dt(pos["opened_at"]),last-timedelta(seconds=2*age))
+            rows=db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
+                 WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=? AND source='PRODUCTION_PAPER'
+                 AND julianday(book_at)>=julianday(?) AND julianday(book_at)<=julianday(?) AND julianday(observed_at)<=julianday(?)
+                 ORDER BY id DESC LIMIT 513""",(*spec.key,first.isoformat(),at.isoformat(),at.isoformat())).fetchall()
+            assert len(rows)<=512
+            levels={}
+            out=[]
+            for row in rows:
+                clock=dt(row["book_at"])
+                if not first<=clock<=at or dt(row["observed_at"])>at:continue
+                assert len(row["contract_json"])<=65536 and len(row["iol_native_rest_book"])<=131072
+                snap=PaperStore.quote_from_snapshot(row)
+                assert snap.contract==spec and not snap.time_error(snap.observed_at,max_age_seconds=age)
+                native=snap.iol_native_rest_book
+                iol_quote_book_fields(snap,spec.key,consumer=native["consumer"])
+                assert D(pos["stop_price"])<snap.bid<D(pos["target_price"]) and clock<=last
+                assert levels.setdefault(clock,snap.bid)==snap.bid
+                out.append([row["id"],stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.bid_size),sha(native["receipt_sha256"])])
+            return dict(start=first.isoformat(),last=last.isoformat(),bid=num(pr["bid"]),qty=num(qty),points=out)
         def near_marks(db, cases, age, now, horizon):
             due=defaultdict(list)
             for _,_,t,key in cases:
@@ -1011,6 +1041,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                                 iol_quote_book_fields(snap,tuple(item["key"]),consumer=native['consumer'])
                                 assert dt(snap.book_at)<=dt(snap.observed_at)<=dt(pr["evaluated_at"])
                                 books.append([sid,stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.ask),num(snap.bid_size),sha(native["receipt_sha256"])])
+                        if field:
+                            trace.update(target=num(pos["target_price"]),stop=num(pos["stop_price"]))
+                            if trace.get("reason")=="FI_REVIEW_BIDS_UNVERIFIED":
+                                try:trace["series"]=review_series(spec,pos,pr)
+                                except sqlite3.Error:raise
+                                except Exception as exc:
+                                    import traceback
+                                    trace["series_error"]=[type(exc).__name__,traceback.extract_tb(exc.__traceback__)[-1].lineno]
                         trace["books"]=books
                         actual["scenario"].append(trace)
                 actual["availability"]=[stamp(s[0]) for s in db.execute("""SELECT available_at FROM paper_fi_native_sales
@@ -1293,7 +1331,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<148711 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149227 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)

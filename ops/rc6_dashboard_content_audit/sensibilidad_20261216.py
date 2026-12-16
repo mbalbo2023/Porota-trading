@@ -66,8 +66,55 @@ def mark(row, qty, debit, asof):
     return "SHADOW_MARK",net,fee
 
 
-def risk_at(row, positions, f):
-    # Only full, reconciled FI lots in ARS. Do not guess a risk amount for other instruments.
+def grid_fill(value, side, tick, slip):
+    from decimal import ROUND_CEILING, ROUND_FLOOR
+    assert side in {"BUY","SELL"} and value>0 and 0<=slip<1
+    raw=value*(1+slip if side=="BUY" else 1-slip)
+    if tick is None:
+        return raw.quantize(D("0.0001"))
+    assert tick>0
+    return (raw/tick).to_integral_value(rounding=ROUND_CEILING if side=="BUY" else ROUND_FLOOR)*tick
+
+
+def spot_reserves(r,f):
+    """Same-session only. Bind opening risk to the consumed quote, grid, fill and two fees."""
+    from spot_20261216 import FAMILIES, audit, tariff
+    from de_concurrent_risk_capacity_hf6 import full_trade_stop_risk
+    positions=[p for p in f["positions"] if p["family"] in FAMILIES and p.get("stop")]
+    if not positions:
+        return {}
+    audit(r)
+    controls=[g for g in r["gates_cut"]["rows"] if g["key"][1] in FAMILIES and g["gate"]=="OPENED_SIMULATED"]
+    byref={g["lot"]["ref"]:g for g in controls}
+    assert len(byref)==len(controls)
+    reserves={}
+    for p in positions:
+        g=byref[p["ref"]]
+        lot=g["lot"]
+        k=g["key"]
+        assert k[:2]==[p["symbol"],p["family"]] and k[3]==p["unit"]=="ARS"
+        assert p["opened"]==lot["admitted"]
+        start=DT(p["opened"])
+        assert all(not p[z] or DT(p[z])<=start for z in ("known","effective"))
+        buy,=[z for z in r["decisions_today"]["fills"] if z["id"]==lot["fill"]]
+        q,m=D(p["qty"]),D(p["multiplier"])
+        tick=D(p["tick"]) if p["tick"] is not None else None
+        slip=D(f["slip_bps"])/10000
+        assert q==D(buy["quantity"]) and m==D(lot["contract_cash_multiplier"])
+        entry=grid_fill(D(lot["ask"]),"BUY",tick,slip)
+        assert entry==D(p["entry"])==D(buy["price"]) and D(p["fee"])==D(buy["costs"])
+        stop=grid_fill(D(p["stop"]),"SELL",tick,slip)
+        assert 0<stop<entry
+        reserve=full_trade_stop_risk(entry_price=entry,modeled_stop_fill=stop,quantity=q,cash_multiplier=m,
+                entry_cost=D(p["fee"]),modeled_exit_cost=tariff(k,p["opened"]).leg_cost(stop*q*m,decision_at=start))
+        assert reserve==D(p["opening_risk"])
+        reserves[p["ref"]]=reserve
+    return reserves
+
+
+def risk_at(row, positions, f, spot=None):
+    # A missing instrument or partial sale leaves the reconstruction unverified.
+    spot=spot or {}
     before=row['before']
     slots=before['slots']
     assert sum(slots.values())==before['total_slots']
@@ -78,7 +125,7 @@ def risk_at(row, positions, f):
     for p in positions:
         if DT(p['opened'])>t or p['ref']==(row.get('actual') or {}).get('ref'):
             continue
-        if p["unit"]!="ARS" or p['family'] not in ("BONOS","LETRAS","OBLIGACIONES"):
+        if p["unit"]!="ARS" or (p['family'] not in ("BONOS","LETRAS","OBLIGACIONES") and p["ref"] not in spot):
             return None
         sold=[v for v in p['slices'] if DT(v[0])<=t]
         if sold:
@@ -87,6 +134,7 @@ def risk_at(row, positions, f):
             loss[p['family']]+=max(D(0),-D(sold[0][5]))
         else:
             reserved=D(p["entry"])*D(p["multiplier"])*D(p["qty"])+D(p["fee"])
+            reserved=spot.get(p["ref"],reserved)
             assert reserved==D(p["opening_risk"])
             held+=reserved
             by_family[p['family']]+=1
@@ -142,6 +190,7 @@ def run(path, digest, seq):
     assert D(f['soft_budget'])==D(f['baseline'])*D(f['soft'])/100 and D(f['trade'])==D(".002")
     assert f['slice_fields']=="time qty price fee net net_day"
     assert len(set(v['ref'] for v in f['positions']))==len(f['positions'])
+    spot=spot_reserves(r,f)
     records=[]
     proof=Counter()
     scenarios=[]
@@ -155,7 +204,7 @@ def run(path, digest, seq):
         assert (D(row["ask"])*D("1.0002")).quantize(D("0.0001"))==D(row["entry"])
         debit, fee=cash(row,D(row["vn"]))
         assert debit==D(row["debit"]) and fee==D(row['entry_fee'])
-        free=risk_at(row,f['positions'],f)
+        free=risk_at(row,f['positions'],f,spot)
         status,net,out=mark(row,D(row['vn']),debit,DT(f["asof"]))
         label="ADMITTED" if opened else "BLOCKED"
         proof[label+"."+status]+=1
