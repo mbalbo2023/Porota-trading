@@ -106,7 +106,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         audit=(snap.get("caucion_observations") or {}).get("ARS") or {}
         terms=[dict(days=z.get("term_days") if type(z.get("term_days")) is int else None,
                     checked=stamp(z.get("checked_at")),status=safe(z.get("status")),
-                    reason=safe(z.get("book_reason")),resolution=safe(z.get("first_level_resolution")),
+                    reason=safe(z.get("book_reason")),read_reason=safe(z.get("read_reason")),resolution=safe(z.get("first_level_resolution")),
                     comparison=subset(z.get("first_level_comparison") or {},"rows bid_count ask_count bid_diff ask_diff parsed_rows_sha256"),
                     bid=z.get("bid") is True, ask=z.get("ask") is True)
                for z in audit.get("terms",[])[:12] if isinstance(z,dict)]
@@ -274,6 +274,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     prior_events=sum(i[1] for i in prefix),sha256=hash_value,
                     runtime_receipt_match=hash_value==sys.argv[7] if sys.argv[7] else None)
     observe("fund_dates",fund_dates)
+    report["model_events"]=[[safe(k),n,m] for k,n,m in db.execute("""SELECT to_state,COUNT(*),SUM(CASE WHEN json_extract(detail_json,'$.execution')='SIMULATION' THEN 1 ELSE 0 END) FROM paper_family_lifecycle_events WHERE family='FCI' AND lifecycle_id GLOB 'paper-fci-parking:v1:*' AND to_state<>'SUBSCRIBE_REQUESTED' GROUP BY to_state""")]
     def realized_clocks():
         from rc6_fund_paper_runtime import validate_native_lifecycle
         from bt_caucion_paper import paper_caucion_economic_projection,CaucionBook
@@ -309,6 +310,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             result[unit]=dict(clocks={k:v.isoformat() for k,v in clocks.items()},
                  measured=stamp(row[0]) if row else None,same_realized=bool(row and Decimal(row[1])==pnl[unit]),
                  covers_all=bool(row and max(clocks.values())<=datetime.fromisoformat(row[0])<=now))
+            cutoff=datetime.fromisoformat("2026-12-15T23:16:10.506735+00:00")
+            samples=[(i,datetime.fromisoformat(t),Decimal(r)) for i,t,r in db.execute(
+                "SELECT id,measured_at,realized_pnl FROM paper_equity_by_currency WHERE currency=? ORDER BY id DESC LIMIT 3000",(unit,))]
+            def sample(items):
+                if not items:return None
+                i,at,r=items[0]
+                return dict(id=i,at=at.isoformat(),matches=r==pnl[unit],covers=at>=max(clocks.values()),
+                    covers_cash=at>=max(v for k,v in clocks.items() if k!="pending"))
+            result[unit]["retrospective"]=dict(cutoff=cutoff.isoformat(),before=sample([x for x in samples if x[1]<=cutoff]),
+                after=sample([x for x in reversed(samples) if x[1]>cutoff]))
         return dict(spot=len(spot),repos=len(repos),funds=len(funds),currencies=result)
     deadline=time.monotonic()+3
     observe("realized_clocks",realized_clocks)
@@ -448,6 +459,61 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     db.execute("BEGIN")
     deadline=time.monotonic()+15
     current_contracts=[]
+    def debt_lots():
+        lots=[];holds=Counter()
+        for did,dt,key,symbol,why,gdt,j in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.symbol,g.reason,g.evaluated_at,
+                CASE WHEN length(g.detail_json)<1048576 THEN g.detail_json END
+            FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
+            JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
+            WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
+              AND d.decided_at>=? AND g.reason LIKE '%REVIEWED_LOT_EXCEEDS_CAPACITY%' ORDER BY d.id LIMIT 1001""",(start,)):
+            parts=key.split(":",6)
+            assert dt==gdt and len(parts)>=6 and parts[1]==symbol
+            if datetime.fromisoformat(dt).astimezone(TZ).date().isoformat()!="2026-12-15":continue
+            attr=json.loads(j or '{}')
+            diag=attr.get("size_diagnostics") or {}
+            lot=dict(id=did,t=stamp(dt),sym=safe(symbol),family=safe(parts[2]),settlement=safe(parts[3]),
+                currency=safe(parts[4]),reason=safe(why))
+            def number(v):
+                return str(v) if re.fullmatch(r'-?[0-9]{1,26}(?:[.][0-9]{1,42})?(?:E[+-]?[0-9]{1,2})?',str(v)) else None
+            for k in "reviewed_quantity_vn max_quantity_vn quantity_step qty_by_risk qty_by_cash qty_by_liquidity qty_by_position_cap qty_by_total_cap per_trade_risk_budget concurrent_risk_remaining".split():
+                lot[k]=number(diag.get(k))
+            for k in ("binding_limits","insufficient_limits"):
+                lot[k]=[safe(v.upper()) for v in diag.get(k,[]) if v in ("cash","risk","liquidity","position_cap","total_cap")]
+            plan=attr.get("fixed_income_exit_plan") or {}
+            model=attr.get("model_entry") or {}
+            detail=model.get("detail") or {}
+            lot.update(ask=number(detail.get("ask")),entry_cash=number(model.get("entry_cash")),lot_vn=number(detail.get("lot_vn")),
+                plan_vn=number(plan.get("quantity_vn")),model_vn=number(detail.get("quantity_vn")))
+            proof=attr.get("fixed_income_runtime_evidence") or {}
+            def fingerprint(v):
+                return v if isinstance(v,str) and re.fullmatch("[a-f0-9]{64}",v) else None
+            lot.update(nominal_source_reference=fingerprint(str(proof.get("nominal_source_reference")).split(":",1)[0]),nominal_source_known_at=stamp(proof.get("nominal_source_known_at")))
+            snaprow=db.execute("""SELECT payload_json,payload_sha256 FROM decision_evidence_snapshots WHERE decision_key=? AND length(payload_json)<=2000000""",(key,)).fetchone()
+            if snaprow and hashlib.sha256(snaprow[0].encode()).hexdigest()==snaprow[1]:
+                snap=json.loads(snaprow[0]);q=snap.get("quote_used") or {};inputs=snap.get('inputs_used') or {}
+                contract=q.get("financial_contract") or {}
+                if [q.get(k) for k in ('symbol','asset_class','settlement','currency','market')]==parts[1:6]:
+                    lot.update(bound=True,price=number(q.get("ask")),minimum=number(contract.get("minimum_quantity")),
+                        multiplier=number(contract.get("cash_multiplier")),step=number(contract.get("quantity_step")),
+                        fee_digest=fingerprint(((inputs.get("economics") or {}).get("cost_contract") or {}).get("policy_sha256")))
+            lots.append(lot)
+        assert len(lots)<=1000
+        return lots
+    deadline=time.monotonic()+4
+    observe("debt_lots",debt_lots)
+    def letras():
+        holds=Counter()
+        for k,r in db.execute("""SELECT decision_key,reason FROM paper_decisions INDEXED BY idx_decision_hold_session
+                WHERE source='PRODUCTION_PAPER' AND action='HOLD' AND julianday(decided_at)>=julianday(?)
+                AND decision_key LIKE '%:LETRAS:%' LIMIT 501""",(start,)):
+            holds[safe(k.split(":",6)[1])+"."+(safe(r) or "MISSING")]+=1
+        assert sum(holds.values())<=500
+        return holds
+    deadline=time.monotonic()+3
+    observe("letras",letras)
+    report["profile"]={k:safe(os.getenv(k)) for k in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE","PAPER_FCI_MAX_BUDGET_SHARE","PAPER_FCI_TREASURY_POLICY","PAPER_SPOT_CARRY_POLICY","EXECUTION_MODE","REAL_ORDER_CAPABILITY")}
+    deadline=time.monotonic()+4
     def causal():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         daylast={};labels=defaultdict(Counter);equity=[];links=[];missing=Counter()
@@ -1004,7 +1070,7 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
+    required={35:("letras","debt_lots","profile","realized_clocks","sector_snapshots","cycle_sizes","daily_and_captures","daily_shadow_rotation","close_query_plans","causal","exposure_now","latest","exit_check","scheduler","txar_close","native_funds","fund_dates","cash_window","worker_evidence","source_coverage","performance_progress")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
