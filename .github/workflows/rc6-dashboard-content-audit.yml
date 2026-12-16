@@ -1,4 +1,4 @@
-name: RC6 · Verify original exit comparisons, sector evidence and paired asset and depth cadence on the first 17 proposals and new entries READ_ONLY
+name: RC6 · Check 272 274 and 275 archives and link sector and EXIT decisions off host READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -54,27 +54,14 @@ jobs:
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
       - name: Check evidence projection and separate exact ETF terms
         run: python3 -B ops/rc6_dashboard_content_audit/gates_guard_20261216.py
-      - name: Read a single PAPER snapshot with event counts and the active release
+      - name: Verify prior Actions archive digests
         env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          umask 077
-          mkdir -p "$RUNNER_TEMP/evidence"
-          result=0
-          for mode in inspect; do
-            echo "Checking $mode"
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
-          done
-          exit "$result"
-      - name: Preserve sanitized observations by session
-        if: success() || failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rc6-wheel-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/
-          retention-days: 30
-          if-no-files-found: error
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17006687210/zip > "$RUNNER_TEMP/272.zip"
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17008390847/zip > "$RUNNER_TEMP/274.zip"
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17008937277/zip > "$RUNNER_TEMP/275.zip"
+      - name: Reconcile clocks sector gates and market sales outside the host
+        run: |
+          python3 -B ops/rc6_dashboard_content_audit/audit_replay_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/272.zip" sha256:cd90ac4d837884f420f9a1aba5cf8d931ff00e905d0ebfd0cc36159589300b65 "$RUNNER_TEMP/274.zip" sha256:1d41e2d17731da4112578334b00b41de6d81523fd8acc8057af47e1c96db33df "$RUNNER_TEMP/275.zip" sha256:58748d73eee0ebfe44b6512824a1c133f45ff3f9618d585501c218d8a52693f3
