@@ -305,6 +305,73 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             rows=output,changes=db.total_changes,hold_reasons={safe(r.get("symbol")):safe(r.get("code")) for r in tick.get("instrument_results",[]) if r.get("symbol") in focus})
     deadline=time.monotonic()+4
     observe("review_clocks",review_clocks)
+    def forward_funds():
+        """Project one due redemption in volatile RAM, never touch the real ledger."""
+        from contextlib import closing
+        from types import SimpleNamespace
+        from datetime import timedelta
+        from rc6_fund_paper_runtime import _reference, native_advancement, validate_native_lifecycle, NATIVE_PAPER_POLICY
+        from rc6_paper_family_lifecycle import fund_risk_snapshot
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1 and db.total_changes==0
+        assert NATIVE_PAPER_POLICY["settlement_hhmm"]=="10:00"
+        start=local.replace(hour=10,minute=0,second=0,microsecond=0)
+        assert now<start
+        store=SimpleNamespace(path=path)
+        ref,location,v=_reference(store)
+        # No live database attached to this disposable projection. Only copy
+        # the fund ledgers and the identity needed to validate earlier receipts.
+        with closing(sqlite3.connect(":memory:")) as ram:
+            ram.execute("PRAGMA temp_store=MEMORY")
+            ram.row_factory=sqlite3.Row
+            assert all(not r[2] for r in ram.execute("PRAGMA database_list"))
+            for table,where,bound in (("paper_workspace","1",1),("paper_family_lifecycle","family='FCI'",64),
+                   ("paper_family_lifecycle_events","family='FCI'",512)):
+                cur=db.execute("SELECT * FROM "+table+" WHERE "+where+" ORDER BY rowid LIMIT "+str(bound+1))
+                fields=[x[0] for x in cur.description]
+                assert all(re.fullmatch("[a-z_]+",x) for x in fields)
+                records=cur.fetchall()
+                assert 0<len(records)<=bound
+                ram.execute("CREATE TABLE "+table+" ("+",".join(fields)+")")
+                ram.executemany("INSERT INTO "+table+" VALUES ("+",".join("?" for _ in fields)+")",records)
+            original=fund_risk_snapshot(None,"ARS",now,connection=db)
+            assert original==fund_risk_snapshot(None,"ARS",now,connection=ram)
+            use=ram.execute("SELECT * FROM paper_family_lifecycle WHERE instrument='ADBAICA' AND state='REDEEM_REQUESTED'").fetchall()
+            assert len(use)==1
+            key=use[0]["lifecycle_id"]
+            assert not native_advancement(store,ram,key,start-timedelta(microseconds=1),ref)
+            proposals=native_advancement(store,ram,key,start,ref)
+            assert [p["state"] for p in proposals]==["REDEEMED"]
+            p=proposals[0]
+            mark=p["detail"]["mark"]
+            assert mark["valuation_date"]=="2026-12-15" and datetime.fromisoformat(mark["known_at"])<=now
+            assert p["detail"]["real_routes_used"]==[]
+            event=key+":REDEEMED:"+mark["valuation_date"]
+            assert not ram.execute("SELECT 1 FROM paper_family_lifecycle_events WHERE event_id=?",(event,)).fetchone()
+            cash=Decimal(p["amount"])
+            total=Decimal(use[0]["ledger_total"])+cash
+            stamp=start.isoformat()
+            ram.execute("""INSERT INTO paper_family_lifecycle_events
+                  (event_id,lifecycle_id,family,from_state,to_state,amount,occurred_at,detail_json)
+                  VALUES(?,?,'FCI','REDEEM_REQUESTED','REDEEMED',?,?,?)""",
+                  (event,key,str(cash),stamp,json.dumps(p["detail"],allow_nan=False)))
+            ram.execute("UPDATE paper_family_lifecycle SET state='REDEEMED',updated_at=?,ledger_total=? WHERE lifecycle_id=?",
+                        (stamp,str(total),key))
+            assert validate_native_lifecycle(ram,key,start)["state"]=="REDEEMED"
+            assert not native_advancement(store,ram,key,start+timedelta(minutes=1),ref)
+            earlier=fund_risk_snapshot(None,"ARS",start,connection=ram,exclusive=True)
+            after=fund_risk_snapshot(None,"ARS",start,connection=ram)
+            assert earlier==original and after["cash_effect"]-earlier["cash_effect"]==cash
+            assert after["committed"]==earlier["committed"]
+            end=location.stat(follow_symlinks=False)
+            assert (end.st_dev,end.st_ino,end.st_size,end.st_mtime_ns)==(v.st_dev,v.st_ino,v.st_size,v.st_mtime_ns)
+            assert db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+            assert original==fund_risk_snapshot(None,"ARS",now,connection=db)
+            return dict(mode="ISOLATED_FUND_PROJECTION",earliest=stamp,observed=now.isoformat(),
+                 last_known=mark["known_at"],cash_delta=str(cash),pnl_delta=str(after["realized"]-earlier["realized"]),
+                 stale_before=earlier["stale"],stale_after=after["stale"],unpriced_after=after["unpriced"],
+                 committed_unchanged=True,replay_events=0,early_events=0,source_changes=0,admission=False)
+    deadline=time.monotonic()+4
+    observe("fund_scenario",forward_funds)
     def mark_day():
         from bs_instrument_contracts import utc_microseconds
         from rc6_fund_paper_runtime import validate_native_lifecycle
@@ -625,12 +692,13 @@ def main():
     missing=[str(part["page"])+"/"+k for part in receipt["chunks"] for k,v in part["report"].items()
              if isinstance(v,dict) and v.get("state")=="NO_VERIFICADO" and ("error" in v or part["page"]==35)]
     if receipt.get("schedule",{}).get("systemctl")!=0:missing.append("scheduler")
-    required={35:("performance_progress","rollover","review_clocks","mark_day","prior_baseline","fund_dates","scheduler")}
+    required={35:("performance_progress","rollover","review_clocks","fund_scenario","mark_day","prior_baseline","fund_dates","scheduler")}
     pages={z["page"]:z["report"] for z in receipt["chunks"]}
     for page,keys in required.items():
         missing.extend(str(page)+"/"+k for k in keys if k not in pages.get(page,{}))
     if receipt["chunks"][0]["real_orders_sent"]!=0:missing.append("safety")
     report=pages[35]
+    print("SIMULATION_RESULT",json.dumps(report.get("fund_scenario",{}),sort_keys=True,allow_nan=False))
     print("FCI_CLOCKS",json.dumps(dict(clocks=report.get("review_clocks"),marks=report.get("mark_day"),next_read=report.get("fund_dates",{}).get("selected")),allow_nan=False,sort_keys=True))
     if report.get("fund_dates",{}).get("runtime_receipt_match") is not True:missing.append("fund_prefix")
     for row in report.get("fund_dates",{}).get("records",[]):

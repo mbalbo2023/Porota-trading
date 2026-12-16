@@ -1,4 +1,4 @@
-name: RC6 · Cross-check native prior date retries after their first availability READ_ONLY
+name: RC6 · Project prior FCI receipts in isolated memory at exact settlement bounds READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
