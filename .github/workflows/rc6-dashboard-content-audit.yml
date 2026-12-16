@@ -1,4 +1,4 @@
-name: RC6 · Check tablet dialogs and desktop headings against first settlement READ_ONLY
+name: RC6 · Reconcile the scheduled 1010 history check and IOL rotation by exact keys READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -52,12 +52,8 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Prepare the paired tablet check outside the host
-        run: |
-          python3 -m venv "$RUNNER_TEMP/treasury"
-          "$RUNNER_TEMP/treasury/bin/pip" install --disable-pip-version-check playwright==1.55.0
-          command -v google-chrome >/dev/null
-          python3 -B -c 'compile(open("ops/rc6_dashboard_content_audit/treasury_view_20261216.py").read(),"ui","exec")'
+      - name: Test streamed publication against the deployed IOL coverage function
+        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/coverage_check_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -73,9 +69,6 @@ jobs:
             echo "Checking $mode"
             PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
           done
-          if test -f "$RUNNER_TEMP/evidence/inspect.json"; then
-            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/treasury/bin/python" -B ops/rc6_dashboard_content_audit/treasury_view_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json" "$RUNNER_TEMP/evidence/treasury.json" || result=1
-          fi
           exit "$result"
       - name: Preserve sanitized observations by session
         if: success() || failure()
