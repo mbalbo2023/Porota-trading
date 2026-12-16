@@ -593,6 +593,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             item.update(reference_coverage_state=safe(e.get("reference_coverage_state")),authority=e.get("paper_entry_authority") is True)
             for nk in ("reason_counts","reference_reason_counts"):
                 item[nk]={safe(k):v for k,v in (e.get(nk)or{}).items() if type(v)is int}
+            extension=e.get("catalog_extension") or {}
+            def progress_counts(record):
+                return {k:v for k in ("series","observed","unqueried","held","deferred","retry_wait","retry_due")
+                        if type(v:=record.get(k)) is int}
+            item["reference_catalog_truncated"]=e.get("reference_catalog_truncated") is True
+            item["catalog_extension"]=dict(progress_counts(extension),
+                state=safe(extension.get("state")),inventory_reason=safe(extension.get("inventory_reason")),
+                sessions={safe(k):safe(v) for k,v in (extension.get("sessions") or {}).items()},
+                reason_counts={safe(k):v for k,v in (extension.get("reason_counts") or {}).items() if type(v) is int},
+                by_family={safe(k):progress_counts(v) for k,v in (extension.get("by_family") or {}).items()})
             diag=e.get("batch_diagnostic")or{}
             item["progress"]={k:v if type(v) in (bool,int) else safe(v)for k,v in diag.items() if k in ("catalog_attempted","catalog_unattempted","next_turn","stop_reason","backpressure","http_status","last_family","next_family")}
         except (OSError,ValueError,KeyError,sqlite3.Error) as exc:

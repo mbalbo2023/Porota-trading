@@ -1,4 +1,4 @@
-name: RC6 · Comprobación de los valores de ADRDOLA y del catálogo EOD en 301 READ_ONLY
+name: RC6 · Continuidad 301, cobertura EOD acumulada y eventos de fondos READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
