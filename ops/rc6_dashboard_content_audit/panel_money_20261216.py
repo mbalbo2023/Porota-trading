@@ -48,6 +48,61 @@ def funds(state,ref,paid):
     return dict(matched=all(checks.values()),checks=checks,visible=len(items),credits_checked=len(paid))
 
 
+def full_ledger(items,book):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    def art(t):
+        a=datetime.fromisoformat(t)
+        assert a.tzinfo is not None
+        return a.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).strftime("%d/%m/%Y %H:%M:%S ART")
+    if len(items)!=len(book):
+        return False
+    for (symbol,state,fields),record in zip(items,book,strict=True):
+        if (symbol,state)!=(record["symbol"],record["state"]):
+            return False
+        if fields.get("Suscripción")!=art(record["opened"]) or fields.get("Importe aplicado al ciclo")!=money(record["principal"]):
+            return False
+        if state=="REDEEMED":
+            if (fields.get("Efectivo acreditado")!=money(record["credit"]) or
+                fields.get("Resultado realizado")!=money(record["realized"]) or
+                fields.get("Acreditación")!=art(record["credited"])):
+                return False
+        elif any(k in fields for k in ("Acreditación","Efectivo acreditado","Resultado realizado")):
+            return False
+    return True
+
+
+def follow_redemptions(root,page,ref):
+    from urllib.parse import urlsplit,parse_qs
+    book=[r for r in ref["book"] if r["state"]=="REDEEMED"]
+    extra=book[10:]
+    if not extra:
+        return dict(matched=True,opened=0)
+    next_page=root.get_by_role("link",name="Siguientes · rescates acreditados",exact=True)
+    assert next_page.count()==1 and next_page.is_visible()
+    href=next_page.get_attribute("href")
+    target=urlsplit(href)
+    query=parse_qs(target.query)
+    assert not target.netloc and not target.scheme and target.path=="/trading/tesoreria"
+    assert query.get("fci_rescates")==["10"] and query.get("fci_activos",["0"])==["0"]
+    assert set(query)<={"fci_rescates","fci_activos"} and target.fragment=="fondos"
+    next_page.click(timeout=4000)
+    page.wait_for_url(lambda url:urlsplit(str(url)).path==target.path and parse_qs(urlsplit(str(url)).query)==query,
+                      wait_until="domcontentloaded",timeout=7500)
+    items=root.locator('details[data-fund-movement="REDEEMED"]')
+    assert items.count()==len(extra)
+    for i in range(len(extra)):
+        detail=items.nth(i)
+        button=detail.locator("summary").first
+        if not detail.evaluate("el=>el.open"):
+            button.click(timeout=2200)
+        assert detail.evaluate("el=>el.open") and detail.locator("dl").is_visible()
+        button.click(timeout=1800)
+    observed=items.evaluate_all("""rows => rows.map(item=>[item.dataset.fundInstrument,item.dataset.fundMovement,
+        Object.fromEntries(Array.from(item.querySelectorAll('dt')).map(d=>[d.textContent.trim(),d.nextElementSibling.textContent.trim()]))])""")
+    return dict(matched=full_ledger(observed,extra),opened=len(extra))
+
+
 def compare(root,path,report):
     ref=report["home_reference"]
     if path=="/":
@@ -67,7 +122,10 @@ def compare(root,path,report):
               item.dataset.fundInstrument,item.dataset.fundMovement,
               Object.fromEntries(Array.from(item.querySelectorAll('dt')).map(d=>[d.textContent.trim(),d.nextElementSibling.textContent.trim()]))])};
         }""")
-        return funds(observed,ref,report["after_roll"]["payments"])
+        data=funds(observed,ref,report["after_roll"]["payments"])
+        data["checks"]["all_visible_amounts"]=full_ledger(observed["items"],ref["book"][:len(ref["funds"])])
+        data["matched"]=all(data["checks"].values())
+        return data
     raise ValueError("unregistered surface")
 
 
@@ -100,7 +158,16 @@ def regression():
         elif field=="instrument":wrong["items"][0][0]="ZZZ"
         else:wrong["items"].pop()
         assert not funds(wrong,ref,paid)["matched"]
-    print("UI_NEGATIVE_CONTROLS",len(broken)+6)
+    test=[dict(symbol="ARS",state="REDEEMED",principal="1811.50",opened="2026-12-14T13:01:30+00:00",credit="1811.75",
+               realized="0.25",credited="2026-12-16T13:02:26+00:00")]
+    sample=[["ARS","REDEEMED",{"Suscripción":"14/12/2026 10:01:30 ART","Importe aplicado al ciclo":"1.811,50 ARS",
+             "Efectivo acreditado":"1.811,75 ARS","Resultado realizado":"0,25 ARS","Acreditación":"16/12/2026 10:02:26 ART"}]]
+    assert full_ledger(sample,test) and not full_ledger([],test)
+    for k in sample[0][2]:
+        wrong=deepcopy(sample)
+        wrong[0][2][k]="0"
+        assert not full_ledger(wrong,test)
+    print("UI_NEGATIVE_CONTROLS",len(broken)+12)
 
 
 if __name__=="__main__":

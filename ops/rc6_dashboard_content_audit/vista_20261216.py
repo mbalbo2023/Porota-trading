@@ -141,6 +141,15 @@ def inspect(page, base, deadline, output, symbols, report):
                 summary['overflow']=root.evaluate("n => Math.max(0, document.documentElement.scrollWidth-window.innerWidth)")
                 summary['unexplained']=root.evaluate(release.UNKNOWN_AUDIT)['unexplained']
                 row[device]=summary
+            if path=="/trading/tesoreria":
+                from panel_money_20261216 import follow_redemptions
+                for device,width,height in (("tablet",800,1100),("desktop",1440,900)):
+                    page.set_viewport_size(dict(width=width,height=height))
+                    if device=="desktop":
+                        page.goto(base+path,wait_until="domcontentloaded",timeout=8500)
+                    check=follow_redemptions(root,page,report["home_reference"])
+                    row[device]["sql"]["additional_page"]=check
+                    row[device]["sql"]["matched"] &= check["matched"]
             row['verified']=all(
                 x['text_length']>0 and x.get('sql',{'matched':True})['matched'] and not(x['failures'] or x['overflow'] or x['unexplained'] or x['apparent_render_errors'])
                 and x['controls']==x['read'] and x['expansions']==x['expanded']
