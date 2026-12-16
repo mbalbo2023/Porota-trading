@@ -279,6 +279,55 @@ def working_run_ids(db):
             for row in db.execute(f"SELECT DISTINCT run_id FROM scalping_audit_{table}")}
 
 
+def test_keep_exact_time_and_id_top_k_without_serializing_dropped_details(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    with store.connect() as db:
+        for i, n in enumerate((1, 5, 3, 2, 5, 4, 5, 1)):
+            db.execute("INSERT INTO scalping_candidates VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (scalping._stamp(AT + timedelta(seconds=n)), f"SYN{i}", *KEYS[0][1:],
+                        "HOLD", "0.8", "100", "1", 15, "SCORE_BELOW", "{}"))
+    monkeypatch.setattr(retrospective, "MAX_DETAIL", 2)
+    monkeypatch.setattr(retrospective, "BATCH", 2)
+    encoded = []
+    original = retrospective._encode
+
+    def traced(item):
+        if isinstance(item, dict) and "cycle_attempts" in item and "linkage_state" not in item:
+            encoded.append(item["id"])
+        return original(item)
+
+    monkeypatch.setattr(retrospective, "_encode", traced)
+    report = body(materialize(store, tmp_path / "reports"))
+    assert report["state"] == "OBSERVED"
+    assert report["counts"]["candidate_rows"] == 11
+    assert report["counts"]["exactly_linked_candidates"] == 2
+    assert report["counts"]["comparable_candidate_rows"] == 2
+    assert sorted(r["id"] for r in report["candidate_records"]) == [8, 10]
+    assert sorted(encoded) == [8, 10]
+    assert_accounted(report)
+
+
+def test_interrupted_detail_write_never_advances_checkpoint(tmp_path, monkeypatch):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+
+    def interrupt(*args):
+        exc = sqlite3.OperationalError("interrupted")
+        exc.sqlite_errorname = "SQLITE_INTERRUPT"
+        raise exc
+
+    with monkeypatch.context() as broken:
+        broken.setattr(retrospective, "_trim_details", interrupt)
+        with pytest.raises(ValueError, match="DETAIL_COMMIT_FAILED"):
+            materialize(store, root)
+    with sqlite3.connect(root / retrospective.DB_NAME) as db:
+        assert not working_run_ids(db)
+        assert not db.execute("SELECT id FROM scalping_audit_runs WHERE candidate_scanned>0").fetchall()
+    report = body(materialize(store, root))
+    assert report["counts"]["candidate_rows"] == len(report["candidate_records"]) == 3
+    assert_accounted(report)
+
+
 def test_bounded_chunks_resume_cycle_first_and_do_not_repeat_oldest_prefix(tmp_path, monkeypatch):
     store = setup(tmp_path, monkeypatch)
     monkeypatch.setattr(retrospective, "MAX_ROWS", 2)
@@ -873,8 +922,9 @@ def test_cycle_links_commit_only_with_publication_and_stay_in_the_source_dataset
 @pytest.mark.parametrize("previous", [
     "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6",
     "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af",
+    "722c9ea6655d495326e71590247a2e964b79a913b3e39cefacb926533a10baac",
 ])
-def test_publish_done_289_and_299_before_admitting_new_cohort(tmp_path, monkeypatch, prior_partial, previous):
+def test_publish_prior_done_before_admitting_new_cohort(tmp_path, monkeypatch, prior_partial, previous):
     store = setup(tmp_path, monkeypatch)
     root = tmp_path / "reports"
     with monkeypatch.context() as old:

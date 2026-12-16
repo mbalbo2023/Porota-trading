@@ -8,7 +8,8 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, getcontext
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import InstrumentContract, cash_currency, family_name, contract_from_metadata
@@ -1088,11 +1089,34 @@ def persist_iol_etf_observation(store, record, observation):
             persist(connection, observed)
 
 
-def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
+# The idle worker rotates a few daily references at a time. Keep only hashes
+# of successful, deterministic metadata checks from the last pass. Never
+# cache rows, market evidence, dates, rejected contracts or executable keys.
+_EOD_VERIFIED_ROWS = frozenset()
+
+
+def _eod_row_digest(row, key, etf_hint, decimal_context):
+    # All inputs to the static JSON / contract / ledger-label checks below.
+    # SQLite returns primitive values here. Keep the exact JSON spelling,
+    # including source conflicts, field provenance and quantity terms.
+    payload = row["metadata_json"]
+    if type(payload) is not str:
+        return None
+    data = (key, row["settlement_source"], row["ledger_allowed"], row["ledger_status"],
+            row["ledger_detail"], etf_hint, decimal_context)
+    # repr of SQLite primitives escapes NUL. Hash the metadata directly,
+    # without building a second escaped copy of the entire JSON document.
+    digest = sha256(repr(data).encode() + b"\0")
+    digest.update(payload.encode())
+    return digest.digest()
+
+
+def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False):
     """Select exact stored keys for requalification against IOL market data."""
     from contextlib import closing
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
     from rc6_performance.costs import local_etf_reference_keys
+    global _EOD_VERIFIED_ROWS
 
     families = set(EQUITY_FAMILIES)
     references = tuple(key for key in local_etf_reference_keys(now)
@@ -1184,14 +1208,37 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
     unverified_term = "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
     replaceable = {unverified_term, "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
                    "PPI_FRESHNESS_STALE"}
+    stamp = now.isoformat()
+    if eod_keys_only:
+        previous, verified = _EOD_VERIFIED_ROWS, set()
+        decimal_context = repr(getcontext())
+        freshness = {}
     for row in rows:
-        record = dict(row)
-        key = tuple(record[field] for field in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        key = (row["ticker"], row["instrument_type"], row["market"], row["currency"], row["settlement"])
         # The old catalog date identifies the origin of this key. IOL checks
         # the current asset, currency and settlement at each market read.
-        if key in ambiguities or not _candidate_timestamp_is_fresh(
-                record["last_seen_at"], now.isoformat(), None):
+        if key in ambiguities:
             continue
+        seen = row["last_seen_at"]
+        if eod_keys_only:
+            # A catalog batch shares its timestamp. Discard this mapping at
+            # the end of every pass so no clock verdict crosses a cutoff.
+            if seen not in freshness:
+                freshness[seen] = _candidate_timestamp_is_fresh(seen, stamp, None)
+            if not freshness[seen]:
+                continue
+        elif not _candidate_timestamp_is_fresh(seen, stamp, None):
+            continue
+        if eod_keys_only:
+            # SQL scope, ambiguity, clocks and independent reviews are always
+            # fresh. A hit saves only the CPU work *after* those guards.
+            token = _eod_row_digest(row, key, (key[0], "ETFS", *key[2:]) in references, decimal_context)
+            if token in previous:
+                result[key] = None
+                if len(verified) < 16384:
+                    verified.add(token)
+                continue
+        record = dict(row)
         try:
             record["raw"] = json.loads(record.pop("metadata_json"))
         except (ValueError, TypeError):
@@ -1231,13 +1278,18 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False):
             # asset response to attest the ETF before its book can be used.
             continue
         if ledger_proved or awaiting_iol:
-            result[key] = record
+            result[key] = None if eod_keys_only else record
+            if eod_keys_only and token is not None and len(verified) < 16384:
+                verified.add(token)
     if include_contracts:
         for key, record in reviewed.items():
             result.setdefault(key, record)
         for key in references:
             if identity is None or tuple(identity) == key:
                 result.setdefault(key, _iol_local_etf_reference(key))
+    if eod_keys_only:
+        _EOD_VERIFIED_ROWS = frozenset(verified)
+        return frozenset(result)
     return result
 
 

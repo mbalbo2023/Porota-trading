@@ -321,6 +321,11 @@ def deadlines(row, features, now):
             row["maxhold_at"] = (opened + timedelta(minutes=float(minutes))).isoformat()
         except (OverflowError, ValueError):
             pass
+    plan = object_terms(features.get("fixed_income_exit_plan"))
+    if opened and plan.get("market_sale", policy.get("market_sale")) is True:
+        deadline = clock(plan.get("exit_at"))
+        if deadline and deadline > opened:
+            row["maxhold_at"] = deadline.isoformat()
     row["eod_at"] = policy.get("eod_at") or features.get("eod_deadline")
     row["maxhold_reason"] = "El recibo de apertura no conserva un plazo de permanencia aplicable."
     row["maxhold_at_reason"] = row["maxhold_reason"]
@@ -429,9 +434,64 @@ def _exit_mandate(row, report):
             report.update(carry["comparison"])
 
 
+def _debt_close_analysis(row):
+    from rc6_paper_retrospective import fi_reviews
+
+    report = row["close_analysis"] = {"asiento": "Liquidación simulada de la venta en el mercado secundario."}
+    cause = row.get("exit_original_cause")
+    if not cause:
+        report["motivo"] = "Falta conciliar la primera intención con su evaluación y los relojes del cierre."
+        return
+    features = object_terms(row.get("features"))
+    plan = object_terms(features.get("fixed_income_exit_plan"))
+    original = object_terms(row.get("exit_original_assessment"))
+    minutes = plan.get("max_hold_minutes")
+    review_at = clock(object_terms(plan.get("intraday_review")).get("review_at"))
+    if review_at:
+        from .components import clock_text
+        report["mandato"] = f"Revisión prevista el {clock_text(review_at.isoformat())}. El título tiene su propio vencimiento."
+    elif type(minutes) is int and minutes > 0:
+        report["mandato"] = f"Plazo de la estrategia de {minutes} min. El título tiene su propio vencimiento."
+    report["motivo"] = row["reason"]
+    if original.get("price_state"):
+        report["precio al decidir"] = original["price_state"]
+    reviews = fi_reviews(row, features, original, row.get("exit_due_at"))
+    first = reviews.get("first_max_hold_review")
+    final = reviews.get("max_hold_review")
+    if first:
+        report["primera revisión"] = "El escenario de continuidad superó el costo y el riesgo estimados. Se mantuvo la posición."
+    if final:
+        why = {
+            "FI_REVIEW_BID_REVERSAL": "El precio comprador retrocedió o se perdió la secuencia de revisiones.",
+            "FI_REVIEW_BIDS_UNVERIFIED": "Faltaron tres precios compradores espaciados con profundidad suficiente.",
+            "FI_REVIEW_NET_INSUFFICIENT": "El impulso o la ventaja neta ante un retroceso fueron insuficientes.",
+            "FI_REVIEW_RISK_EXCEEDED": "La continuidad excedía la reserva de riesgo.",
+            "FI_REVIEW_HARD_LIMIT": "Se alcanzó el límite intradiario de la estrategia.",
+            "FI_REVIEW_LOT_OR_BOOK_CHANGED": "El lote o el libro dejaron de estar acreditados.",
+            "FI_REVIEW_PRIOR_THRESHOLD": "Un precio anterior ya había alcanzado el stop o el objetivo.",
+        }.get(final["reason"], "La revisión no acreditó las condiciones de continuidad.")
+        report["revisión de permanencia"] = why + " (" + final["reason"] + ")"
+    elif cause == "MAX_HOLD_PAPER":
+        report["revisión de permanencia"] = "Sin comprobante de revisión económica al decidir la salida."
+    tested = first or final
+    if tested and "net_advantage_after_stress" in tested:
+        report["escenario"] = ("Estimaciones de la revisión que permitió continuar." if first else
+                                "Estimaciones al decidir la salida.") + " El neto realizado figura aparte."
+        for key, label in (("immediate_exit_net", "neto de salida inmediata"),
+                           ("continuation_net", "neto modelado al continuar"),
+                           ("stressed_net", "neto bajo estrés"),
+                           ("net_advantage_after_stress", "ventaja de continuar tras estrés")):
+            if key in tested:
+                report[label] = tested[key]
+
+
 def _close_analysis(row, fills):
     """Explain the ledger separately from optimistic bounds and frozen experiments."""
     from cd_spot_ledger import entry_terms
+    from rc6_paper_retrospective import FI_SETTLEMENT
+    if row.get("close_reason") == FI_SETTLEMENT:
+        _debt_close_analysis(row)
+        return
     if row.get("asset_class") not in {"ACCIONES", "CEDEARS", "ETFS"}:
         return
     report = {"alcance": "PAPER realizado y observaciones SHADOW. Ninguna alternativa es una venta."}
@@ -763,11 +823,18 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     row["side"] = side
     row["side_reason"] = "Falta un fill de apertura PAPER que coincida en origen, precio, cantidad y reloj."
     cause = row.get("close_reason")
-    # The native FI ledger stores its settlement model as close_reason. The
-    # generic supervisor records the actual stop/target in the linked intent.
-    if cause is None or cause == "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT":
-        cause = row.get("exit_cause") or cause
-    row["reason"] = EXIT_REASONS.get(cause) or cause or row.get("exit_reason") or row.get("exit_state")
+    from rc6_paper_retrospective import FI_SETTLEMENT, fi_exit_cause
+    if cause == FI_SETTLEMENT:
+        intent = dict(paper_id=row["paper_id"], cause=row.get("exit_cause"), due_at=row.get("exit_due_at"))
+        cause = fi_exit_cause(row, intent, assessments.get("ORIGINAL"), now)
+        if not cause:
+            row.update(exit_cause=None, exit_due_at=None)
+        row["reason"] = EXIT_REASONS.get(cause) or "Falta conciliar la causa de la venta PAPER."
+        if cause == "MAX_HOLD_PAPER" and object_terms(features.get("fixed_income_exit_plan")).get("intraday_review"):
+            row["reason"] = "Al revisar el plazo, la continuidad quedó sin acreditar."
+    else:
+        cause = cause or row.get("exit_cause")
+        row["reason"] = EXIT_REASONS.get(cause) or cause or row.get("exit_reason") or row.get("exit_state")
     row["as_of"] = row.get("closed_at") if closed else row.get("mark_as_of") or row.get("supervised_at") or row.get("opened_at")
     if closed:
         row["freshness"] = "Cierre histórico a la hora del asiento" if clock(row["as_of"]) else UNKNOWN

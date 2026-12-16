@@ -94,7 +94,7 @@ def _read_inventory(reader, now, include_candidates, routes, identity_counts):
         return (), overflow
     daily = set()
     scan, references, _ = iol_reference_inventory(reader, now=now, routes=routes, daily_only=daily,
-                                                   identity_counts=identity_counts)
+                                                   identity_counts=identity_counts, eod_keys_only=True)
     # A candidate row cannot widen the Gateway's current read scope.
     return scan, references | daily
 

@@ -228,6 +228,14 @@ class PositionExitSupervisor:
                     # A missing mark must never suppress a stop, retry or SELL.
                     assessment["shadow_error"] = type(exc).__name__
             if assessment is not None and (cause or observed or assessment.get("max_hold_review")):
+                if new_intent and p.get("asset_class") in {"BONOS", "LETRAS", "OBLIGACIONES"}:
+                    first = c.execute("""SELECT detail FROM paper_events WHERE event_type='PAPER_MAX_HOLD_REVIEW'
+                        AND paper_id=? ORDER BY id LIMIT 1""", (p["paper_id"],)).fetchone()
+                    if first:
+                        try:
+                            assessment["first_max_hold_review"] = json.loads(first[0])
+                        except (ValueError, TypeError):
+                            assessment["first_max_hold_review"] = None
                 evidence = json.dumps({**assessment, "state": verdict.state, "detail": verdict.reason},
                                       ensure_ascii=False, separators=(",", ":"))
                 clock_us = utc_microseconds(at)
@@ -335,6 +343,7 @@ class PositionExitSupervisor:
                 assessment["eod_due"] = True
                 cause = cause or "EOD_PAPER"
             hold_limit = self.max_hold_minutes
+            debt_review = False
             is_scalping = False
             try:
                 features = json.loads(p.get("features_json") or "{}")
@@ -354,6 +363,20 @@ class PositionExitSupervisor:
                     if reviewed_hold <= 0:
                         return verdict("WATCH_INVALID_CLOCK", "Horizonte auditado anterior a la apertura")
                     hold_limit = min(hold_limit, reviewed_hold)
+                    from rc6_fixed_income_paper_model import SCHEMA as FI_MODEL
+                    if plan.get("paper_model") == FI_MODEL:
+                        # The old 30-minute limit remains binding unless the
+                        # native BUY froze a review and it qualifies below.
+                        from rc6_shadow_runtime.debt_execution import HORIZON
+                        evidence = features.get("fixed_income_runtime_evidence")
+                        opened = aware_datetime(p["opened_at"])
+                        baseline = opened + HORIZON
+                        debt_review = isinstance(plan.get("intraday_review"), dict)
+                        try:
+                            baseline = min(baseline, aware_datetime(evidence["decision_at"]) + HORIZON)
+                        except (KeyError, ValueError, TypeError):
+                            debt_review = False
+                        hold_limit = min(hold_limit, (baseline - opened).total_seconds() / 60)
             if family in {"ACCIONES", "CEDEARS", "ETFS"}:
                 # A restart may tighten an exit clock but cannot silently
                 # lengthen the policy frozen with the BUY. Legacy positions
@@ -465,6 +488,20 @@ class PositionExitSupervisor:
                 except Exception as exc:
                     review.update(decision="EXIT", reason=str(exc) if isinstance(exc, ValueError)
                                   else type(exc).__name__)
+        if (debt_review and cause == "MAX_HOLD_PAPER" and not assessment["eod_due"]
+                and not (previous and previous["cause"])):
+            if price_cause:
+                cause = None
+            elif assessment["price_state"] == "WITHIN_THRESHOLDS":
+                review = assessment["max_hold_review"] = {}
+                try:
+                    from rc6_fixed_income_horizon import review as review_debt
+                    review_debt(self, p, q, at, review)
+                    if review["decision"] == "HOLD":
+                        cause = None
+                except Exception as exc:
+                    review.update(decision="EXIT", reason=str(exc) if isinstance(exc, ValueError)
+                                  else type(exc).__name__)
         # Take Profit shadow: evalúa neto/costos/impuesto configurado sin
         # cambiar el disparador vigente ni cerrar por sí mismo.
         if not cause and price_cause == "TAKE_PROFIT_PAPER":
@@ -483,7 +520,7 @@ class PositionExitSupervisor:
             except Exception as exc:
                 self.store.event("TAKE_PROFIT_SHADOW_ERROR",
                                  f"{p['paper_id']}: {type(exc).__name__}")
-        if cause or price_cause or family in {"ACCIONES", "CEDEARS", "ETFS"}:
+        if cause or price_cause or assessment.get("max_hold_review") or family in {"ACCIONES", "CEDEARS", "ETFS"}:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
             source = "IOL_REST" if q.metadata_source == "IOL_REST" else None

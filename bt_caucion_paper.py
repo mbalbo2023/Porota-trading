@@ -350,7 +350,8 @@ def _runtime_caucion_market_error(at):
     return ""
 
 
-def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id, reserve):
+def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id, reserve,
+                                    principal, available_cash, participation, max_age):
     from di_caucion_cash_sweep_runtime_hf6 import (
         configured_paper_schedule, daily_sweep_request_id, obligation_snapshot_from_ledger,
         paper_sweep_enabled, required_reserve,
@@ -368,7 +369,39 @@ def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id,
         return "CAUCION_REPO_BOOK_OR_TERMS_UNVERIFIED"
     deadline = schedule["liquidity_deadline"]
     if aware_datetime(offer.maturity_at) > deadline:
-        return "CAUCION_REPO_BOOK_MATURITY_OUTSIDE_LIQUIDITY_WINDOW"
+        from rc6_caucion_repo_book import NATIVE_FILL_POLICY
+        from rc6_caucion_horizon import native_review
+        if offer.paper_fill_policy != NATIVE_FILL_POLICY:
+            return "CAUCION_REPO_BOOK_MATURITY_OUTSIDE_LIQUIDITY_WINDOW"
+        # Re-evaluate the whole term set, not just the selected bid. A
+        # revised competing book or new commitment can change the decision.
+        try:
+            import os
+            from porota_mode_manager import PAPER_DEFAULTS
+
+            # The allocator must have qualified the same ARS capital at this
+            # clock. A direct placement cannot supply its own smaller base.
+            risk = connection.execute("""SELECT c.initial_capital,r.state,r.evaluated_at
+                FROM paper_daily_risk r JOIN paper_risk_capital c USING(currency)
+                WHERE r.currency='ARS' AND r.day=?""", (at.astimezone(TZ).date().isoformat(),)).fetchone()
+            setting = os.getenv("PAPER_INITIAL_CAPITAL_ARS", PAPER_DEFAULTS["PAPER_INITIAL_CAPITAL_ARS"])
+            if (not risk or risk[1] != "READY" or aware_datetime(risk[2]) != at
+                    or decimal_value(risk[0], "capital", positive=True) != decimal_value(setting, "capital")):
+                return "CAUCION_REPO_BOOK_CAPITAL_UNVERIFIED"
+            locked = obligation_snapshot_from_ledger(
+                store, observed_at=at, liquidity_deadline=deadline, connection=connection)
+            cash = available_cash(offer.currency, at, connection)
+            plan, _ = native_review(verified, at=at, schedule=schedule, snapshot=locked, cash=cash,
+                                    participation=participation, max_age=max_age)
+            if (plan is None or plan.instrument_id != offer.instrument_id
+                    or plan.maturity_at != offer.maturity_at or principal != plan.principal
+                    or reserve < plan.required_reserve):
+                return "CAUCION_REPO_BOOK_TERM_OR_RESERVE_CHANGED"
+        except (ValueError, ArithmeticError):
+            return "CAUCION_REPO_BOOK_CASH_RESERVE_UNVERIFIED"
+        # native_review already re-read the same obligations through
+        # maturity plus the protected working allocation in this lock.
+        return ""
     snapshot = obligation_snapshot_from_ledger(
         store, observed_at=at, liquidity_deadline=deadline, connection=connection)
     try:
@@ -379,7 +412,8 @@ def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id,
     return ""
 
 
-def _runtime_caucion_book_error(store, connection, offer, at, *, request_id, reserve):
+def _runtime_caucion_book_error(store, connection, offer, at, *, request_id, reserve,
+                                principal, available_cash, participation, max_age):
     """Rebind the exact catalog, supply and original quote under lock.
 
     The IOL profile checks the independent signed receipt. The PPI profile
@@ -389,7 +423,8 @@ def _runtime_caucion_book_error(store, connection, offer, at, *, request_id, res
 
     if iol_primary_enabled():
         return _runtime_iol_caucion_book_error(
-            store, connection, offer, at, request_id=request_id, reserve=reserve)
+            store, connection, offer, at, request_id=request_id, reserve=reserve,
+            principal=principal, available_cash=available_cash, participation=participation, max_age=max_age)
 
     from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
     from bu_instrument_catalog import (lookup, _candidate_has_ppi_primary,
@@ -832,7 +867,9 @@ class CaucionBook:
             if market_error:
                 raise ValueError(market_error)
             source_error = _runtime_caucion_book_error(
-                self.store, c, offer, at, request_id=request_id, reserve=reserve)
+                self.store, c, offer, at, request_id=request_id, reserve=reserve,
+                principal=principal, available_cash=available_cash, participation=participation,
+                max_age=max_quote_age_seconds)
             if source_error:
                 raise ValueError(source_error)
         age = (at - aware_datetime(offer.quoted_at)).total_seconds()

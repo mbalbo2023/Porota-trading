@@ -20,9 +20,10 @@ DOLLAR_VENUES = {"USD_MEP", "USD_CCL"}
 
 
 def _daily_key(row):
-    symbol, family, market, currency, term = row[:5]
+    key = tuple(row[:5])
+    symbol, family, market, currency, term = key
     if (family in FAMILIES and market in MARKETS and currency in CURRENCIES and term in TERMS):
-        return tuple(row[:5])
+        return key
     if currency not in CURRENCIES and currency not in MISSING:
         try:
             currency = cash_currency(currency)
@@ -68,6 +69,8 @@ def _native_dollar_families(connection, scan_keys, active, generic):
 
     primary = {k[:3] for k in scan_keys if k[3] in DOLLAR_VENUES}
     missing = generic - primary
+    if not missing:
+        return primary
     candidates = (tuple(r[:5]) for r in active if tuple(r[:3]) in missing and r[3] in DOLLAR_VENUES
                   and r[6] in {"PPI_FIELD", "REQUEST_CANDIDATE"} and r[4] in TERMS)
     for key, (metadata, source, _) in _matching_rows(connection, candidates):
@@ -183,7 +186,7 @@ def _classify(row, key, keys, groups, usd_aliases, aliases):
         return "CAUCION_RATE_AND_TERM", "CAUCION_RATE_AND_TERM"
     if family in {"FUTUROS", "OPCIONES"} and market == "A3":
         return "A3_CONTRACT_CLOSE", "A3_CONTRACT_CLOSE"
-    group = groups.get((symbol, market), set())
+    group = groups.get((symbol, market), ())
     if key in keys:
         return "NATIVE_OHLCV", _ambiguity(group) if len(group) > 1 else "EXACT_REFERENCE"
     if tuple(row[:5]) in aliases:
@@ -214,16 +217,20 @@ def reference_plan(connection, inventory, scan_keys, now, *, routes=None, identi
     from rc6_iol_market_gateway import iol_gateway_identities
 
     active = [r for r in inventory if r[5] in {"AVAILABLE", "STALE"}]
-    base = iol_gateway_identities((tuple(r[:5]) for r in active), daily_reference=True) | scan_keys
+    # Scanner keys already passed the same gateway's stricter intraday
+    # identity check. Only additional catalog keys need the daily check.
+    base = iol_gateway_identities((key for r in active if (key := tuple(r[:5])) not in scan_keys),
+                                  daily_reference=True) | scan_keys
     # A complementary generic USD label is not a second funded venue.
     # Keep any primary USD, competing qualified venues or distinct families.
-    venues = defaultdict(set)
-    for key in base:
-        venues[key[:3]].add(key[3])
     normalized = [(_daily_key(row), row) for row in inventory]
     generic = {key[:3] for key, row in normalized if key[3] == "USD" and row[6] in COMPLEMENTS}
+    venues = defaultdict(set)
+    for key in base:
+        if key[:3] in generic:
+            venues[key[:3]].add(key[3])
     primary = _native_dollar_families(connection, scan_keys, active, generic)
-    qualified = {prefix for prefix in primary if len(venues[prefix] - {"USD"}) == 1
+    qualified = {prefix for prefix in primary & generic if len(venues[prefix] - {"USD"}) == 1
                  and venues[prefix] & DOLLAR_VENUES}
     usd_aliases = {key for key, row in normalized if key[3] == "USD" and row[6] in COMPLEMENTS
                    and key[:3] in qualified and key[4] in TERMS}
