@@ -243,11 +243,17 @@ def sale_rows_checked(db, paper_id):
 
 def sale_cash_effect(db, currency, as_of, *, pending=False):
     """Return the PAPER receivable either before or after modeled settlement."""
-    at = aware_datetime(as_of)
     currency = cash_currency(currency)
-    total = Decimal(0)
+    amounts = sale_cash_by_currency(db, (currency,), as_of)[currency]
+    return amounts[pending] if pending is None or type(pending) is bool else Decimal(0)
+
+
+def sale_cash_by_currency(db, currencies, as_of):
+    """Validate each native sale once. Accumulate gross, pending and settled in ledger order."""
+    at = aware_datetime(as_of)
+    totals = {cash_currency(unit): dict.fromkeys((None, True, False), Decimal(0)) for unit in currencies}
     if not _table(db):
-        return total
+        return totals
     paper_ids = [r[0] for r in db.execute(
         "SELECT DISTINCT paper_id FROM paper_fi_native_sales ORDER BY paper_id")]
     for paper_id in paper_ids:
@@ -255,17 +261,20 @@ def sale_cash_effect(db, currency, as_of, *, pending=False):
                           (paper_id,)).fetchone()
         if root is None:
             raise ValueError("FI_NATIVE_SALE_ORPHAN_POSITION")
+        # Never filter by currency before validating the immutable evidence.
         for row in sale_rows_checked(db, paper_id):
-            if root["currency"] != currency or aware_datetime(row["applied_at"]) > at:
+            if root["currency"] not in totals or aware_datetime(row["applied_at"]) > at:
                 continue
             release = validated_sale_settlement(
                 root["settlement"],row["applied_at"],
                 row["available_at"],row["settlement_basis"],
                 family=root["asset_class"], market=root["market"], currency=root["currency"])
             waiting = release is None or release > at
-            if pending is None or waiting is pending:
-                total += Decimal(row["net_proceeds"])
-    return total
+            amount = Decimal(row["net_proceeds"])
+            bucket = totals[root["currency"]]
+            bucket[None] += amount
+            bucket[waiting] += amount
+    return totals
 
 
 def native_partition(db, root, as_of=None):

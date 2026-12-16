@@ -25,7 +25,7 @@ from bs_instrument_contracts import (CASH_CURRENCIES, InstrumentContract, SPOT_F
                                      aware_datetime, cash_currency, decimal_value, family_name,
                                      utc_microseconds)
 from bt_caucion_paper import (CaucionBook, init_schema as init_financial_schema,
-                              pending_proceeds, record_sale)
+                              sale_balances, record_sale)
 import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
@@ -1610,12 +1610,22 @@ class PaperBroker:
                 (currency, at.isoformat())).fetchone():
                 raise ValueError('CASH_CLOCK_ROLLBACK')
         opened, closed = self._positions_at(at, connection)
-        cash, _ = self._cash_and_pending_from_positions(connection, at, currency, opened, closed)
+        cash, _ = self._cash_and_pending_from_positions(connection, at, (currency,), opened, closed)[currency]
         return cash
 
-    def _cash_and_pending_from_positions(self, connection, at, currency, opened, closed):
-        """Reconcile one currency from the positions checked at this same ledger cut."""
-        from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason, sale_cash_effect
+    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed):
+        """Project immutable sales and FI payouts once within this ledger cut."""
+        from rc6_fixed_income_portfolio_bridge import cash_effects_checked
+        units = tuple(cash_currency(unit) for unit in currencies)
+        payouts = cash_effects_checked(connection, units, at)
+        sales = sale_balances(connection, at, units)
+        return {unit: self._reconciled_balance(connection, at, unit, opened, closed,
+                                               payouts[unit], *sales[unit])
+                for unit in units}
+
+    def _reconciled_balance(self, connection, at, currency, opened, closed,
+                            fixed_income, native_proceeds, receivable):
+        from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason
         native_sale_roots = connection.execute("""SELECT * FROM paper_positions
             WHERE currency=? AND paper_id IN (SELECT paper_id FROM paper_fi_native_sales)""", (currency,)).fetchall()
         native_sale_ids = {row['paper_id'] for row in native_sale_roots}
@@ -1636,15 +1646,12 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import future_cash_effect, fund_cash_effect
         futures = future_cash_effect(self.store, currency, at, connection=connection)
         funds = fund_cash_effect(self.store, currency, at, connection=connection)
-        from rc6_fixed_income_portfolio_bridge import cash_effect_checked
         # Preserve the original full spot BUY commitment above. FI principal
         # repayments and coupons are credited exactly once in payout currency,
         # after immutable receipt/lot reconciliation, never via implicit FX.
-        fixed_income = cash_effect_checked(connection, currency, at)
         gross = (self.initial_balances[currency] + realized - committed
                  + self.cauciones.cash_effect(currency,at,connection=connection)
-                 + futures + funds + fixed_income + sale_cash_effect(connection,currency,at,pending=None))
-        receivable = pending_proceeds(self.store, at, currency, connection=connection)
+                 + futures + funds + fixed_income + native_proceeds)
         return gross - receivable, receivable
 
     def place_caucion(self, offer, principal, request_id, as_of=None, *, reserve="0"):
@@ -4395,6 +4402,9 @@ class PaperBroker:
                 raise ValueError("PAPER_EQUITY_LEDGER_CHANGED")
 
         opened, closed = self._positions_at(at, c)
+        require_same_cut()
+        by_currency = self._cash_and_pending_from_positions(c, at, sorted(CASH_CURRENCIES), opened, closed)
+        require_same_cut()
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in sorted(CASH_CURRENCIES):
@@ -4477,8 +4487,7 @@ class PaperBroker:
             if futures["stale"] or futures["carry"] or funds["stale"]:
                 stale += 1
             require_same_cut()
-            cash, receivable = self._cash_and_pending_from_positions(
-                c, at, cash_currency(currency), opened, closed)
+            cash, receivable = by_currency[currency]
             equity = (cash + exposure + receivable + caucion["principal"]
                       + caucion["accrued"] + futures["unrealized"])
             results[currency] = {"cash": cash, "exposure": exposure, "pending_proceeds": receivable,

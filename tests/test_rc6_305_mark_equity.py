@@ -7,7 +7,8 @@ import pytest
 
 import be_paper_engine as engine
 from bs_instrument_contracts import CASH_CURRENCIES, aware_datetime
-from bt_caucion_paper import pending_proceeds
+import bt_caucion_paper as settlement_ledger
+from bt_caucion_paper import _pending_from_sales, pending_proceeds
 import test_production_paper_v1634 as spot
 import test_rc6_fi_market_sale_authority as native
 from test_rc6_fixed_income_event_ledger import BOOKED, KNOWN, apply, lot, receipt
@@ -30,14 +31,14 @@ def checked_mark(broker, cutoff, monkeypatch):
         positions.append(connection)
         return project(at, connection)
 
-    def observed_pending(store, at, currency, *, connection):
+    def observed_pending(connection, at, currency, native_pending):
         assert connection.in_transaction and aware_datetime(at) == aware_datetime(cutoff)
         settlements.append((currency, connection))
-        return pending_proceeds(store, at, currency, connection=connection)
+        return _pending_from_sales(connection, at, currency, native_pending)
 
     with monkeypatch.context() as watch:
         watch.setattr(broker, "_positions_at", observed_positions)
-        watch.setattr(engine, "pending_proceeds", observed_pending)
+        watch.setattr(settlement_ledger, "_pending_from_sales", observed_pending)
         result = broker.mark_equity({}, as_of=cutoff)
     assert len(positions) == 1
     assert settlements == [(name, positions[0]) for name in sorted(CASH_CURRENCIES)]
@@ -143,8 +144,8 @@ def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monke
             mutate(connection)
         return result
 
-    def changed_pending(store, at, currency, *, connection):
-        result = pending_proceeds(store, at, currency, connection=connection)
+    def changed_pending(connection, at, currency, native_pending):
+        result = _pending_from_sales(connection, at, currency, native_pending)
         if currency == max(CASH_CURRENCIES):
             mutate(connection)
         return result
@@ -152,7 +153,7 @@ def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monke
     if stage == "before_cash":
         monkeypatch.setattr(broker.cauciones, "valuation", changed_valuation)
     else:
-        monkeypatch.setattr(engine, "pending_proceeds", changed_pending)
+        monkeypatch.setattr(settlement_ledger, "_pending_from_sales", changed_pending)
     with pytest.raises(ValueError, match="PAPER_EQUITY_LEDGER_CHANGED"):
         broker.mark_equity({}, as_of=quote.observed_at)
     with closing(broker.store.connect()) as db:

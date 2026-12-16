@@ -1701,6 +1701,11 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 cycle_capacity = {"batch_limit": batch_limit, "base_batch_limit": batch_limit,
                                   "limit_source": "BASELINE",
                                   "capacity_reason": "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"}
+                # The worker also records local windows during a gateway outage.
+                # Bind its build before any I/O, independently of session evidence.
+                for field, variable in (("source_sha", "POROTA_BUILD_SHA"), ("source_tree", "POROTA_CANDIDATE_TREE_SHA")):
+                    value = os.getenv(variable, "")
+                    cycle_capacity[field] = value if re.fullmatch("[0-9a-f]{40}", value) else None
             evaluated, admitted, confirmed, candidates = [], {}, 0, 0
             repeated = set()
             recent = []
@@ -1733,9 +1738,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         if isinstance(metrics, dict):
                             at = aware_datetime(clock_fn())
                             if metrics.get("authenticated") is True and metrics.get("provider") == "IOL_REST":
-                                cycle_capacity.update(source_sha=os.getenv("POROTA_BUILD_SHA"),
-                                                      source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"),
-                                                      scan_generation=metrics.get("session_generation"))
+                                owner = metrics.get("session_generation")
+                                cycle_capacity["scan_generation"] = (
+                                    owner if isinstance(owner, str) and re.fullmatch("[0-9a-f]{64}", owner) else None)
                             capacity, report = iol_capacity.read_paper_selection(store, metrics, as_of=at)
                             at = aware_datetime(clock_fn())
                             shadow, reason = iol_capacity.paper_scalping_priority(

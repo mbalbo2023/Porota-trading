@@ -213,10 +213,17 @@ def positions_at(connection, as_of):
 def cash_effect_checked(connection, currency, as_of, *, income_only=False):
     """Reconciled FI cash by payout currency, never converted to trade currency."""
     currency = cash_currency(currency)
-    return sum((amount for view in positions_at(connection, as_of)
-                for name, amount in (view.coupon_by_currency if income_only
-                                     else view.cash_by_currency)
-                if name == currency), Decimal(0))
+    return cash_effects_checked(connection, (currency,), as_of, income_only=income_only)[currency]
+
+
+def cash_effects_checked(connection, currencies, as_of, *, income_only=False):
+    """Group postings from one validated point-in-time pass, preserving payout units."""
+    totals = {cash_currency(unit): Decimal(0) for unit in currencies}
+    for view in positions_at(connection, as_of):
+        for name, amount in (view.coupon_by_currency if income_only else view.cash_by_currency):
+            if name in totals:
+                totals[name] += amount
+    return totals
 
 
 def valuation_at(connection, paper_id, as_of, mark_price):
