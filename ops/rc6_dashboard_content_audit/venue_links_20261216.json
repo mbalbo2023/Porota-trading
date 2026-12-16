@@ -1,0 +1,824 @@
+{
+  "scope": "OFFLINE_SHADOW_NO_ENTRY",
+  "source": "IOL get_asset_info (BCBA) via connector, outside Droplet, selected fields",
+  "lot_source": "units_per_lot or trading_info.lot_size if absent (descriptive only)",
+  "knowledge_cutoff_utc": "2026-12-16T03:00:46.876183+00:00",
+  "observations": [
+    {
+      "symbol": "AXP",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "AXP",
+        "dollar": "AXPD",
+        "cable": "AXPC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "AXPD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "AXP",
+        "dollar": "AXPD",
+        "cable": "AXPC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BBD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "BBD",
+        "dollar": "BBDD",
+        "cable": "BBDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BBDD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "BBD",
+        "dollar": "BBDD",
+        "cable": "BBDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BRKB",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "BRKB",
+        "dollar": "BRKBD",
+        "cable": "BRKBC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BRKBD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "BRKB",
+        "dollar": "BRKBD",
+        "cable": "BRKBC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BYMA",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "BYMA",
+        "dollar": "BYMAD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "BYMAD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "BYMA",
+        "dollar": "BYMAD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CEPU",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "CEPU",
+        "dollar": "CEPUD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CEPUD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "CEPU",
+        "dollar": "CEPUD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CRWV",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "CRWV",
+        "dollar": "CRWVD",
+        "cable": "CRWVC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CRWVD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "CRWV",
+        "dollar": "CRWVD",
+        "cable": "CRWVC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CVX",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "CVX",
+        "dollar": "CVXD",
+        "cable": "CVXC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "CVXD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "CVX",
+        "dollar": "CVXD",
+        "cable": "CVXC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "EDN",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "EDN",
+        "dollar": "EDND",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "EDND",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "EDN",
+        "dollar": "EDND",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "EWY",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "EWY",
+        "dollar": "EWYD",
+        "cable": "EWYC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "EWYC",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "EWY",
+        "dollar": "EWYD",
+        "cable": "EWYC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GGAL",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "GGAL",
+        "dollar": "GGALD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GGALD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "GGAL",
+        "dollar": "GGALD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GLD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "GLD",
+        "dollar": "GLDD",
+        "cable": "GLDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GLDD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "GLD",
+        "dollar": "GLDD",
+        "cable": "GLDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GOGLC",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "GOOGL",
+        "dollar": "GOGLD",
+        "cable": "GOGLC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GOGLD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "GOOGL",
+        "dollar": "GOGLD",
+        "cable": "GOGLC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "GOOGL",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "GOOGL",
+        "dollar": "GOGLD",
+        "cable": "GOGLC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "IBIT",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "IBIT",
+        "dollar": "IBITD",
+        "cable": "IBITC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "IBITC",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "IBIT",
+        "dollar": "IBITD",
+        "cable": "IBITC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "IBITD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "IBIT",
+        "dollar": "IBITD",
+        "cable": "IBITC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "IVE",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "IVE",
+        "dollar": "IVED",
+        "cable": "IVEC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "IVED",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "IVE",
+        "dollar": "IVED",
+        "cable": "IVEC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "JD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "JD",
+        "dollar": "JDD",
+        "cable": "JDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "JDD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "JD",
+        "dollar": "JDD",
+        "cable": "JDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "LOMA",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "LOMA",
+        "dollar": "LOMAD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "LOMAD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "LOMA",
+        "dollar": "LOMAD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "MCD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "MCD",
+        "dollar": "MCDD",
+        "cable": "MCDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "MCDD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "MCD",
+        "dollar": "MCDD",
+        "cable": "MCDC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "NVDA",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "NVDA",
+        "dollar": "NVDAD",
+        "cable": "NVDAC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "NVDAD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "NVDA",
+        "dollar": "NVDAD",
+        "cable": "NVDAC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "PN36D",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "USD",
+      "links": {
+        "ars": "PN36O",
+        "dollar": "PN36D",
+        "cable": null
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "PN36O",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "ARS",
+      "links": {
+        "ars": "PN36O",
+        "dollar": "PN36D",
+        "cable": null
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "RUCDC",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "USD",
+      "links": {
+        "ars": "RUCDO",
+        "dollar": "RUCDD",
+        "cable": "RUCDC"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "RUCDO",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "ARS",
+      "links": {
+        "ars": "RUCDO",
+        "dollar": "RUCDD",
+        "cable": "RUCDC"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "SMH",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "SMH",
+        "dollar": "SMHD",
+        "cable": "SMHC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SMHD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "SMH",
+        "dollar": "SMHD",
+        "cable": "SMHC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SNDK",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "SNDK",
+        "dollar": "SNDKD",
+        "cable": "SNDKC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SNDKD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "SNDK",
+        "dollar": "SNDKD",
+        "cable": "SNDKC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SPY",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "SPY",
+        "dollar": "SPYD",
+        "cable": "SPYC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SPYD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "SPY",
+        "dollar": "SPYD",
+        "cable": "SPYC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SUPV",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "SUPV",
+        "dollar": "SUPVD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "SUPVD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "SUPV",
+        "dollar": "SUPVD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "TGSU2",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "TGSU2",
+        "dollar": "TGSUD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "TGSUD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "TGSU2",
+        "dollar": "TGSUD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "TSM",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "TSM",
+        "dollar": "TSMD",
+        "cable": "TSMC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "TSMD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "TSM",
+        "dollar": "TSMD",
+        "cable": "TSMC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "VEA",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "VEA",
+        "dollar": "VEAD",
+        "cable": "VEAC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "VEAD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "VEA",
+        "dollar": "VEAD",
+        "cable": "VEAC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "VIST",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "VIST",
+        "dollar": "VISTD",
+        "cable": "VISTC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "VISTD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "VIST",
+        "dollar": "VISTD",
+        "cable": "VISTC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "WMT",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "WMT",
+        "dollar": "WMTD",
+        "cable": "WMTC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "WMTD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "WMT",
+        "dollar": "WMTD",
+        "cable": "WMTC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "XLV",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "ARS",
+      "links": {
+        "ars": "XLV",
+        "dollar": "XLVD",
+        "cable": "XLVC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "XLVD",
+      "market": "BCBA",
+      "type": "CEDEARS",
+      "currency": "USD",
+      "links": {
+        "ars": "XLV",
+        "dollar": "XLVD",
+        "cable": "XLVC"
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "YM42D",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "USD",
+      "links": {
+        "ars": "YM42O",
+        "dollar": "YM42D",
+        "cable": "YM42C"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "YM42O",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "ARS",
+      "links": {
+        "ars": "YM42O",
+        "dollar": "YM42D",
+        "cable": "YM42C"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "YMCJD",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "USD",
+      "links": {
+        "ars": "YMCJO",
+        "dollar": "YMCJD",
+        "cable": "YMCJC"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "YMCJO",
+      "market": "BCBA",
+      "type": "Obligaciones Negociables",
+      "currency": "ARS",
+      "links": {
+        "ars": "YMCJO",
+        "dollar": "YMCJD",
+        "cable": "YMCJC"
+      },
+      "lot": 100
+    },
+    {
+      "symbol": "YPFD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "ARS",
+      "links": {
+        "ars": "YPFD",
+        "dollar": "YPFDD",
+        "cable": null
+      },
+      "lot": 1
+    },
+    {
+      "symbol": "YPFDD",
+      "market": "BCBA",
+      "type": "ACCIONES",
+      "currency": "USD",
+      "links": {
+        "ars": "YPFD",
+        "dollar": "YPFDD",
+        "cable": null
+      },
+      "lot": 1
+    }
+  ]
+}
