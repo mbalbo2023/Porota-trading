@@ -1,4 +1,4 @@
-name: RC6 · Bind T-10 to its trusted receipt and distinguish the IOL review lane from history READ_ONLY
+name: RC6 · Check PAPER admission, actual books, live plan and captured scanner rows at first OPEN READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -35,7 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-10) ;; *) exit 1 ;; esac
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-10|2026-12-16-11) ;; *) exit 1 ;; esac
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
           gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
@@ -52,6 +52,8 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Test streamed publication against the deployed IOL coverage function
+        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/coverage_check_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
