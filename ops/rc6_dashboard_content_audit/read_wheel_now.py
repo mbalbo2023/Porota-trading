@@ -187,6 +187,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             assert chain[-1]['occurred_at']==updated and chain[-1]['detail_json']==metadata
             assert all(datetime.fromisoformat(row['occurred_at'])<=now for row in chain)
             records.append(dict(symbol=safe(valid['entry']['symbol']),state=safe(current),events=len(chain),
+                  paid=str(-Decimal(db.execute("SELECT amount FROM paper_family_lifecycle_events WHERE lifecycle_id=? AND to_state='SUBSCRIBE_REQUESTED'",(key,)).fetchone()[0])),
                   entered=stamp(chain[0]['occurred_at']),latest=stamp(updated),
                   due_date=safe(json.loads(metadata).get('due_date')) if current=='REDEEM_REQUESTED' else None))
         return dict(checked=len(records),events=sum(item['events'] for item in records),records=records)
@@ -205,8 +206,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         ref=reference_snapshot(SimpleNamespace(path=path))
         root=Path(os.environ.get("POROTA_IOL_SHADOW_ROOT",path.parent.parent/"market"))
         planned=fund_daily_read_due(root=root,db_path=str(path),now=now,pending_only=True)
-        plan={k:(v if type(v) in (int,bool) else safe(v)) for k,v in planned.items()
-              if k in ("due","status","reason","symbol","required_valuation_date","retry_interval_seconds")}
+        plan={k:(v if type(v) in (int,bool) else stamp(v) if k=="retry_not_before" else safe(v)) for k,v in planned.items()
+              if k in ("due","status","reason","symbol","required_valuation_date","retry_interval_seconds","pending_symbol","retry_not_before","waiting_obligations")}
         def digest_of(obj):
             return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
         rows=db.execute("""SELECT lifecycle_id, instrument, state FROM paper_family_lifecycle
@@ -349,7 +350,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             cursor=cursors.get(table)
             out[table]=dict(high=high,cursor=cursor,unread=db.execute(
                 "SELECT count(*) FROM (SELECT rowid FROM "+table+" WHERE rowid>? LIMIT 1001)",(cursor,)).fetchone()[0] if cursor is not None else None)
-        return dict(status=safe(receipt["status"]),at=stamp(receipt["observed_at"]),segments=receipt["segments"],
+        import stat
+        pointer=Path(str(base)+".latest.json")
+        assert not pointer.is_symlink() and stat.S_ISREG(pointer.stat().st_mode) and pointer.stat().st_size<=1048576
+        latest=json.loads(pointer.read_bytes())
+        polls=(latest.get("capture") or {}).get("polls") or {}
+        small={k:v for k,v in polls.items() if type(v)==int and re.fullmatch(r"[a-z_]{2,40}",k)}
+        small["deadlines"]={safe(k):v for k,v in polls.get("deadlines",{}).items() if type(v)==int}
+        return dict(polls=small,status=safe(receipt["status"]),at=stamp(receipt["observed_at"]),segments=receipt["segments"],
                     rows=out,bytes=receipt["retained_bytes"])
     observe("performance_progress",performance_progress)
     def source_coverage():
@@ -460,7 +468,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     deadline=time.monotonic()+15
     current_contracts=[]
     def debt_lots():
-        lots=[];holds=Counter()
+        from rc6_fixed_income_paper_model import reference_snapshot, nominal_terms, digest as terms_digest
+        from bs_instrument_contracts import InstrumentContract
+        from types import SimpleNamespace
+        source=reference_snapshot(SimpleNamespace(path=path))
+        lots=[]
         for did,dt,key,symbol,why,gdt,j in db.execute("""SELECT d.id,d.decided_at,d.decision_key,d.symbol,g.reason,g.evaluated_at,
                 CASE WHEN length(g.detail_json)<1048576 THEN g.detail_json END
             FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
@@ -497,6 +509,17 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     lot.update(bound=True,price=number(q.get("ask")),minimum=number(contract.get("minimum_quantity")),
                         multiplier=number(contract.get("cash_multiplier")),step=number(contract.get("quantity_step")),
                         fee_digest=fingerprint(((inputs.get("economics") or {}).get("cost_contract") or {}).get("policy_sha256")))
+            if symbol=="DNC5O":
+                ref=proof.get("nominal_source_reference") or ""
+                lot.update(terms_sha256=fingerprint(proof.get("terms_sha256")),local_issuer=ref.startswith("IOL_FAMILY_REFERENCE:DNC5O:"))
+                try:
+                    contract=InstrumentContract("DNC5O","OBLIGACIONES","ARS","BYMA","A-24HS",".01","1",
+                          "PAPER_GATE_RECEIPT",minimum_quantity="1")
+                    terms=nominal_terms(contract.key,contract,datetime.fromisoformat(dt),snapshot=source)
+                    lot.update(recomputed=terms_digest(terms)==lot["terms_sha256"],
+                          same_provider_source=ref==terms["reference"],recomputed_at=stamp(terms["known_at"]))
+                except (ValueError,KeyError,TypeError) as e:
+                    lot.update(recomputed=False,recompute_reason=safe(str(e)))
             lots.append(lot)
         assert len(lots)<=1000
         return lots
@@ -512,7 +535,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return holds
     deadline=time.monotonic()+3
     observe("letras",letras)
-    report["profile"]={k:safe(os.getenv(k)) for k in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE","PAPER_FCI_MAX_BUDGET_SHARE","PAPER_FCI_TREASURY_POLICY","PAPER_SPOT_CARRY_POLICY","EXECUTION_MODE","REAL_ORDER_CAPABILITY")}
+    report["profile"]={k:safe(os.getenv(k)) for k in ("PAPER_DAILY_SOFT_STOP_PCT","MAX_DAILY_LOSS_PCT","PAPER_RISK_PER_TRADE","PAPER_SCALPING_RISK_PER_TRADE","PAPER_FCI_MAX_BUDGET_SHARE","PAPER_FCI_TREASURY_POLICY","PAPER_SPOT_CARRY_POLICY","PAPER_FI_PROPOSAL_POLICY","EXECUTION_MODE","REAL_ORDER_CAPABILITY")}
     deadline=time.monotonic()+4
     def causal():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
