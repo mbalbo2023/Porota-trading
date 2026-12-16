@@ -43,12 +43,13 @@ def _campaign_days(ledger):
     return list(days.values())
 
 
-def _action4_report(path, db, now, release, day):
+def _action4_report(path, db, now, release, day, *, recovery=None):
     previous = runtime.read_object(path)
     origin = previous.get("origin")
     daily = previous.get("dashboard_daily_report")
     observed = instant(previous.get("generated_at_utc"))
     if (action4.published_audit_is_safe(previous) and isinstance(origin, dict)
+            and origin.get("recovery") == recovery
             and origin.get("deployment_sha") == release["deployment_sha"]
             and origin.get("commit") == release["candidate_sha"]
             and isinstance(daily, dict) and daily.get("periodo") == day
@@ -63,6 +64,8 @@ def _action4_report(path, db, now, release, day):
     report["origin"] = {"job": "porota-snapshot-postclose-rc6.service",
                         "run_id": "SYSTEMD_POSTCLOSE", "commit": release["candidate_sha"],
                         "deployment_sha": release["deployment_sha"]}
+    if recovery:
+        report["origin"].update(job="rc6_postclose_recovery", run_id="POSTCLOSE_RECOVERY", recovery=recovery)
     projection._write_atomic(path, report)
     return report
 
@@ -138,9 +141,9 @@ def _session_evidence(row, ledger, report_root, report, day, marker):
         return
 
 
-def publish(proof, *, now=None, db_path=None, root=None):
+def publish(proof, *, now=None, db_path=None, root=None, failed_sha256=None):
     due, reason = phase_status(now or datetime.now(timezone.utc), "postclose_snapshot")
-    if not due:
+    if not due and failed_sha256 is None:
         return {"state": "NOT_DUE", "reason": reason}
     db = Path(db_path or database_path()).absolute()
     observer = dynamic._observer_evidence(db)
@@ -148,7 +151,7 @@ def publish(proof, *, now=None, db_path=None, root=None):
         # Align the live cut with the heartbeat just read, without extending the window.
         now = datetime.now(timezone.utc)
         due, reason = phase_status(now, "postclose_snapshot")
-        if not due:
+        if not due and failed_sha256 is None:
             return {"state": "NOT_DUE", "reason": reason}
     if (observer.get("mode") != "PRODUCTION_PAPER"
             or type(observer.get("real_orders_sent")) is not int or observer["real_orders_sent"] != 0
@@ -163,6 +166,14 @@ def publish(proof, *, now=None, db_path=None, root=None):
     if not release or any(marker.get(key) != value for key, value in release.items()):
         raise ValueError("CAMPAIGN_DEPLOY_RECEIPT_UNVERIFIED")
 
+    recovery = None
+    if failed_sha256 is not None:
+        from rc6_postclose_recovery import attest, require
+        require(not due and proof.get("orders_guard") == "BLOCKED"
+                and proof.get("rootless_pair") is True and proof.get("startup_verified") is True
+                and len(evidence["M1"]) == 4
+                and all(row["status"] == "VERIFICADO" for row in evidence["M1"].values()))
+        recovery = attest(db, now, failed_sha256, release=marker)
     root = projection.snapshot_path(root).parent
     root.mkdir(parents=True, exist_ok=True)
     day = now.astimezone(projection.TZ_AR).date().isoformat()
@@ -171,7 +182,7 @@ def publish(proof, *, now=None, db_path=None, root=None):
     report_ref = str(archive.relative_to(report_root.parent))
     with (root / ".daily-publication.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        report = _action4_report(archive, db, now, release, day)
+        report = _action4_report(archive, db, now, release, day, recovery=recovery)
         ledger = load_records(root, verify=True)
         completed = [row for row in ledger if row.get("source") == _LEDGER_SOURCE
                      and row.get("date_ar") == day and row.get("deployment_sha") == release["deployment_sha"]
@@ -189,7 +200,8 @@ def publish(proof, *, now=None, db_path=None, root=None):
             rows = dynamic.evaluate(ledger, runtime=evidence, observer=observer, now=now)
             projection._apply_daily_operational_audit(rows, now=now, root=root, db=db, release=marker,
                                                       operational={"days": activity}, postclose=True)
-            _session_evidence(rows["M4"], ledger, report_root, report, day, marker)
+            if not recovery:
+                _session_evidence(rows["M4"], ledger, report_root, report, day, marker)
             _report_evidence(rows["M8"], report, report_ref, release)
             payloads = [{**rows[m.code], "milestone": m.code, "date_ar": day,
                          "commit_release": release["candidate_sha"], "deployment_sha": release["deployment_sha"],
@@ -210,6 +222,8 @@ def publish(proof, *, now=None, db_path=None, root=None):
             "milestones": rows, "summary": dynamic.summary(rows),
             "activity": activity, "campaign_days": _campaign_days(ledger), "real_money_state": "BLOCKED",
         }
+        if recovery:
+            latest["recovery"] = recovery
         projection._write_atomic(report_root / action4.FILENAME, report)
         projection._write_atomic(projection.snapshot_path(root), latest)
     return {"state": "PUBLISHED", "session_date": day, "records": len(completed)}
@@ -218,9 +232,10 @@ def publish(proof, *, now=None, db_path=None, root=None):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-proof", required=True)
+    parser.add_argument("--recover-failed-close")
     args = parser.parse_args()
     try:
-        result = publish(json.loads(args.runtime_proof))
+        result = publish(json.loads(args.runtime_proof), failed_sha256=args.recover_failed_close)
     except (OSError, ValueError, TypeError, OperationalDailyEvidenceError) as exc:
         # Campaign errors contain no raw rows or provider values.
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("CAMPAIGN_") else type(exc).__name__

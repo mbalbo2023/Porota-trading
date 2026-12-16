@@ -49,6 +49,7 @@ def _iol_source_receipt(result, at, db_path):
             target_exact_keys=native['target_exact_keys'], coverage_state=native['coverage_state'],
             source_success_at=native['source_success_at'], paper_dataset_id=native['paper_dataset_id'],
             source_detail_sha256=native['receipt_sha256'], source_cohort_sha256=native['source_cohort_sha256'],
+            required_native_sha256=native.get("required_native_sha256"),
             source_native_provenance=IOL_PROVENANCE, source_sha=native['source_sha'],
             settlement="UNREPORTED", density_authority=False, reason_counts=native['reason_counts'],
             **{key:native[key] for key in ('obligatory_scope','required_cohort_state',
@@ -230,6 +231,36 @@ def postclose_eod_receipt(at: datetime, *, db_path: Path | str | None = None) ->
         result["state"] = PENDING
         result["reason"] = "PPI_EOD_RECEIPT_READ_UNVERIFIED"
     return result
+
+
+def observe_close_source(at, reader, clock):
+    """Retry a concurrent native publication once, at an actual later live cut."""
+    receipt = reader(at)
+    if (clock is not None and receipt.get("source") == "IOL_REST"
+            and receipt.get("state") == PENDING
+            and receipt.get("reason") == "IOL_EOD_RECEIPT_UNVERIFIED"):
+        later = clock()
+        if later > at and later.astimezone(ART).date() == at.astimezone(ART).date():
+            return later, reader(later)
+    return at, receipt
+
+
+def same_close_source(snapshot, current):
+    """Join verified receipts by exact operated evidence, not catalog pagination."""
+    if any(snapshot.get(k) != current.get(k) for k in (
+            "source", "paper_dataset_id", "session", "source_success_at")):
+        return False
+    if current.get("source") == "IOL_REST":
+        if any(snapshot.get(k) != current.get(k) for k in (
+                "source_sha", "required_native_series", "verified_native_series")):
+            return False
+        left, right = (x.get("required_native_sha256") for x in (snapshot, current))
+        if left is not None or right is not None:
+            return (isinstance(left, str) and HEX_256.fullmatch(left) is not None
+                    and left != "0" * 64 and left == right)
+    # Older receipts and other providers retain the original full-detail rule.
+    return bool(current.get("source_detail_sha256")
+                and snapshot.get("source_detail_sha256") == current["source_detail_sha256"])
 
 
 def _current_iol_source(receipt, at, *, require_complete):

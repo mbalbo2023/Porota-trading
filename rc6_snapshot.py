@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import ak_byma_calendar as byma
 from rc6_postclose_source_contract import (PENDING as EOD_PENDING,
-                                          postclose_eod_receipt,
+                                          observe_close_source, postclose_eod_receipt,
                                           verified_current_source)
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_OPEN
 
@@ -132,7 +132,7 @@ def build_snapshot(phase: str, now: datetime, payload: dict,
         "schema_version": 2,
         "status": status,
         "phase": phase,
-        "generated_at": now.astimezone(TZ).isoformat(timespec="seconds"),
+        "generated_at": now.astimezone(TZ).isoformat(),
         "source": "/api/observer/state",
         "mode": mode,
         "real_orders_sent": real_orders_sent,
@@ -181,8 +181,9 @@ def main() -> int:
         preopen = args.phase == "preopen" and now.astimezone(TZ).time() < BYMA_PAPER_SPOT_OPEN
         preopen_freshness = (_run_read_only_worker(("-m", "rc6_preopen_freshness_audit"), timeout=15)
                              if preopen else "NOT_DUE")
-        eod_receipt = (postclose_eod_receipt(now) if args.phase == "postclose"
-                       and now.date() >= COM19031_EFFECTIVE else None)
+        eod_receipt = None
+        if args.phase == "postclose" and now.date() >= COM19031_EFFECTIVE:
+            now, eod_receipt = observe_close_source(now, postclose_eod_receipt, lambda: datetime.now(TZ))
         snapshot = build_snapshot(args.phase, now, _request_state(), eod_source=eod_receipt)
         write_snapshot(snapshot)
         daily_validation = "NOT_DUE"
