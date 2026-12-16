@@ -1,4 +1,4 @@
-name: RC6 · Read prefixed scanner JSON and separate original debt exit from settlement READ_ONLY
+name: RC6 · Reconstruct eight native pre-review bid paths and ETF scheduling READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
