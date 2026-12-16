@@ -1,4 +1,4 @@
-name: RC6 · Validate the MELI quantity limit, next FCI receipt and 11 to 12 ART census READ_ONLY
+name: RC6 · Check the first hour from proven cycle anchors and complete the S26F7 ledger READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

@@ -1203,11 +1203,18 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if key not in keys:
                 keys[key]=len(keys);out["keys"].append(key)
             return keys[key]
+        # Last complete rows before 11:00 ART from #274. Bind the lower
+        # bound to both IDs and native clocks. Include the preceding 200 IDs as overlap.
+        anchor=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=20939").fetchone()
+        previous=db.execute("SELECT completed_at FROM intraday_scalping_iol_cycles WHERE rowid=4585").fetchone()
+        assert stamp(anchor[0])=="2026-12-16T13:59:54.701021+00:00"
+        assert stamp(previous[0])=="2026-12-16T13:59:48.304757+00:00"
+        out.update(anchor=[20939,4585],minimum_id=[20739,4385])
         for component,sql in (
             ("SCANNER","""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-             FROM universe_cycle_metrics WHERE julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
+             FROM universe_cycle_metrics WHERE id>=20739 AND julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
             ("SCALPING","""SELECT rowid,attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-             FROM intraday_scalping_iol_cycles WHERE julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
+             FROM intraday_scalping_iol_cycles WHERE rowid>=4385 AND julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
             for rid,begin,end,raw in db.execute(sql,stamps):
                 idx=len(out["cycles"])
                 event=dict(id=rid,engine=component,start=stamp(begin),end=stamp(end))
@@ -2014,6 +2021,7 @@ def main():
     if "gates_cut" not in report:missing.append("gates_cut")
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")
+    elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
     if "venue_review" not in report:missing.append("venue")
     if "merv" not in report:missing.append("etf")
     if "hour_census" not in report:missing.append("hour_census")

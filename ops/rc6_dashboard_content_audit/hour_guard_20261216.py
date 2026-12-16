@@ -28,6 +28,8 @@ def check():
     """)
     source,tree='b'*40,'c'*40
     identity=["TEST","ACCIONES","BYMA","ARS","A-24HS"]
+    db.execute("INSERT INTO universe_cycle_metrics VALUES (20939,'2026-12-16T13:59:53+00:00','2026-12-16T13:59:54.701021+00:00',NULL)")
+    db.execute("INSERT INTO intraday_scalping_iol_cycles(rowid,attempted_at,completed_at) VALUES (4585,'2026-12-16T13:59:46+00:00','2026-12-16T13:59:48.304757+00:00')")
     for i,(hh,t,tag) in enumerate([("13:59:59","FULL_SELECTION",source),("14:00:00","FULL_SELECTION",source),
                                   ("14:59:58","REST_CONFIRMATION",source),("14:59:59","FULL_SELECTION","a"*40),
                                   ("15:00:00","REST_CONFIRMATION",source)]):
@@ -37,7 +39,7 @@ def check():
         item=dict(identity=[*identity[:-1],"INMEDIATA"],result="EVALUATED")
         scanner={"paper_family_scan":dict(ref,complete=True,outcomes=[it])}
         scalper=dict(ref,incomplete=False,cycle_trigger=t,variant_results=[item])
-        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(i,at,at,'log '+json.dumps(scanner)))
+        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(20940+i,at,at,'log '+json.dumps(scanner)))
         db.execute("INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,?)",(at,at,json.dumps(scalper)))
         db.execute("INSERT INTO scalping_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (i,at,*item["identity"],"HOLD","0.34",7,"LIMIT"))
@@ -62,6 +64,10 @@ def check():
     assert [z[2] for z in out['turns']]==[0,0,1,1]
     assert {out['patterns'][z[3]][1] for z in out['turns'][2:]}=={"REST_CONFIRMATION","FULL_SELECTION"}
     assert read.total_changes==0
+    assert out["anchor"]==[20939,4585] and out["minimum_id"]==[20739,4385]
+    for table,column,minimum in (("universe_cycle_metrics","id",20739),("intraday_scalping_iol_cycles","rowid",4385)):
+        plan=read.execute("EXPLAIN QUERY PLAN SELECT * FROM "+table+" WHERE "+column+">=?",(minimum,)).fetchone()[3]
+        assert "SEARCH" in plan and "PRIMARY KEY" in plan
     print("PASS native clock boundaries, separate terms, REST confirmations and earlier build")
     read.close()
     db.close()
