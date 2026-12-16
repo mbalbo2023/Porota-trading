@@ -93,6 +93,151 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
     # The same short read transaction pins the admission and all ledger checks.
     deadline=time.monotonic()+4
+    def caucion_proof():
+        from types import SimpleNamespace
+        from decimal import ROUND_CEILING
+        from bs_instrument_contracts import aware_datetime as dt
+        import di_caucion_cash_sweep_runtime_hf6 as sweep
+        from bt_caucion_paper import CaucionBook,paper_caucion_economic_projection,caucion_cash_amounts,automatic_liquidity_cap
+        from rc6_cauciones_contract import COLOCADORA_OPEN,COLOCADORA_CLOSE,is_same_day_concertation_window
+        from rc6_caucion_repo_book import _native_reference_offers,MAX_BOOK_AGE_SECONDS
+        from rc6_fixed_income_paper_model import reference_snapshot
+        from rc6_caucion_horizon import reference_deadline
+        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        day=local.date()
+        assert day.isoformat()=="2026-12-16"
+        D=Decimal
+        def tag(x):
+            if x is None:return None
+            return x if re.fullmatch("[A-Z][A-Z_0-9]{1,95}",str(x)) else "UNVERIFIED_CODE"
+        def num(x):
+            n=D(str(x))
+            assert n.is_finite() and abs(n.adjusted())<=32 and len(str(n))<=64
+            return str(n)
+        s=sweep.configured_paper_schedule(now)
+        first=s["liquidity_deadline"]
+        last=reference_deadline(day)
+        active=s["sweep_start_at"]<=now<s["order_cutoff_at"]
+        hb,state,why,attempt,orders,routes=db.execute("""SELECT heartbeat_at,state,code,last_attempt_at,real_orders_sent,routes_json
+            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
+        assert dt(hb)<=now and orders==0 and json.loads(routes)==[]
+        ttl=min(MAX_BOOK_AGE_SECONDS,int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS","90")))
+        out=dict(asof=now.isoformat(),entry_authority=False,real_orders_sent=0,sweep=sweep.paper_sweep_enabled(),
+            interval=max(15,int(os.getenv("PAPER_CAUCION_SWEEP_INTERVAL_SECONDS","30"))),currency="ARS",participation="0.10",
+            session=[COLOCADORA_OPEN.isoformat(),COLOCADORA_CLOSE.isoformat()],market=is_same_day_concertation_window(now),
+            schedule={k:v.isoformat() for k,v in s.items() if isinstance(v,datetime)},last_due=last.isoformat(),
+            in_window=active,hb=stamp(hb),age_s=round((now-dt(hb)).total_seconds(),2),worker=tag(state),reason=tag(why),
+            last_attempt=stamp(attempt),attempts=[],positions=[],books=[],terms=[])
+        req=sweep.daily_sweep_request_id(now)
+        rows=db.execute("""SELECT evaluated_at,status,code,evidence_hash,
+            CASE WHEN length(CAST(result_json AS BLOB))<=65536 THEN result_json END
+            FROM paper_caucion_cash_sweep_attempts WHERE request_id=? AND rowid>coalesce(
+            (SELECT max(rowid)-256 FROM paper_caucion_cash_sweep_attempts),0) ORDER BY rowid DESC LIMIT 33""",(req,)).fetchall()
+        out.update(attempt_tail=256,truncated=len(rows)>32)
+        for t,status,c,h,j in rows[:32]:
+            assert dt(t).astimezone(TZ).date()==day and dt(t)<=now and hashlib.sha256(j.encode()).hexdigest()==h
+            d=json.loads(j);p=d.get("plan") or {}
+            assert d["status"]==status and d["code"]==c
+            out["attempts"].append(dict(at=stamp(t),status=tag(status),code=tag(c),
+                rejects=[tag(k) for k in d.get("offer_rejections",[])[:8]],
+                plan={k:num(p[k]) for k in ("required_reserve","sweep_budget","principal","net_profit") if p.get(k) is not None}))
+        alloc=db.execute("SELECT evaluated_at,paper_id IS NOT NULL FROM paper_caucion_allocations WHERE request_id=?",(req,)).fetchone()
+        out["allocation"]=[stamp(alloc[0]),bool(alloc[1])] if alloc else None
+        repos=db.execute("SELECT * FROM paper_cauciones LIMIT 129").fetchall()
+        assert len(repos)<=128
+        states=Counter()
+        for p in paper_caucion_economic_projection(db,repos,as_of=now) if repos else []:
+            status=CaucionBook.state_at(p,now)
+            states[tag(status)]+=1
+            if status=="MATURED" and ("last_paid" not in out or dt(p["settled_at"])>dt(out["last_paid"])):
+                out["last_paid"]=stamp(p["settled_at"])
+            if status!="OPEN" and not (p["settled_at"] and dt(p["settled_at"]).astimezone(TZ).date()==day):continue
+            debit,net=caucion_cash_amounts(D(p["principal"]),D(p["gross_interest"]),D(p["total_fees"]),p["fee_payment"])
+            out["positions"].append(dict(unit=tag(p["currency"]),days=p["interest_days"],status=tag(status),
+                opened=stamp(p["opened_at"]),due=stamp(p["maturity_at"]),paid=stamp(p["settled_at"]),
+                debit=num(debit),net=num(net),credit=num(debit+net) if status=="MATURED" else None))
+        out["ledger"]=states
+        t,cash,pending=db.execute("""SELECT measured_at,cash,pending_proceeds FROM paper_equity_by_currency e JOIN
+            paper_equity_reconciliation r ON r.currency=e.currency AND r.equity_id=e.id WHERE e.currency='ARS'""").fetchone()
+        assert dt(t)<=now
+        from porota_mode_manager import PAPER_DEFAULTS
+        work=(D(os.getenv("PAPER_INITIAL_CAPITAL_ARS",PAPER_DEFAULTS["PAPER_INITIAL_CAPITAL_ARS"]))*D(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT",PAPER_DEFAULTS["PAPER_MAX_TOTAL_EXPOSURE_PCT"]))).quantize(D(".01"),rounding=ROUND_CEILING)
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle LIMIT 1 OFFSET 512").fetchone()
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle_events LIMIT 1 OFFSET 2048").fetchone()
+        snap=sweep.obligation_snapshot_from_ledger(None,observed_at=now,liquidity_deadline=first,connection=db)
+        def capacity(due):
+            if not snap.complete or due>last:return None
+            reserve=sweep.required_reserve(snap,currency="ARS",liquidity_deadline=max(first,due))
+            floor=work if due>first else D(0)
+            return dict(obligations=num(reserve),floor=num(floor),free=num(max(0,D(cash)-reserve-floor)))
+        out.update(cash_at=stamp(t),cash_ars=num(cash),pending_excluded=num(pending),obligations_complete=snap.complete,
+            by_due={},ttl=ttl,provider_clock_verified=False)
+        due=first
+        for i in range(3):
+            out["by_due"][due.isoformat()]=capacity(due)
+            if i<2:due=sweep.paper_schedule(due)["liquidity_deadline"]
+        store=SimpleNamespace(path=path)
+        file=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",str(path.parent.parent/"market")))/"iol_family_reference_latest.json"
+        if not file.exists():return dict(out,reference="IOL_REPO_REFERENCE_MISSING")
+        def version():
+            m=file.stat()
+            return m.st_dev,m.st_ino,m.st_mtime_ns,m.st_size
+        prior=version()
+        ref=reference_snapshot(store)
+        offers,holds=_native_reference_offers(store,db,now)
+        if prior!=version():return dict(out,reference="CHANGED_DURING_READ")
+        assert ref.get("source")=="IOL_REST" and ref.get("schema")=="rc6-iol-family-reference-v1"
+        audit=ref.get("caucion_observations",{}).get("ARS") or {}
+        rates=ref.get("cauciones",{}).get("ARS",[])
+        terms=audit.get("terms",[])
+        if any(dt(v)>now for v in ([a.get("checked_at") for a in terms]+[r["received_at"] for r in rates]+[audit.get("cycle_at")]) if v):
+            return dict(out,reference="PUBLISHED_AFTER_CUT")
+        out.update(reference=tag(ref.get("section_states",{}).get("caucion:ARS")),
+            section=stamp(ref.get("section_observed_at",{}).get("caucion:ARS")),cycle=stamp(audit.get("cycle_at")),
+            failure=tag(audit.get("failure")),holds=[tag(e) for e in holds],qualified=len(offers))
+        assert len(rates)<=32 and len(terms)<=32
+        for a in terms:
+            days=a["term_days"]
+            assert type(days) is int and 1<=days<=90
+            out["terms"].append(dict(days=days,checked=stamp(a.get("checked_at")),status=tag(a.get("status")),
+                gate=tag(a.get("book_reason")),read=tag(a.get("read_reason")),resolution=tag(a.get("first_level_resolution")),
+                bid=a.get("bid") is True,ask=a.get("ask") is True))
+            from rc6_iol_market_gateway import _valid_repo_comparison
+            cmp=a.get("first_level_comparison")
+            if cmp is not None:
+                assert _valid_repo_comparison(cmp)
+                fields={side:[v for v in cmp[side+"_diff"] if v!="NUMERIC_TYPE"] for side in ("bid","ask")}
+                if a.get("book_reason")=="REPO_FIRST_LEVEL_BID_CONFLICT":assert fields["bid"]
+                if a.get("book_reason")=="REPO_FIRST_LEVEL_ASK_CONFLICT":assert fields["ask"]
+                out["terms"][-1]["compared"]=dict(rows=cmp["rows"],bids=cmp["bid_count"],asks=cmp["ask_count"],
+                    bid=cmp["bid_diff"],ask=cmp["ask_diff"],sha256=cmp["parsed_rows_sha256"])
+
+        verified=sweep.fee_authorized_offers(offers)
+        for r in rates:
+            days=r["term_days"]
+            assert type(days) is int and 1<=days<=90
+            seen=dt(r["received_at"])
+            item=dict(days=days,received=seen.isoformat(),age=round((now-seen).total_seconds(),2),same_day=seen.astimezone(TZ).date()==day,
+                      size=num(r["available_amount"]),rate=num(r["tna"]),minimum=num(r["minimum_amount"]),qualified=False)
+            out["books"].append(item)
+            if not item["same_day"] or (now-seen).total_seconds()>ttl:
+                item["timing"]="STALE"
+                continue
+            for o in verified:
+                if o.interest_days!=days:continue
+                limit=automatic_liquidity_cap(o,D(".10"))
+                budget=capacity(dt(o.maturity_at))
+                item.update(qualified=True,key=[o.instrument_id,"CAUCIONES","BYMA","ARS","INMEDIATA"],due=stamp(o.maturity_at),cap=num(limit))
+                if budget:
+                    amount=min(limit,D(budget["free"]))//o.principal_step*o.principal_step
+                    item.update(sensitivity_ars=num(amount),meets_minimum=amount>=o.minimum_principal)
+                    if amount>=o.minimum_principal:item["modeled_net"]=num(o.economics(amount)[2])
+        assert db.total_changes==0 and len(json.dumps(out,allow_nan=False))<99000
+        return out
+    deadline=time.monotonic()+3
+    observe("caucion_proof",caucion_proof)
+
+    deadline=time.monotonic()+4
     def performance_progress():
         from contextlib import closing
         from types import SimpleNamespace
@@ -1112,150 +1257,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["coverage"]=Counter(r["stage"] for r in result["rows"])
         assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
         return result
-    def caucion_proof():
-        from types import SimpleNamespace
-        from decimal import ROUND_CEILING
-        from bs_instrument_contracts import aware_datetime as dt
-        import di_caucion_cash_sweep_runtime_hf6 as sweep
-        from bt_caucion_paper import CaucionBook,paper_caucion_economic_projection,caucion_cash_amounts,automatic_liquidity_cap
-        from rc6_cauciones_contract import COLOCADORA_OPEN,COLOCADORA_CLOSE,is_same_day_concertation_window
-        from rc6_caucion_repo_book import _native_reference_offers,MAX_BOOK_AGE_SECONDS
-        from rc6_fixed_income_paper_model import reference_snapshot
-        from rc6_caucion_horizon import reference_deadline
-        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
-        day=local.date()
-        assert day.isoformat()=="2026-12-16"
-        D=Decimal
-        def tag(x):
-            if x is None:return None
-            return x if re.fullmatch("[A-Z][A-Z_0-9]{1,95}",str(x)) else "UNVERIFIED_CODE"
-        def num(x):
-            n=D(str(x))
-            assert n.is_finite() and abs(n.adjusted())<=32 and len(str(n))<=64
-            return str(n)
-        s=sweep.configured_paper_schedule(now)
-        first=s["liquidity_deadline"]
-        last=reference_deadline(day)
-        active=s["sweep_start_at"]<=now<s["order_cutoff_at"]
-        hb,state,why,attempt,orders,routes=db.execute("""SELECT heartbeat_at,state,code,last_attempt_at,real_orders_sent,routes_json
-            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
-        assert dt(hb)<=now and orders==0 and json.loads(routes)==[]
-        ttl=min(MAX_BOOK_AGE_SECONDS,int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS","90")))
-        out=dict(asof=now.isoformat(),entry_authority=False,real_orders_sent=0,sweep=sweep.paper_sweep_enabled(),
-            interval=max(15,int(os.getenv("PAPER_CAUCION_SWEEP_INTERVAL_SECONDS","30"))),currency="ARS",participation="0.10",
-            session=[COLOCADORA_OPEN.isoformat(),COLOCADORA_CLOSE.isoformat()],market=is_same_day_concertation_window(now),
-            schedule={k:v.isoformat() for k,v in s.items() if isinstance(v,datetime)},last_due=last.isoformat(),
-            in_window=active,hb=stamp(hb),age_s=round((now-dt(hb)).total_seconds(),2),worker=tag(state),reason=tag(why),
-            last_attempt=stamp(attempt),attempts=[],positions=[],books=[],terms=[])
-        req=sweep.daily_sweep_request_id(now)
-        rows=db.execute("""SELECT evaluated_at,status,code,evidence_hash,
-            CASE WHEN length(CAST(result_json AS BLOB))<=65536 THEN result_json END
-            FROM paper_caucion_cash_sweep_attempts WHERE request_id=? AND rowid>coalesce(
-            (SELECT max(rowid)-256 FROM paper_caucion_cash_sweep_attempts),0) ORDER BY rowid DESC LIMIT 33""",(req,)).fetchall()
-        out.update(attempt_tail=256,truncated=len(rows)>32)
-        for t,status,c,h,j in rows[:32]:
-            assert dt(t).astimezone(TZ).date()==day and dt(t)<=now and hashlib.sha256(j.encode()).hexdigest()==h
-            d=json.loads(j);p=d.get("plan") or {}
-            assert d["status"]==status and d["code"]==c
-            out["attempts"].append(dict(at=stamp(t),status=tag(status),code=tag(c),
-                rejects=[tag(k) for k in d.get("offer_rejections",[])[:8]],
-                plan={k:num(p[k]) for k in ("required_reserve","sweep_budget","principal","net_profit") if p.get(k) is not None}))
-        alloc=db.execute("SELECT evaluated_at,paper_id IS NOT NULL FROM paper_caucion_allocations WHERE request_id=?",(req,)).fetchone()
-        out["allocation"]=[stamp(alloc[0]),bool(alloc[1])] if alloc else None
-        repos=db.execute("SELECT * FROM paper_cauciones LIMIT 129").fetchall()
-        assert len(repos)<=128
-        states=Counter()
-        for p in paper_caucion_economic_projection(db,repos,as_of=now) if repos else []:
-            status=CaucionBook.state_at(p,now)
-            states[tag(status)]+=1
-            if status=="MATURED" and ("last_paid" not in out or dt(p["settled_at"])>dt(out["last_paid"])):
-                out["last_paid"]=stamp(p["settled_at"])
-            if status!="OPEN" and not (p["settled_at"] and dt(p["settled_at"]).astimezone(TZ).date()==day):continue
-            debit,net=caucion_cash_amounts(D(p["principal"]),D(p["gross_interest"]),D(p["total_fees"]),p["fee_payment"])
-            out["positions"].append(dict(unit=tag(p["currency"]),days=p["interest_days"],status=tag(status),
-                opened=stamp(p["opened_at"]),due=stamp(p["maturity_at"]),paid=stamp(p["settled_at"]),
-                debit=num(debit),net=num(net),credit=num(debit+net) if status=="MATURED" else None))
-        out["ledger"]=states
-        t,cash,pending=db.execute("""SELECT measured_at,cash,pending_proceeds FROM paper_equity_by_currency e JOIN
-            paper_equity_reconciliation r ON r.currency=e.currency AND r.equity_id=e.id WHERE e.currency='ARS'""").fetchone()
-        assert dt(t)<=now
-        from porota_mode_manager import PAPER_DEFAULTS
-        work=(D(os.getenv("PAPER_INITIAL_CAPITAL_ARS",PAPER_DEFAULTS["PAPER_INITIAL_CAPITAL_ARS"]))*D(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT",PAPER_DEFAULTS["PAPER_MAX_TOTAL_EXPOSURE_PCT"]))).quantize(D(".01"),rounding=ROUND_CEILING)
-        assert not db.execute("SELECT 1 FROM paper_family_lifecycle LIMIT 1 OFFSET 512").fetchone()
-        assert not db.execute("SELECT 1 FROM paper_family_lifecycle_events LIMIT 1 OFFSET 2048").fetchone()
-        snap=sweep.obligation_snapshot_from_ledger(None,observed_at=now,liquidity_deadline=first,connection=db)
-        def capacity(due):
-            if not snap.complete or due>last:return None
-            reserve=sweep.required_reserve(snap,currency="ARS",liquidity_deadline=max(first,due))
-            floor=work if due>first else D(0)
-            return dict(obligations=num(reserve),floor=num(floor),free=num(max(0,D(cash)-reserve-floor)))
-        out.update(cash_at=stamp(t),cash_ars=num(cash),pending_excluded=num(pending),obligations_complete=snap.complete,
-            by_due={},ttl=ttl,provider_clock_verified=False)
-        due=first
-        for i in range(3):
-            out["by_due"][due.isoformat()]=capacity(due)
-            if i<2:due=sweep.paper_schedule(due)["liquidity_deadline"]
-        store=SimpleNamespace(path=path)
-        file=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",str(path.parent.parent/"market")))/"iol_family_reference_latest.json"
-        if not file.exists():return dict(out,reference="IOL_REPO_REFERENCE_MISSING")
-        def version():
-            m=file.stat()
-            return m.st_dev,m.st_ino,m.st_mtime_ns,m.st_size
-        prior=version()
-        ref=reference_snapshot(store)
-        offers,holds=_native_reference_offers(store,db,now)
-        if prior!=version():return dict(out,reference="CHANGED_DURING_READ")
-        assert ref.get("source")=="IOL_REST" and ref.get("schema")=="rc6-iol-family-reference-v1"
-        audit=ref.get("caucion_observations",{}).get("ARS") or {}
-        rates=ref.get("cauciones",{}).get("ARS",[])
-        terms=audit.get("terms",[])
-        if any(dt(v)>now for v in ([a.get("checked_at") for a in terms]+[r["received_at"] for r in rates]+[audit.get("cycle_at")]) if v):
-            return dict(out,reference="PUBLISHED_AFTER_CUT")
-        out.update(reference=tag(ref.get("section_states",{}).get("caucion:ARS")),
-            section=stamp(ref.get("section_observed_at",{}).get("caucion:ARS")),cycle=stamp(audit.get("cycle_at")),
-            failure=tag(audit.get("failure")),holds=[tag(e) for e in holds],qualified=len(offers))
-        assert len(rates)<=32 and len(terms)<=32
-        for a in terms:
-            days=a["term_days"]
-            assert type(days) is int and 1<=days<=90
-            out["terms"].append(dict(days=days,checked=stamp(a.get("checked_at")),status=tag(a.get("status")),
-                gate=tag(a.get("book_reason")),read=tag(a.get("read_reason")),resolution=tag(a.get("first_level_resolution")),
-                bid=a.get("bid") is True,ask=a.get("ask") is True))
-            from rc6_iol_market_gateway import _valid_repo_comparison
-            cmp=a.get("first_level_comparison")
-            if cmp is not None:
-                assert _valid_repo_comparison(cmp)
-                fields={side:[v for v in cmp[side+"_diff"] if v!="NUMERIC_TYPE"] for side in ("bid","ask")}
-                if a.get("book_reason")=="REPO_FIRST_LEVEL_BID_CONFLICT":assert fields["bid"]
-                if a.get("book_reason")=="REPO_FIRST_LEVEL_ASK_CONFLICT":assert fields["ask"]
-                out["terms"][-1]["compared"]=dict(rows=cmp["rows"],bids=cmp["bid_count"],asks=cmp["ask_count"],
-                    bid=cmp["bid_diff"],ask=cmp["ask_diff"],sha256=cmp["parsed_rows_sha256"])
-
-        verified=sweep.fee_authorized_offers(offers)
-        for r in rates:
-            days=r["term_days"]
-            assert type(days) is int and 1<=days<=90
-            seen=dt(r["received_at"])
-            item=dict(days=days,received=seen.isoformat(),age=round((now-seen).total_seconds(),2),same_day=seen.astimezone(TZ).date()==day,
-                      size=num(r["available_amount"]),rate=num(r["tna"]),minimum=num(r["minimum_amount"]),qualified=False)
-            out["books"].append(item)
-            if not item["same_day"] or (now-seen).total_seconds()>ttl:
-                item["timing"]="STALE"
-                continue
-            for o in verified:
-                if o.interest_days!=days:continue
-                limit=automatic_liquidity_cap(o,D(".10"))
-                budget=capacity(dt(o.maturity_at))
-                item.update(qualified=True,key=[o.instrument_id,"CAUCIONES","BYMA","ARS","INMEDIATA"],due=stamp(o.maturity_at),cap=num(limit))
-                if budget:
-                    amount=min(limit,D(budget["free"]))//o.principal_step*o.principal_step
-                    item.update(sensitivity_ars=num(amount),meets_minimum=amount>=o.minimum_principal)
-                    if amount>=o.minimum_principal:item["modeled_net"]=num(o.economics(amount)[2])
-        assert db.total_changes==0 and len(json.dumps(out,allow_nan=False))<99000
-        return out
-    deadline=time.monotonic()+3
-    observe("caucion_proof",caucion_proof)
-
     def merv_mentions(doc):
         rows=[]
         def exact(d):
@@ -1577,10 +1578,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         if hb:add(hb[0],hb[1],dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]{1,24})",hb[2])))
         rows=db.execute("""SELECT id,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
             WHERE event_type='IOL_EXIT_BOOK_PERSISTED' AND source='PRODUCTION_PAPER'
-            AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 4097""",
+            AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 161""",
             (origin.isoformat(),now.isoformat())).fetchall()
         times={}
-        for i,t in rows[:4096]:
+        for i,t in rows[:160]:
             try:times[i]=us(t)
             except (ValueError,TypeError,AssertionError):bad["event_time"]+=1
         recent=list(times)[:100]
@@ -1707,10 +1708,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             rows=data,keys=keys,pulses=windows,pulse_fields="pulse reader budget round open verified limit_seconds decisions nearby_events",
             active=active,recent_ordered_sets=full,sets_are_not_round_receipts=True,indexed_events=len(times),
             non_debt_authority="PERSISTED_EXIT_TIMING_ONLY_NOT_FI_BOOK",recent=recent,issues=bad,anomalies=anomalies,history_present="held" in hist,history_truncated=hist.get("truncated"),
-            bounded=len(rows)>4096 or len(pulses)>60 or len(selected)>500,link="TEMPORAL_ONLY_NO_ROUND_ID",entry_authority=False)
+            tail_limit=160,bounded=len(rows)>160 or len(pulses)>60 or len(selected)>500,link="TEMPORAL_ONLY_NO_ROUND_ID",entry_authority=False)
         assert len(json.dumps(out,allow_nan=False).encode())<=260000
         return out
-    deadline=time.monotonic()+4
+    deadline=time.monotonic()+7
     observe("exit_latency",exit_latency)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 16<=local.hour<17

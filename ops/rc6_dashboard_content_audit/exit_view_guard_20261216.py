@@ -37,6 +37,36 @@ def check():
     assert [i for i in range(1,7) if db.execute(sql,(i,)).fetchone()]==[1,2]
     assert 'iol_quote_book_fields(q,term.key,consumer="exit_reader")' in embedded
     assert 'native is None and q.metadata_source=="IOL_REST"' in embedded
+    # Read the most recent 100 records plus context, with one overflow row.
+    sql,=[x.value for x in ast.walk(fn) if isinstance(x,ast.Constant) and isinstance(x.value,str)
+          and "SELECT id,event_at FROM paper_events INDEXED BY" in x.value]
+    with sqlite3.connect(":memory:") as con:
+        con.executescript("""CREATE TABLE paper_events(id INTEGER PRIMARY KEY,event_at TEXT,event_type TEXT,source TEXT);
+             CREATE INDEX idx_shadow_event_type_at_jd ON paper_events(event_type,julianday(event_at));""")
+        con.executemany("INSERT INTO paper_events VALUES(?,?,?,?)",
+            [(i,"2026-12-16T13:00:00Z" if i==1 else "2026-12-16T14:00:01Z" if i%3 else "2026-12-16T14:00:00Z",
+             "IOL_EXIT_BOOK_PERSISTED" if i%5 else "UNRELATED","PRODUCTION_PAPER" if i%7 else "SHADOW") for i in range(1,6300)])
+        con.execute("INSERT INTO paper_events VALUES(6300,'2026-12-16T15:00:00Z','IOL_EXIT_BOOK_PERSISTED','PRODUCTION_PAPER')")
+        con.commit()
+        con.execute("PRAGMA query_only=ON")
+        bounds=("2026-12-16T13:30:00Z","2026-12-16T14:00:01Z")
+        plan=con.execute("EXPLAIN QUERY PLAN "+sql,bounds).fetchall()
+        assert any("SEARCH" in p[3] and "idx_shadow_event_type_at_jd" in p[3] for p in plan)
+        assert not any("TEMP B-TREE" in p[3] for p in plan)
+        changes=con.total_changes
+        budget=[]
+        def tick():
+            budget.append(1)
+            return 0
+        con.set_progress_handler(tick,100)
+        new=con.execute(sql,bounds).fetchall()
+        reads=len(budget)
+        budget.clear()
+        old=con.execute(sql.replace("LIMIT 161","LIMIT 4097"),bounds).fetchall()
+        assert len(new)==161 and len(old)==4097 and new==old[:161]
+        assert reads*10<len(budget) and con.total_changes==changes
+        print("EXIT_TAIL_EQUIVALENT",len(new),"units",reads,len(budget))
+    assert "recent=list(times)[:100]" in embedded and "tail_limit=160,bounded=len(rows)>160" in embedded
     print('PASS equity without FI payload, debt with receipt, size limits and source restriction')
 
 
