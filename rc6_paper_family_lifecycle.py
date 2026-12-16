@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import (InstrumentContract, aware_datetime, cash_currency,
@@ -164,6 +165,28 @@ _FUTURE_LOCKED_BROKER_COMMIT = object()
 _FUTURE_LOCKED_ADMIN_CANCEL = object()
 
 
+@dataclass
+class _FutureBrokerClock:
+    """Pass the writer's current instant to the broker's cash and evidence callbacks."""
+    at: str
+    read: Callable[[], str]
+
+
+def _future_locked_stamp(stamp, clock, authority):
+    # Explicit historical requests keep their own time. Only a broker can
+    # resample after BEGIN IMMEDIATE, never moving back before its preview.
+    if clock is None:
+        return stamp
+    if (authority is not _FUTURE_LOCKED_BROKER_COMMIT or not isinstance(clock, _FutureBrokerClock)
+            or not callable(clock.read)):
+        raise ValueError("FUTURES_RUNTIME_BROKER_EVIDENCE_REQUIRED")
+    locked = aware_datetime(clock.read())
+    if utc_microseconds(locked) < max(utc_microseconds(stamp), utc_microseconds(clock.at)):
+        raise ValueError("FUTURES_CLOCK_ROLLBACK")
+    clock.at = locked.isoformat()
+    return locked
+
+
 def _positive(value, name):
     try:
         result = Decimal(str(value))
@@ -220,6 +243,7 @@ def _verify_runtime_future_fill_snapshot(connection, *, detail, lifecycle_id,
         filled = payload["inputs_used"]["financial_commit"]
         if (receipt["schema_version"] != payload["schema"]
                 or payload["capture_phase"] != "ATOMIC_PAPER_ADMISSION"
+                or utc_microseconds(payload["admission_at"]) != utc_microseconds(at)
                 or payload["decision_key"] != key
                 or payload.get("native_decision_key") != native_key
                 or decision["paper_id"] != str(lifecycle_id)
@@ -693,7 +717,7 @@ class FamilyPaperExecutor:
                     quantity, entry_cost="0", occurred_at=None, side="LONG",
                     detail=None, cash_guard=None, admission_guard=None,
                     book_at=None, max_mark_age_seconds=120, commit_evidence=None,
-                    _runtime_broker_authority=None):
+                    _runtime_broker_authority=None, _broker_clock=None):
         """Reserve collateral, position and optional evidence in one transaction.
 
         ``commit_evidence(connection, result)`` runs once for a new fill, after
@@ -750,11 +774,15 @@ class FamilyPaperExecutor:
                     raise ValueError("FUTURES_OPEN_IDEMPOTENCY_MISMATCH")
                 return _future_result(row, idempotent=True)
 
-            if not _within_mark_age(stamp, native_book, max_mark_age_seconds):
-                raise ValueError("FUTURES_OPEN_BOOK_STALE_OR_FUTURE")
-            if utc_microseconds(stamp) >= utc_microseconds(contract.expires_at):
-                raise ValueError("FUTURE_EXPIRED")
+            def checked_open_time(previous):
+                current = _future_locked_stamp(previous, _broker_clock, _runtime_broker_authority)
+                if not _within_mark_age(current, native_book, max_mark_age_seconds):
+                    raise ValueError("FUTURES_OPEN_BOOK_STALE_OR_FUTURE")
+                if utc_microseconds(current) >= utc_microseconds(contract.expires_at):
+                    raise ValueError("FUTURE_EXPIRED")
+                return current
 
+            stamp = checked_open_time(stamp)
             if connection.execute("""SELECT 1 FROM paper_future_positions
                 WHERE symbol=? AND currency=? AND market=? AND settlement=? AND status='ACTIVE'""",
                 (contract.symbol, contract.currency, contract.market, contract.settlement)).fetchone():
@@ -804,6 +832,11 @@ class FamilyPaperExecutor:
                 if available < reserve + cost:
                     raise ValueError("FUTURES_INSUFFICIENT_CASH")
             if admission_guard is not None:
+                # A slow reconciliation may outlive EXIT coverage. Keep the
+                # earlier spendable amount under the same writer, then timestamp
+                # admission, margin and the lot together, after that work.
+                if _broker_clock is not None:
+                    stamp = checked_open_time(stamp)
                 blocked = str(admission_guard(connection) or "")
                 if blocked:
                     raise ValueError(blocked)
@@ -868,7 +901,7 @@ class FamilyPaperExecutor:
                     book_at, occurred_at=None, settlement=False, detail=None,
                     max_mark_age_seconds=120, price_kind=None, price_source=None,
                     price_rule=None, _runtime_broker_authority=None,
-                    commit_evidence=None, cash_guard=None):
+                    commit_evidence=None, cash_guard=None, _broker_clock=None):
         """Persist a fresh mark; settlement=True applies explicit daily variation."""
         _validate_future_contract(contract)
         stamp = aware_datetime(occurred_at or _now())
@@ -886,6 +919,8 @@ class FamilyPaperExecutor:
                 (str(event_id), str(lifecycle_id), utc_microseconds(source_at), int(settlement))).fetchone()
             if prior_mark and occurred_at is None:
                 stamp = aware_datetime(prior_mark["observed_at"])
+            else:
+                stamp = _future_locked_stamp(stamp, _broker_clock, _runtime_broker_authority)
             if utc_microseconds(source_at) > utc_microseconds(stamp):
                 raise ValueError("FUTURES_BOOK_TIME_FUTURE")
             if not _within_mark_age(stamp, source_at, max_mark_age_seconds):
@@ -1032,7 +1067,7 @@ class FamilyPaperExecutor:
                      book_at, occurred_at=None, reason="EXIT", expiry=False,
                      exit_cost="0", detail=None, max_mark_age_seconds=120,
                      price_kind="FILL", price_source=None, price_rule=None,
-                     _runtime_broker_authority=None, commit_evidence=None):
+                     _runtime_broker_authority=None, commit_evidence=None, _broker_clock=None):
         """Release PAPER collateral and realize the final marked variation."""
         _validate_future_contract(contract)
         stamp = aware_datetime(occurred_at or _now())
@@ -1055,6 +1090,8 @@ class FamilyPaperExecutor:
             row = dict(row)
             if prior and occurred_at is None:
                 stamp = aware_datetime(prior["occurred_at"])
+            else:
+                stamp = _future_locked_stamp(stamp, _broker_clock, _runtime_broker_authority)
             if utc_microseconds(source_at) > utc_microseconds(stamp):
                 raise ValueError("FUTURES_BOOK_TIME_FUTURE")
             if not _within_mark_age(stamp, source_at, max_mark_age_seconds):

@@ -3013,7 +3013,7 @@ class PaperBroker:
             return ""
         return "IOL_FUTURES_BOOK_UNVERIFIED"
 
-    def _future_quote_callback(self, q, lifecycle_id, event_id, phase, at):
+    def _future_quote_callback(self, q, lifecycle_id, event_id, phase, clock):
         """Fence an executable quote again under the financial transaction."""
         from rc6_paper_runtime_safety import runtime_admission_context
         runtime_book, safety_error = runtime_admission_context(self.store)
@@ -3026,7 +3026,7 @@ class PaperBroker:
             if error:
                 raise ValueError(error)
             _commit_future_quote_proof(
-                connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id, phase=phase, at=at)
+                connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id, phase=phase, at=clock.at)
 
         return commit
 
@@ -3053,7 +3053,7 @@ class PaperBroker:
             return False, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", None
         if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
             return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
-        from rc6_paper_family_lifecycle import (_validate_future_contract,
+        from rc6_paper_family_lifecycle import (_validate_future_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
             _validate_future_contract(contract)
@@ -3188,16 +3188,14 @@ class PaperBroker:
         if "entry_signal_inputs" in features:
             features["entry_signal_inputs"]["quantity"] = str(qty)
 
-        locked_at = None
+        clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
 
         def locked_guard(connection):
-            nonlocal locked_at
             key_error=self._decision_key_error(connection,features)
             if key_error:
                 return key_error
-            locked_at = self.execution_time(q)
             error = self._future_locked_admission(
-                q, locked_at, notional, emergency_cap,
+                q, clock.at, notional, emergency_cap,
                 stop_loss_one * qty / step, connection=connection, features=features)
             if not error:
                 mark_lineage(features, "intent", self)
@@ -3207,7 +3205,7 @@ class PaperBroker:
             error = self._future_market_source_error(q)
             if error:
                 raise ValueError(error)
-            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, locked_at,
+            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, clock.at,
                 self.execution_time(q), score, financial_commit=result)
             sha = _insert_evidence_snapshot(connection, evidence)
             features.update(financial_admission_snapshot_key=evidence["decision_key"],
@@ -3217,10 +3215,10 @@ class PaperBroker:
             result = self.family_paper.open_future(
                 contract, lifecycle_id=lifecycle_id, event_id=event_id,
                 entry_price=entry, quantity=qty, entry_cost=entry_cost,
-                occurred_at=at, detail=features,
+                occurred_at=at, detail=features, _broker_clock=clock,
                 book_at=q.book_at, max_mark_age_seconds=self.quote_max_age_seconds,
                 cash_guard=lambda connection: self._cash(
-                    as_of=at, currency=currency, connection=connection,
+                    as_of=clock.at, currency=currency, connection=connection,
                     for_execution=True),
                 admission_guard=locked_guard, commit_evidence=commit_evidence,
                 _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT)
@@ -3228,7 +3226,7 @@ class PaperBroker:
             return False, str(exc), None
         mark_lineage(features, "entry_fill_committed", self)
         if self.daily_risk:
-            self.daily_risk.evaluate(at, quotes={q.symbol: q})
+            self.daily_risk.evaluate(clock.at, quotes={q.symbol: q})
         self.store.event(
             "PAPER_FUTURE_OPEN",
             f"{q.symbol} LONG {qty} @ {entry}; reserve={result['margin_reserved']}; real_routes=[]",
@@ -3238,7 +3236,7 @@ class PaperBroker:
     def _close_future(self, q, position, reason):
         if self._future_market_source_error(q):
             return False
-        from rc6_paper_family_lifecycle import (future_position_contract,
+        from rc6_paper_family_lifecycle import (future_position_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
             contract = future_position_contract(position)
@@ -3264,6 +3262,7 @@ class PaperBroker:
         exit_cost = self._future_cost(exit_price, qty, contract)
         event_id = (
             f"{position['lifecycle_id']}:CLOSE:{q.book_at or q.observed_at}:{reason}")
+        clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
         try:
             if reason in {"EOD_PAPER", "EXPIRY", "OVERNIGHT_CARRY_EXIT"}:
                 mark_id = f"{position['lifecycle_id']}:PAPER_CUT:{q.book_at}"
@@ -3276,9 +3275,10 @@ class PaperBroker:
                                        else "PPI_BOOK_PAPER_EOD_VARIATION"),
                             "broker_settlement": "NO_VERIFICADO", "reason": reason},
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
-                    cash_guard=lambda c: self._cash(at, contract.currency, connection=c, for_execution=True),
+                    _broker_clock=clock,
+                    cash_guard=lambda c: self._cash(clock.at, contract.currency, connection=c, for_execution=True),
                     commit_evidence=self._future_quote_callback(
-                        q, position["lifecycle_id"], mark_id, "MARK", at))
+                        q, position["lifecycle_id"], mark_id, "MARK", clock))
                 try:
                     self.family_paper.mark_future(contract, occurred_at=at,
                                                   **settlement_mark_args)
@@ -3293,16 +3293,16 @@ class PaperBroker:
             result = self.family_paper.close_future(
                 contract, lifecycle_id=position["lifecycle_id"], event_id=event_id,
                 exit_price=exit_price, exit_cost=exit_cost,
-                book_at=q.book_at or q.observed_at, occurred_at=at,
+                book_at=q.book_at or q.observed_at, occurred_at=clock.at, _broker_clock=clock,
                 reason=reason, expiry=(reason == "EXPIRY"),
                 max_mark_age_seconds=self.quote_max_age_seconds,
                 _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
                 commit_evidence=self._future_quote_callback(
-                    q, position["lifecycle_id"], event_id, "CLOSE", at))
+                    q, position["lifecycle_id"], event_id, "CLOSE", clock))
         except ValueError:
             return False
         if self.daily_risk:
-            self.daily_risk.evaluate(at, quotes={q.symbol: q})
+            self.daily_risk.evaluate(clock.at, quotes={q.symbol: q})
         self.store.event(
             "PAPER_FUTURE_CLOSE",
             f"{q.symbol} @ {exit_price}; reason={reason}; pnl={result.get('realized_pnl')}; real_routes=[]",
@@ -3314,7 +3314,7 @@ class PaperBroker:
         key=position["lifecycle_id"]
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
-            actual=c.execute("SELECT status FROM paper_future_positions WHERE lifecycle_id=?",(key,)).fetchone()
+            actual=c.execute("SELECT status,closed_at FROM paper_future_positions WHERE lifecycle_id=?",(key,)).fetchone()
             previous=c.execute("SELECT state,cause,due_at,supervised_at,attempts FROM paper_future_exit_intents WHERE lifecycle_id=?",(key,)).fetchone()
             if not actual:
                 return "WATCH_POSITION_MISSING"
@@ -3323,6 +3323,10 @@ class PaperBroker:
             cause=(previous["cause"] if previous else None) or cause
             due=(previous["due_at"] if previous else None) or (at if cause else None)
             if actual[0]=="CLOSED":
+                # Preserve the first due instant. Completion cannot predate the
+                # financial release when the close waited for another writer.
+                if actual[1] and utc_microseconds(actual[1]) > utc_microseconds(at):
+                    at = actual[1]
                 state="CLOSED"
                 reason="Canonical futures close event committed"
             elif cause and state.startswith("WATCH_"):
@@ -3353,7 +3357,7 @@ class PaperBroker:
 
     def _on_future_quote(self, q: Quote, *, allow_new_openings=True,
                          opening_block_reason="", evaluate_when_blocked=False):
-        from rc6_paper_family_lifecycle import _FUTURE_LOCKED_BROKER_COMMIT
+        from rc6_paper_family_lifecycle import _FUTURE_LOCKED_BROKER_COMMIT, _FutureBrokerClock
         at = self.execution_time(q)
         position = self.family_paper.active_future(q.symbol)
         if position:
@@ -3394,6 +3398,7 @@ class PaperBroker:
                 self._future_exit_state(position,at,"WATCH_INVALID_BOOK",str(exc),cause=time_cause or None)
                 return
             mark_id = f"{position['lifecycle_id']}:MARK:{q.book_at or q.observed_at}"
+            clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
             try:
                 mark_args = dict(
                     lifecycle_id=position["lifecycle_id"],
@@ -3402,8 +3407,9 @@ class PaperBroker:
                     detail={"source": q.metadata_source if q.a3_book_evidence is not None else "PPI_BOOK"},
                     max_mark_age_seconds=self.quote_max_age_seconds,
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
+                    _broker_clock=clock,
                     commit_evidence=self._future_quote_callback(
-                        q, position["lifecycle_id"], mark_id, "MARK", at))
+                        q, position["lifecycle_id"], mark_id, "MARK", clock))
                 try:
                     self.family_paper.mark_future(q.contract, occurred_at=at, **mark_args)
                 except ValueError as mark_error:
@@ -3415,6 +3421,8 @@ class PaperBroker:
                     # Quote freshness at the *current* clock was checked above.
                     self.family_paper.mark_future(q.contract, occurred_at=None, **mark_args)
                 position = self.family_paper.active_future(q.symbol) or position
+                at = clock.at
+                time_cause = time_cause or self._future_time_exit_cause(position, q.contract, at)
             except ValueError:
                 self._future_exit_state(position,at,"WATCH_INVALID_MARK","Canonical mark rejected",cause=time_cause or None)
                 return
