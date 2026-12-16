@@ -1,4 +1,4 @@
-name: RC6 · Verify original maturity conditions and distinguish FI sale attempts from confirmed sales READ_ONLY
+name: RC6 · Reconcile debt and equity at the current cut with applied sales only READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

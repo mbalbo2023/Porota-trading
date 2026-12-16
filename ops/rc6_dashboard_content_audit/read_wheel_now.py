@@ -891,30 +891,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         session=PaperSessionPolicy()
         # Intersect two narrow indexes before reading the book. The ID is a
         # join key, never a proxy for observation order. Recheck exact clocks.
-        def review_series(spec,pos,pr):
-            at=dt(pr["evaluated_at"])
-            last=dt(pr["book_at"])
-            qty=D(pos["quantity"])
-            first=max(dt(pos["opened_at"]),last-timedelta(seconds=2*age))
-            rows=db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
-                 WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=? AND source='PRODUCTION_PAPER'
-                 AND julianday(book_at)>=julianday(?) AND julianday(book_at)<=julianday(?) AND julianday(observed_at)<=julianday(?)
-                 ORDER BY id DESC LIMIT 513""",(*spec.key,first.isoformat(),at.isoformat(),at.isoformat())).fetchall()
-            assert len(rows)<=512
-            levels={}
-            out=[]
-            for row in rows:
-                clock=dt(row["book_at"])
-                if not first<=clock<=at or dt(row["observed_at"])>at:continue
-                assert len(row["contract_json"])<=65536 and len(row["iol_native_rest_book"])<=131072
-                snap=PaperStore.quote_from_snapshot(row)
-                assert snap.contract==spec and not snap.time_error(snap.observed_at,max_age_seconds=age)
-                native=snap.iol_native_rest_book
-                iol_quote_book_fields(snap,spec.key,consumer=native["consumer"])
-                assert D(pos["stop_price"])<snap.bid<D(pos["target_price"]) and clock<=last
-                assert levels.setdefault(clock,snap.bid)==snap.bid
-                out.append([row["id"],stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.bid_size),sha(native["receipt_sha256"])])
-            return dict(start=first.isoformat(),last=last.isoformat(),bid=num(pr["bid"]),qty=num(qty),points=out)
         def near_marks(db, cases, age, now, horizon):
             due=defaultdict(list)
             for _,_,t,key in cases:
@@ -965,7 +941,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result.update(book_rows=nbook,book_limit=excess,book_ms=round(1000*(time.monotonic()-tstart),2))
         evidence_start=time.monotonic()
         progress.update(book_ms=result["book_ms"],phase="CROSS")
-        deadline=min(begun+10,evidence_start+4)
+        deadline=min(begun+11,evidence_start+6)
         def mark(at,review,spec,qty,debit,pin):
             if review>=session.bounds(at)[1]-timedelta(minutes=session.exit_minutes):return dict(status="SESSION_CUTOFF")
             if review>now:return dict(status="PENDING")
@@ -1043,12 +1019,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                                 books.append([sid,stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.ask),num(snap.bid_size),sha(native["receipt_sha256"])])
                         if field:
                             trace.update(target=num(pos["target_price"]),stop=num(pos["stop_price"]))
-                            if trace.get("reason")=="FI_REVIEW_BIDS_UNVERIFIED":
-                                try:trace["series"]=review_series(spec,pos,pr)
-                                except sqlite3.Error:raise
-                                except Exception as exc:
-                                    import traceback
-                                    trace["series_error"]=[type(exc).__name__,traceback.extract_tb(exc.__traceback__)[-1].lineno]
                         trace["books"]=books
                         actual["scenario"].append(trace)
                 actual["availability"]=[stamp(s[0]) for s in db.execute("""SELECT available_at FROM paper_fi_native_sales
@@ -2077,7 +2047,6 @@ def main():
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
     if "venue_review" not in report:missing.append("venue")
-    if any(s.get("series_error") for row in report.get("fi_proof",{}).get("rows",[]) for s in (row.get("actual") or {}).get("scenario",[])):missing.append("series")
     if "exit_history" not in report:missing.append("exit_decisions")
     if "exit_latency" not in report:missing.append("latency")
     if "fi_progress" in report:summary("PROBE_CLOCKS",report["fi_progress"])
