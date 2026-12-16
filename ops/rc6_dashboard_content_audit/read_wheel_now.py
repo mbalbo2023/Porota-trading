@@ -1250,12 +1250,19 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("venue_receipts",venue_receipts)
     def experiment_proof():
         from cg_paper_workspace import artifact_root
-        from rc6_shadow_runtime.persistence import read_committed_generation
-        cut=read_committed_generation(artifact_root(path)/"dynamic-shadow",require_current_status=False)
+        from rc6_shadow_runtime.persistence import read_live_selection
+        from rc6_shadow_runtime.live_learning import read
+        wall=datetime.now(timezone.utc)
+        root=artifact_root(path)/"dynamic-shadow"
+        selection=read_live_selection(root,as_of=wall)
+        cut=read(root,now=wall,selection=selection)
+        if cut.get("state")!="LIVE_LEARNING":
+            return dict(state="NO_LIVE_LEARNING",selector=code(selection.get("state")),entry_authority=False)
+
         report=cut["report"]
         assert report["real_orders_sent"]==report["provider_requests"]==0
         lab=report.get("entry_signal_lab") or {}
-        proof=dict(source=stamp(report["as_of"]),digest=cut["pointer"]["manifest_sha256"],
+        proof=dict(source=stamp(report["as_of"]),digest=cut["pointer"]["generation_id"],sampled_at=stamp(wall.isoformat()),selector=stamp(report.get("selector_as_of")),
                    phase=code(report["phase"]),state=code(lab.get("status")),as_of=stamp(lab.get("as_of")),cards=[],
                    measured_groups=lab.get("cohort_total"),seen=lab.get("native_decisions_observed"),
                    registered=lab.get("registered"),partial=lab.get("source_read_truncated") is True,entry_authority=False)
@@ -1263,7 +1270,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         if not cov:
             proof["missing"]=True
             return proof
-        assert datetime.fromisoformat(lab["as_of"])<=datetime.fromisoformat(report["as_of"])<=now
+        assert datetime.fromisoformat(lab["as_of"])<=datetime.fromisoformat(report["as_of"])<=wall
         for group in cov["groups"]:
             n=group["cases"]
             assert type(n)==int and n>0 and 0<=group["scored"]<=group["evaluations"]
@@ -1341,11 +1348,10 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 mapping=codeonly(sector.get("sector")),source=codeonly(sector.get("source")),
                 exit=pulse(d.get("exit_admission")),frozen_exit=pulse(v.get("exit_admission")),
                 signal=pulse(d.get("signal_exit_admission")))
-            if ident in (148584,148611):
+            if val["key"][1] in ("ACCIONES","CEDEARS","ETFS"):
                 from bl_candle_engine import fingerprint,stamp as utc
-                assert val["eq"] and val["key"]==["MELI","CEDEARS","BYMA","ARS","A-24HS"]
-                assert row["decision_key"].startswith("SCALPING:MELI:CEDEARS:BYMA:ARS:A-24HS:")
-                assert q["observed_at"]==row["decided_at"] and v["execution_style"]=="SCALPING_PAPER"
+                assert val["eq"] and q["observed_at"]==row["decided_at"]
+                if row["decision_key"].startswith("SCALPING:"):assert v["execution_style"]=="SCALPING_PAPER"
                 def nums(x,fields):
                     return {k:str(x[k]) for k in fields.split() if re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,32})?(?:E[+-]?[0-9]{1,2})?",str(x.get(k)))}
                 key=fingerprint(dict(zip("symbol family market currency settlement".split(),val["key"])))
@@ -1365,8 +1371,23 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 e=v.get("economics") or {}
                 sha=(e.get("cost_contract") or {}).get("policy_sha256")
                 if re.fullmatch("[a-f0-9]{64}",str(sha)):lot.update(cost=sha,**nums(e,"full_leg_rate"))
+                lot.update(observed=stamp(q["observed_at"]),kind=code(q.get("last_kind")),
+                    book_limit=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120")),trade_limit=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900")),
+                    **nums(q,"last"),**nums(v,"quantity entry_cost_model entry_price score stop_loss_price take_profit_price"))
+                if g["final_result"]=="OPENED_SIMULATED":
+                    from be_paper_engine import PaperStore
+                    pid=snap["decision"]["paper_id"]
+                    pin=v["financial_admission_snapshot_sha256"]
+                    atomic=PaperStore.financial_admission_snapshot(db,v["financial_admission_snapshot_key"],pin,paper_id=pid)
+                    ref=hashlib.sha256(pid.encode()).hexdigest()[:24]
+                    bought,=[z for z in report["decisions_today"]["fills"] if z["ref"]==ref and z["side"]=="BUY_SIMULATED"]
+                    lot.update(fill=bought["id"],ref=ref,atomic=pin,admitted=stamp(atomic["admission_at"]),
+                        recorded=stamp(atomic["entry_fill_recorded_at"]),committed=stamp(snap["runtime"].get("entry_fill_committed_at")),
+                        same_clock=bought["at"]==stamp(atomic["admission_at"])==val["exit"]["evaluated_at"],
+                        same_quote=all(atomic["quote_used"].get(k)==q.get(k) for k in
+                           "symbol asset_class settlement currency market observed_at book_at trade_at last_kind bid ask last bid_size ask_size".split()))
                 val["lot"]=lot
-            if val.get("reason","")=="EXIT_READER_UNAVAILABLE" or ident in (148174,148349):
+            if val.get("reason","")=="EXIT_READER_UNAVAILABLE" or "lot" in val or ident in (148174,148349):
                 fr=db.execute("SELECT prepared_before_commit_at FROM paper_causal_decision_freezes WHERE decision_key=?",(row['decision_key'],)).fetchone()
                 lv=d.get("performance_lineage") or {}
                 val["clock"]=dict(before_commit=stamp(fr[0]) if fr else None,scalping=row["decision_key"].startswith("SCALPING:"),
