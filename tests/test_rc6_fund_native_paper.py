@@ -1431,3 +1431,115 @@ def test_treasury_trim_only_once_when_other_units_are_already_leaving(native, mo
     assert sorted(item["state"] for item in tick()["instrument_results"]) == ["REDEEM_REQUESTED","SETTLED"]
     assert broker._cash(clock[0], "ARS") == 998000
     assert portfolio_capacity(active, "ARS", clock[0], candidate_risk=Decimal("1000")).open_stop_risk == 2000
+
+
+@pytest.fixture
+def treasury_holding(native, monkeypatch):
+    """A classic T+0 holding with a dated settlement and unspent liability."""
+    store, broker, clock, reference, publish, tick, _ = native
+    _treasury_policy(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_OPERATION_MODE", "PRODUCTION_PAPER")
+    symbol = "PRCPPEB"
+    key = runtime.PREFIX + OPEN[:10] + ":" + symbol
+    reference.unlink()
+
+    def nav(day, value):
+        return publish(day, value, symbol=symbol, description=frozen_native_assets()[symbol]["description"])
+
+    nav("2026-12-04", frozen_histories()[symbol]["2026-12-04"]["nav"])
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T10:00:00-03:00"
+    nav("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["code"] == "FCI_TREASURY_KEEP_LIQUID"
+    return store, broker, clock, reference, nav, tick, key
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_rebuilt_reference_cannot_reprice_a_previously_booked_nav(treasury_holding, marked):
+    store, broker, clock, reference, nav, tick, key = treasury_holding
+    day, price = "2026-12-09", "10"
+    if marked:
+        clock[0] = "2026-12-11T10:00:00-03:00"
+        day, price = "2026-12-10", "10.2"
+        nav(day, price)
+        assert tick()["state"] == "NAV_MARKED"
+    before = states(store, key)
+    clock[0] = clock[0].replace("10:00:00", "11:31:00")
+    # A cold reconstruction cannot see the earlier observation in its own
+    # cache. Its otherwise valid lower quote would signal a false impairment.
+    reference.unlink()
+    nav(day, "9.90")
+    assert tick()["code"] == runtime.SAME_DAY_NAV_CONFLICT
+    assert states(store, key) == before
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+    with store.connect() as db:
+        replay = runtime.validate_native_lifecycle(db, key, clock[0])
+        assert Decimal(replay["mark"]["nav"]) == Decimal(price)
+    # A different capture time and equivalent decimal are not a revision.
+    reference.unlink()
+    nav(day, str(Decimal(price).quantize(Decimal("0.0001"))))
+    assert tick()["code"] == "FCI_TREASURY_KEEP_LIQUID"
+    assert states(store, key) == before
+
+
+def test_rebuilt_reference_cannot_regress_over_a_newer_nonsettlement_close(treasury_holding):
+    store, broker, clock, reference, nav, tick, key = treasury_holding
+    clock[0] = "2026-12-14T10:00:00-03:00"
+    nav("2026-12-13", "10.20")
+    assert tick()["state"] == "NAV_MARKED"
+    before = states(store, key)
+    # Both dates clear Monday's Friday floor. A cache containing only the
+    # Friday bar must not supersede Sunday's already-validated close.
+    clock[0] = "2026-12-14T11:31:00-03:00"
+    reference.unlink()
+    nav("2026-12-11", "9.90")
+    assert tick()["code"] == "FCI_TREASURY_REVIEW_NAV_REQUIRED"
+    assert states(store, key) == before
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+
+
+@pytest.mark.parametrize("trigger", ["cash", "budget", "exact_buffer"])
+def test_missing_optional_nav_does_not_hide_independent_redemption_needs(treasury_holding, monkeypatch, trigger):
+    store, broker, clock, _, nav, tick, key = treasury_holding
+    clock[0] = "2026-12-11T11:00:00-03:00"
+    cash = broker._cash(clock[0], "ARS")
+    if trigger == "budget":
+        # An independent, tighter allocation can be known even when a
+        # delayed valuation prevents daily P&L or a new subscription.
+        monkeypatch.setenv("PAPER_FCI_MAX_BUDGET_SHARE", "0.04")
+        row = broker_from_environment(store).daily_risk.evaluate(clock[0])["ARS"]
+        assert row["state"] == "STALE_MARKS" and Decimal(row["baseline_equity"]) == 1000000
+    else:
+        # A legacy obligation without a posted cash event stays reserved by
+        # obligation_snapshot_from_ledger. Exercise the one-cent boundary.
+        reserve = cash - Decimal("1000") + (Decimal(".01") if trigger == "cash" else 0)
+        with store.connect() as db:
+            db.execute("""INSERT INTO paper_family_lifecycle
+                VALUES ('legacy-reserve','FCI','OTHER','ARS','SETTLED',?,?,'{}')""",
+                       (clock[0], str(-reserve)))
+    result = tick()
+    if trigger == "exact_buffer":
+        assert result["code"] == "FCI_TREASURY_REVIEW_NAV_REQUIRED"
+        assert states(store, key)[-1] == "SETTLED"
+        return
+    assert result["code"] == "FCI_TREASURY_EXIT_BUDGET"
+    assert states(store, key)[-1] == "REDEEM_REQUESTED"
+    with store.connect() as db:
+        event = db.execute("SELECT metadata_json FROM paper_family_lifecycle WHERE lifecycle_id=?", (key,)).fetchone()
+        review = json.loads(event[0])["review"]
+        assert review["dated_net"] is None and review["nav_date"] is None
+        if trigger == "cash":
+            assert Decimal(review["required_cash"]) - Decimal(review["free_cash"]) == Decimal(".01")
+        else:
+            assert Decimal(review["eligible_principal"]) > Decimal(review["ceiling"])
+    # No release from a request, an earlier close, or the passage of time.
+    nav("2026-12-10", "10.2")
+    assert tick("2026-12-11T19:21:00-03:00")["code"] == runtime.REDEMPTION_WAITING_NAV
+    funds = lifecycle.fund_risk_snapshot(store, "ARS", clock[0])
+    assert funds["realized"] - funds["cash_effect"] == 1000
+    assert broker._cash(clock[0], "ARS") == cash
+    nav("2026-12-11", "10.10")
+    assert tick()["state"] == "REDEEMED"
+    assert states(store, key).count("REDEEM_REQUESTED") == states(store, key).count("REDEEMED") == 1
+    assert broker._cash(clock[0], "ARS") == cash + Decimal("1010.00")

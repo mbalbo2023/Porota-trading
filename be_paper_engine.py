@@ -54,6 +54,9 @@ def _family_operable(family: str) -> bool:
 
 SOURCE = "PRODUCTION_PAPER"
 VISOR_SPACING_POLICY = "A3_VISOR_MINIMUM_EVENT_SPACING_V1"
+VISOR_HISTORY_POLICY = "A3_VISOR_BOUNDED_TRADE_WINDOW_V1"
+VISOR_SNAPSHOT_LIMIT = 1024
+VISOR_TRADE_LIMIT = 512
 FCI_PAPER_TICK_DETAIL_LIMIT = 32768
 STRATEGY_VERSION = f"paper-momentum-v{VERSION}"
 # Snapshot contemporáneo de evidencia por decisión. No es un replay, no consulta
@@ -789,6 +792,37 @@ class PaperStore:
         identity, book_at, book = spot_liquidity.book(persisted)
         return {"snapshot_id": row["id"], "book_sha256": fingerprint((identity, book_at, book))}
 
+    @staticmethod
+    def _visor_trade_rows(db, q, identity, start, end, contract):
+        """One bounded index walk, newest first, within this A3 subscription."""
+        from rc6_ppi_future_contract_policy import A3_TZ, PAPER_OPEN
+        try:
+            subscribed = aware_datetime(q.a3_book_evidence["subscribed_at"])
+        except (ValueError, TypeError, KeyError):
+            return ()
+        opening = datetime.combine(end.astimezone(A3_TZ).date(), PAPER_OPEN, A3_TZ)
+        start = max(start, opening, subscribed)
+        if start > end:
+            return ()
+        # The Visor writer serializes aware ISO clocks. Match the expression
+        # index's full ordering before limiting raw rows, including revisions.
+        rows = db.execute("""SELECT id,source,observed_at,last,last_kind,trade_at,
+                metadata_source,book_at,opening_block_reason,contract_json=? AS contract_match,
+                julianday(trade_at) AS jd,rc6_instant_us(trade_at) AS source_us
+            FROM market_snapshots INDEXED BY idx_snapshot_trade_window
+            WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
+                AND trade_at IS NOT NULL
+                AND julianday(trade_at) BETWEEN julianday(?) AND julianday(?)
+            ORDER BY julianday(trade_at) DESC,julianday(substr(trade_at,1,10)) DESC,id DESC
+            LIMIT ?""", (contract, *identity, start.isoformat(), end.isoformat(), VISOR_SNAPSHOT_LIMIT + 1)).fetchall()
+        # Exclude the entire oldest rounded bucket if the cap split it.
+        # Exact microseconds and receipt clocks decide inclusion and ties.
+        partial = rows[-1]["jd"] if len(rows) > VISOR_SNAPSHOT_LIMIT else None
+        first, last = utc_microseconds(start), utc_microseconds(end)
+        visible = (r for r in rows if r["jd"] != partial and first <= r["source_us"] <= last
+                   and utc_microseconds(r["observed_at"]) <= last)
+        return sorted(visible, key=lambda r: (r["source_us"], r["id"]), reverse=True)
+
     def signal_prices(self, q, as_of, limit=20, window_minutes=30):
         """Distinct source events known at cutoff, from the exact five-part key."""
         from rc6_signal_contracts import instant_us
@@ -821,20 +855,23 @@ class PaperStore:
         if not (iol or visor):
             conditions += " AND last_kind='TRADE'"
         with self.connect() as c:
-            rows = c.execute(f"""SELECT *, rc6_instant_us(trade_at) AS source_us FROM (
-                SELECT * {conditions} AND julianday(trade_at) BETWEEN julianday(?) AND julianday(?)
-                UNION ALL
-                SELECT * {conditions} AND julianday(trade_at) IS NULL
-                    AND julianday(substr(trade_at,1,10)) BETWEEN julianday(?) AND julianday(?)
-                UNION ALL
-                SELECT * {conditions} AND julianday(trade_at) IS NULL AND julianday(substr(trade_at,1,10)) IS NULL
-              ) WHERE source_us BETWEEN ? AND ? AND rc6_instant_us(observed_at)<=?
-              ORDER BY source_us DESC,id DESC""",
-              (*identity, (start - timedelta(seconds=1)).isoformat(),
-               (end + timedelta(seconds=1)).isoformat(),
-               *identity, (start.date() - timedelta(days=1)).isoformat(),
-               (end.date() + timedelta(days=1)).isoformat(),
-               *identity, instant_us(start), instant_us(end), instant_us(end)))
+            if visor:
+                rows = self._visor_trade_rows(c, q, identity, start, end, visor_contract)
+            else:
+                rows = c.execute(f"""SELECT *, rc6_instant_us(trade_at) AS source_us FROM (
+                    SELECT * {conditions} AND julianday(trade_at) BETWEEN julianday(?) AND julianday(?)
+                    UNION ALL
+                    SELECT * {conditions} AND julianday(trade_at) IS NULL
+                        AND julianday(substr(trade_at,1,10)) BETWEEN julianday(?) AND julianday(?)
+                    UNION ALL
+                    SELECT * {conditions} AND julianday(trade_at) IS NULL AND julianday(substr(trade_at,1,10)) IS NULL
+                  ) WHERE source_us BETWEEN ? AND ? AND rc6_instant_us(observed_at)<=?
+                  ORDER BY source_us DESC,id DESC""",
+                  (*identity, (start - timedelta(seconds=1)).isoformat(),
+                   (end + timedelta(seconds=1)).isoformat(),
+                   *identity, (start.date() - timedelta(days=1)).isoformat(),
+                   (end.date() + timedelta(days=1)).isoformat(),
+                   *identity, instant_us(start), instant_us(end), instant_us(end)))
             seen, prices, observations = set(), [], []
             for row in rows:
                 if len(prices) >= limit:
@@ -878,7 +915,7 @@ class PaperStore:
                 }
                 if visor:
                     observation["visor_snapshot_matches"] = bool(
-                        visor_contract and row["contract_json"] == visor_contract
+                        visor_contract and row["contract_match"]
                         and row["book_at"] == row["observed_at"] and not row["opening_block_reason"])
                 if iol:
                     observation["iol_trade_evidence"] = {field: evidence[field] for field in (
@@ -1226,13 +1263,17 @@ class PaperBroker:
         evidence = {} if exit_evidence is None else exit_evidence
         at, exit_error = admission_at_snapshot(
             self.store, lambda: self.execution_time(q), connection=connection, evidence=evidence)
-        error = self._market_admission_error(q, at, exit_error, connection)
+        stale = {}
+        error = self._market_admission_error(q, at, exit_error, connection, stale_evidence=stale)
+        if stale and error == "DAILY_RISK_STALE_MARKS":
+            target = features if features is not None else evidence
+            target["daily_risk_block"] = dict(stale, stage="ADMISSION", locked=connection is not None)
         if features is not None and error == exit_error:
             features["exit_admission"] = {**evidence, "reason": exit_error or "READY",
                                           "locked": connection is not None}
         return at, error
 
-    def _market_admission_error(self, q, at, exit_error, connection):
+    def _market_admission_error(self, q, at, exit_error, connection, *, stale_evidence=None):
         error = q.time_error(at, require_trade=True,
                              max_age_seconds=self.quote_max_age_seconds,
                              max_trade_age_seconds=self.trade_max_age_seconds)
@@ -1260,7 +1301,8 @@ class PaperBroker:
                 currency, _ = q.monetary_identity()
             except ValueError:
                 return 'DAILY_RISK_UNKNOWN_CURRENCY'
-            return self.daily_risk.admission_error(currency,at,connection=connection,quotes={q.symbol:q})
+            return self.daily_risk.admission_error(currency, at, connection=connection,
+                                                   quotes={q.symbol:q}, stale_evidence=stale_evidence)
         return ""
 
     def _cost(self, price, qty, asset_class="ACCIONES", *, currency=None):
@@ -1689,6 +1731,15 @@ class PaperBroker:
                 if identity != key or not source <= received <= known <= cutoff:
                     raise ValueError('identity/clock')
                 times.append(source)
+            # A retraction must not turn the preceding trade into the terminal
+            # event, even when that shorter vector already passes spacing.
+            if q.asset_class == "FUTUROS" and q.metadata_source == "A3_VISOR_SEQUENCED":
+                terminal = observations[-1]
+                if (terminal["metadata_source"] != q.metadata_source or terminal["source"] != SOURCE
+                        or terminal["visor_snapshot_matches"] is not True or q.last_kind != "TRADE"
+                        or times[-1] != aware_datetime(q.trade_at) or values[-1] != q.last
+                        or aware_datetime(terminal["received_at"]) != aware_datetime(q.observed_at)):
+                    raise ValueError("A3 terminal trade")
             gaps = [(b-a).total_seconds() for a,b in zip(times,times[1:])]
             if any(g<=0 for g in gaps):
                 raise ValueError('unordered events')
@@ -2822,7 +2873,7 @@ class PaperBroker:
 
     def _future_locked_admission(self, q, at, candidate_notional, emergency_cap,
                                  candidate_risk,
-                                 *, connection):
+                                 *, connection, features=None):
         error = self._future_market_source_error(q, at)
         if error:
             return error
@@ -2839,8 +2890,11 @@ class PaperBroker:
         if error:
             return error
         if self.daily_risk:
+            stale = {}
             error = self.daily_risk.admission_error(
-                q.currency, at, connection=connection, quotes={q.symbol: q})
+                q.currency, at, connection=connection, quotes={q.symbol: q}, stale_evidence=stale)
+            if stale and features is not None and error == "DAILY_RISK_STALE_MARKS":
+                features["daily_risk_block"] = dict(stale, stage="FUTURES_ADMISSION", locked=True)
             if error:
                 return error
         from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity, ConcurrentRiskGateError
@@ -2850,6 +2904,7 @@ class PaperBroker:
             if not capacity.admitted:
                 return capacity.reason
         except ConcurrentRiskGateError as exc:
+            exc.record_block(features, "FUTURES_LOCKED")
             return str(exc)
         from rc6_paper_family_lifecycle import future_positions
         future_open = future_positions(
@@ -2994,6 +3049,7 @@ class PaperBroker:
         try:
             shared_capacity = portfolio_capacity(self, currency, at, quotes={q.symbol: q})
         except ConcurrentRiskGateError as exc:
+            exc.record_block(features, "FUTURES_CAPACITY")
             return False, str(exc), None
         risk_budget = min(capital * self.risk_pct, shared_capacity.remaining_before_candidate)
         by_risk = (risk_budget / stop_loss_one).to_integral_value(ROUND_DOWN) * step
@@ -3070,7 +3126,7 @@ class PaperBroker:
             fresh_at = self.execution_time(q)
             error = self._future_locked_admission(
                 q, fresh_at, notional, emergency_cap,
-                stop_loss_one * qty / step, connection=connection)
+                stop_loss_one * qty / step, connection=connection, features=features)
             if not error:
                 mark_lineage(features, "intent", self)
             return error
@@ -3358,7 +3414,9 @@ class PaperBroker:
         configuration["configuration_fingerprint"] = digest({
             "engine_configuration": configuration["configuration_fingerprint"],
             "strategy_version": "futures-dlr-paper-v1",
-            **({"event_selection": VISOR_SPACING_POLICY} if q.metadata_source == "A3_VISOR_SEQUENCED" else {}),
+            **({"event_selection": VISOR_SPACING_POLICY, "history": VISOR_HISTORY_POLICY,
+                "max_snapshots": VISOR_SNAPSHOT_LIMIT, "max_events": VISOR_TRADE_LIMIT}
+               if q.metadata_source == "A3_VISOR_SEQUENCED" else {}),
             "future_fee_rate": str(au_fee_schedule.costo_por_tramo("FUTUROS")),
             "future_policy": "EXACT_DLR_2026_CONSERVATIVE_NOTIONAL_RATE_1"})
         configuration["configuration_scope"] = "RESOLVED_FUTURES_DLR_PAPER_ENGINE+FEE+EXACT_POLICY"
@@ -3407,9 +3465,22 @@ class PaperBroker:
         return self._future_score(q, at, exit_evidence, features)
 
     def _future_score(self, q, at, exit_evidence, features):
-        values = self.store.signal_prices(q, at, limit=max(20, self.signal_min_samples),
-                                          window_minutes=self.signal_window_minutes)
+        # Preserve a usable native vector byte for byte. A dense market can
+        # exhaust twenty observations before spanning the required 420 s.
+        visor = q.metadata_source == "A3_VISOR_SEQUENCED"
+        size = max(20, self.signal_min_samples)
+        history = self.store.signal_prices(q, at, limit=VISOR_TRADE_LIMIT if visor else size,
+                                           window_minutes=self.signal_window_minutes)
+        deeper = visor and len(history) > size
+        values = NativeSignalPrices(history[-size:], history.observations[-size:]) if deeper else history
         values, temporal = self._signal_prices_for_scoring(values, q, at)
+        if deeper and temporal["reason_code"] in {"SIGNAL_EVENT_INTERVAL_TOO_SHORT", "SIGNAL_EVENT_SPAN_INSUFFICIENT"}:
+            candidate, checked = self._signal_prices_for_scoring(history, q, at)
+            extended = checked["temporal_ready"] and candidate.vector_selection == VISOR_SPACING_POLICY
+            if extended:
+                values, temporal = candidate, checked
+            features["visor_history"] = {"policy": VISOR_HISTORY_POLICY, "events": len(history),
+                                         "extended": extended}
         features["samples"] = len(values)
         features["entry_signal_inputs"] = self._entry_signal_inputs(values, q, at)
         if len(values) < self.signal_min_samples:
@@ -3606,6 +3677,7 @@ class PaperBroker:
             concurrent_before = portfolio_capacity(
                 self, currency, at, quotes={q.symbol:q})
         except ConcurrentRiskGateError as exc:
+            exc.record_block(features, "BEFORE_SIZE")
             return False, str(exc), None
         per_trade_risk_budget = capital * self.risk_pct
         concurrent_risk_budget = min(
@@ -3812,6 +3884,7 @@ class PaperBroker:
                 self, currency, at, candidate_risk=candidate_risk_value,
                 quotes={q.symbol:q})
         except ConcurrentRiskGateError as exc:
+            exc.record_block(features, "PREVIEW")
             return False, str(exc), None
         if not concurrent_preview.admitted:
             self.store.event("REJECTED_PAPER", f"{q.symbol}: {concurrent_preview.reason}")
@@ -3921,6 +3994,7 @@ class PaperBroker:
                     self, currency, at, candidate_risk=candidate_risk_value,
                     connection=c, quotes={q.symbol:q})
             except ConcurrentRiskGateError as exc:
+                exc.record_block(features, "LOCKED")
                 return False, str(exc), None
             if not concurrent_locked.admitted:
                 return False, concurrent_locked.reason, None

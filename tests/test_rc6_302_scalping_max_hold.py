@@ -314,16 +314,21 @@ def test_etf_carry_admission_never_spends_an_uncertain_intraday_rebate(tmp_path,
     assert D(slow["stop_exit_cost"]) > D(fast["stop_exit_cost"])
 
 
-@pytest.mark.parametrize("opening,decision", [("102", "CARRY"), ("98", "EXIT")])
-def test_identical_eod_loss_can_carry_only_with_supporting_gap_and_risk(broker, opening, decision):
+def _closing_loss(broker, opening, *, opened=AT.replace(hour=12, minute=0)):
     due = AT.replace(minute=50)
     for i in (2, 1):
         add(broker, due - timedelta(days=i), "100")
         add(broker, due.replace(hour=10, minute=30) - timedelta(days=i-1), opening)
-    assert broker._open(quote(at=AT.replace(hour=12, minute=0).isoformat()), D(".85"), {})[0]
+    assert broker._open(quote(at=opened.isoformat()), D(".85"), {})[0]
     p = broker.store.open_positions()[0]
     for i in reversed(range(8)):
         q = add(broker, due - timedelta(minutes=i), D("101.00") - D(".37")*i)
+    return p, q
+
+
+@pytest.mark.parametrize("opening,decision", [("102", "CARRY"), ("98", "EXIT")])
+def test_identical_eod_loss_can_carry_only_with_supporting_gap_and_risk(broker, opening, decision):
+    p, q = _closing_loss(broker, opening)
     result = run(broker, p, q)
     with broker.store.connect() as db:
         receipt = json.loads(db.execute("SELECT receipt_json FROM paper_spot_carry").fetchone()[0])
@@ -352,9 +357,49 @@ def test_absent_depth_still_latches_intent_if_the_bid_rebounds(broker):
         assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_MAX_HOLD_REVIEW'").fetchone()
 
 
-def test_uncaught_intervening_cross_disallows_continuation_even_when_not_selected(broker):
+@pytest.mark.parametrize("size", ["0", "1", "10000"])
+@pytest.mark.parametrize("price", ["95", "106"], ids=["stop", "target"])
+@pytest.mark.parametrize("overnight", [False, True], ids=["maxhold", "carry"])
+def test_uncaught_intervening_cross_disallows_continuation_even_when_not_selected(broker, size, price, overnight):
+    p, q = _closing_loss(broker, "102") if overnight else path(broker)
+    crossed = add(broker, datetime.fromisoformat(q.book_at) - timedelta(seconds=30), price, bid_size=D(size))
+    assert not D(p["stop_price"]) < crossed.bid < D(p["target_price"])
+    broker.store.add_quote(q)
+    result = run(broker, p, q)
+    assert result.cause == ("EOD_PAPER" if overnight else "MAX_HOLD_PAPER")
+    if overnight:
+        with broker.store.connect() as db:
+            proof = json.loads(db.execute("SELECT receipt_json FROM paper_spot_carry").fetchone()[0])
+        assert proof["decision"] == "EXIT" and proof["reason"] == "CARRY_PRIOR_THRESHOLD_CROSS"
+    else:
+        proof = assessment(broker, "ORIGINAL")["max_hold_review"]
+        assert proof["reason"] == "INTRADAY_PRIOR_THRESHOLD_CROSS"
+    crossing = proof["prior_threshold_cross"]
+    assert D(crossing["bid"]) == crossed.bid and D(crossing["bid_size"]) == D(size)
+    assert crossing["trigger"] == ("STOP_PAPER" if price == "95" else "TAKE_PROFIT_PAPER")
+    # Only the subsequent executable book can produce the simulated sale.
+    with broker.store.connect() as db:
+        sold, = db.execute("SELECT filled_at FROM paper_fills WHERE side='SELL_SIMULATED'").fetchall()
+        assert sold[0] == q.observed_at and sold[0] != crossed.observed_at
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_revised_signal_sample_cannot_erase_a_valid_observed_stop(broker):
     p, q = path(broker)
-    add(broker, AT - timedelta(seconds=30), "95")
+    earlier = AT - timedelta(seconds=30)
+    add(broker, earlier, "95", bid_size=D(0))
+    add(broker, earlier, "101")
     broker.store.add_quote(q)
     assert run(broker, p, q).cause == "MAX_HOLD_PAPER"
-    assert assessment(broker, "ORIGINAL")["max_hold_review"]["reason"] == "INTRADAY_PRIOR_THRESHOLD_CROSS"
+    crossing = assessment(broker, "ORIGINAL")["max_hold_review"]["prior_threshold_cross"]
+    assert crossing["trigger"] == "STOP_PAPER" and D(crossing["bid_size"]) == 0
+
+
+def test_pre_entry_bid_cannot_revoke_an_eligible_overnight_review(broker):
+    opened = AT.replace(minute=20)
+    p, q = _closing_loss(broker, "102", opened=opened)
+    add(broker, opened - timedelta(seconds=1), "95", bid_size=D(0))
+    broker.store.add_quote(q)
+    assert run(broker, p, q).state == "OPEN"
+    with broker.store.connect() as db:
+        assert db.execute("SELECT decision FROM paper_spot_carry").fetchone()[0] == "CARRY"

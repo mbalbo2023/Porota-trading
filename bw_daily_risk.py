@@ -8,11 +8,52 @@ from datetime import datetime, time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value
+from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, utc_microseconds
 from bt_caucion_paper import money
 
 TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 ZERO = Decimal('0')
+_MARK_FIELDS = ('symbol', 'asset_class', 'settlement', 'currency', 'market')
+_MAX_ISSUES = 8
+_MAX_NEWER_RECEIPTS = 64
+
+
+def _mark_issue(origin, reason, position=None, quote=None):
+    def clock(field):
+        value = getattr(quote, field, None)
+        try:
+            return aware_datetime(value).isoformat() if value else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    return {'origin': origin, 'reason': reason,
+            'symbol': str(position['symbol'])[:40] if position else None,
+            'observed_at': clock('observed_at'), 'book_at': clock('book_at')}
+
+
+def _stale_evidence(currency, input_at, evaluated_at, issues):
+    return {'currency': currency, 'input_at': input_at, 'evaluated_at': evaluated_at,
+            'reused': evaluated_at != input_at, 'issues': issues[:_MAX_ISSUES],
+            'truncated': len(issues) > _MAX_ISSUES}
+
+
+def _supplied_quote(quotes, identity):
+    # Legacy callers key by ticker. An identifiable *other* variant is not
+    # evidence about this lot. An ambiguous or invalid override fails closed.
+    for key in (identity, identity[:3], identity[0]):
+        if key not in quotes:
+            continue
+        q = quotes[key]
+        if key != identity and q is not None:
+            try:
+                other = (q.symbol, q.asset_class, q.settlement, *q.monetary_identity())
+            except (AttributeError, TypeError, ValueError):
+                return True, q
+            if (other != identity and other[0] == identity[0]
+                    and all(value and value != 'UNKNOWN' for value in other)):
+                continue
+        return True, q
+    return False, None
 
 
 def loss_limit_crossed(daily_pnl, realized_today, budget):
@@ -79,13 +120,75 @@ class DailyRisk:
         budget = decimal_value(baseline,'base diaria',positive=True)*self.soft_limit_pct/100
         return decimal_value(daily,'PnL diario') <= -budget
 
-    def evaluate(self, at, *, connection=None, quotes=None):
+    def _mark_error(self, p, identity, q, at):
+        if q is None:
+            return 'QUOTE_MISSING'
+        try:
+            if (q.symbol, q.asset_class, q.settlement, *q.monetary_identity()) != identity:
+                return 'QUOTE_IDENTITY_MISMATCH'
+            error = q.time_error(at, max_age_seconds=self.broker.quote_max_age_seconds)
+            if error:
+                return error
+        except (AttributeError, ValueError, TypeError, ArithmeticError):
+            return 'QUOTE_INVALID'
+        try:
+            if not decimal_value(q.bid, 'bid', positive=True) <= decimal_value(q.ask, 'ask', positive=True):
+                return 'BID_ASK_INVALID'
+        except (AttributeError, ValueError, TypeError, ArithmeticError):
+            return 'BID_ASK_INVALID'
+        if q.metadata_source == 'IOL_REST' and p['asset_class'] in {'BONOS', 'LETRAS', 'OBLIGACIONES'}:
+            from rc6_fixed_income_iol_evidence import iol_reviewed_position_book
+            try:
+                iol_reviewed_position_book(self.store, p, q, at)
+            except (KeyError, OSError, ValueError, TypeError, ArithmeticError):
+                return 'FI_IOL_BOOK_UNVERIFIED'
+        return ''
+
+    def _daily_mark(self, c, p, at, quotes, *, locked_live):
+        identity = tuple(p.get(field) for field in _MARK_FIELDS)
+        if any(not value or value == 'UNKNOWN' for value in identity):
+            return None, 'POSITION_IDENTITY_INCOMPLETE'
+        supplied, q = _supplied_quote(quotes, identity)
+        if supplied:
+            error = self._mark_error(p, identity, q, at)
+            if error:
+                return q, error
+        cutoff = utc_microseconds(at)
+        # Receipt order (id) is authoritative, including a withdrawn book.
+        # Use the caller's snapshot and skip only receipts after the cutoff,
+        # never a malformed receipt, stale book or missing bid at that cutoff.
+        rows = c.execute("""SELECT * FROM market_snapshots WHERE symbol=? AND asset_class=?
+            AND settlement=? AND currency=? AND market=? ORDER BY id DESC LIMIT ?""",
+            (*identity, _MAX_NEWER_RECEIPTS + 1))
+        for index, row in enumerate(rows):
+            try:
+                received = utc_microseconds(row['observed_at'])
+                if received > cutoff:
+                    if locked_live:
+                        # A transaction admitting a live PAPER fill must retry
+                        # with a fresh clock instead of reviving a prior bid.
+                        return None, 'RECEIPT_AFTER_LOCKED_CUTOFF'
+                    if index == _MAX_NEWER_RECEIPTS:
+                        return None, 'MARK_LOOKBACK_LIMIT'
+                    continue
+                # Under the live lock a scanner quote cannot displace the
+                # latest persisted response, even if receipt clocks invert.
+                if supplied and not locked_live and received < utc_microseconds(q.observed_at):
+                    return q, ''
+                stored = self.store.quote_from_snapshot(row)
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                return None, 'SNAPSHOT_INVALID'
+            return stored, self._mark_error(p, identity, stored, at)
+        return (q, '') if supplied else (None, 'QUOTE_MISSING')
+
+    def evaluate(self, at, *, connection=None, quotes=None, projection_only=False):
         at = aware_datetime(at)
         if connection is None:
             with self.store.connect() as c:
                 c.execute('BEGIN IMMEDIATE')
-                return self.evaluate(at,connection=c,quotes=quotes)
+                return self.evaluate(at, connection=c, quotes=quotes, projection_only=True)
         c = connection
+        locked_live = not projection_only and getattr(self.broker, 'clock_fn', None) is not None
         day = at.astimezone(TZ).date().isoformat()
         start = datetime.combine(at.astimezone(TZ).date(),time.min,TZ)
         results = {}
@@ -123,12 +226,18 @@ class DailyRisk:
                 # A larger/previous-day clock reversal remains fail-closed.
                 freshness_budget = max(0.0, float(self.broker.quote_max_age_seconds))
                 same_day = latest_dt.astimezone(TZ).date() == at.astimezone(TZ).date()
+                # A READY snapshot from the future cannot authorize a live
+                # admission under lock. A later withdrawal could be invisible.
                 if (same_day and rollback_seconds <= freshness_budget and previous
-                        and previous['evaluated_at'] == latest_at):
+                        and previous['evaluated_at'] == latest_at
+                        and not (locked_live and previous['state'] == 'READY')):
                     reused = dict(previous)
                     reused['input_at'] = input_at
                     reused['reused_fresher_evaluation_at'] = latest_at
                     reused['clock_skew_seconds'] = rollback_seconds
+                    if reused['state'] == 'STALE_MARKS':
+                        reused['stale_marks'] = _stale_evidence(currency, input_at, latest_at, [
+                            _mark_issue('REUSED_DAILY_RISK', 'PRIOR_STALE_MARKS')])
                     results[currency] = reused
                     continue
                 results[currency] = {
@@ -143,6 +252,7 @@ class DailyRisk:
             saved_capital = Decimal(c.execute('SELECT initial_capital FROM paper_risk_capital WHERE currency=?',
                                              (currency,)).fetchone()[0])
             baseline, equity, daily, budget = None, None, None, None
+            issues = []
             state, detail = 'READY', 'Base del ledger; valuación neta de costos y deslizamiento de salida'
             latched = previous['latched_at'] if previous else None
             try:
@@ -180,6 +290,12 @@ class DailyRisk:
                 missing_spot_reference = False
                 carry = future_before["carry"] or future_before["stale"] or fund_before["unpriced"]
                 stale = future_now["stale"] or future_now["carry"] or fund_now["stale"]
+                if future_now['stale']:
+                    issues.append(_mark_issue('FUTURES', 'MARK_STALE'))
+                if future_now['carry']:
+                    issues.append(_mark_issue('FUTURES', 'OVERNIGHT_CARRY'))
+                if fund_now['stale']:
+                    issues.append(_mark_issue('FCI', 'NAV_UNPRICED' if fund_now['unpriced'] else 'NAV_STALE'))
                 for p in rows:
                     opened = aware_datetime(p['opened_at'])
                     closed = aware_datetime(p['closed_at']) if p['closed_at'] else None
@@ -210,22 +326,9 @@ class DailyRisk:
                         else:
                             today_realized += net - prior_net
                         continue
-                    q = (quotes or {}).get(p['symbol']) or self.store.latest_quote(p)
-                    valid = False
-                    if q:
-                        try:
-                            valid = (q.monetary_identity()==(currency,p['market']) and
-                                (q.symbol,q.asset_class,q.settlement)==(p['symbol'],p['asset_class'],p['settlement']) and
-                                not q.time_error(at,max_age_seconds=self.broker.quote_max_age_seconds) and
-                                decimal_value(q.bid,'bid',positive=True) <= decimal_value(q.ask,'ask',positive=True))
-                            if (valid and q.metadata_source == "IOL_REST"
-                                    and p["asset_class"] in {"BONOS", "LETRAS", "OBLIGACIONES"}):
-                                from rc6_fixed_income_iol_evidence import iol_reviewed_position_book
-
-                                iol_reviewed_position_book(self.store, p, q, at)
-                        except (KeyError, OSError, ValueError, TypeError, ArithmeticError):
-                            valid = False
-                    if not valid:
+                    q, error = self._daily_mark(c, p, at, quotes or {}, locked_live=locked_live)
+                    if error:
+                        issues.append(_mark_issue('POSITION', error, p, q))
                         stale = True
                         continue
                     factor = self.broker._position_multiplier(p)
@@ -245,12 +348,14 @@ class DailyRisk:
                         # A payout in another denomination has no approved FX
                         # PnL basis: never convert it implicitly to buying power.
                         if fi_now.realized_pnl is None:
+                            issues.append(_mark_issue('POSITION', 'FI_PNL_UNPRICED', p, q))
                             stale = True
                             continue
                         fi_before = (valuation_at(c, p['paper_id'], start,
                                                   p['entry_price'])
                                      if opened < start else None)
                         if fi_before is not None and fi_before.realized_pnl is None:
+                            issues.append(_mark_issue('POSITION', 'FI_BASELINE_UNPRICED', p, q))
                             stale = True
                             continue
                         prior_realized = (fi_before.realized_pnl if fi_before else ZERO)
@@ -330,12 +435,16 @@ class DailyRisk:
                  state,latched,at.isoformat(),detail))
             results[currency] = dict(c.execute('SELECT * FROM paper_daily_risk WHERE day=? AND currency=?',
                                               (day,currency)).fetchone())
+            if state == 'STALE_MARKS':
+                results[currency]['stale_marks'] = _stale_evidence(currency, input_at, input_at, issues)
         return results
 
-    def admission_error(self, currency, at, *, connection=None, quotes=None):
+    def admission_error(self, currency, at, *, connection=None, quotes=None, stale_evidence=None):
         row = self.evaluate(at,connection=connection,quotes=quotes)[cash_currency(currency)]
         if row['state'] != 'READY':
             code = 'DAILY_RISK_' + row['state']
+            if row['state'] == 'STALE_MARKS' and stale_evidence is not None:
+                stale_evidence.update(row.get('stale_marks', {}))
             if row['state'] == 'CLOCK_ROLLBACK':
                 return (f"{code} input_at={row.get('input_at')} "
                         f"latest_evaluated_at={row.get('latest_evaluated_at')}")

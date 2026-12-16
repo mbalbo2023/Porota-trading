@@ -127,6 +127,9 @@ def _bid_history(db, broker, p, q, now, policy, deadline, *, review=None, receip
                       (end-buffer).strftime("%H:%M"),end.strftime("%H:%M")))
     current, opens, closes, seen = {}, {}, {}, set()
     qty = Decimal(p["quantity"])
+    veto_start = max(start, cutoff, aware_datetime(p["opened_at"]))
+    stop, target = Decimal(p["stop_price"]), Decimal(p["target_price"])
+    crossing = None
     identity = tuple(p[k] for k in ("symbol", "asset_class", "market", "currency", "settlement"))
     late_opens = set()
     for row in rows:
@@ -135,8 +138,9 @@ def _bid_history(db, broker, p, q, now, policy, deadline, *, review=None, receip
             if review and ts < cutoff:
                 continue
             observed = aware_datetime(row["observed_at"]).astimezone(TZ)
-            if ts in seen or observed > now:
+            if observed > now:
                 continue
+            newest = ts not in seen
             seen.add(ts)
             if not ts <= observed <= ts + timedelta(seconds=broker.quote_max_age_seconds):
                 continue
@@ -150,8 +154,16 @@ def _bid_history(db, broker, p, q, now, policy, deadline, *, review=None, receip
                         or any(fields[k] != Decimal(row[k]) for k in ("bid","ask","bid_size","ask_size"))):
                     continue
             bid = decimal_value(row["bid"], "bid", positive=True)
-            if (bid > decimal_value(row["ask"], "ask", positive=True) or
-                    decimal_value(row["bid_size"], "size", positive=True) * broker.participation < qty):
+            size = decimal_value(row["bid_size"], "size", nonnegative=True)
+            if bid > decimal_value(row["ask"], "ask", positive=True):
+                continue
+            # A valid price can trigger a stop or target without enough size
+            # for a fill. Check before filtering by depth or deduplicating
+            # the signal. Historical opening gaps predate this position.
+            if crossing is None and veto_start <= ts <= now and not stop < bid < target:
+                crossing = {"snapshot_id":row["id"], "book_at":ts.isoformat(), "bid":str(bid),
+                            "bid_size":str(size), "trigger":"STOP_PAPER" if bid <= stop else "TAKE_PROFIT_PAPER"}
+            if not newest or size * broker.participation < qty:
                 continue
             if max(cutoff, start) <= ts <= now:
                 current[ts] = (row["id"], bid)
@@ -185,12 +197,13 @@ def _bid_history(db, broker, p, q, now, policy, deadline, *, review=None, receip
             "latest_matches":bool(times and times[-1] == aware_datetime(q.book_at)
                                   and current[times[-1]][1] == q.bid),
         }
+    if crossing is not None:
+        if receipt is not None:
+            receipt["prior_threshold_cross"] = crossing
+        raise ValueError("INTRADAY_PRIOR_THRESHOLD_CROSS" if review else "CARRY_PRIOR_THRESHOLD_CROSS")
     if (not indices or len(indices) < 3 or times[-1] != aware_datetime(q.book_at)
             or current[times[-1]][1] != q.bid):
         raise ValueError("CARRY_BID_SIGNAL_UNVERIFIED")
-    if review and any(not Decimal(p["stop_price"]) < bid < Decimal(p["target_price"])
-                      for _, bid in current.values()):
-        raise ValueError("INTRADAY_PRIOR_THRESHOLD_CROSS")
     points = [current[times[i]] for i in indices]
     pairs, outside = [], 0
     for day, (_, close_id, close) in sorted(closes.items()):

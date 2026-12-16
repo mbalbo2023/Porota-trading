@@ -621,7 +621,7 @@ def native_advancement(store, db, lifecycle_id, at, ref, *, assessment=None):
     state = rows[-1]["to_state"]
     if entry.get("schema") != NATIVE_SCHEMA:
         raise ValueError("FCI_NATIVE_OPENING_REQUIRED")
-    validate_native_lifecycle(db, lifecycle_id, at)
+    validated = validate_native_lifecycle(db, lifecycle_id, at)
     if aware_datetime(rows[-1]["occurred_at"]) > at:
         raise ValueError("FCI_NATIVE_CLOCK_REWIND")
     proposed = []
@@ -655,10 +655,18 @@ def native_advancement(store, db, lifecycle_id, at, ref, *, assessment=None):
             # The established holding supplies the units. The next step
             # requires the exact redemption-date NAV before any cash is credited.
             latest_mark = None
-        last_mark = next(json.loads(row["detail_json"])["mark"] for row in reversed(rows)
-                         if "mark" in json.loads(row["detail_json"]))
+        last_mark = validated["mark"]
         decision = {}
         if request_due and treasury.enabled():
+            # A rebuilt cache may have lost the first observation. A review
+            # cannot reprice a date already booked or regress over a newer NAV.
+            if latest_mark is not None:
+                if latest_mark["valuation_date"] < last_mark["valuation_date"]:
+                    latest_mark = None
+                elif latest_mark["valuation_date"] == last_mark["valuation_date"]:
+                    if Decimal(latest_mark["nav"]) != Decimal(last_mark["nav"]):
+                        raise ValueError(SAME_DAY_NAV_CONFLICT)
+                    latest_mark = last_mark
             net = ((_native_value(settled, latest_mark) - Decimal(policy["redemption_fee_ars"]))
                    .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if latest_mark else None)
             review = treasury.review(store, db, entry, at, -Decimal(opening["amount"]), net, latest_mark)

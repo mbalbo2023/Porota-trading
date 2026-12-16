@@ -105,11 +105,9 @@ def review(store, db, entry, at, paid, net, mark):
         if str(exc) == UNSUITABLE:
             return result("EXIT_MANDATE", True)
         raise
-    if mark is None:
-        return result("REVIEW_NAV_REQUIRED")
     # The purpose of classic money market parking is preservation of ARS
     # principal. A completed NAV must actually impair it after rounding.
-    if net < paid:
+    if mark is not None and net < paid:
         return result("EXIT_NAV_EROSION", True)
     broker = broker_from_environment(store)
     cash = broker._cash(at, "ARS", connection=db, for_execution=True)
@@ -150,4 +148,8 @@ def review(store, db, entry, at, paid, net, mark):
         proof.update(eligible_principal=str(keep), ceiling=str(ceiling))
         if keep > ceiling:
             return result("EXIT_BUDGET", True)
+    # A delayed mark prevents judging the return, but cannot hide an
+    # independent cash or principal breach. A request releases neither.
+    if mark is None:
+        return result("REVIEW_NAV_REQUIRED")
     return result("KEEP_LIQUID")

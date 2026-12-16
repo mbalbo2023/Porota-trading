@@ -21,7 +21,11 @@ ZERO = Decimal("0")
 
 
 class ConcurrentRiskGateError(ValueError):
-    pass
+    stale_evidence = None
+
+    def record_block(self, features, stage):
+        if features is not None and self.stale_evidence:
+            features["daily_risk_block"] = dict(self.stale_evidence, stage=stage)
 
 
 def _day_start(at):
@@ -169,9 +173,9 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
         with broker.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             try:
-                return portfolio_capacity(
+                return _capacity_locked(
                     broker, currency, at, candidate_risk=candidate_risk,
-                    connection=c, quotes=quotes)
+                    connection=c, quotes=quotes, projection_only=True)
             except ConcurrentRiskGateError:
                 # DailyRisk is allowed to persist a fail-closed latch, its audit
                 # event and transactional notification before this read-side
@@ -180,16 +184,27 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
                 # the safety transition merely because the gate correctly raised.
                 c.commit()
                 raise
+    return _capacity_locked(broker, currency, at, candidate_risk=candidate_risk,
+                            connection=connection, quotes=quotes, projection_only=False)
+
+
+def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes, projection_only):
+    # A preview opens its own transaction *after* its as-of clock. It must
+    # never grant a fill. Only the caller's final write lock can do that.
     c = connection
     currency = cash_currency(currency)
     at = aware_datetime(at)
-    risk_row = broker.daily_risk.evaluate(at, connection=c, quotes=quotes)[currency]
+    risk_row = broker.daily_risk.evaluate(
+        at, connection=c, quotes=quotes, projection_only=projection_only)[currency]
     if risk_row.get("state") != "READY":
         reason = "DAILY_RISK_" + str(risk_row.get("state") or "UNKNOWN")
         if risk_row.get("state") == "CLOCK_ROLLBACK":
             reason += (f" input_at={risk_row.get('input_at')} "
                        f"latest_evaluated_at={risk_row.get('latest_evaluated_at')}")
-        raise ConcurrentRiskGateError(reason)
+        error = ConcurrentRiskGateError(reason)
+        if risk_row.get("state") == "STALE_MARKS" and risk_row.get("stale_marks"):
+            error.stale_evidence = dict(risk_row["stale_marks"], locked=not projection_only)
+        raise error
     baseline = risk_row.get("baseline_equity")
     if baseline in (None, ""):
         raise ConcurrentRiskGateError("CONCURRENT_RISK_BASELINE_UNAVAILABLE")
