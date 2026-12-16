@@ -75,6 +75,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     sched=read_object(path.parent.parent/SCHEDULER_REF)
     report["scheduler"]=[stamp(sched.get("recorded_at")),len(sched.get("timers",[])),_scheduler_evidence(sched,now,marker)]
     def observe(name, fn):
+        wall,cpu=time.monotonic(),time.process_time()
         try:
             value=fn()
             json.dumps(value,allow_nan=False)
@@ -86,6 +87,8 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                 sqlite_code=getattr(exc,"sqlite_errorname",None),
                 location=[t.lineno for t in tb if t.filename=="<read-only-probe>"][-3:],
                 reason=str(exc) if re.fullmatch(r"[A-Z_0-9]{4,96}",str(exc)) else None)
+        finally:
+            report.setdefault("cost_ms",{})[name]=[round((time.monotonic()-wall)*1000),round((time.process_time()-cpu)*1000)]
     report["check"]=[check.allowed,safe(check.reason),safe(check.source),
                      check.receipt_at.isoformat() if check.receipt_at else None,safe(check.t10_state)]
     # The same short read transaction pins the admission and all ledger checks.
@@ -369,7 +372,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         amount=pending_proceeds(None,clock,"ARS",connection=db)
         assert amount==Decimal(row[1])
         return dict(at=stamp(row[0]),receivable=str(amount),elapsed_ms=round(1000*(time.monotonic()-started),3))
-    deadline=time.monotonic()+8
+    deadline=time.monotonic()+11
     observe("settlements",settlements)
     def committed_after_roll():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -684,7 +687,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         assert len(fills)<2001
         return dict(since_1130=[dict(key=k,why=why) for k,why in sorted(post.items())],
                     holds=[dict(key=k,why=why) for k,why in sorted(hold.items())],hold_count=n,intents=intents,fills=fills)
-    deadline=time.monotonic()+5
+    deadline=time.monotonic()+8
     observe("decisions_today",decisions_today)
     def actual_ten():
         # Read the same trusted bytes as the runtime. Preserve only coordinates and codes.
