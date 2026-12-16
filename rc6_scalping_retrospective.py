@@ -6,6 +6,7 @@ neither a fill, a counterfactual price path, nor realized trading performance.
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import fcntl
+from heapq import heapify, heappush, heapreplace
 import sqlite3
 import stat
 from datetime import timezone
@@ -84,11 +85,12 @@ def _comparison(encoded, evaluated, currency):
 
 ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
-# #274, #289 and #299 used the same native projection. Only a finished census can cross
+# Previous releases used the same native projection. Only a finished census can cross
 # this publisher change, keeping the source SHA and processing hash intact.
 _COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
 _COMPLETED_PROJECTION_289 = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
 _COMPLETED_PROJECTION_299 = "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af"
+_COMPLETED_PROJECTION_302 = "722c9ea6655d495326e71590247a2e964b79a913b3e39cefacb926533a10baac"
 # At most the two chunks already earmarked for publication in the drain loop.
 MAX_PUBLICATION_RESERVE = 2 * MAX_SECONDS
 BATCH = 128
@@ -212,11 +214,12 @@ def _run(out, read, source_meta, dataset, at):
              "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
     previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
         AND source_inode=? AND algorithm=?
-        AND (processing_sha256=? OR (processing_sha256 IN (?,?,?) AND stage='DONE')) AND NOT EXISTS
+        AND (processing_sha256=? OR (processing_sha256 IN (?,?,?,?) AND stage='DONE')) AND NOT EXISTS
         (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
         ORDER BY id DESC LIMIT 1""",
         (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
-         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299)).fetchone()
+         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299,
+         _COMPLETED_PROJECTION_302)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
@@ -410,7 +413,7 @@ def _cycle(out, run, row, aggregate):
 def _candidate(out, run, row, aggregate):
     counts, issues, days = (aggregate[k] for k in ("counts", "issues", "days"))
     instant = aware_datetime(row["evaluated_at"])
-    if instant > aware_datetime(run["cutoff"]):
+    if instant > run["_candidate_cutoff"]:
         counts["future_candidate_rows_excluded"] += 1
         issues["FUTURE_ROWS_EXCLUDED"] += 1
         return
@@ -426,14 +429,12 @@ def _candidate(out, run, row, aggregate):
         return
     evaluated = _clock(instant)
     k = _key(identity, evaluated)
-    item = {"id": row["source_id"], "identity": identity, "evaluated_at": evaluated,
-            "day": day, "action": row["action"], "reason": row["reason"], "cycle_attempts": []}
     try:
-        item["cost_comparison"] = _comparison(row["payload"], evaluated, identity[3]) if row["payload"] is not None else None
+        comparison = (None if row["payload"] in (None, "{}") else
+                      _comparison(row["payload"], evaluated, identity[3]))
     except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation):
-        item["cost_comparison"] = None
+        comparison = None
         issues["COMPARISON_INVALID_OR_OVERSIZE"] += 1
-    comparison = item["cost_comparison"]
     if comparison:
         counts["comparable_candidate_rows"] += 1
         days[day]["comparable_candidate_rows"] += 1
@@ -447,8 +448,21 @@ def _candidate(out, run, row, aggregate):
     out.execute("""INSERT INTO scalping_audit_evaluations(run_id,k,day,claim_count,candidate_count)
         VALUES(?,?,?,0,1) ON CONFLICT(run_id,k) DO UPDATE SET candidate_count=candidate_count+1""",
         (run["id"], k, day))
-    out.execute("INSERT INTO scalping_audit_details VALUES(?,?,?,?,?)",
-                (run["id"], row["source_id"], evaluated, k, _encode(item)))
+    # All candidates above contribute to the census, costs and exact joins.
+    # Only materialize records that survive the same (time, id) top K used
+    # by the reader. Source ids need not be in chronological order.
+    rank = (evaluated, row["source_id"])
+    recent, pending = run["_recent"], run["_pending"]
+    if len(recent) == MAX_DETAIL:
+        if not recent or rank <= recent[0]:
+            return
+        pending.pop(heapreplace(recent, rank)[1], None)
+    else:
+        heappush(recent, rank)
+    item = {"id": row["source_id"], "identity": identity, "evaluated_at": evaluated,
+            "day": day, "action": row["action"], "reason": row["reason"], "cycle_attempts": [],
+            "cost_comparison": comparison}
+    pending[row["source_id"]] = (run["id"], row["source_id"], evaluated, k, item)
 
 
 def _trim_details(out, run):
@@ -460,6 +474,33 @@ def _trim_details(out, run):
 
 
 def _chunk(out, read, run, aggregate, deadline):
+    # Rebuild a bounded window from the previous durable checkpoint. Persist
+    # it in the same transaction as the cursor, including on a read timeout.
+    recent = [tuple(row) for row in out.execute("""SELECT evaluated_at,source_id
+        FROM scalping_audit_details WHERE run_id=? ORDER BY evaluated_at DESC,source_id DESC LIMIT ?""",
+        (run["id"], MAX_DETAIL))]
+    heapify(recent)
+    run.update(_recent=recent, _pending={}, _candidate_cutoff=aware_datetime(run["cutoff"]))
+    try:
+        return _scan_chunk(out, read, run, aggregate, deadline)
+    finally:
+        pending = run.pop("_pending")
+        run.pop("_recent")
+        run.pop("_candidate_cutoff")
+        if pending:
+            try:
+                out.executemany("INSERT INTO scalping_audit_details VALUES(?,?,?,?,?)",
+                                ((*fields, _encode(item)) for *fields, item in pending.values()))
+                _trim_details(out, run)
+            except sqlite3.OperationalError as exc:
+                # A failed write must roll back the cursor as well. Only a
+                # source read interrupted by the scan budget can be resumed.
+                if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT":
+                    raise ValueError("SCALPING_RETROSPECTIVE_DETAIL_COMMIT_FAILED") from exc
+                raise
+
+
+def _scan_chunk(out, read, run, aggregate, deadline):
     scanned = consumed = 0
     while run["stage"] in {"CYCLES", "CANDIDATES"} and scanned < MAX_ROWS and time.monotonic() < deadline:
         cycles = run["stage"] == "CYCLES"
@@ -511,7 +552,6 @@ def _chunk(out, read, run, aggregate, deadline):
             run[label + "_cursor"] = row["source_id"]
             run[label + "_scanned"] += 1
             scanned += 1
-        _trim_details(out, run)
         if run[label + "_cursor"] == run[label + "_upper"]:
             if run[label + "_scanned"] != run[label + "_expected"]:
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
