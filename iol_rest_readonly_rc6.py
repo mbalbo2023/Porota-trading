@@ -53,6 +53,21 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
+def _asset_family_label(data):
+    """Check every explicit wire label before reducing the asset to its receipt."""
+    from rc6_multisource_discovery import canonical_family
+
+    labels = [data[k] for k in ("asset_type", "type", "provider_asset_type") if k in data]
+    if (not ("asset_type" in data or "type" in data)
+            or any(not isinstance(label, str) or not label.strip() for label in labels)
+            or len({canonical_family(label) for label in labels}) != 1):
+        error = IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+        error.scanner_evidence = {"mapping": "canonical_family.v1", "source_family": "UNVERIFIED"}
+        raise error
+    # Preserve the original spelling and receipt hash for agreeing aliases.
+    return labels[0]
+
+
 def _retry_after_seconds(value, now):
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value.strip()):
         return int(value.strip())
@@ -505,7 +520,7 @@ class IOLRestReadOnly:
         if data.get("symbol") != symbol or str(data.get("market", "")).upper() != market:
             raise IOLRestError("IOL_REST_ASSET_IDENTITY_UNVERIFIED")
         trading = _object(data.get("trading_info"))
-        raw_type = str(data.get("asset_type") or data.get("type") or "")
+        raw_type = _asset_family_label(data)
         # Only the local MERV model relies on these minima as binding guards.
         # An omitted constraint and an uninterpretable one are not equivalent.
         # Keep the reason, never copy malformed provider values into receipts.

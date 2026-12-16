@@ -214,3 +214,82 @@ def test_missing_unrelated_or_future_evidence_cannot_fund_recheck_or_detailed_di
             outcomes[0]["source_evidence"] = evidence  # untrusted persisted row
             counts = _vetoes({"outcomes": json.loads(json.dumps(outcomes))})
             assert counts["ETFS"] == {(HOLD, None): 1}
+
+
+SPYD = ("SPYD", "CEDEARS", "BYMA", "USD_MEP", "A-24HS")
+AL30 = ("AL30", "BONOS", "BYMA", "ARS", "A-24HS")
+ON = ("YMCJO", "OBLIGACIONES", "BYMA", "ARS", "A-24HS")
+FAMILY_HOLD = "IOL_ASSET_FAMILY_UNVERIFIED"
+
+
+def wire_asset(identity, **labels):
+    asset = dict(symbol=identity[0], market="BCBA", currency="ARS", units_per_lot=1, **labels)
+    if identity == SPYD:
+        asset.update(currency="USD", related_symbols={"ars": "SPY", "dollar": "SPYD", "cable": "SPYC"})
+    if identity in (AL30, ON):
+        asset["units_per_lot"] = 100
+    return asset
+
+
+@pytest.mark.parametrize("identity,primary,alias", [
+    (T0, "FONDOS COTIZ.", "ETFS"), (T1, "ETF", "Fondos Cotiz."),
+    (SPYD, "CEDEARS", "CEDEAR"), (AL30, "TÍT. PÚBLICOS", "BONOS"),
+    (ON, "OBLIGACIONES NEGOCIABLES", "ON"), (ON, "OBL.NEG.", "Obligación negociable"),
+])
+def test_agreeing_family_aliases_preserve_native_receipt(identity, primary, alias):
+    single = normalized(wire_asset(identity, asset_type=primary))
+    paired = normalized(wire_asset(identity, asset_type=primary, type=alias))
+    assert paired == single and paired["provider_asset_type"] == primary
+    validate_asset_identity(paired, identity)
+    legacy = normalized(wire_asset(identity, type=alias))
+    assert legacy["provider_asset_type"] == alias
+    validate_asset_identity(legacy, identity)
+
+
+@pytest.mark.parametrize("field", ["type", "asset_type", "provider_asset_type"])
+@pytest.mark.parametrize("invalid", [None, True, False, 0, 1, "", "  ", [], {"private": "label"}, "PRIVATE LABEL"])
+def test_malformed_or_conflicting_family_cannot_hide_behind_a_valid_label(field, invalid):
+    asset = wire_asset(T1, asset_type="FONDOS COTIZ.", type="ETFS")
+    asset[field] = invalid
+    with pytest.raises(IOLRestError, match=FAMILY_HOLD) as rejected:
+        normalized(asset)
+    assert str(rejected.value) == FAMILY_HOLD
+    assert rejected.value.scanner_evidence == {"mapping": "canonical_family.v1", "source_family": "UNVERIFIED"}
+
+
+@pytest.mark.parametrize("label,expected", [
+    ("PRIVATE LABEL", "UNVERIFIED"), (1, "UNVERIFIED"), (True, "UNVERIFIED"),
+    (None, "UNVERIFIED"), ("Tít. Públicos", "TÍT. PÚBLICOS"), ("ON", "ON"),
+])
+def test_family_receipt_from_direct_capture_exposes_only_recognized_labels(label, expected):
+    with pytest.raises(IOLRestError, match=FAMILY_HOLD) as rejected:
+        validate_asset_identity(wire_asset(T1, type="ETFS", provider_asset_type=label), T1)
+    assert rejected.value.scanner_evidence == {"mapping": "canonical_family.v1", "source_family": expected}
+
+
+@pytest.mark.parametrize("identity,primary,conflict", [
+    (T0, "FONDOS COTIZ.", "ACCIONES"), (T1, "FONDOS COTIZ.", "FCI"),
+    (SPYD, "CEDEARS", "BONOS"), (AL30, "TÍT. PÚBLICOS", "LETRAS"),
+    (ON, "OBLIGACIONES NEGOCIABLES", "CEDEARS"),
+])
+@pytest.mark.parametrize("consumer", ["scanner", "exit_reader"])
+def test_conflicting_wire_family_stops_before_any_asset_cache(
+        tmp_path, tmp_path_factory, monkeypatch, identity, primary, conflict, consumer):
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity) as (server, client, http, _):
+        register(client, consumer)
+        http.responses[identity[0]] = wire_asset(identity, asset_type=primary, type=conflict)
+        request, packet = client._request, {}
+
+        def capture(*args, **kwargs):
+            packet.update(request(*args, **kwargs))
+            return packet
+
+        monkeypatch.setattr(client, "_request", capture)
+        with pytest.raises(IOLRestError, match=FAMILY_HOLD):
+            client.market_read("asset", identity, consumer=consumer,
+                               priority="HOT" if consumer == "scanner" else "EXIT_CRITICAL")
+        assert http.calls == ["token", identity[0]]
+        assert packet["state"] == FAMILY_HOLD and packet["paper_ready"] is False
+        assert not {"payload", "receipt_sha256", "scanner_evidence"} & packet.keys()
+        assert not server._assets and not server._fi_assets and not server._fi_exit_assets
+        assert not server._last_scanner_books

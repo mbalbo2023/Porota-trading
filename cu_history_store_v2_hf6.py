@@ -409,6 +409,11 @@ def append_many(store,candles:Iterable[Candle],*,attempt_key=None,fill_missing_r
         raise ValueError("HISTORY_MISSING_ONLY_REQUIRES_REFERENCE_STORE")
     if any((value.price_basis == SOURCE_REPORTED) != reference_store for value in values):
         raise ValueError("HISTORY_STORE_SERIES_SCOPE_MISMATCH")
+    # Neither IOL daily feed certifies an exact settlement or adjustment.
+    # Guard the public write boundary before opening the database. Historical
+    # reads and explicit copy migrations retain their own provenance checks.
+    if not reference_store and any(value.source in {"IOL_REST", "IOL_MCP"} for value in values):
+        raise ValueError("HISTORY_IOL_SOURCE_REPORTED_REQUIRED")
     for value in values: value.validate()
     if not values: return {"versions_appended":0,"canonical_updates":0,"protected_by_precedence":0,"committed_rows":0,"batch_semantics":"ATOMIC_BOUNDED"}
     existing_only = getattr(store, "existing_history_identity", None) is not None

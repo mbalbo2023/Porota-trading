@@ -28,7 +28,7 @@ from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_CLOSE, byma_eod_publicat
                                     byma_source_session_for)
 from iol_rest_readonly_rc6 import RESPONSE_LIMIT
 from rc6_iol_daily_bar import (DAILY_BAR_POLICY_VERSION, MAX_DAILY_SOURCE_ROWS, daily_bar_clock, session_zone,
-                               bar_interval as _interval,
+                               KINDS, _kind as _field_kind, bar_interval as _interval,
                                daily_rows_in_window, normalization_diagnostic, valid_daily_selection,
                                valid_normalization_diagnostic)
 
@@ -54,6 +54,10 @@ FILENAME = "iol_daily_eod_latest.json"
 CAPTURE_FIELDS = frozenset({"schema", "source", "scope", "symbol", "market", "type", "currency",
     "settlement", "session", "asset_observed_at", "known_at", "asset_sha256", "response_sha256", "bar",
     "state", "readiness", "density_authority", "price_basis", "adjustment_basis"})
+_CHECKED_IDENTITY = frozenset({"symbol", "market", "type", "asset_type", "currency"})
+_NATIVE_FIELDS = _CHECKED_IDENTITY | {"instrument_type", "settlement_term", "settlement", "term", "plazo",
+    "price_basis", "priceBasis", "adjustment_basis", "adjustmentBasis", "adjusted", "is_adjusted"}
+_JSON_TYPES = KINDS - {"OTHER", "ABSENT"}
 
 
 def digest(value):
@@ -283,9 +287,42 @@ def _selection_digest(capture):
                   [{k:v for k,v in capture["session_selection"].items() if k != "result_sha256"}])
 
 
+def _native_field_types(raw, selected):
+    """Sparse wire types only. ABSENT marks partial presence across selected daily rows."""
+    root = {key: _field_kind(raw[key]) for key in _NATIVE_FIELDS if key in raw}
+    bars = {}
+    for key in _NATIVE_FIELDS:
+        kinds = {_field_kind(row[key]) if key in row else "ABSENT" for _, _, row in selected}
+        if kinds != {"ABSENT"}:
+            bars[key] = sorted(kinds)
+    return {"root": root, "selected_bars": bars}
+
+
+def _valid_native_field_types(profile, count):
+    if not isinstance(profile, dict) or set(profile) != {"root", "selected_bars"}:
+        return False
+    root, bars = profile["root"], profile["selected_bars"]
+    if (not isinstance(root, dict) or not {"symbol", "market"} <= root.keys() <= _NATIVE_FIELDS
+            or not isinstance(bars, dict) or not bars.keys() <= _NATIVE_FIELDS):
+        return False
+    for key, kind in root.items():
+        if type(kind) is not str or kind not in _JSON_TYPES or key in _CHECKED_IDENTITY and kind != "STRING":
+            return False
+    for key, kinds in bars.items():
+        allowed = {"STRING", "ABSENT"} if key in _CHECKED_IDENTITY else _JSON_TYPES | {"ABSENT"}
+        if (not isinstance(kinds, list) or not 1 <= len(kinds) <= min(count, len(allowed))
+                or any(type(kind) is not str or kind not in allowed for kind in kinds)
+                or kinds == ["ABSENT"] or kinds != sorted(set(kinds))):
+            return False
+    return True
+
+
 def _valid_session_selection(proof, selection, bar, asset, session):
     fields = {"policy", "method", "wire_rows", "outside_session_rows", "excluded_session_rows", "result_sha256"}
-    if not isinstance(proof, dict) or set(proof) != fields:
+    if not isinstance(proof, dict) or set(proof) not in (fields, fields | {"native_field_types"}):
+        return False
+    if "native_field_types" in proof and (asset["market"] != "BCBA" or asset["type"] not in {"ACCIONES", "CEDEARS"}
+            or not _valid_native_field_types(proof["native_field_types"], selection["in_window_rows"])):
         return False
     if (proof["policy"] != EOD_QUERY_POLICY or not bar or proof["result_sha256"] != _selection_digest(asset)
             or any(type(proof[k]) is not int or not 0 <= proof[k] <= RESPONSE_LIMIT
@@ -363,6 +400,8 @@ def market_capture(asset, raw, session, *, received_at, identity=None):
         capture.update(state="NATIVE_BAR_OBSERVED", source_bar_clocks=source_clocks,
             bar={**{k: str(v) for k, v in representative.items()}, "provider_bar_at": source_clocks[0]})
     if proof:
+        if asset["market"] == "BCBA" and asset["type"] in {"ACCIONES", "CEDEARS"}:
+            proof["native_field_types"] = _native_field_types(raw, selected)
         proof["result_sha256"] = _selection_digest(capture)
     return capture
 
@@ -523,9 +562,13 @@ def _valid_capture(capture, target, session, at, *, historical=False):
             if not valid_daily_selection(capture["response_selection"], start=session, end=session,
                                          selected_dates=0 if capture.get("state") == "NO_BARS_RETURNED" else 1):
                 return False
-            if not historical and "session_selection" in capture and not _valid_session_selection(
-                    capture["session_selection"], capture["response_selection"], bar, capture, session):
-                return False
+            if "session_selection" in capture:
+                proof = capture["session_selection"]
+                # Legacy archives predate selection proofs. A typed wire
+                # profile, if present, must also be sealed on archive reads.
+                if (not historical or "native_field_types" in proof) and not _valid_session_selection(
+                        proof, capture["response_selection"], bar, capture, session):
+                    return False
             clocks = capture["source_bar_clocks"]
             if not isinstance(clocks, list) or len(clocks) > MAX_DAILY_SOURCE_ROWS:
                 return False
