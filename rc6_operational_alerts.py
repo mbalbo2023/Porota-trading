@@ -10,6 +10,7 @@ from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 
 IOL_AUTH = 'IOL_REST_AUTH'
 IOL_MARKET = 'IOL_REST_MARKETDATA'
+LOCAL_RENEWAL_DUE = "IOL_LOCAL_RENEWAL_DUE"
 # Same freshness horizon as open_market_findings in ops_introspection_rc6.
 _FRESH = timedelta(seconds=300)
 
@@ -22,6 +23,8 @@ def _class(s):
 
 
 _CAUSES = {
+    LOCAL_RENEWAL_DUE: ("Sesión sin vigencia acreditada. El Gateway alcanzó el límite local "
+                        "de renovación y todavía no inició el intento."),
     "IOL_HTTP_401": "IOL rechazó la autenticación de una consulta (HTTP 401).",
     "IOL_HTTP_403": "IOL rechazó el acceso a una consulta (HTTP 403).",
     "IOL_HTTP_429": "IOL indicó límite de consultas (HTTP 429).",
@@ -142,7 +145,7 @@ def _verified_wire_totals(status, results):
 def auth_failure_cause(abort, before, after):
     """Only a new EXIT rejection from the same owner may annotate an unverified session."""
     if abort:
-        return abort if type(abort) is str and abort in _CAUSES else None
+        return abort if type(abort) is str and abort in _CAUSES and abort != LOCAL_RENEWAL_DUE else None
     if after is None:
         return "IOL_GATEWAY_METRICS_UNVERIFIED"
     try:
@@ -179,6 +182,66 @@ def _healthy_cut(status, results, *, asset_miss):
                     # for that asset. No such exception applies to an EXIT book.
                     or k in ("collector/asset/404", "collector/quote/404")
                     or (asset_miss and k == "scanner/asset/404") for k in results))
+
+
+def local_renewal_transition(before, after):
+    """Only an intact scanner link may survive one unattempted renewal boundary."""
+    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+
+    try:
+        if before["local_renewal_due"] is not False or after["local_renewal_due"] is not True:
+            return False
+        owner = before["session_generation"]
+        pid = os.getpid()
+        tick = ReadOnlyUnixFeedServer.process_starttime(pid)
+        prior = before["trade_coverage"]
+        if (not re.fullmatch("[0-9a-f]{64}", owner) or owner != after["session_generation"]
+                or type(before["owner_pid"]) is not int or type(after["owner_pid"]) is not int
+                or not before["owner_pid"] == after["owner_pid"] > 0 or not tick
+                or before["local_ipc"]["peer_closed"] != after["local_ipc"]["peer_closed"]
+                or after["authenticated"] is not False or after["trade_stream_state"] != "WAITING_FOR_BEARER"
+                or prior["pool_state"] not in ("SUBSCRIBED", "DEGRADED")
+                or not all(type(prior[k]) is int and prior[k] >= 0 for k in (
+                    "continuous_subscribed", "rotating_subscribed"))
+                or not (prior["continuous_subscribed"] or prior["rotating_subscribed"])
+                or not _healthy_cut(before, _wire_results(before), asset_miss=False)):
+            return False
+        for status in (before, after):
+            usage = _wire_results(status)
+            budget = status["wire_budget"]
+            registration = status["registered_clients"]["scanner"]
+            if (status["state"] != "OPEN" or status["trade_stream_configured"] is not True
+                    or type(registration["pid"]) is not int or registration != {"pid": pid, "proc_starttime": tick}
+                    or not isinstance(status["local_ipc"]["peer_closed"], dict)
+                    or status["wire_budget_attached"] is not True or status["catalog_scope_state"] != "CURRENT"
+                    or type(status["rate_limited_attempts"]) is not int or status["rate_limited_attempts"] < 0
+                    or type(budget["cooldown_seconds"]) not in (int, float) or budget["cooldown_seconds"] != 0
+                    or type(budget["available_non_exit"]) is not int or budget["available_non_exit"] <= 0
+                    or type(budget["reserved_auth"]) is not int or budget["reserved_auth"] != 1
+                    or type(budget["used_last_minute"]) is not int or budget["used_last_minute"] != sum(usage.values())
+                    or not usage or not _verified_wire_totals(status, usage)
+                    or not all(k in ("collector/asset/404", "collector/quote/404") or re.fullmatch(
+                        r"(scanner/(asset|quote|depth)|exit_reader/(asset|depth)|health/asset|"
+                        r"collector/(asset|quote|depth|bars|terms|quotes|options))/200", k) for k in usage)):
+                return False
+        # A changed WS generation means a new bearer was already seen. A
+        # longer gap cannot be explained by the rolling minute of wire results.
+        cover = after["trade_coverage"]
+        held = after["exit_wire_plan"]["position_count"]
+        old, new = prior["depth_shadow"], cover["depth_shadow"]
+        return (before["rate_limited_attempts"] == after["rate_limited_attempts"]
+                and 0 < after["wire_attempts"] - before["wire_attempts"] <= after["wire_usage"]["attempts_last_minute"]
+                and type(old["generation"]) is type(new["generation"]) is int
+                and old["generation"] == new["generation"] > 0
+                and type(old["generation_ms"]) is type(new["generation_ms"]) is int
+                and 0 <= old["generation_ms"] < new["generation_ms"] < old["generation_ms"] + 60000
+                and cover["pool_state"] == "WAITING_FOR_BEARER"
+                and type(held) is type(cover["protected_desired"]) is int and held == cover["protected_desired"] >= 0
+                and cover["degradation_reason"] in ("", "IOL_WS_ROTATION_CAPACITY")
+                and all(type(cover[k]) is int and cover[k] == 0 for k in
+                        ("continuous_subscribed", "rotating_subscribed", "protected_subscribed")))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def market_sample_cause(outcomes, before, after, *, counted, limited, measured_at, checked_at):
@@ -235,7 +298,7 @@ def stream_notice(evidence):
         return _CAUSES[evidence]
     return _CAUSES.get(evidence) if evidence in {
         "IOL_WS_RENEWAL_PARTIAL", "IOL_WS_EXIT_401_OAUTH_200", "IOL_WS_401_OAUTH_200",
-        "IOL_AUTH_EXIT_401", "IOL_TRADE_QUOTE_MISMATCH", "IOL_TRADE_QUOTE_MISMATCH_AND_VENUE"} else None
+        "IOL_AUTH_EXIT_401", LOCAL_RENEWAL_DUE, "IOL_TRADE_QUOTE_MISMATCH", "IOL_TRADE_QUOTE_MISMATCH_AND_VENUE"} else None
 
 
 def report_admission_recovery(store, now):

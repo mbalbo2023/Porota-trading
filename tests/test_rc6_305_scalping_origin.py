@@ -20,7 +20,7 @@ MSFT = ("MSFT", "CEDEARS", "BYMA", "ARS", "A-24HS")
 SNDK = ("SNDK", *MSFT[1:])
 
 
-def run_cycles(tmp_path, monkeypatch, middle, *, sha=SHA, tree=TREE):
+def run_cycles(tmp_path, monkeypatch, middle, *, sha=SHA, tree=TREE, trace=None):
     store = PaperStore(tmp_path / "paper.db")
     scalping.init_schema(store)
     stop, tick = Event(), 0
@@ -52,7 +52,8 @@ def run_cycles(tmp_path, monkeypatch, middle, *, sha=SHA, tree=TREE):
         point = {"event_at": START.isoformat(), "last_verified_at": START.isoformat(),
                  "first_received_at": START.isoformat(), "price": "100", "volume": "1",
                  "interval_start": (START-timedelta(seconds=30)).isoformat()}
-        return {key: dict(fresh_trade_at=START, points=[] if key == SNDK else [point],
+        missing = {SNDK, MSFT} if tick == 1 and trace is not None else {SNDK}
+        return {key: dict(fresh_trade_at=START, points=[] if key in missing else [point],
                           confirmation_after_id=9) for key in (GGAL, MSFT, SNDK)}
 
     def merge(*args, watch):
@@ -74,7 +75,12 @@ def run_cycles(tmp_path, monkeypatch, middle, *, sha=SHA, tree=TREE):
         return ()
 
     monkeypatch.setattr("rc6_iol_market_gateway.connect_iol_gateway_reader", lambda *a, **kw: Reader())
-    monkeypatch.setattr("bu_instrument_catalog.iol_spot_catalog", lambda *a, **kw: {GGAL: GGAL, MSFT: MSFT})
+    def eligible(*a, identity=None, **kw):
+        if trace is not None:
+            trace.append((tick, identity))
+        return {key: key for key in (GGAL, MSFT) if not identity or key == identity}
+
+    monkeypatch.setattr("bu_instrument_catalog.iol_spot_catalog", eligible)
     monkeypatch.setattr(scalping.iol_intraday, "read_windows", windows)
     monkeypatch.setattr(scalping, "_merge_iol_stream_windows", merge)
     monkeypatch.setattr(scalping, "evaluate_candidate", evaluate)
@@ -126,3 +132,9 @@ def test_missing_or_malformed_release_cannot_be_replaced_by_authenticated_sessio
     assert state == "NO_VERIFICADO" and cycle["scan_generation"] == OWNER
     assert not (cycle.get("source_sha") and cycle.get("source_tree"))
     assert "private" not in json.dumps(cycle)
+
+
+def test_one_scalping_window_reads_one_key_and_multiple_windows_stay_batched(tmp_path, monkeypatch):
+    calls = []
+    run_cycles(tmp_path, monkeypatch, "verified", trace=calls)
+    assert calls == [(0, None), (1, GGAL), (2, None)]

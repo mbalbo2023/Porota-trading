@@ -5164,19 +5164,30 @@ def run():
                     feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
             # Link to the previous actual scan even if its receipt was deferred.
             previous_scanner_started_at = cycle_started
+            renewal_due = False
             if cycle_session_invalid:
                 cause = None
                 if iol:
-                    from rc6_operational_alerts import auth_failure_cause
+                    from rc6_operational_alerts import LOCAL_RENEWAL_DUE, auth_failure_cause, local_renewal_transition
                     cause = auth_failure_cause(dispatch.abort_reason, iol_metrics, metrics)
+                    if (not STOP and not observation_hold and dispatch.abort_reason is None
+                            and not cycle_failures and not cycle_window_deferred and sampled_at is not None
+                            and not any((coverage or {}).get(key) for key in (
+                                "observation_hold_reason", "preparation_hold_reason", "recent_stream_hold_reason"))
+                            and local_renewal_transition(iol_metrics, metrics)):
+                        renewal_due = True
+                        cause = LOCAL_RENEWAL_DUE
                 _health(store, auth_component, "ROJO",
+                        "Sesión pendiente de renovación." if renewal_due else
                         "Sesión del gateway pendiente de recuperación o de nueva conexión local.",
                         source_label, evidence=cause)
             cycle_detail = (f"{cycle_ok}/{len(symbols)} instrumentos actualizados de "
                             f"{eligible_total} elegibles; rotación activa; operaciones solo simuladas.")
             if observation_hold:
                 cycle_detail = f"{observation_hold}: observación sin nuevas aperturas PAPER. " + cycle_detail
-            if cycle_session_invalid:
+            if renewal_due:
+                cycle_detail = "Sesión pendiente de renovación. " + cycle_detail
+            elif cycle_session_invalid:
                 cycle_detail = "Login fallo: sesión del gateway pendiente o desconectada. " + cycle_detail
             _write_scanner_metrics(store, "UNIVERSE",
                   (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
@@ -5227,7 +5238,11 @@ def run():
                     # Loss of optional notification evidence never changes admission or stops EXIT.
                     print("PAPER_ADMISSION_NOTICE_DEFERRED", type(error).__name__, file=sys.stderr, flush=True)
             _publish_economic_shadow_health(store)
-            if cycle_session_invalid:
+            if renewal_due:
+                # Keep only the pinned local channel. Discard all activity
+                # hints on the next iteration and wait the normal cadence.
+                activity_reader = None
+            elif cycle_session_invalid:
                 reader.close()
                 reader = None
                 if iol:
@@ -5237,7 +5252,7 @@ def run():
                     continue
                 next_login_at = time.time() + 60
             cadence = active_plan.get("cadence_seconds", INTERVAL)
-            if iol and reader is not None and not observation_hold:
+            if iol and reader is not None and not observation_hold and not renewal_due:
                 activity_after, new_trades = _wait_iol_activity(
                     reader, active_plan, activity_after, dispatch_started=dispatch_started, metrics=metrics)
             else:

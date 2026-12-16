@@ -1588,6 +1588,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             result = super().dispatch(request, peer_pid=peer_pid)
             if operation == "owner_status" and result.get("provider") == "IOL_REST":
                 result["wire_usage"] = self._wire_usage()
+                result["local_renewal_due"] = (result.get("authenticated") is False
+                                               and getattr(self._rest, "local_renewal_due", None) is True)
                 # Numeric bounds from the last successful local grant only.
                 # No authority, access material, absolute times or identities.
                 window = getattr(self._rest, "access_window", None)

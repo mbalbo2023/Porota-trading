@@ -1808,7 +1808,10 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                 ready = [key for key in recent if windows[key]["points"] and key not in stream_vetoes]
                 if ready:
                     phase = "CATALOG_LOOKUP"
-                    eligible = iol_spot_catalog(store, now=at)
+                    # One confirmation needs one exact contract. Multiple ready
+                    # windows share a single coherent catalog projection.
+                    eligible = (iol_spot_catalog(store, now=at, identity=ready[0])
+                                if len(ready) == 1 else iol_spot_catalog(store, now=at))
                     for key in ready:
                         if key not in eligible:
                             continue
