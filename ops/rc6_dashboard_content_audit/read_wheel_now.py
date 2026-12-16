@@ -158,7 +158,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             same=[family.get(k) for k in ("source_sha","source_tree")]==sys.argv[1:3]
             provenance.update(raw_sha256=hashlib.sha256(raw).hexdigest(),raw_bytes=len(raw),archived_sha256=archived[1],
                 archived_bytes=len(expected),release=same,started=stamp(sqlrow["started_at"]),hash_verified=True)
-            if rawbudget.get("active_plan") and not provenance["gap"]:
+            historical=False
+            provenance["prior_release"]=historical
+            if rawbudget.get("active_plan") and not provenance["gap"] and not historical:
                 assert same and gate["status"]==("FEASIBLE" if rawbudget["feasible"] else "INFEASIBLE")
                 assert all(rawbudget["active_plan"][k]==gate[k] for k in ("active_budget","full_catalog_budget"))
                 provenance["active_plan_matches"]=True
@@ -550,110 +552,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return {code(k):v for k,v in (d or {}).items() if type(v) in (int,bool)}
     def contract(row):
         return [code(x) for x in row] if isinstance(row,(list,tuple)) and len(row) in (3,5) else None
-    def shadow_cut():
-        from cg_paper_workspace import artifact_root
-        from rc6_shadow_runtime.persistence import read_live_selection,EvidenceFiles
-        from rc6_shadow_runtime.selection_measurements import FIELDS,digest as stored_digest
-        root=artifact_root(path)/"dynamic-shadow"
-        data=read_live_selection(root,as_of=now)
-        result=dict(status=code(data.get("state")),reason=code(data.get("reason")),
-                    last=stamp(data.get("last_attempt_at")),plans={},families=[])
-        if data.get("state")!="LIVE_SELECTION":return result
-        live=data["report"]
-        assert live["real_orders_sent"]==live["provider_requests"]==0 and live["phase"]=="OPEN"
-        assert datetime.fromisoformat(live["as_of"])<=now
-        measure=live.get("selection_measurements") or {}
-        assert measure.get("entry_authority") is False and measure["as_of"]==live["as_of"]
-        result.update(cut=stamp(live.get("as_of")),fingerprint=data["pointer"]["generation_id"],
-            status=code(live["status"]),phase=code(live["phase"]),catalog=live.get("catalog_ready_count"),
-            plans_missing=[code(k) for k in measure.get("missing_plans",[])],
-            truncated=(live.get("input_quality") or {}).get("observation_read_truncated"),
-            entry_authority=False,storage="NOT_RETAINED")
-        slots=data.get("retained_receipt")or{}
-        if slots.get("file"):
-            archive=EvidenceFiles(root/slots["directory"],payload_limit=2*1024**2).read(slots["file"])
-            batch=archive.get("entries") or []
-            exact=[row for row in batch if row.get("receipt_sha256")==slots["sha256"]]
-            assert len(exact)==1
-            send=exact[0]
-            assert stored_digest({k:v for k,v in send.items() if k!="receipt_sha256"})==slots["sha256"]
-            assert [send["source_sha"],send["source_tree"]]==sys.argv[1:3] and send["selection_digest"]==result["fingerprint"]
-            dates=sorted(stamp(x["as_of"]) for x in batch if x.get("source_sha")==sys.argv[1] and x.get("source_tree")==sys.argv[2]
-                and datetime.fromisoformat(x["as_of"])<=now and datetime.fromisoformat(x["as_of"]).astimezone(TZ).date()==local.date())
-            result.update(storage="MATCH",receipt_sha256=slots["sha256"],bucket_records=len(dates),bucket_first=dates[0] if dates else None)
-        for f in measure["families"]:
-            result["families"].append(whitelist(f,"family engine strategy status strategy_status cadence_seconds entry_authority "+" ".join(FIELDS)))
-        def detail(rec):
-            why=rec.get("rejection_reason")or[]
-            if isinstance(why,str):why=[why]
-            sig=rec.get("signal_shadow") or {}
-            return dict(identity=contract(rec.get("identity")),stage=code(rec.get("state")),
-                rejected=[code(v) for v in why[:14]],limit=code(rec.get("capacity_rejection")),
-                signal=whitelist(sig,"status action reason") if isinstance(sig,dict) else {},
-                pipeline=tally(rec.get("pipeline")),book=stamp(rec.get("book_at")),seen=stamp(rec.get("last_useful_observation_at")))
-        for k,p in live["engines"].items():
-            info=measure.get("plans",{}).get(k) or {}
-            c=p.get("capacity") or {}
-            rows=p.get("telemetry") or []
-            assert len(rows)<=1024
-            result["plans"][code(k)]=dict(whitelist(info,"evaluated retained with_reasons signal_ready"),
-               selection=len(p.get("selected",[])),exits=len(p.get("opened_priority",[])),telemetry_total=p.get("telemetry_total"),
-               budget=whitelist(c,"status safe_limit"),budget_reasons=[code(x) for x in c.get("reason_codes",[])],
-               reasons=tally(info.get("reason_counts")),retained_rows=[detail(a) for a in rows],
-               examples=[detail(a) for a in info.get("exclusion_examples",[])])
-        return result
-    deadline=time.monotonic()+4
-    observe("shadow_cut",shadow_cut)
-    def scan_cut():
-        from rc6_dynamic_universe.iol_capacity import safe_iol_capacity,read_cycles,measured_dispatch
-        from rc6_trader_dashboard.datasets import paper_family_scan
-        class Snapshot:
-            def columns(self,table):
-                assert table=="universe_cycle_metrics"
-                return {row[1] for row in db.execute("PRAGMA table_info(universe_cycle_metrics)")}
-            def query(self,q):return [dict(r) for r in db.execute(q)]
-        from types import SimpleNamespace
-        view,clock,_=paper_family_scan(SimpleNamespace(store=Snapshot(),now=now))
-        cycles=read_cycles(db,through=now)
-        cap=safe_iol_capacity(cycles,as_of=now)
-        assert cap["real_orders_sent"]==0 and not cap["production_limit_modified"]
-        rec=dict(limit=whitelist(cap,"status safe_limit shared_global_slots"),reason_codes=[code(v) for v in cap["reason_codes"]],
-            n=len(cycles),view_usable=bool(view),view_at=stamp(clock.get("finished_at")),counts={},three={},rows={})
-        for en,sql in (
-             ("SCANNER","""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                 FROM universe_cycle_metrics ORDER BY id DESC LIMIT 3"""),
-             ("SCALPING","""SELECT attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN detail END
-                 FROM intraday_scalping_iol_cycles WHERE CASE WHEN length(CAST(detail AS BLOB))<=32768 THEN
-                 CASE WHEN json_valid(detail) THEN json_extract(detail,'$.cycle_trigger') END END IS NOT 'REST_CONFIRMATION'
-                 ORDER BY attempted_at DESC LIMIT 3""")):
-            sample=[tuple(r) for r in db.execute(sql)]
-            measured=measured_dispatch(sample[::-1],engine=en,source_sha=sys.argv[1],source_tree=sys.argv[2],now=now)
-            rec["three"][en]=dict(state=code(measured.get("state")),cycles=[dict(whitelist(c,"started limit dispatch_limit"),
-                at=stamp(c["finished_at"]),families={code(k):tally(v) for k,v in c["families"].items()}) for c in measured.get("cycles",[])])
-            batch=[]
-            for start,end,raw in sample[::-1]:
-                if not end or not raw or "{" not in raw:continue
-                dt=datetime.fromisoformat(end)
-                if dt>now or dt.astimezone(TZ).date()!=local.date():continue
-                full=json.loads(raw[raw.index("{"):])
-                p=full.get("paper_family_scan",{}) if en=="SCANNER" else full
-                if [p.get("source_sha"),p.get("source_tree")]!=sys.argv[1:3]:continue
-                item=dict(start=stamp(start),end=stamp(end),details=[],data=whitelist(p,"complete hold_reason incomplete cycle_trigger attempted_count evaluated_count deferred_count dispatched_count batch_limit"))
-                if en=="SCANNER":
-                    item["counts"]={k:tally(p.get(k)) for k in ("eligible","selected","reads_started","fresh_pairs")}
-                    item["view_equal"]=bool(view) and p==view
-                    item["pair_keys"]=[contract(key) for key in p.get("fresh_pair_identities",[])]
-                    entries=p.get("outcomes",[])
-                else:entries=p.get("variant_results",[])
-                assert len(entries)<=512
-                for r in entries:
-                    item["details"].append(dict(whitelist(r,"result action stage engine signal_veto planned_turn read_started admission_result confirmation_pending source decision_state allow_new_openings observation_only gate_code scanner_turn first_veto scanner_reason reason budget_cause gate_veto gate_result fill_state fresh_pair equity_priority decision_action"),
-                       key=contract(r.get("identity")),request=contract(r.get("request"))))
-                batch.append(item)
-            rec["rows"][en]=batch
-        return rec
-    deadline=time.monotonic()+4
-    observe("scan_cut",scan_cut)
     def decisions_today():
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
         low=local.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
@@ -696,7 +594,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         def trusted(file):
             snap,raw=admission._read_gate(file,root_owned=True)
             report.update(phase=safe(snap.get("phase")),status=safe(snap.get("status")),
-                date=safe(snap.get("trade_day_ar")),source_match=snap.get("candidate_sha")==sys.argv[1],
+                date=safe(snap.get("trade_day_ar")),source_match=snap.get("candidate_sha")==sys.argv[1],historical_source=snap.get("candidate_sha")=="08f9a136deb51a80b087960865fd1d7a6cb4c71b",
                 provider=safe(snap.get("market_provider")),reason=safe(snap.get("reason")),
                 issued=stamp(snap.get("issued_at_ar")))
             return snap,raw
@@ -709,741 +607,139 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                     admission_reason=safe(check.reason),authority=safe(check.source))
         return report
     observe("gate_ten",actual_ten)
-    def fi_proof():
-        global deadline
-        begun=time.monotonic()
-        progress=dict(phase="LEDGER",clock="MONOTONIC_MS",entry_authority=False)
-        report["fi_progress"]=progress
-        from datetime import timedelta
-        from bisect import bisect_right
-        from functools import lru_cache
-        from bs_instrument_contracts import aware_datetime as dt, InstrumentContract
-        from be_paper_engine import PaperStore
-        from bq_exit_policy import PaperSessionPolicy
-        from cd_spot_ledger import partition
-        from dh_paper_dynamic_risk_gate_hf6 import _prior_spot_net
-        from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap
-        from rc6_fixed_income_paper_model import PROPOSAL_POLICY, quantity_proposal, policy_digest
-        from rc6_fixed_income_iol_evidence import iol_quote_book_fields
-        from rc6_paper_causal_decision_receipt import read_verified_freeze
-        from rc6_paper_retrospective import fi_exit_cause,fi_reviews
-        from rc6_paper_family_lifecycle import fund_risk_snapshot,fund_redemption_prior_net,future_positions,FCI_PARKING_PREFIX
-        from rc6_performance.costs import paper_cost_contract
-        from rc6_shadow_runtime.debt_execution import HORIZON,FAMILIES
-        start=local.replace(hour=0,minute=0,second=0,microsecond=0)
-        assert __debug__ and start.date().isoformat()=="2026-12-16" and start<=now<start+timedelta(days=1)
+    def caucion_proof():
+        from types import SimpleNamespace
+        from decimal import ROUND_CEILING
+        from bs_instrument_contracts import aware_datetime as dt
+        import di_caucion_cash_sweep_runtime_hf6 as sweep
+        from bt_caucion_paper import CaucionBook,paper_caucion_economic_projection,caucion_cash_amounts,automatic_liquidity_cap
+        from rc6_cauciones_contract import COLOCADORA_OPEN,COLOCADORA_CLOSE,is_same_day_concertation_window
+        from rc6_caucion_repo_book import _native_reference_offers,MAX_BOOK_AGE_SECONDS
+        from rc6_fixed_income_paper_model import reference_snapshot
+        from rc6_caucion_horizon import reference_deadline
         assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        day=local.date()
+        assert day.isoformat()=="2026-12-16"
         D=Decimal
-        from cg_paper_workspace import capital_profile
-        initial=D(json.loads(capital_profile())["ARS"])
-        soft,trade,share=[D(os.getenv(k)) for k in ("PAPER_DAILY_SOFT_STOP_PCT","PAPER_RISK_PER_TRADE","PAPER_FCI_MAX_BUDGET_SHARE")]
-        cap,kind=derive_emergency_position_cap(soft_stop_pct=soft,risk_per_trade_fraction=trade,configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS","AUTO"))
-        age=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120"))
-        assert os.getenv("PAPER_FI_PROPOSAL_POLICY")==PROPOSAL_POLICY and HORIZON==timedelta(minutes=30)
-        assert (soft,trade,share,age)==(2,D(".002"),D(".50"),120)
+        def tag(x):
+            if x is None:return None
+            return x if re.fullmatch("[A-Z][A-Z_0-9]{1,95}",str(x)) else "UNVERIFIED_CODE"
         def num(x):
             n=D(str(x))
-            assert n.is_finite() and len(str(n))<=72 and abs(n.adjusted())<=72
+            assert n.is_finite() and abs(n.adjusted())<=32 and len(str(n))<=64
             return str(n)
-        def sha(x):
-            assert re.fullmatch("[a-f0-9]{64}",x)
-            return x
-        def ref(x):
-            return hashlib.sha256(x.encode()).hexdigest()[:24]
-        cursor=0
-        buys=report.get("decisions_today",{}).get("intents")
-        floor=min((i["id"] for i in buys or []),default=1)-1
-        raw=db.execute("""SELECT id,decision_key,decided_at,symbol FROM paper_decisions INDEXED BY idx_paper_retrospective_intents
-        WHERE source='PRODUCTION_PAPER' AND action IN ('BUY','SELL') AND (action||'')='BUY' AND id>?
-        AND julianday(decided_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id LIMIT 5001""",
-          (max(cursor,floor),start.isoformat(),now.isoformat())).fetchall()
-        if buys:assert [r[0] for r in raw]==sorted(i["id"] for i in buys if i["id"]>cursor and i["action"]=="BUY")
-        cases=[]
-        for did,k,at,sym in raw[:5000]:
-            parts=k.split(":",6)
-            if not start<=dt(at)<=now or len(parts)<6 or parts[2] not in FAMILIES:continue
-            assert parts[1]==sym==safe(sym)
-            cases.append((did,k,at,(sym,parts[2],parts[5],parts[4],parts[3])))
-        # Only closed SHADOW observations of rejected proposals, never active positions.
-        # Rebind each prior receipt ID and its stored hash at the SQLite cut before reusing the previous result.
-        prev=report["gates_cut"]
-        assert not prev["issues"] and not prev["truncated"]
-        def prefix(gates,limit,total,digest):
-            old=sorted([[x['id'],x['at'],x['key'],x['proof'],x['gate'],x['reason']] for x in gates
-                     if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
-            assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
-            return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),150659,232,"88afda6d1dfcc0dbbaaf2700860c77d5c9ad04ce9f4737ddeca71937c807bb19")
-        assert len(prior)==len(prior&{v[0] for v in cases})
-        cases=[row for row in cases if row[0] not in prior]
-        result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:9d0637927f6b2210d134ddcfd1d563594c115942390d8519c4de5a81585973b7",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
-            soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
-            initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
-            verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
-            truncated=len(raw)>5000 or len(cases)>250,positions=[])
-        daily=db.execute("SELECT baseline_equity FROM paper_daily_risk WHERE day=? AND currency='ARS'",(start.date().isoformat(),)).fetchone()
-        if daily and daily[0]:result.update(baseline=num(daily[0]),soft_budget=num(D(daily[0])*soft/100))
-        result.update(position_pct=num(os.getenv("PAPER_MAX_POSITION_PCT",".25")),total_pct=num(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT",".60")))
-        if not cases:
-            if len(raw)>5000:result["next_after"]=raw[4999][0]
-            return result
-        ps=db.execute("""SELECT paper_id,source,symbol,asset_class,market,currency,settlement,status,opened_at,closed_at,
-        quantity,entry_price,entry_cost,stop_price,target_price,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,currency_source,
-        CASE WHEN length(CAST(features_json AS BLOB))<=262144 THEN features_json END AS features_json
-        FROM paper_positions WHERE rowid>0 AND source='PRODUCTION_PAPER' AND julianday(opened_at)<=julianday(?)
-        AND (closed_at IS NULL OR julianday(closed_at)>=julianday(?)) ORDER BY rowid LIMIT 1001""",
-            (now.isoformat(),start.isoformat())).fetchall()
-        assert len(ps)<=1000
-        ledger={}
-        for p in ps:
-            pid=p["paper_id"]
-            features=json.loads(p["features_json"])
-            fam=p["asset_class"]
-            held,closed=partition(db,p,now)
-            if not held and not closed:continue
-            assert (held is None)==(p["status"]=="CLOSED")
-            if fam in FAMILIES:
-                assert not db.execute("""SELECT 1 FROM paper_fi_economic_events e LEFT JOIN paper_fi_native_sales s
-        ON s.event_row_id=e.id WHERE e.paper_id=? AND s.fill_id IS NULL LIMIT 1""",(pid,)).fetchone()
-            item=dict(ref=ref(pid),family=safe(fam),symbol=safe(p["symbol"]),unit=safe(p["currency"]),
-                qty=num(p["quantity"]),entry=num(p["entry_price"]),fee=num(p["entry_cost"]),
-                multiplier=num(features.get("contract_cash_multiplier",1)),opened=stamp(p["opened_at"]),
-                closed=stamp(p["closed_at"]),slices=[])
-            if features.get("candidate_stop_risk"):item["opening_risk"]=num(features["candidate_stop_risk"])
-            if fam in ("ACCIONES","CEDEARS","ETFS") and dt(p["opened_at"])>=start:
-                from be_paper_engine import PaperBroker
-                grid=PaperBroker._position_spot_grid(dict(p))
-                item.update(stop=num(p["stop_price"]),tick=num(grid.price_tick) if grid else None,
-                    known=stamp(grid.price_tick_known_at) if grid else None,
-                    effective=stamp(grid.price_tick_effective_at) if grid else None)
-            for z in closed:
-                net=D(z["net_pnl"])
-                today=None
-                if start<=dt(z["closed_at"])<=now:
-                    today=num(net-(_prior_spot_net(db,z,start) or 0))
-                item["slices"].append([stamp(z["closed_at"]),num(z["quantity"]),num(z["exit_price"]),num(z["exit_cost"]),num(net),today])
-            ledger[pid]=(p,item)
-            result["positions"].append(item)
-        result["slice_fields"]="time qty price fee net net_day"
-        funds=db.execute("""SELECT e.lifecycle_id,e.to_state,e.amount,e.occurred_at,l.currency FROM paper_family_lifecycle_events e
-        JOIN paper_family_lifecycle l USING(lifecycle_id) WHERE e.family='FCI' ORDER BY e.rowid LIMIT 2001""").fetchall()
-        assert len(funds)<=2000
-        moves=sorted(((dt(t),key,state,D(num(value)),unit) for key,state,value,t,unit in funds),key=lambda m:m[0])
-        times=[m[0] for m in moves]
-        result["fund_events"]=[[t.isoformat(),ref(key),safe(state),num(value),safe(unit)] for t,key,state,value,unit in moves if start<=t<=now]
-        fut=db.execute("SELECT opened_at,closed_at FROM paper_future_positions LIMIT 101").fetchall()
-        assert len(fut)<=100
-        # Same snapshot, terminal prefix only.
-        roll=report.get("after_roll",{})
-        if report.get("fund_dates",{}).get("snapshot_at")!=now.isoformat():roll={}
-        active={};loss=principal=D(0);cuts=[(0,0,0)]
-        for t,key,st,v,u in moves:
-            if t>now:break
-            ars=u=="ARS" and key.startswith(FCI_PARKING_PREFIX)
-            if st=="SUBSCRIBE_REQUESTED":
-                assert key not in active and v<0
-                active[key]=-v
-                if ars:principal-=v
-            elif st=="REDEEMED":
-                paid=active.pop(key)
-                if ars:principal-=paid
-                if ars and t>=start:
-                    p=roll.get("payments",{}).get(key.rsplit(":",1)[-1])
-                    if p:
-                        assert dt(p["at"])==t and D(p["gross_credit"])==v
-                        basis=D(p["prior_value"])
-                    else:basis=paid+fund_redemption_prior_net(db,key,start)
-                    loss+=max(0,basis-v)
-            cuts.append((len(active),principal,loss))
-        @lru_cache(None)
-        def fundcut(n):
-            count,amount,lost=cuts[n]
-            if n==len(cuts)-1 and "exposures" in roll:
-                assert amount==D(roll["active_principal"])
-                snap=roll["exposures"]
-            else:snap=fund_risk_snapshot(None,"ARS",times[n-1],connection=db) if count else {}
-            return count,sum(D(snap[k]) for k in ("exposure","committed","redeeming")) if count else 0,amount,lost
-        def before(t,exclude):
-            slots=Counter();expo=Counter();loss=Counter()
-            slots["FCI"],expo["FCI"],principal,loss["FCI"]=fundcut(bisect_right(times,t))
-            if fut:
-                for f in future_positions(None,connection=db,as_of=t):
-                    if f["status"]=="ACTIVE":
-                        slots["FUTUROS"]+=1
-                        if f["currency"]=="ARS":
-                            expo["FUTUROS"]+=D(f["last_mark_price"])*D(f["quantity"])*D(f["cash_multiplier"])
-                    elif f["currency"]=="ARS" and start<=dt(f["closed_at"])<=t:
-                        loss["FUTUROS"]+=max(0,-D(json.loads(f["metadata_json"])["realized_pnl"]))
-            for pid,(p,item) in ledger.items():
-                if pid==exclude or dt(item["opened"])>t:continue
-                qty=D(item["qty"]);fam=item["family"]
-                for end,sold,price,fee,net,daily in item["slices"]:
-                    if dt(end)>t:continue
-                    qty-=D(sold)
-                    if item["unit"]=="ARS" and daily is not None:loss[fam]+=max(0,-D(daily))
-                assert qty>=0
-                if qty:
-                    slots[fam]+=1
-                    if item["unit"]=="ARS":expo[fam]+=qty*D(item["entry"])*D(item["multiplier"])
-            return dict(at=t.isoformat(),slots=slots,total_slots=sum(slots.values()),fund_principal=num(principal),
-                 exposure={k:num(v) for k,v in expo.items()},exposure_ars=num(sum(expo.values())),
-                 losses={k:num(v) for k,v in loss.items()},loss_ars=num(sum(loss.values())))
-        def fee(key,at):
-            return paper_cost_contract(key[1],key[3],at,symbol=key[0],market=key[2],settlement=key[4],market_data_channel="IOL_REST")
-        session=PaperSessionPolicy()
-        # Intersect two narrow indexes before reading the book. The ID is a
-        # join key, never a proxy for observation order. Recheck exact clocks.
-        def near_marks(db, cases, age, now, horizon):
-            due=defaultdict(list)
-            for _,_,t,key in cases:
-                at=dt(t)+horizon
-                if at<=now:due[tuple(key)].append(at)
-            result={};total=0;budget=0
-            for key,deadlines in due.items():
-                periods=[]
-                for end in sorted(deadlines):
-                    lo=end-timedelta(seconds=age)
-                    if periods and periods[-1][1]>=lo:periods[-1][1]=end
-                    else:periods.append([lo,end])
-                ids=set()
-                for lo,hi in periods:
-                    args=((lo-timedelta(milliseconds=1)).isoformat(),(hi+timedelta(milliseconds=1)).isoformat())
-                    for rid, in db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd
-                              WHERE julianday(observed_at) BETWEEN julianday(?) AND julianday(?) LIMIT 30001""",args):
-                        ids.add(rid)
-                        budget+=1
-                        if len(ids)>30000 or budget>250000:return {},total,True
-                if not ids:continue
-                sym,fam,mkt,ccy,term=key
-                assert fam in ("BONOS","LETRAS","OBLIGACIONES")
-                points=[]
-                args=(sym,fam,term,ccy,mkt,min(ids),max(ids))
-                cnt=0
-                for rid, in db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_snapshot_identity
-                     WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=?
-                     AND id BETWEEN ? AND ? LIMIT 50001""",args):
-                    budget+=1
-                    cnt+=1
-                    if cnt>50000 or budget>250000:return {},total,True
-                    if rid not in ids:continue
-                    row=db.execute("SELECT observed_at FROM market_snapshots WHERE id=? AND source='PRODUCTION_PAPER'",(rid,)).fetchone()
-                    if not row:continue
-                    total+=1
-                    if total>20000:return {},total,True
-                    when=dt(row[0])
-                    if any(lo<=when<=hi for lo,hi in periods):points.append((when,rid))
-                if points:
-                    points.sort()
-                    result[key]=([p[0] for p in points],points)
-            return result,total,False
-        tstart=time.monotonic()
-        progress.update(ledger_ms=round(1000*(tstart-begun),2),phase="INDEX",batch=len(cases))
-        deadline=min(begun+8,tstart+4)
-        window,nbook,excess=near_marks(db,cases[:250],age,now,HORIZON)
-        result.update(book_rows=nbook,book_limit=excess,book_ms=round(1000*(time.monotonic()-tstart),2))
-        evidence_start=time.monotonic()
-        progress.update(book_ms=result["book_ms"],phase="CROSS")
-        deadline=min(begun+11,evidence_start+6)
-        def mark(at,review,spec,qty,debit,pin):
-            if review>=session.bounds(at)[1]-timedelta(minutes=session.exit_minutes):return dict(status="SESSION_CUTOFF")
-            if review>now:return dict(status="PENDING")
-            times,points=window.get(spec.key,([],[]))
-            if excess:return dict(status="ROW_BUDGET")
-            i=bisect_right(times,review)-1
-            if i<0 or review-times[i]>timedelta(seconds=age):return dict(status="NO_RECENT_RECEIPT")
-            if i and times[i-1]==times[i]:return dict(status="SIMULTANEOUS_RECEIPTS")
-            seen,rid=points[i]
-            r=db.execute("""SELECT * FROM market_snapshots WHERE id=? AND length(CAST(iol_native_rest_book AS BLOB))<=131072
-        AND length(CAST(contract_json AS BLOB))<=65536""",(rid,)).fetchone()
-            q=PaperStore.quote_from_snapshot(r)
-            who=q.iol_native_rest_book["consumer"]
-            assert who in ("scanner","exit_reader")
-            iol_quote_book_fields(q,spec.key,consumer=who)
-            if q.contract!=spec:return dict(status="CONTRACT_MISMATCH")
-            err=q.time_error(review,max_age_seconds=age)
-            if err:
-                return dict(status="STALE_OR_UNVERIFIED_CLOCK",error=safe(err),received=stamp(q.observed_at),
-                    book=stamp(q.book_at),consumer=who.upper(),digest=sha(q.iol_native_rest_book["receipt_sha256"]))
-            assert at<dt(q.book_at)<=seen==dt(q.observed_at)<=review and 0<q.bid<=q.ask and q.bid_size>0
-            obs=dict(status="DEPTH",bid=num(q.bid),bid_size=num(q.bid_size),received=stamp(q.observed_at),
-                book=stamp(q.book_at),consumer=who.upper(),digest=sha(q.iol_native_rest_book["receipt_sha256"]))
-            if q.bid_size*D(".10")<qty:return obs
-            cost=fee(spec.key,review)
-            assert cost.diagnostic()["policy_sha256"]==pin and not cost.binding_error(review)
-            price=(q.bid*D(".9998")).quantize(D(".0001"))
-            cash=price*qty*spec.cash_multiplier
-            charge=cost.leg_cost(cash,decision_at=review)
-            obs.update(status="SHADOW_MARK",price=num(price),fee_out=num(charge),net_at_bid=num(cash-charge-debit))
-            return obs
-        def admission(item,pid,k,v,qty,debit,model,spec):
-            pos,entry=ledger[pid]
-            assert list(item["key"])==[pos[x] for x in ("symbol","asset_class","market","currency","settlement")]
-            opened=dt(pos["opened_at"])
-            pin=sha(v["financial_admission_snapshot_sha256"])
-            frozen=PaperStore.financial_admission_snapshot(db,v["financial_admission_snapshot_key"],pin,paper_id=pid)
-            assert frozen["native_decision_key"]==k and model<=opened==dt(frozen["admission_at"])<=dt(frozen["captured_at"])<=now
-            assert frozen["decision"]["final_result"]=="OPENED_SIMULATED" and frozen["runtime"]["real_money_authorized"] is False
-            assert all(frozen["inputs_used"][x]==v[x] for x in ("concurrent_risk_locked","fixed_income_runtime_evidence","fixed_income_exit_plan"))
-            assert D(entry["qty"])==qty and D(entry["entry"])*qty*D(entry["multiplier"])+D(entry["fee"])==debit
-            fill,=db.execute("""SELECT filled_at,quantity,price,costs FROM paper_fills WHERE paper_id=? AND
-        source='PRODUCTION_PAPER' AND side='BUY_SIMULATED' LIMIT 2""",(pid,)).fetchall()
-            assert dt(fill[0])==opened and list(map(D,fill[1:]))==[qty,D(entry["entry"]),D(entry["fee"])]
-            actual=dict(ref=entry["ref"],opened=entry["opened"],closed=entry["closed"],state=safe(pos["status"]),
-                atomic=pin,ledger_cause=safe(pos["close_reason"]),net=num(pos["net_pnl"]) if pos["net_pnl"] is not None else None)
-            item["actual"]=actual
-            if entry["slices"]:
-                ins=db.execute("SELECT paper_id,cause,due_at FROM paper_exit_intents WHERE paper_id=?",(pid,)).fetchone()
-                origin=db.execute("""SELECT paper_id,phase,evaluated_at,clock_us,
-        CASE WHEN length(CAST(evidence_json AS BLOB))<=65536 THEN evidence_json END AS evidence_json
-        FROM paper_exit_assessments WHERE paper_id=? AND phase='ORIGINAL'""",(pid,)).fetchone()
-                actual["cause"]=safe(fi_exit_cause(pos,ins,origin,now))
-                if actual["cause"]:
-                    checks=fi_reviews(pos,v,json.loads(origin["evidence_json"]),ins["due_at"])
-                    actual["reviews"]=[[stamp(r["evaluated_at"]),safe(r["decision"]),safe(r["reason"])] for r in checks.values()]
-                    actual["scenario"]=[]
-                    proofs=json.loads(origin["evidence_json"])
-                    for field,data in checks.items():
-                        pr=proofs[field]
-                        trace=dict(data)
-                        for code_name in ("qualified","full_recovery","scenario_is_forecast","projected_payments_booked"):
-                            if type(pr.get(code_name)) is bool:trace[code_name]=pr[code_name]
-                        for code_name in ("distinct_bids","spaced","spread","duration_s","projected_move","exit_cost","principal","stress_debit"):
-                            if code_name in pr:trace[code_name]=num(pr[code_name])
-                        books=[]
-                        samples=pr.get("snapshots",[])
-                        if len(samples)==3:
-                            for sid in samples:
-                                assert type(sid)is int and sid>0
-                                raw=db.execute("""SELECT * FROM market_snapshots WHERE id=? AND source='PRODUCTION_PAPER'
-                                AND length(CAST(iol_native_rest_book AS BLOB))<=131072 AND length(CAST(contract_json AS BLOB))<=65536""",(sid,)).fetchone()
-                                if not raw:continue
-                                snap=PaperStore.quote_from_snapshot(raw)
-                                native=snap.iol_native_rest_book
-                                iol_quote_book_fields(snap,tuple(item["key"]),consumer=native['consumer'])
-                                assert dt(snap.book_at)<=dt(snap.observed_at)<=dt(pr["evaluated_at"])
-                                books.append([sid,stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.ask),num(snap.bid_size),sha(native["receipt_sha256"])])
-                        if field:
-                            trace.update(target=num(pos["target_price"]),stop=num(pos["stop_price"]))
-                        trace["books"]=books
-                        actual["scenario"].append(trace)
-                actual["availability"]=[stamp(s[0]) for s in db.execute("""SELECT available_at FROM paper_fi_native_sales
-        WHERE paper_id=? ORDER BY applied_at LIMIT 32""",(pid,))]
-                assert len(actual["availability"])==len(entry["slices"])
-            return opened
-        errors=(AssertionError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError,IndexError)
-        release=policy_digest()
-        def inspect_one(item,k,at,key):
-            item["stage"]="GATE"
-            g=db.execute("""SELECT g.final_result,g.paper_id,g.reason,g.evaluated_at,g.symbol,g.patrimonial_gate,
-        e.captured_at,e.payload_sha256,CASE WHEN length(CAST(e.payload_json AS BLOB))<=1048576 THEN e.payload_json END AS body
-        FROM trade_gate_evaluations g LEFT JOIN decision_evidence_snapshots e USING(decision_key)
-        WHERE g.decision_key=?""",(k,)).fetchone()
-            pid=g["paper_id"]
-            item.update(gate=safe(g["final_result"]),reason=safe(g["reason"]),patrimonial=safe(g["patrimonial_gate"]))
-            item["stage"]="SNAPSHOT"
-            assert hashlib.sha256(g["body"].encode()).hexdigest()==g["payload_sha256"]
-            b=json.loads(g["body"]);q=b["quote_used"];v=b["inputs_used"];d=b["decision"]
-            assert b["decision_key"]==k and dt(g["evaluated_at"])==dt(g["captured_at"])==dt(b["captured_at"])==at==dt(q["observed_at"])
-            assert q["metadata_source"]=="IOL_REST" and g["symbol"]==d["symbol"]==key[0] and b["runtime"]["real_money_authorized"] is False
-            assert all(d[x]==g[x] for x in ("final_result","paper_id","reason","patrimonial_gate"))
-            assert [q[x] for x in ("symbol","asset_class","market","currency","settlement")]==list(key)
-            item.update(snapshot=sha(g["payload_sha256"]),stage="FREEZE")
-            signal,pin,why=read_verified_freeze(db,k)
-            assert not why and signal["identity"]==list(key) and dt(signal["quote_observed_at"])==at
-            assert signal["action"]=="BUY" and all(D(signal["quote_used"][x])==D(q[x]) for x in ("bid","ask","bid_size","ask_size"))
-            item.update(freeze=sha(pin),stage="PLAN")
-            spec=InstrumentContract(**q["financial_contract"])
-            ev=v["fixed_income_runtime_evidence"];plan=v["fixed_income_exit_plan"];detail=v["model_entry"]["detail"]
-            assert key==spec.key and key[2:]==("BYMA","ARS","A-24HS") and ev["identity"]==plan["identity"]==list(key)
-            assert ev["model_policy_sha256"]==plan["model_policy_sha256"]==release
-            model=dt(ev["decision_at"]);review=at+HORIZON
-            assert dt(ev["nominal_source_known_at"])<=model and at<=model<=now
-            rv=ev.get("intraday_review")
-            assert plan.get("intraday_review")==rv and (not rv or dt(rv["review_at"])==model+HORIZON)
-            assert ev["terms_sha256"]==plan["model_terms_sha256"]
-            item.update(model_at=model.isoformat(),review=review.isoformat(),planned=stamp(rv["review_at"]) if rv else None,
-                deadline=stamp(plan["exit_at"]),terms=sha(ev["terms_sha256"]),book_digest=sha(ev["book_receipt_sha256"]),stage="LOT")
-            proposal=ev["quantity_proposal"]
-            assert proposal==detail["quantity_proposal"] and proposal["account_capacity_granted"] is False
-            qty=spec.quantity(proposal["quantity_vn"])
-            ask=D(q["ask"]);price=(ask*D("1.0002")).quantize(D(".0001"))
-            assert D(detail["ask"])==ask and qty==D(detail["quantity_vn"])==D(plan["quantity_vn"])
-            cost=fee(key,model)
-            assert D(proposal["initial_cash_ars"])==initial and D(proposal["risk_fraction"])==trade
-            assert proposal==quantity_proposal(spec,cost,model,depth_limit=proposal["depth_capped_vn"],entry_price=price,
-                initial_cash=proposal["initial_cash_ars"],risk_pct=proposal["risk_fraction"])
-            fee_pin=sha(proposal["cost_policy_sha256"])
-            debit=D(proposal["principal_at_risk"])
-            item.update(vn=num(qty),ask=num(ask),entry=num(price),entry_fee=num(proposal["entry_fee"]),debit=num(debit),
-                multiplier=num(spec.cash_multiplier),minimum=num(spec.minimum_quantity),step=num(spec.quantity_step),fee_digest=fee_pin,stage="LIMITS")
-            limits=v.get("size_diagnostics") or v
-            item["limits"]={name:num(limits[name]) for name in ("qty_by_risk","qty_by_cash","qty_by_liquidity","qty_by_position_cap",
-                "qty_by_total_cap","per_trade_risk_budget","concurrent_risk_remaining","risk_capital","max_position_pct","max_total_exposure_pct") if name in limits}
-            risk=v.get("concurrent_risk_locked") or v.get("concurrent_risk_before") or {}
-            item["risk"]={name:num(risk[name]) for name in ("baseline_equity","soft_stop_pct","soft_stop_budget","realized_loss_consumed",
-                "open_stop_risk","candidate_stop_risk","remaining_before_candidate","remaining_after_candidate") if name in risk}
-            item.update(locked=bool(v.get("concurrent_risk_locked")),stage="ADMISSION")
-            assert (g["final_result"]=="OPENED_SIMULATED")==bool(pid)
-            if risk:
-                assert D(risk["soft_stop_pct"])==soft
-                if pid:assert D(risk["candidate_stop_risk"])==debit
-            cut=admission(item,pid,k,v,qty,debit,model,spec) if pid else model
-            item.update(stage="BOOK")
-            item.update(before=before(cut,pid),stage="VERIFIED")
-            try:item["mark"]=mark(at,review,spec,qty,debit,fee_pin)
-            except errors as exc:item["mark"]=dict(status="BOOK_UNVERIFIED",error=type(exc).__name__)
-        used=len(json.dumps(result,allow_nan=False))
-        for did,k,t,key in sorted(cases[:250], key=lambda z:z[0]):
-            if time.monotonic()>deadline-.35:
-                result["truncated"]=True
-                break
-            item=dict(id=did,t=stamp(t),key=[safe(s) for s in key])
-            try:inspect_one(item,k,dt(t),key)
-            except errors as exc:item["error"]=type(exc).__name__
-            used+=len(json.dumps(item,allow_nan=False))+2
-            if used>1470000:
-                result["truncated"]=True
-                break
-            result["rows"].append(item)
-        if result["truncated"]:
-            result["next_after"]=raw[4999][0] if len(raw)>5000 and len(result["rows"])==len(cases) else (result["rows"][-1]["id"] if result["rows"] else cursor)
-        progress.update(cross_ms=round(1000*(time.monotonic()-evidence_start),2),phase="TRUNCATED" if result["truncated"] else "READ")
-        result["coverage"]=Counter(r["stage"] for r in result["rows"])
-        assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
-        return result
-    def merv_mentions(doc):
-        rows=[]
-        def exact(d):
-            found=[]
-            for tag,value in d.items():
-                if type(value) is list and len(value) in (3,5) and value[0]=='MERV' and all(type(s) is str for s in value):
-                    found.append((tag,value))
-            return found
-        def walk(x,scope):
-            if isinstance(x,list):
-                for item in x:
-                    if type(item) is list and len(item) in (3,5) and item[0]=='MERV' and all(type(v) is str for v in item):
-                        rows.append((scope,tuple(code(s) for s in item),()))
-                    else:walk(item,scope)
-            elif isinstance(x,dict):
-                for tag,item in exact(x):
-                    state={k:code(x[k]) for k in ('first_veto','reason','stage','scanner_turn','priority','result','trigger','state','code','scanner_reason','budget_cause','decision_state') if x.get(k)}
-                    for name in ('read_started','fresh_pair'):
-                        if type(x.get(name)) is bool:state[name]=x[name]
-                    rows.append((scope+'.'+(tag if re.fullmatch('[a-z_]{1,50}',tag) else '_'),tuple(code(i) for i in item),tuple(sorted(state.items()))))
-                if x.get('symbol')=='MERV' or x.get('ticker')=='MERV':
-                    rows.append((scope,('MERV',),tuple((k,code(x[k])) for k in ('reason','code','status','state','hold_reason') if x.get(k))))
-                for key,value in x.items():
-                    if isinstance(value,(list,dict)):walk(value,scope+'.'+(key if re.fullmatch('[a-z_]{1,50}',key) else '_'))
-        walk(doc,'scanner')
-        return rows
-    def merv_votes(ledger):
-        holds=Counter()
-        for h in ledger["holds"]:
-            engine,symbol,*_=h["key"]
-            if symbol=="MERV":
-                for reason,count in h["why"].items():
-                    holds[".".join((engine,"HOLD",reason or "MISSING"))]+=count
-        for it in ledger["intents"]:
-            engine,symbol,*_=it["key"]
-            if symbol=="MERV":holds[".".join((engine,it["action"],it["reason"] or "MISSING"))]+=1
-        return holds
-    def hour_census():
-        assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
-        lower=local.replace(hour=16,minute=0,second=0,microsecond=0)
-        upper=lower.replace(hour=17,minute=0)
-        assert lower.date().isoformat()=="2026-12-16" and now>=upper
-        stamps=(lower.astimezone(timezone.utc).isoformat(),upper.astimezone(timezone.utc).isoformat())
-        out=dict(span=list(stamps),key_order="symbol family market currency term",basis="COMPLETED",cycles=[],keys=[],patterns=[],turns=[],
-                 pattern_order="engine trigger stage plan turn result veto reason budget action gate gate_veto decision source started fresh",
-                 row_order="cycle_index ordinal key_index pattern_index",native=[],native_order="id at key_index action score points reason",
-                 gaps=Counter(),entry_authority=False)
-        keys={};patterns={}
-        def add_key(identity,request):
-            if not identity:
-                if not request or len(request)!=3:return -1
-                identity=[request[0],request[1],None,None,request[2]]
-            if len(identity)!=5:return -1
-            key=tuple(code(x) for x in identity)
-            if request:assert [key[0],key[1],key[4]]==[code(x) for x in request]
-            if key not in keys:
-                keys[key]=len(keys);out["keys"].append(key)
-            return keys[key]
-        # Last complete rows before 16:00 ART from #306. Bind the lower
-        # bound to both IDs and native clocks. Include the preceding 200 IDs as overlap.
-        anchor=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=21556").fetchone()
-        previous=db.execute("SELECT completed_at FROM intraday_scalping_iol_cycles WHERE rowid=5183").fetchone()
-        assert stamp(anchor[0])=="2026-12-16T18:59:19.437700+00:00"
-        assert stamp(previous[0])=="2026-12-16T18:59:44.509137+00:00"
-        out.update(anchor=[21556,5183],minimum_id=[21356,4983])
-        for component,sql in (
-            ("SCANNER","""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-             FROM universe_cycle_metrics WHERE id>=21356 AND julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
-            ("SCALPING","""SELECT rowid,attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-             FROM intraday_scalping_iol_cycles WHERE rowid>=4983 AND julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
-            for rid,begin,end,raw in db.execute(sql,stamps):
-                idx=len(out["cycles"])
-                event=dict(id=rid,engine=component,start=stamp(begin),end=stamp(end))
-                out["cycles"].append(event)
-                assert lower<=datetime.fromisoformat(end)<upper and datetime.fromisoformat(begin)<=datetime.fromisoformat(end)
-                if not raw or "{" not in raw:
-                    out["gaps"][component+"_UNREADABLE"]+=1;continue
-                obj=json.loads(raw[raw.index("{"):])
-                p=(obj.get("paper_family_scan") or {}) if component=="SCANNER" else obj
-                if (p.get("source_sha"),p.get("source_tree"))!=tuple(sys.argv[1:3]):
-                    out["gaps"][component+"_SOURCE"]+=1;continue
-                rows=p.get("outcomes" if component=="SCANNER" else "variant_results") or []
-                assert len(rows)<=512
-                event.update(digest=hashlib.sha256(raw.encode()).hexdigest(),n=len(rows),
-                    complete=p.get("complete") if component=="SCANNER" else p.get("incomplete") is False,
-                    trigger=code(p.get("cycle_trigger")),reason=code(p.get("hold_reason") or p.get("reason")))
-                if not rows:out["gaps"][component+"_WITHOUT_ROWS"]+=1
-                for number,v in enumerate(rows,1):
-                    m=add_key(v.get("identity"),v.get("request"))
-                    if m<0:out["gaps"][component+"_KEY"]+=1
-                    fs=v.get("first_veto")
-                    pattern=tuple(code(z) if z else None for z in (v.get("engine") or component,p.get("cycle_trigger"),v.get("stage"),
-                      v.get("planned_turn"),v.get("scanner_turn"),v.get("result"),fs,v.get("reason"),v.get("budget_cause"),
-                      v.get("action"),v.get("gate_result") or v.get("admission_result"),v.get("gate_veto"),v.get("decision_state"),v.get("source")))
-                    pattern+=tuple(v.get(k) if type(v.get(k)) is bool else None for k in ("read_started","fresh_pair"))
-                    if pattern not in patterns:
-                        patterns[pattern]=len(patterns);out["patterns"].append(pattern)
-                    out["turns"].append([idx,number,m,patterns[pattern]])
-                    assert len(out["turns"])<=30000
-        for rid,at,sym,fam,mkt,ccy,term,action,score,pts,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,
-               settlement,action,score,points,reason FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-               WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 5001""",stamps):
-            number=Decimal(score)
-            assert number.is_finite() and len(str(number))<=48
-            out["native"].append([rid,stamp(at),add_key([sym,fam,mkt,ccy,term],None),code(action),str(number),pts,safe(reason)])
-        assert len(out["native"])<=5000 and len(out["cycles"])<360 and len(json.dumps(out).encode())<=1850000
-        assert db.total_changes==0
+        s=sweep.configured_paper_schedule(now)
+        first=s["liquidity_deadline"]
+        last=reference_deadline(day)
+        active=s["sweep_start_at"]<=now<s["order_cutoff_at"]
+        hb,state,why,attempt,orders,routes=db.execute("""SELECT heartbeat_at,state,code,last_attempt_at,real_orders_sent,routes_json
+            FROM paper_caucion_cash_sweep_state WHERE id=1""").fetchone()
+        assert dt(hb)<=now and orders==0 and json.loads(routes)==[]
+        ttl=min(MAX_BOOK_AGE_SECONDS,int(os.getenv("PAPER_CAUCION_QUOTE_MAX_AGE_SECONDS","90")))
+        out=dict(asof=now.isoformat(),entry_authority=False,real_orders_sent=0,sweep=sweep.paper_sweep_enabled(),
+            interval=max(15,int(os.getenv("PAPER_CAUCION_SWEEP_INTERVAL_SECONDS","30"))),currency="ARS",participation="0.10",
+            session=[COLOCADORA_OPEN.isoformat(),COLOCADORA_CLOSE.isoformat()],market=is_same_day_concertation_window(now),
+            schedule={k:v.isoformat() for k,v in s.items() if isinstance(v,datetime)},last_due=last.isoformat(),
+            in_window=active,hb=stamp(hb),age_s=round((now-dt(hb)).total_seconds(),2),worker=tag(state),reason=tag(why),
+            last_attempt=stamp(attempt),attempts=[],positions=[],books=[],terms=[])
+        req=sweep.daily_sweep_request_id(now)
+        rows=db.execute("""SELECT evaluated_at,status,code,evidence_hash,
+            CASE WHEN length(CAST(result_json AS BLOB))<=65536 THEN result_json END
+            FROM paper_caucion_cash_sweep_attempts WHERE request_id=? AND rowid>coalesce(
+            (SELECT max(rowid)-256 FROM paper_caucion_cash_sweep_attempts),0) ORDER BY rowid DESC LIMIT 33""",(req,)).fetchall()
+        out.update(attempt_tail=256,truncated=len(rows)>32)
+        for t,status,c,h,j in rows[:32]:
+            assert dt(t).astimezone(TZ).date()==day and dt(t)<=now and hashlib.sha256(j.encode()).hexdigest()==h
+            d=json.loads(j);p=d.get("plan") or {}
+            assert d["status"]==status and d["code"]==c
+            out["attempts"].append(dict(at=stamp(t),status=tag(status),code=tag(c),
+                rejects=[tag(k) for k in d.get("offer_rejections",[])[:8]],
+                plan={k:num(p[k]) for k in ("required_reserve","sweep_budget","principal","net_profit") if p.get(k) is not None}))
+        alloc=db.execute("SELECT evaluated_at,paper_id IS NOT NULL FROM paper_caucion_allocations WHERE request_id=?",(req,)).fetchone()
+        out["allocation"]=[stamp(alloc[0]),bool(alloc[1])] if alloc else None
+        repos=db.execute("SELECT * FROM paper_cauciones LIMIT 129").fetchall()
+        assert len(repos)<=128
+        states=Counter()
+        for p in paper_caucion_economic_projection(db,repos,as_of=now) if repos else []:
+            status=CaucionBook.state_at(p,now)
+            states[tag(status)]+=1
+            if status=="MATURED" and ("last_paid" not in out or dt(p["settled_at"])>dt(out["last_paid"])):
+                out["last_paid"]=stamp(p["settled_at"])
+            if status!="OPEN" and not (p["settled_at"] and dt(p["settled_at"]).astimezone(TZ).date()==day):continue
+            debit,net=caucion_cash_amounts(D(p["principal"]),D(p["gross_interest"]),D(p["total_fees"]),p["fee_payment"])
+            out["positions"].append(dict(unit=tag(p["currency"]),days=p["interest_days"],status=tag(status),
+                opened=stamp(p["opened_at"]),due=stamp(p["maturity_at"]),paid=stamp(p["settled_at"]),
+                debit=num(debit),net=num(net),credit=num(debit+net) if status=="MATURED" else None))
+        out["ledger"]=states
+        t,cash,pending=db.execute("""SELECT measured_at,cash,pending_proceeds FROM paper_equity_by_currency e JOIN
+            paper_equity_reconciliation r ON r.currency=e.currency AND r.equity_id=e.id WHERE e.currency='ARS'""").fetchone()
+        assert dt(t)<=now
+        from porota_mode_manager import PAPER_DEFAULTS
+        work=(D(os.getenv("PAPER_INITIAL_CAPITAL_ARS",PAPER_DEFAULTS["PAPER_INITIAL_CAPITAL_ARS"]))*D(os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT",PAPER_DEFAULTS["PAPER_MAX_TOTAL_EXPOSURE_PCT"]))).quantize(D(".01"),rounding=ROUND_CEILING)
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle LIMIT 1 OFFSET 512").fetchone()
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle_events LIMIT 1 OFFSET 2048").fetchone()
+        snap=sweep.obligation_snapshot_from_ledger(None,observed_at=now,liquidity_deadline=first,connection=db)
+        def capacity(due):
+            if not snap.complete or due>last:return None
+            reserve=sweep.required_reserve(snap,currency="ARS",liquidity_deadline=max(first,due))
+            floor=work if due>first else D(0)
+            return dict(obligations=num(reserve),floor=num(floor),free=num(max(0,D(cash)-reserve-floor)))
+        out.update(cash_at=stamp(t),cash_ars=num(cash),pending_excluded=num(pending),obligations_complete=snap.complete,
+            by_due={},ttl=ttl,provider_clock_verified=False)
+        due=first
+        for i in range(3):
+            out["by_due"][due.isoformat()]=capacity(due)
+            if i<2:due=sweep.paper_schedule(due)["liquidity_deadline"]
+        store=SimpleNamespace(path=path)
+        file=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",str(path.parent.parent/"market")))/"iol_family_reference_latest.json"
+        if not file.exists():return dict(out,reference="IOL_REPO_REFERENCE_MISSING")
+        def version():
+            m=file.stat()
+            return m.st_dev,m.st_ino,m.st_mtime_ns,m.st_size
+        prior=version()
+        ref=reference_snapshot(store)
+        offers,holds=_native_reference_offers(store,db,now)
+        if prior!=version():return dict(out,reference="CHANGED_DURING_READ")
+        assert ref.get("source")=="IOL_REST" and ref.get("schema")=="rc6-iol-family-reference-v1"
+        audit=ref.get("caucion_observations",{}).get("ARS") or {}
+        rates=ref.get("cauciones",{}).get("ARS",[])
+        terms=audit.get("terms",[])
+        if any(dt(v)>now for v in ([a.get("checked_at") for a in terms]+[r["received_at"] for r in rates]+[audit.get("cycle_at")]) if v):
+            return dict(out,reference="PUBLISHED_AFTER_CUT")
+        out.update(reference=tag(ref.get("section_states",{}).get("caucion:ARS")),
+            section=stamp(ref.get("section_observed_at",{}).get("caucion:ARS")),cycle=stamp(audit.get("cycle_at")),
+            failure=tag(audit.get("failure")),holds=[tag(e) for e in holds],qualified=len(offers))
+        assert len(rates)<=32 and len(terms)<=32
+        for a in terms:
+            days=a["term_days"]
+            assert type(days) is int and 1<=days<=90
+            out["terms"].append(dict(days=days,checked=stamp(a.get("checked_at")),status=tag(a.get("status")),
+                gate=tag(a.get("book_reason")),read=tag(a.get("read_reason")),resolution=tag(a.get("first_level_resolution")),
+                bid=a.get("bid") is True,ask=a.get("ask") is True))
+        verified=sweep.fee_authorized_offers(offers)
+        for r in rates:
+            days=r["term_days"]
+            assert type(days) is int and 1<=days<=90
+            seen=dt(r["received_at"])
+            item=dict(days=days,received=seen.isoformat(),age=round((now-seen).total_seconds(),2),same_day=seen.astimezone(TZ).date()==day,
+                      size=num(r["available_amount"]),rate=num(r["tna"]),minimum=num(r["minimum_amount"]),qualified=False)
+            out["books"].append(item)
+            if not item["same_day"] or (now-seen).total_seconds()>ttl:
+                item["timing"]="STALE"
+                continue
+            for o in verified:
+                if o.interest_days!=days:continue
+                limit=automatic_liquidity_cap(o,D(".10"))
+                budget=capacity(dt(o.maturity_at))
+                item.update(qualified=True,key=[o.instrument_id,"CAUCIONES","BYMA","ARS","INMEDIATA"],due=stamp(o.maturity_at),cap=num(limit))
+                if budget:
+                    amount=min(limit,D(budget["free"]))//o.principal_step*o.principal_step
+                    item.update(sensitivity_ars=num(amount),meets_minimum=amount>=o.minimum_principal)
+                    if amount>=o.minimum_principal:item["modeled_net"]=num(o.economics(amount)[2])
+        assert db.total_changes==0 and len(json.dumps(out,allow_nan=False))<99000
         return out
-    deadline=time.monotonic()+4
-    observe("hour_census",hour_census)
-
-    def gates_cut():
-        assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
-        byid=report['decisions_today']['intents']
-        out=dict(rows=[],sales=[],truncated=False,issues=Counter(),entry_authority=False)
-        def codeonly(v):
-            return v if isinstance(v,str) and re.fullmatch('[A-Z0-9_.+-]{1,108}',v) else None
-        def gate(g):
-            if not isinstance(g,dict):return {}
-            b={k:g[k] for k in ('would_block','execute_block','evidence_block') if type(g.get(k)) is bool}
-            b.update({k:g[k] for k in ('limit','open_positions') if type(g.get(k)) is int and 0<=g[k]<=10000})
-            return dict(b,**{k:codeonly(g[k]) for k in ('sector','state','reason','authority') if g.get(k)})
-        def pulse(e):
-            if not isinstance(e,dict):return {}
-            info=whitelist(e,'reason reader_state supervisor_state locked')
-            for k in ('evaluated_at','reader_heartbeat_at','supervisor_heartbeat_at'):
-                if e.get(k):info[k]=stamp(e[k])
-            info["timing"]=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]{1,24})",e.get("reader_detail") or ""))
-            return info
-        def sale(row,ident):
-            x=json.loads(row["features_json"])["fixed_income_market_sale"]
-            sym,fam,mkt,ccy,term=x['identity']
-            assert fam in ('LETRAS','BONOS','OBLIGACIONES') and sym==row['symbol'] and row['decision_key']=='FI_SELL:'+x['request_id']
-            p=db.execute("""SELECT symbol,asset_class,market,currency,settlement,opened_at,closed_at FROM paper_positions
-                WHERE source='PRODUCTION_PAPER' AND paper_id=?""",(x['paper_id'],)).fetchone()
-            assert list(p[:5])==x['identity']
-            s=db.execute("""SELECT applied_at,available_at FROM paper_fi_native_sales
-                WHERE paper_id=? AND request_id=?""",(x['paper_id'],x['request_id'])).fetchone()
-            sale=dict(id=ident,key=[code(z)for z in x['identity']],ref=hashlib.sha256(x['paper_id'].encode()).hexdigest()[:24],
-                      cause=codeonly(x["cause"]),opened=stamp(p['opened_at']),closed=stamp(p['closed_at']),at=stamp(row['decided_at']),
-                      sale=stamp(s[0]) if s else None,available=stamp(s[1]) if s else None)
-            sale["judged"]=stamp(json.loads(row["features_json"])["performance_lineage"]["decision_at"])
-            if not s:
-                from rc6_fixed_income_sale_witness import sale_scope
-                sale["scope"]=sale_scope(x)
-                c1=datetime.fromisoformat(sale["judged"])
-                pointer=db.execute("""SELECT decision_key,state,scope_sha256,reason FROM paper_fi_sale_witness_handoff
-                    WHERE paper_id=?""",(x["paper_id"],)).fetchone()
-                if pointer:
-                    sale["witness"]=[pointer[0]==row["decision_key"],codeonly(pointer[1]),pointer[2]==sale["scope"],codeonly(pointer[3])]
-                states=[]
-                for t,v in db.execute("""SELECT event_at,substr(detail,1,240) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-                    WHERE event_type='PAPER_EXIT_STATE' AND julianday(event_at) BETWEEN julianday(?)-0.00005 AND julianday(?)+0.002
-                      AND source='PRODUCTION_PAPER' AND paper_id=? ORDER BY id LIMIT 65""",
-                    (sale["judged"],sale["judged"],x["paper_id"])):
-                    if c1<=datetime.fromisoformat(t)<=now:
-                        states.append([stamp(t),*[codeonly(a.strip()) for a in v.split(";",2)]])
-                assert len(states)<=64
-                sale["progress"]=states
-            out["sales"].append(sale)
-        def buy(row,ident):
-            g=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,length(CAST(g.detail_json AS BLOB)) AS n,
-             CASE WHEN length(CAST(g.detail_json AS BLOB))<=524288 THEN g.detail_json END AS data,
-             e.payload_sha256,CASE WHEN length(CAST(e.payload_json AS BLOB))<=1048576 THEN e.payload_json END AS snap
-             FROM trade_gate_evaluations g LEFT JOIN decision_evidence_snapshots e USING(decision_key)
-             WHERE g.decision_key=?""",(row['decision_key'],)).fetchone()
-            if not g:
-                out['issues']['NO_GATE']+=1;return
-            assert row["symbol"]==g["symbol"] and row["decided_at"]==g["evaluated_at"]
-            val=dict(id=ident,sym=code(row['symbol']),at=stamp(row["decided_at"]),gate=codeonly(g['final_result']),reason=safe(g['reason']),size=g["n"])
-            out['rows'].append(val)
-            if not g['snap'] or not g['data']:
-                out['issues']['NO_PROOF']+=1;return
-            assert hashlib.sha256(g['snap'].encode()).hexdigest()==g['payload_sha256']
-            snap=json.loads(g['snap'])
-            assert snap["decision_key"]==row["decision_key"] and snap["runtime"]["real_money_authorized"] is False
-            d=json.loads(g['data']);v=snap['inputs_used'];q=snap['quote_used']
-            assert q['symbol']==row['symbol']
-            ev=d.get('policy_evaluation') or d.get('rc4_policy_evaluation') or {}
-            gates=ev.get("gates") or {}; sector=d.get("sector_mapping") or {}
-            sr=v.get('policy_evaluation') or v.get('rc4_policy_evaluation') or {}
-            val.update(key=[code(q.get(k)) for k in ('symbol','asset_class','market','currency','settlement')],
-                proof=g['payload_sha256'],detail_digest=hashlib.sha256(g["data"].encode()).hexdigest(),
-                eq=snap["decision"]["final_result"]==g["final_result"] and snap["decision"]["reason"]==g["reason"],
-                evaluation_equal=ev==sr,verdict=codeonly(ev.get('verdict')),published=gate(gates.get("sector")),
-                alias=gate(gates.get("sector_concentration")),locked=gate(d.get("sector_locked")),
-                mapping=codeonly(sector.get("sector")),source=codeonly(sector.get("source")),
-                exit=pulse(d.get("exit_admission")),frozen_exit=pulse(v.get("exit_admission")),
-                signal=pulse(d.get("signal_exit_admission")))
-            if val["key"][1] in ("ACCIONES","CEDEARS","ETFS"):
-                from bl_candle_engine import fingerprint,stamp as utc
-                assert val["eq"] and q["observed_at"]==row["decided_at"]
-                if row["decision_key"].startswith("SCALPING:"):assert v["execution_style"]=="SCALPING_PAPER"
-                def nums(x,fields):
-                    return {k:str(x[k]) for k in fields.split() if re.fullmatch(r"[0-9]{1,24}(?:\.[0-9]{1,32})?(?:E[+-]?[0-9]{1,2})?",str(x.get(k)))}
-                key=fingerprint(dict(zip("symbol family market currency settlement".split(),val["key"])))
-                at=utc(q["book_at"])
-                fills=db.execute("""SELECT b.quantity,f.filled_at FROM paper_book_consumption b INDEXED BY idx_book_consumption
-                    JOIN paper_fills f ON f.id=b.fill_id WHERE b.instrument_key=? AND b.book_at=?
-                    AND b.side='BUY_SIMULATED' AND f.source='PRODUCTION_PAPER' LIMIT 9""",(key,at)).fetchall()
-                assert len(fills)<9
-                s=v.get("size_diagnostics") or {}
-                lot=dict(book=at,trade=stamp(q.get("trade_at")),mode=codeonly(v.get("economics_mode")),
-                    buys=[[nums(b,"quantity")["quantity"],stamp(b["filled_at"])] for b in map(dict,fills)],
-                    failed=[k for k in ("riesgo","caja","profundidad","tope_posicion","exposicion_total") if k in s.get("insufficient_limits",[])],
-                    **nums(q,"bid ask bid_size ask_size"),**nums(q.get("financial_contract") or {},"price_tick minimum_quantity"),**nums({"lot_min":s.get("minimum_quantity")},"lot_min"),
-                    **nums(s,"minimum_cash entry_fee minimum_stop_risk stop_exit_fee concurrent_shortfall trade_shortfall"),
-                    **nums(v,"contract_cash_multiplier contract_quantity_step qty_by_risk qty_by_cash qty_by_liquidity qty_by_position_cap qty_by_total_cap risk_budget per_trade_risk_budget risk_capital max_position_pct max_total_exposure_pct"))
-                lot["equal"]=s==(d.get("size_diagnostics") or {}) and all(v.get(k)==d.get(k) for k in d if k.startswith("qty_by_"))
-                e=v.get("economics") or {}
-                sha=(e.get("cost_contract") or {}).get("policy_sha256")
-                if re.fullmatch("[a-f0-9]{64}",str(sha)):lot.update(cost=sha,**nums(e,"full_leg_rate"))
-                lot.update(observed=stamp(q["observed_at"]),kind=code(q.get("last_kind")),
-                    book_limit=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS","120")),trade_limit=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS","900")),
-                    **nums(q,"last"),**nums(v,"quantity entry_cost_model entry_price score stop_loss_price take_profit_price"))
-                if g["final_result"]=="OPENED_SIMULATED":
-                    from be_paper_engine import PaperStore
-                    pid=snap["decision"]["paper_id"]
-                    pin=v["financial_admission_snapshot_sha256"]
-                    atomic=PaperStore.financial_admission_snapshot(db,v["financial_admission_snapshot_key"],pin,paper_id=pid)
-                    ref=hashlib.sha256(pid.encode()).hexdigest()[:24]
-                    bought,=[z for z in report["decisions_today"]["fills"] if z["ref"]==ref and z["side"]=="BUY_SIMULATED"]
-                    assert atomic["inputs_used"]["economics"]==e and type(e["intraday_rebate_eligible"]) is bool
-                    lot.update(eligible=e["intraday_rebate_eligible"],fill=bought["id"],ref=ref,atomic=pin,admitted=stamp(atomic["admission_at"]),
-                        recorded=stamp(atomic["entry_fill_recorded_at"]),committed=stamp(snap["runtime"].get("entry_fill_committed_at")),
-                        same_clock=bought["at"]==stamp(atomic["admission_at"])==val["exit"]["evaluated_at"],
-                        same_quote=all(atomic["quote_used"].get(k)==q.get(k) for k in
-                           "symbol asset_class settlement currency market observed_at book_at trade_at last_kind bid ask last bid_size ask_size".split()))
-                val["lot"]=lot
-            if val.get("reason","")=="EXIT_READER_UNAVAILABLE" or "lot" in val or ident in (148174,148349):
-                fr=db.execute("SELECT prepared_before_commit_at FROM paper_causal_decision_freezes WHERE decision_key=?",(row['decision_key'],)).fetchone()
-                lv=d.get("performance_lineage") or {}
-                val["clock"]=dict(before_commit=stamp(fr[0]) if fr else None,scalping=row["decision_key"].startswith("SCALPING:"),
-                   style=codeonly(d.get("execution_style")),
-                   checks={k:d.get(k) is not None for k in ("concurrent_risk_before","concurrent_risk_preview","concurrent_risk_locked","candidate_stop_risk")},
-                   timing={k:stamp(lv[k]) for k in ("decision_at","intent_at","entry_fill_committed_at") if lv.get(k)})
-        for intent in sorted(byid,key=lambda x:x['id'])[:700]:
-            if time.monotonic()>deadline-.30:out["truncated"]=True;break
-            ident=intent['id']
-            try:
-                # Rebind the immutable blocked prefix separately. Its original JSON was
-                # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<150659 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
-                    prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
-                        FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
-                        JOIN decision_evidence_snapshots e USING(decision_key)
-                        WHERE p.id=? AND p.source='PRODUCTION_PAPER' AND p.action='BUY'""",(ident,)).fetchone()
-                    engine,sym,fam,term,unit,mkt=intent["key"]
-                    assert prior[0]==sym and stamp(prior[1])==intent["at"] and prior[2]==intent["gate"] and safe(prior[3])==intent["veto"]
-                    assert re.fullmatch("[a-f0-9]{64}",prior[4])
-                    out.setdefault("prior",[]).append(dict(id=ident,at=intent['at'],key=[sym,fam,mkt,unit,term],
-                        proof=prior[4],gate=prior[2],reason=safe(prior[3]),binding_only=True))
-                    continue
-                row=db.execute("""SELECT id,decision_key,symbol,decided_at,action,CASE WHEN action='SELL' AND length(CAST(features_json AS BLOB))<=524288
-                            THEN features_json END AS features_json FROM paper_decisions
-                            WHERE id=? AND source='PRODUCTION_PAPER'""",(ident,)).fetchone()
-                assert row['action']==intent['action']
-                if row['action']=='BUY':buy(row,ident)
-                elif row['decision_key'].startswith('FI_SELL:'):sale(row,ident)
-                else:out['issues']['OTHER_SALE']+=1
-            except (AssertionError,ValueError,IndexError,TypeError,KeyError,AttributeError,ArithmeticError) as e:
-                out['issues'][type(e).__name__]+=1
-        out['truncated']=out['truncated'] or len(byid)>700
-        assert len(json.dumps(out).encode())<=1300000 and db.total_changes==0
-        return out
-    deadline=time.monotonic()+4
-    observe("gates_cut",gates_cut)
-    deadline=time.monotonic()+4
-    observe("fi_proof",fi_proof)
-    def exit_history():
-        from collections import Counter,defaultdict
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
-        def metrics(s):
-            base=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]{1,24})",s))
-            m=re.match(r"(\d+) errores de lectura",s)
-            if m:base["read_errors"]=int(m.group(1))
-            return base
-        rows=db.execute("""SELECT id,decision_key,decided_at,symbol,reason FROM paper_decisions INDEXED BY idx_decision_hold_session
-          WHERE source='PRODUCTION_PAPER' AND action='HOLD' AND julianday(decided_at)>=julianday('2026-12-16T03:00:00Z')
-          AND julianday(decided_at)<=julianday(?) AND (reason LIKE 'EXIT_%' OR reason LIKE 'OPEN_%NEEDS_SUPERVISION%')
-          ORDER BY julianday(decided_at),id LIMIT 901""",(now.isoformat(),)).fetchall()
-        counts=defaultdict(Counter)
-        result=dict(held=[],issues=Counter(),truncated=len(rows)>900,period=counts)
-        for ident,key,at,symbol,reason in rows[:900]:
-            p=key.split(":",6)
-            if len(p)<6 or p[1]!=symbol:
-                result["issues"]["NO_KEY"]+=1;continue
-            one=dict(id=ident,at=stamp(at),sym=code(symbol),family=code(p[2]),why=safe(reason))
-            result["held"].append(one)
-            s=db.execute("""SELECT payload_sha256,CASE WHEN length(CAST(payload_json AS BLOB))<=131072 THEN payload_json END
-              FROM decision_evidence_snapshots WHERE decision_key=?""",(key,)).fetchone()
-            if not s or not s[1] or hashlib.sha256(s[1].encode()).hexdigest()!=s[0]:
-                result["issues"]["NO_SNAPSHOT"]+=1;continue
-            d=json.loads(s[1]); q=d["quote_used"]
-            assert d["decision_key"]==key and d["decision"]["action"]=="HOLD" and q["symbol"]==symbol
-            one.update(digest=s[0],observed=stamp(q["observed_at"]),decided=stamp(d["decision_at"]))
-            if (d.get("source_sha")or d.get("candidate_sha")):one["same_build"]=(d.get("source_sha")or d.get("candidate_sha"))==sys.argv[1]
-            z=d.get("inputs_used",{}).get("exit_signal_shadow") or {}
-            if z.get("mode")=="SHADOW" and z.get("entry_authority") is False and z.get("decision_effect")=="NONE":
-                one["shadow"]=whitelist(z,"state signal score reason samples diagnostic_error")
-            e=d.get("inputs_used",{}).get("exit_admission")
-            if not isinstance(e,dict) or e.get("reason")!=reason:
-                result["issues"]["MISSING_EXIT_EVIDENCE"]+=1;continue
-            tag=code(e.get("reader_state")) or "UNAVAILABLE"
-            dt=datetime.fromisoformat(e["evaluated_at"]).astimezone(TZ)
-            one.update(evaluated=dt.isoformat(),reader=tag,supervisor=code(e.get("supervisor_state")),
-                pulse=stamp(e.get("reader_heartbeat_at")),timing=metrics(e.get("reader_detail") or ""))
-            counts["before_1030" if (dt.hour,dt.minute)<(10,30) else "from_1030"][tag]+=1
-        return result
-    deadline=time.monotonic()+4
-    observe("exit_history",exit_history)
-    def market_scope():
-        from bu_instrument_catalog import iol_spot_catalog
-        from rc6_iol_market_gateway import iol_gateway_identities
-        from types import SimpleNamespace
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
-        # Use a view of this same pinned query-only transaction.
-        store=SimpleNamespace(path=str(path),connect=lambda:SimpleNamespace(execute=db.execute,close=lambda:None))
-        keys=iol_spot_catalog(store,now=now,include_contracts=True,eod_keys_only=True)
-        assert type(keys) is frozenset and len(keys)<=20000
-        wire=iol_gateway_identities(keys)
-        rows=[]
-        requests=Counter((k[0],k[1],k[4]) for k in wire)
-        for key in sorted(keys):
-            assert len(key)==5 and all(type(t) is str and t for t in key)
-            rows.append([code(t) for t in key]+[key in wire,requests[(key[0],key[1],key[4])]])
-        assert len(rows)==len(set(tuple(v[:5]) for v in rows))
-        assert len(json.dumps(rows,allow_nan=False).encode())<1800000 and db.total_changes==0
-        return dict(asof=now.isoformat(),keys=rows,families=Counter(x[1] for x in rows),wire=len(wire),
-                    status="AT_CUT_ONLY",entry_authority=False,real_orders_sent=0)
-    deadline=time.monotonic()+6
-    observe("market_scope",market_scope)
+    deadline=time.monotonic()+3
+    observe("caucion_proof",caucion_proof)
 
     def incidents():
         from rc6_operational_alerts import _CAUSES, IOL_AUTH, IOL_MARKET
@@ -1485,219 +781,113 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             open_incident=bool(current[0]) if current else None,health_at=stamp(current[1]) if current else None)
     deadline=time.monotonic()+2
     observe("incidents",incidents)
-    def exit_latency():
-        from be_paper_engine import PaperStore
-        from bs_instrument_contracts import utc_microseconds as micros,contract_from_metadata
-        from rc6_fixed_income_iol_evidence import iol_quote_book_fields
-        from functools import lru_cache
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
-        origin=local.replace(hour=10,minute=30,second=0,microsecond=0)
-        assert origin<=now and origin.date().isoformat()=="2026-12-16"
-        start=micros(origin)
-        def us(s):
-            t=micros(s)-start
-            assert 0<=t<=micros(now)-start
-            return t
-        def tag(s):return hashlib.sha256(str(s).encode()).hexdigest()[:24]
-        def nat(x):
-            assert type(x) is int and 0<=x<2**63
-            return x
-        bad=Counter()
-        hist=report.get("exit_history",{})
-        pulses={}
-        def add(t,state,detail,ident=None):
-            try:
-                if state not in ("READY","DEGRADED") or not detail:return
-                p=us(t)
-                n,v=int(detail["open_positions"]),int(detail["verified_books"])
-                if not 0<v<=n<=128:return
-                r=nat(int(Decimal(detail["round_seconds"])*1000000))
-                budget=detail["budget_round"]
-                assert budget in ("COMPLETE","NO_VERIFICADO") and r<=p
-                sample=[state,budget,r,n,v,int(detail["critical_cadence_seconds"])]
-                if p not in pulses:pulses[p]=[sample,[]]
-                assert pulses[p][0]==sample
-                if ident is not None:pulses[p][1].append(nat(ident))
-            except (ValueError,TypeError,KeyError,ArithmeticError,AssertionError):bad["pulse"]+=1
-        for x in hist.get("held",[]):
-            add(x.get("pulse"),x.get("reader"),x.get("timing"),x["id"])
-        for x in report.get("gates_cut",{}).get("rows",[]):
-            ev=x.get("frozen_exit") or x.get("exit") or {}
-            if x.get("gate")=="BLOCKED" and (x.get("reason") or "").startswith("EXIT_"):
-                add(ev.get("reader_heartbeat_at"),ev.get("reader_state"),ev.get("timing"),x["id"])
-        hb=db.execute("SELECT heartbeat_at,state,detail FROM paper_exit_reader_state WHERE id=1").fetchone()
-        if hb:add(hb[0],hb[1],dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]{1,24})",hb[2])))
-        rows=db.execute("""SELECT id,event_at FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-            WHERE event_type='IOL_EXIT_BOOK_PERSISTED' AND source='PRODUCTION_PAPER'
-            AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 161""",
-            (origin.isoformat(),now.isoformat())).fetchall()
-        times={}
-        for i,t in rows[:160]:
-            try:times[i]=us(t)
-            except (ValueError,TypeError,AssertionError):bad["event_time"]+=1
-        recent=list(times)[:100]
-        selected=set(recent)
-        audit_id=747897
-        if audit_id not in times:
-            target=db.execute("""SELECT event_at FROM paper_events WHERE id=? AND source='PRODUCTION_PAPER'
-                AND event_type='IOL_EXIT_BOOK_PERSISTED'""",(audit_id,)).fetchone()
-            if target:times[audit_id]=us(target[0])
-        if audit_id in times:selected.add(audit_id)
-        anomalies=[]
-        windows=[]
-        for p,(m,ids) in sorted(pulses.items())[:60]:
-            candidates=[i for i,t in times.items() if p-m[2]-1000000<=t<=p][:16]
-            selected.update(candidates)
-            windows.append([p,*m,ids,candidates])
-        # Fixed investigation intervals from the same wheel, including the third opening.
-        for i,t in times.items():
-            if len(selected)<470 and (1280000000<=t<=1380000000 or 1790000000<=t<=1990000000):selected.add(i)
-        keys={}
-        @lru_cache(64)
-        def held(pid):
-            a,b,c,d,e,t,z,f=db.execute("""SELECT symbol,asset_class,market,currency,settlement,opened_at,closed_at,
-                CASE WHEN length(CAST(features_json AS BLOB))<=262144 THEN features_json END FROM paper_positions
-                WHERE paper_id=? AND source='PRODUCTION_PAPER'""",(pid,)).fetchone()
-            assert re.fullmatch("[A-Z0-9./-]{1,24}",a) and b in ("BONOS","OBLIGACIONES","LETRAS","ACCIONES","CEDEARS","ETFS")
-            term=contract_from_metadata(a,b,json.loads(f)["financial_contract"])
-            assert term.key==(a,b,c,d,e)
-            return term,us(t),us(z) if z else None
-        def check_wire(family,metadata,read,age):
-            calls=nat(read["wire_calls"])
-            if read["asset_reused"] is True:
-                assert metadata and family in ("ACCIONES","CEDEARS","ETFS")
-                assert calls==0 and 0<=age<=120_000_000
-            else:
-                assert read["asset_reused"] is False and calls>=1
-        def parse(i):
-            pid,raw=db.execute("SELECT paper_id,CASE WHEN length(CAST(detail AS BLOB))<=8192 THEN detail END FROM paper_events WHERE id=?",(i,)).fetchone()
-            term,t,z=held(pid)
-            info=json.loads(raw)
-            sid=nat(info["snapshot_id"])
-            row=db.execute("""SELECT * FROM market_snapshots WHERE id=? AND source='PRODUCTION_PAPER'
-                AND (iol_native_rest_book IS NULL OR length(CAST(iol_native_rest_book AS BLOB))<=16384)
-                AND length(CAST(contract_json AS BLOB))<=65536""",(sid,)).fetchone()
-            q=PaperStore.quote_from_snapshot(row)
-            assert q is not None and q.contract==term and term.key==(q.symbol,q.asset_class,q.market,q.currency,q.settlement)
-            assert q.opening_block_reason=="IOL_EXIT_OBSERVATION_ONLY" and info["reader"]=="exit_reader"
-            native=q.iol_native_rest_book
-            a,d=info["reads"]
-            assert [a["endpoint"],d["endpoint"]]==["asset","depth"]
-            if q.asset_class in ("BONOS","LETRAS","OBLIGACIONES"):
-                iol_quote_book_fields(q,term.key,consumer="exit_reader")
-                assert info["book_sha256"]==native["raw_depth_sha256"]
-                gen=native["session_fingerprint"]
-            else:
-                assert native is None and q.metadata_source=="IOL_REST"
-                assert re.fullmatch("[0-9a-f]{64}",info["book_sha256"]) and q.bid>0 and q.ask>=q.bid
-                assert q.bid_size>0 and q.ask_size>0
-                gen=d["generation"]
-                assert re.fullmatch("[0-9a-f]{64}",gen)
-            assert a["generation"]==d["generation"]==gen
-            asset=us(a["received_at"])
-            seen=us(d["received_at"])
-            book=us(q.book_at)
-            assert book==us(info["book_at"]) and seen==us(q.observed_at)==us(info["received_at"])
-            if native is not None:assert asset==us(native["asset_received_at_utc"])
-            assert t<=seen<=times[i] and asset<=seen and book<=seen
-            if z is not None and seen>z:
-                if len(anomalies)<20:
-                    anomalies.append(dict(event=i,snapshot=sid,symbol=q.symbol,ref=tag(pid),opened=t,closed=z,
-                        asset=asset,seen=seen,book=book,recorded=times[i],reason="OBSERVED_AFTER_CLOSE"))
-                raise ValueError("OBSERVED_AFTER_CLOSE")
-            rpc=[]
-            for x in (a,d):
-                assert re.fullmatch("[0-9a-f]{64}",x["receipt_sha256"])
-                check_wire(q.asset_class,x is a,x,seen-asset)
-                rpc.append(nat(int(Decimal(str(x["rpc_elapsed_ms"]))*1000)))
-            stores=[nat(info["store_us"][k]) for k in ("connect","serialize","insert")]
-            ref=tag(pid)
-            keys[ref]=[q.symbol,q.asset_class,q.settlement,q.currency,q.market,t,z]
-            return [i,sid,ref,tag(gen),times[i],asset,seen,book,*rpc,a["wire_calls"],d["wire_calls"],*stores]
-        data=[]
-        for i in sorted(selected,key=lambda i:(i!=audit_id,i not in recent,-i))[:500]:
-            try:data.append(parse(i))
-            except sqlite3.Error:raise
-            except Exception as exc:
-                bad[type(exc).__name__]+=1
-                tb=exc.__traceback__
-                while tb.tb_next:tb=tb.tb_next
-                if len(anomalies)<20 and not (anomalies and anomalies[-1]["event"]==i):
-                    anomalies.append(dict(event=i,reason=type(exc).__name__,line=tb.tb_lineno))
-        # Contiguous current-portfolio traversals are samples, never a READY claim.
-        active=[tag(x[0]) for x in db.execute("""SELECT paper_id FROM paper_positions
-            WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN') ORDER BY opened_at,paper_id LIMIT 33""")]
-        full=[]
-        if 0<len(active)<=32 and all(k in keys for k in active):
-            index={x[0]:x for x in data}
-            group=[]
-            for i in reversed(recent):
-                x=index.get(i)
-                if not x:
-                    group=[]
-                    continue
-                if group and (x[3]!=group[-1][3] or group[-1][4]>x[5]):group=[]
-                if x[2]!=active[len(group)]:group=[]
-                if x[2]==active[len(group)] and x[5]>=max(keys[k][5] for k in active):group.append(x)
-                if len(group)==len(active):
-                    full.append([item[0] for item in group])
-                    group=[]
-        drops=[]
-        issues=db.execute("""SELECT id,event_at,paper_id,event_type,
-            CASE WHEN length(CAST(detail AS BLOB))<1024 THEN detail END
-            FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE source='PRODUCTION_PAPER'
-            AND event_type IN ('EXIT_BOOK_ERROR','IOL_EXIT_BOOK_SCOPE_CHANGED')
-            AND julianday(event_at) BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(event_at) DESC,id DESC LIMIT 161""",
-            (origin.isoformat(),now.isoformat())).fetchall()
-        for i,t,pid,kind,body in issues[:160]:
-            ref=tag(pid)
-            facts=dict(re.findall(r"(?:^|;)(stage|sqlite|iol_reason|elapsed_ms)=([A-Z0-9_.]{1,88})(?=;|$)",body or ""))
-            info=db.execute("SELECT symbol,asset_class,opened_at,closed_at FROM paper_positions WHERE paper_id=? AND source='PRODUCTION_PAPER'",(pid,)).fetchone()
-            if info:facts.update(symbol=code(info[0]),family=code(info[1]),opened=stamp(info[2]),closed=stamp(info[3]))
-            drops.append([i,stamp(t),kind,ref,facts])
-        out=dict(drops=drops,drops_truncated=len(issues)>160,origin=origin.isoformat(),unit="us",fields="event snapshot ref generation event_clock asset depth book asset_rpc depth_rpc asset_calls depth_calls connect serialize insert",
-            rows=data,keys=keys,pulses=windows,pulse_fields="pulse reader budget round open verified limit_seconds decisions nearby_events",
-            active=active,recent_ordered_sets=full,sets_are_not_round_receipts=True,indexed_events=len(times),
-            non_debt_authority="PERSISTED_EXIT_TIMING_ONLY_NOT_FI_BOOK",recent=recent,issues=bad,anomalies=anomalies,history_present="held" in hist,history_truncated=hist.get("truncated"),
-            tail_limit=160,bounded=len(rows)>160 or len(pulses)>60 or len(selected)>500,link="TEMPORAL_ONLY_NO_ROUND_ID",entry_authority=False)
-        assert len(json.dumps(out,allow_nan=False).encode())<=260000
+    def postclose_evidence():
+        from rc6_validation_projection import COMPACT_NAME, snapshot_path
+        import stat
+        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        def mark(s):return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns
+        def publisher(f):
+            if not f.exists():return dict(state="ABSENT")
+            a=f.lstat()
+            assert stat.S_ISREG(a.st_mode) and a.st_nlink==1 and 0<a.st_size<16*1024**2
+            buf=f.read_bytes()
+            p=json.loads(buf)
+            release=p.get("release") or {}
+            assert len(buf)==a.st_size and mark(f.lstat())==mark(a)
+            rows={}
+            def facts(v):
+                fields="state status reason evidence_status evidence_state status_code freshness evidence_grade currentness evidence_level coverage_state source scope obligated verified observed target expected blocked blockers ready count missing stale total".split()
+                return {k:(u if type(u) in (bool,int) else code(u)) for k,u in v.items() if k in fields and type(u) in (str,bool,int)}
+            for k,row in (p.get("milestones")or{}).items():
+                if not re.fullmatch("M(?:[0-9]|1[01])",k):continue
+                meta=row.get("context_evidence") or {}
+                rows[k]=dict(**facts(row),evidence={code(n):facts(d) for n,d in meta.items() if isinstance(d,dict) and facts(d)})
+            return dict(state="PUBLISHED",kind=code(p.get("audit_kind")),ledger=code(p.get("ledger_status")),
+                asof=stamp(p.get("generated_at")),sha256=hashlib.sha256(buf).hexdigest(),marker=release.get("candidate_sha")==sys.argv[1],
+                orders=code(p.get("real_money_state")),rows=rows)
+        f=snapshot_path()
+        out=dict(campaign=publisher(f),worker=publisher(f.with_name(COMPACT_NAME)))
+        try:
+            rp=receipt_path(path)
+            a=rp.lstat()
+            receipt=read_receipt(path,now)
+            wire=_read(rp)
+            assert receipt["receipt_sha256"]==wire["receipt_sha256"] and mark(rp.lstat())==mark(a)
+            ent=wire["entries"]
+            data=[]
+            for k,v in sorted(wire["targets"].items()):
+                t=ent.get(k) or {}
+                e=t.get("capture") or {}
+                data.append([code(v["symbol"]),code(v["market"]),v["required"],bool(e),
+                    code(t.get("reason")),code(t.get("status")),stamp(t.get("first_known_at")),code(t.get("capture_sha256"))])
+            assert len(data)<30001
+            out["eod"]=dict(day=code(receipt["session"]),known=stamp(receipt["known_at"]),last_success=stamp(receipt.get("source_success_at")),
+                current_build=receipt["source_sha"]==sys.argv[1],scope=code(receipt.get("obligatory_scope")),
+                hash=code(receipt["receipt_sha256"]),status=code(receipt.get("coverage_state")),
+                additional_status=code(receipt.get("reference_coverage_state")),required=receipt["required_native_series"],
+                verified=receipt["verified_native_series"],extra=receipt["reference_required_native_series"],
+                extra_verified=receipt["reference_verified_native_series"],truncated=receipt.get("reference_catalog_truncated"),
+                required_rows=[x for x in data if x[2]][:500],references=[x for x in data if not x[2]][:160],
+                authority=receipt["paper_entry_authority"])
+        except (OSError,ValueError,KeyError,AssertionError,TypeError) as ex:
+            out["eod"]=dict(status="NO_VERIFICADO",kind=type(ex).__name__,reason=code(str(ex)) if re.fullmatch(r"IOL_EOD_[A-Z_]+",str(ex)) else None)
         return out
     deadline=time.monotonic()+7
-    observe("exit_latency",exit_latency)
-    def carry_review():
-        from rc6_spot_carry import KEY,POLICY,_validated
+    observe("postclose_evidence",postclose_evidence)
+    def focus_review():
+        from be_paper_engine import PaperStore
+        from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
+        from rc6_fixed_income_runtime import quote_sha256
+        from datetime import timedelta
+        dt=datetime.fromisoformat
         assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
-        out=[]
-        for a in report["decisions_today"]["fills"]:
-            if a["side"]!="BUY_SIMULATED" or a["key"][1] not in ("ACCIONES","CEDEARS"):continue
-            p=db.execute("""SELECT p.* FROM paper_positions p JOIN paper_fills f USING(paper_id)
-                 WHERE f.id=? AND f.source=p.source AND f.source='PRODUCTION_PAPER'""",(a["id"],)).fetchone()
-            pid=p["paper_id"]
-            assert hashlib.sha256(str(pid).encode()).hexdigest()[:24]==a["ref"]
-            r=db.execute("SELECT * FROM paper_spot_carry WHERE paper_id=?",(pid,)).fetchone()
-            item=dict(fill=a["id"],ref=a["ref"],key=a["key"],exit=a["reason"],state=a["state"],decision=None)
-            out.append(item)
-            if r is None:continue
-            raw=r["receipt_json"]
-            assert len(raw)<=262144 and db.execute("""SELECT count(*) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
-                WHERE event_type='PAPER_SPOT_CARRY' AND julianday(event_at)=julianday(?) AND paper_id=?
-                AND source='PRODUCTION_PAPER' AND detail=?""",(r["evaluated_at"],pid,raw)).fetchone()[0]==1
-            y=json.loads(raw)
-            assert y["schema"]=="rc6.paper-spot-carry.v1" and y["policy"]==POLICY
-            assert y["identity"]=={k:p[k] for k in KEY} and y["quantity"]==str(p["quantity"])
-            assert y["decision"] in ("CARRY","EXIT") and all(y.get(k)==r[k] for k in ("decision","evaluated_at","resume_at","deadline_at","reference_net"))
-            assert datetime.fromisoformat(p["opened_at"])<=datetime.fromisoformat(y["evaluated_at"])<=now
-            if y["decision"]=="CARRY":assert _validated(db,p,r)==y
-            item.update(decision=y["decision"],at=stamp(y["evaluated_at"]),reason=code(y["reason"]),
-                resume=stamp(r["resume_at"]),deadline=stamp(r["deadline_at"]),sha256=hashlib.sha256(raw.encode()).hexdigest())
-            for k in ("max_hold_minutes","immediate_exit_net","reference_net","modeled_gap_net_mean","gap_downside","net_advantage_after_stress","bid"):
-                if k in y:
-                    v=Decimal(str(y[k]))
-                    assert v.is_finite() and len(str(v))<=64
-                    item[k]=str(v)
-        return dict(rows=out,entry_authority=False)
-    deadline=time.monotonic()+3
-    observe("carry_review",carry_review)
+        row=db.execute("""SELECT d.decision_key,d.decided_at,d.symbol,g.final_result,g.reason,
+          CASE WHEN length(CAST(g.detail_json AS BLOB))<=524288 THEN g.detail_json END,
+          e.payload_sha256,CASE WHEN length(CAST(e.payload_json AS BLOB))<=1048576 THEN e.payload_json END
+          FROM paper_decisions d JOIN trade_gate_evaluations g USING(decision_key)
+            JOIN decision_evidence_snapshots e USING(decision_key)
+          WHERE d.id=150659 AND d.source='PRODUCTION_PAPER' AND d.action='BUY'""").fetchone()
+        key,at,sym,gate,cause,detail,h,doc=row
+        assert sym=="YMCJO" and gate=="BLOCKED" and cause=="PAPER_SPECIALIZED_DECISION_VERIFICATION_FAILED"
+        assert hashlib.sha256(doc.encode()).hexdigest()==h and hashlib.sha256(detail.encode()).hexdigest()=="d762d250c3d447c4cd6aea6b9e6b56c6892c3db82a1e5496e93f967470094628"
+        b=json.loads(doc);d=json.loads(detail);v=b["inputs_used"];q=b["quote_used"]
+        assert b["decision_key"]==key and b["runtime"]["real_money_authorized"] is False and at==q["observed_at"]
+        p=v["fixed_income_exit_plan"];ev=v["fixed_income_runtime_evidence"]
+        assert ev["identity"]==p["identity"]==["YMCJO","OBLIGACIONES","BYMA","ARS","A-24HS"]
+        t0=dt(at);t1=dt(ev["decision_at"]);t2=dt(d["exit_admission"]["evaluated_at"])
+        assert t0<=t1<=t2<=now
+        dates={n:stamp(q.get(n)) for n in ("trade_at","book_at","observed_at")}
+        timing={n:round((t2-dt(t)).total_seconds(),6) for n,t in dates.items() if t}
+        ref=dict(proof=h,stage="HISTORICAL_ONLY",observed=dates,age_at_exit_check=timing,
+            model=t1.isoformat(),precheck=t2.isoformat(),intraday_review=bool(ev.get("intraday_review")),
+            plan_end=stamp(p.get("exit_at")),model_end=stamp(ev.get("exit_at")),minutes=p.get("max_hold_minutes"),
+            horizon_matches=dt(ev["exit_at"])==t1+timedelta(minutes=30) and p.get("exit_at")==ev["exit_at"] and p.get("max_hold_minutes")==30,
+            terms_match=ev["terms_sha256"]==p["model_terms_sha256"],reader_locked=d["exit_admission"].get("locked"),
+            verified_gate_fields={k:code(d[k]) for k in ("reason","verification_reason","specialized_error","admission_reason","veto") if k in d},
+            entry_authority=False)
+        sid=db.execute("""SELECT id FROM market_snapshots INDEXED BY idx_snapshot_identity
+            WHERE symbol=? AND asset_class=? AND settlement=? AND currency=? AND market=? AND observed_at=?
+            AND source='PRODUCTION_PAPER' ORDER BY id DESC LIMIT 3""",(sym,"OBLIGACIONES","A-24HS","ARS","BYMA",at)).fetchall()
+        ref["same_time_rows"]=len(sid)
+        checks=[]
+        for rid, in sid:
+            sample=db.execute("""SELECT * FROM market_snapshots WHERE id=? AND length(CAST(contract_json AS BLOB))<=65536 AND
+                length(CAST(iol_native_rest_book AS BLOB))<=16384""",(rid,)).fetchone()
+            if not sample:continue
+            quote=PaperStore.quote_from_snapshot(sample)
+            if quote_sha256(quote)!=ev['quote_sha256']:continue
+            if quote.iol_native_rest_book['receipt_sha256']!=ev['book_receipt_sha256']:continue
+            for t in (t1,t2):
+                try:
+                    iol_entry_market_evidence(quote,quote.contract.key,t)
+                    result="OK"
+                except ValueError as err:
+                    result=safe(str(err))
+                checks.append([rid,t.isoformat(),result])
+        ref["read_only_checks"]=checks
+        return ref
+    deadline=time.monotonic()+4
+    observe("focus_review",focus_review)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 17<=local.hour<18
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -2054,12 +1244,7 @@ def main():
     summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
     eod=report.get("eod") or {}
 
-    for key in ("shadow_cut","scan_cut","decisions_today"):
-        if key not in report:missing.append(key)
-    shadow=report.get("shadow_cut",{})
-    summary("LIVE",{**{k:v for k,v in shadow.items() if k!="plans"},"plans":{k:{a:b for a,b in v.items() if a not in ("examples","retained_rows")} for k,v in shadow.get("plans",{}).items()}})
-    scan=report.get("scan_cut",{})
-    summary("SCAN",{**{k:v for k,v in scan.items() if k!="rows"},"rows":{k:[{a:b for a,b in v.items() if a not in ("details","pair_keys")} for v in vs] for k,vs in scan.get("rows",{}).items()}})
+    if "decisions_today" not in report:missing.append("decisions_today")
     decisions=report.get("decisions_today",{})
     summary("DECISIONS",{**{k:v for k,v in decisions.items() if k not in ("holds","intents","fills")},"intents":len(decisions.get("intents",[])),"fills":len(decisions.get("fills",[]))})
 
@@ -2072,27 +1257,14 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
-    if "gates_cut" not in report:missing.append("gates_cut")
-    if "market_scope" not in report:missing.append("market_scope")
-    if "carry_review" not in report:missing.append("carry_review")
-    if "fi_proof" not in report:missing.append("fi")
-    elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
-    if "hour_census" not in report:missing.append("hour_census")
-    if "exit_history" not in report:missing.append("exit_decisions")
-    elif report["exit_history"].get("truncated"):missing.append("exit_history_capacity")
-    if "exit_latency" not in report:missing.append("latency")
-    if "fi_progress" in report:summary("PROBE_CLOCKS",report["fi_progress"])
-    if "fi_proof" in report:
-        fw=report["fi_proof"]
-        summary("FIXED_INCOME",{k:v for k,v in fw.items() if k not in ("rows","positions","movements","funds") and type(v) not in (list,dict)})
-    if "futures_replay" in report:
-        ds=report["futures_replay"]
-        summary("DERIVATIVES",{k:v for k,v in ds.items() if k not in ("options","series")})
-    if "merv" in report:summary("ETF",report["merv"])
-    if "venue_review" in report:summary("VENUE",report["venue_review"])
+    for k in ("postclose_evidence","incidents","caucion_proof","gate_ten"):
+        if k not in report:missing.append(k)
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
+    summary("PROJECTION",report.get("postclose_evidence"))
+    summary("FOCUS",report.get("focus_review"))
+    summary("INCIDENTS_END",{k:report.get("incidents",{}).get(k) for k in ("health_at","open_incident","delay_max")})
     summary("PREOPEN",dict(records=[x for x in sched.get("journal",{}).get("receipts",[])
          if x.get("unit")=="porota-preopen-rc6.service" and x.get("at","")>="2026-12-16T03:00"]))
     summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})

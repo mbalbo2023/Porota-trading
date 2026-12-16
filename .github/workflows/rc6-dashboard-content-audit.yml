@@ -1,4 +1,4 @@
-name: RC6 · Publish exact contract census and evidence gaps from the verified 17 ART snapshot READ_ONLY
+name: RC6 · Verify native fund obligations, finished trades and publication at 17 ART on 304 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -24,59 +24,58 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Retrieve only the closed session receipt
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          repo=repos/mbalbo2023/Porota-trading
-          test "$(gh api "$repo/actions/runs/49891376652" --jq '[.head_sha,.conclusion,.run_attempt]|@tsv')" = $'9a8993d01da60d6518457b9fd4d522dca6d2b89a\tsuccess\t1'
-          gh api "$repo/actions/artifacts/17044371510/zip" > "$RUNNER_TEMP/final.zip"
-          echo "4541998bce53ed6f6aa372171a7cbc2d5ba01cdd43cb41c82b70e08e20e175b3  $RUNNER_TEMP/final.zip" | sha256sum --check -
-      - name: Reconcile completed cycles against native decisions and actual trades
-        working-directory: ops/rc6_dashboard_content_audit
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-17) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          test "$(git -C installed-code rev-parse HEAD)" = 08f9a136deb51a80b087960865fd1d7a6cb4c71b
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
+          gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
+          umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B censo_20261216.py "$RUNNER_TEMP/final.zip" sha256:4541998bce53ed6f6aa372171a7cbc2d5ba01cdd43cb41c82b70e08e20e175b3 --detail
-          python3 -B acumulado_20261216.py 17
-          echo "fcfc598065de67aa4961099896e092287160f828c1829516b7886fd0b3f15ea8  acumulado_20261216_1700.csv" | sha256sum --check -
-          python3 -B cierre_claves_20261216.py "$RUNNER_TEMP/final.zip" sha256:4541998bce53ed6f6aa372171a7cbc2d5ba01cdd43cb41c82b70e08e20e175b3 312
-          python3 -B - <<'PY'
-          from collections import Counter
-          from decimal import Decimal as D
-          from pathlib import Path
-          import json, csv, os, hashlib
-          from rueda_20261216 import observed
-          def rows(name):
-              with open(name,newline='',encoding='utf-8') as f:return list(csv.DictReader(f))
-          root=Path(os.environ["RUNNER_TEMP"])
-          r=observed(root/"final.zip","sha256:4541998bce53ed6f6aa372171a7cbc2d5ba01cdd43cb41c82b70e08e20e175b3")
-          assert r["spot"]=="CLOSED" and not r["incidents"]["open_incident"]
-          assert r["fund_dates"]["runtime_receipt_match"] and not any(r["exposure_now"]["open_by_family"].values())
-          closes=r["decisions_today"]["fills"]
-          digest=hashlib.sha256(json.dumps(closes,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
-          gate=r["gate_ten"]
-          assert gate["source_match"] and gate["sha256"]=="498c703363b0cbb7532b097765b364641df350f59c5f63fed987d9fd8463ece3"
-          keys=rows("claves_20261216_312.csv")
-          assert sum(int(q["bought"]) for q in keys)==sum(int(q["sold"]) for q in keys)==39
-          total=sum(D(q["realised_ccy"]) for q in keys if q["realised_ccy"])
-          assert total==D("-2380.602940") and len(closes)==78
-          delta=rows("acumulado_20261216_1700.csv")
-          gaps=[(r["symbol"],r["evaluations_minus_native"]) for r in delta if r["evaluations_minus_native"] not in ("","0")]
-          assert sorted(gaps)==[("ALUA","-1"),("NVDA","-1")]
-          report=dict(snapshot=312,cut=r["market_scope"]["asof"],fill_count=len(closes),fills_sha256=digest,
-                      gate_sha256=gate["sha256"],turns=sum(int(k["scanner_turns"])+int(k["scalping_turns"]) for k in delta),
-                      keys=len(keys),exposure=r["exposure_now"]["open_by_family"],orphans=gaps,net=str(total),
-                      market_scope=r["market_scope"]["families"],host_access=False,real_orders_sent=0)
-          assert report["turns"]==20986 and report["keys"]==9713
-          print("CLOSED_SESSION_VERIFIED",json.dumps(report,sort_keys=True))
-          (root/"evidence"/"session.json").write_text(json.dumps(report,sort_keys=True))
-          PY
-          cp {censo,ciclos,eventos,nativos}_20261216_1600.csv acumulado_20261216_1700.csv claves_20261216_312.csv "$RUNNER_TEMP/evidence/"
-      - name: Preserve the verified census
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/post_release_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}
