@@ -1,4 +1,4 @@
-name: RC6 · Independently validate the immutable 1602 package and tested image outside the host READ_ONLY
+name: RC6 · Read and authenticate the original failed set and closing balances 338 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -24,53 +24,58 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
-          path: candidate
           persist-credentials: false
-      - name: Check protected refs and retrieve the exact existing release only
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5d5dbdab403dcf2b3bf579441b7fd9779738d596
+          path: installed-code
+          persist-credentials: false
+      - name: Check the exact installed release and pinned tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          repo=repos/mbalbo2023/Porota-trading
-          test "$(gh api "$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq .object.sha)" = bb273c3fb27c405d6db1c228341ea316df5a9166
-          test "$(gh api "$repo/pulls/1414" --jq .head.sha)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
-          test "$(git -C candidate rev-parse HEAD)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
-          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = 204c027bd786e73fc5e731e6986faabb714eb625
-          gh api "$repo/pulls/1414" | jq -e --arg rev "$(git -C candidate rev-parse HEAD)" --arg target "$(gh api "$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq .object.sha)" '.state=="open" and .draft==false and .merged==false and .head.sha==$rev and .base.sha==$target and .base.ref=="deploy/rc6-pr69-isolated-20260915"' > /dev/null
-          gh api "$repo/actions/runs/49913159535" > "$RUNNER_TEMP/check.json"
-          gh api "$repo/actions/artifacts/17052523943" > "$RUNNER_TEMP/metadata.json"
-          gh api "$repo/actions/artifacts/17052523943/zip" > "$RUNNER_TEMP/release.zip"
-          echo "e43db144f8500bbcd33f5c41a07a9b619ec5e3023bb08ad243248f9c6c3f1b6d  $RUNNER_TEMP/release.zip" | sha256sum --check -
-      - name: Verify release, image, manifest, tests and immutable archive without a rebuild
-        working-directory: candidate
+          case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-19) ;; *) exit 1 ;; esac
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = bb273c3fb27c405d6db1c228341ea316df5a9166
+          test "$(git -C installed-code rev-parse HEAD)" = 5d5dbdab403dcf2b3bf579441b7fd9779738d596
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 38e8ceca31a6c5ae869c575c0912a636e44e50eb
+          gh run download 49906216114 --name porota-runtime-49906216114-1 --dir "$RUNNER_TEMP/rc6-attestation"
+
+      - name: Check probe syntax and embedded Python before the read
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib
+          source = pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_now.py").read_text()
+          tree = ast.parse(source)
+          compile(tree, "audit", "exec")
+          for stmt in tree.body:
+              if isinstance(stmt, ast.Assign) and getattr(stmt.targets[0], "id", "") in ("OBSERVER", "PROBE"):
+                  compile(ast.literal_eval(stmt.value), "embedded", "exec")
+          PY
+          python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read a single PAPER snapshot with event counts and the active release
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
+          umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B - <<'PY'
-          from scripts.porota_actions_release import validate_artifact,validate_run,extract_artifact,validate_release_run
-          from scripts.porota_release import verify_release
-          import json,os
-          from pathlib import Path
-          root=Path(os.environ['RUNNER_TEMP'])
-          run=json.loads((root/'check.json').read_bytes())
-          art=json.loads((root/'metadata.json').read_bytes())
-          assert run["id"]==49913159535 and run["run_attempt"]==1 and art["id"]==17052523943
-          assert art["digest"]=="sha256:e43db144f8500bbcd33f5c41a07a9b619ec5e3023bb08ad243248f9c6c3f1b6d" and art['size_in_bytes']==316477552
-          validate_run(run,'23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b')
-          validate_artifact(art,run,'23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b')
-          p=root/'unpacked'
-          extract_artifact(root/'release.zip',p,art["digest"])
-          f=verify_release(p,expected_sha='23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b',expected_tree='204c027bd786e73fc5e731e6986faabb714eb625',repository=Path.cwd())
-          validate_release_run(f,run)
-          test=json.loads((p/'code-tests.json').read_bytes())
-          summary={k:f[k] for k in ('image_id','source_sha','source_tree','build_run_id','build_run_attempt')}|{k:test[k] for k in ('executed','failed','errors','skipped')}
-          assert summary["executed"]>0 and summary["failed"]==summary["errors"]==summary["skipped"]==0
-          summary.update(id=art["id"],digest=art["digest"],bytes=art["size_in_bytes"],promoted=False,host_access=False)
-          (root/'evidence'/'package.json').write_text(json.dumps(summary,sort_keys=True))
-          print('VERIFIED_PACKAGE',json.dumps(summary,sort_keys=True))
-          PY
-      - name: Preserve independent package receipt
+          result=0
+          for mode in inspect; do
+            echo "Checking $mode"
+            PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B -m ops.rc6_dashboard_content_audit.read_wheel_now "$RUNNER_TEMP/evidence/$mode.json" "$RUNNER_TEMP/rc6-attestation/runtime.json" "$mode" || result=1
+          done
+          exit "$result"
+      - name: Verify ledger scenarios, source identity, clocks and scope off host
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/evidence/inspect.json"
+          python3 -B ops/rc6_dashboard_content_audit/post_release_20261216.py "$RUNNER_TEMP/rc6-attestation/runtime.json" "$RUNNER_TEMP/evidence/inspect.json"
+      - name: Preserve sanitized observations by session
+        if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}
