@@ -234,6 +234,75 @@ def require_journal_session(page, origin, today):
     return {"historical_empty": True, "operator_selected": True, "today_cohorts": initial, "detail_focus": True}
 
 
+def daily_volume_fixture(path, now):
+    """Synthetic counts from #1093's twenty-session audit and #301's retained book.
+
+    One deterministic cohort lets us prove the UI counts positions once, even
+    when the first 50 exits each use two fills. No runtime rows are copied.
+    """
+    from be_paper_engine import PaperStore
+
+    store = PaperStore(str(path))
+    stamp = now.isoformat()
+    previous = (now - timedelta(days=3)).isoformat()
+    future = (now + timedelta(minutes=1)).isoformat()
+    opened = (now - timedelta(minutes=10)).isoformat()
+    partial = (now - timedelta(minutes=1)).isoformat()
+    with store.connect() as db:
+        db.executemany("""INSERT INTO paper_decisions VALUES(
+            NULL,'PRODUCTION_PAPER','S1',?,?,'T000','HOLD','78','SCORE_BELOW','{}')""",
+            ((f"hold-{i}", stamp if i < 4421 else previous) for i in range(40318)))
+        db.executemany("""INSERT INTO trade_gate_evaluations VALUES(
+            NULL,?,?,'T000','HOLD','HOLD','HOLD',?,'SCORE_BELOW',NULL,'{"reason_code":"SCORE_BELOW"}')""",
+            ((stamp if i < 308 else future if i == 308 else previous, f"gate-{i}",
+              "BLOCKED" if i < 277 else "HOLD") for i in range(40318)))
+        for i in range(174):
+            key = f"position-{i}"
+            db.execute("""INSERT INTO paper_positions(paper_id,source,strategy_version,symbol,asset_class,
+                settlement,status,quantity,entry_price,entry_cost,stop_price,target_price,opened_at,closed_at,
+                exit_price,exit_cost,gross_pnl,net_pnl,close_reason,features_json) VALUES(
+                ?,'PRODUCTION_PAPER','S1','T000','ACCIONES','INMEDIATA','CLOSED','2','100','2','90','110',
+                ?,?,'103','2','6','2','EOD','{}')""", (key, opened, stamp))
+            db.execute("""INSERT INTO paper_fills VALUES(
+                NULL,?,'PRODUCTION_PAPER','BUY_SIMULATED',?,'2','100','2','0')""", (key, opened))
+            for at, qty in ([(partial, 1), (stamp, 1)] if i < 50 else [(stamp, 2)]):
+                fill = db.execute("""INSERT INTO paper_fills VALUES(
+                    NULL,?,'PRODUCTION_PAPER','SELL_SIMULATED',?,?,'103',?,'0')""", (key, at, qty, qty))
+                if qty == 1:
+                    db.execute("""INSERT INTO paper_spot_sales VALUES(
+                        ?,?,'1','3','1','102',?,'PAPER_CONSERVATIVE_CALENDAR','EOD')""", (fill.lastrowid, key, at))
+        counts = {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in
+                  ("paper_positions", "paper_fills", "paper_decisions", "trade_gate_evaluations")}
+    return counts
+
+
+def require_daily_volume(page, path, now, proof):
+    """Use the real submenu, production schema and production date filters."""
+    from playwright.sync_api import expect
+
+    proof["counts"] = daily_volume_fixture(path, now)
+    proof["plan"] = visual.daily_hold_plan(path, now=now)
+    visual.check_daily_hold_plan(proof["plan"])
+    with serve_fixture(path) as origin:
+        page.goto(origin + "/analitica", wait_until="domcontentloaded")
+        target = "/analitica/cierre-diario"
+        row = proof["route"] = {"path": target}
+        visual.audit_route(page, origin, target, CANONICAL_PATHS[target], row)
+        assert row["menu_click_verified"] and "request_ms" in row["menu_event"]
+        assert "store_query_ms" in row["menu_event"]
+        expect(page.locator("#terminal-content")).to_contain_text(
+            "HOLD del motor PAPER 4421. Gates de admisión · BLOCKED 277 · HOLD 31.")
+        group = page.locator("#main-table tr[data-row]")
+        expect(group).to_have_count(1)
+        for label, value in (("Muestra (trades)", "174,00"), ("PnL neto", "Resultado positivo: 348,00 ARS"),
+                             ("Costos", "696,00 ARS")):
+            expect(group.locator(f"td[data-label='{label}']")).to_have_text(value)
+        group.locator("button[data-detail-dialog]").click()
+        expect(group.get_by_role("dialog")).to_contain_text("174/174 cierres con causa registrada")
+        page.keyboard.press("Escape")
+        proof["reconciled"] = True
+
+
 def require_family_execution(page, origin, root):
     """Compare each opened family dialog with its exact offline worker receipt."""
     from rc6_shadow_runtime import family_execution
@@ -306,6 +375,8 @@ def run_exact(output, channel):
             validation_script_sent = Event()
             with serve_fixture(database, slow_navigation=True, validation_script_sent=validation_script_sent) as base_url:
                 with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
+                    require_daily_volume(browser.new_page(), Path(temporary) / "volume.db", now,
+                                         result.setdefault("daily_volume", {}))
                     result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
                     result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
                     result["daily_journal_session"] = require_journal_session(browser.new_page(), base_url, now)

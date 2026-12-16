@@ -325,7 +325,12 @@ def _register(row, evidence, checkpoint, settings, session_policy, at):
             price, entry["quantity"], ident[1], currency=ident[3]):
         raise ValueError("FACTUAL_ENTRY_COST_AUTHORITY_MISMATCH")
     fees = paper_fee_model(ident[1])
-    baseline = ExitPolicy("FACTUAL_BASELINE", 1-stop/price, target/price-1, hold*60)
+    # This laboratory replays fixed clocks. It cannot reproduce a risk
+    # decision made later by the PAPER supervisor on a different book.
+    conditional = (exit_policy.get("eod_disposition") == "REASSESS_AT_EOD"
+                   or bool(exit_policy.get("max_hold_review")))
+    baseline = ExitPolicy("FIXED_CLOCK_BASELINE" if conditional else "FACTUAL_BASELINE",
+                          1-stop/price, target/price-1, hold*60)
     volatility, missing = _volatility(checkpoint["history"], entry, entry["decision_at"])
     policies, hypotheses, fingerprint = [baseline], {}, digest(asdict(baseline))
     if volatility:

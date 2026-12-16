@@ -20,6 +20,7 @@ EVIDENCE_SCHEMA = "rc6.fi-native-iol-intraday-input.v1"
 AUTHORITY = "VERSIONED_PAPER_INTRADAY_MODEL_IOL_DATED_NOMINAL_ECONOMICS"
 FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
 STRATEGY_IDS = {family: "FI_NATIVE_INTRADAY_" + family + "_PAPER_V1" for family in FAMILIES}
+PROPOSAL_POLICY = "PRE_REVIEW_FULL_PRINCIPAL_V1"
 
 
 def _canonical(value):
@@ -32,6 +33,7 @@ def digest(value):
 
 def policy_digest():
     from rc6_shadow_runtime import debt_execution as debt
+    proposal = os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
                    "normalized_nominals": debt.ADAPTIVE_SHA256,
@@ -41,6 +43,7 @@ def policy_digest():
                    "treasury_terms_dec15": debt.debt_issuer.DEC15_SHA256,
                    "treasury_schedule_dec15": debt.LECAP_SHA256,
                    "market": debt.MARKET_SHA256, "max_quantity_vn": debt.MAX_QUANTITY,
+                   **({"proposal": proposal} if proposal != "LEGACY" else {}),
                    "max_cash_ars": debt.MAX_CASH_ARS, "horizon_seconds": debt.HORIZON.total_seconds(),
                    "entry_model": "EXISTING_DEBT_SHADOW_LIQUIDITY_MODEL",
                    "depth_unit": "PAPER_ASSUMED_VN", "payments": "NO_PROJECTED_CASH_BOOKING"})
@@ -137,7 +140,38 @@ def market_policy(store, identity, contract, at):
             "depth_size_unit": "PAPER_ASSUMED_VN", "account_tariff_verified": False}, costs, policy_digest()
 
 
-def strategy_inputs(store, quote, at):
+def quantity_proposal(contract, cost, at, *, depth_limit, entry_price, initial_cash, risk_pct):
+    """Bound a proposal before review. The live account can only veto it later."""
+    from rc6_shadow_runtime.debt_execution import MAX_CASH_ARS, MAX_QUANTITY
+    minimum = contract.quantity(contract.minimum_quantity)
+    step, available = contract.quantity_step, contract.quantity(depth_limit)
+    price = decimal_value(entry_price, "buy", positive=True)
+    fraction = decimal_value(risk_pct, "risk", positive=True)
+    initial = decimal_value(initial_cash, "capital", positive=True)
+    if (contract.family not in FAMILIES or contract.key[2:] != ("BYMA", "ARS", "A-24HS")
+            or contract.key != cost.market_data_identity or cost.binding_error(at)
+            or step != step.to_integral_value() or available > MAX_QUANTITY or fraction > 1):
+        raise ValueError("FI_MODEL_PROPOSAL_INPUT_INVALID")
+    budget = min(MAX_CASH_ARS, initial * fraction)
+    # At most ten verified nominal units. Reprice each whole lot including
+    # currency rounding. No fee proration or anticipated intraday rebate.
+    qty = available
+    while qty >= minimum:
+        gross = price * contract.cash_multiplier * qty
+        fee = cost.leg_cost(gross, decision_at=at)
+        if gross + fee <= budget:
+            return {"policy": PROPOSAL_POLICY, "price_with_slippage": str(price),
+                    "initial_cash_ars": str(initial), "risk_fraction": str(fraction),
+                    "ceiling_ars": str(budget), "depth_capped_vn": str(available),
+                    "minimum_quantity_vn": str(minimum), "quantity_step": str(step),
+                    "quantity_vn": str(contract.quantity(qty)), "entry_fee": str(fee),
+                    "principal_at_risk": str(gross + fee), "account_capacity_granted": False,
+                    "cost_policy_sha256": cost.diagnostic()["policy_sha256"]}
+        qty -= step
+    raise ValueError("FI_MODEL_PROPOSAL_BELOW_MINIMUM")
+
+
+def strategy_inputs(store, quote, at, *, proposal_broker=None):
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
     from rc6_fixed_income_runtime import quote_sha256
     from rc6_performance.costs import paper_quote_cost_contract
@@ -171,10 +205,24 @@ def strategy_inputs(store, quote, at):
                       "ask_size": quote.ask_size, "last": quote.last,
                       "provider_book_at": quote.book_at, "provider_observed_at": quote.trade_at}}
     case = debt._row(key, at.astimezone(debt.TZ).date().isoformat(), debt.OBSERVED, terms)
-    opened = debt._step(case, key, terms, at, book)
     costs = paper_quote_cost_contract(quote, at)
     if costs.binding_error(at):
         raise ValueError("FI_MODEL_PAPER_COST_UNVERIFIED")
+    proposal = os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
+    propose = None
+    if proposal == PROPOSAL_POLICY:
+        if (quote.metadata_source != "IOL_REST" or proposal_broker is None
+                or proposal_broker.store is not store or not 0 <= proposal_broker.slippage < 1):
+            raise ValueError("FI_MODEL_PROPOSAL_BROKER_UNVERIFIED")
+
+        def propose(limit):
+            price = proposal_broker._spot_fill_price(quote.ask, side="BUY", contract=quote.contract, at=at)
+            return quantity_proposal(quote.contract, costs, at, depth_limit=limit, entry_price=price,
+                                     initial_cash=proposal_broker.initial_balances["ARS"],
+                                     risk_pct=proposal_broker.risk_pct)
+    elif proposal != "LEGACY":
+        raise ValueError("FI_MODEL_PROPOSAL_POLICY_UNVERIFIED")
+    opened = debt._step(case, key, terms, at, book, propose=propose)
     receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
                "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
                "identity": list(key), "quote_sha256": quote_sha256(quote),
@@ -185,6 +233,8 @@ def strategy_inputs(store, quote, at):
                "issuer_check": terms.get("issuer_check"),
                "account_tariff_verified": False, "oos_edge_verified": False,
                "projected_payments_booked": False, "paper_only": True, "real_routes_used": []}
+    if propose:
+        receipt["quantity_proposal"] = dict(opened["detail"]["quantity_proposal"])
     return {"paper_model": SCHEMA, "case": opened, "runtime_evidence": receipt,
             "cost_contract": costs.diagnostic(), "source_kind": "IOL_REST"}
 
@@ -226,7 +276,7 @@ def decide(quote, engine, at, inputs):
     return "BUY", Decimal(1), "FI_NATIVE_INTRADAY_MODEL_CANDIDATE", features
 
 
-def verify_admission(store, quote, plan, evidence, at):
+def verify_admission(store, quote, plan, evidence, at, *, proposal_broker=None, model_entry=None):
     """Recompute exact model/market binding under the admission transaction."""
     from rc6_fixed_income_runtime import quote_sha256
     if (not isinstance(evidence, dict) or evidence.get("schema") != EVIDENCE_SCHEMA
@@ -247,6 +297,7 @@ def verify_admission(store, quote, plan, evidence, at):
     iol_entry_market_evidence(quote, quote.contract.key, now)
     if digest(nominal_terms(quote.contract.key, quote.contract, now, store=store)) != evidence["terms_sha256"]:
         raise ValueError("FI_MODEL_TERMS_CHANGED_BEFORE_ADMISSION")
-    actual = strategy_inputs(store, quote, decision)
-    if actual["runtime_evidence"] != evidence or actual["case"]["detail"]["quantity_vn"] != plan["quantity_vn"]:
+    actual = strategy_inputs(store, quote, decision, proposal_broker=proposal_broker)
+    if (actual["runtime_evidence"] != evidence or actual["case"]["detail"]["quantity_vn"] != plan["quantity_vn"]
+            or ("quantity_proposal" in evidence and actual["case"] != model_entry)):
         raise ValueError("FI_MODEL_CHANGED_BEFORE_ADMISSION")

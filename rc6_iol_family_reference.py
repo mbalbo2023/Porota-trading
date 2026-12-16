@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, sqlite3, math, re, time
 from contextlib import closing
 from decimal import Decimal, DecimalException
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -195,6 +195,32 @@ def _catalog(db:str):
         c.close();return rows
     except sqlite3.Error:return []
 
+
+def _fund_catalog(db):
+    """Read only the BYMA candidates the native fund adapter can consume.
+
+    Resolve the distinct stored labels with the same family mapper as the
+    mixed collector. No need for descriptions, option chains or metadata.
+    """
+    try:
+        with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as c:
+            c.execute("PRAGMA query_only=ON")
+            c.execute("BEGIN")
+            families = [row[0] for row in c.execute(
+                "SELECT DISTINCT instrument_type FROM financial_instrument_catalog WHERE market='BYMA'")
+                if canonical_family(row[0]) == "FCI"]
+            if not families:
+                return []
+            c.row_factory = sqlite3.Row
+            slots = ",".join("?" for _ in families)
+            return [dict(row) for row in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement
+                FROM financial_instrument_catalog WHERE instrument_type IN ({slots}) AND market='BYMA'
+                  AND currency IN ('ARS','USD') AND upper(status) IN ('AVAILABLE','STALE','OBSERVED_SHADOW')""",
+                families)]
+    except (OSError, sqlite3.Error):
+        return []
+
+
 def _rotate(values:list[str], state:dict, key:str):
     vals=sorted(set(values))
     if not vals:return None
@@ -294,28 +320,32 @@ def _prior_exact_close_rejection(read):
             and read.get("nav_window_policy") != EXACT_NAV_WINDOW_POLICY)
 
 
-def _fund_retry_pending(read, at):
+def _fund_retry_not_before(read, at):
     from rc6_iol_daily_bar import DAILY_BAR_POLICY_VERSION
 
     if not isinstance(read, dict) or read.get("state") not in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND", "READ_FAILED"}:
-        return False
+        return at
     last = datetime.fromisoformat(read["attempted_at"])
     if last > at:
         raise ValueError("FCI_DAILY_HISTORY_CAPTURE_REWIND")
     if read.get("reason") in {"IOL_GATEWAY_MARKET_WINDOW_CLOSED", "IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED",
                               "IOL_GATEWAY_RATE_HOLD", "IOL_REST_AUTH_ON_HOLD"}:
-        return False  # Reevaluate the unchanged gateway window/reservation at the next tick.
+        return at  # Reevaluate the unchanged gateway window/reservation at the next tick.
     if read["state"] in {"SYMBOL_NOT_FOUND", "HISTORY_NOT_FOUND"}:
         zone = ZoneInfo("America/Argentina/Buenos_Aires")
-        return last.astimezone(zone).date() == at.astimezone(zone).date()
+        return datetime.combine(last.astimezone(zone).date() + timedelta(days=1), datetime.min.time(), zone)
     if (_prior_exact_close_rejection(read) or
             (read.get("stage") == "DAILY_BARS" and read.get("reason") in _FUND_NORMALIZATION_FAILURES
              and read.get("normalization_policy") != DAILY_BAR_POLICY_VERSION)):
         # A previous parser's rejection is not a new parser's negative source
         # observation. Retry once through the same owner/quota; any new failure
         # is stamped below and keeps the existing one-hour suppression.
-        return False
-    return (at - last).total_seconds() < 3600
+        return at
+    return last + timedelta(hours=1)
+
+
+def _fund_retry_pending(read, at):
+    return _fund_retry_not_before(read, at) > at
 
 
 def _fund_asset_reference_valid(asset, symbol, variants, at):
@@ -369,10 +399,10 @@ def _fund_due(prior, symbol, variants, at):
         return True
 
 
-def _fund_valuation_obligation(db_path, prior, at, *, reserved=None):
+def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=None):
     """Prefer the missing official mark of an open native PAPER obligation."""
     from bs_instrument_contracts import aware_datetime
-    from rc6_fund_nav_history import observed_history, valuation_complete
+    from rc6_fund_nav_history import observed_history, required_valuation_date, valuation_complete
     from rc6_fund_paper_runtime import NATIVE_SCHEMA
 
     zone = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -380,7 +410,7 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None):
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=.2)) as connection:
             connection.execute("PRAGMA query_only=ON")
-            rows = connection.execute("""SELECT l.instrument, e.occurred_at
+            rows = connection.execute("""SELECT l.instrument, e.occurred_at, l.state, l.updated_at
                 FROM paper_family_lifecycle l
                 JOIN paper_family_lifecycle_events opening ON opening.lifecycle_id=l.lifecycle_id
                     AND opening.family='FCI' AND opening.to_state='SUBSCRIBE_REQUESTED'
@@ -388,23 +418,36 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None):
                     AND e.to_state=CASE WHEN l.state='REDEEM_REQUESTED'
                         THEN 'REDEEM_REQUESTED' ELSE 'SUBSCRIBE_REQUESTED' END
                 WHERE l.family='FCI' AND l.currency='ARS'
-                    AND l.state IN ('SUBSCRIBE_REQUESTED','PENDING','REDEEM_REQUESTED')
+                    AND l.state IN ('SUBSCRIBE_REQUESTED','PENDING','REDEEM_REQUESTED','SETTLED','NAV_MARKED')
                     AND CASE WHEN json_valid(opening.detail_json)
                         THEN json_extract(opening.detail_json,'$.fci_entry_v1.schema') = ?
                             AND json_extract(opening.detail_json,'$.fci_entry_v1.symbol') = l.instrument
                             AND json_extract(opening.detail_json,'$.fci_entry_v1.currency') = l.currency
                             AND json_extract(opening.detail_json,'$.fci_entry_v1.market') = 'BCBA' END
-                ORDER BY e.occurred_at, l.lifecycle_id LIMIT 64""", (NATIVE_SCHEMA,)).fetchall()
+                ORDER BY l.state IN ('SETTLED','NAV_MARKED'), e.occurred_at, l.lifecycle_id
+                LIMIT 64""", (NATIVE_SCHEMA,)).fetchall()
     except (OSError, sqlite3.Error):
         return None
 
     histories = prior.get("fci_nav_histories") or {}
     reads = prior.get("fci_nav_reads") or {}
     due = []
-    for symbol, requested_at in rows:
+    for symbol, requested_at, state, updated_at in rows:
+        held = state in {"SETTLED", "NAV_MARKED"}
         try:
-            requested = aware_datetime(requested_at).astimezone(zone).date()
-        except (ValueError, TypeError):
+            opened = aware_datetime(requested_at)
+            requested = opened.astimezone(zone).date()
+            if held:
+                # Stage the latest completed session for the next review.
+                # Only native_advancement can apply the mark or move cash.
+                if not opened <= aware_datetime(updated_at) <= at:
+                    continue
+                today = at.astimezone(zone).date()
+                completed = today if valuation_complete(today, at) else required_valuation_date(at)
+                if completed < requested:
+                    continue
+                requested = completed
+        except (KeyError, OSError, ValueError, TypeError):
             continue
         if not isinstance(symbol, str) or not REST_SYMBOL.fullmatch(symbol) or not valuation_complete(requested, at):
             continue
@@ -425,20 +468,23 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None):
         attempted = ""
         if isinstance(read, dict):
             try:
-                if _fund_retry_pending(read, at):
-                    continue
+                retry = _fund_retry_not_before(read, at)
                 if read.get("requested_valuation_date") == day:
                     last = aware_datetime(read["attempted_at"])
-                    if last > at or (read.get("state") != "DEFERRED"
-                                     and (at - last).total_seconds() < 3600
-                                     and not _prior_exact_close_rejection(read)):
+                    if last > at:
                         continue
+                    if read.get("state") != "DEFERRED" and not _prior_exact_close_rejection(read):
+                        retry = max(retry, last + timedelta(hours=1))
                     attempted = last.astimezone(timezone.utc).isoformat()
+                if retry > at:
+                    if waiting is not None:
+                        waiting.append((retry, day, symbol))
+                    continue
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
-        due.append((attempted, day, symbol))
+        due.append((held, attempted, day, symbol))
     if due:
-        _, day, symbol = min(due)
+        _, _, day, symbol = min(due)
         return symbol, day
     return None
 
@@ -455,21 +501,29 @@ def fund_daily_read_due(*, root:Path|str|None=None, db_path:str|None=None, now=N
     base = Path(root) if root is not None else DEFAULT_ROOT
     prior = _load(base / "iol_family_reference_latest.json")
     db = db_path or DEFAULT_DB
-    reserved = set()
-    obligation = _fund_valuation_obligation(db, prior, at, reserved=reserved)
+    reserved, waiting = set(), []
+    obligation = _fund_valuation_obligation(db, prior, at, reserved=reserved, waiting=waiting)
     inventory = prior.get("fci") if isinstance(prior.get("fci"), list) else []
     if obligation:
         symbol, required = obligation
         reason = "FCI_PAPER_EXACT_VALUATION_DUE"
     elif not pending_only:
         seeds = inventory or _prior_fund_seeds(at)
-        symbol, _ = _fund_asset_candidate(_catalog(db), seeds, dict(prior.get("rotation") or {}),
+        symbol, _ = _fund_asset_candidate(_fund_catalog(db), seeds, dict(prior.get("rotation") or {}),
             due=lambda symbol, variants: symbol not in reserved and _fund_due(prior, symbol, variants, at))
         reason = "FCI_NATIVE_IDENTITY_OR_VALUATION_DUE" if symbol else "FCI_NATIVE_VALUATION_RETAINED_OR_RETRY_PENDING"
     else:
         symbol, reason = None, "FCI_NO_DATED_OBLIGATION_DUE"
+    retry = {}
+    if not symbol and waiting:
+        # A read on cooldown is still a dated obligation. Do not replace its
+        # valuation date by yesterday's generic discovery floor.
+        next_at, required, pending_symbol = min(waiting)
+        reason = "FCI_PAPER_EXACT_VALUATION_RETRY_PENDING"
+        retry = dict(pending_symbol=pending_symbol, retry_not_before=next_at.isoformat(),
+                     waiting_obligations=len(waiting))
     return {"due": symbol is not None, "status": "DUE" if symbol else "NOT_DUE",
-            "reason": reason,
+            "reason": reason, **retry,
             "symbol": symbol, "required_valuation_date": required, "maximum_symbols": 1,
             "maximum_market_calls": 3, "retry_interval_seconds": 3600}
 
@@ -1094,7 +1148,9 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     section_states=(dict(prior.get("section_states") or {})
                     if funds_only and prior_transport == transport else {})
     section_observed_at=dict(prior.get("section_observed_at") or {})
-    catalog=_catalog(db)
+    # An exact PAPER obligation already has a ledger symbol and date.
+    # A general fund-only warmup never evaluates unrelated option chains.
+    catalog = ([] if obligation else _fund_catalog(db)) if funds_only else _catalog(db)
     fixed_rows=[r for r in catalog if not funds_only
                 if canonical_family(r.get("instrument_type")) in {"BONOS","LETRAS","OBLIGACIONES"}]
     fixed_by_identity={"|".join(str(r.get(k) or "").upper() for k in ("ticker","instrument_type","market","currency","settlement")):r for r in fixed_rows if r.get("ticker")}

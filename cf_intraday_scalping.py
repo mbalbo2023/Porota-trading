@@ -1372,10 +1372,14 @@ def promote_paper_candidate(store, record, *, at):
     except (ValueError, TypeError, InvalidOperation) as exc:
         return str(exc)
     from rc6_dynamic_universe.common import digest
-    prefix = "scalping-native:" + digest(_identity(record)) + ":" + str(candidate["evaluated_at"]) + ":"
+    prefix = "scalping-native:" + digest(_identity(record)) + ":" + str(candidate["evaluated_at"])
+    # Native keys use the BINARY primary key. ':' and ';' are consecutive, so
+    # this half-open range selects every book suffix for this exact decision.
+    # A second match already proves ambiguity. Avoid a ledger scan at admission.
     with store.connect() as connection:
         frozen_rows = connection.execute("""SELECT decision_key,payload_sha256,payload_json
-            FROM decision_evidence_snapshots WHERE substr(decision_key,1,?)=?""", (len(prefix),prefix)).fetchall()
+            FROM decision_evidence_snapshots WHERE decision_key>=? AND decision_key<? LIMIT 2""",
+            (prefix + ":", prefix + ";")).fetchall()
     if len(frozen_rows) != 1:
         return "SCALPING_NATIVE_EVIDENCE_UNAVAILABLE"
     frozen = dict(frozen_rows[0])
@@ -1394,6 +1398,10 @@ def promote_paper_candidate(store, record, *, at):
         return "SCALPING_NATIVE_EVIDENCE_MISMATCH"
     if any(signal_quote.get(name) != value for name, value in _quote_identity(record).items()):
         return "SCALPING_NATIVE_EVIDENCE_IDENTITY_MISMATCH"
+    if (native.get("signal_at") != candidate["evaluated_at"]
+            or native.get("decision_at") != candidate["evaluated_at"]
+            or frozen["decision_key"] != prefix + ":" + str(signal_quote.get("book_at"))):
+        return "SCALPING_NATIVE_EVIDENCE_CLOCK_INVALID"
     if _book_time_error(replace(q, observed_at=signal_quote.get("observed_at"),
                                 book_at=signal_quote.get("book_at"), trade_at=signal_quote.get("trade_at")),
                         candidate_at):

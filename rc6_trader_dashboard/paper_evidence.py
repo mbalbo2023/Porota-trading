@@ -401,6 +401,24 @@ def _exit_mandate(row, report):
         report["mandato"] = "El registro no permite reconstruir el mandato completo de apertura."
     if cause in {"MAX_HOLD_PAPER", "SCALPING_MAX_HOLD_PAPER"}:
         report["regla temporal"] = "Se agotó el plazo de la estrategia. El reloj no calcula una pérdida."
+        plan = object_terms(terms.get("max_hold_review"))
+        review = object_terms(object_terms(row.get("exit_original_assessment")).get("max_hold_review"))
+        if plan.get("schema") == "rc6.paper-intraday-review.v1":
+            report["regla temporal"] = "La apertura preveía revisar señal, costos, profundidad y riesgo al vencer el plazo."
+            if (review.get("decision") == "EXIT" and review.get("schema") == plan["schema"]
+                    and clock(review.get("deadline_at")) and review.get("deadline_at") == plan.get("deadline_at")
+                    and clock(review.get("evaluated_at")) and clock(review["evaluated_at"]) == clock(row.get("exit_due_at"))):
+                report["límite intradiario"] = plan["deadline_at"]
+                report["revisión de permanencia"] = {
+                    "INTRADAY_BID_REVERSAL": "El precio comprador o el neto retrocedió durante la continuación.",
+                    "INTRADAY_SIGNAL_NOT_POSITIVE": "La señal o el diferencial entre puntas dejó de justificar la espera.",
+                    "INTRADAY_RECOVERY_INSUFFICIENT": "La recuperación modelada no compensaba los costos y el riesgo.",
+                    "INTRADAY_DEADLINE_REACHED": "Terminó la ventana de revisión de la estrategia.",
+                    "CARRY_BID_SIGNAL_UNVERIFIED": "Faltaron precios compradores válidos y espaciados.",
+                    "INSUFFICIENT_FULL_LOT_DEPTH": "Faltó profundidad para liquidar el lote completo.",
+                }.get(str(review.get("reason")), "La revisión no acreditó las condiciones de continuidad.")
+            else:
+                report["revisión de permanencia"] = "Sin comprobante de revisión conciliado con la primera intención."
     elif cause == "EOD_PAPER":
         report["regla temporal"] = "Se alcanzó el corte de la sesión. La venta exige un libro disponible."
         if not carry:
@@ -655,6 +673,8 @@ def carry_terms(row, receipt, now):
     explanations = {
         "QUALIFIED": "Continuidad autorizada dentro del tiempo remanente, con nueva validación de riesgo.",
         "MAX_HOLD_BEFORE_NEXT_SESSION": "Sin tiempo operativo remanente al final de la rueda.",
+        "CARRY_BID_SIGNAL_UNVERIFIED": "No se acreditó una serie de precios compradores espaciados hasta el libro final.",
+        "CARRY_CAPITAL_CLOCK_UNVERIFIED": "La valuación de capital era posterior a la revisión.",
         "CARRY_SIGNAL_NOT_POSITIVE": "La señal o el spread no cumplieron las condiciones para continuar.",
         "CARRY_GAP_HISTORY_UNVERIFIED": "Faltaron pares históricos de cierre y apertura para medir el salto nocturno.",
         "CARRY_GAP_OUTSIDE_REMAINING_WINDOW": "Las aperturas observadas quedaron fuera del tiempo remanente.",

@@ -607,10 +607,10 @@ class PaperStore:
             c.execute("INSERT INTO http_audit VALUES(NULL,?,?,?,?)",
                       (now_iso(), method, path, result))
 
-    def fixed_income_strategy_inputs(self, quote, at):
+    def fixed_income_strategy_inputs(self, quote, at, *, proposal_broker=None):
         """Read only exact release-reviewed FI evidence; never fetch or ingest."""
         from rc6_fixed_income_runtime import fixed_income_strategy_inputs
-        return fixed_income_strategy_inputs(self, quote, at)
+        return fixed_income_strategy_inputs(self, quote, at, proposal_broker=proposal_broker)
 
     def state(self, **updates):
         with self._state_transaction(**updates):
@@ -2015,7 +2015,10 @@ class PaperBroker:
             context, inputs = self, None
             producer = getattr(self.store, "fixed_income_strategy_inputs", None)
             if callable(producer):
-                inputs = producer(q, at)
+                if os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY") != "LEGACY":
+                    inputs = producer(q, at, proposal_broker=self)
+                else:
+                    inputs = producer(q, at)
                 context = SimpleNamespace(
                     store=SimpleNamespace(fixed_income_strategy_inputs=lambda *_: inputs),
                     fixed_income_native_exit_authorized=getattr(
@@ -2472,7 +2475,10 @@ class PaperBroker:
                     return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
                 from rc6_fixed_income_paper_model import SCHEMA as MODEL, verify_admission
                 if income_plan.get("paper_model") == MODEL:
-                    verify_admission(self.store, q, income_plan, evidence, self.execution_time(q))
+                    if "quantity_proposal" in evidence and frozen.get("model_entry") != features.get("model_entry"):
+                        return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
+                    verify_admission(self.store, q, income_plan, evidence, self.execution_time(q),
+                                     proposal_broker=self, model_entry=features.get("model_entry"))
                 else:
                     if _digest(evidence.get("manifest_sha256")) != os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256"):
                         return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
@@ -2589,10 +2595,15 @@ class PaperBroker:
             entry_cost = costs.leg_cost(entry_notional, decision_at=at)
             rebate_eligible = (self.intraday_fee_rebate and q.monetary_identity()[1] == "BYMA"
                                and costs.rebate_policy == "COMMISSION_ON_SMALLER_INTRADAY_LEG")
+            # A local ETF may carry an ACCIONES listing. Preserve actual
+            # sale eligibility but never pre-spend its intraday discount.
+            anticipate_rebate = rebate_eligible and not (
+                not intraday_only and q.asset_class in {"ACCIONES", "CEDEARS"}
+                and os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION")
             stop_notional = stop_fill * quantity * factor
             target_notional = target_fill * quantity * factor
             sell = {"buy_notional": entry_notional, "buy_quantity": quantity, "sell_quantity": quantity,
-                    "bought_at": at, "decision_at": at, "intraday_eligible": rebate_eligible}
+                    "bought_at": at, "decision_at": at, "intraday_eligible": anticipate_rebate}
             stop_cost, _ = costs.sale_cost(sell_notional=stop_notional, **sell)
             target_cost, _ = costs.sale_cost(sell_notional=target_notional, **sell)
             net_reward = (target_notional - entry_notional - entry_cost - target_cost) / quantity
@@ -2789,6 +2800,26 @@ class PaperBroker:
             * decimal_value(row["cash_multiplier"], "multiplicador futuro", positive=True)
             for row in rows), ZERO)
 
+    def _admission_funds(self, currency, at, *, connection):
+        """Open count is global. Exposure is marked in the candidate's currency.
+
+        Match the FCI worker's exposure guard in both directions. A redemption
+        request still occupies a slot until payment. Use the events visible at
+        this cut even if a later payment has already updated the parent row.
+        Principal-at-risk and spendable cash have their own ledger projections.
+        """
+        from rc6_paper_family_lifecycle import fund_risk_snapshot
+        count = connection.execute("""
+            SELECT count(*) FROM (
+                SELECT lifecycle_id FROM paper_family_lifecycle_events
+                WHERE family='FCI' AND rc6_instant_us(occurred_at)<=?
+                GROUP BY lifecycle_id HAVING max(to_state='REDEEMED')=0
+            )""", (utc_microseconds(at),)).fetchone()[0]
+        if not count:
+            return 0, ZERO
+        funds = fund_risk_snapshot(self.store, currency, at, connection=connection)
+        return count, funds["committed"] + funds["exposure"] + funds["redeeming"]
+
     def _future_locked_admission(self, q, at, candidate_notional, emergency_cap,
                                  candidate_risk,
                                  *, connection):
@@ -2824,7 +2855,8 @@ class PaperBroker:
         future_open = future_positions(
             self.store, q.currency, connection=connection, active_only=True, as_of=at)
         spot_open = spot_ledger.positions_at(connection, aware_datetime(at))[0]
-        if len(spot_open) + len(future_open) >= emergency_cap:
+        fund_count, fund_exposure = self._admission_funds(q.currency, at, connection=connection)
+        if len(spot_open) + len(future_open) + fund_count >= emergency_cap:
             return "EMERGENCY_POSITION_CAP"
         if any(row["symbol"] == q.symbol for row in future_open):
             return "FUTURES_POSITION_ALREADY_OPEN"
@@ -2845,7 +2877,7 @@ class PaperBroker:
             D(p["entry_price"]) * D(p["quantity"]) * self._position_multiplier(p)
             for p in spot_open if p["currency"] == q.currency), ZERO)
         future_exposure = self._future_exposure(q.currency, connection=connection, as_of=at)
-        if spot_exposure + future_exposure + candidate_notional > capital * self.max_total_exposure_pct:
+        if spot_exposure + future_exposure + fund_exposure + candidate_notional > capital * self.max_total_exposure_pct:
             return "FUTURES_TOTAL_EXPOSURE_CAP"
         return ""
 
@@ -2976,7 +3008,11 @@ class PaperBroker:
                 D(p["entry_price"]) * D(p["quantity"]) * self._position_multiplier(p)
                 for p in spot_ledger.positions_at(connection, aware_datetime(at))[0]
                 if p["currency"] == currency), ZERO)
-            current_exposure += self._future_exposure(currency, connection=connection, as_of=at)
+            try:
+                fund_count, fund_exposure = self._admission_funds(currency, at, connection=connection)
+            except ValueError as exc:
+                return False, str(exc), None
+            current_exposure += fund_exposure + self._future_exposure(currency, connection=connection, as_of=at)
         exposure_remaining = max(
             ZERO, capital * self.max_total_exposure_pct - current_exposure)
         by_total_cap = (
@@ -2996,6 +3032,8 @@ class PaperBroker:
         event_id = lifecycle_id + ":OPEN"
         features.update({
             "future_execution": "SPECIALIZED_PAPER_LIFECYCLE",
+            "fund_count_at_sizing": fund_count,
+            "fund_exposure_at_sizing": str(fund_exposure),
             "financial_contract": asdict(contract),
             "side": "LONG",
             "entry_price": str(entry),
@@ -3598,12 +3636,13 @@ class PaperBroker:
         try:
             with self.store.connect() as c:
                 by_book = spot_liquidity.available(c,q,'BUY_SIMULATED',self.participation)
+                fund_count, fund_exposure = self._admission_funds(currency, at, connection=c)
         except ValueError as exc:
             return False, str(exc), None
         by_position_cap = capital * self.max_position_pct / (entry * factor)
         current_exposure = sum((D(p["entry_price"]) * D(p["quantity"]) * self._position_multiplier(p)
                                 for p in self.store.open_positions() if p["currency"] == currency), ZERO)
-        current_exposure += self._future_exposure(currency, as_of=at)
+        current_exposure += fund_exposure + self._future_exposure(currency, as_of=at)
         exposure_remaining = max(
             ZERO, capital * self.max_total_exposure_pct - current_exposure
         )
@@ -3638,6 +3677,16 @@ class PaperBroker:
                         "per_trade_risk_budget": str(per_trade_risk_budget),
                         "concurrent_risk_remaining": str(concurrent_before.remaining_before_candidate),
                     }
+                    # Only compare the native intraday model. The reviewed
+                    # plan, decision and veto remain indivisible in PAPER.
+                    from rc6_fixed_income_paper_model import SCHEMA as MODEL
+                    if not maturity_entry and income_plan.get("paper_model") == MODEL:
+                        from rc6_shadow_runtime.debt_capacity import preselect
+                        observed_model = features.get("model_entry")
+                        features["size_diagnostics"]["preselection_shadow"] = preselect(
+                            contract=q.contract, cost=cost_policy, at=at, entry_price=entry,
+                            model=observed_model.get("detail") if isinstance(observed_model, dict) else None,
+                            sizing=features["size_diagnostics"])
                 return False, income_capacity_error, None
             qty = reviewed_quantity
         if family == "OPCIONES" and features.get("strategy") == "OPTION_LONG_UNDERLYING_TREND_PAPER_V1":
@@ -3699,6 +3748,8 @@ class PaperBroker:
             "risk_budget": str(concurrent_risk_budget),
             "per_trade_risk_budget": str(per_trade_risk_budget),
             "concurrent_risk_before": snapshot_dict(concurrent_before),
+            "fund_count_at_sizing": fund_count,
+            "fund_exposure_at_sizing": str(fund_exposure),
             "emergency_position_cap": emergency_cap,
             "emergency_position_cap_source": emergency_cap_source,
             "max_position_pct": str(self.max_position_pct),
@@ -3720,6 +3771,24 @@ class PaperBroker:
                 "riesgo": by_risk, "caja": by_cash, "profundidad": by_book,
                 "tope_posicion": by_position_cap, "exposicion_total": by_total_cap,
             }
+            if family in {"ACCIONES", "CEDEARS"}:
+                # Tie-breaking in the legacy reason hides simultaneous limits.
+                # Price one actual lot at full cost (no prospective rebate).
+                lot = (q.contract.minimum_quantity if q.contract else None) or step
+                buy_fee = sizing_fee(entry, lot)
+                stop_fee = sizing_fee(modeled_stop_fill, lot)
+                lot_risk = full_trade_stop_risk(
+                    entry_price=entry, modeled_stop_fill=modeled_stop_fill, quantity=lot,
+                    cash_multiplier=factor, entry_cost=buy_fee, modeled_exit_cost=stop_fee)
+                features["size_diagnostics"] = {
+                    "stage": "EQUITY_MINIMUM_LOT", "minimum_quantity": str(lot),
+                    "minimum_cash": str(entry * factor * lot + buy_fee),
+                    "entry_fee": str(buy_fee), "stop_exit_fee": str(stop_fee),
+                    "minimum_stop_risk": str(lot_risk),
+                    "concurrent_shortfall": str(max(ZERO, lot_risk - concurrent_before.remaining_before_candidate)),
+                    "trade_shortfall": str(max(ZERO, lot_risk - per_trade_risk_budget)),
+                    "insufficient_limits": [key for key, value in limits.items() if value < lot],
+                }
             binding = min(limits, key=lambda name: limits[name])
             return False, (f"Portón patrimonial/liquidez: {binding} dejó cantidad "
                            f"ejecutable en {limits[binding]}"), None
@@ -3841,7 +3910,11 @@ class PaperBroker:
                     return False, "SECTOR_CONTEXT_UNAVAILABLE_BINDING", None
             from rc6_paper_family_lifecycle import future_positions
             future_open = future_positions(self.store, connection=c, active_only=True, as_of=at)
-            if emergency_position_guard(len(opened) + len(future_open), emergency_cap=emergency_cap):
+            try:
+                fund_count, fund_exposure = self._admission_funds(currency, at, connection=c)
+            except ValueError as exc:
+                return False, str(exc), None
+            if emergency_position_guard(len(opened) + len(future_open) + fund_count, emergency_cap=emergency_cap):
                 return False, "EMERGENCY_POSITION_CAP", None
             try:
                 concurrent_locked = portfolio_capacity(
@@ -3859,7 +3932,7 @@ class PaperBroker:
                 fi_view = self._fi_position_at(c, p, at)
                 nominal = fi_view.residual_nominal if fi_view is not None else D(p['quantity'])
                 exposure_now += D(p['entry_price']) * nominal * self._position_multiplier(p)
-            exposure_now += self._future_exposure(currency, connection=c, as_of=at)
+            exposure_now += fund_exposure + self._future_exposure(currency, connection=c, as_of=at)
             if (any(p["symbol"] == q.symbol for p in opened)
                     or entry * qty * factor + cost > self._cash(as_of=at, currency=currency, connection=c, for_execution=True)
                     or exposure_now + entry * qty * factor > capital * self.max_total_exposure_pct):
@@ -3891,6 +3964,13 @@ class PaperBroker:
                 if binding is None:
                     return False, "SPOT_BOOK_CHANGED_BEFORE_FILL", None
                 features["entry_book_binding"] = binding
+            # Freeze only on a successful BUY using its final, locked clock.
+            if (family in {"ACCIONES", "CEDEARS", "ETFS"} and features["exit_policy"].get("eod_at")
+                    and os.getenv("PAPER_SPOT_CARRY_POLICY") == "RISK_CHECKED_NEXT_SESSION"):
+                from rc6_spot_carry import intraday_plan
+                review = intraday_plan(self, features, at)
+                if review:
+                    features["exit_policy"]["max_hold_review"] = review
             mark_lineage(features, "intent", self)
             c.execute("""INSERT INTO paper_positions
               (paper_id,source,strategy_version,symbol,asset_class,settlement,status,
@@ -4126,7 +4206,7 @@ class PaperBroker:
                 (at,SOURCE,'PAPER_FILLED_SELL',p['paper_id'],
                  f'Venta simulada {qty} {q.symbol} @ {exit_price}; PnL de este fill {net}; '
                  f'remanente {remaining-qty}; posición {state}'))
-            if final and family in {"ACCIONES", "CEDEARS"}:
+            if final and family in {"ACCIONES", "CEDEARS", "ETFS"}:
                 try:
                     from rc6_spot_horizon import settlement_comparison
                     settlement_comparison(c, root, reason, at, total_net)

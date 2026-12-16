@@ -134,6 +134,9 @@ class BoundedCapture:
             raise ValueError("BOUNDED_SOURCE_BUDGET_REQUIRED")
         self.rows, self.seconds, self.max_payload = rows_per_table, seconds, maximum_payload_bytes
         stat = self.source.stat()
+        self.source_identity = stat.st_dev, stat.st_ino
+        self._schema_version = None
+        self._known_tables = frozenset()
         source_identity = [str(self.source), stat.st_dev, stat.st_ino]
         if report_only:
             # Establish a tail cursor on reactivation. Subsequent starts
@@ -147,11 +150,14 @@ class BoundedCapture:
     def read_batch(self):
         self.stage = "EVIDENCE_CURSOR"
         self.source_deadline_hit = False
-        deadline = time.monotonic() + self.seconds
+        started = time.monotonic()
+        deadline = started + self.seconds
+        self.source_deadline_stage = None
 
         def expired():
-            if time.monotonic() > deadline:
+            if not self.source_deadline_hit and time.monotonic() > deadline:
                 self.source_deadline_hit = True
+                self.source_deadline_stage = self.stage
             return self.source_deadline_hit
 
         data, cursors, starts, dropped, serialized_bytes = [], {}, {}, 0, 0
@@ -160,6 +166,9 @@ class BoundedCapture:
             prior = {r["source_table"]: r["last_rowid"] for r in target.execute(
                 "SELECT * FROM cursors WHERE source_key=?", (self.source_key,))}
         self.stage = "SOURCE_OPEN"
+        before = self.source.stat()
+        if (before.st_dev, before.st_ino) != self.source_identity:
+            raise ValueError("CAPTURE_SOURCE_CHANGED")
         if expired():
             raise TimeoutError("SOURCE_DEADLINE")
         with closing(sqlite3.connect(self.source.as_uri()+"?mode=ro", uri=True, timeout=.005)) as source:
@@ -175,12 +184,18 @@ class BoundedCapture:
             if not state or tuple(state) != ("PRODUCTION_PAPER", 0):
                 raise ValueError("PAPER_SOURCE_SAFETY_REQUIRED")
             self.stage = "SOURCE_CATALOG"
-            tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            # Only reuse table presence for the same DB and schema. The safety
+            # row, cursors and all data are read again on every poll.
+            version = source.execute("PRAGMA main.schema_version").fetchone()[0]
+            if version != self._schema_version:
+                names = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self._known_tables = frozenset(names.intersection(self.tables))
+                self._schema_version = version
             for table in self.tables:
                 self.stage = "SOURCE_" + table.upper()
                 if expired():
                     break
-                if table not in tables:
+                if table not in self._known_tables:
                     continue
                 if table not in prior:
                     tail = source.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{table}"').fetchone()[0]
@@ -228,6 +243,10 @@ class BoundedCapture:
                     break
             source.set_progress_handler(None, 0)
             source.rollback()
+        elapsed = time.monotonic() - started
+        after = self.source.stat()
+        if (after.st_dev, after.st_ino) != self.source_identity:
+            raise ValueError("CAPTURE_SOURCE_CHANGED")
         # Preserve completed rows. If the budget expired before *any* progress,
         # do not publish a fresh empty success or advance a capture cursor.
         if self.source_deadline_hit and all(prior.get(t) == row for t, row in cursors.items()):
@@ -244,7 +263,8 @@ class BoundedCapture:
         at = datetime.now(timezone.utc).isoformat()
         report = {"status": "CAPTURED", "rows": len(data), "oversize_rows_not_captured": dropped,
                   "started_at_tail": starts, "source_key": self.source_key, "projected_scanner_rows": projected,
-                  "source_read_seconds": self.seconds-(deadline-time.monotonic()), "context": capture_context()}
+                  "source_read_seconds": elapsed, "source_deadline_stage": self.source_deadline_stage,
+                  "context": capture_context()}
         if not data and all(prior.get(table) == cursor for table, cursor in cursors.items()):
             return report
         # Rollover and capture commits share one narrow lock.  A probe that was
@@ -306,6 +326,22 @@ def publish_report(store, cycle):
             staged.unlink(missing_ok=True)
 
 
+def _poll_window(seconds):
+    """Counts since the previous successful publication, local to this worker."""
+    return {"started_at": datetime.now(timezone.utc).isoformat(), "source_budget_ms": round(seconds * 1000),
+            "attempts": 0, "completed": 0, "partial": 0, "failed": 0, "paused": 0,
+            "publication_failures": 0, "deadlines": {}, "first_deadline_at": None,
+            "last_deadline_at": None, "projected_scanner_rows": 0, "oversize_rows_not_captured": 0}
+
+
+def _deadline(window, stage):
+    at = datetime.now(timezone.utc).isoformat()
+    window["first_deadline_at"] = window["first_deadline_at"] or at
+    window["last_deadline_at"] = at
+    counts = window["deadlines"]
+    counts[stage] = counts.get(stage, 0) + 1
+
+
 def run_worker(source, stop, *, minimum_free_bytes=0):
     import fcntl
     os.nice(10)
@@ -320,9 +356,20 @@ def run_worker(source, stop, *, minimum_free_bytes=0):
         next_report = 0.0
         retry_report = False
         last_status = last_warning = None
+        window = _poll_window(capture.seconds)
         while not stop.is_set():
+            window["attempts"] += 1
             try:
                 report = capture.read_batch()
+                if report["status"] != "CAPTURED":
+                    window["paused"] += 1
+                elif report.get("source_deadline_stage"):
+                    window["partial"] += 1
+                    _deadline(window, report["source_deadline_stage"])
+                else:
+                    window["completed"] += 1
+                for key in ("projected_scanner_rows", "oversize_rows_not_captured"):
+                    window[key] += report.get(key, 0)
                 now = time.monotonic()
                 changed = report["status"] != last_status
                 if changed and report["status"] != "CAPTURED":
@@ -334,10 +381,17 @@ def run_worker(source, stop, *, minimum_free_bytes=0):
                     if not retrying:
                         next_report = now + 300
                     capture.stage = "REPORT"
-                    publish_report(store, report)
+                    publish_report(store, {**report, "polls": {**window, "deadlines": dict(window["deadlines"])}})
+                    window = _poll_window(capture.seconds)
                 last_warning = None
             except (sqlite3.Error, ValueError, OSError) as exc:
                 failure = _capture_failure(capture, exc)
+                if capture.stage == "REPORT":
+                    window["publication_failures"] += 1
+                else:
+                    window["failed"] += 1
+                    if failure[-1] == "SOURCE_DEADLINE":
+                        _deadline(window, capture.stage)
                 # Retry publication once on a normal poll after transient contention.
                 # No trading write, extra capture loop or source timeout extension.
                 if capture.stage == "REPORT" and failure[-1] in ("SQLITE_BUSY", "SQLITE_LOCKED"):

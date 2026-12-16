@@ -160,6 +160,25 @@ jobs:
           python3 -B scripts/porota_validate_deploy_artifact.py \
             --repo-root . --artifact-root "$STAGE/application" --candidate-sha "$CANDIDATE_SHA" \
             --manifest-out "$STAGE/source-image.json" > "$STAGE/source-image.log"
+          # Compare the PR base source and the actual packaged candidate with
+          # one frozen fixture, identical dependencies, no host ledger or network.
+          mkdir -m 755 "$STAGE/decision-base"
+          (umask 022; git archive "$BASE_SHA" | tar -xf - -C "$STAGE/decision-base")
+          decisions="$(docker create "${common[@]}" --read-only --no-healthcheck \
+            --mount "type=bind,src=$STAGE/decision-base,dst=/baseline,readonly" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=256m --entrypoint python "$IMAGE_ID" \
+            -I -B /app/scripts/rc6_decision_replay.py --base /baseline \
+            --base-sha "$BASE_SHA" --candidate-sha "$CANDIDATE_SHA")"
+          OWNED_CIDS+=("$decisions")
+          owned "$decisions"
+          timeout 300 docker start -a "$decisions" | tee "$STAGE/decision-replay.json"
+          test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$decisions")" = '0|false'
+          jq -e --arg base "$BASE_SHA" --arg candidate "$CANDIDATE_SHA" '
+            .schema == "rc6.decision-replay.v1" and .status == "PASS" and .cases == 186
+            and .base_sha == $base and .candidate_sha == $candidate and .real_orders_sent == 0
+          ' "$STAGE/decision-replay.json" >/dev/null
+          jq -r '"PAPER admission comparison · \(.cases) cases · \(.changes | length) explained differences · \(.after_sha256)"' \
+            "$STAGE/decision-replay.json" >> "$GITHUB_STEP_SUMMARY"
           if test -f scripts/rc6_iol_installed_replay.py; then
             # Namespace UID0 exercises the rootless producer's real owner-file gate.
             # This disposable replay still has no network, capabilities or operational mounts.
@@ -234,7 +253,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- \
-            rc6_trader_dashboard scripts/rc6_dashboard_playwright_postdeploy.py tests/ci_trader_terminal_browser.py; then
+            rc6_trader_dashboard scripts/rc6_dashboard_playwright_postdeploy.py tests/ci_trader_terminal_browser.py \
+            rc6_iol_market_gateway.py bf_production_paper_observer.py be_paper_engine.py cf_intraday_scalping.py \
+            bm_exit_supervisor.py rc6_spot_carry.py rc6_fund_paper_runtime.py rc6_fund_paper_strategy.py \
+            rc6_fund_treasury.py rc6_spot_horizon.py \
+            rc6_shadow_runtime rc6_performance rc6_paper_retrospective.py rc6_scalping_retrospective.py \
+            rc6_paper_family_lifecycle.py rc6_dynamic_universe rc6_validation_projection.py \
+            rc6_iol_daily_eod.py rc6_iol_eod_catalog.py rc6_iol_family_reference.py; then
             exit 0
           fi
           echo 'ran=true' >> "$GITHUB_OUTPUT"

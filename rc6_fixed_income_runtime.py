@@ -126,7 +126,7 @@ def contract_economics(contract):
 
 
 def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
-                                 manifest_sha256=None):
+                                 manifest_sha256=None, proposal_broker=None):
     """Load one exact identity receipt and compute its factual PIT scenario.
 
     Keyword parameters are explicit offline-test/tool injection. Production
@@ -147,7 +147,7 @@ def fixed_income_strategy_inputs(store, quote, decision_at, *, directory=None,
                 and os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"):
             from rc6_fixed_income_paper_model import strategy_inputs
             try:
-                return strategy_inputs(store, quote, decision_at)
+                return strategy_inputs(store, quote, decision_at, proposal_broker=proposal_broker)
             except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as exc:
                 code = str(exc)
                 raise FixedIncomeEvidenceError(

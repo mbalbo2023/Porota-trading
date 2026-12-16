@@ -20,6 +20,7 @@ import rc6_fund_paper_runtime as runtime
 import rc6_paper_family_lifecycle as lifecycle
 import rc6_paper_admission_gate as spot_gate
 from rc6_fund_nav_history import frozen_histories, frozen_native_assets, market_capture, merge_history
+from scripts import porota_rootless_host as host
 from scripts import rc6_operator_paper_rearm as operator
 from tests.test_rc6_a180_operator_rearm import prepared
 from tests.test_rc6_iol_native_fund_history import capture, bar
@@ -227,7 +228,6 @@ def states(store, key=KEY):
 
 
 def test_same_session_native_fund_carries_the_original_unpriced_liability(native):
-    from scripts import porota_rootless_host as host
 
     store, _, _, _, _, tick, _ = native
     tick()
@@ -240,7 +240,6 @@ def test_same_session_native_fund_carries_the_original_unpriced_liability(native
 
 
 def test_published_same_day_nav_allocates_the_original_subscription_once(native):
-    from scripts import porota_rootless_host as host
 
     store, _, clock, _, publish, tick, _ = native
     tick()
@@ -302,7 +301,6 @@ def test_native_funds_follow_paper_risk_and_emergency_cap_over_legacy_limit(
 ])
 def test_postclose_native_fund_handoff_preserves_and_resumes_all_five_liabilities(
         native, monkeypatch, handoff_at):
-    from scripts import porota_rootless_host as host
 
     store, broker, clock, reference, publish, tick, _ = native
     funds = ("ADBAICA", "ADBARFA", "CNXPOPA", "CONIOLA", "CONRETO")
@@ -470,7 +468,6 @@ def test_due_redemption_intent_does_not_wait_for_an_optional_daily_mark(native):
     ("2026-12-10T09:10:00-03:00", True),
 ])
 def test_postclose_handoff_blocks_preopen_older_and_priced_positions(native, when, settled):
-    from scripts import porota_rootless_host as host
 
     store, _, clock, _, publish, tick, _ = native
     tick()
@@ -484,7 +481,6 @@ def test_postclose_handoff_blocks_preopen_older_and_priced_positions(native, whe
 
 
 def test_postclose_handoff_rejects_a_ledger_clock_after_the_current_instant(native):
-    from scripts import porota_rootless_host as host
 
     store, _, _, _, _, tick, _ = native
     tick()
@@ -739,7 +735,6 @@ def test_native_marking_keeps_nonsettlement_nav_but_redemption_day_remains_exact
     assert not lifecycle.fund_risk_snapshot(store, "ARS", clock[0])["stale"]
 
 def test_delayed_nav_handoff_tracks_valuation_day_and_rejects_silent_revisions(native):
-    from scripts import porota_rootless_host as host
     store, _, clock, _, publish, tick, _ = native
     tick()
     clock[0] = "2026-12-10T00:12:00-03:00"
@@ -753,7 +748,6 @@ def test_delayed_nav_handoff_tracks_valuation_day_and_rejects_silent_revisions(n
 
 
 def test_friday_valuation_settled_on_saturday_preserves_monday_rescue(native):
-    from scripts import porota_rootless_host as host
     store, _, clock, _, publish, tick, _ = native
     clock[0] = "2026-12-11T11:00:00-03:00"
     publish("2026-12-10", "10")
@@ -840,7 +834,6 @@ def test_rejected_clock_reaches_real_worker_and_treasury_before_settlement(nativ
 
 def _transfer(store):
     import hashlib
-    from scripts import porota_rootless_host as host
 
     home = host.private_dir(Path(store.path).parent / "handoff-owner")
     owner = host.Identity(os.getuid(), os.getgid(), "paper", home)
@@ -862,7 +855,6 @@ def _transfer(store):
 
 def test_native_owner_proves_release_dataset_and_delayed_debit_even_after_spot_close(native):
     from dataclasses import replace
-    from scripts import porota_rootless_host as host
 
     store, _, clock, _, publish, tick, _ = native
     clock[0] = "2026-12-14T10:04:00-03:00"
@@ -899,7 +891,6 @@ def test_native_owner_proves_release_dataset_and_delayed_debit_even_after_spot_c
 
 
 def test_native_settled_owner_protects_due_redemption_until_its_own_cutoff(native):
-    from scripts import porota_rootless_host as host
     store, _, clock, _, publish, tick, _ = native
     assert tick()["state"] == "SUBSCRIBE_REQUESTED"
     clock[0] = "2026-12-09T19:21:00-03:00"
@@ -917,7 +908,6 @@ def test_native_settled_owner_protects_due_redemption_until_its_own_cutoff(nativ
 
 
 def test_native_owner_handoff_pending_due_and_settled_preserves_cash_and_writer(native, monkeypatch):
-    from scripts import porota_rootless_host as host
     store, broker, clock, _, publish, tick, _ = native
     monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
     clock[0] = "2026-12-11T10:10:00-03:00"
@@ -1034,3 +1024,410 @@ def test_same_book_reserves_each_native_subscription_once_before_spot_sizing(
         assert not spot_gate.admission_status(now=datetime.fromisoformat(OPEN))[0]
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM paper_fills").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("preexisting", [0, 7])
+def test_iol_shared_budget_protects_other_families_without_releasing_unpaid_cash(
+        native, monkeypatch, preexisting):
+    """#301 book vs the widened PAPER envelope. Keep predecessor commitments intact."""
+    from scripts.porota_rootless_host import runtime_environments
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+
+    store, _, _, reference, publish, tick, _ = native
+    assets = frozen_native_assets()
+    histories = frozen_histories()
+    reference.unlink()
+    symbols = ("ADBAICA", "ADBARFA", "CNXPOPA", "CONIOLA", "CONRETO", "ADRDOLA", "PRCPPEB")
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
+    monkeypatch.setenv("PAPER_DAILY_SOFT_STOP_PCT", "1.5")
+    monkeypatch.delenv("PAPER_FCI_MAX_BUDGET_SHARE", raising=False)
+    for symbol in symbols:
+        publish(price=histories[symbol]["2026-12-04"]["nav"], symbol=symbol,
+                description=assets[symbol]["description"])
+    if preexisting:
+        assert sum(row["state"] == "SUBSCRIBE_REQUESTED" for row in tick()["instrument_results"]) == 7
+        publish()  # An additional eligible class cannot roll the concentration forward.
+    environment, dashboard = runtime_environments(
+        {"PAPER_DAILY_SOFT_STOP_PCT": "1.5", "PAPER_FCI_MAX_BUDGET_SHARE": "1"},
+        {"DASHBOARD_ACCESS_TOKEN": "fixture"}, "a"*40, "b"*40, provider="IOL_REST")
+    for key, expected in (("PAPER_DAILY_SOFT_STOP_PCT", "2.0"), ("MAX_DAILY_LOSS_PCT", "2.5"),
+                          ("PAPER_FCI_MAX_BUDGET_SHARE", "0.50"), ("PAPER_RISK_PER_TRADE", "0.002"),
+                          ("PAPER_SCALPING_RISK_PER_TRADE", "0.001")):
+        assert environment[key] == dashboard[key] == expected
+        monkeypatch.setenv(key, expected)
+    for _ in range(2):
+        results = tick()["instrument_results"]
+        expected_count = preexisting or 5
+        assert sum(item["code"] == "FCI_SHARED_RISK_RESERVE" for item in results) == len(results)-expected_count, results
+        broker = broker_from_environment(PaperStore(store.path))
+        cap = portfolio_capacity(broker, "ARS", OPEN, candidate_risk=Decimal("2000"))
+        assert cap.soft_stop_budget == 20000 and cap.open_stop_risk == expected_count * 2000
+        assert cap.remaining_before_candidate == 20000 - expected_count * 2000 and cap.admitted
+        assert broker._cash(OPEN, "ARS") == 1000000 - expected_count * 2000
+        with store.connect() as db:
+            rows = db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE to_state='SUBSCRIBE_REQUESTED' ORDER BY rowid").fetchall()
+            assert len(rows) == expected_count
+            if not preexisting:
+                guard = json.loads(rows[-1][0])["fci_entry_v1"]["risk_inputs"]["family_allocation"]
+                assert Decimal(guard["principal_before"]) == 8000
+                assert Decimal(guard["principal_ceiling"]) == 10000
+            assert db.execute("SELECT count(*) FROM paper_family_lifecycle_events WHERE to_state='REDEEMED'").fetchone()[0] == 0
+            assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def _treasury_policy(monkeypatch):
+    monkeypatch.setenv("PAPER_FCI_TREASURY_POLICY", "ARS_CLASSIC_T0_REVIEW_V1")
+    monkeypatch.setenv("PAPER_FCI_MAX_BUDGET_SHARE", "0.50")
+    monkeypatch.setenv("PAPER_DAILY_SOFT_STOP_PCT", "2.0")
+
+
+def test_release_limits_automatic_treasury_to_verified_liquid_classes(native, monkeypatch):
+    from scripts.porota_rootless_host import runtime_environments
+    env, dashboard = runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture"}, "a"*40, "b"*40, provider="IOL_REST")
+    assert dashboard["PAPER_FCI_TREASURY_POLICY"] == env["PAPER_FCI_TREASURY_POLICY"] == "ARS_CLASSIC_T0_REVIEW_V1"
+    _treasury_policy(monkeypatch)
+    store, _, clock, reference, publish, tick, _ = native
+    reference.unlink()
+    clock[0] = "2026-12-09T10:00:00-03:00"
+    for symbol in ("ADBARFA", "ADRDOLA", "CONIOLA", "PRCPPEB", "CNXPOPA"):
+        publish(price=frozen_histories()[symbol]["2026-12-04"]["nav"], symbol=symbol,
+                description=frozen_native_assets()[symbol]["description"])
+    assert {item["code"] for item in tick()["instrument_results"]} == {"FCI_TREASURY_AWAIT_SPOT"}
+    by_symbol = {item["symbol"]: item["code"] for item in tick(OPEN)["instrument_results"]}
+    assert {symbol for symbol, code in by_symbol.items() if code == "FCI_PAPER_SUBSCRIPTION_RECORDED"} == {"ADRDOLA","PRCPPEB"}
+    assert {symbol for symbol, code in by_symbol.items() if code == "FCI_TREASURY_CLASS_INELIGIBLE"} == {"CONIOLA","CNXPOPA","ADBARFA"}
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_family_lifecycle").fetchone()[0] == 2
+
+
+def test_classic_treasury_reviews_daily_without_churning_or_anticipating_the_nav(native, monkeypatch):
+    store, broker, clock, reference, publish, tick, _ = native
+    _treasury_policy(monkeypatch)
+    symbol = "PRCPPEB"
+    key = runtime.PREFIX + OPEN[:10] + ":" + symbol
+    reference.unlink()
+    def quote(day, price):
+        publish(day, price, symbol=symbol, description=frozen_native_assets()[symbol]["description"])
+    quote("2026-12-04", frozen_histories()[symbol]["2026-12-04"]["nav"])
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-10T10:00:00-03:00"
+    quote("2026-12-09", "10")
+    assert tick()["state"] == "SETTLED"
+    cash = broker._cash(clock[0], "ARS")
+    assert tick()["code"] == "FCI_TREASURY_KEEP_LIQUID"
+    assert tick("2026-12-11T11:00:00-03:00")["code"] == "FCI_TREASURY_REVIEW_NAV_REQUIRED"
+    quote("2026-12-10", "10.07")
+    assert tick()["code"] == "FCI_TREASURY_KEEP_LIQUID"
+    assert tick()["state"] == "NAV_MARKED"
+    clock[0] = "2026-12-14T11:00:00-03:00"
+    quote("2026-12-11", "9.91")
+    result = tick()
+    assert result["state"] == "REDEEM_REQUESTED" and result["code"] == "FCI_TREASURY_EXIT_NAV_EROSION"
+    assert states(store, key).count("NAV_MARKED") == 2
+    assert broker._cash(clock[0], "ARS") == cash
+    assert tick("2026-12-14T19:20:00-03:00")["code"] == runtime.REDEMPTION_WAITING_NAV
+    quote("2026-12-14", "9.93")
+    assert tick()["state"] == "REDEEMED"
+    assert broker._cash(clock[0], "ARS") == cash + Decimal("993.00")
+    assert states(store, key).count("REDEEMED") == 1
+
+
+def test_legacy_holding_outside_cash_mandate_exits_for_strategy_and_keeps_payment_guard(native, monkeypatch):
+    store, broker, clock, _, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    _treasury_policy(monkeypatch)
+    clock[0] = "2026-12-10T10:00:00-03:00"
+    publish("2026-12-09","10")
+    assert tick()["state"] == "SETTLED"
+    assert tick()["code"] == "FCI_TREASURY_EXIT_MANDATE"
+    assert broker._cash(clock[0],"ARS") == 999000
+    with store.connect() as db:
+        event = db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE to_state='REDEEM_REQUESTED'").fetchone()
+        assert json.loads(event[0])["review"]["code"] == "FCI_TREASURY_EXIT_MANDATE"
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("share", ["NaN", "-1", "0", "1.01", "", None])
+def test_invalid_share_never_turns_off_the_active_release_cap(monkeypatch, share):
+    from types import SimpleNamespace
+    import rc6_fund_treasury as treasury
+    _treasury_policy(monkeypatch)
+    if share is None:
+        monkeypatch.delenv("PAPER_FCI_MAX_BUDGET_SHARE")
+    else:
+        monkeypatch.setenv("PAPER_FCI_MAX_BUDGET_SHARE", share)
+    with pytest.raises(ValueError, match="FCI_TREASURY_SHARE_INVALID"):
+        treasury.family_allocation(Decimal(0), SimpleNamespace(soft_stop_budget=Decimal("20000")), Decimal(1000))
+
+
+def test_known_identity_and_class_term_are_both_required_for_cash_parking(monkeypatch):
+    import rc6_fund_treasury as treasury
+    from rc6_fund_nav_history import observed_iol_redemption_terms
+    at = datetime.fromisoformat(OPEN)
+    _treasury_policy(monkeypatch)
+    chan = observed_iol_redemption_terms("ADRDOLA", "ARS", at)
+    desc = frozen_native_assets()["ADRDOLA"]["description"]
+    with pytest.raises(ValueError, match=treasury.UNKNOWN):
+        treasury.classify("ADRDOLA", "unrelated", chan, at)
+    with pytest.raises(ValueError, match=treasury.UNSUITABLE):
+        treasury.classify("ADRDOLA", desc, {**chan, "business_days": 1}, at)
+    with pytest.raises(ValueError, match="FCI_TREASURY_NAV_DECLINING"):
+        treasury.entry_filter("ADRDOLA", desc, chan, {"2026-12-03":{"known_at": OPEN, "nav":"20"}},
+                              {"valuation_date":"2026-12-04","nav":"19.99"}, at)
+
+
+@pytest.fixture
+def marked(native, monkeypatch):
+    store, broker, clock, _, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-09T19:21:00-03:00"
+    publish("2026-12-09", "12.85")
+    assert tick()["state"] == "SETTLED"
+    for now, day, value in ((11, 10, "12.90"), (14, 11, "12.95")):
+        # Revalue before the request window. Do not force a redemption.
+        clock[0] = f"2026-12-{now}T09:10:00-03:00"
+        publish(f"2026-12-{day}", value)
+        for _ in range(2):
+            result = tick()
+            assert result["state"] == "NAV_MARKED", result
+    assert states(store) == ["SUBSCRIBE_REQUESTED", "PENDING", "NAV_APPLIED", "SETTLED",
+                             "NAV_MARKED", "NAV_MARKED"]
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.fromisoformat(clock[0]).astimezone(tz)
+
+    monkeypatch.setattr(host, "datetime", Clock)
+    return native, _transfer(store)
+
+
+def test_repeated_marks_preserve_writer_until_retirement_and_prefix_after_resume(marked, monkeypatch):
+    (store, broker, clock, _, publish, tick, _), previous = marked
+    path = Path(store.path)
+    snapshot = host.database_snapshot(path)
+    with pytest.raises(host.Hold, match="OPEN_FUND"):
+        with host.paper_exit_handoff(path, snapshot, read_only=True, allow_native_fund_handoff=True):
+            pytest.fail("A marked prior holding needs a verified transfer")
+    for read_only in (True, False):
+        counts, report = {}, {}
+        with host.paper_exit_handoff(path, snapshot, read_only=read_only,
+                                    allow_native_fund_handoff=True, predecessor=previous,
+                                    carried_by_state=counts, transfer_receipt=report) as carried:
+            assert carried == 1 and counts == {"NAV_MARKED": 1}
+            assert report["native_events"] == 6
+            assert report["prior_date_subscriptions"] == 0
+            if not read_only:
+                with sqlite3.connect(path, timeout=0) as writer:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+    # Another valuation is a permitted suffix. Changing the earlier journal
+    # bytes is forbidden even if total principal and all displayed NAVs match.
+    clock[0] = "2026-12-15T09:10:00-03:00"
+    publish("2026-12-14", "13")
+    assert tick()["state"] == "NAV_MARKED"
+    assert previous.confirm(path) == report["native_ledger_sha256"]
+    _treasury_policy(monkeypatch)
+    # The new profile can request redemption of the legacy class, without
+    # spending its units, crediting its proceeds or rewriting the debit.
+    assert tick("2026-12-15T10:01:00-03:00")["code"] == "FCI_TREASURY_EXIT_MANDATE"
+    assert states(store)[-1] == "REDEEM_REQUESTED"
+    assert previous.confirm(path) == report["native_ledger_sha256"]
+    assert broker._cash(clock[0], "ARS") == Decimal("999000")
+    with store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+        db.execute("UPDATE paper_family_lifecycle_events SET detail_json=detail_json || ' ' "
+                   "WHERE event_id=?", (KEY + ":NAV_MARKED:2026-12-10",))
+    with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+        previous.confirm(path)
+
+
+def test_revaluation_honors_cutoff_and_never_authorizes_admin_cancel(marked):
+    from scripts.rc6_paper_deploy_preflight import inspect_book
+    (store, _, clock, *_), previous = marked
+    with store.connect() as db:
+        for hhmm in ("13:19", "14:00"):
+            at = datetime.fromisoformat("2026-12-14T" + hhmm + ":00-03:00")
+            assert host.pending_native_fund_handoff(db, at, predecessor=previous) == 1
+        for hhmm in ("13:20", "13:59"):
+            at = datetime.fromisoformat("2026-12-14T" + hhmm + ":00-03:00")
+            with pytest.raises(host.Hold, match="FUND_WINDOW"):
+                host.pending_native_fund_handoff(db, at, predecessor=previous)
+    admin = inspect_book(store.path, as_of=clock[0])
+    assert admin["status"] == "BLOCKED_RECONCILIATION"
+    assert "FCI_SUBSCRIPTION_REDEMPTION_OR_NAV_OUTSTANDING" in admin["reasons"]
+
+
+@pytest.mark.parametrize("fault", ["missing_mark", "wrong_execution", "missing_execution", "wrong_clock", "repeated_date", "wrong_id"])
+def test_repeated_valuation_fails_closed_with_corrupt_history(marked, fault):
+    (store, _, clock, *_), previous = marked
+    at = datetime.fromisoformat(clock[0])
+    with store.connect() as db:
+        key = KEY + ":NAV_MARKED:2026-12-10"
+        raw, = db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE event_id=?", (key,)).fetchone()
+        event = json.loads(raw)
+        new_id = key
+        if fault == "missing_mark":
+            del event["mark"]
+            new_id = KEY + ":NAV_MARKED:"
+        elif fault == "wrong_execution":
+            event["execution"] = "UNKNOWN"
+        elif fault == "missing_execution":
+            del event["execution"]
+        elif fault == "wrong_clock":
+            event["mark"]["known_at"] = at.isoformat()
+        elif fault == "repeated_date":
+            prior, = db.execute("SELECT detail_json FROM paper_family_lifecycle_events WHERE to_state='SETTLED'").fetchone()
+            event["mark"] = json.loads(prior)["mark"]
+            new_id = KEY + ":NAV_MARKED:2026-12-09"
+        elif fault == "wrong_id":
+            new_id = KEY + ":NAV_MARKED:2026-12-09"
+        db.execute("UPDATE paper_family_lifecycle_events SET detail_json=?, event_id=? WHERE event_id=?",
+                   (json.dumps(event), new_id, key))
+        if fault != "wrong_id":
+            with pytest.raises(ValueError, match="FCI_NATIVE_"):
+                runtime.validate_native_lifecycle(db, KEY, at)
+        with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+            host.pending_native_fund_handoff(db, at, predecessor=previous)
+
+
+def test_handoff_count_treats_marked_units_as_a_subset_of_holdings():
+    counts = dict(SUBSCRIBE_REQUESTED=2, NAV_MARKED=3, SETTLED=4, REDEEM_REQUESTED=5)
+    assert host._fund_handoff_counts(14, counts) == {
+        "pending_native_fund_subscriptions": 2, "settled_native_fund_holdings": 7,
+        "pending_native_fund_redemptions": 5, "nav_marked_holdings_subset": 3,
+    }
+    with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+        host._fund_handoff_counts(15, counts)
+
+
+def manager_for(store, previous, monkeypatch):
+    # Only the physical container state is synthetic. Release manifest, DB,
+    # observer ID, attempt, exact private owner and origin ledger are real fixtures.
+    class Manager(host.Host):
+        state = {"Running": True, "Restarting": False}
+
+        def check_role(self, document, role):
+            assert role == "observer" and document["roles"][role] == "1" * 64
+            return {"State": self.state}
+
+    path = Path(store.path)
+    monkeypatch.setattr(host, "DB_RELATIVE", path.name)
+    return Manager(path.parent, previous.identity, docker=object())
+
+
+def test_observer_stopping_after_preflight_does_not_hide_a_corrupt_prior_mark(marked, monkeypatch):
+    (store, *_), previous = marked
+    manager = manager_for(store, previous, monkeypatch)
+    snapshot = host.database_snapshot(store.path)
+    with manager.exit_handoff(previous.current, snapshot, same_iol=True, predecessor=previous, read_only=True) as n:
+        assert n == 1
+    manager.state["Running"] = False
+    with store.connect() as db:
+        db.execute("UPDATE paper_family_lifecycle_events SET amount='1' WHERE event_id=?",
+                   (KEY + ":NAV_MARKED:2026-12-10",))
+    with pytest.raises(host.Hold, match="FUND_LEDGER_UNVERIFIED"):
+        with manager.exit_handoff(previous.current, snapshot, same_iol=True, predecessor=previous):
+            pytest.fail("Unverified stopped observer ledger")
+
+
+def test_stopped_fix_forward_requires_full_manifest_and_a_fresh_stopped_check(marked, monkeypatch):
+    (store, _, clock, *_), previous = marked
+    manager = manager_for(store, previous, monkeypatch)
+    snapshot = host.database_snapshot(store.path)
+    owner_path = previous.identity.state / "current.json"
+    previous.current.update(state="NO_VERIFICADO", fix_forward_ready=True)
+    host.write_json(owner_path, previous.current)
+
+    def handoff(**options):
+        return manager.exit_handoff(previous.current, snapshot, same_iol=True, predecessor=previous, **options)
+
+    # The public API never certifies the stopped predecessor or rearms it.
+    with pytest.raises(host.Hold, match="CURRENT_RELEASE_UNVERIFIED"):
+        host.read_release_state(previous.identity)
+    with pytest.raises(host.Hold, match="CURRENT_RELEASE_UNVERIFIED"):
+        with handoff(read_only=True):
+            pytest.fail("Running observer has no stopped recovery path")
+
+    manager.state["Running"] = False
+    previous.current["fix_forward_ready"] = False
+    host.write_json(owner_path, previous.current)
+    with pytest.raises(host.Hold, match="CURRENT_RELEASE_UNVERIFIED"):
+        with handoff(read_only=True):
+            pytest.fail("An incomplete failed attempt cannot transfer")
+    previous.current["fix_forward_ready"] = True
+    host.write_json(owner_path, previous.current)
+    cutover = handoff()
+    manager.state["Restarting"] = True
+    with pytest.raises(host.Hold, match="OBSERVER_UNVERIFIED"):
+        with cutover:
+            pytest.fail("Observer restarted before the writer lock")
+    manager.state["Restarting"] = False
+
+    # A failed predecessor remains subject to the same redemption cutoff.
+    clock[0] = "2026-12-14T13:35:00-03:00"
+    with pytest.raises(host.Hold, match="FUND_WINDOW"):
+        with handoff():
+            pytest.fail("Crossed the redemption cutoff")
+    clock[0] = "2026-12-14T14:12:00-03:00"
+    for read_only in (True, False):
+        report, counts = {}, {}
+        with handoff(read_only=read_only, transfer_receipt=report, carried_by_state=counts) as n:
+            assert n == 1 and counts == {"NAV_MARKED": 1}
+            assert report["stopped_observer_rechecked"] is True
+            if not read_only:
+                with sqlite3.connect(store.path, timeout=0) as writer:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+    assert previous.confirm(store.path) == report["native_ledger_sha256"]
+    release = previous.identity.state / "releases" / previous.current["source_sha"] / "release.json"
+    host.write_json(release, {"real_order_capability": "UNKNOWN"})
+    with pytest.raises(host.Hold, match="MANIFEST_CHANGED"):
+        with handoff():
+            pytest.fail("Unverified release bytes")
+
+
+def test_stopped_without_funds_keeps_recovery_and_does_not_claim_a_flat_book(native, monkeypatch):
+    store, *_ = native
+    previous = _transfer(store)
+    manager = manager_for(store, previous, monkeypatch)
+    manager.state["Running"] = False
+    report = {}
+    with manager.exit_handoff(previous.current, host.database_snapshot(store.path), same_iol=True,
+                              predecessor=previous, transfer_receipt=report) as n:
+        assert n is None and report == {}
+
+
+def test_production_profile_missing_treasury_policy_cannot_restore_clock_sales(monkeypatch):
+    import rc6_fund_treasury as treasury
+    monkeypatch.setenv("DASHBOARD_OPERATION_MODE", "PRODUCTION_PAPER")
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.delenv("PAPER_FCI_TREASURY_POLICY", raising=False)
+    with pytest.raises(ValueError, match="FCI_TREASURY_POLICY_INVALID"):
+        treasury.enabled()
+
+
+def test_treasury_trim_only_once_when_other_units_are_already_leaving(native, monkeypatch):
+    store, broker, clock, path, publish, tick, _ = native
+    _treasury_policy(monkeypatch)
+    path.unlink()
+    symbols = ("ADRDOLA", "PRCPPEB")
+    for symbol in symbols:
+        publish(price=frozen_histories()[symbol]["2026-12-04"]["nav"], symbol=symbol,
+                description=frozen_native_assets()[symbol]["description"])
+    assert all(item["state"] == "SUBSCRIBE_REQUESTED" for item in tick()["instrument_results"])
+    clock[0] = "2026-12-10T11:00:00-03:00"
+    for symbol in symbols:
+        publish("2026-12-09", "10", symbol=symbol, description=frozen_native_assets()[symbol]["description"])
+    assert all(item["state"] == "SETTLED" for item in tick()["instrument_results"])
+    from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
+    active = broker_from_environment(PaperStore(store.path))
+    cap = portfolio_capacity(active, "ARS", clock[0], candidate_risk=Decimal("1000"))
+    assert cap.soft_stop_budget == 20000
+    monkeypatch.setenv("PAPER_FCI_MAX_BUDGET_SHARE", "0.05")
+    first = tick()["instrument_results"]
+    assert sorted(item["code"] for item in first) == ["FCI_TREASURY_EXIT_BUDGET","FCI_TREASURY_KEEP_LIQUID"]
+    assert sorted(item["state"] for item in tick()["instrument_results"]) == ["REDEEM_REQUESTED","SETTLED"]
+    assert broker._cash(clock[0], "ARS") == 998000
+    assert portfolio_capacity(active, "ARS", clock[0], candidate_risk=Decimal("1000")).open_stop_risk == 2000

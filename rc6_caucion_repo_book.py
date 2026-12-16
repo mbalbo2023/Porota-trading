@@ -221,6 +221,22 @@ def iol_offers_from_store(store, *, at, connection=None):
     return _qualified_offers(connection, claims, aware_datetime(at))
 
 
+def reference_maximum(row, minimum):
+    """A published term ceiling constrains the placement, not the quoted depth."""
+    from bs_instrument_contracts import decimal_value
+    if "maximum_amount" not in row:
+        return None  # Earlier receipts did not preserve this field.
+    value = row["maximum_amount"]
+    if type(value) in (int, float):
+        try:
+            maximum = decimal_value(value, "max_amount", positive=True)
+            if maximum >= minimum:
+                return maximum
+        except ValueError:
+            pass
+    raise ValueError("IOL_REPO_REFERENCE_MAXIMUM_INVALID")
+
+
 def _native_reference_offers(store, connection, at):
     from datetime import datetime
     from decimal import Decimal
@@ -294,6 +310,7 @@ def _native_reference_offers(store, connection, at):
                 rate = decimal_value(bid.get("rate"), "repo rate", positive=True)
                 amount = decimal_value(bid.get("amount"), "repo amount", positive=True)
                 minimum = decimal_value(row.get("minimum_amount"), "repo minimum", positive=True)
+                maximum = reference_maximum(row, minimum)
                 if (decimal_value(row.get("tna"), "repo rate", positive=True) != rate
                         or decimal_value(row.get("available_amount"), "repo amount", positive=True) != amount):
                     raise ValueError("IOL_REPO_REFERENCE_BID_CONFLICT")
@@ -316,6 +333,8 @@ def _native_reference_offers(store, connection, at):
                     "day_count_basis": "PAPER_ACT_365", "principal_step": "PAPER_ONE_CURRENCY_UNIT",
                     "fee_payment": "PAPER_AT_MATURITY", "account_tariff_verified": False,
                     "fee_provenance": fee_provenance, "paper_only": True, "real_routes_used": []}
+                if maximum is not None:
+                    evidence["provider_maximum_principal"] = str(maximum)
                 pin = sha256(_canonical_bytes(evidence)).hexdigest()
                 offers.append(CaucionOffer(ticker, "ARS", rate / 100, start.isoformat(),
                     datetime.combine(due, COLOCADORA_CLOSE, TZ).isoformat(), received.isoformat(),
