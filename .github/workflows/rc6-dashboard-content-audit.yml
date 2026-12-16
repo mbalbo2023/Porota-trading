@@ -33,10 +33,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           repo=repos/mbalbo2023/Porota-trading
-          test "$(gh api "$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
-          test "$(gh api "$repo/pulls/1413" --jq .head.sha)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
+          test "$(gh api "$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq .object.sha)" = bb273c3fb27c405d6db1c228341ea316df5a9166
+          test "$(gh api "$repo/pulls/1414" --jq .head.sha)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
           test "$(git -C candidate rev-parse HEAD)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
           test "$(git -C candidate rev-parse 'HEAD^{tree}')" = 204c027bd786e73fc5e731e6986faabb714eb625
+          gh api "$repo/pulls/1414" | jq -e --arg rev "$(git -C candidate rev-parse HEAD)" --arg target "$(gh api "$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915" --jq .object.sha)" '.state=="open" and .draft==false and .merged==false and .head.sha==$rev and .base.sha==$target and .base.ref=="deploy/rc6-pr69-isolated-20260915"' > /dev/null
           gh api "$repo/actions/runs/49913159535" > "$RUNNER_TEMP/check.json"
           gh api "$repo/actions/artifacts/17052523943" > "$RUNNER_TEMP/metadata.json"
           gh api "$repo/actions/artifacts/17052523943/zip" > "$RUNNER_TEMP/release.zip"
