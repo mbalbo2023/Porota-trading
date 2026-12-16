@@ -88,9 +88,37 @@ jobs:
           PY
           python3 -B scripts/porota_secret_scan.py --repo-root .
 
+      - name: Select a digest-verified BuildKit origin
+        id: buildkit_origin
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Same multi-platform manifest as the validated #1599 runner.
+          digest=806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          manifest="$RUNNER_TEMP/rc6-buildkit.manifest"
+          for registry in mirror.gcr.io docker.io; do
+            image="$registry/moby/buildkit@sha256:$digest"
+            if ! timeout 30 docker buildx imagetools inspect --raw "$image" > "$manifest"; then
+              continue
+            fi
+            echo "$digest  $manifest" | sha256sum --check --status
+            if timeout 120 docker pull "$image"; then
+              echo "image=$image" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::No verified BuildKit image available"
+          exit 1
+
       - name: Set up reusable dependency layers
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: image=${{ steps.buildkit_origin.outputs.image }}
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build candidate exactly once
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
