@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),149452,124,"6d6f36b129be7bbde2cb135880951887dd56bd76d83a28308723c20694665ab4")
+        prior=prefix(prev.get("prior",[]),149524,128,"17bddeec7ab4da29467ae0f816b3688aaec340d56dc7c29262a7b76ced1363a6")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:52bd0eca147d424ac365ced7492a9557e3548e90c2610ea9f8297ad29d297807",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:e2290b97a9dccde7dcc46bdd1ec27b9da7fe257bceed413e1d48467278aed38b",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -786,7 +786,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if len(raw)>5000:result["next_after"]=raw[4999][0]
             return result
         ps=db.execute("""SELECT paper_id,source,symbol,asset_class,market,currency,settlement,status,opened_at,closed_at,
-        quantity,entry_price,entry_cost,stop_price,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,currency_source,
+        quantity,entry_price,entry_cost,stop_price,target_price,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,currency_source,
         CASE WHEN length(CAST(features_json AS BLOB))<=262144 THEN features_json END AS features_json
         FROM paper_positions WHERE rowid>0 AND source='PRODUCTION_PAPER' AND julianday(opened_at)<=julianday(?)
         AND (closed_at IS NULL OR julianday(closed_at)>=julianday(?)) ORDER BY rowid LIMIT 1001""",
@@ -891,6 +891,30 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         session=PaperSessionPolicy()
         # Intersect two narrow indexes before reading the book. The ID is a
         # join key, never a proxy for observation order. Recheck exact clocks.
+        def review_series(spec,pos,pr):
+            at=dt(pr["evaluated_at"])
+            last=dt(pr["book_at"])
+            qty=D(pos["quantity"])
+            first=max(dt(pos["opened_at"]),last-timedelta(seconds=2*age))
+            rows=db.execute("""SELECT * FROM market_snapshots INDEXED BY idx_snapshot_identity
+                 WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=? AND source='PRODUCTION_PAPER'
+                 AND julianday(book_at)>=julianday(?) AND julianday(book_at)<=julianday(?) AND julianday(observed_at)<=julianday(?)
+                 ORDER BY id DESC LIMIT 513""",(*spec.key,first.isoformat(),at.isoformat(),at.isoformat())).fetchall()
+            assert len(rows)<=512
+            levels={}
+            out=[]
+            for row in rows:
+                clock=dt(row["book_at"])
+                if not first<=clock<=at or dt(row["observed_at"])>at:continue
+                assert len(row["contract_json"])<=65536 and len(row["iol_native_rest_book"])<=131072
+                snap=PaperStore.quote_from_snapshot(row)
+                assert snap.contract==spec and not snap.time_error(snap.observed_at,max_age_seconds=age)
+                native=snap.iol_native_rest_book
+                iol_quote_book_fields(snap,spec.key,consumer=native["consumer"])
+                assert D(pos["stop_price"])<snap.bid<D(pos["target_price"]) and clock<=last
+                assert levels.setdefault(clock,snap.bid)==snap.bid
+                out.append([row["id"],stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.bid_size),sha(native["receipt_sha256"])])
+            return dict(start=first.isoformat(),last=last.isoformat(),bid=num(pr["bid"]),qty=num(qty),points=out)
         def near_marks(db, cases, age, now, horizon):
             due=defaultdict(list)
             for _,_,t,key in cases:
@@ -970,7 +994,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             charge=cost.leg_cost(cash,decision_at=review)
             obs.update(status="SHADOW_MARK",price=num(price),fee_out=num(charge),net_at_bid=num(cash-charge-debit))
             return obs
-        def admission(item,pid,k,v,qty,debit,model):
+        def admission(item,pid,k,v,qty,debit,model,spec):
             pos,entry=ledger[pid]
             assert list(item["key"])==[pos[x] for x in ("symbol","asset_class","market","currency","settlement")]
             opened=dt(pos["opened_at"])
@@ -1017,6 +1041,14 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                                 iol_quote_book_fields(snap,tuple(item["key"]),consumer=native['consumer'])
                                 assert dt(snap.book_at)<=dt(snap.observed_at)<=dt(pr["evaluated_at"])
                                 books.append([sid,stamp(snap.book_at),stamp(snap.observed_at),num(snap.bid),num(snap.ask),num(snap.bid_size),sha(native["receipt_sha256"])])
+                        if field:
+                            trace.update(target=num(pos["target_price"]),stop=num(pos["stop_price"]))
+                            if trace.get("reason")=="FI_REVIEW_BIDS_UNVERIFIED":
+                                try:trace["series"]=review_series(spec,pos,pr)
+                                except sqlite3.Error:raise
+                                except Exception as exc:
+                                    import traceback
+                                    trace["series_error"]=[type(exc).__name__,traceback.extract_tb(exc.__traceback__)[-1].lineno]
                         trace["books"]=books
                         actual["scenario"].append(trace)
                 actual["availability"]=[stamp(s[0]) for s in db.execute("""SELECT available_at FROM paper_fi_native_sales
@@ -1080,7 +1112,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if risk:
                 assert D(risk["soft_stop_pct"])==soft
                 if pid:assert D(risk["candidate_stop_risk"])==debit
-            cut=admission(item,pid,k,v,qty,debit,model) if pid else model
+            cut=admission(item,pid,k,v,qty,debit,model,spec) if pid else model
             item.update(stage="BOOK")
             item.update(before=before(cut,pid),stage="VERIFIED")
             try:item["mark"]=mark(at,review,spec,qty,debit,fee_pin)
@@ -1104,6 +1136,52 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["coverage"]=Counter(r["stage"] for r in result["rows"])
         assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
         return result
+    def venue_review():
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        from rc6_family_readiness import CANONICAL_PAPER_FAMILIES,EXPLORATORY_FAMILIES,family_role
+        buckets=defaultdict(Counter);reasons=defaultdict(Counter)
+        invalid=Counter();book=Counter();status=Counter()
+        def collect(sym,key,action,result,cause):
+            parts=key.split(":",6)
+            if len(parts)<6 or parts[1]!=sym:
+                invalid[action]+=1
+                return
+            if parts[0]=="SCALPING":parts[3],parts[5]=parts[5],parts[3]
+            unit=parts[4]
+            if unit not in ("ARS","USD","USD_MEP","USD_CCL"):
+                invalid[action]+=1
+                return
+            lane=".".join([safe(parts[2]),safe(parts[5]),unit])
+            buckets[lane][action]+=1
+            if result=="OPENED_SIMULATED":buckets[lane]["FILLED"]+=1
+            if cause and result!="OPENED_SIMULATED":reasons[lane][action+"."+(safe(cause)or"UNKNOWN")]+=1
+        span=("2026-12-16T03:00:00+00:00","2026-12-17T03:00:00+00:00")
+        h=db.execute("""SELECT symbol,decision_key,reason FROM paper_decisions INDEXED BY idx_decision_hold_session
+            WHERE source='PRODUCTION_PAPER' AND action='HOLD'
+            AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?) LIMIT 20001""",span).fetchall()
+        assert len(h)<=20000
+        for sym,key,cause in h:collect(sym,key,"HOLD",None,cause)
+        purchases=db.execute("""SELECT d.symbol,d.decision_key,g.final_result,g.reason FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
+             LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
+             WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
+             AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?) LIMIT 5001""",span).fetchall()
+        assert len(purchases)<=5000
+        for sym,key,result,cause in purchases:collect(sym,key,"BUY",result,cause or "MISSING_GATE")
+        assert sum(s["HOLD"]+s["BUY"] for s in buckets.values())+sum(invalid.values())==len(h)+len(purchases)
+        for fam,mkt,ccy,n in db.execute("""SELECT instrument_type,market,currency,COUNT(*) FROM financial_instrument_catalog
+                    WHERE currency IN ('USD','USD_CCL','USD_MEP') GROUP BY instrument_type,market,currency LIMIT 129"""):
+            book[".".join((safe(fam) or "UNKNOWN",safe(mkt) or "UNKNOWN",safe(ccy)))]+=n
+        assert len(book)<129
+        for ccy,initial in db.execute("SELECT currency,initial_capital FROM paper_risk_capital LIMIT 10"):
+            if ccy in ("ARS","USD","USD_CCL","USD_MEP"):status[ccy]=str(Decimal(initial))
+        assert len(buckets)<96
+        return dict(day="2026-12-16",buys=len(purchases),holds=len(h),malformed=invalid,initial=status,
+             by_lane={k:dict(actions=counts,top=reasons[k].most_common(5)) for k,counts in buckets.items()},
+             catalog_rows_by_market_only=book,canonical=sorted(CANONICAL_PAPER_FAMILIES),
+             shadow={k:family_role(k)[0] for k in EXPLORATORY_FAMILIES},entry_authority=False)
+    deadline=time.monotonic()+4
+    observe("venue_review",venue_review)
+
     def merv_mentions(doc):
         rows=[]
         def exact(d):
@@ -1171,6 +1249,24 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             sale=dict(id=ident,key=[code(z)for z in x['identity']],ref=hashlib.sha256(x['paper_id'].encode()).hexdigest()[:24],
                       cause=codeonly(x["cause"]),opened=stamp(p['opened_at']),closed=stamp(p['closed_at']),at=stamp(row['decided_at']),
                       sale=stamp(s[0]) if s else None,available=stamp(s[1]) if s else None)
+            sale["judged"]=stamp(json.loads(row["features_json"])["performance_lineage"]["decision_at"])
+            if not s:
+                from rc6_fixed_income_sale_witness import sale_scope
+                sale["scope"]=sale_scope(x)
+                c1=datetime.fromisoformat(sale["judged"])
+                pointer=db.execute("""SELECT decision_key,state,scope_sha256,reason FROM paper_fi_sale_witness_handoff
+                    WHERE paper_id=?""",(x["paper_id"],)).fetchone()
+                if pointer:
+                    sale["witness"]=[pointer[0]==row["decision_key"],codeonly(pointer[1]),pointer[2]==sale["scope"],codeonly(pointer[3])]
+                states=[]
+                for t,v in db.execute("""SELECT event_at,substr(detail,1,240) FROM paper_events INDEXED BY idx_shadow_event_type_at_jd
+                    WHERE event_type='PAPER_EXIT_STATE' AND julianday(event_at) BETWEEN julianday(?)-0.00005 AND julianday(?)+0.002
+                      AND source='PRODUCTION_PAPER' AND paper_id=? ORDER BY id LIMIT 65""",
+                    (sale["judged"],sale["judged"],x["paper_id"])):
+                    if c1<=datetime.fromisoformat(t)<=now:
+                        states.append([stamp(t),*[codeonly(a.strip()) for a in v.split(";",2)]])
+                assert len(states)<=64
+                sale["progress"]=states
             out["sales"].append(sale)
         def buy(row,ident):
             g=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,length(CAST(g.detail_json AS BLOB)) AS n,
@@ -1254,7 +1350,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<149452 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149524 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
@@ -1602,73 +1698,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return out
     deadline=time.monotonic()+4
     observe("exit_latency",exit_latency)
-    def refresh16():
-        from datetime import timedelta
-        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone()[0]==1
-        def utc(x):
-            t=datetime.fromisoformat(x)
-            assert t.tzinfo
-            return t.astimezone(timezone.utc)
-        start=utc("2026-12-16T13:30:00+00:00")
-        base=utc("2026-12-16T14:02:29.732204+00:00")
-        cuts=[("BAD",utc(p["BAD"])) for p in report["incidents"]["pairs"] if "BAD" in p][-24:]
-        cuts+=[("GRID",base+timedelta(seconds=840*k)) for k in range(-2,20)]
-        clocks=[(i,utc(s),utc(e)) for i,s,e in db.execute("SELECT id,started_at,finished_at FROM universe_cycle_metrics WHERE id>=20871 ORDER BY id DESC LIMIT 1200") if s and e and start<=utc(s)<=utc(e)<=now][::-1]
-        assert clocks and clocks[0][0]==20871
-        ids={i for i,_,_ in clocks[:3]+clocks[-5:]}
-        windows=[]
-        for kind,t in cuts:
-            if not start<=t<=now:continue
-            j=min(range(len(clocks)),key=lambda n:abs(clocks[n][2]-t))
-            i,s,e=clocks[j]
-            windows.append([kind,t.isoformat(),i,round((t-e).total_seconds(),3)])
-            ids.update(x[0] for x in clocks[max(0,j-2):j+3])
-        def num(x):
-            return x if type(x)==int and 0<=x<10**10 else None
-        def tag(x):
-            return x if x in ("WAITING_FOR_SESSION","WAITING_FOR_BEARER","SUBSCRIBED","SUBSCRIBING","DEGRADED","IOL_WS_ROTATION_CAPACITY","IOL_WS_AUTH_REJECTED","IOL_WS_RATE_LIMITED","IOL_SERVICE_WINDOW_DEFERRED","IOL_SESSION_UNVERIFIED","IOL_GATEWAY_RATE_HOLD","IOL_HTTP_401","IOL_HTTP_403","IOL_HTTP_429",None,"") else "OTHER"
-        rows=[]
-        prev={}
-        for i,s,e in clocks:
-            if i not in ids:continue
-            row=[i,s.isoformat(),e.isoformat()]
-            rows.append(row)
-            raw=db.execute("SELECT CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END FROM universe_cycle_metrics WHERE id=?",(i,)).fetchone()[0]
-            if not raw or "{" not in raw:continue
-            try:p=json.loads(raw[raw.index("{"):])
-            except ValueError:continue
-            b=p.get("paper_family_scan") or {}
-            if [b.get("source_sha"),b.get("source_tree")]!=sys.argv[1:3]:continue
-            a=p.get("iol_capacity_cycle") or {}
-            c=p.get("iol_trade_coverage") or {}
-            d=c.get("depth_shadow") or {}
-            g=a.get("generation")
-            n=num(d.get("generation"))
-            if not(type(g)==str and re.fullmatch("[0-9a-f]{64}",g)):g=None
-            old,last,_=prev.get(i-1,(None,None,None))
-            prev[i]=g,n,s.isoformat()
-            same=g==old if old and g else None
-            step=n-last if same and n and last else None
-            row+=[same,step==0 if step is not None else None,step==1 if step is not None else None,num(d.get("generation_ms"))]
-            row+=[x if type(x)==bool else None for x in map(a.get,"authenticated subscribed complete".split())]
-            row+=[tag(b.get("hold_reason")),tag(c.get("pool_state")),tag(c.get("degradation_reason"))]
-            row+=[num(x) for x in map(c.get,"open_connections protected_desired protected_subscribed continuous_subscribed rotating_subscribed".split())]
-            u=p.get("iol_wire_usage") or {}
-            h=Counter()
-            for k,v in (u.get("http_results") or {}).items():
-                if not num(v):continue
-                if re.fullmatch("(collector|health|exit_reader|scanner)/oauth/200",k):h[k]+=v
-                elif re.fullmatch(".+/(401|403|404|429|TRANSPORT_ERROR)",k):h[k.split("/")[-1]]+=v
-                elif re.fullmatch(".+/5[0-9]{2}",k):h["5xx"]+=v
-                else:h["other"]+=v
-            obs=b.get("outcomes") or []
-            r=[x.get("reason") for x in obs if x.get("read_started") is True]
-            row+=[num(u.get("attempts_last_minute")),h,len(a.get("pairs") or []),len(r),r.count("IOL_TRADE_STREAM_NOT_READY"),len(obs),num(a.get("wire_attempts")),num(a.get("rate_limited_attempts")),b.get("previous_scanner_started_at")==prev[i-1][2] if i-1 in prev else None]
-            row+=[r.count("IOL_TRADE_"+k) for k in ("SAMPLE_ABSENT","SUBSCRIPTION_PENDING","QUOTE_MISMATCH")]
-        return dict(entry_authority=False,start=start.isoformat(),windows=windows,clock="UTC",window_order="kind at id at_minus_end_s",rows=rows,order="id start end sameOwner sameWS nextWS ageMs auth sub complete hold pool cause open wanted protected continuous rotating calls http pairs reads notReady selected cumulative limited linked absent pending mismatch")
-    deadline=time.monotonic()+3
-    observe("refresh16",refresh16)
-
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 14<=local.hour<15
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -2047,7 +2076,8 @@ def main():
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
-    if "refresh16" not in report:missing.append("refresh16")
+    if "venue_review" not in report:missing.append("venue")
+    if any(s.get("series_error") for row in report.get("fi_proof",{}).get("rows",[]) for s in (row.get("actual") or {}).get("scenario",[])):missing.append("series")
     if "exit_history" not in report:missing.append("exit_decisions")
     if "exit_latency" not in report:missing.append("latency")
     if "fi_progress" in report:summary("PROBE_CLOCKS",report["fi_progress"])

@@ -50,7 +50,7 @@ def check():
         w.execute("INSERT INTO paper_decisions VALUES(?,?,'PRODUCTION_PAPER','DEBT',?,'BUY','{}')",(i,key,at))
         w.execute("INSERT INTO trade_gate_evaluations VALUES(?,'DEBT',?,'BLOCKED','FAIL',?)",(key,at,json.dumps(ev)))
         w.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?)",(key,hashlib.sha256(p.encode()).hexdigest() if i==1 else 'a'*64,p))
-    it=dict(fixed_income_market_sale=dict(paper_id="MUST_NOT_APPEAR",request_id="ABC",identity=identity,cause="MAX_HOLD_PAPER"))
+    it=dict(performance_lineage=dict(decision_at=at),fixed_income_market_sale=dict(paper_id="MUST_NOT_APPEAR",request_id="ABC",identity=identity,cause="MAX_HOLD_PAPER"))
     w.execute("INSERT INTO paper_decisions VALUES(3,'FI_SELL:ABC','PRODUCTION_PAPER','DEBT',?,'SELL',?)",(at,json.dumps(it)))
     w.execute("INSERT INTO paper_positions VALUES('MUST_NOT_APPEAR','DEBT','BONOS','BYMA','ARS','A-24HS','PRODUCTION_PAPER',?,?)",(at,at))
     w.execute("INSERT INTO paper_fi_native_sales VALUES('MUST_NOT_APPEAR','ABC',?,NULL)",(at,))
@@ -67,7 +67,7 @@ def check():
     assert data['rows'][0]['published']==row and data['rows'][0]['evaluation_equal'] and data['rows'][0]['eq']
     assert data['rows'][0]['exit']['timing']['round_seconds']=='7.38'
     assert 'published' not in data['rows'][1]
-    assert data['sales'][0]['key']==identity and data['sales'][0]['sale']==at and not data['sales'][0]['available']
+    assert data['sales'][0]['key']==identity and data['sales'][0]['sale']==data['sales'][0]['judged']==at and not data['sales'][0]['available']
     assert 'MUST_NOT_APPEAR' not in json.dumps(data) and not data['entry_authority'] and not r.total_changes
     r.close()
     w.close()

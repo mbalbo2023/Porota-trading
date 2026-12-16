@@ -23,6 +23,22 @@ def instant(s):
     return dt.astimezone(TZ)
 
 
+def applied_sales(sales, decisions):
+    # A SELL decision precedes book 2. Only a matching native receipt is a sale.
+    # This reconciliation covers whole lots; multiple actual fills still fail closed.
+    applied=[]
+    for s in sales.values():
+        d=decisions[s["id"]]
+        assert d["action"]=="SELL" and d["at"]==s["at"] and d["key"][1]==s["key"][0]
+        if s["sale"] is None:
+            assert s["available"] is None
+            continue
+        assert instant(s["opened"])<=instant(s["at"])<=instant(s["sale"])
+        assert s["sale"]==s["closed"]
+        applied.append(s)
+    return index(applied,"ref")
+
+
 def reconcile(r, seq):
     d = r['decisions_today']
     decisions = index(d['intents'])
@@ -50,13 +66,14 @@ def reconcile(r, seq):
     write(Path(f'sectores_20261216_{seq}.csv'),
           ['id','utc','motor',*KEY,'resultado','causa','sector','previas','limite','estado','exit','segundos',
            'veredicto_coincide','evaluacion_coincide'], detail)
-    byref = index(list(sales.values()),'ref')
+    byref = applied_sales(sales, decisions)
     byid = index(r['fi_proof']['rows'])
     ledger = []
     prior = {}
     totals = Counter()
     seen = set()
     sellkeys = {}
+    attempts = {}
     for row in sorted((x for x in byid.values() if x.get('stage') == 'VERIFIED' and x.get('actual')),
                       key=lambda x:instant(x['actual']['opened'])):
         ident = row['id']
@@ -80,6 +97,11 @@ def reconcile(r, seq):
         if prev and prev[0] == qty and prev[1] < instant(buy['at']) and prev[1].date() == instant(buy['at']).date():
             comparison = cost - prev[2]
         common = [ident,*key,buy['id'],buy['at'],qty,cost,comparison]
+        for attempt in sales.values():
+            if attempt["ref"]==ref:
+                assert attempt["key"]==key and attempt["opened"]==buy["at"]
+                assert attempt["closed"]==actual["closed"]
+                attempts[attempt["id"]]=[decisions[ident]["key"][0],*key]
         if not actual['closed']:
             assert len(legs) == 1
             ledger.append(common + [None]*12)
@@ -111,12 +133,12 @@ def reconcile(r, seq):
            'neto_inmediato_evaluado','ventaja_tras_estres'],ledger)
     rows = decision_rows(r)
     for v in rows:
-        if v[6] == 'SELL' and v[10] in sellkeys:
-            v[:6] = sellkeys[v[10]]
+        if v[6] == 'SELL' and v[10] in attempts:
+            v[:6] = attempts[v[10]]
     write(Path(f'decisiones_20261216_{seq}.csv'),
           ['engine',*KEY,'action','count','reason','at_utc','decision_id','gate','veto'],rows)
     print(json.dumps(dict(totals=totals,fi_rows=len(ledger),fills_without_complete_fi_proof=sorted(
-        k for k,v in fills.items() if v['ref'] not in seen),sales_linked=len(sellkeys),
+        k for k,v in fills.items() if v['ref'] not in seen),sales_linked=len(sellkeys),attempts_without_sale=sorted(set(attempts)-set(sellkeys)),
         without_gate=sorted(v[0] for v in detail if not v[8]),real_orders_sent=0),default=str))
 
 
