@@ -514,6 +514,84 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
     observe("exit_check",exit_check)
+    def history_detail():
+        from contextlib import closing
+        from rc6_validation_projection import snapshot_path,IDENTITY
+        from dd_history_metrics_hf6 import target_universe,history_db_path
+        from ek_history_freshness_metrics_rc5 import _freshness
+        from rc6_preopen_freshness_audit import previous_expected_byma_session,DEFAULT_DB
+        from datetime import date
+        root=snapshot_path().parent
+        pre=read_object(root/"preopen_freshness_rc6.json",max_bytes=4*1024**2)
+        data=pre.get("metrics") or {}
+        today=previous_expected_byma_session(local.date())
+        assert today.isoformat()=="2026-12-15"
+        why=str(data.get("reason") or "UNKNOWN")
+        history=history_db_path()
+        facts=dict(pulse=safe(pre.get("state")),reason=why if re.fullmatch("[A-Z][a-zA-Z0-9_:]{2,90}",why) else "UNKNOWN",
+            when=stamp(pre.get("generated_at")),matched={k:marker[k]==pre.get(k) for k in IDENTITY},
+            path_match=Path(DEFAULT_DB).resolve()==path.resolve(),present=history.is_file(),
+            targeted=data.get("target_total"),unresolved=data.get("unresolved_target_total"),dates=pre.get("expected_session_date"),
+            raw_target=0,scope=["ACCIONES","CEDEARS"],rows=[],ambiguous=[],freshness={},family={},entry_authority=False)
+        def key(row):return tuple(str(k or "").upper() for k in row)
+        targets=target_universe(db,families=facts["scope"])
+        partial={key([r["symbol"],r["family"],r["market"],r["settlement"]]) for r in targets}
+        assert len(partial)<5000 and db.execute('PRAGMA query_only').fetchone()[0]==1
+        money=defaultdict(set)
+        for sym,f,m,c,t in db.execute("""SELECT ticker,instrument_type,market,currency,settlement FROM financial_instrument_catalog
+            WHERE UPPER(instrument_type) IN ('ACCIONES','CEDEARS') LIMIT 12001"""):
+            k=key((sym,f,m,t))
+            if k in partial:money[k].add(str(c or "").upper())
+        details=db.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,can_simulate,checked_at FROM candidate_identity_v2
+            WHERE instrument_type IN ('ACCIONES','CEDEARS') ORDER BY ticker LIMIT 12001""").fetchall()
+        assert len(details)<12001
+        exact={key(z[:5]):(safe(z[5]),bool(z[6]),stamp(z[7])) for z in details}
+        facts.update(raw_target=len(targets),legacy=len(partial),full=len(exact),
+                     native=Counter(f"{safe(k[1])}/{z[0]}" for k,z in exact.items()),
+                     available_exact=sum(z[:2]==("AVAILABLE",True) for z in exact.values()))
+        clocks=[z[2] for z in exact.values() if z[2]]
+        facts.update(oldest=min(clocks) if clocks else None,latest=max(clocks) if clocks else None)
+        work=[]
+        for sym,f,m,t in sorted(partial):
+            cc=sorted(money[sym,f,m,t])
+            if len(cc)!=1 or cc[0] in {"","UNKNOWN"}:
+                facts["ambiguous"].append([safe(x) for x in (sym,f,m,t)]+[[safe(y) for y in cc]])
+                continue
+            work.append((sym,f,m,cc[0],t))
+        facts["confirmed_keys"]=len(work)
+        if not history.is_file():return facts
+        with closing(sqlite3.connect(history.as_uri()+"?mode=ro",uri=True,timeout=.2)) as hist:
+            hist.execute("PRAGMA query_only=ON")
+            assert hist.execute("PRAGMA query_only").fetchone()==(1,)
+            hist.set_progress_handler(lambda:int(time.monotonic()>deadline),5000)
+            hist.execute("BEGIN")
+            tables=[x[0] for x in hist.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_canonical_v2','history_close_canonical_v1')")]
+            facts.update(tables=[t.upper() for t in tables],db_bytes=history.stat().st_size)
+            cols={z[1] for z in hist.execute('PRAGMA table_info(history_canonical_v2)')}
+            facts["schema"]=set("symbol instrument_type market currency settlement date price_basis adjustment_basis open high low close".split())<=cols
+            if not facts["schema"]:return facts
+            sql="""SELECT COUNT(*),MIN(date),MAX(date) FROM history_canonical_v2 WHERE
+                symbol=? AND instrument_type=? AND market=? AND currency=? AND settlement=? AND date<=?
+                AND price_basis='RAW' AND adjustment_basis='RAW_NO_ADJUSTMENT' AND open IS NOT NULL AND high IS NOT NULL
+                AND low IS NOT NULL AND close IS NOT NULL"""
+            ok=any("SEARCH" in r[3] for r in hist.execute("EXPLAIN QUERY PLAN "+sql,("",)*6))
+            facts["indexed"]=ok
+            if not ok:return facts
+            reasons=Counter();fam=Counter();n=0
+            for k in work:
+                if time.monotonic()+.35>=deadline:break
+                check=exact.get(k)
+                total,first,latest=hist.execute(sql,(*k,today.isoformat())).fetchone()
+                state,gap=_freshness(date.fromisoformat(latest[:10]) if latest else None,today,k[1],market=k[2],settlement=k[4])
+                reasons[safe(state)]+=1
+                fam[safe(k[1])+"/"+safe(state)]+=1
+                facts["rows"].append([*[safe(x) for x in k],total,safe(first),safe(latest),safe(state),safe(gap),check])
+                n+=1
+            facts.update(examined=n,truncated=n<len(work),freshness=reasons,family=fam)
+            assert hist.total_changes==0
+        return facts
+    deadline=time.monotonic()+5
+    observe("history_detail",history_detail)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 10<=local.hour<11
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -537,121 +615,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
     observe("rollover",rollover)
 
 
-    db.rollback()
-    assert not db.in_transaction
-    def source_matrix():
-        import math
-        import rc6_validation_dynamic as v
-        from rc6_validation_projection import _freshness_pulse
-        clock=datetime.now(timezone.utc)
-        def summary(x):
-            out={k:x[k] for k in ("available","fresh_total","target_total","observed","target","previous_keys","extra_keys",
-                    "ambiguous_keys","missing_keys","unresolved_keys","generation") if type(x.get(k)) in (int,bool)}
-            for k in ("observed_at","generation_started_at","last_capture_at"):
-                if x.get(k):out[k]=stamp(x[k])
-            for k in ("status","expected_session_date","date_ar","store_latest_date","universe_source"):
-                if x.get(k):out[k]=safe(x[k])
-            for k in ("depth_counts","missing_by_reason"):
-                if isinstance(x.get(k),dict):out[k]={safe(a):b for a,b in x[k].items() if type(b)==int}
-            return out
-        fresh=_freshness_pulse(now=clock,release=marker)
-        cache=v.iol_cache_path(path.parent.parent)
-        result=dict(preopen=summary(fresh),snapshot=clock.isoformat(),rows=[],entry_authority=False)
-        from rc6_validation_projection import _daily_evidence,snapshot_path
-        ranked=_daily_evidence(None,now=clock,marker=marker)
-        daily={code:dict(claim=safe(row.get("claim_status")),grade=safe(row.get("state")),
-            counts=[row.get(k) for k in ("verified_count","required_count")],
-            checks=[safe(a.get("status")) for a in (row.get("criteria_evidence") or {}).values() if isinstance(a,dict)])
-            for code,row in ranked.get("milestones",{}).items() if re.fullmatch("M[0-9]{1,2}",code)}
-        result.update(daily=summary(ranked),milestones=daily)
-        proof=read_object(snapshot_path().parent/"preopen_freshness_rc6.json",max_bytes=4*1024**2)
-        result.update(audit_state=safe(proof.get("state")),audit_time=stamp(proof.get("generated_at")))
-        data=proof.get("metrics") or {}
-        if fresh["available"] and proof.get("generated_at")==fresh["observed_at"]:
-            rows=data["instrument_rows"]
-            assert len(rows)==fresh["target_total"] and sum(k["freshness"]=="FRESH" for k in rows)==fresh["fresh_total"]
-            assert len({tuple(r[k] for k in ("symbol","family","market","currency","settlement")) for r in rows})==len(rows)
-            assert len(rows)<=10000 and all(k.get("expected_session_date")==fresh["expected_session_date"] for k in rows)
-            result.update(series=[[*[safe(r[k]) for k in ("symbol","family","market","currency","settlement")],
-                r["rows"],safe(r["last_date"]),safe(r["freshness"]),r["business_gap"]] for r in rows],
-                freshness={safe(k):v for k,v in data["freshness_counts"].items() if type(v)==int})
-        if not cache.exists():return dict(result,observation="NO_CACHE")
-        inode=v.iol_cache_identity(cache)
-        from rc6_validation_projection import _live_iol_evidence
-        from rc6_shadow_runtime.checkpoint_parts import _JSONBlocks
-        import codecs
-        # Validate the small receipt against the current inode, then stream only
-        # the fields actually consumed by the deployed IOL coverage function.
-        result["size"]=inode[1]
-        allowed=frozenset(("progress scheduled_symbols refreshed_at generation_started_at market term scheduled universe_fingerprint "
-            "cycle_id source mode decision_effect symbols release universe_source symbol captured_at state quote provider_observed_at "
-            "last ticker instrument_type family asset_type asset_class currency settlement settlement_code").split())|set(v.IDENTITY)
-        def project(obj):
-            return {k:x for k,x in obj.items() if k in allowed}
-        def chunks(stream):
-            decoded=codecs.getincrementaldecoder('utf-8')()
-            count=0; stop=time.monotonic()+6
-            while block:=stream.read(65536):
-                count+=len(block)
-                if count>inode[1] or time.monotonic()>stop:raise ValueError("IOL_AUDIT_READ_BUDGET")
-                yield decoded.decode(block)
-            assert count==inode[1]
-            yield decoded.decode(b"",final=True)
-        with os.fdopen(os.open(cache,os.O_RDONLY|os.O_NOFOLLOW),"rb") as stream:
-            meta=os.fstat(stream.fileno())
-            if [meta.st_ino,meta.st_size,meta.st_mtime_ns]!=inode:return dict(result,observation="GENERATION_CHANGED")
-            x=_JSONBlocks(chunks(stream),project).read()
-        clock=datetime.now(timezone.utc)
-        bound=_live_iol_evidence(path.parent.parent,now=clock,marker=marker)
-        exposed=bound.get("M2",{}).get("context_evidence",{}).get("iol_coverage")
-        if v.iol_cache_identity(cache)!=inode:return dict(result,observation="GENERATION_CHANGED")
-        clock=datetime.now(timezone.utc)
-        c=v.iol_coverage_from_payload(x,now=clock,release=marker)
-        result["coverage"]=summary(c)
-        result["view_receipt"]=bool(exposed)
-        result["coverage_matches"]=c==exposed if exposed else None
-        if exposed:
-            assert c==exposed
-            result["read_criterion"]=safe(v.iol_read_check(c,bound["M1"]["criteria_evidence"],marker,clock)["status"])
-        result["unbound"]=[safe(k.upper()) for k in c.get("unbound_release_fields",[])]
-        if not c.get("target"):return dict(result,observation="UNVERIFIED_SOURCE")
-        assert v.iol_exclusions_reconcile(c)
-        assert c["target"]<=16000 and len(x["symbols"])<=40000
-        first=v.instant(c['generation_started_at'])
-        end=v.instant(x['refreshed_at'])
-        bykey=defaultdict(list)
-        for r in x["symbols"]:
-            if isinstance(r,dict) and (r.get("market"),r.get("term"))==("BCBA","t1") and isinstance(r.get("symbol"),str):
-                bykey[r["symbol"]].append(r)
-        counts=Counter()
-        for sym in x["progress"]["scheduled_symbols"]:
-            recs=bykey[sym]
-            why=key=native=received=None
-            if not recs:why="ABSENT"
-            elif len(recs)>1:why="DUPLICATE"
-            elif recs[0].get("source")!=v.IOL_REST:why="SOURCE"
-            else:
-                rec,=recs
-                received=v.instant(rec.get("captured_at"))
-                quote=rec.get("quote") if isinstance(rec.get("quote"),dict) else {}
-                native=v.instant(quote.get("provider_observed_at"))
-                last=quote.get("last")
-                if received and (received<first or received.astimezone(TZ).date()<end.astimezone(TZ).date()):why="PREVIOUS"
-                elif not received or received>end:why="CAPTURE_CLOCK"
-                elif rec.get("state")!="READY":why="UNAVAILABLE"
-                elif not native or native>received:why="SOURCE_CLOCK"
-                elif type(last) not in (int,float) or not math.isfinite(last) or last<=0:why="PRICE"
-                else:
-                    try:key=list(map(safe,v._canonical_identity(rec)))
-                    except ValueError:why="IDENTITY"
-            if why:counts[why]+=1
-            result["rows"].append([safe(sym),why or "OBSERVED",key,received.isoformat() if received else None,
-                                     native.isoformat() if native else None])
-        assert dict(counts)==c["missing_by_reason"] and len(result["rows"])==c["target"]
-        assert len(result["rows"])-sum(counts.values())==c["observed"]
-        result.update(snapshot=clock.isoformat(),observation="RECONCILED",published=end.isoformat(),term="t1",market="BCBA")
-        return result
-    observe("source_matrix",source_matrix)
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
@@ -959,8 +922,6 @@ def main():
     summary("SESSION",{k:report.get(k) for k in ("check","scheduler","weekday","spot","futures","rollover","performance_progress")})
     eod=report.get("eod") or {}
 
-    if "source_matrix" not in report:missing.append("source_matrix")
-    summary("SOURCES",{k:v for k,v in report.get("source_matrix",{}).items() if k not in ("rows","series")})
 
     for key in ("worker_evidence","deliveries","exposure_now","exit_check"):
         if key not in report:missing.append(key)
@@ -971,6 +932,9 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
+    if "history_detail" not in report:missing.append("history_detail")
+    h=report.get("history_detail") or {}
+    summary("HISTORY",{**{k:v for k,v in h.items() if k not in ("rows","ambiguous")},"excluded":len(h.get("ambiguous",[]))})
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("PREOPEN",dict(records=[x for x in sched.get("journal",{}).get("receipts",[])

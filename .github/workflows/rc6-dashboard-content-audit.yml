@@ -1,4 +1,4 @@
-name: RC6 · Reconcile the scheduled 1010 history check and IOL rotation by exact keys READ_ONLY
+name: RC6 · Trace unavailable 1010 metrics to historical store and exact catalog scope READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -52,8 +52,6 @@ jobs:
                   compile(ast.literal_eval(stmt.value), "embedded", "exec")
           PY
           python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Test streamed publication against the deployed IOL coverage function
-        run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/coverage_check_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
