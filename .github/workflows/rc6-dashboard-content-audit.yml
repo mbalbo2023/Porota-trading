@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          ref: 08f9a136deb51a80b087960865fd1d7a6cb4c71b
           path: installed-code
           persist-credentials: false
       - name: Check the exact installed release and pinned tree
@@ -37,6 +37,7 @@ jobs:
           set -Eeuo pipefail
           case "$(TZ=America/Argentina/Buenos_Aires date +%F-%H)" in 2026-12-16-13) ;; *) exit 1 ;; esac
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = ed2d41ab621c51c541e8ca2b7d688e60eb07d49e
+          test "$(git -C installed-code rev-parse HEAD)" = 08f9a136deb51a80b087960865fd1d7a6cb4c71b
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = e308014261182503e5c12baf32cac50d44a2e2ee
           gh run download 49800227920 --name porota-runtime-49800227920-1 --dir "$RUNNER_TEMP/rc6-attestation"
 
