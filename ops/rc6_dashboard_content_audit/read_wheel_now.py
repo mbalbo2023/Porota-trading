@@ -757,15 +757,15 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             assert parts[1]==sym==safe(sym)
             cases.append((did,k,at,(sym,parts[2],parts[5],parts[4],parts[3])))
         # Only closed SHADOW observations of rejected proposals, never active positions.
-        # Rebind every receipt at the SQLite cut before reusing the previous result.
+        # Rebind each prior receipt ID and its stored hash at the SQLite cut before reusing the previous result.
         prev=report["gates_cut"]
         assert not prev["issues"] and not prev["truncated"]
         def prefix(gates,limit,total,digest):
             old=sorted([[x['id'],x['at'],x['key'],x['proof'],x['gate'],x['reason']] for x in gates
-                     if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and x["eq"]])
+                     if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev["rows"],148711,64,"571da4ac17d0da648c72aa2615b3bdc39516f5ccdd2d063977a4dbeeaca66970")
+        prior=prefix(prev.get("prior",[]),148711,64,"571da4ac17d0da648c72aa2615b3bdc39516f5ccdd2d063977a4dbeeaca66970")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
@@ -1170,79 +1170,6 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             engine,symbol,*_=it["key"]
             if symbol=="MERV":holds[".".join((engine,it["action"],it["reason"] or "MISSING"))]+=1
         return holds
-    def hour_census():
-        assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
-        lower=local.replace(hour=12,minute=0,second=0,microsecond=0)
-        upper=lower.replace(hour=13,minute=0)
-        assert lower.date().isoformat()=="2026-12-16" and now>=upper
-        stamps=(lower.astimezone(timezone.utc).isoformat(),upper.astimezone(timezone.utc).isoformat())
-        out=dict(span=list(stamps),key_order="symbol family market currency term",basis="COMPLETED",cycles=[],keys=[],patterns=[],turns=[],
-                 pattern_order="engine trigger stage plan turn result veto reason budget action gate gate_veto decision source started fresh",
-                 row_order="cycle_index ordinal key_index pattern_index",native=[],native_order="id at key_index action score points reason",
-                 gaps=Counter(),entry_authority=False)
-        keys={};patterns={}
-        def add_key(identity,request):
-            if not identity:
-                if not request or len(request)!=3:return -1
-                identity=[request[0],request[1],None,None,request[2]]
-            if len(identity)!=5:return -1
-            key=tuple(code(x) for x in identity)
-            if request:assert [key[0],key[1],key[4]]==[code(x) for x in request]
-            if key not in keys:
-                keys[key]=len(keys);out["keys"].append(key)
-            return keys[key]
-        # Last complete rows before 12:00 ART from #280. Bind the lower
-        # bound to both IDs and native clocks. Include the preceding 200 IDs as overlap.
-        anchor=db.execute("SELECT finished_at FROM universe_cycle_metrics WHERE id=21068").fetchone()
-        previous=db.execute("SELECT completed_at FROM intraday_scalping_iol_cycles WHERE rowid=4697").fetchone()
-        assert stamp(anchor[0])=="2026-12-16T14:59:45.237458+00:00"
-        assert stamp(previous[0])=="2026-12-16T14:59:21.482235+00:00"
-        out.update(anchor=[21068,4697],minimum_id=[20868,4497])
-        for component,sql in (
-            ("SCANNER","""SELECT id,started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=524288 THEN detail END
-             FROM universe_cycle_metrics WHERE id>=20868 AND julianday(finished_at)>=julianday(?) AND julianday(finished_at)<julianday(?) ORDER BY id LIMIT 361"""),
-            ("SCALPING","""SELECT rowid,attempted_at,completed_at,CASE WHEN length(CAST(detail AS BLOB))<=65536 THEN detail END
-             FROM intraday_scalping_iol_cycles WHERE rowid>=4497 AND julianday(completed_at)>=julianday(?) AND julianday(completed_at)<julianday(?) ORDER BY rowid LIMIT 361""")):
-            for rid,begin,end,raw in db.execute(sql,stamps):
-                idx=len(out["cycles"])
-                event=dict(id=rid,engine=component,start=stamp(begin),end=stamp(end))
-                out["cycles"].append(event)
-                assert lower<=datetime.fromisoformat(end)<upper and datetime.fromisoformat(begin)<=datetime.fromisoformat(end)
-                if not raw or "{" not in raw:
-                    out["gaps"][component+"_UNREADABLE"]+=1;continue
-                obj=json.loads(raw[raw.index("{"):])
-                p=(obj.get("paper_family_scan") or {}) if component=="SCANNER" else obj
-                if (p.get("source_sha"),p.get("source_tree"))!=tuple(sys.argv[1:3]):
-                    out["gaps"][component+"_SOURCE"]+=1;continue
-                rows=p.get("outcomes" if component=="SCANNER" else "variant_results") or []
-                assert len(rows)<=512
-                event.update(digest=hashlib.sha256(raw.encode()).hexdigest(),n=len(rows),
-                    complete=p.get("complete") if component=="SCANNER" else p.get("incomplete") is False,
-                    trigger=code(p.get("cycle_trigger")),reason=code(p.get("hold_reason") or p.get("reason")))
-                if not rows:out["gaps"][component+"_WITHOUT_ROWS"]+=1
-                for number,v in enumerate(rows,1):
-                    m=add_key(v.get("identity"),v.get("request"))
-                    if m<0:out["gaps"][component+"_KEY"]+=1
-                    fs=v.get("first_veto")
-                    pattern=tuple(code(z) if z else None for z in (v.get("engine") or component,p.get("cycle_trigger"),v.get("stage"),
-                      v.get("planned_turn"),v.get("scanner_turn"),v.get("result"),fs,v.get("reason"),v.get("budget_cause"),
-                      v.get("action"),v.get("gate_result") or v.get("admission_result"),v.get("gate_veto"),v.get("decision_state"),v.get("source")))
-                    pattern+=tuple(v.get(k) if type(v.get(k)) is bool else None for k in ("read_started","fresh_pair"))
-                    if pattern not in patterns:
-                        patterns[pattern]=len(patterns);out["patterns"].append(pattern)
-                    out["turns"].append([idx,number,m,patterns[pattern]])
-                    assert len(out["turns"])<=30000
-        for rid,at,sym,fam,mkt,ccy,term,action,score,pts,reason in db.execute("""SELECT id,evaluated_at,symbol,asset_class,market,currency,
-               settlement,action,score,points,reason FROM scalping_candidates INDEXED BY idx_shadow_candidate_evaluated_jd
-               WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY julianday(evaluated_at),id LIMIT 5001""",stamps):
-            number=Decimal(score)
-            assert number.is_finite() and len(str(number))<=48
-            out["native"].append([rid,stamp(at),add_key([sym,fam,mkt,ccy,term],None),code(action),str(number),pts,safe(reason)])
-        assert len(out["native"])<=5000 and len(out["cycles"])<360 and len(json.dumps(out).encode())<=1850000
-        assert db.total_changes==0
-        return out
-    deadline=time.monotonic()+4
-    observe("hour_census",hour_census)
     def gates_cut():
         assert db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1
         byid=report['decisions_today']['intents']
@@ -1353,7 +1280,20 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             if time.monotonic()>deadline-.30:out["truncated"]=True;break
             ident=intent['id']
             try:
-                row=db.execute("""SELECT id,decision_key,symbol,decided_at,action,CASE WHEN length(CAST(features_json AS BLOB))<=524288
+                # Rebind the immutable blocked prefix separately. Its original JSON was
+                # already decoded at the digest-pinned prior cut. No decision state is synthesized.
+                if (ident<148711 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                    prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
+                        FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
+                        JOIN decision_evidence_snapshots e USING(decision_key)
+                        WHERE p.id=? AND p.source='PRODUCTION_PAPER' AND p.action='BUY'""",(ident,)).fetchone()
+                    engine,sym,fam,term,unit,mkt=intent["key"]
+                    assert prior[0]==sym and stamp(prior[1])==intent["at"] and prior[2]==intent["gate"] and safe(prior[3])==intent["veto"]
+                    assert re.fullmatch("[a-f0-9]{64}",prior[4])
+                    out.setdefault("prior",[]).append(dict(id=ident,at=intent['at'],key=[sym,fam,mkt,unit,term],
+                        proof=prior[4],gate=prior[2],reason=safe(prior[3]),binding_only=True))
+                    continue
+                row=db.execute("""SELECT id,decision_key,symbol,decided_at,action,CASE WHEN action='SELL' AND length(CAST(features_json AS BLOB))<=524288
                             THEN features_json END AS features_json FROM paper_decisions
                             WHERE id=? AND source='PRODUCTION_PAPER'""",(ident,)).fetchone()
                 assert row['action']==intent['action']
@@ -1584,7 +1524,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             a,b,c,d,e,t,z,f=db.execute("""SELECT symbol,asset_class,market,currency,settlement,opened_at,closed_at,
                 CASE WHEN length(CAST(features_json AS BLOB))<=262144 THEN features_json END FROM paper_positions
                 WHERE paper_id=? AND source='PRODUCTION_PAPER'""",(pid,)).fetchone()
-            assert re.fullmatch("[A-Z0-9./-]{1,24}",a) and b in ("BONOS","OBLIGACIONES","LETRAS")
+            assert re.fullmatch("[A-Z0-9./-]{1,24}",a) and b in ("BONOS","OBLIGACIONES","LETRAS","ACCIONES","CEDEARS","ETFS")
             term=contract_from_metadata(a,b,json.loads(f)["financial_contract"])
             assert term.key==(a,b,c,d,e)
             return term,us(t),us(z) if z else None
@@ -1598,18 +1538,26 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             q=PaperStore.quote_from_snapshot(row)
             assert q.contract==term and term.key==(q.symbol,q.asset_class,q.market,q.currency,q.settlement)
             assert q.opening_block_reason=="IOL_EXIT_OBSERVATION_ONLY" and info["reader"]=="exit_reader"
-            iol_quote_book_fields(q,term.key,consumer="exit_reader")
             native=q.iol_native_rest_book
-            assert info["book_sha256"]==native["raw_depth_sha256"]
             a,d=info["reads"]
             assert [a["endpoint"],d["endpoint"]]==["asset","depth"]
-            gen=native["session_fingerprint"]
+            if q.asset_class in ("BONOS","LETRAS","OBLIGACIONES"):
+                iol_quote_book_fields(q,term.key,consumer="exit_reader")
+                assert info["book_sha256"]==native["raw_depth_sha256"]
+                gen=native["session_fingerprint"]
+            else:
+                assert native is None and q.metadata_source=="IOL_REST"
+                assert re.fullmatch("[0-9a-f]{64}",info["book_sha256"]) and q.bid>0 and q.ask>=q.bid
+                assert q.bid_size>0 and q.ask_size>0
+                gen=d["generation"]
+                assert re.fullmatch("[0-9a-f]{64}",gen)
             assert a["generation"]==d["generation"]==gen
             asset=us(a["received_at"])
             seen=us(d["received_at"])
             book=us(q.book_at)
             assert book==us(info["book_at"]) and seen==us(q.observed_at)==us(info["received_at"])
-            assert asset==us(native["asset_received_at_utc"]) and t<=seen<=times[i]
+            if native is not None:assert asset==us(native["asset_received_at_utc"])
+            assert t<=seen<=times[i] and asset<=seen and book<=seen
             if z is not None and seen>z:
                 if len(anomalies)<20:
                     anomalies.append(dict(event=i,snapshot=sid,symbol=q.symbol,ref=tag(pid),opened=t,closed=z,
@@ -1668,7 +1616,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         out=dict(drops=drops,drops_truncated=len(issues)>160,origin=origin.isoformat(),unit="us",fields="event snapshot ref generation event_clock asset depth book asset_rpc depth_rpc asset_calls depth_calls connect serialize insert",
             rows=data,keys=keys,pulses=windows,pulse_fields="pulse reader budget round open verified limit_seconds decisions nearby_events",
             active=active,recent_ordered_sets=full,sets_are_not_round_receipts=True,indexed_events=len(times),
-            recent=recent,issues=bad,anomalies=anomalies,history_present="held" in hist,history_truncated=hist.get("truncated"),
+            non_debt_authority="PERSISTED_EXIT_TIMING_ONLY_NOT_FI_BOOK",recent=recent,issues=bad,anomalies=anomalies,history_present="held" in hist,history_truncated=hist.get("truncated"),
             bounded=len(rows)>4096 or len(pulses)>60 or len(selected)>500,link="TEMPORAL_ONLY_NO_ROUND_ID",entry_authority=False)
         assert len(json.dumps(out,allow_nan=False).encode())<=260000
         return out
@@ -2022,7 +1970,6 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
-    if "hour_census" not in report:missing.append("hour_census")
     if "gates_cut" not in report:missing.append("gates_cut")
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")

@@ -85,7 +85,10 @@ def report(r):
             emit("EXIT_BUY",x)
             for t in periods:
                 if ident in t[7]:emit('EXIT_LINK',[t,[perf[i] for i in t[-1] if i in perf]])
-    emit("SECTOR",dict(seen=len(b['rows']),expected=len(base),truncated=b['truncated'],issues=b["issues"],
+    prior=b.get("prior",[])
+    assert not set(x["id"] for x in prior)&set(x["id"] for x in b["rows"])
+    assert all(x["binding_only"] and x["gate"]=="BLOCKED" and x["at"]==base[x["id"]]["at"] for x in prior)
+    emit("SECTOR",dict(seen=len(b['rows']),rebound=len(prior),expected=len(base),truncated=b['truncated'],issues=b["issues"],
         comparison=dict(issues),groups=[[list(k),v] for k,v in groups.items()]))
     emit("SALES",b["sales"][:30])
     x=r.get("fi_proof") or {}
@@ -124,6 +127,15 @@ def report(r):
                 identities[(e["key"][2],reason)]+=hits
     emit("WHY",[[list(k),v] for k,v in identities.most_common(80)])
     if not complete:raise ValueError("FI_PROOF_UNVERIFIED")
+    if prior:
+        assert x["previous_blocked"]==len(prior) and x["all_fi"]==len(prior)+x["fi_seen"]
+        assert x["all_fi"]==sum(v["key"][2] in important for v in base.values())
+        assert not b["truncated"] and not b["issues"] and len(b["rows"])+len(prior)==len(base)
+        assert not x["truncated"] and all(z["stage"]=="VERIFIED" for z in x['rows'])
+    emit("REBOUND",dict(blocked=len(prior),debt=x.get("all_fi"),processed=len(x["rows"]),original=x.get("previous_sha256")))
+    emit("EXIT_SCOPE",dict(anomalies=Counter(str(i.get("reason"))+"."+str(i.get("line")) for i in lat.get("anomalies",[])),
+        keys=Counter(v[1] for v in lat.get("keys",{}).values()),rows=len(lat.get("rows",[]))))
+    emit("OPEN_GAPS",[[i["id"],i["key"],i["gate"],i["veto"]]for i in list(base.values())[-30:]])
 
 
 if __name__=="__main__":
