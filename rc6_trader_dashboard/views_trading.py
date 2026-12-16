@@ -320,6 +320,7 @@ def fund_paper_receipt(p):
 
 def fund_paper_status(p):
     import re
+    from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
 
     heading = "<h2>FCI · última evaluación PAPER</h2>"
     missing = ("<section class='panel' data-fci-paper='NO_VERIFICADO'>" + heading +
@@ -362,6 +363,10 @@ def fund_paper_status(p):
         "FCI_ATTESTED_SETTLEMENT": "El ledger incorporó un comprobante firmado.",
         "FCI_RUNTIME_INPUT_OR_LEDGER_INVALID": "El worker no pudo acreditar la lectura de fuente o el ledger de FCI en este ciclo.",
         "FCI_SESSION_ALREADY_COMPLETED": "La suscripción y el rescate PAPER de la sesión ya finalizaron.",
+        "FCI_NATIVE_SUBSCRIPTION_NOT_OPEN": (
+            f"La ventana de suscripción PAPER abre a las {NATIVE_PAPER_POLICY['open_hhmm']} ART."),
+        "FCI_NATIVE_SUBSCRIPTION_CLOSED": (
+            f"La ventana de suscripción PAPER cerró a las {NATIVE_PAPER_POLICY['cutoff_hhmm']} ART."),
         "FCI_CLASS_CUTOFF_PASSED": "Pasó el corte de suscripción de la clase o venció su recibo.",
         "FCI_OUTSTANDING_LIFECYCLE": "Hay una suscripción o rescate PAPER anterior todavía pendiente.",
         "FCI_NATIVE_PAPER_PENDING": "La solicitud simulada espera su cuotaparte de suscripción.",
@@ -536,7 +541,6 @@ def fund_paper_status(p):
     policy = ""
     if tick.get("paper_policy"):
         import os
-        from rc6_fund_paper_strategy import NATIVE_PAPER_POLICY
         from rc6_fund_treasury import POLICY
         if tick["paper_policy"] == NATIVE_PAPER_POLICY["schema"]:
             strategy = os.getenv("PAPER_FCI_TREASURY_POLICY")

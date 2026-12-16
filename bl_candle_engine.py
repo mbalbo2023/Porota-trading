@@ -545,6 +545,24 @@ def _live_candle_wait(result, completed_at, caught_up_once):
     return min(2, seconds)
 
 
+def _defer_candle_lock(exc, stage):
+    code = getattr(exc, "sqlite_errorcode", None)
+    if (not isinstance(exc, sqlite3.OperationalError) or type(code) is not int
+            or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+        return False
+    import logging
+    logging.getLogger(__name__).warning("CANDLE_WRITE_DEFERRED stage=%s sqlite_code=%d", stage, code)
+    return True
+
+
+def _publish_candle_state(worker, at, state, detail=""):
+    try:
+        worker.status(at, state, detail)
+    except sqlite3.OperationalError as exc:
+        if not _defer_candle_lock(exc, state):
+            raise
+
+
 def run_worker(store,stop,*,clock_fn):
     worker=SampleMaterializer(store)
     caught_up_once = False
@@ -569,7 +587,10 @@ def run_worker(store,stop,*,clock_fn):
                         import logging
                         logging.getLogger(__name__).warning("IOL_EOD_RESUME_DEFERRED %s",type(exc).__name__)
             except Exception as exc:
-                worker.status(clock_fn(),'ERROR',type(exc).__name__)
+                # A busy writer cannot safely record another write immediately.
+                # Leave the committed cursor untouched for the next normal tick.
+                if not _defer_candle_lock(exc, 'TICK'):
+                    _publish_candle_state(worker,clock_fn(),'ERROR',type(exc).__name__)
             stop.wait(wait_seconds)
     finally:
-        worker.status(clock_fn(),'STOPPED')
+        _publish_candle_state(worker,clock_fn(),'STOPPED')

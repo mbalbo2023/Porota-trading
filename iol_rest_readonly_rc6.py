@@ -53,6 +53,21 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
+def _asset_family_label(data):
+    """Check every explicit wire label before reducing the asset to its receipt."""
+    from rc6_multisource_discovery import canonical_family
+
+    labels = [data[k] for k in ("asset_type", "type", "provider_asset_type") if k in data]
+    if (not ("asset_type" in data or "type" in data)
+            or any(not isinstance(label, str) or not label.strip() for label in labels)
+            or len({canonical_family(label) for label in labels}) != 1):
+        error = IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
+        error.scanner_evidence = {"mapping": "canonical_family.v1", "source_family": "UNVERIFIED"}
+        raise error
+    # Preserve the original spelling and receipt hash for agreeing aliases.
+    return labels[0]
+
+
 def _retry_after_seconds(value, now):
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value.strip()):
         return int(value.strip())
@@ -197,6 +212,7 @@ class IOLRestReadOnly:
         self.wire_attempts = 0
         self.oauth_attempts = 0
         self.access_window = None
+        self._local_grant_window = None
         self.wire_reserve = 0
         self.oauth_wire_reserve = 0
 
@@ -210,6 +226,23 @@ class IOLRestReadOnly:
         cached = self.active
         return (not self.auth_blocked and cached is not None
                 and self._current(cached, self.clock()))
+
+    @property
+    def local_renewal_due(self):
+        """The local grant reached its early boundary, with no renewal attempted."""
+        window = self._local_grant_window
+        cached = self.active
+        if (not window or not self.owner_managed_auth or not self.allow_renew
+                or self.auth_blocked or not isinstance(cached, dict)):
+            return False
+        started, due = window
+        # _access_window deducts min(60 s, lifetime / 4). Bound telemetry
+        # to that same margin without making the bearer usable during it.
+        margin = min(ACCESS_RENEW_MARGIN, (due - started) / 3)
+        return (due <= self.clock() < due + margin
+                and (cached.get("grant_started_at"), cached.get("renew_at")) == window
+                and self._reusable(cached, started) and self._local_grant_window is window
+                and self.active is cached)
 
     def stream_bearer(self):
         """Give the in-process market stream the current owner's bearer without a grant."""
@@ -279,6 +312,10 @@ class IOLRestReadOnly:
             return payload["data"]
         finally:
             ended = time.monotonic() if wire_ended is None else wire_ended
+            if status == "200" and not valid:
+                # A rejected envelope is indistinguishable from a good read
+                # in the HTTP counters. Never infer a clean transition from it.
+                self._local_grant_window = None
             feedback = getattr(self.governor, "record_response", None)
             if feedback is not None:
                 feedback(market_read=auth is None, status=status, elapsed=ended - started, valid=valid)
@@ -371,6 +408,7 @@ class IOLRestReadOnly:
                 state["reauth_after"] = cached["reauth_after"]
             write_json(self.store, state)
             self.access_window = window
+            self._local_grant_window = (now, renew_at)
             return state
 
     def authenticate(self):
@@ -378,6 +416,9 @@ class IOLRestReadOnly:
             raise IOLRestError("IOL_REST_AUTH_ON_HOLD", status_code=401)
         now = self.clock()
         if self.active is None or now >= self.active["renew_at"]:
+            # A lock failure, rejected grant or cache read must not leave a
+            # pending signal from the previous, still resident access record.
+            self._local_grant_window = None
             try:
                 self.active = self._session(now)
             except IOLRestError:
@@ -389,6 +430,7 @@ class IOLRestReadOnly:
         from scripts.porota_rootless_host import Hold, user_lock, write_json
 
         rejected = self.active["access_token"]
+        self._local_grant_window = None
         self.active = None
         now = self.clock()
         try:
@@ -505,7 +547,24 @@ class IOLRestReadOnly:
         if data.get("symbol") != symbol or str(data.get("market", "")).upper() != market:
             raise IOLRestError("IOL_REST_ASSET_IDENTITY_UNVERIFIED")
         trading = _object(data.get("trading_info"))
-        raw_type = str(data.get("asset_type") or data.get("type") or "")
+        raw_type = _asset_family_label(data)
+        # Only the local MERV model relies on these minima as binding guards.
+        # An omitted constraint and an uninterpretable one are not equivalent.
+        # Keep the reason, never copy malformed provider values into receipts.
+        invalid = {}
+        if (symbol, market, data.get("currency")) == ("MERV", "BCBA", "ARS"):
+            if "trading_info" in data and not isinstance(data["trading_info"], dict):
+                invalid["trading_info"] = "INVALID_TYPE"
+            for field in ("lot_size", "minimum_quantity", "minimum_investment"):
+                if field not in trading:
+                    continue
+                value = trading[field]
+                if type(value) not in (int, float):
+                    invalid[field] = "INVALID_TYPE"
+                elif type(value) is float and not math.isfinite(value):
+                    invalid[field] = "NON_FINITE"
+                elif value < 0:
+                    invalid[field] = "NEGATIVE"
         links = data.get("related_symbols")
         # A malformed map and an omitted one have different diagnostic value.
         # Keep no arbitrary strings from a malformed provider payload.
@@ -518,6 +577,7 @@ class IOLRestReadOnly:
                 "description": data.get("description") or data.get("name"),
                 "units_per_lot": data.get("units_per_lot"),
                 "term": data.get("default_settlement_term"),
+                **({"provider_trading_info_invalid": invalid} if invalid else {}),
                 "provider_trading_info": {key: trading[key] for key in
                     ("lot_size", "minimum_quantity", "minimum_investment") if _positive(trading.get(key))}}
 

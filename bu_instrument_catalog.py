@@ -6,6 +6,8 @@ SearchInstrument no prueba multiplicador, margen ni vencimiento estructurado.
 
 import json
 import time
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, getcontext
@@ -672,6 +674,30 @@ def ppi_option_full_key_evidence_reason(record):
     return ""
 
 
+def _retry_rows(connection, instrument):
+    select = """SELECT ticker,instrument_type,market,currency,settlement,reason
+                FROM complementary_contract_retry"""
+    if instrument is None:
+        return connection.execute(select)
+    from iol_rest_readonly_rc6 import SYMBOL
+
+    ticker = instrument[0]
+    if not SYMBOL.fullmatch(ticker) or connection.execute("PRAGMA encoding").fetchone()[0] != "UTF-8":
+        return connection.execute(select)
+    # Seek a superset on the existing binary ticker index. At the first
+    # differing byte a spelling that Python strip/upper can equate must have
+    # leading whitespace, lowercase ASCII or a non-ASCII character. After a
+    # complete match allow trailing whitespace too. Do not prefilter family.
+    clauses = ["ticker COLLATE BINARY < '!'", "ticker COLLATE BINARY >= 'a'"]
+    span = "ticker COLLATE BINARY >= ? AND ticker COLLATE BINARY < ?"
+    clauses.append(span)
+    bounds = [ticker, ticker + "!"]
+    for i, char in enumerate(ticker):
+        clauses.append(span)
+        bounds.extend((ticker[:i + 1] + "a", ticker[:i] + chr(ord(char) + 1)))
+    return connection.execute(" UNION ALL ".join(select + " WHERE " + clause for clause in clauses), bounds)
+
+
 def _candidate_retry_ambiguities(connection, only_instrument=None):
     table = connection.execute("""SELECT 1 FROM sqlite_master
       WHERE type='table' AND name='complementary_contract_retry'""").fetchone()
@@ -685,14 +711,15 @@ def _candidate_retry_ambiguities(connection, only_instrument=None):
     required = {"ticker", "instrument_type", "market", "currency", "settlement", "reason"}
     if not required.issubset(columns):
         return set()
-    where = "" if only_instrument is None else " WHERE ticker=? AND instrument_type=?"
-    return {
-        tuple(str(value or "").strip().upper() for value in row[:5])
-        for row in connection.execute("""SELECT ticker,instrument_type,market,currency,
-          settlement,reason FROM complementary_contract_retry""" + where,
-          only_instrument or ())
-        if "AMBIG" in str(row[5] or "").upper()
-    }
+    instrument = (None if only_instrument is None else
+                  tuple(str(value or "").strip().upper() for value in only_instrument))
+    ambiguous = set()
+    for row in _retry_rows(connection, instrument):
+        if "AMBIG" in str(row[5] or "").upper():
+            key = tuple(str(value or "").strip().upper() for value in row[:5])
+            if instrument is None or key[:2] == instrument:
+                ambiguous.add(key)
+    return ambiguous
 
 
 def sync_candidate_universe(connection, checked_at, *,
@@ -1093,6 +1120,29 @@ def persist_iol_etf_observation(store, record, observation):
 # of successful, deterministic metadata checks from the last pass. Never
 # cache rows, market evidence, dates, rejected contracts or executable keys.
 _EOD_VERIFIED_ROWS = frozenset()
+_SCANNER_VERIFIED_ROWS = frozenset()
+
+
+class _ScannerCatalog(Mapping):
+    """Current-cycle SQL rows. Decode only records needed by the read plan."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, key):
+        row = self._rows[key]
+        # Independent reviews and local references are already materialized.
+        if "raw" in row.keys():
+            return row
+        record = dict(row)
+        record["raw"] = json.loads(record.pop("metadata_json"))
+        return record
 
 
 def _eod_row_digest(row, key, etf_hint, decimal_context):
@@ -1111,12 +1161,17 @@ def _eod_row_digest(row, key, etf_hint, decimal_context):
     return digest.digest()
 
 
-def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False):
+def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False,
+                     scanner_plan=False):
     """Select exact stored keys for requalification against IOL market data."""
     from contextlib import closing
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
     from rc6_performance.costs import local_etf_reference_keys
-    global _EOD_VERIFIED_ROWS
+    global _EOD_VERIFIED_ROWS, _SCANNER_VERIFIED_ROWS
+
+    if scanner_plan and (identity is not None or eod_keys_only or not include_contracts):
+        raise ValueError("SCANNER_PLAN_REQUIRES_FULL_CATALOG")
+    static_checks = eod_keys_only or scanner_plan
 
     families = set(EQUITY_FAMILIES)
     references = tuple(key for key in local_etf_reference_keys(now)
@@ -1134,7 +1189,9 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
     instrument = None
     if identity is not None:
         scope = "AND (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)"
-        wire_scope = "AND (ticker,instrument_type)=(?,?)"
+        # A one-pair VALUES lookup lets SQLite seek the ticker/family prefix
+        # instead of walking the metadata index for the entire family.
+        wire_scope = "AND (ticker,instrument_type) IN (VALUES (?,?))"
         parameters += tuple(identity)
         instrument = tuple(identity[:2])
         wire_parameters += instrument
@@ -1143,7 +1200,7 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             WHERE type='table' AND name='candidate_identity_v2'""").fetchone() is not None
         # Resolve wire ambiguity once per instrument: a correlated lookup can
         # rescan every row in a family for each outer key on the catalog index.
-        rows = c.execute(f"""WITH wire_identity AS (
+        rows = deque(c.execute(f"""WITH wire_identity AS (
             -- USD from a complementary listing is a transport label,
             -- not evidence of a second funded instrument. Disambiguate
             -- only with a unique native MEP/CCL primary, verified below.
@@ -1183,7 +1240,7 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
                               THEN json_type(f.metadata_json,'$.financial_contract_v17')='object'
                               ELSE 0 END))))
               {scope} ORDER BY f.instrument_type,f.ticker,f.settlement""",
-            (*wire_parameters, *parameters)).fetchall() if has_ledger else ()
+            (*wire_parameters, *parameters))) if has_ledger else deque()
         # Independent read-only discovery also sees keys excluded by this
         # scanner. Recheck its exact witness and the current SQLite vetoes on
         # both bulk selection and single-key admission, without catalog writes.
@@ -1199,42 +1256,37 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
                       AND (market<>? OR currency<>?) LIMIT 1""",
                                            (references[0][0], *references[0][2:4])).fetchone():
             references = ()
-        if references and instrument and instrument[1] == "ACCIONES":
-            # An exact query for the stock alias must see the same ETF conflicts
-            # as the scanner's full catalog query.
-            ambiguities.update(_candidate_retry_ambiguities(c, references[0][:2]))
-    references = tuple(key for key in references if key not in ambiguities)
     result = {}
     unverified_term = "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"
     replaceable = {unverified_term, "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID",
                    "PPI_FRESHNESS_STALE"}
     stamp = now.isoformat()
-    if eod_keys_only:
-        previous, verified = _EOD_VERIFIED_ROWS, set()
+    if static_checks:
+        previous = _SCANNER_VERIFIED_ROWS if scanner_plan else _EOD_VERIFIED_ROWS
+        verified = set()
         decimal_context = repr(getcontext())
-        freshness = {}
-    for row in rows:
+    # Release the serialized inputs as their parsed counterparts accumulate.
+    # Keep the SQL order, without holding an open cursor during validation.
+    freshness = {}
+    while rows:
+        row = rows.popleft()
         key = (row["ticker"], row["instrument_type"], row["market"], row["currency"], row["settlement"])
         # The old catalog date identifies the origin of this key. IOL checks
         # the current asset, currency and settlement at each market read.
         if key in ambiguities:
             continue
         seen = row["last_seen_at"]
-        if eod_keys_only:
-            # A catalog batch shares its timestamp. Discard this mapping at
-            # the end of every pass so no clock verdict crosses a cutoff.
-            if seen not in freshness:
-                freshness[seen] = _candidate_timestamp_is_fresh(seen, stamp, None)
-            if not freshness[seen]:
-                continue
-        elif not _candidate_timestamp_is_fresh(seen, stamp, None):
+        # Only the clock comparison is shared, and only within this call.
+        if seen not in freshness:
+            freshness[seen] = _candidate_timestamp_is_fresh(seen, stamp, None)
+        if not freshness[seen]:
             continue
-        if eod_keys_only:
+        if static_checks:
             # SQL scope, ambiguity, clocks and independent reviews are always
             # fresh. A hit saves only the CPU work *after* those guards.
             token = _eod_row_digest(row, key, (key[0], "ETFS", *key[2:]) in references, decimal_context)
             if token in previous:
-                result[key] = None
+                result[key] = row if scanner_plan else None
                 if len(verified) < 16384:
                     verified.add(token)
                 continue
@@ -1278,15 +1330,20 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             # asset response to attest the ETF before its book can be used.
             continue
         if ledger_proved or awaiting_iol:
-            result[key] = None if eod_keys_only else record
-            if eod_keys_only and token is not None and len(verified) < 16384:
+            result[key] = row if scanner_plan else (None if eod_keys_only else record)
+            if static_checks and token is not None and len(verified) < 16384:
                 verified.add(token)
     if include_contracts:
         for key, record in reviewed.items():
             result.setdefault(key, record)
         for key in references:
-            if identity is None or tuple(identity) == key:
+            # The listing still reserves its transport against an unattested
+            # stock alias even when the ETF itself has a pending veto.
+            if key not in ambiguities and (identity is None or tuple(identity) == key):
                 result.setdefault(key, _iol_local_etf_reference(key))
+    if scanner_plan:
+        _SCANNER_VERIFIED_ROWS = frozenset(verified)
+        return _ScannerCatalog(result)
     if eod_keys_only:
         _EOD_VERIFIED_ROWS = frozenset(verified)
         return frozenset(result)

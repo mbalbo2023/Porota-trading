@@ -54,6 +54,10 @@ def realized_losing_fills_today(broker, currency, at, *, connection) -> Decimal:
     at = aware_datetime(at)
     start = _day_start(at)
     _, realized = spot_ledger.positions_at(connection, at)
+    return _realized_losses(connection, currency, start, at, realized)
+
+
+def _realized_losses(connection, currency, start, at, realized):
     consumed = ZERO
     for row in realized:
         if row.get("currency") != currency:
@@ -112,6 +116,10 @@ def open_stop_risk(broker, currency, at, *, connection) -> Decimal:
     currency = cash_currency(currency)
     start = _day_start(at)
     opened, _ = spot_ledger.positions_at(connection, aware_datetime(at))
+    return _open_reserve(broker, connection, currency, start, at, opened)
+
+
+def _open_reserve(broker, connection, currency, start, at, opened):
     total = ZERO
     for p in opened:
         if p.get("currency") != currency:
@@ -188,6 +196,41 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
                             connection=connection, quotes=quotes, projection_only=False)
 
 
+def _spot_risk(broker, currency, at, connection):
+    """Share a single ledger walk only within this unchanged transaction."""
+    if not connection.in_transaction:
+        return (realized_losing_fills_today(broker, currency, at, connection=connection),
+                open_stop_risk(broker, currency, at, connection=connection))
+
+    start = _day_start(at)
+    changes = connection.total_changes
+
+    def require_unchanged():
+        if not connection.in_transaction or connection.total_changes != changes:
+            raise ConcurrentRiskGateError("CONCURRENT_RISK_PROJECTION_CHANGED")
+
+    # The preview commits safety transitions even when capacity raises.
+    # Undo any unexpected reader writes without undoing the preceding latch.
+    connection.execute("SAVEPOINT rc6_capacity_spot")
+    try:
+        opened, realized = spot_ledger.positions_at(connection, at)
+        require_unchanged()
+        held = tuple(dict(row) for row in opened)
+        closed = tuple(dict(row) for row in realized)
+        losses = _realized_losses(connection, currency, start, at, closed)
+        require_unchanged()
+        reserve = _open_reserve(broker, connection, currency, start, at, held)
+        require_unchanged()
+        return losses, reserve
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK TO rc6_capacity_spot")
+        raise
+    finally:
+        if connection.in_transaction:
+            connection.execute("RELEASE rc6_capacity_spot")
+
+
 def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes, projection_only):
     # A preview opens its own transaction *after* its as-of clock. It must
     # never grant a fill. Only the caller's final write lock can do that.
@@ -208,8 +251,7 @@ def _capacity_locked(broker, currency, at, *, candidate_risk, connection, quotes
     baseline = risk_row.get("baseline_equity")
     if baseline in (None, ""):
         raise ConcurrentRiskGateError("CONCURRENT_RISK_BASELINE_UNAVAILABLE")
-    realized_loss = realized_losing_fills_today(broker, currency, at, connection=c)
-    open_risk = open_stop_risk(broker, currency, at, connection=c)
+    realized_loss, open_risk = _spot_risk(broker, currency, at, c)
     # A PAPER cash-parking subscription has no executable stop. DailyRisk
     # already verified the signed payment and includes net P&L in equity.
     # Capacity reserves principal until that payment, then only losing lots

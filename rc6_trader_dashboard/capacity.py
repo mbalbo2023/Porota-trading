@@ -4,6 +4,7 @@ import os
 import re
 
 from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
+from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, verified_etf_quantity
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES, strategy_route
 from rc6_futures_visor import CONTRACTS
 from rc6_iol_intraday import SOURCE as SCALPING_SOURCE
@@ -27,11 +28,22 @@ TURNS = {"ENTRY_EVALUATION": "evaluación de entrada", "OBSERVATION_ONLY": "solo
          "BLOCKED": "bloqueadas", "REJECTED": "rechazadas"}
 REASONS = {**SELECTION_REASONS, **HOLD_REASONS, **PAPER_FAMILY_REASONS,
            "IOL_LOCAL_ETF_UNIT_UNVERIFIED": "Falta confirmar la unidad por lote de MERV con IOL",
+           ETF_QUANTITY_ERROR: "El modelo PAPER de MERV no pudo validar las condiciones de cantidad de IOL",
            "IOL_ASSET_DOLLAR_VENUE_UNVERIFIED": "Falta acreditar la variante MEP o cable en la ficha de IOL",
            "IOL_TRADE_QUOTE_MISMATCH": "El último negocio no coincide con la cotización de esa variante",
            "IOL_RECURRING_TURN_DEFERRED": "Turno recurrente postergado",
            "IOL_SPECIALIZED_TURN_UNAVAILABLE": "Sin turno de entrada para el motor especializado",
            "IOL_EQUITY_HOT_TURN_UNVERIFIED": "Falta acreditar el turno HOT de Equity Spot"}
+REASONS.update({f"MERV_{term}_{code}": f"MERV {term} · {label}"
+                for term in ("INMEDIATA", "A-24HS") for code, label in {
+                    "LOT_STEP_CONFLICT": "El lote publicado no permite operar una unidad",
+                    "QUANTITY_ABOVE_ONE": "La cantidad mínima publicada supera una unidad",
+                    "AMOUNT_MINIMUM_PRESENT": "El modelo PAPER no contempla el importe mínimo publicado",
+                    "INVALID_TYPE": "La ficha de IOL tiene un formato de cantidad inválido",
+                    "NON_FINITE": "La ficha de IOL informa una cantidad no finita",
+                    "NEGATIVE": "La ficha de IOL informa una condición de cantidad negativa",
+                    "INVALID_VALUE": "La ficha de IOL tiene una condición de cantidad inválida",
+                }.items()})
 
 
 def _code(value):
@@ -80,6 +92,14 @@ def _vetoes(scan):
         if not (isinstance(request, list) and len(request) == 3 and all(isinstance(x, str) for x in request)):
             continue
         veto = _code(row.get("first_veto")) or _code(row.get("scanner_reason"))
+        if (veto == ETF_QUANTITY_ERROR and row.get("stage") == "QUOTE_READ"
+                and row.get("read_started") is True and row.get("reason") == veto):
+            key, evidence = row.get("identity"), row.get("source_evidence")
+            if isinstance(evidence, dict):
+                fact = verified_etf_quantity(key, evidence, row.get("at"), evidence.get("generation"),
+                                             started_at=row.get("started_at"))
+                if fact and request == [key[0], key[1], key[4]]:
+                    veto = f"MERV_{key[4]}_{fact['quantity_condition']}"
         budget = _code(row.get("budget_cause"))
         if veto or budget:
             found.setdefault(request[1], Counter())[(veto, budget)] += 1

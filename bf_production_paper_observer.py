@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import replace
 
@@ -2743,7 +2744,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             from rc6_iol_market_gateway import iol_gateway_identities
 
             iol_keys = financial_catalog.iol_spot_catalog(
-                store, now=aware_datetime(checked_at), include_contracts=True)
+                store, now=aware_datetime(checked_at), include_contracts=True, scanner_plan=True)
             supported = iol_gateway_identities(iol_keys)
             identities = {(key[0], key[1], key[4]): key for key in iol_keys if key in supported}
             gateway_rejections = dict(Counter(key[1] for key in iol_keys if key not in supported))
@@ -2960,7 +2961,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
             from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
 
             dependencies = (_iol_option_dependencies(iol_keys, exact, priorities)
-                            if adaptive_batch is not None and isinstance(iol_keys, dict) else {})
+                            if adaptive_batch is not None and isinstance(iol_keys, Mapping) else {})
             prior_specialized = (previous or {}).get("iol_specialized_turn") or {}
             if (previous or {}).get("iol_read_rotation"):
                 prior_specialized = {}  # New receipts advance on a started read, not on a plan.
@@ -4382,11 +4383,48 @@ def _deferred_scanner_metric(stage, values, exc):
     return False
 
 
+def _deferred_heartbeat(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is not int or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return False
+    print(json.dumps({"event": "SCANNER_HEARTBEAT_DEFERRED", "sqlite_errorcode": code,
+                      "observed_at": now_iso(), "persisted": False}),
+          file=sys.stderr, flush=True)
+    return True
+
+
+@contextmanager
+def _scanner_cycle_writer(store, heartbeat, *, receipt=None):
+    # Only an unsuccessful acquisition may be deferred. Never swallow an
+    # exception from a savepoint, counter guard, commit, or rollback.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        try:
+            writer = stack.enter_context(store._state_transaction(**heartbeat))
+        except sqlite3.OperationalError as exc:
+            if not _deferred_heartbeat(exc):
+                raise
+            if receipt is not None:
+                _deferred_scanner_metric("UNIVERSE", receipt, exc)
+            writer = None
+        yield writer
+
+
+def _resume_scanner_heartbeat(store):
+    # Record a new degraded state before any next scan. The missed cycle
+    # remains missing, and neither its business effects nor health are replayed.
+    pulse = dict(process_state="DEGRADED", heartbeat_at=now_iso(), real_orders_sent=0,
+                 detail="SQLite disponible. Ciclo anterior sin comprobante.")
+    with _scanner_cycle_writer(store, pulse) as c:
+        return c is not None
+
+
 def _write_scanner_metrics(store, stage, values, *, heartbeat=None):
     """Persist optional telemetry without making contention fatal to scanning.
 
-    Trading writes never use this path. A deferred metric remains missing and
-    produces an explicit, redacted diagnostic; it never becomes a success.
+    Trading writes never use this path. Return True for a saved metric, False
+    for deferred optional metrics and None for a missed mandatory heartbeat.
+    Only the latter suspends the scan loop pending a fresh guarded pulse.
     """
     statements = {
         "SYMBOL": """INSERT INTO symbol_cycle_metrics
@@ -4413,7 +4451,9 @@ def _write_scanner_metrics(store, stage, values, *, heartbeat=None):
         # for the guarded heartbeat, then use it for the finished receipt. No
         # new wait, network I/O, health transition or business retry here.
         deferred = None
-        with store._state_transaction(**heartbeat) as c:
+        with _scanner_cycle_writer(store, heartbeat, receipt=values) as c:
+            if c is None:
+                return None
             budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
             c.execute("PRAGMA busy_timeout=0")
             c.execute("SAVEPOINT scanner_receipt")
@@ -4559,8 +4599,14 @@ def run():
     admission_notice_day = None
     activity_reader, activity_after, new_trades = None, None, ()
     startup_watchdog_armed = True
+    heartbeat_missing = False
     try:
         while not STOP:
+            if heartbeat_missing:
+                if not _resume_scanner_heartbeat(store):
+                    time.sleep(2)
+                    continue
+                heartbeat_missing = False
             if startup_watchdog_armed:
                 faulthandler.cancel_dump_traceback_later()
                 startup_watchdog_armed = False
@@ -5164,21 +5210,32 @@ def run():
                     feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
             # Link to the previous actual scan even if its receipt was deferred.
             previous_scanner_started_at = cycle_started
+            renewal_due = False
             if cycle_session_invalid:
                 cause = None
                 if iol:
-                    from rc6_operational_alerts import auth_failure_cause
+                    from rc6_operational_alerts import LOCAL_RENEWAL_DUE, auth_failure_cause, local_renewal_transition
                     cause = auth_failure_cause(dispatch.abort_reason, iol_metrics, metrics)
+                    if (not STOP and not observation_hold and dispatch.abort_reason is None
+                            and not cycle_failures and not cycle_window_deferred and sampled_at is not None
+                            and not any((coverage or {}).get(key) for key in (
+                                "observation_hold_reason", "preparation_hold_reason", "recent_stream_hold_reason"))
+                            and local_renewal_transition(iol_metrics, metrics)):
+                        renewal_due = True
+                        cause = LOCAL_RENEWAL_DUE
                 _health(store, auth_component, "ROJO",
+                        "Sesión pendiente de renovación." if renewal_due else
                         "Sesión del gateway pendiente de recuperación o de nueva conexión local.",
                         source_label, evidence=cause)
             cycle_detail = (f"{cycle_ok}/{len(symbols)} instrumentos actualizados de "
                             f"{eligible_total} elegibles; rotación activa; operaciones solo simuladas.")
             if observation_hold:
                 cycle_detail = f"{observation_hold}: observación sin nuevas aperturas PAPER. " + cycle_detail
-            if cycle_session_invalid:
+            if renewal_due:
+                cycle_detail = "Sesión pendiente de renovación. " + cycle_detail
+            elif cycle_session_invalid:
                 cycle_detail = "Login fallo: sesión del gateway pendiente o desconectada. " + cycle_detail
-            _write_scanner_metrics(store, "UNIVERSE",
+            recorded_cycle = _write_scanner_metrics(store, "UNIVERSE",
                   (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
                    cycle_failures, duration, cursor_before, cursor_after, recommended,
                    f"Límite={scanner_limit}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"),
@@ -5190,6 +5247,15 @@ def run():
                             "http_blocked": metrics["http_blocked"]} if metrics and not iol else {}),
                         real_orders_sent=0,
                         detail=cycle_detail))
+            if recorded_cycle is None:
+                heartbeat_missing = True
+                activity_reader, activity_after, new_trades = None, None, ()
+                if cycle_session_invalid and reader is not None:
+                    reader.close()
+                    reader = None
+                    next_login_at = time.time() + (GATEWAY_LOCAL_ATTACH_RETRY_SECONDS if iol else 60)
+                time.sleep(2)
+                continue
             market_detail = f"{active_plan['catalog_status']} sin consultas de cotización en el ciclo."
             if fresh_observation:
                 market_detail = "Par Current/Book nativo fresco en observación."
@@ -5227,7 +5293,11 @@ def run():
                     # Loss of optional notification evidence never changes admission or stops EXIT.
                     print("PAPER_ADMISSION_NOTICE_DEFERRED", type(error).__name__, file=sys.stderr, flush=True)
             _publish_economic_shadow_health(store)
-            if cycle_session_invalid:
+            if renewal_due:
+                # Keep only the pinned local channel. Discard all activity
+                # hints on the next iteration and wait the normal cadence.
+                activity_reader = None
+            elif cycle_session_invalid:
                 reader.close()
                 reader = None
                 if iol:
@@ -5237,7 +5307,7 @@ def run():
                     continue
                 next_login_at = time.time() + 60
             cadence = active_plan.get("cadence_seconds", INTERVAL)
-            if iol and reader is not None and not observation_hold:
+            if iol and reader is not None and not observation_hold and not renewal_due:
                 activity_after, new_trades = _wait_iol_activity(
                     reader, active_plan, activity_after, dispatch_started=dispatch_started, metrics=metrics)
             else:

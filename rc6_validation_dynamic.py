@@ -219,6 +219,7 @@ def iol_coverage_from_payload(payload, *, now, release):
     # gaps. Count a duplicate once, before examining the content of either row.
     gaps = Counter(ABSENT=len(scope - keys.keys()), DUPLICATE=sum(keys[k] > 1 for k in scope))
     valid = 0
+    previous_refresh_failed = 0
     last_capture = None
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("symbol", "market", "term")):
@@ -234,6 +235,14 @@ def iol_coverage_from_payload(payload, *, now, release):
         # its cache does not turn a prior-day response into today's IOL read.
         if captured and (captured < started or captured.astimezone(_ART).date() < publication_day):
             gaps["PREVIOUS"] += 1
+            # run_batch retains the old quote clock on a failed refresh. The
+            # separate failure clock describes a subset, never a new read.
+            if (active and row.get("state") in ("CACHE_STALE", "CACHE_FRESH")
+                    and row.get("source_state") in ("SOURCE_UNAVAILABLE", "EMPTY_UNEXPECTED")):
+                failed = instant(row.get("last_refresh_failed_at"))
+                if (failed and captured < failed and started <= failed <= published
+                        and failed.astimezone(_ART).date() == publication_day):
+                    previous_refresh_failed += 1
             continue
         quote = row.get("quote")
         native = instant(quote.get("provider_observed_at")) if isinstance(quote, dict) else None
@@ -266,11 +275,22 @@ def iol_coverage_from_payload(payload, *, now, release):
                     ambiguous_keys=gaps["DUPLICATE"], unresolved_keys=gaps["IDENTITY"],
                     generation_started_at=started.isoformat(), generation=progress["cycle_id"],
                     universe_source=progress.get("universe_source"))
+    if active:
+        evidence["previous_refresh_failed_keys"] = previous_refresh_failed
     return evidence
 
 
 def iol_exclusions_reconcile(coverage):
     """A versioned breakdown must account for every scheduled key exactly once."""
+    if "previous_refresh_failed_keys" in coverage:
+        failed = coverage["previous_refresh_failed_keys"]
+        started = instant(coverage.get("generation_started_at"))
+        published = instant(coverage.get("observed_at"))
+        if (coverage.get("scope") != "IOL_SHADOW" or coverage.get("source") != f"{IOL_REST} · {IOL_CACHE}"
+                or coverage.get("unbound_release_fields") != [] or not (started and published and started <= published)
+                or "missing_by_reason" not in coverage or type(failed) is not int
+                or type(coverage.get("previous_keys")) is not int or not 0 <= failed <= coverage["previous_keys"]):
+            return False
     if "missing_by_reason" not in coverage:
         return True  # Older compacts did not publish the full breakdown.
     groups = coverage["missing_by_reason"]

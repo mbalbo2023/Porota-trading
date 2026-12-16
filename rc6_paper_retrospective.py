@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal, DecimalException
 from hashlib import sha256
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import time
 from bs_instrument_contracts import utc_microseconds
 from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
 from rc6_counterfactual_close import MAX_INPUT_BYTES, _clock, _error, source_reader
+from rc6_fixed_income_paper_model import FAMILIES as FI_FAMILIES, SCHEMA as FI_MODEL
 from rc6_postclose_source_contract import ART
 
 SCHEMA = "rc6.paper-retrospective.v1"
@@ -33,6 +35,7 @@ MAX_JSON_BYTES = 65536
 MAX_BODY_BYTES = 24 * 1024 * 1024
 MAX_REPORT_BYTES = 128 * 1024 * 1024
 FI_SETTLEMENT = "FI_PAPER_MARKET_SALE_MODELED_SETTLEMENT"
+FI_IDENTITY = ("symbol", "asset_class", "market", "currency", "settlement")
 DECISION_INDEX = "idx_paper_retrospective_intents"
 DECISION_PREDICATE = "source='PRODUCTION_PAPER' AND action IN ('BUY','SELL')"
 CURRENCIES = {"ARS", "USD", "USD_MEP", "USD_CCL"}
@@ -158,7 +161,62 @@ class Reader:
         return output
 
 
-def _atomic_entry(reader, position, features, sample, at):
+def _fi_liquidity_terms(position, features, learning, body, single_gate, buys):
+    """Reconcile the recorded bid mark for a fully reserved liquidity experiment."""
+    try:
+        buy, = buys
+        gate, detail = single_gate
+        inputs, quote = body["inputs_used"], body["quote_used"]
+        economics = inputs["economics"]
+        plan = inputs["fixed_income_exit_plan"]
+        cost = economics["cost_contract"]
+        identity = [position[k] for k in FI_IDENTITY]
+        contract = quote["financial_contract"]
+        if (not gate["decision_key"] or gate["symbol"] != position["symbol"]
+                or gate["decision_key"] != body["native_decision_key"]
+                or gate["technical_gate"] != "APPROVE" or gate["patrimonial_gate"] != "APPROVE"
+                or gate["final_result"] != "OPENED_SIMULATED"
+                or _clock(gate["evaluated_at"]) != _clock(quote["observed_at"])
+                or _clock(quote["observed_at"]) > _clock(position["opened_at"])
+                or detail["financial_admission_snapshot_key"] != body["decision_key"]
+                or detail["financial_admission_snapshot_sha256"] != learning["financial_admission_snapshot_sha256"]):
+            return None
+        for row in (inputs, features, learning, detail):
+            if (row["paper_model"] != FI_MODEL or row["scenario_is_forecast"] is not False
+                    or row["economics_mode"] != "BINDING" or row["economics"]["passed"] is not True
+                    or row["economics"]["scenario_is_forecast"] is not False
+                    or row["economics"] != economics or row["fixed_income_exit_plan"] != plan
+                    or row["financial_contract"] != contract
+                    or row["contract_cash_multiplier"] != contract["cash_multiplier"]):
+                return None
+        if (not isinstance(cost, dict) or not re.fullmatch("[0-9a-f]{64}", plan["fee_policy_sha256"])
+                or economics["paper_model"] != FI_MODEL or plan["paper_model"] != FI_MODEL
+                or economics["modeled_tariff"] != "PAPER_COST_SCHEDULE_ACCOUNT_UNVERIFIED"
+                or plan["fee_policy_sha256"] != cost.get("schedule_sha256", cost["policy_sha256"])
+                or plan["identity"] != identity or cost["market_data"]["identity"] != identity
+                or [contract[k] for k in ("symbol", "family", "market", "currency", "settlement")] != identity):
+            return None
+        fields = ("entry_outlay", "full_principal_risk", "observed_liquidation_cash",
+                  "observed_liquidation_net", "net_reward_risk")
+        if any(not isinstance(economics[k], str) or len(economics[k]) > 100 for k in fields):
+            return None
+        outlay, reserved, cash, net, ratio = amounts = tuple(_decimal(economics[k]) for k in fields)
+        qty, price, fee, slip = (_decimal(buy[k]) for k in ("quantity", "price", "costs", "slippage"))
+        factor = _decimal(contract["cash_multiplier"])
+        bid, ask = _decimal(quote["bid"]), _decimal(quote["ask"])
+        if (qty <= 0 or qty != _decimal(plan["quantity_vn"]) or factor <= 0 or fee < 0 or slip < 0
+                or not 0 < bid <= ask or price - slip != ask or outlay != price * qty * factor + fee
+                or reserved != outlay or not 0 <= cash <= bid * qty * factor
+                or cash - outlay != net or ratio != net / outlay):
+            return None
+        return {"pass_scope": "FI_LIQUIDITY_EXPERIMENT_ONLY", "passed": True, "paper_model": FI_MODEL,
+                "scenario_is_forecast": False, "modeled_tariff": economics["modeled_tariff"],
+                "cash_multiplier": str(factor), **dict(zip(fields, map(str, amounts)))}
+    except (KeyError, TypeError, ValueError, DecimalException, OverflowError):
+        return None
+
+
+def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys=()):
     """The financial receipt is linked after the position INSERT, in the same transaction."""
     from be_paper_engine import PaperStore
 
@@ -206,18 +264,26 @@ def _atomic_entry(reader, position, features, sample, at):
             return invalid
     except (AttributeError, KeyError, ValueError, TypeError):
         return invalid
-    return {"state": "RECORDED_ATOMIC_ADMISSION", "reason": "LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED",
-            "atomic_admission_key": key, "atomic_admission_sha256": digest,
-            "admission_at": body["admission_at"], "captured_at": body["captured_at"]}
+    result = {"state": "RECORDED_ATOMIC_ADMISSION", "reason": "LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED",
+              "atomic_admission_key": key, "atomic_admission_sha256": digest,
+              "admission_at": body["admission_at"], "captured_at": body["captured_at"]}
+    if single_gate and position["asset_class"] in FI_FAMILIES and features.get("paper_model") == FI_MODEL:
+        terms = _fi_liquidity_terms(position, features, learning, body, single_gate, buys)
+        if terms:
+            result["recorded_economics"] = terms
+    return result
 
 
-def _entry(reader, position, features, gates, sample, at):
+def _entry(reader, position, features, gates, sample, at, buys=()):
     result = {"state": "HISTORICAL_INPUTS_NOT_RETAINED", "correctness": "NO_VERIFICADO",
               "reason": "ENTRY_DECISION_OR_GATES_NOT_RETAINED", "safe_error_types": _safe_error_types(features)}
     linked = gates.get(position["paper_id"], [])
     result["gate_receipts"] = []
+    single_gate = None
     for gate in linked[:8]:
         detail = _object(gate["detail_json"])
+        if len(linked) == 1:
+            single_gate = gate, detail
         result["gate_receipts"].append({key: gate[key] for key in
             ("id", "decision_key", "evaluated_at", "technical_gate", "ai_gate", "patrimonial_gate", "final_result")})
         result["safe_error_types"].update(_safe_error_types(detail))
@@ -227,7 +293,7 @@ def _entry(reader, position, features, gates, sample, at):
                 ("passed", "net_return_pct", "gross_return_pct", "round_trip_cost_pct", "hurdle_prorated_pct", "reason")
                 if key in economics and _economic_value(economics[key])}
     result["gate_receipts_truncated"] = len(linked) > 8
-    atomic = _atomic_entry(reader, position, features, sample, at)
+    atomic = _atomic_entry(reader, position, features, sample, at, single_gate, buys)
     result.update(atomic)
     approved = [gate for gate in linked if gate["final_result"] == "OPENED_SIMULATED"
                 and gate["technical_gate"] == "APPROVE" and gate["patrimonial_gate"] == "APPROVE"]
@@ -246,6 +312,10 @@ def _entry(reader, position, features, gates, sample, at):
     # A correct local ledger/admission does not establish expected profitability.
     result["edge_state"] = "NO_VERIFICADO"
     result["edge_reason"] = "REALIZED_PNL_DOES_NOT_ESTABLISH_EX_ANTE_EDGE"
+    if "recorded_economics" in atomic:
+        result["edge_reason"] = "FI_LIQUIDITY_EXPERIMENT_NO_EDGE_ASSERTED"
+    elif position["asset_class"] in FI_FAMILIES and features.get("paper_model") == FI_MODEL:
+        result["edge_reason"] = "FI_LIQUIDITY_EVIDENCE_UNRECONCILED"
     return result
 
 
@@ -374,7 +444,6 @@ def _operation(reader, position, fills, gates, samples, originals, triggers, int
     row["features_sha256"] = sha256((position["features_json"] or "").encode()).hexdigest()
     row["fills"] = legs
     buys = [leg for leg in legs if leg["side"] == "BUY_SIMULATED"]
-    row["entry_assessment"] = _entry(reader, position, features, gates, samples.get(key), at)
     row["exit_assessment"] = _exit(position, originals, triggers, intent, features, at)
     try:
         if (position["features_json"] is None or position["source"] != "PRODUCTION_PAPER"
@@ -398,13 +467,108 @@ def _operation(reader, position, fills, gates, samples, originals, triggers, int
                    remaining_quantity=remaining["quantity"] if remaining else "0", realized_slices=len(slices),
                    realized_gross_pnl=str(gross), realized_fees=str(allocated_fees), realized_net_pnl=str(net),
                    paid_fill_fees=str(sum((_decimal(leg["costs"]) for leg in legs if _clock(leg["filled_at"]) <= at), Decimal(0))))
-        row["entry_assessment"]["fill_state"] = "RECONCILED"
-        if row["entry_assessment"]["state"] == "RECORDED_ATOMIC_ADMISSION":
-            row["entry_assessment"]["correctness"] = "LOCAL_LEDGER_AND_ADMISSION_SUPPORTED"
     except (ValueError, TypeError, KeyError, IndexError, DecimalException) as exc:
         row.update(ledger_state="NO_VERIFICADO", ledger_reason=_error(exc), realized_net_pnl=None)
-        row["entry_assessment"]["fill_state"] = "NO_VERIFICADO"
+    valid = row["ledger_state"] == "RECONCILED"
+    entry = _entry(reader, position, features, gates, samples.get(key), at, buys if valid else [])
+    entry["fill_state"] = row["ledger_state"]
+    if valid and entry["state"] == "RECORDED_ATOMIC_ADMISSION":
+        entry["correctness"] = "LOCAL_LEDGER_AND_ADMISSION_SUPPORTED"
+    row["entry_assessment"] = entry
     return row
+
+
+def _fi_round_trip(row, terms):
+    """Only a single, reconciled native sale of the entire original lot.
+
+    Both fill prices already include slippage. Recover the quote movement
+    for attribution only. Net proceeds do not imply available settlement.
+    """
+    if (row["status"] != "CLOSED" or row["effective_state"] != "CLOSED"
+            or row["exit_assessment"].get("ledger_close_reason") != FI_SETTLEMENT
+            or row["realized_slices"] != 1 or len(row["fills"]) != 2):
+        return None
+    buy, sell = sorted(row["fills"], key=lambda leg: leg["side"] == "SELL_SIMULATED")
+    qty = _decimal(row["quantity"])
+    scale = qty * _decimal(terms["cash_multiplier"])
+    entry, exit_price = _decimal(buy["price"]), _decimal(sell["price"])
+    entry_fee, exit_fee = _decimal(buy["costs"]), _decimal(sell["costs"])
+    entry_slip, exit_slip = _decimal(buy["slippage"]), _decimal(sell["slippage"])
+    movement = (exit_price + exit_slip - (entry - entry_slip)) * scale
+    slippage = (entry_slip + exit_slip) * scale
+    proceeds = _decimal(exit_price * scale - exit_fee)
+    gross, net = _decimal(row["realized_gross_pnl"]), _decimal(row["realized_net_pnl"])
+    if (sell["side"] != "SELL_SIMULATED" or _decimal(sell["quantity"]) != qty
+            or not _clock(row["opened_at"]) < _clock(sell["filled_at"]) == _clock(row["closed_at"])
+            or exit_price != _decimal(row["exit_price"]) or exit_slip < 0 or exit_fee < 0 or proceeds < 0
+            or movement - slippage != gross or gross - entry_fee - exit_fee != net
+            or proceeds - _decimal(terms["entry_outlay"]) != net):
+        return None
+    return {"mode": "SHADOW", "bid_minus_ask_cash": str(movement), "slippage_cash": str(slippage),
+            "gross_pnl": str(gross), "entry_cost": str(entry_fee), "exit_cost": str(exit_fee),
+            "net_sale_proceeds": str(proceeds), "net_pnl": str(net)}
+
+
+def _fi_costs(reader, operations, at):
+    """Match adjacent complete lots, never a convenient older sale or a partial.
+
+    An unsettled sale is compared economically. This is neither a cash credit
+    nor evidence that holding instead of selling would have been optimal.
+    """
+    sessions = defaultdict(list)
+    complete = {}
+    ambiguous = set()
+    for row in operations:
+        if row["asset_class"] not in FI_FAMILIES:
+            continue
+        reader.check()
+        identity = tuple(row[k] for k in FI_IDENTITY)
+        try:
+            opened = _clock(row["opened_at"])
+            if opened > at:
+                continue
+            session = opened.astimezone(ART).date()
+            terms = row["entry_assessment"].get("recorded_economics", {})
+            # Keep every same-identity operation in the ordering, even if it
+            # cannot furnish a comparison. An intervening lot breaks the link.
+            sessions[identity, session].append((opened, row))
+            if row["ledger_state"] != "RECONCILED" or terms.get("paper_model") != FI_MODEL:
+                continue
+            sale = _fi_round_trip(row, terms)
+            quantity = _decimal(row["quantity"])
+            if sale:
+                row["exit_assessment"]["fi_round_trip"] = sale
+            elif (row["status"] != "OPEN" or row["closed_at"] or len(row["fills"]) != 1
+                  or row["realized_slices"] or _decimal(row["remaining_quantity"]) != quantity):
+                continue
+            complete[row["paper_id"]] = (quantity, _decimal(terms["cash_multiplier"]))
+        except (KeyError, TypeError, ValueError, DecimalException, OverflowError):
+            ambiguous.add(identity)
+    for (identity, session), lots in sessions.items():
+        if len(lots) < 2 or identity in ambiguous:
+            continue
+        reader.check()
+        lots.sort(key=lambda item: item[0])
+        try:
+            # Any overlap or tied clock leaves no unique sequence in this session.
+            if any(not left < _clock(prior["closed_at"]) < right
+                   for (left, prior), (right, _) in pairwise(lots)):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        for (_, prior), (_, row) in pairwise(lots):
+            reader.check()
+            sale = prior["exit_assessment"].get("fi_round_trip")
+            if (not sale or prior["paper_id"] not in complete
+                    or complete.get(row["paper_id"]) != complete[prior["paper_id"]]):
+                continue
+            entry = row["entry_assessment"]
+            terms = entry["recorded_economics"]
+            gap = _decimal(terms["entry_outlay"]) - _decimal(sale["net_sale_proceeds"])
+            entry["fi_reentry"] = {"mode": "SHADOW", "prior_paper_id": prior["paper_id"],
+                                   "session_date_art": session.isoformat(), "quantity_vn": row["quantity"],
+                                   "prior_net_sale_proceeds": sale["net_sale_proceeds"],
+                                   "entry_outlay": terms["entry_outlay"], "entry_minus_sale_cash": str(gap)}
 
 
 def _specialized(reader, at):
@@ -660,6 +824,7 @@ def _build(reader, identity, at, source):
     intents = {r["paper_id"]: r for r in reader.rows("paper_exit_intents", "paper_id cause due_at", MAX_POSITIONS)}
     operations = [_operation(reader, row, by_position, by_gate, samples, original_map, trigger_map,
                              intents.get(row["paper_id"]), at) for row in positions]
+    _fi_costs(reader, operations, at)
     specialized = _specialized(reader, at)
     family_ids = {row["lifecycle_id"] for row in specialized["family_lifecycles"]}
     orphan_futures = sum(row["lifecycle_id"] not in family_ids for row in specialized["futures"])

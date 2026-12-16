@@ -162,49 +162,62 @@ class BoundedCapture:
         deadline = started + self.seconds
         self.source_deadline_stage = None
 
-        def expired():
-            if not self.source_deadline_hit and time.monotonic() > deadline:
+        def expired(now=None):
+            if not self.source_deadline_hit and (time.monotonic() if now is None else now) > deadline:
                 self.source_deadline_hit = True
                 self.source_deadline_stage = self.stage
             return self.source_deadline_hit
+
+        def require_time():
+            # Before any rows can be retained, charge a timeout to the
+            # operation just completed, even for statements below 200 VM ops.
+            now = time.monotonic()
+            if expired(now):
+                raise TimeoutError("SOURCE_DEADLINE")
+            return now
 
         data, cursors, starts, dropped, serialized_bytes = [], {}, {}, 0, 0
         projected = 0
         with closing(self.evidence.connect()) as target:
             prior = {r["source_table"]: r["last_rowid"] for r in target.execute(
                 "SELECT * FROM cursors WHERE source_key=?", (self.source_key,))}
+        source_started = require_time()  # Cursor lookup consumes the same deadline.
         self.stage = "SOURCE_OPEN"
         before = self.source.stat()
         if (before.st_dev, before.st_ino) != self.source_identity:
             raise ValueError("CAPTURE_SOURCE_CHANGED")
-        if expired():
-            raise TimeoutError("SOURCE_DEADLINE")
+        require_time()
         with closing(sqlite3.connect(self.source.as_uri()+"?mode=ro", uri=True, timeout=.005)) as source:
+            require_time()
             source.row_factory = sqlite3.Row
             source.execute("PRAGMA query_only=ON")
             source.execute("PRAGMA busy_timeout=5")
             source.set_progress_handler(expired, 200)
             if source.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                 raise ValueError("SOURCE_WAL_REQUIRED")
+            require_time()
             source.execute("BEGIN")
+            require_time()
             self.stage = "SOURCE_SAFETY"
             state = source.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
             if not state or tuple(state) != ("PRODUCTION_PAPER", 0):
                 raise ValueError("PAPER_SOURCE_SAFETY_REQUIRED")
+            require_time()
             self.stage = "SOURCE_CATALOG"
             # Only reuse table presence for the same DB and schema. The safety
             # row, cursors and all data are read again on every poll.
             version = source.execute("PRAGMA main.schema_version").fetchone()[0]
             if version != self._schema_version:
+                require_time()
                 names = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self._known_tables = frozenset(names.intersection(self.tables))
                 self._schema_version = version
             for table in self.tables:
-                self.stage = "SOURCE_" + table.upper()
                 if expired():
                     break
                 if table not in self._known_tables:
                     continue
+                self.stage = "SOURCE_" + table.upper()
                 if table not in prior:
                     tail = source.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{table}"').fetchone()[0]
                     cursors[table] = tail
@@ -249,12 +262,16 @@ class BoundedCapture:
                         data.append((digest([self.source_key, table, row["_rowid"]]), table, row["_rowid"], text))
                 if self.source_deadline_hit:
                     break
+            # There may be no next row or table to check the last operation.
+            if not expired():
+                self.stage = "SOURCE_CLOSE"
             source.set_progress_handler(None, 0)
             source.rollback()
-        elapsed = time.monotonic() - started
         after = self.source.stat()
         if (after.st_dev, after.st_ino) != self.source_identity:
             raise ValueError("CAPTURE_SOURCE_CHANGED")
+        finished = time.monotonic()
+        expired(finished)
         # Preserve completed rows. If the budget expired before *any* progress,
         # do not publish a fresh empty success or advance a capture cursor.
         if self.source_deadline_hit and all(prior.get(t) == row for t, row in cursors.items()):
@@ -271,7 +288,8 @@ class BoundedCapture:
         at = datetime.now(timezone.utc).isoformat()
         report = {"status": "CAPTURED", "rows": len(data), "oversize_rows_not_captured": dropped,
                   "started_at_tail": starts, "source_key": self.source_key, "projected_scanner_rows": projected,
-                  "source_read_seconds": elapsed, "source_deadline_stage": self.source_deadline_stage,
+                  "evidence_cursor_seconds": source_started - started,
+                  "source_read_seconds": finished - source_started, "source_deadline_stage": self.source_deadline_stage,
                   "context": capture_context()}
         if not data and all(prior.get(table) == cursor for table, cursor in cursors.items()):
             return report
@@ -309,7 +327,7 @@ def _capture_failure(capture, exc):
     reason = {sqlite3.SQLITE_BUSY: "SQLITE_BUSY", sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
               sqlite3.SQLITE_INTERRUPT: "SQLITE_INTERRUPT"}.get(
                   code & 255, "SQLITE_OTHER" if isinstance(exc, sqlite3.Error) else "OTHER")
-    if (capture.stage.startswith("SOURCE_") and capture.source_deadline_hit
+    if ((capture.stage == "EVIDENCE_CURSOR" or capture.stage.startswith("SOURCE_")) and capture.source_deadline_hit
             and (reason == "SQLITE_INTERRUPT" or isinstance(exc, TimeoutError))):
         reason = "SOURCE_DEADLINE"
     return type(exc).__name__, capture.stage, code, reason

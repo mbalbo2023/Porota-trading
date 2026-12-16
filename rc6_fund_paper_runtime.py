@@ -384,8 +384,10 @@ def _native_session_error(at, policy, *, entry=True):
     if local.year not in ANIOS_AUDITADOS or not es_dia_habil_operativo(local.date()):
         return "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN"
     clock = local.strftime("%H:%M")
-    if entry and not policy["open_hhmm"] <= clock < policy["cutoff_hhmm"]:
-        return "FCI_CLASS_CUTOFF_PASSED"
+    if entry and clock < policy["open_hhmm"]:
+        return "FCI_NATIVE_SUBSCRIPTION_NOT_OPEN"
+    if entry and clock >= policy["cutoff_hhmm"]:
+        return "FCI_NATIVE_SUBSCRIPTION_CLOSED"
     return ""
 
 

@@ -41,6 +41,7 @@ def _add(db, key, metadata=None):
 @pytest.fixture
 def database(tmp_path, monkeypatch):
     monkeypatch.setattr(catalog, "_EOD_VERIFIED_ROWS", frozenset())
+    monkeypatch.setattr(catalog, "_SCANNER_VERIFIED_ROWS", frozenset(), raising=False)
     path = tmp_path / "inventory.sqlite"
     catalog.init_schema(SimpleNamespace(connect=lambda: sqlite3.connect(path)))
     with closing(sqlite3.connect(path)) as db, db:
@@ -134,6 +135,7 @@ def test_unchanged_eod_avoids_reparsing_contracts_without_caching_scanner_data(d
 @pytest.mark.parametrize("change", ["currency", "metadata", "ledger", "source", "time", "retry", "pause"])
 def test_later_veto_cannot_reuse_the_previous_projection(database, change):
     assert DEBT in compare(database)
+    assert DEBT in _scanner_plan(database)
     with closing(sqlite3.connect(database)) as db, db:
         if change == "currency":
             _add(db, (*DEBT[:3], "USD_CCL", DEBT[4]))
@@ -154,6 +156,7 @@ def test_later_veto_cannot_reuse_the_previous_projection(database, change):
                     ticker,instrument_type,market,currency,settlement,reason)""")
             db.execute("INSERT INTO complementary_contract_retry VALUES(?,?,?,?,?,?)", (*DEBT, "AMBIGUOUS"))
     assert DEBT not in compare(database)
+    assert DEBT not in _scanner_plan(database)
 
 
 def test_reference_hint_cannot_resolve_the_daily_merv_conflict_or_become_a_stock(database):
@@ -174,3 +177,67 @@ def test_reference_hint_cannot_resolve_the_daily_merv_conflict_or_become_a_stock
     result = Catalog(database, NOW, {}, {}, 16)
     assert result.state == "OBSERVED" and "MERV|BCBA" not in result.series
     assert result.ambiguity_counts == {"AMBIGUOUS_FAMILY": 1}
+
+
+def _scanner_plan(database, now=NOW):
+    return catalog.iol_spot_catalog(_Reader(database), now=now, include_contracts=True,
+                                    scanner_plan=True)
+
+
+def test_scanner_plan_matches_full_read_and_pins_only_this_cycle(database, monkeypatch):
+    from bf_production_paper_observer import _iol_option_dependencies
+    from rc6_dynamic_universe.common import digest
+    from rc6_dynamic_universe.iol_dispatch import FAMILY_ERROR, family_rechecks, trace_plan
+
+    with closing(sqlite3.connect(database)) as db, db:
+        _mixed_catalog(db, 100)
+        parent = ("GGAL", "ACCIONES", "BYMA", "ARS", "INMEDIATA")
+        _add(db, parent)
+    full = catalog.iol_spot_catalog(_Reader(database), now=NOW, include_contracts=True)
+    first = _scanner_plan(database)
+    assert list(first) == list(full) and dict(first) == full and DEBT in first
+    assert all(type(x) is bytes and len(x) == 32 for x in catalog._SCANNER_VERIFIED_ROWS)
+    assert catalog._EOD_VERIFIED_ROWS == frozenset()
+    assert len(catalog._SCANNER_VERIFIED_ROWS) <= 16384
+
+    original = catalog.contract_for
+    calls = []
+    def counted(record):
+        calls.append(record["ticker"])
+        return original(record)
+    monkeypatch.setattr(catalog, "contract_for", counted)
+    warm = _scanner_plan(database)
+    exact = {(k[0], k[1], k[4]): k for k in full}
+    options = {k: 1 for k in full if k[1] == "OPCIONES"}
+    deps = _iol_option_dependencies(warm, exact, options)
+    assert deps and deps == _iol_option_dependencies(full, exact, options)
+    assert dict(warm) == full and calls == []
+
+    plan = {"read_scopes": [{"identity": DEBT}]}
+    trace_plan(plan, warm, {}, exact, [], {}, generation="session", at=NOW.isoformat())
+    expected = digest(full[DEBT])
+    assert plan["read_scopes"][0]["catalog_digest"] == expected
+    row = dict(identity=DEBT, at=NOW.isoformat(), reason=FAMILY_ERROR, generation="session",
+               catalog_digest=expected)
+    def pending(view):
+        return family_rechecks({"iol_family_rechecks": [row]}, view, set(), at=NOW.isoformat(),
+                               generation="session", ttl=120)
+    assert pending(warm) == {DEBT: row}
+    # Even fields outside contract validation must come from this cycle.
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE financial_instrument_catalog SET last_seen_at=? WHERE ticker=?",
+                   ((NOW - timedelta(seconds=1)).isoformat(), DEBT[0]))
+    current = _scanner_plan(database)
+    assert current[DEBT]["last_seen_at"] != warm[DEBT]["last_seen_at"]
+    assert pending(current) == {} and pending(warm) == {DEBT: row}
+    assert calls == []
+    # A full admission checks the new input again, irrespective of the plan.
+    record = catalog.iol_spot_catalog(_Reader(database), now=NOW, identity=DEBT, include_contracts=True)
+    assert record[DEBT] == current[DEBT] and calls == [DEBT[0]]
+
+
+def test_scanner_plan_never_mixes_eod_or_exact_lookup(database):
+    for kwargs in (dict(eod_keys_only=True, include_contracts=True),
+                   dict(identity=DEBT, include_contracts=True), dict(include_contracts=False)):
+        with pytest.raises(ValueError):
+            catalog.iol_spot_catalog(_Reader(database), now=NOW, scanner_plan=True, **kwargs)

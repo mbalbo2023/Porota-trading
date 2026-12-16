@@ -149,6 +149,30 @@ class Verdict:
     reason: str
 
 
+def _issuer_maturity_only(position):
+    """Select the quote-free path only. The terminal writer still verifies payment under lock."""
+    if position.get("asset_class") != "LETRAS" or position.get("source") != "PRODUCTION_PAPER":
+        return False
+    from rc6_fixed_income_event_ledger import NATIVE_MATURITY_MODE
+    from rc6_fixed_income_paper_strategy import STRATEGY_IDS
+
+    try:
+        features = json.loads(position["features_json"])
+        plan = features["fixed_income_exit_plan"]
+        policy = features.get("exit_policy", {})
+        return (isinstance(plan, dict) and isinstance(policy, dict)
+                and "paper_model" not in features and "paper_model" not in plan
+                and plan["mode"] == NATIVE_MATURITY_MODE
+                and plan["strategy_id"] == STRATEGY_IDS["LETRAS"]
+                and features.get("strategy", plan["strategy_id"]) == plan["strategy_id"]
+                and policy.get("mode", plan["mode"]) == plan["mode"]
+                and policy.get("market_sale", False) is False
+                and plan["verified"] is True and plan.get("revoked", False) is False
+                and plan["max_hold_minutes"] is None and plan["nominal_rebase_required"] is True)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 class PositionExitSupervisor:
     def __init__(self, broker, *, clock_fn, session_policy=None, max_hold_minutes=180,
                  close_fn=None, telemetry=None, market_sale_witness=None):
@@ -627,7 +651,9 @@ class PositionExitSupervisor:
         for p in positions:
             key = tuple(p[k] for k in ("symbol","asset_class","settlement","currency","market"))
             try:
-                q = quotes.get(key) if quotes is not None else self.store.latest_quote(p)
+                q = None
+                if not _issuer_maturity_only(p):
+                    q = quotes.get(key) if quotes is not None else self.store.latest_quote(p)
                 # El lector puede publicar un libro mientras corre el ciclo.
                 # La decisión usa un reloj tomado después de leer ese libro.
                 evaluated_at = aware_datetime(self.clock_fn()).isoformat()

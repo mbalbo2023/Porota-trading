@@ -12,6 +12,10 @@ from bq_exit_policy import PaperSessionPolicy
 from rc6_trader_dashboard import paper_evidence, view_common
 from rc6_trader_dashboard.projection import Projection, Store
 from test_production_paper_v1634 import quote
+from tests import test_rc6_303_debt_horizon as native_debt
+
+model_env = native_debt.model_env
+route = native_debt.route
 
 BASE = datetime(2026, 12, 2, 15, 13, tzinfo=timezone.utc)
 
@@ -417,3 +421,98 @@ def test_decision_drawer_renders_the_five_identity_parts_and_first_filter(ledger
         html = render(Projection(ro),BY_KEY["en-vivo"],"decisiones")
     for text in ("GGAL","ACCIONES","BYMA","ARS","A-24HS","Sin evaluar","El lector de salidas"):
         assert text in html
+
+
+@pytest.mark.parametrize("state, detail, explanation", [
+    ("WAITING_MARKET", "", "esperaba la apertura del mercado de contado"),
+    ("DEGRADED", "0 errores de lectura de abiertas; round_seconds=5.251490; critical_cadence_seconds=5; "
+     "provider=IOL_REST; open_positions=2; verified_books=2; budget_round=NO_VERIFICADO",
+     "5,251490 s y superó el límite de 5 s"),
+    ("DEGRADED", "0 errores de lectura de abiertas; round_seconds=1.664421; critical_cadence_seconds=5; "
+     "provider=IOL_REST; open_positions=1; verified_books=1; budget_round=NO_VERIFICADO",
+     "ronda de salidas quedó degradada"),
+    ("DEGRADED", "round_seconds=9; critical_cadence_seconds=5; round_seconds=1; token=hidden",
+     "ronda de salidas quedó degradada"),
+    ("DEGRADED", "malformed", "ronda de salidas quedó degradada"),
+])
+def test_exit_reader_round_clock_from_native_receipt(ledger, state, detail, explanation):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+
+    q = event("ALUA", seconds=1)
+    with ledger.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,'RUNNING','')", (q.observed_at,))
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,?,?)", (q.observed_at,state,detail))
+    PaperBroker(ledger, require_supervisor=True).on_quote(q)
+    with ledger.connect() as db:
+        db.execute("UPDATE paper_exit_reader_state SET state='READY',detail=''")
+    row = decision_rows(ledger)["ALUA"]
+    assert row["reason"] == "EXIT_READER_UNAVAILABLE" and row["signal"] == "NOT_EVALUATED"
+    assert explanation in row["first_filter"]
+    with Store(ledger.path, now=at(15)) as store:
+        html = render(Projection(store), BY_KEY["en-vivo"], "decisiones")
+        assert explanation in html and "token=hidden" not in html
+    with ledger.connect() as db:
+        db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='broken'")
+    assert explanation not in decision_rows(ledger)["ALUA"]["first_filter"]
+
+
+def fi_permission(**overrides):
+    from rc6_fixed_income_paper_model import SCHEMA
+    return {"passed":True, "paper_model":SCHEMA, "scenario_is_forecast":False,
+            "entry_outlay":"1744.116640", "full_principal_risk":"1744.116640",
+            "observed_liquidation_cash":"1722.283360","observed_liquidation_net":"-21.833280",
+            "modeled_tariff":"PAPER_COST_SCHEDULE_ACCOUNT_UNVERIFIED", **overrides}
+
+
+@pytest.mark.parametrize("family", ["BONOS", "LETRAS", "OBLIGACIONES"])
+def test_liquidity_experiment_does_not_display_a_positive_return_gate(ledger, family):
+    from rc6_trader_dashboard.navigation import BY_KEY
+    from rc6_trader_dashboard.views_live import render
+    q = replace(event("YM34O"), asset_class=family)
+    ledger.record_decision("native-buy", q, "BUY", Decimal(".8"), "ENTRY", {})
+    ledger.record_gates(q, "native-buy", "APPROVE", "NOT_USED", "APPROVE", "OBSERVATION_ONLY", "ENTRY",
+                        detail={"economics":fi_permission()})
+    row = decision_rows(ledger)[q.symbol]
+    assert row["economics"] == "FI_LIQUIDITY_EXPERIMENT_ONLY"
+    assert row["economics_detail"]["passed"] is True
+    assert row["economics_detail"]["observed_liquidation_net"] == "-21.833280"
+    assert "sin pronóstico" in row["economics_reason"]
+    with Store(ledger.path, now=at(4)) as store:
+        html = render(Projection(store), BY_KEY["en-vivo"], "decisiones")
+    assert "Prueba de liquidez PAPER" in html and "-21.833280" in html
+    assert "data-status='FI_LIQUIDITY_EXPERIMENT_ONLY'" in html
+
+
+@pytest.mark.parametrize("override", [
+    {"scenario_is_forecast":0}, {"entry_outlay":True}, {"full_principal_risk":"0"},
+    {"observed_liquidation_cash":"NaN"}, {"observed_liquidation_cash":"-1"},
+    {"observed_liquidation_net":"12.0000"}, {"observed_liquidation_net":"-0.01"},
+    {"observed_liquidation_net":"1e9999999999"}, {"passed":1},
+])
+def test_inconsistent_fi_diagnostic_cannot_emit_a_green_badge(override):
+    row = dict(action="BUY",family="OBLIGACIONES",currency="ARS",market="BYMA",settlement="A-24HS")
+    paper_evidence._economics_terms(row, {"economics":fi_permission(**override)})
+    assert row["economics"] == "ECONOMICS_UNAVAILABLE"
+    assert "observed_liquidation_net" not in row["economics_detail"]
+
+
+def test_model_permission_requires_a_matching_family_and_a_real_boolean():
+    row = dict(action="BUY",family="ACCIONES",currency="ARS",market="BYMA",settlement="A-24HS")
+    paper_evidence._economics_terms(row, {"economics":fi_permission()})
+    assert row["economics"] == "ECONOMICS_UNAVAILABLE"
+    paper_evidence._economics_terms(row, {"economics":fi_permission(passed=False)})
+    assert row["economics"] == "FAIL"
+
+
+def test_native_debt_entry_shows_its_actual_simulated_liquidation(route):
+    import json
+
+    ledger, held, _, _, _, _, http, _ = route
+    with Store(ledger.path, now=http.now) as store:
+        rows = Projection(store).decisions().rows
+    decision, = [r for r in rows if r["action"] == "BUY" and r["symbol"] == held["symbol"]]
+    entry = json.loads(held["features_json"])["economics"]
+    assert decision["economics"] == "FI_LIQUIDITY_EXPERIMENT_ONLY"
+    assert decision["economics_detail"]["observed_liquidation_net"] == entry["observed_liquidation_net"]
+    assert Decimal(entry["observed_liquidation_net"]) < 0

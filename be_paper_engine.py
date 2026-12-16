@@ -25,7 +25,7 @@ from bs_instrument_contracts import (CASH_CURRENCIES, InstrumentContract, SPOT_F
                                      aware_datetime, cash_currency, decimal_value, family_name,
                                      utc_microseconds)
 from bt_caucion_paper import (CaucionBook, init_schema as init_financial_schema,
-                              pending_proceeds, record_sale)
+                              sale_balances, record_sale)
 import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
@@ -70,6 +70,42 @@ EVIDENCE_SECRET_MARKERS = (
 )
 ZERO = Decimal("0")
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
+
+
+def _specialized_failure_detail(error, stage, checked_at):
+    """Only enumerated diagnostics. No exception text or additional clock read."""
+    codes = {
+        "FI_MODEL_CHANGED_BEFORE_ADMISSION", "FI_MODEL_HORIZON_CHANGED_BEFORE_ADMISSION",
+        "FI_MODEL_TERMS_CHANGED_BEFORE_ADMISSION", "FI_MODEL_PROPOSAL_BROKER_UNVERIFIED",
+        "FI_MODEL_PROPOSAL_POLICY_UNVERIFIED", "FI_MODEL_PAPER_COST_UNVERIFIED",
+        "FI_IOL_ENTRY_BOOK_OR_TRADE_STALE", "FI_IOL_ENTRY_TRADE_GENERATION_UNVERIFIED",
+        "FI_IOL_ENTRY_TRADE_PROOF_MISMATCH", "FI_IOL_ENTRY_WRONG_MARKET_SESSION",
+        "FI_IOL_GATEWAY_BOOK_STALE", "FI_IOL_GATEWAY_BOOK_CROSSED",
+        "FI_IOL_GATEWAY_BOOK_DEPTH_OR_CLOCK_UNVERIFIED", "FI_IOL_NATIVE_NOMINAL_UNITS_INVALID",
+        "FI_IOL_QUOTE_BOOK_MISMATCH", "FI_IOL_HELD_NOMINAL_CONTRACT_MISMATCH",
+        "FI_IOL_MARKET_POLICY_UNVERIFIED", "FI_IOL_MARKET_POLICY_EXACT_IDENTITY_UNVERIFIED",
+    }
+    reason = "UNCLASSIFIED"
+    if isinstance(error, sqlite3.Error):
+        code = getattr(error, "sqlite_errorcode", None)
+        reason = "SQLITE_ERROR"
+        if type(code) is int:
+            reason = {sqlite3.SQLITE_BUSY: "SQLITE_BUSY", sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
+                      sqlite3.SQLITE_FULL: "SQLITE_FULL", sqlite3.SQLITE_IOERR: "SQLITE_IOERR",
+                      sqlite3.SQLITE_CORRUPT: "SQLITE_CORRUPT"}.get(code & 255, reason)
+    elif isinstance(error, json.JSONDecodeError):
+        reason = "INVALID_JSON"
+    elif type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str and error.args[0] in codes:
+        reason = error.args[0]
+    elif isinstance(error, (OSError, TypeError, KeyError)):
+        reason = "IO_ERROR" if isinstance(error, OSError) else "TYPE_ERROR" if isinstance(error, TypeError) else "MISSING_FIELD"
+    at = None
+    if isinstance(checked_at, (str, datetime)):
+        try:
+            at = aware_datetime(checked_at).isoformat()
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return {"stage": stage, "reason": reason, "checked_at": at, "entry_authority": False}
 
 
 class NativeSignalPrices(list):
@@ -655,6 +691,36 @@ class PaperStore:
                 raise RuntimeError("PAPER_REAL_ORDERS_COUNTER_REGRESSION")
             yield c
 
+    @contextmanager
+    def _exit_quote_connection(self):
+        c = self.connect()
+        # An outer transaction belongs to its caller. Never count a book
+        # before its own commit, or commit/close somebody else's work.
+        if c.in_transaction:
+            raise ValueError("IOL_EXIT_WRITER_TRANSACTION_ALREADY_OPEN")
+        with closing(c), c:
+            yield c
+
+    @staticmethod
+    def _acquire_exit_writer(c):
+        """Acquire once before the snapshot. Report only observed SQLite BUSY."""
+        budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            c.execute("PRAGMA busy_timeout=0")
+            try:
+                c.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if (not budget or c.in_transaction
+                        or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY):
+                    raise
+            else:
+                return False
+        finally:
+            c.execute(f"PRAGMA busy_timeout={budget}")
+        # Retry only acquisition with the original timeout, before any DML.
+        c.execute("BEGIN IMMEDIATE")
+        return True
+
     def add_quote(self, q: Quote, *, iol_candle_observation=None, iol_sample_as_of=None,
                   iol_exit_observation=None, iol_catalog_receipt=None):
         # Invalid latest evidence remains a tombstone for its requested identity.
@@ -663,14 +729,13 @@ class PaperStore:
         trace_exit = iol_exit_observation is not None
         if trace_exit:
             connect_start = monotonic_ns()
-        with self.connect() as c:
+        with (self._exit_quote_connection() if trace_exit else self.connect()) as c:
             if trace_exit:
                 connected = monotonic_ns()
             statement = """INSERT INTO market_snapshots
               (source,observed_at,symbol,asset_class,settlement,last,bid,ask,bid_size,ask_size,currency,market,
                book_at,trade_at,last_kind,contract_json,metadata_source,opening_block_reason,ppi_native_rest_book,
-               iol_trade_evidence,iol_native_rest_book)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+               iol_trade_evidence,iol_native_rest_book)"""
             values = (SOURCE, q.observed_at, q.symbol, q.asset_class, q.settlement,
                       str(q.last), str(q.bid), str(q.ask), str(q.bid_size), str(q.ask_size),
                       currency, market, q.book_at, q.trade_at, q.last_kind,
@@ -680,10 +745,33 @@ class PaperStore:
                       json.dumps(q.iol_trade_evidence, allow_nan=False) if q.iol_trade_evidence else None,
                       json.dumps(q.iol_native_rest_book, allow_nan=False) if q.iol_native_rest_book else None)
             if trace_exit:
+                paper_id, observation = iol_exit_observation
+                if (not paper_id or observation.quote != q or q.metadata_source != "IOL_REST"
+                        or q.opening_block_reason != "IOL_EXIT_OBSERVATION_ONLY"
+                        or tuple(read["endpoint"] for read in observation.reads) != ("asset", "depth")
+                        or observation.book.received_at != q.observed_at):
+                    raise ValueError("IOL_EXIT_SNAPSHOT_RECEIPT_MISMATCH")
+                # A sale can commit while the network request or SQLite writer
+                # is waiting. Bind the insert to the original open lot, never
+                # to a new position in the same symbol.
+                statement += """ SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                    FROM paper_positions WHERE paper_id=? AND source=? AND status='OPEN'
+                    AND closed_at IS NULL AND symbol=? AND asset_class=? AND market=?
+                    AND currency=? AND settlement=? AND rc6_instant_us(opened_at)<=rc6_instant_us(?)"""
+                values += (paper_id, SOURCE, q.symbol, q.asset_class, market, currency, q.settlement, q.observed_at)
                 insert_start = monotonic_ns()
+                writer_busy = self._acquire_exit_writer(c)
+                acquired = monotonic_ns()
+            else:
+                statement += " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             snapshot = c.execute(statement, values)
             if trace_exit:
                 inserted = monotonic_ns()
+                if snapshot.rowcount != 1:
+                    c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+                              (now_iso(), SOURCE, "IOL_EXIT_BOOK_SCOPE_CHANGED", paper_id,
+                               "NO_MATCHING_OPEN_POSITION"))
+                    return False
             if iol_catalog_receipt is not None:
                 from rc6_iol_catalog_receipt import persist
 
@@ -724,17 +812,17 @@ class PaperStore:
                                None, f"{q.symbol}: {code}"))
                 c.execute("RELEASE iol_candle_sample")
             if iol_exit_observation is not None:
-                paper_id, observation = iol_exit_observation
-                if (not paper_id or observation.quote != q or q.metadata_source != "IOL_REST"
-                        or q.opening_block_reason != "IOL_EXIT_OBSERVATION_ONLY"
-                        or tuple(read["endpoint"] for read in observation.reads) != ("asset", "depth")
-                        or observation.book.received_at != q.observed_at):
-                    raise ValueError("IOL_EXIT_SNAPSHOT_RECEIPT_MISMATCH")
                 receipt = {"snapshot_id": snapshot.lastrowid, "reader": "exit_reader",
                            "book_at": observation.book.provider_at, "received_at": observation.book.received_at,
                            "book_sha256": observation.book.data_sha256, "reads": observation.reads}
-                # Existing event, same transaction. The first INSERT includes
-                # writer acquisition and execution, never the subsequent COMMIT.
+                # Keep the inclusive first-write clock. Acquisition covers
+                # the probe, timeout restoration and any wait, not just sleep.
+                # Neither split includes the event INSERT or later COMMIT.
+                receipt["writer_busy"] = writer_busy
+                receipt["writer_us"] = {
+                    "acquire": (acquired - insert_start) // 1000,
+                    "execute": (inserted - acquired) // 1000,
+                }
                 receipt["store_us"] = {
                     "connect": (connected - connect_start) // 1000,
                     "serialize": (insert_start - connected) // 1000,
@@ -1558,7 +1646,22 @@ class PaperBroker:
                 (currency, at.isoformat())).fetchone():
                 raise ValueError('CASH_CLOCK_ROLLBACK')
         opened, closed = self._positions_at(at, connection)
-        from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason, sale_cash_effect
+        cash, _ = self._cash_and_pending_from_positions(connection, at, (currency,), opened, closed)[currency]
+        return cash
+
+    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed):
+        """Project immutable sales and FI payouts once within this ledger cut."""
+        from rc6_fixed_income_portfolio_bridge import cash_effects_checked
+        units = tuple(cash_currency(unit) for unit in currencies)
+        payouts = cash_effects_checked(connection, units, at)
+        sales = sale_balances(connection, at, units)
+        return {unit: self._reconciled_balance(connection, at, unit, opened, closed,
+                                               payouts[unit], *sales[unit])
+                for unit in units}
+
+    def _reconciled_balance(self, connection, at, currency, opened, closed,
+                            fixed_income, native_proceeds, receivable):
+        from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason
         native_sale_roots = connection.execute("""SELECT * FROM paper_positions
             WHERE currency=? AND paper_id IN (SELECT paper_id FROM paper_fi_native_sales)""", (currency,)).fetchall()
         native_sale_ids = {row['paper_id'] for row in native_sale_roots}
@@ -1579,15 +1682,13 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import future_cash_effect, fund_cash_effect
         futures = future_cash_effect(self.store, currency, at, connection=connection)
         funds = fund_cash_effect(self.store, currency, at, connection=connection)
-        from rc6_fixed_income_portfolio_bridge import cash_effect_checked
         # Preserve the original full spot BUY commitment above. FI principal
         # repayments and coupons are credited exactly once in payout currency,
         # after immutable receipt/lot reconciliation, never via implicit FX.
-        fixed_income = cash_effect_checked(connection, currency, at)
-        return (self.initial_balances[currency] + realized - committed
-                + self.cauciones.cash_effect(currency,at,connection=connection)
-                + futures + funds + fixed_income + sale_cash_effect(connection,currency,at,pending=None)
-                - pending_proceeds(self.store, at, currency, connection=connection))
+        gross = (self.initial_balances[currency] + realized - committed
+                 + self.cauciones.cash_effect(currency,at,connection=connection)
+                 + futures + funds + fixed_income + native_proceeds)
+        return gross - receivable, receivable
 
     def place_caucion(self, offer, principal, request_id, as_of=None, *, reserve="0"):
         """Colocación PAPER explícita; no coloca órdenes reales ni elige plazo."""
@@ -2453,6 +2554,7 @@ class PaperBroker:
         bypasses the exact specialized family signal. This runs inside the
         same BEGIN IMMEDIATE transaction as the eventual PAPER ledger insert.
         """
+        stage, checked_at = "CONTEXT", None
         try:
             family = family_name(q.asset_class)
             if family not in {"OPCIONES", "BONOS", "LETRAS", "OBLIGACIONES"}:
@@ -2489,6 +2591,7 @@ class PaperBroker:
                         f"{q.currency}:{q.market}:{q.observed_at[:16]}:BUY")
             if not isinstance(key, str) or key != expected:
                 return "PAPER_SPECIALIZED_DECISION_KEY_MISMATCH"
+            stage = "FROZEN_DECISION"
             row = connection.execute("""SELECT source,decided_at,symbol,action,score,
                     features_json FROM paper_decisions WHERE decision_key=?""",
                     (key,)).fetchone()
@@ -2502,6 +2605,7 @@ class PaperBroker:
                     frozen.get("real_routes_used") != []):
                 return "PAPER_SPECIALIZED_FROZEN_DECISION_MISMATCH"
             if family == "OPCIONES":
+                stage = "OPTION_IDENTITY"
                 fields = ("quantity", "underlying_identity", "trade_window",
                           "cost_policy_sha256", "maximum_simulated_loss")
                 if any(frozen.get(name) is None or
@@ -2516,6 +2620,7 @@ class PaperBroker:
                         or underlying[2:] != ["BYMA", "ARS", PPI_OPTION_UNDERLYING_SETTLEMENT]):
                     return "OPTION_NATIVE_UNDERLYING_IDENTITY_MISMATCH"
             if income_plan is not None:
+                stage = "FI_SIGNAL"
                 from rc6_fixed_income_runtime import _digest, quote_sha256
                 evidence = features.get("fixed_income_runtime_evidence")
                 if (frozen.get("fixed_income_exit_plan") != income_plan
@@ -2528,7 +2633,9 @@ class PaperBroker:
                 if income_plan.get("paper_model") == MODEL:
                     if "quantity_proposal" in evidence and frozen.get("model_entry") != features.get("model_entry"):
                         return "FI_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
-                    verify_admission(self.store, q, income_plan, evidence, self.execution_time(q),
+                    stage = "FI_MODEL"
+                    checked_at = self.execution_time(q)
+                    verify_admission(self.store, q, income_plan, evidence, checked_at,
                                      proposal_broker=self, model_entry=features.get("model_entry"))
                 else:
                     if _digest(evidence.get("manifest_sha256")) != os.getenv("POROTA_FI_EVIDENCE_MANIFEST_SHA256"):
@@ -2537,18 +2644,23 @@ class PaperBroker:
                 if q.metadata_source == "IOL_REST" and income_plan.get("paper_model") != MODEL:
                     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence, iol_reviewed_policy
 
-                    at = self.execution_time(q)
+                    stage = "FI_MARKET"
+                    at = checked_at = self.execution_time(q)
                     iol_entry_market_evidence(q, q.contract.key, at)
                     _, _, policy_pin = iol_reviewed_policy(self.store, q.contract.key, q.contract, at)
                     if evidence.get("market_policy_sha256") != policy_pin:
                         return "FI_IOL_MARKET_POLICY_CHANGED_BEFORE_ADMISSION"
+                stage, checked_at = "FI_EXIT", None
+                checked_at = self.execution_time(q)
                 if not self.fixed_income_native_exit_authorized(
-                        q, income_plan, self.execution_time(q), connection=connection):
+                        q, income_plan, checked_at, connection=connection):
                     return ("FI_NATIVE_MATURITY_LIFECYCLE_MISSING" if family == "LETRAS"
                             else "FI_NATIVE_EVENT_EXIT_ENGINE_NOT_BOUND")
             return ""
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError,
-                json.JSONDecodeError):
+                json.JSONDecodeError) as error:
+            if type(features) is dict:
+                features["specialized_verification"] = _specialized_failure_detail(error, stage, checked_at)
             return "PAPER_SPECIALIZED_DECISION_VERIFICATION_FAILED"
 
     def _candidate_economics(self, q, features, *, quantity=None):
@@ -2877,7 +2989,7 @@ class PaperBroker:
         error = self._future_market_source_error(q, at)
         if error:
             return error
-        error = self._runtime_preopen_error(q)
+        error = self._runtime_preopen_error(q, connection=connection)
         if error:
             return error
         error = q.time_error(
@@ -2934,6 +3046,17 @@ class PaperBroker:
         future_exposure = self._future_exposure(q.currency, connection=connection, as_of=at)
         if spot_exposure + future_exposure + fund_exposure + candidate_notional > capital * self.max_total_exposure_pct:
             return "FUTURES_TOTAL_EXPOSURE_CAP"
+        # Sizing can outlive a READY pulse. Preserve the earlier vetoes and
+        # recheck EXIT at the same locked instant as price, contract and risk.
+        if self.require_supervisor:
+            from bm_exit_supervisor import admission_error
+            if connection is None or not connection.in_transaction:
+                return "EXIT_ADMISSION_TRANSACTION_REQUIRED"
+            receipt = {}
+            error = admission_error(self.store, at, connection=connection, evidence=receipt)
+            if features is not None:
+                features["exit_admission"] = {**receipt, "reason": error or "READY", "locked": True}
+            return error
         return ""
 
     def _future_market_source_error(self, q, at=None):
@@ -2944,7 +3067,7 @@ class PaperBroker:
             return ""
         return "IOL_FUTURES_BOOK_UNVERIFIED"
 
-    def _future_quote_callback(self, q, lifecycle_id, event_id, phase, at):
+    def _future_quote_callback(self, q, lifecycle_id, event_id, phase, clock):
         """Fence an executable quote again under the financial transaction."""
         from rc6_paper_runtime_safety import runtime_admission_context
         runtime_book, safety_error = runtime_admission_context(self.store)
@@ -2957,7 +3080,7 @@ class PaperBroker:
             if error:
                 raise ValueError(error)
             _commit_future_quote_proof(
-                connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id, phase=phase, at=at)
+                connection, q=q, lifecycle_id=lifecycle_id, event_id=event_id, phase=phase, at=clock.at)
 
         return commit
 
@@ -2984,7 +3107,7 @@ class PaperBroker:
             return False, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", None
         if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
             return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
-        from rc6_paper_family_lifecycle import (_validate_future_contract,
+        from rc6_paper_family_lifecycle import (_validate_future_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
             _validate_future_contract(contract)
@@ -3119,13 +3242,14 @@ class PaperBroker:
         if "entry_signal_inputs" in features:
             features["entry_signal_inputs"]["quantity"] = str(qty)
 
+        clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
+
         def locked_guard(connection):
             key_error=self._decision_key_error(connection,features)
             if key_error:
                 return key_error
-            fresh_at = self.execution_time(q)
             error = self._future_locked_admission(
-                q, fresh_at, notional, emergency_cap,
+                q, clock.at, notional, emergency_cap,
                 stop_loss_one * qty / step, connection=connection, features=features)
             if not error:
                 mark_lineage(features, "intent", self)
@@ -3135,7 +3259,7 @@ class PaperBroker:
             error = self._future_market_source_error(q)
             if error:
                 raise ValueError(error)
-            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, at,
+            evidence = _atomic_admission_snapshot(q, features, lifecycle_id, clock.at,
                 self.execution_time(q), score, financial_commit=result)
             sha = _insert_evidence_snapshot(connection, evidence)
             features.update(financial_admission_snapshot_key=evidence["decision_key"],
@@ -3145,10 +3269,10 @@ class PaperBroker:
             result = self.family_paper.open_future(
                 contract, lifecycle_id=lifecycle_id, event_id=event_id,
                 entry_price=entry, quantity=qty, entry_cost=entry_cost,
-                occurred_at=at, detail=features,
+                occurred_at=at, detail=features, _broker_clock=clock,
                 book_at=q.book_at, max_mark_age_seconds=self.quote_max_age_seconds,
                 cash_guard=lambda connection: self._cash(
-                    as_of=at, currency=currency, connection=connection,
+                    as_of=clock.at, currency=currency, connection=connection,
                     for_execution=True),
                 admission_guard=locked_guard, commit_evidence=commit_evidence,
                 _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT)
@@ -3156,7 +3280,7 @@ class PaperBroker:
             return False, str(exc), None
         mark_lineage(features, "entry_fill_committed", self)
         if self.daily_risk:
-            self.daily_risk.evaluate(at, quotes={q.symbol: q})
+            self.daily_risk.evaluate(clock.at, quotes={q.symbol: q})
         self.store.event(
             "PAPER_FUTURE_OPEN",
             f"{q.symbol} LONG {qty} @ {entry}; reserve={result['margin_reserved']}; real_routes=[]",
@@ -3166,7 +3290,7 @@ class PaperBroker:
     def _close_future(self, q, position, reason):
         if self._future_market_source_error(q):
             return False
-        from rc6_paper_family_lifecycle import (future_position_contract,
+        from rc6_paper_family_lifecycle import (future_position_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
             contract = future_position_contract(position)
@@ -3192,6 +3316,7 @@ class PaperBroker:
         exit_cost = self._future_cost(exit_price, qty, contract)
         event_id = (
             f"{position['lifecycle_id']}:CLOSE:{q.book_at or q.observed_at}:{reason}")
+        clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
         try:
             if reason in {"EOD_PAPER", "EXPIRY", "OVERNIGHT_CARRY_EXIT"}:
                 mark_id = f"{position['lifecycle_id']}:PAPER_CUT:{q.book_at}"
@@ -3204,9 +3329,10 @@ class PaperBroker:
                                        else "PPI_BOOK_PAPER_EOD_VARIATION"),
                             "broker_settlement": "NO_VERIFICADO", "reason": reason},
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
-                    cash_guard=lambda c: self._cash(at, contract.currency, connection=c, for_execution=True),
+                    _broker_clock=clock,
+                    cash_guard=lambda c: self._cash(clock.at, contract.currency, connection=c, for_execution=True),
                     commit_evidence=self._future_quote_callback(
-                        q, position["lifecycle_id"], mark_id, "MARK", at))
+                        q, position["lifecycle_id"], mark_id, "MARK", clock))
                 try:
                     self.family_paper.mark_future(contract, occurred_at=at,
                                                   **settlement_mark_args)
@@ -3221,16 +3347,16 @@ class PaperBroker:
             result = self.family_paper.close_future(
                 contract, lifecycle_id=position["lifecycle_id"], event_id=event_id,
                 exit_price=exit_price, exit_cost=exit_cost,
-                book_at=q.book_at or q.observed_at, occurred_at=at,
+                book_at=q.book_at or q.observed_at, occurred_at=clock.at, _broker_clock=clock,
                 reason=reason, expiry=(reason == "EXPIRY"),
                 max_mark_age_seconds=self.quote_max_age_seconds,
                 _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
                 commit_evidence=self._future_quote_callback(
-                    q, position["lifecycle_id"], event_id, "CLOSE", at))
+                    q, position["lifecycle_id"], event_id, "CLOSE", clock))
         except ValueError:
             return False
         if self.daily_risk:
-            self.daily_risk.evaluate(at, quotes={q.symbol: q})
+            self.daily_risk.evaluate(clock.at, quotes={q.symbol: q})
         self.store.event(
             "PAPER_FUTURE_CLOSE",
             f"{q.symbol} @ {exit_price}; reason={reason}; pnl={result.get('realized_pnl')}; real_routes=[]",
@@ -3242,7 +3368,7 @@ class PaperBroker:
         key=position["lifecycle_id"]
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
-            actual=c.execute("SELECT status FROM paper_future_positions WHERE lifecycle_id=?",(key,)).fetchone()
+            actual=c.execute("SELECT status,closed_at FROM paper_future_positions WHERE lifecycle_id=?",(key,)).fetchone()
             previous=c.execute("SELECT state,cause,due_at,supervised_at,attempts FROM paper_future_exit_intents WHERE lifecycle_id=?",(key,)).fetchone()
             if not actual:
                 return "WATCH_POSITION_MISSING"
@@ -3251,6 +3377,10 @@ class PaperBroker:
             cause=(previous["cause"] if previous else None) or cause
             due=(previous["due_at"] if previous else None) or (at if cause else None)
             if actual[0]=="CLOSED":
+                # Preserve the first due instant. Completion cannot predate the
+                # financial release when the close waited for another writer.
+                if actual[1] and utc_microseconds(actual[1]) > utc_microseconds(at):
+                    at = actual[1]
                 state="CLOSED"
                 reason="Canonical futures close event committed"
             elif cause and state.startswith("WATCH_"):
@@ -3281,7 +3411,7 @@ class PaperBroker:
 
     def _on_future_quote(self, q: Quote, *, allow_new_openings=True,
                          opening_block_reason="", evaluate_when_blocked=False):
-        from rc6_paper_family_lifecycle import _FUTURE_LOCKED_BROKER_COMMIT
+        from rc6_paper_family_lifecycle import _FUTURE_LOCKED_BROKER_COMMIT, _FutureBrokerClock
         at = self.execution_time(q)
         position = self.family_paper.active_future(q.symbol)
         if position:
@@ -3322,6 +3452,7 @@ class PaperBroker:
                 self._future_exit_state(position,at,"WATCH_INVALID_BOOK",str(exc),cause=time_cause or None)
                 return
             mark_id = f"{position['lifecycle_id']}:MARK:{q.book_at or q.observed_at}"
+            clock = _FutureBrokerClock(at, lambda: self.execution_time(q))
             try:
                 mark_args = dict(
                     lifecycle_id=position["lifecycle_id"],
@@ -3330,8 +3461,9 @@ class PaperBroker:
                     detail={"source": q.metadata_source if q.a3_book_evidence is not None else "PPI_BOOK"},
                     max_mark_age_seconds=self.quote_max_age_seconds,
                     _runtime_broker_authority=_FUTURE_LOCKED_BROKER_COMMIT,
+                    _broker_clock=clock,
                     commit_evidence=self._future_quote_callback(
-                        q, position["lifecycle_id"], mark_id, "MARK", at))
+                        q, position["lifecycle_id"], mark_id, "MARK", clock))
                 try:
                     self.family_paper.mark_future(q.contract, occurred_at=at, **mark_args)
                 except ValueError as mark_error:
@@ -3343,6 +3475,8 @@ class PaperBroker:
                     # Quote freshness at the *current* clock was checked above.
                     self.family_paper.mark_future(q.contract, occurred_at=None, **mark_args)
                 position = self.family_paper.active_future(q.symbol) or position
+                at = clock.at
+                time_cause = time_cause or self._future_time_exit_cause(position, q.contract, at)
             except ValueError:
                 self._future_exit_state(position,at,"WATCH_INVALID_MARK","Canonical mark rejected",cause=time_cause or None)
                 return
@@ -3530,6 +3664,8 @@ class PaperBroker:
                                         "Futures supervision requires durable contract")
 
     def _open(self, q: Quote, score: Decimal, features: dict):
+        if type(features) is dict:
+            features.pop("specialized_verification", None)
         gate_error = self._preopen_admission_error(q)
         if gate_error:
             return False, gate_error, None
@@ -4305,7 +4441,19 @@ class PaperBroker:
 
     def _mark_equity_locked(self, quotes, as_of, c):
         measured_at = as_of or now_iso()
-        opened, closed = self._positions_at(aware_datetime(measured_at), c)
+        at = aware_datetime(measured_at)
+        # BEGIN IMMEDIATE excludes other writers. Reject any local write during
+        # projection before using the same partition or publishing the marks.
+        changes = c.total_changes
+
+        def require_same_cut():
+            if not c.in_transaction or c.total_changes != changes:
+                raise ValueError("PAPER_EQUITY_LEDGER_CHANGED")
+
+        opened, closed = self._positions_at(at, c)
+        require_same_cut()
+        by_currency = self._cash_and_pending_from_positions(c, at, sorted(CASH_CURRENCIES), opened, closed)
+        require_same_cut()
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in sorted(CASH_CURRENCIES):
@@ -4387,14 +4535,15 @@ class PaperBroker:
             exposure += futures["collateral"] + funds["committed"] + funds["exposure"] + funds["redeeming"]
             if futures["stale"] or futures["carry"] or funds["stale"]:
                 stale += 1
-            cash = self._cash(as_of=measured_at, currency=currency, connection=c)
-            receivable = pending_proceeds(self.store, measured_at, currency, connection=c)
+            require_same_cut()
+            cash, receivable = by_currency[currency]
             equity = (cash + exposure + receivable + caucion["principal"]
                       + caucion["accrued"] + futures["unrealized"])
             results[currency] = {"cash": cash, "exposure": exposure, "pending_proceeds": receivable,
                                  "caucion_principal": caucion["principal"], "caucion_accrued": caucion["accrued"],
                                  "unrealized_pnl": unrealized, "realized_pnl": realized, "equity": equity}
             quality[currency] = ("STALE_MARKS" if stale else "CURRENT", stale)
+        require_same_cut()
         c.executemany("INSERT OR REPLACE INTO paper_position_marks VALUES(?,?,?,?)",new_marks)
         for currency, values in results.items():
             c.execute("INSERT OR REPLACE INTO paper_valuation_quality VALUES(?,?,?,?)",

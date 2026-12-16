@@ -13,8 +13,9 @@ import json
 import re
 
 from be_paper_engine import Quote
-from bs_instrument_contracts import aware_datetime, decimal_value
+from bs_instrument_contracts import FAMILIES, aware_datetime, decimal_value
 from iol_rest_readonly_rc6 import IOLRestError
+from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_conflict
 from rc6_multisource_discovery import canonical_family
 from rc6_iol_trade_stream import TRADE_EVIDENCE, TRADE_HOLDS, TRADE_STATUS, matched_trade
 
@@ -88,6 +89,34 @@ def _check_local_etf_lot(response, endpoint, *, required):
         raise IOLRestError(f"IOL_LOCAL_ETF_{endpoint}_LOT_UNVERIFIED")
 
 
+def _check_local_etf_quantity(trading, invalid, term):
+    """Keep the first binding constraint and its reported number, without inferring a unit."""
+    def reject(field, condition, value=None):
+        error = IOLRestError(ETF_QUANTITY_ERROR)
+        error.scanner_evidence = {"term": term, "quantity_field": field,
+                                  "quantity_condition": condition, "quantity_value": value}
+        raise error from None
+
+    if not isinstance(trading, dict) or not isinstance(invalid, dict) or "trading_info" in invalid:
+        reject("trading_info", "INVALID_TYPE")
+    for field in ("lot_size", "minimum_quantity", "minimum_investment"):
+        if field in invalid:
+            cause = invalid[field]
+            reject(field, cause if cause in ("NEGATIVE", "NON_FINITE", "INVALID_TYPE") else "INVALID_VALUE")
+        if field not in trading:
+            continue
+        raw = trading[field]
+        try:
+            value = decimal_value(raw, "MERV native quantity", positive=True)
+            issue = etf_quantity_conflict(field, value)
+        except (TypeError, ValueError, ArithmeticError):
+            reject(field, "INVALID_VALUE")
+        if issue:
+            if type(raw) not in (int, float):
+                reject(field, "INVALID_TYPE")
+            reject(field, issue, raw)
+
+
 def validate_asset_identity(asset, identity):
     symbol, family, market, currency, _ = identity
     if (not isinstance(asset, dict)
@@ -99,9 +128,14 @@ def validate_asset_identity(asset, identity):
     labels = [asset[k] for k in ("type", "asset_type", "provider_asset_type") if k in asset]
     if not labels or any(not isinstance(v, str) or canonical_family(v) != family for v in labels):
         error = IOLRestError("IOL_ASSET_FAMILY_UNVERIFIED")
-        native = str(next((v for v in labels if canonical_family(v) != family), "") or "").strip().upper()
+        mismatch = next((v for v in labels if not isinstance(v, str) or canonical_family(v) != family), None)
+        native = mismatch.strip().upper() if isinstance(mismatch, str) else ""
+        # A direct capture can bypass REST normalization. A short string
+        # alone does not establish that a label is safe to publish.
+        recognized = (re.fullmatch(r"[A-ZÁÉÍÓÚÑ0-9./ -]{1,40}", native)
+                      and canonical_family(native) in FAMILIES | {"INDICES"})
         error.scanner_evidence = {"mapping": "canonical_family.v1",
-            "source_family": native if re.fullmatch(r"[A-ZÁÉÍÓÚÑ0-9./ -]{1,40}", native) else "UNVERIFIED"}
+                                  "source_family": native if recognized else "UNVERIFIED"}
         raise error
     from rc6_etf_native_paper_model import exact_variant
     if exact_variant(identity):
@@ -123,22 +157,7 @@ def validate_asset_identity(asset, identity):
                                       "unit_state": "MISSING" if asset.get("units_per_lot") is None else
                                       "CONFLICT_OR_INVALID"}
             raise error from None
-        try:
-            if not isinstance(trading, dict):
-                raise ValueError("trading terms")
-            for field in ("lot_size", "minimum_quantity"):
-                if field in trading:
-                    raw = trading[field]
-                    value = decimal_value(raw, "MERV native quantity", positive=True)
-                    if type(raw) is bool or (field == "lot_size" and 1 % value != 0) or (
-                            field == "minimum_quantity" and value > 1):
-                        raise ValueError("quantity conflict")
-            if "minimum_investment" in trading:
-                # The unit-only contract does not represent a cash minimum.
-                # Do not discard a published constraint or call it zero.
-                raise ValueError("published amount minimum not modeled")
-        except (ValueError, TypeError, ArithmeticError):
-            raise IOLRestError("IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED") from None
+        _check_local_etf_quantity(trading, asset.get("provider_trading_info_invalid", {}), identity[4])
 
 
 def iol_trade_stream_key(identity):

@@ -99,20 +99,25 @@ def freshness_qualified_metrics(observer_connection, path: Path | None = None, f
         for item in targets
     }
     db=(path or history_db_path()).resolve()
+    # A preopen cut is known even when the currency join blocks the OHLC
+    # read. No observation has produced a zero at that point.
+    unmeasured = None if expected_session_date is not None else 0
     base={
         "available":False,
         "target_total":len(partial_keys),
-        "fresh_ge30":0,
-        "fresh_ge90":0,
-        "fresh_ge180":0,
-        "fresh_total":0,
+        "fresh_ge30":unmeasured,
+        "fresh_ge90":unmeasured,
+        "fresh_ge180":unmeasured,
+        "fresh_total":unmeasured,
         "stale_ge90":[],
-        "stale_ge90_count":0,
+        "stale_ge90_count":unmeasured,
         "depth_counts":{},
         "freshness_counts":{},
         "readiness_implication":"NONE",
         "execution_price_implication":"NONE",
     }
+    if expected_session_date is not None:
+        base["expected_session_date"] = expected_session_date.isoformat()
     if not db.exists() or not db.is_file():
         return dict(base,reason="HISTORY_DB_UNAVAILABLE")
     tables={r[0] for r in observer_connection.execute(

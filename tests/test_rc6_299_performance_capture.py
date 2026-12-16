@@ -2,6 +2,7 @@
 import sqlite3
 import unittest
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -63,11 +64,18 @@ class TestCaptureContinuity(unittest.TestCase):
         with closing(sqlite3.connect(self.source)) as source, source:
             for n in range(128):
                 source.execute(f"CREATE TABLE synthetic_{n}(sample TEXT)")
-        with patch.object(capture.time, "monotonic", side_effect=[0.0, 0.0] + [1.0] * 100):
+        class SlowPragma(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql == "PRAGMA journal_mode":
+                    clock.return_value = 1.0
+                return super().execute(sql, *args)
+
+        with patch.object(capture.time, "monotonic", return_value=0.) as clock, \
+             patch.object(capture.sqlite3, "connect", partial(sqlite3.connect, factory=SlowPragma)):
             with self.assertRaises(sqlite3.OperationalError) as failure:
                 self.reader.read_batch()
         _kind, stage, code, reason = capture._capture_failure(self.reader, failure.exception)
-        self.assertTrue(stage.startswith("SOURCE_"))
+        self.assertEqual(stage, "SOURCE_OPEN")
         self.assertEqual((code, reason), (sqlite3.SQLITE_INTERRUPT, "SOURCE_DEADLINE"))
         self.assertEqual(self.reader.read_batch()["rows"], 1)
         self.assertEqual(self.reader.read_batch()["rows"], 0)
