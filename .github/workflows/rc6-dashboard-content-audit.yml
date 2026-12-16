@@ -1,4 +1,4 @@
-name: RC6 · Resolve scanner windows and rejected native clocks READ_ONLY
+name: RC6 · Reconcile open positions, pending fund credits and operational events READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -69,6 +69,16 @@ jobs:
         run: python3 -B ops/rc6_dashboard_content_audit/ventas_guard_20261216.py
       - name: Recheck reserve assumptions and earlier timestamps on the runner
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/trayectorias_guard_20261216.py
+      - name: Compare accumulated counts and scope, check rejected clock boundaries before reading
+        run: |
+          set -Eeuo pipefail
+          dir=ops/rc6_dashboard_content_audit
+          cd "$dir"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          python3 -B -c 'from vinculos_20261216 import test_native_clock; test_native_clock()'
+          before="$(sha256sum acumulado_20261216_1500.csv)"
+          python3 -B acumulado_20261216.py 15
+          test "$before" = "$(sha256sum acumulado_20261216_1500.csv)"
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}

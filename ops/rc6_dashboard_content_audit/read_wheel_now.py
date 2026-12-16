@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),149790,156,"e1acc90e374f4f75ea980034e829ff3a899c732bebfd2dc4e356067f72681b2a")
+        prior=prefix(prev.get("prior",[]),149838,164,"69cf6898614acbc73d4dfaa930d8d87de6be40e27b8a55619942e4be4f99b615")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:b4d4a9bf0a4ca880dd7748e28c24e55604d509fef88a9a4384906e3307372a16",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:752bafb8f06d80af7655df096173f704fa6b42f2887330633e7b8bc2f82013b7",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -1109,39 +1109,51 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         result["coverage"]=Counter(r["stage"] for r in result["rows"])
         assert len(json.dumps(result,allow_nan=False))<1490000 and db.total_changes==0
         return result
-    def service_proof():
-        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
-        def small(m,names):
-            return {k:m[k] for k in names.split() if type(m.get(k)) in (int,float,bool) and abs(m[k])<10000000}
-        rows=[]
-        for base in [20919,21035,21050,21177,21299,21301,21414]:
-            for ident in range(base-1,base+2):
-                p=db.execute("""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=262144 THEN detail END
-                              FROM universe_cycle_metrics WHERE id=?""",(ident,)).fetchone()
-                assert p and datetime.fromisoformat(p[1])<=now and datetime.fromisoformat(p[0]).astimezone(TZ).date()==local.date()
-                raw=p[2]
-                data=json.loads(raw[raw.index("{"):])
-                scan=data["paper_family_scan"]
-                assert (scan["source_sha"],scan["source_tree"])==tuple(sys.argv[1:3])
-                plan=data.get("active_plan") or {}
-                w=plan.get("iol_adaptive_batch") or {}
-                board=data.get("iol_wire_budget") or {}
-                perf=data.get("iol_scan_timings_ms") or {}
-                stages=perf.get("stages") or {}
-                assert len(w.get("recent_service",[]))<128
-                samples=[{k:small(v[k],"p95 total n") for k in ("entry_work_ms","position_work_ms") if k in v}
-                         for v in w.get("recent_service",[])]
-                rows.append(dict(anchor=base,id=ident,begin=stamp(p[0]),end=stamp(p[1]),digest=hashlib.sha256(raw.encode()).hexdigest(),
-                    cause=code(scan.get("hold_reason")),complete=scan.get("complete") is True,
-                    plan=small(plan,"cadence_seconds"),catalog=small(plan.get("iol_catalog_timings_ms") or {},"wall cpu"),
-                    batch=small(w,"funded_per_batch window_slots fresh_candidates protected_positions candidate_demand rolling_slots requested_reads service_ms_per_key setup_ms dispatch_limit position_ms_per_key local_tail_ms"),
-                    wire=small(board,"available_scanner available_non_exit capacity_per_minute cooldown_seconds"),
-                    timings=small(perf,"ws_priority_read readiness dispatch_setup"),
-                    sample=samples,stage={k:small(stages[k],"n p95 total") for k in ("dispatched_key_ms","entry_work_ms","position_work_ms") if k in stages}))
-        assert len(rows)==21 and db.total_changes==0 and len(json.dumps(rows,allow_nan=False))<=135000
-        return dict(rows=rows,entry_authority=False)
-    deadline=time.monotonic()+3
-    observe("service_proof",service_proof)
+    def venue_review():
+        assert db.execute("PRAGMA query_only").fetchone()[0]==1
+        from rc6_family_readiness import CANONICAL_PAPER_FAMILIES,EXPLORATORY_FAMILIES,family_role
+        buckets=defaultdict(Counter);reasons=defaultdict(Counter)
+        invalid=Counter();book=Counter();status=Counter()
+        def collect(sym,key,action,result,cause):
+            parts=key.split(":",6)
+            if len(parts)<6 or parts[1]!=sym:
+                invalid[action]+=1
+                return
+            if parts[0]=="SCALPING":parts[3],parts[5]=parts[5],parts[3]
+            unit=parts[4]
+            if unit not in ("ARS","USD","USD_MEP","USD_CCL"):
+                invalid[action]+=1
+                return
+            lane=".".join([safe(parts[2]),safe(parts[5]),unit])
+            buckets[lane][action]+=1
+            if result=="OPENED_SIMULATED":buckets[lane]["FILLED"]+=1
+            if cause and result!="OPENED_SIMULATED":reasons[lane][action+"."+(safe(cause)or"UNKNOWN")]+=1
+        span=("2026-12-16T03:00:00+00:00","2026-12-17T03:00:00+00:00")
+        h=db.execute("""SELECT symbol,decision_key,reason FROM paper_decisions INDEXED BY idx_decision_hold_session
+            WHERE source='PRODUCTION_PAPER' AND action='HOLD'
+            AND julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?) LIMIT 20001""",span).fetchall()
+        assert len(h)<=20000
+        for sym,key,cause in h:collect(sym,key,"HOLD",None,cause)
+        purchases=db.execute("""SELECT d.symbol,d.decision_key,g.final_result,g.reason FROM paper_decisions d INDEXED BY idx_paper_retrospective_intents
+             LEFT JOIN trade_gate_evaluations g ON g.decision_key=d.decision_key AND g.symbol=d.symbol
+             WHERE d.source='PRODUCTION_PAPER' AND d.action IN ('BUY','SELL') AND (d.action||'')='BUY'
+             AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?) LIMIT 5001""",span).fetchall()
+        assert len(purchases)<=5000
+        for sym,key,result,cause in purchases:collect(sym,key,"BUY",result,cause or "MISSING_GATE")
+        assert sum(s["HOLD"]+s["BUY"] for s in buckets.values())+sum(invalid.values())==len(h)+len(purchases)
+        for fam,mkt,ccy,n in db.execute("""SELECT instrument_type,market,currency,COUNT(*) FROM financial_instrument_catalog
+                    WHERE currency IN ('USD','USD_CCL','USD_MEP') GROUP BY instrument_type,market,currency LIMIT 129"""):
+            book[".".join((safe(fam) or "UNKNOWN",safe(mkt) or "UNKNOWN",safe(ccy)))]+=n
+        assert len(book)<129
+        for ccy,initial in db.execute("SELECT currency,initial_capital FROM paper_risk_capital LIMIT 10"):
+            if ccy in ("ARS","USD","USD_CCL","USD_MEP"):status[ccy]=str(Decimal(initial))
+        assert len(buckets)<96
+        return dict(day="2026-12-16",buys=len(purchases),holds=len(h),malformed=invalid,initial=status,
+             by_lane={k:dict(actions=counts,top=reasons[k].most_common(5)) for k,counts in buckets.items()},
+             catalog_rows_by_market_only=book,canonical=sorted(CANONICAL_PAPER_FAMILIES),
+             shadow={k:family_role(k)[0] for k in EXPLORATORY_FAMILIES},entry_authority=False)
+    deadline=time.monotonic()+4
+    observe("venue_review",venue_review)
 
     def merv_mentions(doc):
         rows=[]
@@ -1311,7 +1323,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<149790 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149838 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
@@ -2037,7 +2049,7 @@ def main():
     if "capacity_history" not in report:missing.append("capacity_history")
     if "fi_proof" not in report:missing.append("fi")
     elif report["fi_proof"].get("truncated"):missing.append("fi_capacity")
-    if "service_proof" not in report:missing.append("service_proof")
+    if "venue_review" not in report:missing.append("venue")
     if "exit_history" not in report:missing.append("exit_decisions")
     elif report["exit_history"].get("truncated"):missing.append("exit_history_capacity")
     if "exit_latency" not in report:missing.append("latency")

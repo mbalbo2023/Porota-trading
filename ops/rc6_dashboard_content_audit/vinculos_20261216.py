@@ -1,6 +1,7 @@
 """Off-host, same-day #304 receipt chain for debt. Never fill a missing book or change an order."""
 from collections import Counter
 from decimal import Decimal as D
+from datetime import timedelta
 from pathlib import Path
 from zipfile import ZipFile
 import hashlib
@@ -26,12 +27,52 @@ def signature(g):
     return [g["id"], g["at"], g["key"], g["proof"], g["gate"], g["reason"]]
 
 
+def terminal_mark(x, f):
+    """Stale is a final lack of evidence only when both native clocks prove it."""
+    m = x["mark"]
+    review = DT(x["review"])
+    if review > DT(f["asof"]):
+        return False
+    if m["status"] in ("SHADOW_MARK", "NO_RECENT_RECEIPT"):
+        return True
+    if m["status"] != "STALE_OR_UNVERIFIED_CLOCK" or m.get("error") != "BOOK_STALE":
+        return False
+    if (m.get("consumer") not in {"SCANNER", "EXIT_READER"}
+            or not re.fullmatch("[a-f0-9]{64}", m.get("digest") or "")
+            or "net_at_bid" in m or "price" in m or "fee_out" in m):
+        return False
+    try:
+        book, received, start = DT(m["book"]), DT(m["received"]), DT(x["t"])
+        limit = timedelta(seconds=120)
+        return (f["age"] == 120 and start < book <= received <= review
+                and review == start + timedelta(minutes=30)
+                and review-received <= limit < review-book)
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def test_native_clock():
+    row = dict(t="2026-12-16T17:27:32.001455+00:00", review="2026-12-16T17:57:32.001455+00:00",
+               mark=dict(status="STALE_OR_UNVERIFIED_CLOCK", error="BOOK_STALE",
+                         consumer="SCANNER", digest="1"*64, book="2026-12-16T17:55:29.485328+00:00",
+                         received="2026-12-16T17:55:32.608024+00:00"))
+    cap = dict(asof=row["review"], age=120)
+    assert terminal_mark(row, cap)
+    assert not terminal_mark(row, dict(cap, asof=row["t"]))
+    assert not terminal_mark(row, dict(cap, age=123))
+    for key, val in [("book", "2026-12-16T17:55:32.001455+00:00"), ("book", "naive"),
+                     ("received", "2026-12-16T17:55:32.001454+00:00"),
+                     ("received", "2026-12-16T17:57:32.001456+00:00"),
+                     ("consumer", "WS"), ("error", "BOOK_TIME_FUTURE"),
+                     ("price", 1), ("net_at_bid", 0), ("digest", "")]:
+        assert not terminal_mark(dict(row, mark={**row["mark"], key: val}), cap)
+
+
 def same_rejection(saved, bound):
     g, x, _, _, f = saved
     assert bound["binding_only"] is True and signature(g) == signature(bound)
     assert bound["gate"] == "BLOCKED" and x["gate"] == "BLOCKED" and not x.get("actual")
-    assert x["mark"]["status"] in ("SHADOW_MARK", "NO_RECENT_RECEIPT")
-    assert DT(x["review"]) <= DT(f["asof"])
+    assert terminal_mark(x, f)
 
 
 def check_mutations(saved, bound):
@@ -128,6 +169,7 @@ def analyze(records, seq, spots):
 def main(runtime, *pairs):
     assert __debug__ and pairs and len(pairs) % 2 == 0
     verify_source()
+    test_native_clock()
     with ZipFile(runtime) as z:
         run = json.loads(z.read("runtime.json"))
     cuts = []
@@ -141,8 +183,7 @@ def main(runtime, *pairs):
     records, spots = join(cuts)
     analyze(records, cuts[-1][0], spots)
     accepted = [signature(g) for g, x, _, _, f in records.values() if x["gate"] == "BLOCKED"
-                and x["mark"]["status"] in ("SHADOW_MARK", "NO_RECENT_RECEIPT")
-                and DT(x["review"]) <= DT(f["asof"])]
+                and terminal_mark(x, f)]
     ids = {x[0] for x in accepted}
     limit = min((i for i, (_, x, *_) in records.items() if x["gate"] == "BLOCKED" and i not in ids),
                 default=max(records) + 1)
