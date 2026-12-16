@@ -1,4 +1,4 @@
-name: RC6 · Verify deployed allocation, immutable FCI ledger and P7 marks 302 READ_ONLY
+name: RC6 · Measure idle capture recovery and catalog coverage after 302 READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

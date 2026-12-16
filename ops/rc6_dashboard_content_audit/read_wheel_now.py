@@ -1107,6 +1107,25 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return dict(through=cut.isoformat(),recent=vals,current_limit=rep["safe_limit"],status=safe(rep["status"]),causes=[safe(v)for v in rep["reason_codes"]])
     observe("latest",latest)
     db.rollback()
+    def read_catalog_once():
+        from rc6_iol_eod_catalog import _Reader,_read_inventory,READ_SECONDS,WALL_SECONDS
+        start=time.monotonic()
+        reader=_Reader(path)
+        reasons=Counter()
+        identities=Counter()
+        result=dict(read_limit_s=READ_SECONDS,wall_limit_s=WALL_SECONDS)
+        try:
+            scan,refs=_read_inventory(reader,datetime.now(timezone.utc),False,reasons,identities)
+            result.update(scan=len(scan),references=len(refs))
+            reader.check()
+            result["result"]="COMPLETED"
+        except sqlite3.OperationalError as error:
+            result["result"]="INCOMPLETE"
+            result["reason"]=safe(str(error)) if str(error) in ("EOD_INVENTORY_WALL_LIMIT","EOD_INVENTORY_READ_LIMIT") else safe(getattr(error,"sqlite_errorname",None))
+        result["wall_ms"]=round((time.monotonic()-start)*1000,1)
+        result["read_ms"]=round((READ_SECONDS-reader.remaining)*1000,1)
+        return result
+    observe("read_catalog_once",read_catalog_once)
     deadline=time.monotonic()+.5
     assert state()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(page=int(sys.argv[3]),observed_at_utc=now.isoformat(),real_orders_sent=0,query_only=True,report=report),
