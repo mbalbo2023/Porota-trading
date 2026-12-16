@@ -4383,11 +4383,48 @@ def _deferred_scanner_metric(stage, values, exc):
     return False
 
 
+def _deferred_heartbeat(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is not int or code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return False
+    print(json.dumps({"event": "SCANNER_HEARTBEAT_DEFERRED", "sqlite_errorcode": code,
+                      "observed_at": now_iso(), "persisted": False}),
+          file=sys.stderr, flush=True)
+    return True
+
+
+@contextmanager
+def _scanner_cycle_writer(store, heartbeat, *, receipt=None):
+    # Only an unsuccessful acquisition may be deferred. Never swallow an
+    # exception from a savepoint, counter guard, commit, or rollback.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        try:
+            writer = stack.enter_context(store._state_transaction(**heartbeat))
+        except sqlite3.OperationalError as exc:
+            if not _deferred_heartbeat(exc):
+                raise
+            if receipt is not None:
+                _deferred_scanner_metric("UNIVERSE", receipt, exc)
+            writer = None
+        yield writer
+
+
+def _resume_scanner_heartbeat(store):
+    # Record a new degraded state before any next scan. The missed cycle
+    # remains missing, and neither its business effects nor health are replayed.
+    pulse = dict(process_state="DEGRADED", heartbeat_at=now_iso(), real_orders_sent=0,
+                 detail="SQLite disponible. Ciclo anterior sin comprobante.")
+    with _scanner_cycle_writer(store, pulse) as c:
+        return c is not None
+
+
 def _write_scanner_metrics(store, stage, values, *, heartbeat=None):
     """Persist optional telemetry without making contention fatal to scanning.
 
-    Trading writes never use this path. A deferred metric remains missing and
-    produces an explicit, redacted diagnostic; it never becomes a success.
+    Trading writes never use this path. Return True for a saved metric, False
+    for deferred optional metrics and None for a missed mandatory heartbeat.
+    Only the latter suspends the scan loop pending a fresh guarded pulse.
     """
     statements = {
         "SYMBOL": """INSERT INTO symbol_cycle_metrics
@@ -4414,7 +4451,9 @@ def _write_scanner_metrics(store, stage, values, *, heartbeat=None):
         # for the guarded heartbeat, then use it for the finished receipt. No
         # new wait, network I/O, health transition or business retry here.
         deferred = None
-        with store._state_transaction(**heartbeat) as c:
+        with _scanner_cycle_writer(store, heartbeat, receipt=values) as c:
+            if c is None:
+                return None
             budget = c.execute("PRAGMA busy_timeout").fetchone()[0]
             c.execute("PRAGMA busy_timeout=0")
             c.execute("SAVEPOINT scanner_receipt")
@@ -4560,8 +4599,14 @@ def run():
     admission_notice_day = None
     activity_reader, activity_after, new_trades = None, None, ()
     startup_watchdog_armed = True
+    heartbeat_missing = False
     try:
         while not STOP:
+            if heartbeat_missing:
+                if not _resume_scanner_heartbeat(store):
+                    time.sleep(2)
+                    continue
+                heartbeat_missing = False
             if startup_watchdog_armed:
                 faulthandler.cancel_dump_traceback_later()
                 startup_watchdog_armed = False
@@ -5190,7 +5235,7 @@ def run():
                 cycle_detail = "Sesión pendiente de renovación. " + cycle_detail
             elif cycle_session_invalid:
                 cycle_detail = "Login fallo: sesión del gateway pendiente o desconectada. " + cycle_detail
-            _write_scanner_metrics(store, "UNIVERSE",
+            recorded_cycle = _write_scanner_metrics(store, "UNIVERSE",
                   (cycle_started, cycle_finished, eligible_total, len(symbols), cycle_ok,
                    cycle_failures, duration, cursor_before, cursor_after, recommended,
                    f"Límite={scanner_limit}; foco+rotación; factibilidad={json.dumps(feasibility,sort_keys=True)}"),
@@ -5202,6 +5247,15 @@ def run():
                             "http_blocked": metrics["http_blocked"]} if metrics and not iol else {}),
                         real_orders_sent=0,
                         detail=cycle_detail))
+            if recorded_cycle is None:
+                heartbeat_missing = True
+                activity_reader, activity_after, new_trades = None, None, ()
+                if cycle_session_invalid and reader is not None:
+                    reader.close()
+                    reader = None
+                    next_login_at = time.time() + (GATEWAY_LOCAL_ATTACH_RETRY_SECONDS if iol else 60)
+                time.sleep(2)
+                continue
             market_detail = f"{active_plan['catalog_status']} sin consultas de cotización en el ciclo."
             if fresh_observation:
                 market_detail = "Par Current/Book nativo fresco en observación."
