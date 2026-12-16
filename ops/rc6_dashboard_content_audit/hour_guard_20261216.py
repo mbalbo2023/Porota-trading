@@ -28,18 +28,18 @@ def check():
     """)
     source,tree='b'*40,'c'*40
     identity=["TEST","ACCIONES","BYMA","ARS","A-24HS"]
-    db.execute("INSERT INTO universe_cycle_metrics VALUES (21194,'2026-12-16T15:59:50.767037+00:00','2026-12-16T15:59:50.767037+00:00',NULL)")
-    db.execute("INSERT INTO intraday_scalping_iol_cycles(rowid,attempted_at,completed_at) VALUES (4810,'2026-12-16T15:59:42.917984+00:00','2026-12-16T15:59:42.917984+00:00')")
-    for i,(hh,t,tag) in enumerate([("15:59:59","FULL_SELECTION",source),("16:00:00","FULL_SELECTION",source),
-                                  ("16:59:58","REST_CONFIRMATION",source),("16:59:59","FULL_SELECTION","a"*40),
-                                  ("17:00:00","REST_CONFIRMATION",source)]):
+    db.execute("INSERT INTO universe_cycle_metrics VALUES (21313,'2026-12-16T16:59:23.320494+00:00','2026-12-16T16:59:23.320494+00:00',NULL)")
+    db.execute("INSERT INTO intraday_scalping_iol_cycles(rowid,attempted_at,completed_at) VALUES (4930,'2026-12-16T16:59:41.004705+00:00','2026-12-16T16:59:41.004705+00:00')")
+    for i,(hh,t,tag) in enumerate([("16:59:59","FULL_SELECTION",source),("17:00:00","FULL_SELECTION",source),
+                                  ("17:59:58","REST_CONFIRMATION",source),("17:59:59","FULL_SELECTION","a"*40),
+                                  ("18:00:00","REST_CONFIRMATION",source)]):
         at="2026-12-16T"+hh+"+00:00"
         ref=dict(source_sha=tag,source_tree=tree)
         it=dict(identity=identity,request=["TEST","ACCIONES","A-24HS"],read_started=True,first_veto="VETO",fresh_pair=False)
         item=dict(identity=[*identity[:-1],"INMEDIATA"],result="EVALUATED")
         scanner={"paper_family_scan":dict(ref,complete=True,outcomes=[it])}
         scalper=dict(ref,incomplete=False,cycle_trigger=t,variant_results=[item])
-        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(21195+i,at,at,'log '+json.dumps(scanner)))
+        db.execute("INSERT INTO universe_cycle_metrics VALUES(?,?,?,?)",(21314+i,at,at,'log '+json.dumps(scanner)))
         db.execute("INSERT INTO intraday_scalping_iol_cycles VALUES(?,?,?)",(at,at,json.dumps(scalper)))
         db.execute("INSERT INTO scalping_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (i,at,*item["identity"],"HOLD","0.34",7,"LIMIT"))
@@ -49,7 +49,7 @@ def check():
     db.backup(read)
     read.execute("PRAGMA query_only=ON")
     read.execute("BEGIN")
-    now=datetime.fromisoformat("2026-12-16T17:01:00Z")
+    now=datetime.fromisoformat("2026-12-16T18:01:00Z")
     hour=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).hour
     line,=[s for s in root.read_text().splitlines() if "<=started.astimezone(" in s]
     assert line.startswith(f'assert "2026-12-16T{hour:02}:00"<=') and line.endswith(f'<"2026-12-16T{hour+1:02}:00"')
@@ -68,8 +68,8 @@ def check():
     assert [z[2] for z in out['turns']]==[0,0,1,1]
     assert {out['patterns'][z[3]][1] for z in out['turns'][2:]}=={"REST_CONFIRMATION","FULL_SELECTION"}
     assert read.total_changes==0
-    assert out["anchor"]==[21194,4810] and out["minimum_id"]==[20994,4610]
-    for table,column,minimum in (("universe_cycle_metrics","id",20994),("intraday_scalping_iol_cycles","rowid",4610)):
+    assert out["anchor"]==[21313,4930] and out["minimum_id"]==[21113,4730]
+    for table,column,minimum in (("universe_cycle_metrics","id",21113),("intraday_scalping_iol_cycles","rowid",4730)):
         plan=read.execute("EXPLAIN QUERY PLAN SELECT * FROM "+table+" WHERE "+column+">=?",(minimum,)).fetchone()[3]
         assert "SEARCH" in plan and "PRIMARY KEY" in plan
     print("PASS native clock boundaries, separate terms, REST confirmations and earlier build")
