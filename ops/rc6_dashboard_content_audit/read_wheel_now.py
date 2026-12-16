@@ -930,7 +930,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         from rc6_postclose_source_contract import postclose_eod_receipt
         assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
         parent=artifact_root(path)
-        fields="phase state reason schema_version mode status real_orders_sent decision_count read_only paper_safety_status postclose_report_status postclose_report_reason projection_status projection_reason source_error_code learning_production_state session session_date required_native_series verified_native_series coverage_state source source_sha source_detail_sha256 source_cohort_sha256 decisions_total inspected decisions auxiliary revision reconciliation_error"
+        fields="phase state reason schema_version mode status real_orders_sent decision_count read_only paper_safety_status postclose_report_status postclose_report_reason projection_status projection_reason source_error_code learning_production_state session session_date required_native_series verified_native_series coverage_state source source_sha source_detail_sha256 source_cohort_sha256 required_native_sha256 decisions_total inspected decisions auxiliary revision reconciliation_error"
         def meta(x):
             if type(x)!=dict:return {}
             r=whitelist({k:v for k,v in x.items() if type(v) in (str,int,bool)},fields)
@@ -967,6 +967,92 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
         return result
     deadline=time.monotonic()+8
     observe("post_sources",post_sources)
+    def recovery_check():
+        from hashlib import sha256
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import sqlite3
+        import stat
+        import tempfile
+
+        from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
+        from rc6_postclose_source_contract import ART, verified_current_source
+        from rc6_postclose_review import verified_snapshot_paper_safety
+        from rc6_scheduler_snapshot import instant
+        from scripts.rc6_source_cycle_dispatch import phase_status, postclose_window
+
+
+        def require(ok):
+            if not ok:
+                raise ValueError("CAMPAIGN_RECOVERY_UNVERIFIED")
+
+
+        def inputs(db):
+            import rc6_snapshot as snapshot
+            import rc6_decision_evidence_report as decisions
+            import rc6_postclose_review as review
+            return {"snapshot": snapshot.OUTPUT, "review": review.OUTPUT, "decision": decisions.output_path(),
+                    "alternatives": artifact_root(db) / "reports" / decisions.COUNTERFACTUAL_NAME}
+
+
+        def read_files(files, db):
+            result = {}
+            for name, path in files.items():
+                path = checked_path(path)
+                require(path.resolve().is_relative_to(db.parent.resolve()))
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+                    before = os.fstat(handle.fileno())
+                    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= 32*1024**2)
+                    raw = handle.read(before.st_size + 1)
+                    after = path.lstat()
+                    require(len(raw) == before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+                            and os.path.samestat(before, after))
+                    result[name] = raw
+            return result
+
+
+        def fingerprint(files):
+            return sha256(json.dumps({k: sha256(v).hexdigest() for k, v in files.items()},
+                                     separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+        def validate(files, now, dataset, *, release=None, failed=None):
+            """Bind the original joint digest, the actual cut and the distinct replay."""
+            docs = {k: json.loads(v) for k, v in files.items()}
+            require(all(type(x) is dict for x in docs.values()))
+            snap, review, decision, alt = (docs[k] for k in ("snapshot","review","decision","alternatives"))
+            clocks = [instant(x.get("generated_at")) for x in (snap, review, decision)]
+            day = now.astimezone(ART).date()
+            start, end = postclose_window(day)
+            require(all(clocks) and start <= clocks[0] <= clocks[2] <= now
+                    and clocks[0].replace(microsecond=0) <= clocks[1] <= clocks[2]
+                    and review.get("source_snapshot_generated_at") == snap.get("generated_at")
+                    and now >= end and phase_status(start, "postclose_snapshot")[0])
+            require(snap.get("phase") == "postclose" and verified_snapshot_paper_safety(snap)
+                    and snap.get("status") == review.get("status") == "VERIFIED"
+                    and review.get("real_orders_authorized") is False and review.get("read_only") is True and decision.get("read_only") is True
+                    and decision.get("real_orders_authorized") is False and alt.get("real_orders_authorized") is False
+                    and decision.get("generated_at") == alt.get("generated_at")
+                    and decision.get("postclose_eod_source") == alt.get("postclose_eod_source")
+                    and decision.get("postclose_report_status") == alt.get("postclose_report_status")
+                    and decision.get("postclose_paper_safety_findings", []) == [])
+            native = snap.get("postclose_eod_source")
+            require(isinstance(native, dict) and native.get("source") == "IOL_REST"
+                    and native.get("paper_dataset_id") == dataset and native == review.get("postclose_eod_source")
+                    and verified_current_source(native, clocks[0]))
+            if failed is not None:
+                require(fingerprint(files) == failed and clocks[2] < end
+                        and decision.get("learning_production_state") == "BLOCKED"
+                        and decision.get("scalping") == {"state":"BLOCKED","reason":"SCALPING_RETROSPECTIVE_TIME_BUDGET"})
+            return clocks[2].isoformat()
+        raw=read_files(inputs(path),path)
+        archived=validate(raw,now,identity_from_connection(db)["dataset_id"],failed="87dc45a1a13bb9fcbffb6fa55223d800ffa2e122e415ad541da9589581232779")
+        assert db.in_transaction and db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        return dict(state="ARCHIVABLE",at=archived,hash=fingerprint(raw),files=len(raw))
+    deadline=time.monotonic()+8
+    observe("recovery_check",recovery_check)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 18<=local.hour<19
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -1341,6 +1427,7 @@ def main():
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
     summary("GATE",report["gate_ten"])
+    summary("RECOVERY",report.get("recovery_check"))
     summary("EOD_GATES",report.get("classify_eod"))
     summary("POST_SOURCES",report.get("post_sources"))
     summary("PROJECTION",report.get("postclose_evidence"))
