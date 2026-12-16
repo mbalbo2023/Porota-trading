@@ -1,4 +1,4 @@
-name: RC6 · Cross-check native debt and equity clocks against the 64 prior denials READ_ONLY
+name: RC6 · Verify all proposal hashes and separate PAPER ledger and mark timings READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -61,6 +61,8 @@ jobs:
         run: python3 -B ops/rc6_dashboard_content_audit/prior_guard_20261216.py
       - name: Replay the recorded equity admission with stale and altered controls off host
         run: PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/spot_guard_20261216.py
+      - name: Verify equity books with a nullable FI-only receipt
+        run: python3 -B ops/rc6_dashboard_content_audit/exit_view_guard_20261216.py
       - name: Read a single PAPER snapshot with event counts and the active release
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
