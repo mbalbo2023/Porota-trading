@@ -514,84 +514,116 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             timing=dict(re.findall(r"\b(round_seconds|critical_cadence_seconds|open_positions|verified_books|budget_round)=([A-Z0-9_.]+)",detail)),
             active=db.execute("""SELECT count(*) from paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN')""").fetchone()[0])
     observe("exit_check",exit_check)
-    def history_detail():
+    def actual_ten():
+        # Read the same trusted bytes as the runtime. Preserve only coordinates and codes.
+        gate=admission.RUNTIME_V2_RECEIPT
+        report={}
+        def trusted(file):
+            snap,raw=admission._read_gate(file,root_owned=True)
+            report.update(phase=safe(snap.get("phase")),status=safe(snap.get("status")),
+                date=safe(snap.get("trade_day_ar")),source_match=snap.get("candidate_sha")==sys.argv[1],
+                provider=safe(snap.get("market_provider")),reason=safe(snap.get("reason")),
+                issued=stamp(snap.get("issued_at_ar")))
+            return snap,raw
+        try:
+            verdict,h,point=admission._iol_t10_state(gate,trusted,now=local,candidate=sys.argv[1])
+            report.update(classification=safe(verdict),sha256=h,issued=point.isoformat() if point else None)
+        except (ValueError,KeyError,OSError,TypeError) as exc:
+            report.update(classification="UNVERIFIED",proof_error=safe(str(exc)))
+        report.update(in_window=bool(admission._iol_live_session(local)),admission_allowed=check.allowed,
+                    admission_reason=safe(check.reason),authority=safe(check.source))
+        return report
+    observe("gate_ten",actual_ten)
+    def contract_history():
         from contextlib import closing
-        from rc6_validation_projection import snapshot_path,IDENTITY
-        from dd_history_metrics_hf6 import target_universe,history_db_path
+        from rc6_iol_reference_inventory import family_catalog_assessments
+        from dd_history_metrics_hf6 import history_db_path
         from ek_history_freshness_metrics_rc5 import _freshness
-        from rc6_preopen_freshness_audit import previous_expected_byma_session,DEFAULT_DB
         from datetime import date
-        root=snapshot_path().parent
-        pre=read_object(root/"preopen_freshness_rc6.json",max_bytes=4*1024**2)
-        data=pre.get("metrics") or {}
-        today=previous_expected_byma_session(local.date())
-        assert today.isoformat()=="2026-12-15"
-        why=str(data.get("reason") or "UNKNOWN")
-        history=history_db_path()
-        facts=dict(pulse=safe(pre.get("state")),reason=why if re.fullmatch("[A-Z][a-zA-Z0-9_:]{2,90}",why) else "UNKNOWN",
-            when=stamp(pre.get("generated_at")),matched={k:marker[k]==pre.get(k) for k in IDENTITY},
-            path_match=Path(DEFAULT_DB).resolve()==path.resolve(),present=history.is_file(),
-            targeted=data.get("target_total"),unresolved=data.get("unresolved_target_total"),dates=pre.get("expected_session_date"),
-            raw_target=0,scope=["ACCIONES","CEDEARS"],rows=[],ambiguous=[],freshness={},family={},entry_authority=False)
-        def key(row):return tuple(str(k or "").upper() for k in row)
-        targets=target_universe(db,families=facts["scope"])
-        partial={key([r["symbol"],r["family"],r["market"],r["settlement"]]) for r in targets}
-        assert len(partial)<5000 and db.execute('PRAGMA query_only').fetchone()[0]==1
-        money=defaultdict(set)
-        for sym,f,m,c,t in db.execute("""SELECT ticker,instrument_type,market,currency,settlement FROM financial_instrument_catalog
-            WHERE UPPER(instrument_type) IN ('ACCIONES','CEDEARS') LIMIT 12001"""):
-            k=key((sym,f,m,t))
-            if k in partial:money[k].add(str(c or "").upper())
-        details=db.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,can_simulate,checked_at FROM candidate_identity_v2
-            WHERE instrument_type IN ('ACCIONES','CEDEARS') ORDER BY ticker LIMIT 12001""").fetchall()
-        assert len(details)<12001
-        exact={key(z[:5]):(safe(z[5]),bool(z[6]),stamp(z[7])) for z in details}
-        facts.update(raw_target=len(targets),legacy=len(partial),full=len(exact),
-                     native=Counter(f"{safe(k[1])}/{z[0]}" for k,z in exact.items()),
-                     available_exact=sum(z[:2]==("AVAILABLE",True) for z in exact.values()))
-        clocks=[z[2] for z in exact.values() if z[2]]
-        facts.update(oldest=min(clocks) if clocks else None,latest=max(clocks) if clocks else None)
-        work=[]
-        for sym,f,m,t in sorted(partial):
-            cc=sorted(money[sym,f,m,t])
-            if len(cc)!=1 or cc[0] in {"","UNKNOWN"}:
-                facts["ambiguous"].append([safe(x) for x in (sym,f,m,t)]+[[safe(y) for y in cc]])
-                continue
-            work.append((sym,f,m,cc[0],t))
-        facts["confirmed_keys"]=len(work)
-        if not history.is_file():return facts
-        with closing(sqlite3.connect(history.as_uri()+"?mode=ro",uri=True,timeout=.2)) as hist:
+        expected=date.fromisoformat("2026-12-15")
+        groups=family_catalog_assessments(path,now)
+        result=dict(contract_summary={safe(k):{j:(v[j] if type(v[j])==int else stamp(v[j])) for j in
+                    ("checked","contract_verified","corroborated","source_as_of","assessment_at") if j in v}
+            for k,v in groups.items()},entry_authority=False,history=[],shapes=[],candidates={},catalog=[],scoped=None)
+        pairs=db.execute("""SELECT i.ticker,i.instrument_type,i.market,i.currency,i.settlement,i.status,i.can_simulate,
+                    i.checked_at,f.status,f.capability,f.settlement_source,f.last_seen_at
+             FROM candidate_identity_v2 i LEFT JOIN financial_instrument_catalog f USING(ticker,instrument_type,market,currency,settlement)
+             WHERE i.instrument_type IN ('ACCIONES','CEDEARS') ORDER BY CASE WHEN i.ticker IN ('AAL','TXAR','A3','GGAL','YPFD','AAPL','NVDA','MSFT','ALUA') THEN 0 ELSE 1 END,
+                   i.ticker,i.instrument_type,i.market,i.currency,i.settlement LIMIT 6001""").fetchall()
+        assert len(pairs)<=6000 and db.execute("PRAGMA query_only").fetchone()[0]==1
+        result['scoped']=len(pairs)
+        keys=set();families=Counter()
+        for row in pairs:
+            key=tuple(row[:5]);assert key not in keys;keys.add(key)
+            families["/".join([safe(key[1]),safe(row[5]),str(int(row[6])),safe(row[8]) or "NO_CATALOG"])]+=1
+            result["catalog"].append([*[safe(t) for t in key],safe(row[5]),bool(row[6]),stamp(row[7]),safe(row[8]),safe(row[9]),safe(row[10]),stamp(row[11])])
+        result["candidates"]=families
+        hp=history_db_path()
+        with closing(sqlite3.connect(hp.as_uri()+"?mode=ro",uri=True,timeout=.2)) as hist:
             hist.execute("PRAGMA query_only=ON")
             assert hist.execute("PRAGMA query_only").fetchone()==(1,)
-            hist.set_progress_handler(lambda:int(time.monotonic()>deadline),5000)
+            hist.set_progress_handler(lambda:int(time.monotonic()>deadline),4000)
             hist.execute("BEGIN")
-            tables=[x[0] for x in hist.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_canonical_v2','history_close_canonical_v1')")]
-            facts.update(tables=[t.upper() for t in tables],db_bytes=history.stat().st_size)
-            cols={z[1] for z in hist.execute('PRAGMA table_info(history_canonical_v2)')}
-            facts["schema"]=set("symbol instrument_type market currency settlement date price_basis adjustment_basis open high low close".split())<=cols
-            if not facts["schema"]:return facts
-            sql="""SELECT COUNT(*),MIN(date),MAX(date) FROM history_canonical_v2 WHERE
-                symbol=? AND instrument_type=? AND market=? AND currency=? AND settlement=? AND date<=?
-                AND price_basis='RAW' AND adjustment_basis='RAW_NO_ADJUSTMENT' AND open IS NOT NULL AND high IS NOT NULL
-                AND low IS NOT NULL AND close IS NOT NULL"""
-            ok=any("SEARCH" in r[3] for r in hist.execute("EXPLAIN QUERY PLAN "+sql,("",)*6))
-            facts["indexed"]=ok
-            if not ok:return facts
-            reasons=Counter();fam=Counter();n=0
-            for k in work:
-                if time.monotonic()+.35>=deadline:break
-                check=exact.get(k)
-                total,first,latest=hist.execute(sql,(*k,today.isoformat())).fetchone()
-                state,gap=_freshness(date.fromisoformat(latest[:10]) if latest else None,today,k[1],market=k[2],settlement=k[4])
-                reasons[safe(state)]+=1
-                fam[safe(k[1])+"/"+safe(state)]+=1
-                facts["rows"].append([*[safe(x) for x in k],total,safe(first),safe(latest),safe(state),safe(gap),check])
-                n+=1
-            facts.update(examined=n,truncated=n<len(work),freshness=reasons,family=fam)
-            assert hist.total_changes==0
-        return facts
+            sql="""SELECT date,source,price_basis,adjustment_basis,open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+                FROM history_canonical_v2 WHERE symbol=? AND instrument_type=? AND market=? AND currency=? AND settlement=?
+                AND date<=? ORDER BY date DESC LIMIT 1"""
+            close="""SELECT date,source,quality FROM history_close_canonical_v1 WHERE symbol=? AND instrument_type=? AND market=? AND currency=?
+                AND settlement=? AND date<=? ORDER BY date DESC LIMIT 1"""
+            raw="""SELECT date FROM history_canonical_v2 WHERE symbol=? AND instrument_type=? AND market=? AND currency=? AND settlement=?
+                AND date<=? AND price_basis='RAW' AND adjustment_basis='RAW_NO_ADJUSTMENT' AND open IS NOT NULL AND high IS NOT NULL
+                AND low IS NOT NULL AND close IS NOT NULL ORDER BY date DESC LIMIT 1"""
+            shape="""SELECT market,currency,settlement,price_basis,adjustment_basis,source,COUNT(*),MAX(date)
+               FROM history_canonical_v2 WHERE symbol=? AND instrument_type=? AND date<=?
+               GROUP BY market,currency,settlement,price_basis,adjustment_basis,source LIMIT 40"""
+            for q in (sql,close,raw,shape):
+                assert any("SEARCH" in r[3] for r in hist.execute("EXPLAIN QUERY PLAN "+q,("",)*q.count("?")))
+            shapes=set();counter=Counter()
+            for n,item in enumerate(pairs):
+                if time.monotonic()+.4>deadline:break
+                key=tuple(item[:5]);args=(*key,expected.isoformat())
+                if key[:2] not in shapes and len(shapes)<22:
+                    shapes.add(key[:2])
+                    result["shapes"].append([[safe(x) for x in key[:2]],[[safe(x) if type(x)!=int else x for x in r] for r in hist.execute(shape,(*key[:2],expected.isoformat()))]])
+                if key[3] in ("","UNKNOWN"):
+                    counter["UNRESOLVED_CURRENCY"]+=1;result["history"].append([n,None,None,None,"UNRESOLVED_CURRENCY"]);continue
+                last=hist.execute(sql,args).fetchone()
+                bare=hist.execute(close,args).fetchone()
+                full=hist.execute(raw,args).fetchone()
+                label,gap=_freshness(date.fromisoformat(str(full[0])[:10]) if full else None,expected,key[1],market=key[2],settlement=key[4])
+                if full:kind="RAW_"+safe(label)
+                elif last:kind="OTHER_V2"
+                elif bare:kind="CLOSE_ONLY"
+                else:kind="NO_EXACT_SERIES"
+                counter[kind]+=1
+                result["history"].append([n,([safe(t) for t in last[:4]]+[bool(last[-1])]) if last else None,
+                              [safe(t) for t in bare] if bare else None,safe(full[0]) if full else None,kind])
+            result["categories"]=counter
+            result["truncated"]=len(result["history"])!=len(pairs)
+            assert hist.total_changes==0 and len(json.dumps(result))<2000000
+        return result
     deadline=time.monotonic()+5
-    observe("history_detail",history_detail)
+    observe("contract_history",contract_history)
+    def market_lane():
+        from bu_instrument_catalog import iol_spot_catalog
+        from rc6_iol_eod_catalog import _Reader
+        catalog=iol_spot_catalog(_Reader(path),now=now,include_contracts=True)
+        assert len(catalog)<20000
+        codes=Counter();families=Counter();scope=0;rows=[]
+        for line in db.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,can_simulate,
+                         CASE WHEN length(detail)<=1024 THEN detail END FROM candidate_identity_v2
+                         WHERE instrument_type IN ('ACCIONES','CEDEARS') ORDER BY ticker,instrument_type,market,currency,settlement LIMIT 6001"""):
+            key=tuple(line[:5])
+            reasons=[safe(x) for x in (line[7] or "NO_DETAIL").split(";") if x]
+            assert len(reasons)<=32
+            for r in reasons:codes[(safe(key[1]) or "OTHER")+"/"+r]+=1
+            families[safe(key[1])+"/"+safe(line[5])+"/"+("IN" if key in catalog else "OUT")]+=1
+            scope+=int(key in catalog)
+            rows.append([[safe(x) for x in key],int(key in catalog),reasons])
+        assert len(rows)<=6000
+        return dict(clock=now.isoformat(),included=scope,scopes=Counter(safe(key[1]) for key in catalog),
+             families=families,codes=codes,rows=rows,entry_authority=False)
+    deadline=time.monotonic()+6
+    observe("market_lane",market_lane)
     def rollover():
         assert local.date().isoformat()=="2026-12-16" and 10<=local.hour<11
         assert db.execute("PRAGMA query_only").fetchone()[0]==1
@@ -932,11 +964,13 @@ def main():
     summary("PREFIX",{k:nav.get(k) for k in ("runtime_receipt_match","prior_liabilities","prior_events","selected")})
     for row in nav.get("records",[]):
         summary("NAV",row)
-    if "history_detail" not in report:missing.append("history_detail")
-    h=report.get("history_detail") or {}
-    summary("HISTORY",{**{k:v for k,v in h.items() if k not in ("rows","ambiguous")},"excluded":len(h.get("ambiguous",[]))})
+    if "contract_history" not in report:missing.append("contract_history")
+    summary("CONTRACTS",{k:v for k,v in report.get("contract_history",{}).items() if k not in ("history","catalog","shapes")})
+    if "market_lane" not in report:missing.append("market_lane")
+    summary("LANES",{k:v for k,v in report.get("market_lane",{}).items() if k not in ("rows","codes")})
     sched=receipt["schedule"]
     summary("T10",sched.get("scheduled"))
+    summary("GATE",report["gate_ten"])
     summary("PREOPEN",dict(records=[x for x in sched.get("journal",{}).get("receipts",[])
          if x.get("unit")=="porota-preopen-rc6.service" and x.get("at","")>="2026-12-16T03:00"]))
     summary("TIMERS",{k:{a:v for a,v in u.items() if a in {"LastTriggerUSec","NextElapseUSecRealtime","ActiveState","Result","ExecMainStatus","ExecMainExitTimestamp"}} for k,u in sched.get("units",{}).items()})

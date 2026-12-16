@@ -1,4 +1,4 @@
-name: RC6 · Trace unavailable 1010 metrics to historical store and exact catalog scope READ_ONLY
+name: RC6 · Bind T-10 to its trusted receipt and distinguish the IOL review lane from history READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
