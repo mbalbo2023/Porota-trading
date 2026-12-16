@@ -773,11 +773,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),150343,207,"753b0c3231476a60368da0169a2fad6d255754b3529e5ce3b8a5686f9a3883a3")
+        prior=prefix(prev.get("prior",[]),150558,216,"6c75e0ff0bb5d76f5c8f0e74bd319e9ffff764a7a578612136045cbea3551851")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:6f92ebe0d19b00beb376923e7008bc3d1e0ecf9a22bab980ebe95b8935e652c0",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:834d6dbcf3cbe87a71a2d24adb257c0062aaa5a2e31184c3898a4319768d4b1e",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -1221,6 +1221,16 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             out["terms"].append(dict(days=days,checked=stamp(a.get("checked_at")),status=tag(a.get("status")),
                 gate=tag(a.get("book_reason")),read=tag(a.get("read_reason")),resolution=tag(a.get("first_level_resolution")),
                 bid=a.get("bid") is True,ask=a.get("ask") is True))
+            from rc6_iol_market_gateway import _valid_repo_comparison
+            cmp=a.get("first_level_comparison")
+            if cmp is not None:
+                assert _valid_repo_comparison(cmp)
+                fields={side:[v for v in cmp[side+"_diff"] if v!="NUMERIC_TYPE"] for side in ("bid","ask")}
+                if a.get("book_reason")=="REPO_FIRST_LEVEL_BID_CONFLICT":assert fields["bid"]
+                if a.get("book_reason")=="REPO_FIRST_LEVEL_ASK_CONFLICT":assert fields["ask"]
+                out["terms"][-1]["compared"]=dict(rows=cmp["rows"],bids=cmp["bid_count"],asks=cmp["ask_count"],
+                    bid=cmp["bid_diff"],ask=cmp["ask_diff"],sha256=cmp["parsed_rows_sha256"])
+
         verified=sweep.fee_authorized_offers(offers)
         for r in rates:
             days=r["term_days"]
@@ -1414,7 +1424,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<150343 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<150558 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
