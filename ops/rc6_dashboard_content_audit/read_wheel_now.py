@@ -770,11 +770,11 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
                      if x["id"]<limit and x["key"][1] in ("BONOS","LETRAS","OBLIGACIONES") and x["gate"]=="BLOCKED" and (x.get("eq") or x.get("binding_only") is True)])
             assert len(old)==total and hashlib.sha256(json.dumps(old,separators=(",",":")).encode()).hexdigest()==digest
             return {item[0] for item in old}
-        prior=prefix(prev.get("prior",[]),149419,123,"7be3feadd2d9be55a309b57b0e9b7a93cc2a947882a71bd6ef8f3eb8103dbded")
+        prior=prefix(prev.get("prior",[]),149452,124,"6d6f36b129be7bbde2cb135880951887dd56bd76d83a28308723c20694665ab4")
         assert len(prior)==len(prior&{v[0] for v in cases})
         cases=[row for row in cases if row[0] not in prior]
         result=dict(mode="SHADOW",entry_authority=False,real_orders_sent=0,changes=0,asof=now.isoformat(),
-            previous_sha256="sha256:4074526fa6cb01627caec43ea41a8ee6917763d7b6768ebbcd726160695f5512",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
+            previous_sha256="sha256:52bd0eca147d424ac365ced7492a9557e3548e90c2610ea9f8297ad29d297807",all_fi=len(prior)+len(cases),previous_blocked=len(prior),
             soft=num(soft),trade=num(trade),share=num(share),cap=cap,cap_source=safe(kind),policy=PROPOSAL_POLICY,age=age,
             initial=num(initial),slip_bps=2,depth_pct=10,after=cursor,coverage={},
             verification="LOCAL_RECEIPTS_AND_PROPOSAL_ONLY",mark_anchor="PAPER_DECIDED_AT_PLUS_30M",buy_scan=len(raw),fi_seen=len(cases),rows=[],
@@ -1254,7 +1254,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.25) as db:
             try:
                 # Rebind the immutable blocked prefix separately. Its original JSON was
                 # already decoded at the digest-pinned prior cut. No decision state is synthesized.
-                if (ident<149419 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
+                if (ident<149452 and intent.get("gate")=="BLOCKED" and intent["key"][2] in ("BONOS","LETRAS","OBLIGACIONES")):
                     prior=db.execute("""SELECT g.symbol,g.evaluated_at,g.final_result,g.reason,e.payload_sha256
                         FROM paper_decisions p JOIN trade_gate_evaluations g USING(decision_key)
                         JOIN decision_evidence_snapshots e USING(decision_key)
@@ -1835,9 +1835,34 @@ def on_host():
         hosts[role]=dict(allocation_verified=(role in {"observer","dashboard"}),started=state.get("StartedAt"),oom=state.get("OOMKilled"),
             restarts=container.get("RestartCount"),memory=config.get("Memory"),
             nano_cpus=config.get("NanoCpus"),cpu_quota=config.get("CpuQuota"))
+    def host_load():
+        from datetime import datetime,timezone
+        stamp=datetime.now(timezone.utc).isoformat()
+        rates={}
+        for scope in ("cpu","memory","io"):
+            try:
+                rows=Path("/proc/pressure",scope).read_text().splitlines()
+            except OSError:
+                continue
+            for row in rows:
+                fields=row.split()
+                if not fields or fields[0] not in ("some","full"):
+                    continue
+                values={}
+                for item in fields[1:]:
+                    k,_,v=item.partition("=")
+                    if k=="total" and v.isdigit():values[k]=int(v)
+                    if k in ("avg10","avg60","avg300") and re.fullmatch("[0-9]+[.][0-9]+",v):
+                        values[k]=float(v)
+                rates[scope+"."+fields[0]]=values
+        try:
+            vm={k:int(v)for k,v in re.findall(r"^(pswpin|pswpout|pgmajfault)\s+(\d+)$",Path("/proc/vmstat").read_text(),re.M)}
+        except OSError:
+            vm={}
+        return dict(at=stamp,vm=vm,pressure=rates)
     mem={k:int(v)*1024 for k,v in re.findall(r"^(MemAvailable|MemTotal|SwapTotal|SwapFree):\s+(\d+) kB$",
                                            Path("/proc/meminfo").read_text(),re.M)}
-    payload={"chunks":[],"resources":dict(cpus=os.cpu_count(),load=os.getloadavg(),memory=mem,
+    payload={"chunks":[],"resources":dict(cpus=os.cpu_count(),load=os.getloadavg(),memory=mem,begin=host_load(),
             store_available=shutil.disk_usage(user.store).free,data_available=shutil.disk_usage(ROOT/"data").free,
             roles=hosts)}
     from scripts.porota_rootless_host import paper_exit_handoff, Hold
@@ -1930,6 +1955,7 @@ def on_host():
         for line in lines if "PERFORMANCE_CAPTURE_UNVERIFIED" in line))
     payload["logs"]["capture_stamps"]=[dict(utc=match[1]+"Z",stage=match[2],reason=match[3]) for line in lines
         if (match:=re.search(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d).*?PERFORMANCE_CAPTURE_UNVERIFIED:.*?stage=([A-Z0-9_]{1,80}).*?reason=([A-Z_]{1,74})",line))][-24:]
+    payload["resources"]["end"]=host_load()
     payload["postflight"]=dict(observed_at=payload["chunks"][-1]["observed_at_utc"],source_sha=SOURCE,orders=0)
     if database_snapshot(ROOT / DB_RELATIVE) != current["database"]:raise ValueError("DATABASE_CHANGED_IDENTITY")
     started=time.monotonic()

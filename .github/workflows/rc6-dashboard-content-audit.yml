@@ -1,4 +1,4 @@
-name: RC6 · Compare health episodes and traffic with surrounding PAPER cycles READ_ONLY
+name: RC6 · Verify aggregate CPU, memory and storage pressure with actual PAPER exits READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
