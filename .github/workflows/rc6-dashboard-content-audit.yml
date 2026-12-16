@@ -1,4 +1,4 @@
-name: RC6 · Read repo comparison at snapshot start and verify the bounded exit tail READ_ONLY
+name: RC6 · Reconcile exposure after repo cash cutoff and spot EOD decisions READ_ONLY
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
