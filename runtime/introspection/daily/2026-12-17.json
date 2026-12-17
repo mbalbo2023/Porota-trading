@@ -485,6 +485,492 @@
           "state": "RUNNING"
         }
       }
+    },
+    {
+      "anomalies": [],
+      "caucion_readiness": {
+        "complete_offers": 0,
+        "declared": 1,
+        "missing_offer_requirements": [],
+        "missing_policy_requirements": [],
+        "observed_contracts": 10,
+        "offer_checked_at": "2026-12-17T11:35:06.463163-03:00",
+        "placed_today": 0,
+        "queries": 0,
+        "state": "NO_CURRENT_VALID_OFFER"
+      },
+      "changes": [
+        "trading.open: 0 -> 4",
+        "trading.closed_today: 0 -> 6",
+        "trading.net_pnl_today: 0 -> -95.42244",
+        "ingestion.rows: 15624 -> 242636"
+      ],
+      "coherence": {
+        "closed_without_sell": 0,
+        "open_over_max_hold": 0,
+        "open_without_buy": 0,
+        "open_without_exit_intent": 0,
+        "orphan_fills": 0
+      },
+      "currency_funnel": [
+        {
+          "currency": "ARS",
+          "last_observed_at": "2026-12-17T14:35:06.239474+00:00",
+          "observed_symbols": 172
+        }
+      ],
+      "economics": {
+        "blocked_1h": 48,
+        "evaluated_1h": 56,
+        "opened_1h": 8
+      },
+      "family_readiness": [
+        {
+          "capabilities": [
+            {
+              "capability": "READY_PAPER_SPOT",
+              "count": 173
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "ACCIONES",
+          "observed_count": 123,
+          "queries": 4,
+          "ready_paper_count": 123,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "ACCIONES-USA",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "CONTRACT_EVIDENCE_REVIEW_REQUIRED",
+              "count": 4
+            },
+            {
+              "capability": "NEEDS_NOMINAL_UNITS",
+              "count": 31
+            },
+            {
+              "capability": "READY_PAPER_SPOT",
+              "count": 2483
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "BONOS",
+          "observed_count": 1319,
+          "queries": 4,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "NEEDS_CAUCION_TERMS",
+              "count": 10
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "DECLARED_NO_QUERY",
+          "excluded_by_default": false,
+          "instrument_type": "CAUCIONES",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "READY_PAPER_SPOT",
+              "count": 1372
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "CEDEARS",
+          "observed_count": 1512,
+          "queries": 4,
+          "ready_paper_count": 1194,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "ETF",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "EMPTY_FILTER_RESULTS",
+          "excluded_by_default": false,
+          "instrument_type": "ETFS",
+          "observed_count": 0,
+          "queries": 4,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "NEEDS_FUND_SETTLEMENT",
+              "count": 23
+            },
+            {
+              "capability": "READY_PAPER_FCI_SUBSCRIPTION",
+              "count": 1063
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "FCI",
+          "observed_count": 21,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "FCI-EXTERIOR",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "NEEDS_FUTURES_MARGIN_AND_CONTRACT",
+              "count": 142
+            },
+            {
+              "capability": "READY_PAPER_FUTURES",
+              "count": 2
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "DECLARED_NO_QUERY",
+          "excluded_by_default": false,
+          "instrument_type": "FUTUROS",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "INDICES",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "LEBAC",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "READY_PAPER_SPOT",
+              "count": 39
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "LETRAS",
+          "observed_count": 15,
+          "queries": 4,
+          "ready_paper_count": 1,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "DECLARED_NO_QUERY",
+          "excluded_by_default": false,
+          "instrument_type": "LICITACIONES",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "NOBAC",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "CONTRACT_EVIDENCE_REVIEW_REQUIRED",
+              "count": 15
+            },
+            {
+              "capability": "NEEDS_NOMINAL_UNITS",
+              "count": 87
+            },
+            {
+              "capability": "READY_PAPER_SPOT",
+              "count": 3675
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "OBSERVED_WITH_ERRORS",
+          "excluded_by_default": false,
+          "instrument_type": "OBLIGACIONES",
+          "observed_count": 1244,
+          "queries": 2,
+          "ready_paper_count": 18,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 0,
+          "discovery_status": "NOT_ENUMERATED",
+          "excluded_by_default": false,
+          "instrument_type": "ON",
+          "observed_count": 0,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        },
+        {
+          "capabilities": [
+            {
+              "capability": "CONTRACT_EVIDENCE_REVIEW_REQUIRED",
+              "count": 568
+            },
+            {
+              "capability": "NEEDS_OPTION_CONTRACT",
+              "count": 152
+            },
+            {
+              "capability": "READY_PAPER_OPTION_LONG",
+              "count": 786
+            }
+          ],
+          "checked_at": "2026-11-26T23:43:43.314615+00:00",
+          "declared": 1,
+          "discovery_status": "INSTRUMENTS_OBSERVED",
+          "excluded_by_default": false,
+          "instrument_type": "OPCIONES",
+          "observed_count": 1865,
+          "queries": 0,
+          "ready_paper_count": 0,
+          "ready_paper_count_scope": "CATALOG_CENSUS_AT_CHECKED_AT"
+        }
+      ],
+      "github_publication": {
+        "branch": "runtime-observability",
+        "day": "2026-12-17",
+        "detail": null,
+        "recorded_at": "2026-12-17T13:42:25.263484+00:00",
+        "retention_days": 90,
+        "status": "PUBLISHED"
+      },
+      "ingestion": {
+        "candle_versions": 268149,
+        "instruments": 1151,
+        "last_download": "2026-09-25T20:02:13.939573+00:00",
+        "last_market_date": "2026-09-25",
+        "latest_candle_known_at": "2026-12-17T14:35:01.791582+00:00",
+        "raw": 55805,
+        "rows": 242636
+      },
+      "learning_expectancy": [
+        {
+          "average_loss": "405.5042",
+          "average_win": "589.1514",
+          "binding": false,
+          "currency": "ARS",
+          "empirical_expectancy": "-296.0921",
+          "losses": 89,
+          "minimum_sample": 30,
+          "net_total": "-29609.2052",
+          "profit_factor": "0.1796",
+          "sample_state": "OBSERVATIONAL",
+          "samples": 100,
+          "win_rate_pct": "11.0000",
+          "wins": 11,
+          "zeros": 0
+        },
+        {
+          "average_loss": "0.6935",
+          "average_win": "0.0000",
+          "binding": false,
+          "currency": "USD_MEP",
+          "empirical_expectancy": "-0.6935",
+          "losses": 8,
+          "minimum_sample": 30,
+          "net_total": "-5.5479",
+          "profit_factor": "0.0000",
+          "sample_state": "INSUFFICIENT_SAMPLE",
+          "samples": 8,
+          "win_rate_pct": "0.0000",
+          "wins": 0,
+          "zeros": 0
+        }
+      ],
+      "market_regime_observation": {
+        "binding": false,
+        "falling": 44,
+        "method": "FIRST_LAST_TRADE_SAMPLE_BREADTH_NOT_AN_INDEX",
+        "minimum_symbols": 4,
+        "policy": "ALERT_ONLY",
+        "rising": 49,
+        "state": "MIXED_OR_POSITIVE",
+        "symbols": 172,
+        "unchanged": 79
+      },
+      "observer": {
+        "heartbeat_at": "2026-12-17T14:34:58.303495+00:00",
+        "http_allowed": 66,
+        "http_blocked": 0,
+        "last_market_data_at": "2026-12-17T14:34:53.174982+00:00",
+        "market_provider": "IOL_REST",
+        "mode": "PRODUCTION_PAPER",
+        "ppi_auth": "NOT_ATTEMPTED",
+        "process_state": "RUNNING",
+        "real_orders_sent": 0,
+        "session_state": "MARKET_OPEN"
+      },
+      "ppi_errors_1h": [],
+      "quick_check": "DELEGATED_TO_RC6_FULL_DB_INTEGRITY",
+      "scalping": {
+        "approved_1h": 0,
+        "evaluated_1h": 105,
+        "paper_positions_today": 0,
+        "rejected_1h": 105
+      },
+      "schema": "porota-introspection-public-v1",
+      "sector_concentration": {
+        "binding": false,
+        "groups": [],
+        "limit": null,
+        "mapped_positions": 0,
+        "maximum_observed_concentration": 0,
+        "policy": "OBSERVATION_ONLY",
+        "state": "MAP_UNAVAILABLE",
+        "unmapped_positions": 4
+      },
+      "storage": {
+        "database_bytes": 4919808000,
+        "filesystem_free": 20271796224,
+        "filesystem_total": 61285326848,
+        "filesystem_used": 40996753408,
+        "filesystem_used_pct": 66.89,
+        "wal_bytes": 12500112
+      },
+      "telegram": {
+        "DEAD": 1,
+        "SENT": 1266,
+        "SUPPRESSED_WEEKEND": 6
+      },
+      "timestamp": "2026-12-17T11:35:06-03:00",
+      "trading": {
+        "buys_1h": 8,
+        "closed_today": 6,
+        "decisions_1h": 752,
+        "net_pnl_today": -95.42244,
+        "open": 4,
+        "sells_1h": 0
+      },
+      "verdict": "WARN",
+      "version": "17.0.0-rc6",
+      "warnings": [
+        "no_usd_operations_today"
+      ],
+      "workers": {
+        "candles": {
+          "heartbeat_age_seconds": 1.516198,
+          "heartbeat_at": "2026-12-17T14:35:04.946965+00:00",
+          "state": "RUNNING"
+        },
+        "caucion_cash_sweep": {
+          "heartbeat_age_seconds": 25.548643,
+          "heartbeat_at": "2026-12-17T14:34:40.914520+00:00",
+          "state": "WAITING_WINDOW"
+        },
+        "exit_reader": {
+          "heartbeat_age_seconds": 0.567396,
+          "heartbeat_at": "2026-12-17T14:35:05.895767+00:00",
+          "state": "DEGRADED"
+        },
+        "scalping": {
+          "heartbeat_age_seconds": 61.083109,
+          "heartbeat_at": "2026-12-17T14:34:05.380054+00:00",
+          "state": "OBSERVING_IOL"
+        },
+        "supervisor": {
+          "heartbeat_age_seconds": 12.449093,
+          "heartbeat_at": "2026-12-17T14:34:54.014070+00:00",
+          "state": "RUNNING"
+        },
+        "telegram": {
+          "heartbeat_age_seconds": 0.474874,
+          "heartbeat_at": "2026-12-17T14:35:05.988289+00:00",
+          "state": "RUNNING"
+        }
+      }
     }
   ]
 }
