@@ -32,10 +32,10 @@ for role in ("observer","dashboard","shadow"):
     ctr=manager.check_role(state,role)
     assert ctr["State"]["Running"] and ctr["Image"]==expected["image_id"]
 result=manager.docker.command_result("container","exec",state["roles"]["dashboard"],"python","-B","-c",WITNESS,
-    expected["source_sha"],expected["source_tree"],timeout=15)
+    expected["source_sha"],expected["source_tree"],expected["generation_id"],timeout=15)
 assert not result.returncode and len(result.stdout)<=262144
 receipt=json.loads(result.stdout)
-assert receipt.get("real_orders_sent")==0 and receipt.get("state")==receipt.get("status")
+assert type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"]==0 and receipt.get("state")==receipt.get("status")
 if receipt["state"]=="OBSERVED":
     assert receipt["source_sha"]==expected["source_sha"] and receipt["source_tree"]==expected["source_tree"]
 with scheduler_lock(user):
@@ -44,11 +44,14 @@ with scheduler_lock(user):
 print(json.dumps(receipt,allow_nan=False))
 '''
 
-def shadow_cut(runtime):
+def shadow_cut(runtime,generation):
     from scripts.porota_actions_host import connection,ssh_run
     expected={k:runtime[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt","roles")}
     if any(re.fullmatch(r"[a-f0-9]{40}",expected[k]) is None for k in ("deployment_sha","source_sha","source_tree")):
         raise ValueError("SHADOW_WITNESS_RELEASE")
+    if not isinstance(generation,str) or re.fullmatch(r"[0-9a-f]{64}",generation) is None:
+        return {"status":"NO_VERIFICADO","state":"NO_VERIFICADO","reason":"UI_GENERATION_UNVERIFIED"}
+    expected["generation_id"]=generation
     witness=Path(__file__).with_name("semantic_shadow_witness.py").read_text()
     if len(witness.encode())>65536:
         raise ValueError("SHADOW_WITNESS_SOURCE_BOUND")
@@ -61,4 +64,8 @@ def shadow_cut(runtime):
     result=json.loads(received.stdout)
     if result.get("status")=="OBSERVED" and (result.get("source_sha"),result.get("source_tree"))!=(expected["source_sha"],expected["source_tree"]):
         raise ValueError("SHADOW_WITNESS_RELEASE")
+    if result.get("status")=="OBSERVED" and result.get("generation_id")!=generation:
+        raise ValueError("SHADOW_WITNESS_GENERATION")
+    result["requested_generation"]=generation
     return result
+

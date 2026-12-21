@@ -14,7 +14,7 @@ import re
 import time
 import traceback
 
-from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, family_scope, performance_scope_text, fi_detail_scope, dialog_fields, table_detail_expectations, detail_title_and_table_coverage, ledger_row_witness)
+from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, rendered_signal_generation, family_scope, performance_scope_text, fi_detail_scope, dialog_fields, table_detail_expectations, detail_title_and_table_coverage, ledger_row_witness)
 from semantic_sql import sql_cut
 from semantic_scope import classify
 from semantic_shadow_transport import shadow_cut
@@ -79,6 +79,8 @@ def metadata(item):
     return {"milestones":progress,"visible_status_counts":statuses}
 
 def routes_for(mode,release,ui):
+    if mode=="signals":
+        return [("/analitica/senales",release.CANONICAL_PATHS["/analitica/senales"],True)]
     if mode=="menus":
         routes=[(p,v,True) for p,v in release.CANONICAL_PATHS.items()]
         routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
@@ -118,7 +120,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_befor
                 raise ValueError("RELATED_TEXT_UNAVAILABLE")
             root=page.locator("#terminal-content")
             header=page.locator("#terminal-header")
-            shadow=shadow_cut(runtime) if mode=="menus" and path=="/analitica/senales" else None
+            shadow_by_generation={}
             for device,width,height in (("desktop",1440,900),("tablet",800,1100)):
                 page.set_viewport_size(dict(width=width,height=height))
                 if time.monotonic()>=deadline:
@@ -156,8 +158,14 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_befor
                     summary["performance_scope"]=performance_scope_text(evidence["surface"]["text"],dialog_fields(evidence),snapshot)
                 elif mode=="menus" and path in ("/trading","/universo","/universo/familias"):
                     summary["sql"]=family_scope(root,evidence,snapshot,path)
-                elif mode=="menus" and path=="/analitica/senales":
-                    summary["shadow_source"]=signals(evidence,rows,shadow)
+                elif mode in ("menus","signals") and path=="/analitica/senales":
+                    generation=rendered_signal_generation(evidence,rows)
+                    if generation not in shadow_by_generation:
+                        shadow_by_generation[generation]=shadow_cut(runtime,generation)
+                    summary["shadow_source"]=signals(evidence,rows,shadow_by_generation[generation])
+                    summary["shadow_source"]["rendered_generation"]=generation
+                    safe=shadow_by_generation[generation].get("real_orders_sent")
+                    summary["shadow_source"]["current_real_orders_verified"]=type(safe) is int and safe==0
                 elif mode=="menus" and path=="/trading/tesoreria":
                     summary["sql"]=fund_ledger(root,page,base,snapshot,deadline)
                 if path in ("/en-vivo/cierres","/en-vivo/posiciones","/analitica/salidas"):
@@ -192,7 +200,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--runtime",required=True,type=Path)
     parser.add_argument("--receipt",required=True,type=Path)
-    parser.add_argument("--mode",choices=("menus","families"),default="menus")
+    parser.add_argument("--mode",choices=("menus","families","signals"),default="menus")
     args=parser.parse_args()
     from scripts import rc6_dashboard_playwright_postdeploy as release
     import read_dashboard as ui  # exact existing helper of #328; no invocation of its stale main()
@@ -203,7 +211,7 @@ def main():
         expected=release.coordinates(runtime)
         release.validate_runtime_receipt(runtime,expected,0)
         output.update({k:runtime[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt")})
-        before=sql_cut(runtime)
+        before=sql_cut(runtime) if args.mode!="signals" else {"snapshot":None,"observed_at":None}
         output["sql_before"]=before["observed_at"]
         with release.dashboard_tunnel(expected,os.environ) as base, ui.sync_playwright() as api:
             deadline=time.monotonic()+release.PROXY_SECONDS-35
@@ -216,18 +224,31 @@ def main():
                 page.set_default_timeout(4500)
                 page.emulate_media(reduced_motion="reduce")
                 inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui,runtime,before["observed_at"])
-        after=sql_cut(runtime)
-        output["sql_after"]=after["observed_at"]
-        output["sql_values_stable"]=before["snapshot"]==after["snapshot"]
-        output["real_orders_sent"]=0
+        if args.mode=="signals":
+            output["sql_after"]=None
+            output["sql_values_stable"]=None
+            current_safety=all(row.get(device,{}).get("shadow_source",{}).get("current_real_orders_verified") is True
+                for row in output["surface"] for device in ("desktop","tablet"))
+            output["real_orders_sent"]=0 if current_safety and output["surface"] else None
+            output["provider_requests_generated"]=0
+        else:
+            after=sql_cut(runtime)
+            output["sql_after"]=after["observed_at"]
+            output["sql_values_stable"]=before["snapshot"]==after["snapshot"]
+            output["real_orders_sent"]=0
         output["sql_source_comparisons"]=sum("sql" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
         output["shadow_source_comparisons"]=sum("shadow_source" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
-        if (not errors and output["sql_values_stable"] and len(output["surface"])==output["expected"]
+        if (not errors and (args.mode=="signals" and output["real_orders_sent"]==0
+                            or args.mode!="signals" and output["sql_values_stable"])
+                and len(output["surface"])==output["expected"]
                 and all(row["verified"] for row in output["surface"])
-                and (args.mode!="menus" or (output["sql_source_comparisons"]==22 and output["shadow_source_comparisons"]==2))):
+                and (args.mode!="menus" or (output["sql_source_comparisons"]==22 and output["shadow_source_comparisons"]==2))
+                and (args.mode!="signals" or (output["sql_source_comparisons"]==0 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
         output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity (historical receipt plus independent current PAPER inventory/sector facts)/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
+        if args.mode=="signals":
+            output["scope_limit"]="One actual menu route /analitica/senales, desktop/tablet, up to first ten visible rows. Exact immutable SHADOW generation and independent COLD recomputation; no other route or SQL comparison; no economic edge or entry authority."
     except Exception as error:
         output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
     finally:
@@ -239,3 +260,4 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
+

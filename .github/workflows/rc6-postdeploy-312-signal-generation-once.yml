@@ -1,0 +1,111 @@
+name: "RC6 · exact signal generation COLD witness READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-311-causal-followup-20261221]
+    paths: ['.github/workflows/rc6-postdeploy-312-signal-generation-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  signal-only:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-311-causal-followup-20261221' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # Exact installed #312 receipt; physical and initial health validated, integral replay blocked. Independent READ_ONLY audit still required.
+    env:
+      AUDIT_ART_DATE: '2026-12-21'
+      DEPLOYMENT_SHA: 'e18018fe23d989ec0e77cb462ffba039962c47d2'
+      SOURCE_SHA: '130c0466bf11fbbcb1eb281c1dc8a144b5f89646'
+      SOURCE_TREE: '48cdd90ef2b0688b22ae21eb9580ea2dbd683743'
+      ARTIFACT_ID: '17481782469'
+      ARTIFACT_DIGEST: 'da2149f971263741f7094ee708b8b874cec7d7ea36acad8375d2472ebe0a4648'
+      DEPLOY_ATTEMPT: '50899455802-1'
+      IMAGE_ID: 'sha256:79109454385daa516aa73cf73fa0b0c7700b029ba74574e4cb1082e06401cf08'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged text reader
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = 17c4a611a0b90bffd43fbbccd9d8c7348732af5d
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_sql.py)" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_audit_status.py)" = 58741a3a6571171f8802932c03927b61964b0630
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py)" = cfb5f3ba6a98c5de05b69c5354d952e267fbf42f
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py)" = f69b974d1f640832340ba78f7f85ba15fa2d67d0
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = fb9ce3e7337d80bbf96c6bc3934e3b6c01a353e8
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_transport.py)" = bfb1f7b0e395f390680664b2d4248c80fee43364
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_witness.py)" = aab2cc8e0a3dc6d44079a63e53d7139576fcf735
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_visual_audit.py)" = a507f8543c07ea5871c5a010213d8005a42b9cbf
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_shadow_exact_generation.py)" = 4c6b1bbf40cec61d4d1ebbeed0bf2e0358306623
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          PY
+      - name: Local exact-generation and retained semantic fixtures
+        id: fixture_gate
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/semantic"
+          "$RUNNER_TEMP/semantic/bin/pip" install --disable-pip-version-check playwright==1.55.0 pytest==8.3.5
+          command -v google-chrome >/dev/null
+          command -v node >/dev/null
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          "$RUNNER_TEMP/semantic/bin/python" -B -m pytest -q ops/rc6_dashboard_content_audit/test_semantic_shadow_exact_generation.py
+          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py
+          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
+      - name: One actual menu route, both viewports, immutable same-generation witness
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_visual_audit.py --mode signals --runtime "$RUNNER_TEMP/runtime.json" --receipt "$RUNNER_TEMP/evidence/signals.json"
+      - name: Preserve sanitized observation only
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-dashboard-signals-312-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/signals.json
+          retention-days: 30
+          if-no-files-found: error

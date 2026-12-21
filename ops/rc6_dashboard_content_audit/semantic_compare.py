@@ -399,6 +399,21 @@ def signal_rows_from_text(visible_rows,body,source):
     result.update(signal_scope(source,result))
     return result
 
+def rendered_signal_generation(item,expected_rows):
+    """Exactly one generation tick per rendered first-page row; no CURRENT inference."""
+    if not expected_rows:
+        return None
+    dialogs={d["target"]:d["content"]["fields"] for d in item["dialogs"]}
+    generations=[]
+    for target in expected_rows:
+        pairs=dialogs.get(target,[])
+        values=[norm(v) for k,v in pairs if norm(k)=="Generación"]
+        if len(values)!=1 or re.fullmatch(r"[0-9a-f]{64}",values[0]) is None:
+            return None
+        generations.extend(values)
+    return generations[0] if len(set(generations))==1 else None
+
+
 def signals(item,expected_rows,source):
     dialogs={d["target"]:d["content"]["fields"] for d in item["dialogs"]}
     # Preserve exact rendered order; compare only actual row-target details,
@@ -718,3 +733,4 @@ def ledger_row_witness(item,expected_rows,snapshot,path,query=""):
             "reason_scope_gaps":reason_scope_gaps,
             "state":"OBSERVED" if expected else "EMPTY_SQL_CONFIRMED",
             "scope":"PERSISTED_VISIBLE_LEDGER_FIELDS_NOT_LIVE_MARK_OR_PROVIDER_BOOK"}
+

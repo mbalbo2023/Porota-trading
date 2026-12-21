@@ -193,11 +193,68 @@ def comparison(entry,hot):
                 cost_basis="MODELED_PAPER_SENSITIVITY_NOT_FACTUAL_FILL",rates_reconciled=True,
                 visible_hot_page=selected)
 
-def main(source,tree):
-    from cg_paper_workspace import artifact_root,database_path
-    from rc6_shadow_runtime.persistence import EvidenceFiles,read_committed_generation
-    from rc6_shadow_runtime.cold_audit import _report_identity
+def pinned_cut(files, generation, source, tree):
+    """Resolve exactly the immutable generation the browser actually rendered.
+
+    Never read CURRENT to choose or revalidate this historical cut. Publication
+    history binds the generation to this release; every retained member and
+    manifest is independently digest-checked before any COLD bytes are used.
+    """
+    from rc6_shadow_runtime.persistence import digest
     from rc6_shadow_runtime.timing import PUBLICATION_HISTORY_FILE
+    require(isinstance(generation,str) and re.fullmatch(r"[0-9a-f]{64}",generation),"UI_GENERATION_UNVERIFIED")
+    history=files.read(PUBLICATION_HISTORY_FILE)
+    require(isinstance(history,dict) and history.get("schema")=="rc6.publication-history.v1"
+            and (history.get("source_sha"),history.get("source_tree"))==(source,tree),"PUBLICATION_RELEASE")
+    rows=history.get("observations")
+    require(isinstance(rows,list),"PUBLICATION_HISTORY_UNVERIFIED")
+    matches=[x for x in rows if isinstance(x,dict) and x.get("generation_id")==generation]
+    require(len(matches)==1,"UI_GENERATION_NOT_IN_RETAINED_HISTORY")
+    pointer=matches[0]
+    cut=files.read("cut-"+generation+".json.gz")
+    require(isinstance(cut,dict),"UI_GENERATION_NOT_RETAINED")
+    manifest=cut["manifest"]
+    require(manifest.get("schema")=="rc6.dashboard-generation.v1" and digest(manifest)==pointer["manifest_sha256"]
+            and manifest.get("generation_id")==generation and manifest.get("sequence")==pointer["sequence"]
+            and manifest["source_watermark"]["as_of"]==pointer["source_as_of"],"GENERATION_ENVELOPE_MISMATCH")
+    for role in ("report","status"):
+        member=cut[role]
+        require(digest(member)==manifest["files"][role]["payload_digest"]
+                and member.get("generation_id")==generation
+                and member.get("source_watermark")==manifest["source_watermark"]
+                and member.get("configuration_fingerprint")==manifest["configuration_fingerprint"]
+                and member.get("as_of")==pointer["source_as_of"],"GENERATION_MEMBER_MISMATCH")
+        require(type(member.get("real_orders_sent")) is int and member["real_orders_sent"]==0
+                and member.get("real_routes")=="NOT_CALLED","GENERATION_SAFETY_UNVERIFIED")
+    return pointer,cut
+
+
+def cold_for_cut(files,cut,deadline):
+    from rc6_shadow_runtime.cold_audit import resolve
+    hot,status,manifest=cut["report"],cut["status"],cut["manifest"]
+    ref=hot["computed_report"]
+    contract=status.get("computed_audit_contract")
+    if ref.get("schema")=="rc6.computed-audit-reference.v2":
+        require(contract==ref["schema"] and ref.get("source_as_of")==status["as_of"]
+                and ref.get("configuration_fingerprint")==manifest["configuration_fingerprint"]
+                and status.get("computed_report_digest") is None,"GENERATION_COLD_CONTRACT")
+        # Poll *only this reference*. Reserve most of the bounded time for raw
+        # gzip verification; a pending or evicted pack remains unverified.
+        while True:
+            cold=resolve(files,ref)
+            if cold.get("state")=="COMPLETE":
+                return cold["computed_report"],cold
+            require(cold.get("state")=="PENDING" and time.monotonic()+0.35<deadline,
+                    "EXACT_UI_GENERATION_COLD_NOT_COMPLETE")
+            time.sleep(0.35)
+    require(contract is None and ref.get("sha256")==status.get("computed_report_digest"),"COLD_REFERENCE")
+    return ref,{}
+
+
+def main(source,tree,generation):
+    from cg_paper_workspace import artifact_root,database_path
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_shadow_runtime.cold_audit import _report_identity
     require((os.getenv("POROTA_BUILD_SHA"),os.getenv("POROTA_CANDIDATE_TREE_SHA"))==(source,tree),"RELEASE_ENV")
     require(os.getenv("EXECUTION_MODE")=="SIMULATION" and os.getenv("REAL_ORDER_CAPABILITY")=="BLOCKED","PAPER_GUARD")
     os.nice(10)
@@ -207,23 +264,9 @@ def main(source,tree):
     require(byma_paper_spot_phase(now)=="CLOSED","OUTSIDE_WHEEL_ONLY")
     root=Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT",str(artifact_root(database_path())/"dynamic-shadow")))
     files=EvidenceFiles(root,payload_limit=4*1024**2)
-    cut=read_committed_generation(root,payload_limit=4*1024**2,require_current_status=False)
-    pointer,status,hot=cut["pointer"],cut["status"],cut["report"]
-    hist=files.read(PUBLICATION_HISTORY_FILE)
-    require(isinstance(hist,dict) and hist.get("schema")=="rc6.publication-history.v1" and
-            (hist.get("source_sha"),hist.get("source_tree"))==(source,tree),"PUBLICATION_RELEASE")
-    require(any(x.get("generation_id")==pointer["generation_id"] and x.get("manifest_sha256")==pointer["manifest_sha256"] and
-                x.get("sequence")==pointer["sequence"] and x.get("source_as_of")==hot["as_of"]
-                for x in hist["observations"]),"PUBLICATION_CUT_NOT_BOUND")
-    ref=hot["computed_report"]
-    if ref.get("schema")=="rc6.computed-audit-reference.v2":
-        cold=cut.get("computed_audit",{})
-        require(cold.get("state")=="COMPLETE","COLD_NOT_COMPLETE")
-        record=cold["computed_report"]
-    else:
-        require(ref.get("sha256")==status.get("computed_report_digest"),"COLD_REFERENCE")
-        record=ref
-        cold={}
+    pointer,cut=pinned_cut(files,generation,source,tree)
+    hot=cut["report"]
+    record,cold=cold_for_cut(files,cut,min(deadline-5,time.monotonic()+3))
     stream,identity=_report_identity(files,record)
     try:
         require(identity[2]==record["compressed_bytes"],"COLD_SIZE")
@@ -234,7 +277,6 @@ def main(source,tree):
         require(identity==[current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns],"COLD_CHANGED")
     finally:
         stream.close()
-    require(files.read("CURRENT.json")==pointer,"GENERATION_CHANGED")
     result=comparison(entry,hot["entry_signal_lab"])
     result.update(source_sha=source,source_tree=tree,generation_id=pointer["generation_id"],
                   as_of=hot["as_of"],lab_as_of=entry["as_of"],observed_at=now.isoformat(),
@@ -252,7 +294,7 @@ if __name__=="__main__":
     signal.signal(signal.SIGALRM,alarm)
     signal.setitimer(signal.ITIMER_REAL,9)
     try:
-        result=main(*sys.argv[1:3])
+        result=main(*sys.argv[1:4])
     except Gap as err:
         result=dict(status="NO_VERIFICADO",state="NO_VERIFICADO",reason=str(err),real_orders_sent=0)
     except Exception as err:
@@ -263,3 +305,4 @@ if __name__=="__main__":
     if len(raw.encode())>240000:
         raw=json.dumps(dict(status="NO_VERIFICADO",state="NO_VERIFICADO",reason="OUTPUT_SCOPE_BOUND",real_orders_sent=0))
     print(raw)
+
