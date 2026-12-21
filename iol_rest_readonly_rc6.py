@@ -91,6 +91,34 @@ def _repo_float(token):
     return value
 
 
+def _validate_quote_match_numbers(raw, payload):
+    """Keep the documented P/current and X/shares comparison exact on the wire.
+
+    The gateway receipt uses ordinary JSON numbers, while the stream parses
+    with Decimal. Fail closed if a native match number would change on the
+    existing JSON round trip; do not round, accept a tolerance, or change
+    the value/type of any provider field. Unrelated fields are not subject
+    to this native trade-match check.
+    """
+    fields = (("prices", "current"), ("volume", "shares"))
+
+    def values(body):
+        data = _object(body.get("data"))
+        return tuple(_object(data.get(group)).get(field) for group, field in fields)
+
+    decoded = values(payload)
+    if not any(type(value) is float for value in decoded):
+        return  # JSON integers and strings have not undergone float rounding.
+    try:
+        native = values(json.loads(raw, parse_float=Decimal))
+        if any(type(value) is float and
+               (not math.isfinite(value) or Decimal(str(value)) != exact)
+               for value, exact in zip(decoded, native)):
+            raise ValueError
+    except (ArithmeticError, ValueError, TypeError):
+        raise IOLRestError("IOL_REST_QUOTE_MATCH_NUMBER_UNVERIFIED") from None
+
+
 def _repo_first_level(rows, *, diagnostic=None):
     """Reconcile exact economics or two disjoint sides, never add duplicate size."""
     if not rows:
@@ -306,6 +334,8 @@ class IOLRestReadOnly:
                            if path == "/broker/market-data/repos/quotes" else json.loads(raw))
                 if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("data") is None:
                     raise ValueError
+                if path.startswith("/broker/market-data/") and path.endswith("/quote"):
+                    _validate_quote_match_numbers(raw, payload)
             except (UnicodeError, ValueError):
                 raise IOLRestError("IOL_REST_RESPONSE_UNVERIFIED") from None
             valid = True

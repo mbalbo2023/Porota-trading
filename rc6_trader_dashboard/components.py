@@ -252,7 +252,7 @@ def value_html(row, field):
     if field.key in {"trigger", "expected_economics", "trajectory_coverage"} and isinstance(value, dict) and value:
         specs = {"trigger": ("cause|Motivo;evaluated_at|Evaluación|datetime;book_at|Libro|datetime;"
                              "received_at|Recepción|datetime;threshold_price|Umbral|exact_cash;"
-                             "bid|Precio comprador|exact_cash;bid_size|Cantidad compradora|exact_number;market_source|Fuente"),
+                             "bid|Precio comprador|exact_cash;bid_size|Cantidad compradora|exact_number;market_source|Fuente del libro disparador"),
                  "expected_economics": ("passed|Superó el filtro económico;reason_code|Motivo;"
                                         "net_reward_risk|Relación ganancia y pérdida netas|exact_number;"
                                         "net_reward_per_unit|Ganancia neta objetivo por unidad|exact_cash;"
@@ -612,8 +612,8 @@ def timeline(events, title="Promociones / demociones / descartes en vivo", *, ve
     def event(row):
         row = {**row, "reason": row.get("reason_display") or row.get("reason")}
         when, symbol, state, reason = (value_html(row, field) for field in
-            fields("as_of|Hora del evento|time;symbol|Ticker;state|Estado del evento|status;reason|Motivo del evento"))
-        return f"<li><time>{when}</time><b>{symbol}</b>{state}<p>{reason}</p></li>"
+            fields("as_of|Hora del evento|datetime;symbol|Ticker;state|Estado del evento|status;reason|Motivo del evento"))
+        return f"<li>{when}<b>{symbol}</b>{state}<p>{reason}</p></li>"
     items = "".join(event(row) for row in events[:5])
     empty = ("<li class='muted'>Sin eventos en este scope (0).</li>" if verified_empty else
              "<li class='muted'>Falta una generación SHADOW comprometida con la secuencia de eventos.</li>")

@@ -85,7 +85,7 @@ def render(p, destination, tab):
         return coverage + capacity_panel(p) + render_table(
             p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage · selección SHADOW", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
-            note="Mediciones OPEN por motor de selección SHADOW. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
+            note="Mediciones OPEN por motor de selección SHADOW. El cupo recomendado no equivale a las variantes efectivamente seleccionadas ni al saldo global de posiciones PAPER. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, worker_detail,
                             identity=False, evidence=False)

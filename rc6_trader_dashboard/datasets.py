@@ -583,6 +583,19 @@ def family_routing_page(p, payload, report_at):
                 p.offset, stamp, reason)
 
 
+def selection_count(plan):
+    """An actual list of complete, distinct selected identities is not a recommendation."""
+    selected = plan.get("selected")
+    if not isinstance(selected, list) or any(
+            not isinstance(key, (tuple, list)) or len(key) != 5
+            or any(not isinstance(part, str) or not part.strip() for part in key)
+            for key in selected):
+        return None
+    if len(set(map(tuple, selected))) != len(selected):
+        return None
+    return len(selected)
+
+
 def shadow_rows(p, kind):
     if kind in {"signals", "experiments"}:
         return _signal_lab_rows(p)
@@ -697,6 +710,8 @@ def shadow_rows(p, kind):
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
                              "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
                              "state_reason": gap,
+                             "selection_count": selection_count(plan),
+                             "selection_count_reason": "El plan no acredita una lista de identidades seleccionadas sin duplicados.",
                              "safe_capacity": capacity.get("safe_limit") if open_verified else None,
                              "safe_capacity_reason": "" if open_verified else "Sin cupo OPEN acreditado en este corte.",
                              **evidence,

@@ -19,7 +19,8 @@ import stat
 from bs_instrument_contracts import aware_datetime, decimal_value
 from cg_paper_workspace import artifact_root, identity_from_connection, read_identity
 from co_market_sessions_hf6 import TZ
-from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, latest_eligible_nav, observed_history,
+from rc6_fund_nav_history import (SAME_DAY_NAV_CONFLICT, business_date, digest, exact_nav_conflict_receipt,
+                                 latest_eligible_nav, observed_history,
                                  required_valuation_date, same_day_nav_conflict, same_fund_description,
                                  valid_nav_clock, valid_nav_confirmation, valuation_complete)
 from rc6_fund_paper_allocator import FundAllocationBudget, FundAllocationEvidence, FundNavMark
@@ -443,6 +444,8 @@ def _native_source(ref, symbol, at):
     mark = _latest_native_mark(marks, day, at)
     if mark is None:
         raise ValueError(NAV_MISSING)
+    if exact_nav_conflict_receipt(read, symbol, "ARS", mark["valuation_date"], at):
+        raise ValueError(SAME_DAY_NAV_CONFLICT)
     release = release_coordinates()
     if not release:
         raise ValueError("FCI_NATIVE_RELEASE_UNVERIFIED")
@@ -532,8 +535,7 @@ def _native_mark(ref, entry, day, at, *, latest=False):
             or aware_datetime(asset["observed_at"]) > at):
         raise ValueError("FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS")
     recent = ref.get("fci_nav_reads", {}).get(symbol)
-    if (not latest and isinstance(recent, dict) and recent.get("requested_valuation_date") == day.isoformat()
-            and same_day_nav_conflict(recent, symbol, "ARS", at)):
+    if not latest and exact_nav_conflict_receipt(recent, symbol, "ARS", day, at):
         raise ValueError(SAME_DAY_NAV_CONFLICT)
     marks = observed_history(history, symbol, "ARS", at)
     mark = _latest_native_mark(marks, day, at) if latest else marks.get(day.isoformat())
@@ -541,6 +543,8 @@ def _native_mark(ref, entry, day, at, *, latest=False):
         if not latest and day.isoformat() in history["marks"]:
             raise ValueError(SAME_DAY_NAV_CONFLICT)
         raise ValueError(NAV_MISSING)
+    if exact_nav_conflict_receipt(recent, symbol, "ARS", mark["valuation_date"], at):
+        raise ValueError(SAME_DAY_NAV_CONFLICT)
     return mark
 
 

@@ -409,7 +409,8 @@ _LEDGER_HOLD = "FCI_OBLIGATION_LEDGER_UNAVAILABLE"
 def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=None, pending_only=False):
     """Prefer the missing official mark of an open native PAPER obligation."""
     from bs_instrument_contracts import aware_datetime
-    from rc6_fund_nav_history import observed_history, required_valuation_date, valuation_complete
+    from rc6_fund_nav_history import (exact_nav_conflict_receipt, observed_history, required_valuation_date,
+                                      valuation_complete)
     from rc6_fund_paper_runtime import NATIVE_SCHEMA
 
     zone = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -478,9 +479,11 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=Non
             continue
         day = requested.isoformat()
         history = histories.get(symbol) if isinstance(histories, dict) else None
+        read = reads.get(symbol) if isinstance(reads, dict) else None
         if history:
             try:
-                if day in observed_history(history, symbol, "ARS", at):
+                if (day in observed_history(history, symbol, "ARS", at)
+                        and not exact_nav_conflict_receipt(read, symbol, "ARS", day, at)):
                     continue
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
@@ -489,7 +492,6 @@ def _fund_valuation_obligation(db_path, prior, at, *, reserved=None, waiting=Non
         # lane so a single range read cannot bypass exact NAV confirmation.
         if reserved is not None:
             reserved.add(symbol)
-        read = reads.get(symbol) if isinstance(reads, dict) else None
         attempted = ""
         if isinstance(read, dict):
             try:
@@ -1327,7 +1329,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
                     not funds_only or _fund_due(prior, symbol, variants, clock)))
         if symbol:
             from rc6_fund_nav_history import (daily_read_due, nav_attempt, required_valuation_date,
-                                              same_day_nav_conflict, same_fund_description)
+                                              retain_exact_nav_conflict, same_day_nav_conflict, same_fund_description)
 
             section = "fci:" + symbol
             nav_section = "fci_nav:" + symbol
@@ -1385,6 +1387,13 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             if symbol in fund_reads:
                 if valuation_date is not None:
                     fund_reads[symbol]["requested_valuation_date"] = valuation_date
+                    if obligation:
+                        # Keep this date reserved until a new exact source read
+                        # actually establishes one usable mark. A failed read
+                        # cannot turn a previously contradicted cache into GO.
+                        fund_reads[symbol] = retain_exact_nav_conflict(
+                            prior_read, fund_reads[symbol], fund_history.get(symbol), symbol, "ARS",
+                            valuation_date, now or datetime.now(timezone.utc))
                     if (obligation and fund_reads[symbol]["state"] == "DEFERRED"
                             and nav_attempt(prior_nav, symbol, "ARS", clock, None).get("nav_attempt_provider_at")
                             and prior_nav.get("requested_valuation_date") == valuation_date):
