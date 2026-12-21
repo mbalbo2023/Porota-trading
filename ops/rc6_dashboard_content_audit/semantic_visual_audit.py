@@ -91,12 +91,18 @@ def routes_for(mode,release,ui):
     return [(execution_url("/trading",f),"trading/resumen",False) for f in FAMILIES] + [
         ("/trading?family_view=fuentes&family="+f,"trading/resumen",False) for f in sources]
 
-def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
+def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_before):
     paths=routes_for(mode,release,ui)
     output["expected"]=len(paths)
     page.goto(base+"/",wait_until="domcontentloaded",timeout=10000)
     for path,view,menu in paths:
         row={"path":path,"menu":menu,"verified":False,"evidence_scope":classify(path)}
+        if mode=="menus" and path=="/en-vivo/capacidad":
+            scope=row["evidence_scope"]
+            scope["independently_compared_fields"]+= ("CURRENT_RECORDED_PAPER_INVENTORY_AND_TECHNICAL_CAP",
+                "CURRENT_CAPACITY_CUT_BRACKET", "SECTOR_CONFIGURATION_AND_DATE_BOUNDED_NATIVE_BUY_BLOCKS")
+            scope["source_classes"]+=("paper_future_positions", "paper_family_lifecycle", "paper_family_lifecycle_events",
+                "paper_decisions", "RELEASE_COMMON_PAPER_CONFIGURATION")
         output["surface"].append(row)
         if time.monotonic()>=deadline:
             row["error"]="DEADLINE"
@@ -144,7 +150,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
                     from urllib.parse import urlsplit
                     summary["sql"]=ledger_row_witness(evidence,rows,snapshot,path,urlsplit(page.url).query)
                 elif mode=="menus" and path=="/en-vivo/capacidad":
-                    summary["sql"]=capacity(root,snapshot)
+                    summary["sql"]=capacity(root,snapshot,sql_before,utc())
                 elif mode=="menus" and path=="/analitica":
                     summary["sql"]=performance(root,snapshot)
                     summary["performance_scope"]=performance_scope_text(evidence["surface"]["text"],dialog_fields(evidence),snapshot)
@@ -209,7 +215,7 @@ def main():
                 page.on("pageerror",lambda _:errors.append(1))
                 page.set_default_timeout(4500)
                 page.emulate_media(reduced_motion="reduce")
-                inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui,runtime)
+                inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui,runtime,before["observed_at"])
         after=sql_cut(runtime)
         output["sql_after"]=after["observed_at"]
         output["sql_values_stable"]=before["snapshot"]==after["snapshot"]
@@ -221,7 +227,7 @@ def main():
                 and (args.mode!="menus" or (output["sql_source_comparisons"]==22 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
-        output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
+        output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity (historical receipt plus independent current PAPER inventory/sector facts)/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
     except Exception as error:
         output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
     finally:

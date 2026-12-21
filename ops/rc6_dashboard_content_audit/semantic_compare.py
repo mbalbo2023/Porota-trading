@@ -245,8 +245,46 @@ def interpret(item,expected_rows,header):
         "win_mismatch","row_mismatch","interaction_failures","apparent_render_errors")) and summary["detail_controls"]==summary["details_read"] and summary["disclosure_controls"]==summary["disclosures_read"]
     return summary
 
-def capacity(root,snapshot):
-    """Independently compare historical position-capacity evidence, not REST quota."""
+def current_capacity_checks(fields, current_text, cut, sector_text, ref, lower, upper):
+    """Compare visible text with the independent SQL facts (never renderer data)."""
+    checks={"current_sql_observed":ref.get("state")=="OBSERVED"}
+    if not checks["current_sql_observed"]:
+        return checks
+    labels={"spot":"Spot abiertas", "futures":"Futuros activos", "funds":"FCI comprometidos o en tenencia/rescate",
+            "total":"Posiciones registradas que ocupan cupo", "cap":"Tope técnico de emergencia configurado",
+            "remaining":"Margen técnico respecto del inventario registrado"}
+    fields=[(norm(k),norm(v)) for k,v in fields]
+    current_text,sector_text=norm(current_text),norm(sector_text)
+    for key_name,label in labels.items():
+        checks[f"current_{key_name}"]=[v for k,v in fields if k==label]==[money(ref[key_name],decimals=0)]
+    try:
+        checks["current_cut_bracket"]=stamp(lower)<=stamp(cut)<=stamp(upper)
+        checks["current_cut_visible"]=[v for k,v in fields if k=="Corte de consulta"]==[clock(cut)]
+        checks["sector_cut_day"]=stamp(cut).date().isoformat()==ref["day"]
+    except (AssertionError,TypeError,ValueError,AttributeError,OverflowError):
+        checks.update(current_cut_bracket=False,current_cut_visible=False,sector_cut_day=False)
+    basis=("Derivado del freno diario blando y el riesgo por operación de referencia" if ref["basis"]=="DERIVED"
+           else "Tope explícito de la configuración")
+    checks["current_risk_derivation"]=f"{basis}. Freno blando {ref['soft_stop_pct']} %; riesgo de referencia {ref['reference_risk_pct']} %." in current_text
+    checks["current_not_authority"]=all(x in current_text for x in ("Todas las monedas y familias.",
+        "No acredita capacidad financiera ni autorización de otra posición; la admisión transaccional revalida sus guardas."))
+    checks["sector_authority"]=f"Límite configurado SPOT: {ref['sector_limit']} posiciones por sector · Autoridad de la política: {ref['authority']}." in sector_text
+    authority_text=("Un sector puede bloquear una entrada aunque exista margen global." if ref["authority"]=="BINDING"
+                    else "La política no tiene autoridad vinculante.")
+    checks["sector_not_global"]=authority_text in sector_text and "No acredita ocupación actual por sector." in sector_text
+    try:
+        counts=" · ".join(f"{k.replace('_',' ')}: {n}" for k,n in sorted(ref["blocks"].items()))
+        history=(f"Fecha ART {ref['day']} · hasta {clock(cut,year=False)} · Decisiones BUY PAPER con último resultado registrado BLOCKED por límite de concentración: {ref['total_blocks']}. "
+                 +(counts+". " if counts else "")+"Fuente: trade_gate_evaluations vinculada a paper_decisions.")
+        checks["sector_history_counts_and_cut"]=history in sector_text
+    except (AssertionError,TypeError,ValueError,AttributeError,OverflowError):
+        checks["sector_history_counts_and_cut"]=False
+    checks["sector_history_not_inventory"]="No son posiciones simultáneas ni una prueba de aplicación histórica de la configuración actual." in sector_text
+    return checks
+
+
+def capacity(root,snapshot,lower=None,upper=None):
+    """Compare historical receipt and independently witnessed current inventory and sector facts."""
     panel=root.locator("#paper-capacity")
     if panel.count()!=1 or not panel.is_visible():
         return {"matched":False,"checks":{"panel_visible":False}}
@@ -268,7 +306,20 @@ def capacity(root,snapshot):
                  "INVALID_FORMAT":"El recibo de cupo de posiciones tiene un formato inválido.",
                  "INVALID_FACT":"El recibo de cupo de posiciones no concilia cantidades o reloj."}[state]
         checks["source_gap_explained"]=message in text
+    current=panel.locator("#current-position-capacity")
+    sector=panel.locator("#sector-position-capacity")
+    checks["current_panel_visible"]=current.count()==1 and current.is_visible()
+    checks["sector_panel_visible"]=sector.count()==1 and sector.is_visible()
+    current_checks={"current_sql_observed":False}
+    if checks["current_panel_visible"] and checks["sector_panel_visible"]:
+        fields=current.evaluate("""n=>[...n.querySelectorAll('dt')].map(d=>[d.innerText,d.nextElementSibling.innerText])""")
+        clocks=current.locator("time[datetime]")
+        cut=clocks.first.get_attribute("datetime") if clocks.count()==1 else None
+        current_checks=current_capacity_checks(fields,current.inner_text(),cut,sector.inner_text(),
+                snapshot.get("current_capacity",{}),lower,upper)
+    checks.update(current_checks)
     return {"matched":all(checks.values()),"checks":checks,"receipt_state":state,
+            "current_inventory_and_sector_fields_matched":all(current_checks.values()) and checks["current_panel_visible"] and checks["sector_panel_visible"],
             "live_position_quota_certified":False}
 
 # These labels are the operator-facing RC6 contract, not CSS or JS roles.

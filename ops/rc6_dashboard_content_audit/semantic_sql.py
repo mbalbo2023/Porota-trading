@@ -9,6 +9,84 @@ import os
 import re
 from pathlib import Path
 
+CAPACITY_WITNESS = r'''
+def current_capacity_facts(db, now, opened, active_funds, settings):
+    """Independent current inventory/config and bounded same-ART-date gate facts.
+
+    Keep the observation clock outside this snapshot so before/after equality
+    detects changes in business facts rather than the passing clock itself.
+    Never invoke the dashboard projection or broker admission code.
+    """
+    out={"state":"NO_VERIFICADO"}
+    try:
+        soft=value(settings["PAPER_DAILY_SOFT_STOP_PCT"])
+        hard=value(settings["MAX_DAILY_LOSS_PCT"])
+        risk=value(settings["PAPER_RISK_PER_TRADE"])
+        assert 0 < soft <= hard <= 100 and 0 < risk <= 1
+        raw=settings["PAPER_EMERGENCY_MAX_OPEN_POSITIONS"].strip().upper()
+        if raw in ("", "AUTO", "DERIVED"):
+            cap=max(1,int((soft/Decimal(100)/risk).to_integral_value(rounding="ROUND_CEILING")))
+            basis="DERIVED"
+        else:
+            cap=int(raw)
+            assert cap>0
+            basis="OVERRIDE"
+        authority=settings["PAPER_SECTOR_CONCENTRATION_POLICY"].strip().upper()
+        limit=int(settings["PAPER_MAX_POSITIONS_PER_SECTOR"])
+        assert authority in ("BINDING","OBSERVATION_ONLY","ALERT_ONLY","SHADOW") and limit>0
+        cut=utc_clock(now)
+        at=now.astimezone(ZoneInfo("America/Argentina/Buenos_Aires"))
+        start=utc_clock(datetime.combine(at.date(),datetime.min.time(),at.tzinfo))
+        # Active parent counts only; require coherent parent clocks. The FCI
+        # count independently reuses the already event-reconciled active BOOK
+        # from this SQL witness, then verifies its exact parent-state count.
+        assert not db.execute("SELECT 1 FROM paper_positions WHERE source IS NOT 'PRODUCTION_PAPER' AND status='OPEN' LIMIT 1").fetchone()
+        for table,active,where in (("paper_positions","OPEN","WHERE source='PRODUCTION_PAPER'"),
+                                    ("paper_future_positions","ACTIVE","")):
+            n,invalid=db.execute(f"""SELECT COUNT(CASE WHEN status=? THEN 1 END),
+                COUNT(CASE WHEN utc_clock(opened_at) IS NULL OR utc_clock(opened_at)>?
+                OR (closed_at IS NOT NULL AND (utc_clock(closed_at) IS NULL OR utc_clock(closed_at)>?))
+                OR (status=? AND closed_at IS NOT NULL) OR (status='CLOSED' AND closed_at IS NULL)
+                THEN 1 END) FROM {table} {where}""",(active,cut,cut,active)).fetchone()
+            assert invalid==0
+            if active=="OPEN": assert n==opened
+            else: future=n
+        funds,invalid=db.execute("""SELECT COUNT(CASE WHEN state<>'REDEEMED' THEN 1 END),
+            COUNT(CASE WHEN utc_clock(updated_at) IS NULL OR utc_clock(updated_at)>? THEN 1 END)
+            FROM paper_family_lifecycle WHERE family='FCI'""",(cut,)).fetchone()
+        assert invalid==0 and funds==len(active_funds)
+        assert not db.execute("""SELECT 1 FROM paper_family_lifecycle l WHERE l.family='FCI' AND NOT EXISTS
+            (SELECT 1 FROM paper_family_lifecycle_events e WHERE e.family='FCI' AND e.lifecycle_id=l.lifecycle_id
+             AND e.from_state IS NULL AND e.to_state IN ('SUBSCRIBE_REQUESTED','SUBSCRIBE')) LIMIT 1""").fetchone()
+        event_funds=db.execute("""SELECT COUNT(*) FROM (SELECT lifecycle_id FROM paper_family_lifecycle_events
+            WHERE family='FCI' AND utc_clock(occurred_at)<=? GROUP BY lifecycle_id HAVING MAX(to_state='REDEEMED')=0)""",(cut,)).fetchone()[0]
+        assert event_funds==funds
+        total=opened+future+funds
+        # Existing partial index bounds the gate scan to the session. Unique
+        # decision identity prevents an inflated count; exact clock check is
+        # necessary because Julian dates round to milliseconds.
+        sql="""SELECT g.reason,COUNT(*) FROM trade_gate_evaluations g INDEXED BY idx_gate_hold_session
+             JOIN paper_decisions d ON d.decision_key=g.decision_key
+             WHERE g.final_result IN ('HOLD','BLOCKED') AND g.final_result='BLOCKED'
+             AND julianday(g.evaluated_at) BETWEEN julianday(?) AND julianday(?)
+             AND utc_clock(g.evaluated_at) BETWEEN ? AND ?
+             AND d.source='PRODUCTION_PAPER' AND d.action='BUY'
+             AND substr(g.reason,1,length('SECTOR_CONCENTRATION_LIMIT_'))='SECTOR_CONCENTRATION_LIMIT_'
+             GROUP BY g.reason"""
+        groups={}
+        for code,n in db.execute(sql,(start,cut,start,cut)):
+            assert re.fullmatch(r"[A-Z][A-Z0-9_]{1,100}",code) and type(n) is int and n>0
+            sector=code.removeprefix("SECTOR_CONCENTRATION_LIMIT_").removesuffix("_BINDING")
+            assert sector
+            groups[sector]=groups.get(sector,0)+n
+        out=dict(state="OBSERVED",spot=opened,futures=future,funds=funds,total=total,cap=cap,
+                 remaining=max(0,cap-total),basis=basis,soft_stop_pct=str(soft),reference_risk_pct=str(risk*100),
+                 authority=authority,sector_limit=limit,day=at.date().isoformat(),blocks=groups,total_blocks=sum(groups.values()))
+    except (AssertionError,ArithmeticError,ValueError,TypeError,KeyError,sqlite3.Error):
+        pass
+    return out
+'''
+
 OBSERVER = r'''
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -36,6 +114,7 @@ def clock(v):
 def key_version(v):
     assert isinstance(v,str) and 0 < len(v) <= 512
     return hashlib.sha256(v.encode()).hexdigest()
+''' + CAPACITY_WITNESS + r'''
 
 path=database_path()
 art=ZoneInfo("America/Argentina/Buenos_Aires")
@@ -211,8 +290,9 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
         reason=key_version(why) if isinstance(why,str) and 0<len(why)<=96 and re.fullmatch(r"[A-Z][A-Z0-9_]+",why) and not any(c in why for c in ("NO_VERIFICADO","NO_VERIFICADA","NOT_EVALUATED","PENDING_QUANTITY","EXIT_READER_UNAVAILABLE","SIGNAL_EVENT_SPAN_INSUFFICIENT")) else None
         decisions.append(dict(key=key_version(k),symbol=key_version(sym),strategy=key_version(version),
                               at=clock(at).isoformat(),action=action,record_origin=source,reason=reason))
+    current_cap=current_capacity_facts(db,now,opened,book["active"],os.environ)
     snapshot=dict(day=day,latest_day=latest_day,balances=balances,open=opened,today=moneyrows(day),
-                  latest=moneyrows(latest_day),book=book,capacity=cap,catalog=catalog,
+                  latest=moneyrows(latest_day),book=book,capacity=cap,current_capacity=current_cap,catalog=catalog,
                   position_rows={scope:positions(scope) for scope in ("open","today","all")},decision_rows=decisions)
     assert db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()==("PRODUCTION_PAPER",0)
