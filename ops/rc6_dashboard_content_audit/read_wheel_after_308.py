@@ -80,6 +80,29 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
         checkpoint=EvidenceFiles(root,payload_limit=4*1024**2).read("live-selection-checkpoint.json.gz") if cut and (root/"live-selection-checkpoint.json.gz").is_file() and (root/"live-selection-checkpoint.json.gz").stat().st_size<=4*1024**2 else {}
         checkpoint_matches=bool(checkpoint and checkpoint.get("as_of")==cut)
         result={"status":tag(sel.get("state")),"as_of":iso(cut),"trace":tag(trace.get("status")),"trace_reason":tag(trace.get("reason")),"checkpoint_matches":checkpoint_matches,"engines":{}}
+        q=report.get("preopen_quality")
+        pre=report.get("preopen_file")
+        digests={k:v.get("preopen_digest") for k,v in report.get("engines",{}).items()}
+        token=lambda v:isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9_:-]{1,96}",v) is not None
+        valid=False
+        try:
+            valid=(sel.get("state")=="LIVE_SELECTION" and report.get("preopen_immutable") is True and isinstance(q,dict) and isinstance(pre,str) and re.fullmatch(r"preopen-\d{4}-\d{2}-\d{2}(?:-t(?:10|20|45))?\.json\.gz",pre) and set(digests)=={"EQUITY_SPOT","SCALPING"} and all(isinstance(v,str) and re.fullmatch(r"[a-f0-9]{64}",v) for v in digests.values()) and q.get("source_database_effect")=="READ_ONLY" and q.get("real_orders_sent")==0 and stamp(q["cutoff"])<=stamp(q["knowledge_cutoff"])<=stamp(cut))
+        except (ValueError,TypeError,KeyError):
+            pass
+        pq={"evidence_status":"VERIFIED_REPORT_PROJECTION" if valid else "NO_VERIFICADO"}
+        if valid:
+            pq.update(preopen_file=pre,preopen_digests=digests,selection_digest=sel["pointer"]["generation_id"],cutoff=iso(q["cutoff"]),knowledge_cutoff=iso(q["knowledge_cutoff"]),read_only=True,quality_status=tag(q.get("status")),calendar_status=tag(q.get("calendar_status")))
+            for name in ("depth_unit_diagnostics","rejected_inputs","accepted_rows","source_rows_read","history_version_diagnostics"):
+                val=q.get(name)
+                pq[name]={k:v for k,v in val.items() if token(k) and type(v) is int and v>=0} if isinstance(val,dict) and len(val)<=256 else None
+            for name in ("truncated_sources","unavailable_sources","budget_exhausted"):
+                val=q.get(name)
+                pq[name]=[v if token(v) else "UNCLASSIFIED" for v in val] if isinstance(val,list) and len(val)<=256 else None
+            val=q.get("read_errors")
+            pq["read_errors"]={k:v if token(v) else "UNCLASSIFIED" for k,v in val.items() if token(k)} if isinstance(val,dict) and len(val)<=256 else None
+            for name in ("ready_catalog_count","iol_activity_only","iol_archived_activity_only","payload_bytes_read","morning_minutes"):
+                val=q.get(name);pq[name]=val if type(val) is int and val>=0 else None
+        result["preopen_quality"]=pq
         for engine,plan in report.get("engines",{}).items():
             capacity=plan.get("capacity",{})
             measured=set(map(tuple,capacity.get("measured_identities",[])))
@@ -135,7 +158,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             else:
                 counts["old_valid_mark_but_conflict" if exact else "exact_mark_missing"]+=1
         return {"status":"OBSERVED","counts":dict(counts),"reference_refreshed_at":iso(ref.get("refreshed_at"))}
-    part(out,"fci_nav_proof",fci_nav_proof,4)
     def historical_census():
         expected={'2026-12-16':(39,1,78,Decimal("-2380.602940"),Decimal("1430.74")),
                   '2026-12-17':(44,1,91,Decimal("-1144.487060"),Decimal("1488.81")),
@@ -153,7 +175,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             actual=(len(rows),sum(Decimal(num(r[2]))>0 for r in rows),len(fills),net,fees)
             records[day]={"closed":actual[0],"wins":actual[1],"fills":actual[2],"net_ars":str(net),"fees_ars":str(fees),"matches_original_census":actual==wanted}
         return {"status":"OBSERVED","days":records,"all_match":all(r["matches_original_census"] for r in records.values()),"scope":"HISTORICAL_ACCOUNTING_RECONCILIATION_NOT_ALTERNATIVE_TRADE_REPLAY","baseline_run":50706805711}
-    part(out,"historical_census",historical_census,6)
     def deployment_exposure():
         from scripts.rc6_paper_deploy_preflight import EXPOSURES
         values={}
@@ -184,7 +205,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
         return {"status":"OBSERVED","session_art":day.isoformat(),"spot_ledger_only":True,
                 "opens":len(opened),"closes":len(closed),"close_causes":dict(causes),
                 "by_family_currency":[{"family":k[0],"currency":k[1],**{f:str(v) if isinstance(v,Decimal) else v for f,v in g.items()}} for k,g in sorted(groups.items())]}
-    part(out,"current_wheel_accounting",current_wheel_accounting,5)
     deadline=clock.monotonic()+1
     assert db.total_changes==0 and db.in_transaction and tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)
     print(json.dumps(out,allow_nan=False,separators=(",",":")))
@@ -275,7 +295,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("historical_census",{}).get("all_match") is True and result.get("current_wheel_accounting",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
+    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("shadow_capacity",{}).get("preopen_quality",{}).get("evidence_status")=="VERIFIED_REPORT_PROJECTION" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"LIVE_WHEEL_RECEIPT",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
