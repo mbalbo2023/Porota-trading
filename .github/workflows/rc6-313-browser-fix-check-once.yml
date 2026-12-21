@@ -1,0 +1,39 @@
+name: RC6 313 one-time offline browser RCA check
+on:
+  push:
+    branches: [audit/rc6-311-causal-followup-20261221]
+    paths: ['.github/workflows/rc6-313-browser-fix-check-once.yml']
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      POROTA_RC6_MARKET_PROVIDER: IOL_REST
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 023c370311a50f028f4d6a7bb5fbef9621de017b
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+      - name: Verify exact candidate and exercise all existing offline Chromium scenarios
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "023c370311a50f028f4d6a7bb5fbef9621de017b"
+          test "$(git rev-parse 'HEAD^{tree}')" = "e7aae593fde4f59136dc87ba9d219f8da3d71384"
+          command -v google-chrome >/dev/null
+          python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
+          python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+      - name: Preserve offline browser receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-313-browser-rca-023c370311a50f028f4d6a7bb5fbef9621de017b
+          path: ${{ runner.temp }}/porota-browser-proof/browser-gate.json
+          if-no-files-found: warn
+          retention-days: 14
