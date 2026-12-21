@@ -23,6 +23,7 @@ import json, os, re, sqlite3, sys, time as clock
 from cg_paper_workspace import database_path
 from rc6_fund_paper_runtime import validate_native_lifecycle
 from bm_exit_supervisor import _iol_reader_proof_error
+if not __debug__: raise RuntimeError('ASSERTIONS_DISABLED')
 
 def tag(x):
     if x is None: return None
@@ -97,6 +98,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
     db.set_progress_handler(lambda:int(clock.monotonic()>deadline),4000)
     def part(target,name,fn,seconds=4):
         global deadline
+        if sys.argv[6]=="remaining" and name!="scanner":return
         deadline=min(absolute_deadline,clock.monotonic()+seconds)
         if deadline<=clock.monotonic():
             target[name]={"status":"NO_VERIFICADO","reason":"AUDIT_TIME_BOUND"}
@@ -179,39 +181,66 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
               "risk":[dict(currency=tag(x[0]),state=tag(x[1]),baseline=num(x[2]),evaluated_at=iso(x[3]),latched_at=iso(x[4])) for x in risk]}
         part(row,"opening_risk",opening_and_risk)
         def cycle_coverage():
-            # Count only cycles whose recorded source explicitly matches installed source/tree.
-            data=db.execute("""SELECT started_at,finished_at,CASE WHEN length(CAST(detail AS BLOB))<=1048576 THEN detail END FROM universe_cycle_metrics
-              WHERE julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?) ORDER BY rowid LIMIT 4001""",(low,high))
-            times=[];status=Counter();scope=Counter();examples=[];by_release=Counter()
-            scanned=0;detail_bytes=0;truncated=False
-            for x in data:
-                scanned+=1
-                detail_bytes+=len(x[2] or "")
-                if scanned>4000 or detail_bytes>32*1024*1024 or clock.monotonic()>deadline:
-                    truncated=True
-                    break
-                if not x[2] or "{" not in x[2]:
-                    scope["DETAIL_NOT_READ"]+=1;continue
-                try:
-                    d=json.loads(x[2][x[2].index("{"):]);f=d.get("paper_family_scan") or {}
-                except (ValueError,AttributeError):
-                    scope["DETAIL_INVALID"]+=1;continue
-                sha,tree=f.get("source_sha"),f.get("source_tree")
+            # Exact compact receipt fields from bf_production_paper_observer.py:5169-5187.
+            # Do not transfer raw detail/outcomes. SQLite projects only this bounded JSON array.
+            cols=("$.paper_family_scan.source_sha","$.paper_family_scan.source_tree","$.feasible",
+                  "$.paper_family_scan.complete","$.paper_family_scan.hold_reason",
+                  "$.paper_family_scan.eligible","$.paper_family_scan.selected","$.paper_family_scan.reads_started",
+                  "$.paper_family_scan.fresh_pairs","$.paper_family_scan.scanner_turns",
+                  "$.paper_family_scan.fresh_pair_identities","$.active_plan.iol_dispatch_limit",
+                  "$.active_plan.active_budget.status","$.active_plan.iol_rest_budget.scanner_batch_limit")
+            args=",".join("?" for _ in cols)
+            source="substr(detail,instr(detail,'{'))"
+            q="""SELECT started_at,finished_at,CASE WHEN instr(detail,'{')>0
+                AND length(CAST(detail AS BLOB))<=1048576 AND json_valid("""+source+""")
+                THEN json_extract("""+source+","+args+""") END FROM universe_cycle_metrics
+                WHERE julianday(started_at)>=julianday(?) AND julianday(started_at)<julianday(?) ORDER BY rowid LIMIT 4001"""
+            times=defaultdict(list);scope=Counter();releases={};seen=0;projected_chars=0;truncated=False
+            for x in db.execute(q,(*cols,low,high)):
+                seen+=1;projected_chars+=len(x[2] or "")
+                if seen>4000 or projected_chars>8*1024*1024 or clock.monotonic()>deadline:
+                    truncated=True;break
+                if not x[2] or len(x[2])>32768:
+                    scope["DETAIL_UNVERIFIED"]+=1;continue
+                sha,tree,feasible,complete,hold,eligible,selected,started,fresh,turns,keys,limit,active_status,wire_limit=json.loads(x[2])
                 if not isinstance(sha,str) or not isinstance(tree,str) or not re.fullmatch("[a-f0-9]{40}",sha) or not re.fullmatch("[a-f0-9]{40}",tree):
                     scope["SOURCE_TREE_UNVERIFIED"]+=1;continue
-                relation=install_relation(x[0]);by_release[(sha,tree,relation)]+=1
+                relation=install_relation(x[0]);group=(sha,tree,relation)
+                info=releases.setdefault(group,{"cycles":0,"complete":0,"hold":Counter(),"feasible":Counter(),"families":{},"projection_unverified":0,"last":None})
+                info["cycles"]+=1;info["complete"]+=int(complete is True);info["hold"][tag(hold) or "NONE"]+=1
+                info["feasible"]["FEASIBLE" if feasible is True else "INFEASIBLE" if feasible is False else "NO_VERIFICADO"]+=1
                 scope["MATCH" if [sha,tree]==sys.argv[1:3] else "RECORDED_OTHER_RELEASE"]+=1
-                if [sha,tree]!=sys.argv[1:3]:
-                    continue
-                if x[0] and x[1]:
-                    times.append((published_clock(x[1])-published_clock(x[0])).total_seconds())
-                plan=d.get("active_plan") or {}
-                status["FEASIBLE" if d.get("feasible") is True else "INFEASIBLE" if d.get("feasible") is False else "NO_VERIFICADO"]+=1
-                examples.append({"at":iso(x[0]),"active_budget":plan.get("active_budget") if type(plan.get("active_budget")) is int else None,
-                  "full_catalog_budget":plan.get("full_catalog_budget") if type(plan.get("full_catalog_budget")) is int else None})
-            times.sort()
-            return {"status":"NO_VERIFICADO" if truncated else "OBSERVED","rows_sampled":scanned,"truncated":truncated,"detail_chars":detail_bytes,"source_scope":scope,"by_recorded_release":[{"sha":k[0],"tree":k[1],"install_relation":k[2],"count":v} for k,v in sorted(by_release.items())],"feasible":status,"seconds_p95":times[min(len(times)-1,int(len(times)*.95))] if times else None,
-                    "last_examples":examples[-3:]}
+                if x[0] and x[1]:times[group].append((published_clock(x[1])-published_clock(x[0])).total_seconds())
+                info["last"]={"at":iso(x[0]),"dispatch_limit":limit if type(limit)is int else None,"active_budget_status":tag(active_status),
+                              "scanner_batch_limit":wire_limit if type(wire_limit)is int else None}
+                if not all(isinstance(v,dict) for v in (selected,started,fresh,turns)):
+                    info["projection_unverified"]+=1;continue
+                clean=True
+                for raw_family in set(selected)|set(started)|set(fresh)|set(turns):
+                    family=tag(raw_family);a,b,c=selected.get(raw_family,0),started.get(raw_family,0),fresh.get(raw_family,0);ts=turns.get(raw_family,{})
+                    if family is None or not isinstance(ts,dict) or not all(type(n)is int and n>=0 for n in (a,b,c,*ts.values())) or not 0<=ts.get("ENTRY_EVALUATION",0)<=c<=b<=a:
+                        clean=False;continue
+                    f=info["families"].setdefault(family,{"selected":0,"reads_started":0,"fresh_pairs":0,"turns":Counter(),"distinct_fresh_keys":set(),"eligible_min":None,"eligible_max":None})
+                    f["selected"]+=a;f["reads_started"]+=b;f["fresh_pairs"]+=c
+                    for code,n in ts.items():f["turns"][tag(code) or "UNCLASSIFIED"]+=n
+                    e=eligible.get(raw_family) if isinstance(eligible,dict) else None
+                    if type(e)is int and e>=0:
+                        f["eligible_min"]=e if f["eligible_min"] is None else min(e,f["eligible_min"])
+                        f["eligible_max"]=e if f["eligible_max"] is None else max(e,f["eligible_max"])
+                if not clean: info["projection_unverified"]+=1
+                if isinstance(keys,list) and len(keys)<=500:
+                    for key in keys:
+                        if isinstance(key,list) and len(key)==5 and all(isinstance(v,str) and tag(v)!="UNCLASSIFIED" for v in key) and key[1] in info["families"]:
+                            info["families"][key[1]]["distinct_fresh_keys"].add(tuple(key))
+            output=[]
+            for group,info in sorted(releases.items()):
+                ts=sorted(times[group])
+                for f in info["families"].values():f["distinct_fresh_keys"]=len(f["distinct_fresh_keys"])
+                output.append({"sha":group[0],"tree":group[1],"install_relation":group[2],**info,
+                               "seconds_p95":ts[min(len(ts)-1,int(len(ts)*.95))] if ts else None})
+            return {"status":"NO_VERIFICADO" if truncated else "OBSERVED","rows_sampled":seen,"truncated":truncated,
+                    "projected_chars":projected_chars,"source_scope":scope,"by_recorded_release":output,
+                    "count_scope":"REPEATED_TURNS_NOT_DISTINCT_EXCEPT_DISTINCT_FRESH_KEYS"}
         part(row,"scanner",cycle_coverage,5)
         def native_events():
             data=bounded(db.execute("""SELECT l.instrument,l.currency,e.lifecycle_id,e.to_state,e.amount,e.occurred_at
@@ -262,6 +291,7 @@ def host():
     import os, pwd, subprocess, sys, time
     from datetime import datetime,timezone
     from zoneinfo import ZoneInfo
+    if not __debug__: raise RuntimeError("ASSERTIONS_DISABLED")
     u=pwd.getpwuid(os.getuid())
     if u.pw_name!="porotaadmin" or os.getuid()!=os.geteuid():
         raise ValueError("ROOTLESS_IDENTITY_UNVERIFIED")
@@ -282,7 +312,7 @@ def host():
     for role in ("observer","dashboard","shadow"):
         ctr=manager.check_role(state,role)
         assert ctr["State"]["Running"] and ctr["Image"]==IMAGE
-    result=manager.docker.command_result("container","exec",state["roles"]["observer"],"python","-B","-c",OBSERVER,SOURCE,TREE,LOW,HIGH,INSTALLED,timeout=65)
+    result=manager.docker.command_result("container","exec",state["roles"]["observer"],"python","-B","-c",OBSERVER,SOURCE,TREE,LOW,HIGH,INSTALLED,MODE,timeout=65)
     if result.returncode: raise ValueError("OBSERVER_READ_UNVERIFIED")
     output=json.loads(result.stdout)
     assert output["source_sha"]==SOURCE and output["source_tree"]==TREE and output["real_orders_sent"]==0 and output["query_only"] is True
@@ -298,23 +328,35 @@ def host():
     except Exception as ex:sched["latest_t10"]={"status":"NO_VERIFICADO","error":type(ex).__name__}
     units=(PREOPEN,"porota-iol-oauth-health-rc6.service","porota-snapshot-postclose-rc6.service","porota-candle-integrity-rc6.service","porota-local-eod-history-rc6.service","porota-runtime-evidence-rc6.service")
     report=[]
+    if MODE=="remaining": units=("porota-iol-oauth-health-rc6.service","porota-local-eod-history-rc6.service","porota-runtime-evidence-rc6.service")
+    journal_deadline=time.monotonic()+35
     for unit in units:
-        # Per-unit limit ensures busy units don't evict preopen/close records.
-        try:
-            r=subprocess.run(["/usr/bin/journalctl","--no-pager","-o","json","--since",datetime.fromisoformat(LOW+"T00:00:00").replace(tzinfo=ZoneInfo("America/Argentina/Buenos_Aires")).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),"--until",datetime.fromisoformat((date.fromisoformat(HIGH)+timedelta(days=1)).isoformat()+"T00:00:00").replace(tzinfo=ZoneInfo("America/Argentina/Buenos_Aires")).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),"--unit="+unit,"-n","200"],cwd="/",env=user.environment(),capture_output=True,text=True,timeout=4)
-            if r.returncode or len(r.stdout)>2*1024*1024:raise ValueError("JOURNAL_BOUND")
-            records=[]
-            for line in r.stdout.splitlines():
-                try:
-                    outer=json.loads(line);d=json.loads(outer.get("MESSAGE",""))
-                    if d.get("schema")!="porota.rootless.job.v1" or d.get("unit")!=unit: continue
-                    rec={k:tag(d.get(k)) for k in ("unit","state","real_orders_sent","exit_code","failure_signature","reason","phase")}
-                    rec["at"]=datetime.fromtimestamp(int(outer["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
-                    rec["matches_release"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
-                    records.append(rec)
-                except (ValueError,KeyError,AttributeError,TypeError):continue
-            report.append({"unit":unit,"status":"OBSERVED","sampled":len(r.stdout.splitlines()),"truncated_possible":len(r.stdout.splitlines())>=200,"records":records})
-        except Exception as ex:report.append({"unit":unit,"status":"NO_VERIFICADO","error":type(ex).__name__})
+        session=date.fromisoformat(LOW)
+        while session<=date.fromisoformat(HIGH):
+            # Project only schema-tagged job receipts, separately per day.
+            low=session.isoformat();high=(session+timedelta(days=1)).isoformat()
+            session+=timedelta(days=1)
+            try:
+                remain=journal_deadline-time.monotonic()
+                if remain<=0:raise ValueError("JOURNAL_TIME_BOUND")
+                tz=ZoneInfo("America/Argentina/Buenos_Aires")
+                art=lambda day:datetime.fromisoformat(day+"T00:00:00").replace(tzinfo=tz).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                r=subprocess.run(["/usr/bin/journalctl","--no-pager","-o","json","--since",art(low),"--until",art(high),"--unit="+unit,
+                                  "--grep=porota\\.rootless\\.job\\.v1","-n","361"],cwd="/",env=user.environment(),capture_output=True,text=True,timeout=min(4,remain))
+                if r.returncode or len(r.stdout)>2*1024*1024:raise ValueError("JOURNAL_BOUND")
+                records=[]
+                for line in r.stdout.splitlines():
+                    try:
+                        outer=json.loads(line);d=json.loads(outer.get("MESSAGE",""))
+                        if d.get("schema")!="porota.rootless.job.v1" or d.get("unit")!=unit: continue
+                        rec={k:tag(d.get(k)) for k in ("unit","state","real_orders_sent","exit_code","failure_signature","reason","phase")}
+                        rec["at"]=datetime.fromtimestamp(int(outer["__REALTIME_TIMESTAMP"])/1e6,timezone.utc).isoformat()
+                        if not low<=datetime.fromisoformat(rec["at"]).astimezone(tz).date().isoformat()<high:continue
+                        rec["matches_release"]=d.get("source_sha")==SOURCE and d.get("image_id")==IMAGE
+                        records.append(rec)
+                    except (ValueError,KeyError,AttributeError,TypeError):continue
+                report.append({"unit":unit,"day_art":low,"status":"OBSERVED","sampled":len(r.stdout.splitlines()),"truncated_possible":len(r.stdout.splitlines())>=361,"records":records})
+            except Exception as ex:report.append({"unit":unit,"day_art":low,"status":"NO_VERIFICADO","error":type(ex).__name__})
     sched["journal"]=report
     output["scheduler"]=sched
     with scheduler_lock(user):
@@ -325,6 +367,7 @@ def host():
 
 def main():
     import os,sys
+    if not __debug__: raise RuntimeError("ASSERTIONS_DISABLED")
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
@@ -332,6 +375,7 @@ def main():
     parser.add_argument("--through-day",type=date.fromisoformat,required=True)
     for field in ("deployment-sha","source-sha","source-tree","image-id","attempt"):
         parser.add_argument("--"+field,required=True)
+    parser.add_argument("--mode",choices=("all","remaining"),default="all")
     args=parser.parse_args()
     assert 0 <= (args.through_day-args.from_day).days <= 2
     assert date(2026,12,16)<=args.from_day<=args.through_day<=date(2026,12,18)
@@ -350,7 +394,7 @@ def main():
     text=Path(__file__).read_text().split("def main():",1)[0]
     for label,key in (("PRODUCT","deployment_sha"),("SOURCE","source_sha"),("TREE","source_tree"),("IMAGE","image_id")):
         text+=f"\n{label}={expected[key]!r}\n"
-    text+=f"\nLOW={args.from_day.isoformat()!r}\nHIGH={args.through_day.isoformat()!r}\nINSTALLED={installed!r}\n"
+    text+=f"\nLOW={args.from_day.isoformat()!r}\nHIGH={args.through_day.isoformat()!r}\nINSTALLED={installed!r}\nMODE={args.mode!r}\n"
     text+="\ntry:\n print(json.dumps(host(),allow_nan=False))\nexcept Exception as e:\n print(json.dumps({'status':'NO_VERIFICADO','error':type(e).__name__}))\n"
     result={"status":"NO_VERIFICADO","reason":"REMOTE_OBSERVATION_UNAVAILABLE"}
     try:
@@ -359,7 +403,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    if result.get("status")=="OBSERVED":
+    if result.get("status")=="OBSERVED" and args.mode=="all":
         day16=next((d for d in result["days"] if d["session_date_art"]=="2026-12-16"),None)
         if day16 and day16["ledger"].get("status")=="OBSERVED":
             from decimal import Decimal
@@ -369,16 +413,17 @@ def main():
             expected16={"fills":78,"closed":39,"net_ars":"-2380.602940"}
             matches=observed["fills"]==expected16["fills"] and observed["closed"]==expected16["closed"] and Decimal(observed["net_ars"])==Decimal(expected16["net_ars"])
             result["historical_baseline_check"]={"source":"1093#issuecomment-7784142711","scope":"PAPER_SPOT_EXCLUDING_FCI","expected":expected16,"observed":observed,"matches":matches}
+    result["probe_mode"]=args.mode
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"days",len(result.get("days",[])),"real_orders_sent",result.get("real_orders_sent"))
     if result.get("status")=="OBSERVED":
         for day in result["days"]:
-            print("SESSION",day["session_date_art"],"ledger",day["ledger"].get("status"),"decisions",day["decisions"].get("status"),"scanner",day["scanner"].get("status"))
+            print("SESSION",day["session_date_art"],"ledger",day.get("ledger",{}).get("status","NOT_REQUESTED"),"decisions",day.get("decisions",{}).get("status","NOT_REQUESTED"),"scanner",day.get("scanner",{}).get("status"))
     incomplete=[]
     if result.get("status")=="OBSERVED":
         for day in result["days"]:
-            incomplete.extend(day["session_date_art"]+"/"+k for k in ("ledger","decisions","opening_risk","scanner","fund_events") if day.get(k,{}).get("status")!="OBSERVED")
-        incomplete.extend(k for k in ("funds_current","exit_current","marks_current") if result.get(k,{}).get("status")!="OBSERVED")
+            incomplete.extend(day["session_date_art"]+"/"+k for k in (("ledger","decisions","opening_risk","scanner","fund_events") if args.mode=="all" else ("scanner",)) if day.get(k,{}).get("status")!="OBSERVED")
+        if args.mode=="all":incomplete.extend(k for k in ("funds_current","exit_current","marks_current") if result.get(k,{}).get("status")!="OBSERVED")
         incomplete.extend("journal/"+j["unit"] for j in result["scheduler"]["journal"] if j["status"]!="OBSERVED" or j.get("truncated_possible"))
         if (result.get("historical_baseline_check") or {}).get("matches") is False:incomplete.append("16HISTORICAL_BASELINE_MISMATCH")
         if incomplete:print("PARTIAL",",".join(incomplete))

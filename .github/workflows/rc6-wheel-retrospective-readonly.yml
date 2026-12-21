@@ -1,4 +1,4 @@
-name: "RC6 #306 retrospective 16–18 ART READ_ONLY"
+name: "RC6 #306 scanner/journal complement 16–18 ART READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -49,7 +49,7 @@ jobs:
           PY
           python3 -B ops/rc6_dashboard_content_audit/test_read_wheels_bounded_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Bounded historical ledger, admission, EXIT, FCI and journal probe
+      - name: Complete only scanner and journal gaps from 50706805711
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -59,12 +59,12 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B ops/rc6_dashboard_content_audit/read_wheels_bounded.py --from-day 2026-12-16 --through-day 2026-12-18 --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/wheels_16_18.json" --deployment-sha 83012fbfe52f0049026ec83cff87f03eef9f14c6 --source-sha 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b --source-tree 204c027bd786e73fc5e731e6986faabb714eb625 --image-id sha256:26b85ddc6e67e7231fc5eb24baec40cd0627e07203ad757770b0d0490aa433bc --attempt 49919216573-1
+          python3 -B ops/rc6_dashboard_content_audit/read_wheels_bounded.py --from-day 2026-12-16 --through-day 2026-12-18 --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/scanner_journal_remaining_16_18.json" --deployment-sha 83012fbfe52f0049026ec83cff87f03eef9f14c6 --source-sha 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b --source-tree 204c027bd786e73fc5e731e6986faabb714eb625 --image-id sha256:26b85ddc6e67e7231fc5eb24baec40cd0627e07203ad757770b0d0490aa433bc --attempt 49919216573-1 --mode remaining
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-wheel-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/wheels_16_18.json
+          path: ${{ runner.temp }}/evidence/scanner_journal_remaining_16_18.json
           if-no-files-found: error
           retention-days: 30

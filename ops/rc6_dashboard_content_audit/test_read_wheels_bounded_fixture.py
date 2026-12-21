@@ -42,11 +42,19 @@ with tempfile.TemporaryDirectory() as t:
     db.execute("INSERT INTO paper_family_lifecycle VALUES('fund','FCI_X','REDEEMED','ARS','FCI')")
     db.execute("INSERT INTO paper_family_lifecycle_events VALUES('fund','FCI','SUBSCRIBE_REQUESTED','-10','2026-12-15T15:00:00+00:00')")
     db.execute("INSERT INTO paper_family_lifecycle_events VALUES('fund','FCI','REDEEMED','11','2026-12-17T16:00:00+00:00')")
+    def scan(sha,tree):
+        return json.dumps({"feasible":True,"paper_family_scan":{"source_sha":sha,"source_tree":tree,"complete":True,
+          "eligible":{"ACCIONES":20},"selected":{"ACCIONES":2},"reads_started":{"ACCIONES":2},"fresh_pairs":{"ACCIONES":1},
+          "scanner_turns":{"ACCIONES":{"ENTRY_EVALUATION":1,"REJECTED":1}},"fresh_pair_identities":[["GGAL","ACCIONES","BYMA","ARS","CI"]],
+          "outcomes":"X"*100000},"active_plan":{"iol_dispatch_limit":4,"active_budget":{"status":"FEASIBLE"},"iol_rest_budget":{"scanner_batch_limit":8}}})
+    db.execute("INSERT INTO universe_cycle_metrics VALUES('2026-12-16T15:00:00+00:00','2026-12-16T15:00:20+00:00',?)",("prefix "+scan(source_before,tree_before),))
+    db.execute("INSERT INTO universe_cycle_metrics VALUES('2026-12-17T15:00:00+00:00','2026-12-17T15:00:20+00:00',?)",("prefix "+scan(source_now,tree_now),))
+    db.execute("INSERT INTO universe_cycle_metrics VALUES('2026-12-17T15:00:31+00:00','2026-12-17T15:00:51+00:00',?)",("prefix "+scan(source_now,tree_now),))
     db.commit();db.close()
     modules={'cg_paper_workspace':{'database_path':lambda:dbpath},'rc6_fund_paper_runtime':{'validate_native_lifecycle':lambda *a:dict(state='REDEEMED',entry={'symbol':'FCI_X'},paid='10',realized='1')},'bm_exit_supervisor':{'_iol_reader_proof_error':lambda *a:None}}
     for name,attrs in modules.items():
         m=types.ModuleType(name);m.__dict__.update(attrs);sys.modules[name]=m
-    sys.argv=['probe',source_now,tree_now,'2026-12-16','2026-12-18','2026-12-16T22:26:34+00:00']
+    sys.argv=['probe',source_now,tree_now,'2026-12-16','2026-12-18','2026-12-16T22:26:34+00:00','all']
     for k,v in [('POROTA_BUILD_SHA',source_now),('POROTA_CANDIDATE_TREE_SHA',tree_now),('POROTA_RC6_MARKET_PROVIDER','IOL_REST')]:os.environ[k]=v
     os.nice=lambda *_:None
     dest=io.StringIO()
@@ -71,4 +79,17 @@ with tempfile.TemporaryDirectory() as t:
     assert len(out['days'][0]['fund_events']['active_at_start'])==len(out['days'][1]['fund_events']['active_at_start'])==1
     assert out['days'][2]['fund_events']['active_at_start']==[]
     assert out['funds_current']['status']==out['exit_current']['status']==out['marks_current']['status']=='OBSERVED'
-    print('Synthetic local schema/empty-day/GO/ledger/EXIT success')
+    old=out['days'][0]['scanner']['by_recorded_release'][0]
+    new=out['days'][1]['scanner']['by_recorded_release'][0]
+    assert old['sha']==source_before and old['families']['ACCIONES']['selected']==2
+    assert new['sha']==source_now and new['cycles']==2 and new['families']['ACCIONES']['selected']==4
+    assert new['families']['ACCIONES']['distinct_fresh_keys']==1 and new['last']['dispatch_limit']==4
+    assert out['days'][1]['scanner']['projected_chars']<2000
+    sys.argv[-1]='remaining'
+    dest=io.StringIO()
+    with contextlib.redirect_stdout(dest):
+        exec(compile(observer,'observer','exec'),{})
+    retry=json.loads(dest.getvalue())
+    assert all('ledger' not in day and 'decisions' not in day and day['scanner']['status']=='OBSERVED' for day in retry['days'])
+    assert 'funds_current' not in retry and retry['days'][1]['scanner']==out['days'][1]['scanner']
+    print('Synthetic local schema/empty-day/GO/ledger/EXIT/projected scanner/remaining-only success')
