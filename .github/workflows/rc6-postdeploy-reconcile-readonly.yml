@@ -1,0 +1,77 @@
+name: "RC6 #306 fine historical RCA and reconciliation 16–18 ART READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-287-continuity-20261214]
+    paths: ['.github/workflows/rc6-postdeploy-reconcile-readonly.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  authenticated-content:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-287-continuity-20261214' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
+          path: installed-code
+          persist-credentials: false
+      - name: Pin the installed release and exact receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 83012fbfe52f0049026ec83cff87f03eef9f14c6
+          test "$(git -C installed-code rev-parse HEAD)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 204c027bd786e73fc5e731e6986faabb714eb625
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .name)" = porota-runtime-49919216573-1
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .expired)" = false
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .digest)" = sha256:13ad6cc86aed53d7dd4f66db503d5c01586fd73a534e145bacd84df934826ae5
+          umask 077
+          mkdir -p "$RUNNER_TEMP/rc6-attestation"
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453/zip > "$RUNNER_TEMP/rc6-attestation/runtime.zip"
+          echo '13ad6cc86aed53d7dd4f66db503d5c01586fd73a534e145bacd84df934826ae5  '"$RUNNER_TEMP/rc6-attestation/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/rc6-attestation/runtime.zip" runtime.json > "$RUNNER_TEMP/rc6-attestation/runtime.json"
+      - name: Check probe syntax, embedded query and snapshot fixture
+        run: |
+          python3 -B - <<'PY'
+          import ast,pathlib
+          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py")
+          tree=ast.parse(p.read_text())
+          compile(tree,"probe","exec")
+          for stmt in tree.body:
+              if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER":
+                  compile(ast.literal_eval(stmt.value),"embedded","exec")
+          PY
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/test_read_postdeploy_reconcile_fixture.py --baseline
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read exact historical ledger and per-family causal receipts
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 -B ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py --phase baseline_diagnostic --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/fine_historical_rca_16_18.json" --deployment-sha 83012fbfe52f0049026ec83cff87f03eef9f14c6 --source-sha 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b --source-tree 204c027bd786e73fc5e731e6986faabb714eb625 --image-id sha256:26b85ddc6e67e7231fc5eb24baec40cd0627e07203ad757770b0d0490aa433bc --attempt 49919216573-1
+      - name: Preserve sanitized observation only
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-fine-rca-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/fine_historical_rca_16_18.json
+          if-no-files-found: error
+          retention-days: 30
