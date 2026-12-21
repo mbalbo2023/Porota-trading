@@ -1,0 +1,43 @@
+name: "RC6 cancel only superseded READ_ONLY run #591"
+on:
+  push:
+    branches: [audit/rc6-287-continuity-20261214]
+    paths: ['.github/workflows/rc6-cancel-superseded-readonly-591.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cancel-exact:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-287-continuity-20261214' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Cancel only the exact redundant queued run if it has no jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          root='repos/mbalbo2023/Porota-trading/actions/runs/50705401563'
+          run="$(gh api "$root")"
+          jq -e '.id == 50705401563 and .run_number == 591 and .name == "RC6 Market Watch READ_ONLY" and .event == "workflow_dispatch" and .head_sha == "20454543f615088fe7e64dae5326915e184f4cd4"' <<< "$run" >/dev/null
+          status="$(jq -r '.status' <<< "$run")"
+          if [[ "$status" == completed ]]; then echo "Already terminal"; exit 0; fi
+          test "$status" = queued
+          test "$(gh api "$root/jobs" --jq .total_count)" = 0
+          # The UI cancellation already returned failure. Use official endpoint once.
+          gh api --method POST "$root/cancel" || {
+            test "$(gh api "$root" --jq .status)" = queued
+            test "$(gh api "$root/jobs" --jq .total_count)" = 0
+            gh api --method POST "$root/force-cancel"
+          }
+          for _ in $(seq 1 6); do
+            gh api "$root" --jq '{id,status,conclusion}'
+            [[ "$(gh api "$root" --jq .status)" != completed ]] || exit 0
+            sleep 5
+          done
+          echo "::error::Read-only diagnostic cancellation not confirmed"; exit 1
