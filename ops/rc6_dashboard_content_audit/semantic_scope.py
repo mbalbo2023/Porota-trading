@@ -14,7 +14,7 @@ SOURCES = {
     "/en-vivo/capacidad": ("SELECTION_RECEIPTS", "DISPATCH_RUNTIME_RECEIPTS", "paper_positions", "trade_gate_evaluations"),
     "/en-vivo/workers": ("observer_state", "WORKER_RECEIPTS"),
     "/en-vivo/fuentes": ("WORKER_RECEIPTS", "PROVIDER_RECEIPTS", "SELECTION_RECEIPTS"),
-    "/trading": ("FAMILY_RUNTIME_RECEIPTS", "candidate_identity_v2", "SHADOW_GENERATION"),
+    "/trading": ("FAMILY_RUNTIME_RECEIPTS", "candidate_identity_v2", "financial_instrument_catalog", "SHADOW_GENERATION"),
     "/trading/equity-spot": ("candidate_identity_v2", "VARIANT_MARKET_RECEIPTS", "VARIANT_ADMISSION_RECEIPTS"),
     "/trading/scalping": ("candidate_identity_v2", "intraday_scalping_iol_cycles", "VARIANT_ADMISSION_RECEIPTS"),
     "/trading/renta-fija": ("candidate_identity_v2", "VARIANT_CONTRACT_RECEIPTS", "VARIANT_ADMISSION_RECEIPTS"),
@@ -26,7 +26,7 @@ SOURCES = {
     "/universo/tradeability": ("SHADOW_GENERATION",),
     "/universo/coverage": ("SHADOW_GENERATION", "SELECTION_RECEIPTS", "SECTOR_COVERAGE_RECEIPTS"),
     "/universo/excluidos": ("SHADOW_GENERATION", "EXCLUSION_RECEIPTS"),
-    "/universo/familias": ("FAMILY_RUNTIME_RECEIPTS", "SHADOW_GENERATION", "candidate_identity_v2"),
+    "/universo/familias": ("FAMILY_RUNTIME_RECEIPTS", "SHADOW_GENERATION", "candidate_identity_v2", "financial_instrument_catalog"),
     "/instrumentos": ("candidate_identity_v2", "CATALOG_CONTRACT_RECEIPTS"),
     "/instrumentos/ficha": ("candidate_identity_v2", "EXACT_IDENTITY_RECEIPTS"),
     "/instrumentos/contrato": ("EXACT_CONTRACT_RECEIPTS", "candidate_identity_v2"),
@@ -64,7 +64,13 @@ SOURCES = {
 COMPARISONS = {
     "/": ("SQL_BRACKET", ("BALANCES_BY_CURRENCY", "OPEN_SPOT_POSITIONS", "TODAY_CLOSE_GROUPS")),
     "/en-vivo/capacidad": ("SQL_BRACKET", ("BOUNDED_HISTORICAL_EMERGENCY_POSITION_RECEIPT", "NO_LIVE_CLAIM")),
-    "/analitica": ("SQL_BRACKET", ("LATEST_PAPER_CLOSE_PERIOD", "NET_WIN_RATE", "NET_PNL", "FEES", "LAST_CLOSE_PER_CURRENCY")),
+    "/analitica": ("SQL_BRACKET", ("LATEST_PAPER_CLOSE_PERIOD", "NET_WIN_RATE", "NET_PNL", "FEES", "LAST_CLOSE_PER_CURRENCY", "VISIBLE_MOTOR_VERSION_GROUPS")),
+    "/trading": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS")),
+    "/universo": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS", "PAPER_PHYSICAL_INVENTORY")),
+    "/universo/familias": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS")),
+    "/analitica/salidas": ("VISIBLE_TEXT_STRUCTURE", ("FI_LIQUIDITY_RECEIPT_SCOPE_WHEN_PRESENT",)),
+    "/en-vivo/cierres": ("VISIBLE_TEXT_STRUCTURE", ("FI_LIQUIDITY_RECEIPT_SCOPE_WHEN_PRESENT",)),
+    "/en-vivo/posiciones": ("VISIBLE_TEXT_STRUCTURE", ("FI_LIQUIDITY_RECEIPT_SCOPE_WHEN_PRESENT",)),
     "/trading/tesoreria": ("SQL_BRACKET", ("FCI_CYCLE_COUNTS", "FULL_BOUNDED_FCI_PRIMARY_MOVEMENTS")),
     "/analitica/senales": ("COLD_WITNESS", ("FOUR_RATE_DENOMINATORS", "ZERO_SAMPLE_NOT_ZERO_RATE", "COST_BASIS_COUNTS", "EXACT_IDENTITY", "GENERATION_AND_HORIZON", "DISCLAIMERS")),
     "/analitica/experimentos": ("VISIBLE_TEXT_ARITHMETIC", ("REGISTERED_CASES", "RETAINED_SAMPLE", "HORIZON_COUNTS")),
@@ -81,6 +87,8 @@ def classify(path):
     if path.startswith("/trading?family_view=fuentes"):
         src=("FAMILY_SOURCE_RECEIPTS","PROVIDER_RECEIPTS")
     mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
+    wording={"/trading":("SAMPLED_MOTIVE_SCOPE_TEXT",),"/universo/familias":("SAMPLED_MOTIVE_SCOPE_TEXT",),
+             "/analitica":("LIQUIDITY_NOT_DIRECTIONAL_EDGE_TEXT",)}
     return dict(source_classes=src,comparison_type=mode,independently_compared_fields=fields if mode in ("SQL_BRACKET","COLD_WITNESS") else (),
-                rendered_semantic_fields=fields if mode not in ("SQL_BRACKET","COLD_WITNESS") else (),
+                rendered_semantic_fields=fields if mode not in ("SQL_BRACKET","COLD_WITNESS") else wording.get(path,()),
                 other_fields_source_verified=False)

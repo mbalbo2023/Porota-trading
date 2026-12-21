@@ -9,7 +9,7 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from semantic_sql import OBSERVER,HOST
-from semantic_compare import money, clock, key, home, interpret, full_ledger
+from semantic_compare import money, clock, key, home, interpret, full_ledger, family_scope_text, performance_scope_text, fi_detail_scope
 from semantic_visual_audit import experiment_reconciliation
 from semantic_scope import SOURCES, classify
 
@@ -20,7 +20,8 @@ def main():
     from rc6_trader_dashboard.navigation import CANONICAL_PATHS
     assert set(CANONICAL_PATHS)==set(SOURCES) and len(SOURCES)==53
     assert classify("/")["comparison_type"]=="SQL_BRACKET"
-    assert not classify("/universo")["independently_compared_fields"]
+    assert "REFERENCE_CATALOG_COUNTS" in classify("/universo")["independently_compared_fields"]
+    assert "SAMPLED_MOTIVE_SCOPE_TEXT" in classify("/trading")["rendered_semantic_fields"]
     assert classify("/analitica/experimentos")["comparison_type"]=="VISIBLE_TEXT_ARITHMETIC"
     compile(HOST,"host","exec")
     compile(OBSERVER,"observer","exec")
@@ -84,6 +85,11 @@ def main():
             CREATE TABLE observer_state(id,mode,real_orders_sent);
             INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);
             CREATE TABLE trade_gate_evaluations(id,detail_json);
+            CREATE TABLE financial_instrument_catalog(instrument_type);
+            CREATE TABLE candidate_identity_v2(instrument_type,can_simulate,status);
+            INSERT INTO financial_instrument_catalog VALUES ('ACCIONES'),('ACCIONESUSA'),('FCI_EXTERIOR'),('INDICES'),('FCI_LOCAL');
+            INSERT INTO candidate_identity_v2 VALUES ('ACCIONES',1,'AVAILABLE'),('ACCIONESUSA',1,'AVAILABLE'),
+                ('FCI_EXTERIOR',1,'AVAILABLE'),('INDICES',1,'AVAILABLE'),('FCI_LOCAL',1,'AVAILABLE');
             CREATE TABLE paper_positions(currency,asset_class,strategy_version,net_pnl,entry_cost,exit_cost,closed_at,source,status);
             CREATE TABLE paper_equity_by_currency(id,measured_at,cash,exposure,equity,currency);
             CREATE TABLE paper_family_lifecycle(instrument,state,lifecycle_id,ledger_total,updated_at,family);
@@ -113,6 +119,38 @@ def main():
         perf=actual["latest"]["currencies"]["ARS"]
         assert perf["n"]==3 and perf["wins"]==1 and Decimal(perf["net"])==2 and Decimal(perf["fees"])==Decimal("0.9")
         assert actual["book"]["redeemed"][0]["realized"]=="5"
+        assert actual["catalog"]["paper"]["ACCIONES"]=={"n":1,"ledger":1,"ready":1}
+        assert actual["catalog"]["paper"]["FCI"]=={"n":1,"ledger":1,"ready":1}
+        assert actual["catalog"]["reference"]["ACCIONES_USA"]=={"n":1,"labels":["ACCIONESUSA"]}
+        panel={"title":"Referencias SHADOW fuera de las 10 familias PAPER",
+            "text":"Estos inventarios no otorgan admisión ni se suman a las variantes de ejecución PAPER.",
+            "items":[{"links":[[label,"/instrumentos?family="+label] for label in row["labels"]],
+                      "text":" · ".join(row["labels"])+f" · {row['n']} variantes del inventario. SHADOW; sin admisión PAPER"}
+                      for row in actual["catalog"]["reference"].values()]}
+        body="Motivo observado del corte · muestra de hasta 256 registros del ciclo · no es la causa de toda la familia"
+        dialogues=[{"Familia":f,"Variantes en catálogo":str(row["n"]),"Aptas en el registro de catálogo":str(row["ready"])}
+                   for f,row in actual["catalog"]["paper"].items()]
+        assert family_scope_text(panel,body,dialogues,[],actual,"/trading")["matched"]
+        wrong=copy.deepcopy(panel)
+        wrong["items"][0]["text"]=wrong["items"][0]["text"].replace("1 variantes","2 variantes")
+        assert not family_scope_text(wrong,body,dialogues,[],actual,"/trading")["matched"]
+        assert not family_scope_text(panel,body,dialogues+[{"Familia":"INDICES","Variantes en catálogo":"1"}],[],actual,"/trading")["matched"]
+        assert not family_scope_text(panel,"Motivo",dialogues,[],actual,"/trading")["matched"]
+        perf_body="Versión del motor. El agregado por familia y versión del motor incluye todos los resultados, también los de pruebas de liquidez. No es una medición de ventaja económica por objetivo de estrategia."
+        perf_rows=[{"Moneda":"ARS","Familia":"CEDEARS","Versión del motor":"EXAMPLE","Cierres":"3",
+                    "PnL neto":"2,00 ARS","Costos":"0,90 ARS","Win rate":"33,33 %"}]
+        assert performance_scope_text(perf_body,perf_rows,actual)["matched"]
+        wrong_label=[{k if k!="Versión del motor" else "Estrategia":v for k,v in perf_rows[0].items()}]
+        assert not performance_scope_text(perf_body.replace("Versión del motor","Estrategia"),wrong_label,actual)["matched"]
+        assert not performance_scope_text(perf_body,[{**perf_rows[0],"Versión del motor":"WRONG"}],actual)["matched"]
+        detail=block()
+        disclaimer="Permiso para probar liquidez en PAPER, sin pronóstico de ganancia."
+        detail["fields"]=[["Alcance económico acreditado","Prueba de liquidez PAPER"],["Objetivo de la admisión",disclaimer],
+                           ["Neto al bid registrado · escenario, no cierre","-1,00 ARS"],["Economía prevista en la entrada",disclaimer]]
+        assert fi_detail_scope({"dialogs":[{"content":detail}]})["matched"]
+        detail["fields"][-1][-1]="Ganancia prevista"
+        assert not fi_detail_scope({"dialogs":[{"content":detail}]})["matched"]
+        assert fi_detail_scope({"dialogs":[]})["sample_state"]=="NO_VISIBLE_SAMPLE"
     print("SEMANTIC_AUDIT_LOCAL_FIXTURES PASS")
 
 if __name__=="__main__":

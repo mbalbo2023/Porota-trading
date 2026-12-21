@@ -336,3 +336,105 @@ def signals(item,expected_rows,source):
     # not the separate technical "Estado de lectura" detail control.
     visible=[dialogs[target] for target in expected_rows if target in dialogs]
     return signal_rows_from_text(visible,item["surface"]["text"],source)
+
+
+def dialog_fields(item):
+    """Only fields that were actually displayed after opening each detail."""
+    return [{norm(k):norm(v) for k,v in d["content"]["fields"]} for d in item["dialogs"]]
+
+
+def family_scope_text(panel,body,dialogs,cards,snapshot,path):
+    """Verify visible reference namespace counts and all 10 PAPER catalog rows against SQL."""
+    expected=snapshot["catalog"]
+    checks={"reference_panel":panel.get("title")=="Referencias SHADOW fuera de las 10 familias PAPER",
+            "reference_disclaimer":"Estos inventarios no otorgan admisión ni se suman a las variantes de ejecución PAPER." in norm(panel.get("text",""))}
+    labels_expected={tuple(row["labels"]):(f,row["n"]) for f,row in expected["reference"].items()}
+    actual=set()
+    for li in panel.get("items",[]):
+        try:
+            labels=tuple(norm(label) for label,href in li["links"])
+            family,n=labels_expected[labels]
+            assert labels not in actual
+            actual.add(labels)
+            assert all(urlsplit(href).path=="/instrumentos" and parse_qs(urlsplit(href).query)=={"family":[label]}
+                       for label,href in li["links"])
+            assert f" · {n} variantes del inventario." in norm(li["text"])
+            assert "SHADOW" in li["text"] and "sin admisión PAPER" in li["text"]
+        except (AssertionError,KeyError,TypeError,ValueError):
+            checks["invalid_reference"]=False
+    checks["reference_denominator"]=actual==set(labels_expected) and len(panel.get("items",[]))==len(labels_expected)
+    observed={}
+    for fields in dialogs:
+        family=fields.get("Familia")
+        n=fields.get("Variantes en catálogo")
+        if family is None or n is None:
+            continue
+        if family in observed or family not in expected["paper"]:
+            checks["paper_duplicate_or_wrong_scope"]=False
+        observed[family]=fields
+    checks["paper_family_denominator"]=set(observed)==set(expected["paper"])
+    for family,row in expected["paper"].items():
+        fields=observed.get(family,{})
+        ready_label="Aptas según el registro original" if path=="/universo" else "Aptas en el registro de catálogo"
+        checks[f"paper_{family}"]=(fields.get("Variantes en catálogo")==money(row["n"],decimals=0)
+                                    and fields.get(ready_label)==money(row["ready"],decimals=0))
+    if path=="/universo":
+        total=sum(row["n"] for row in expected["paper"].values())
+        checks["physical_total"]=[v for t,v,_ in cards if t=="Inventario físico por familia"]==[money(total,decimals=0)]
+        checks["all_registry_not_admission"]="catálogo completo, no admisión PAPER" in norm(body)
+    else:
+        checks["sampled_motive"]=("Motivo observado del corte" in norm(body) or any("Motivo observado del corte" in fields for fields in dialogs)) and "muestra de hasta 256 registros del ciclo" in norm(body) and "no es la causa de toda la familia" in norm(body)
+    return {"matched":all(checks.values()),"checks":checks,"paper_families":len(observed),"reference_families":len(actual)}
+
+
+def family_scope(root,item,snapshot,path):
+    panel=root.evaluate("""n => {const matches=[...n.querySelectorAll('section.panel')].filter(s=>s.getClientRects().length &&
+      s.querySelector(':scope > h2')?.innerText==='Referencias SHADOW fuera de las 10 familias PAPER');
+      if(matches.length!==1)return {};
+      const s=matches[0];return {title:s.querySelector('h2').innerText,text:s.innerText,items:[...s.querySelectorAll('li')].map(li=>({
+      text:li.innerText,links:[...li.querySelectorAll('a')].map(a=>[a.innerText,a.getAttribute('href')])}))};}""")
+    return family_scope_text(panel,item["surface"]["text"],dialog_fields(item),extract_cards(root),snapshot,path)
+
+
+def performance_scope_text(body,dialogs,snapshot):
+    body=norm(body)
+    checks={"version_label":"Versión del motor" in body or any("Versión del motor" in fields for fields in dialogs),
+            "liquidity_not_edge":"El agregado por familia y versión del motor incluye todos los resultados, también los de pruebas de liquidez." in body
+              and "No es una medición de ventaja económica por objetivo de estrategia." in body}
+    groups={(r["currency"],r["family"],r["strategy"]):r for r in snapshot["latest"]["groups"]}
+    actual=set()
+    for fields in dialogs:
+        if "Versión del motor" not in fields: continue
+        identity=(fields.get("Moneda"),fields.get("Familia"),key(fields["Versión del motor"]))
+        ref=groups.get(identity)
+        if ref is None or identity in actual:
+            checks["invalid_group"]=False
+            continue
+        actual.add(identity)
+        cur=ref["currency"]
+        net=money(ref["net"],cur)
+        sign=Decimal(ref["net"])
+        accessible=("Resultado positivo: " if sign>0 else "Resultado negativo: " if sign<0 else "Resultado neutro: ")
+        if (fields.get("Cierres")!=money(ref["n"],decimals=0)
+            or fields.get("PnL neto") not in (net,accessible+net)
+            or fields.get("Costos")!=money(ref["fees"],cur)
+            or fields.get("Win rate")!=money(100*ref["wins"]/ref["n"])+" %"):
+            checks["groups_amounts"]=False
+    checks["visible_group_count"]=len(actual)==min(10,len(groups))
+    return {"matched":all(checks.values()),"checks":checks,"visible_groups":len(actual),"all_groups":len(groups)}
+
+
+def fi_detail_scope(item):
+    """Semantic claim only; never credit a model as an OOS result from visible text."""
+    observed=invalid=0
+    for fields in dialog_fields(item):
+        state=fields.get("Alcance económico acreditado")
+        if state!="Prueba de liquidez PAPER":
+            continue
+        observed+=1
+        if ("sin pronóstico de ganancia" not in fields.get("Objetivo de la admisión","")
+            or "Neto al bid registrado · escenario, no cierre" not in fields
+            or "sin pronóstico de ganancia" not in fields.get("Economía prevista en la entrada","")):
+            invalid+=1
+    return {"matched":not invalid,"scope":"VISIBLE_TEXT_ONLY","liquidity_receipts_visible":observed,
+            "contradictions":invalid,"sample_state":"OBSERVED" if observed else "NO_VISIBLE_SAMPLE"}

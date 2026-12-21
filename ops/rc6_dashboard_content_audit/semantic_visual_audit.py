@@ -14,7 +14,7 @@ import re
 import time
 import traceback
 
-from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals)
+from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, family_scope, performance_scope_text, fi_detail_scope, dialog_fields)
 from semantic_sql import sql_cut
 from semantic_scope import classify
 from semantic_shadow_transport import shadow_cut
@@ -133,10 +133,15 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
                     summary["sql"]=capacity(root,snapshot)
                 elif mode=="menus" and path=="/analitica":
                     summary["sql"]=performance(root,snapshot)
+                    summary["performance_scope"]=performance_scope_text(evidence["surface"]["text"],dialog_fields(evidence),snapshot)
+                elif mode=="menus" and path in ("/trading","/universo","/universo/familias"):
+                    summary["sql"]=family_scope(root,evidence,snapshot,path)
                 elif mode=="menus" and path=="/analitica/senales":
                     summary["shadow_source"]=signals(evidence,rows,shadow)
                 elif mode=="menus" and path=="/trading/tesoreria":
                     summary["sql"]=fund_ledger(root,page,base,snapshot,deadline)
+                if path in ("/en-vivo/cierres","/en-vivo/posiciones","/analitica/salidas"):
+                    summary["fi_scope"]=fi_detail_scope(evidence)
                 if path=="/analitica/experimentos":
                     scope=root.locator("[data-experiment-lab]").evaluate("""n=>({summary:n.innerText,
                      retained:n.querySelector('[data-experiment-retained]')?.dataset.experimentRetained ?? null,
@@ -147,6 +152,8 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
                 summary["verified"]=(summary["verified"] and not(summary["overflow"] or summary["unexplained_labels"])
                     and summary.get("sql",{"matched":True})["matched"]
                     and summary.get("shadow_source",{"matched":True})["matched"]
+                    and summary.get("performance_scope",{"matched":True})["matched"]
+                    and summary.get("fi_scope",{"matched":True})["matched"]
                     and summary.get("experiments",{"state":"RECONCILED"})["state"]=="RECONCILED"
                     and (path!="/sistema/validacion" or len(summary["milestones"])==12))
                 row[device]=summary
@@ -196,10 +203,10 @@ def main():
         output["shadow_source_comparisons"]=sum("shadow_source" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
         if (not errors and output["sql_values_stable"] and len(output["surface"])==output["expected"]
                 and all(row["verified"] for row in output["surface"])
-                and (args.mode!="menus" or (output["sql_source_comparisons"]==8 and output["shadow_source_comparisons"]==2))):
+                and (args.mode!="menus" or (output["sql_source_comparisons"]==14 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
-        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and eight home/capacity/performance/fund and two SHADOW COLD signal comparisons for menus; other business fields require their own source contracts."
+        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and fourteen SQL home/capacity/performance/fund/family-catalog comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
     except Exception as error:
         output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
     finally:

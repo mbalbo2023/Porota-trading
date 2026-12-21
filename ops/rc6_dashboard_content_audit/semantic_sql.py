@@ -73,7 +73,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
                     "fees":str(sum(x[1] for x in items)),
                     "wins":sum(x[0]>0 for x in items),"last":max(x[2] for x in items).isoformat()}
         return {
-            "groups":[dict(currency=c,strategy=key_version(s),**stats(items))
+            "groups":[dict(currency=c,family=f,strategy=key_version(s),**stats(items))
                       for (c,f,s),items in sorted(groups.items())],
             "currencies":{c:stats(items) for c,items in sorted(by_currency.items())},
             "count":len(rows)
@@ -141,8 +141,42 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
         except (AssertionError,KeyError,ValueError,TypeError,OverflowError):
             cap={"state":"INVALID_FACT"}
         break
+    # Separate scope from execution alias shortcuts. Read aggregate labels, never
+    # individual catalog records. The same SQL transaction brackets all panels.
+    paper_families=("ACCIONES","CEDEARS","ETFS","BONOS","LETRAS","OBLIGACIONES","OPCIONES","FUTUROS","CAUCIONES","FCI")
+    references={"ACCIONESUSA":"ACCIONES_USA","FCIEXTERIOR":"FCI_EXTERIOR","INDICES":"INDICES"}
+    aliases={"ACCION":"ACCIONES","EQUITY":"ACCIONES","STOCKS":"ACCIONES","CEDEAR":"CEDEARS","ETF":"ETFS",
+             "BONO":"BONOS","TITULOSPUBLICOS":"BONOS","LETRA":"LETRAS","ON":"OBLIGACIONES",
+             "OBLIGACIONESNEGOCIABLES":"OBLIGACIONES","OPCION":"OPCIONES","OPTIONS":"OPCIONES",
+             "FUTURO":"FUTUROS","FUTURES":"FUTUROS","CAUCION":"CAUCIONES","LEBAC":"LETRAS",
+             "NOBAC":"LETRAS","FCILOCAL":"FCI","FONDOSCOMUNES":"FCI"}
+    catalog={"paper":{f:{"n":0,"ledger":0,"ready":0} for f in paper_families},
+             "reference":{f:{"n":0,"labels":[]} for f in references.values()}}
+    def grouped_label(raw):
+        if not isinstance(raw,str): return None,None
+        compact=raw.strip().upper().replace("_","").replace("-","").replace(" ","")
+        return ("reference",references[compact]) if compact in references else ("paper",aliases.get(compact,compact))
+    inventories=db.execute("SELECT instrument_type,COUNT(*) FROM financial_instrument_catalog GROUP BY instrument_type LIMIT 129").fetchall()
+    candidates=db.execute("""SELECT instrument_type,COUNT(*),
+             SUM(CASE WHEN can_simulate=1 AND upper(status)='AVAILABLE' THEN 1 ELSE 0 END)
+             FROM candidate_identity_v2 GROUP BY instrument_type LIMIT 129""").fetchall()
+    assert len(inventories)<=128 and len(candidates)<=128
+    for raw,n in inventories:
+        scope,family=grouped_label(raw)
+        if family not in catalog.get(scope,{}): continue
+        assert 0<len(raw)<=64 and raw.isprintable() and type(n) is int and n>=0
+        catalog[scope][family]["n"]+=n
+        if scope=="reference": catalog[scope][family]["labels"].append(raw)
+    for raw,n,ready in candidates:
+        scope,family=grouped_label(raw)
+        if scope=="paper" and family in catalog["paper"]:
+            assert type(n) is int and type(ready) is int and 0<=ready<=n
+            catalog["paper"][family]["ledger"]+=n
+            catalog["paper"][family]["ready"]+=ready
+    for family,row in catalog["reference"].items():
+        row["labels"]=sorted(row["labels"]) or [family]
     snapshot=dict(day=day,latest_day=latest_day,balances=balances,open=opened,today=moneyrows(day),
-                  latest=moneyrows(latest_day),book=book,capacity=cap)
+                  latest=moneyrows(latest_day),book=book,capacity=cap,catalog=catalog)
     assert db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(observed_at=now.isoformat(),query_only=True,real_orders_sent=0,snapshot=snapshot),
