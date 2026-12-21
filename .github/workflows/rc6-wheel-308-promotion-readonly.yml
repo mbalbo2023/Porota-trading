@@ -1,4 +1,4 @@
-name: "RC6 #310 · focused three-menu physical-only dashboard observation READ_ONLY"
+name: "RC6 #310 · physical-only pre-promotion #1418 fresh exposure, pause and health READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -17,7 +17,7 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -43,28 +43,19 @@ jobs:
           gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17464876695/zip > "$RUNNER_TEMP/rc6-attestation/runtime.zip"
           echo '31e188fa6bff9e837f39ed30b4c56cf8beb0cf96457d10ed54d1cdd9af1c810b  '"$RUNNER_TEMP/rc6-attestation/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/rc6-attestation/runtime.zip" runtime.json > "$RUNNER_TEMP/rc6-attestation/runtime.json"
-      - name: Verify unchanged diagnostic helpers and prepare local browser
+      - name: Check probe syntax, embedded query and snapshot fixture
         run: |
-          set -Eeuo pipefail
-          cd "$GITHUB_WORKSPACE"
-          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = 03d3920b909a097974ad37b4cdc58433f70d1758
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_sql.py)" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_visual_audit.py)" = c5733456c94035415e34ad7e1018f2c771feeb02
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = 17c4a611a0b90bffd43fbbccd9d8c7348732af5d
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_transport.py)" = a32d89c338fe0d050c5cde28a303b1923e6275c6
-          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_witness.py)" = 18ac909e07dcdd13da452e1baef904d1cd2cb1f5
-          python3 -m venv "$RUNNER_TEMP/semantic"
-          "$RUNNER_TEMP/semantic/bin/pip" install --disable-pip-version-check playwright==1.55.0
-          command -v google-chrome >/dev/null
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_current_capacity_witness_fixture.py
           python3 -B - <<'PY'
           import ast,pathlib
-          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_dashboard_310_focus.py")
-          compile(ast.parse(p.read_text()),"probe","exec")
+          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_physical_310_after_integral_failure.py")
+          tree=ast.parse(p.read_text())
+          compile(tree,"probe","exec")
+          for stmt in tree.body:
+              if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER":
+                  compile(ast.literal_eval(stmt.value),"embedded","exec")
           PY
-      - name: Observe three parent/submenu paths on actual physical dashboard without certifying integral release
-        timeout-minutes: 4
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Verify current physical scope only; integral audit remains blocked
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -74,14 +65,13 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
-          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/read_dashboard_310_focus.py --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/dashboard_310_focus_observation.json"
+          python3 -B ops/rc6_dashboard_content_audit/read_physical_310_after_integral_failure.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/physical_310_readonly.json" --deployment-sha 83dd407352c8cbdde078e740ebaa1e7e2f807467 --source-sha e28e11e3b85bf42b192b043f0ffcdb8b6340a389 --source-tree a9eb4b435b3a315be5f51280f2a9af242355bc28 --image-id sha256:6da6da0b36ff8a427b3d7d0dfb6c97640b575221195003d4e6f9f3a3cefdce6c --attempt 50859154228-1
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-310-dashboard-focus-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/dashboard_310_focus_observation.json
+          name: rc6-310-physical-only-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/physical_310_readonly.json
           if-no-files-found: error
           retention-days: 30
 
