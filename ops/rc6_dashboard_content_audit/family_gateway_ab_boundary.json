@@ -1,0 +1,355 @@
+{
+  "label": "boundary_uniqueness_candidate",
+  "overall": {
+    "calls": {
+      "GGAL": 121,
+      "depth": 36,
+      "quote": 121,
+      "token": 121
+    },
+    "confusion": {
+      "FN": 0,
+      "FP": 0,
+      "TN": 85,
+      "TP": 36
+    },
+    "correct": 121,
+    "cpu_ms_median": 1.608,
+    "diagnoses": {
+      "MULTIPLE": 36,
+      "NONE": 12,
+      "None": 36,
+      "OVERFLOW": 1,
+      "UNVERIFIED": 36
+    },
+    "match_paths": {
+      "INTERMEDIATE": 36,
+      "None": 85
+    },
+    "outcome_counts": {
+      "HOLD": 85,
+      "MATCH": 36
+    },
+    "trials": 121,
+    "wall_ms_median": 1.708
+  },
+  "provenance": {
+    "checkout_head": "c259c13bee58040a4241eaa042600ac7983c5799",
+    "checkout_head_tree": "8874ec47f8c367e87acd8ff6c8221bb70ce04064",
+    "code_sha256": {
+      "iol_rest_readonly_rc6.py": "d21207e2074b5d7830b28088373c142a6bd9433d078f5872f9d484daa034990f",
+      "rc6_iol_market_gateway.py": "5972bf53d3ab3f9327ef320a0244ef759fe9c79b2660a1b21d9a1378dcee6fee",
+      "rc6_iol_trade_stream.py": "c3b35d6b8c691402e0da4cc0aa9eb9e92ae5f19761e2c9bd2a47ff70664a4745",
+      "tests/test_rc6_iol_migration_offhost.py": "0ec0d577e6126fb236085ab9b991f4de512196d116c87f918ef567dae2f0ce46"
+    },
+    "implementation": "CPython",
+    "input_schedule": "DETERMINISTIC_FIXED_CASES_NO_RNG",
+    "python": "3.12.16",
+    "script_sha256": "d708a0b3d96f83c842d20803a4bb7bbedcd92fccdde0d8adbfeee753e898350b"
+  },
+  "provider_requests": 0,
+  "real_orders_sent": 0,
+  "scenarios": {
+    "malformed_same_key": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.712,
+      "diagnoses": {
+        "UNVERIFIED": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.82
+    },
+    "multiple_same_bucket": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.419,
+      "diagnoses": {
+        "MULTIPLE": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.468
+    },
+    "multiple_split_bucket": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.304,
+      "diagnoses": {
+        "MULTIPLE": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.35
+    },
+    "out_of_order_same_key": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.809,
+      "diagnoses": {
+        "UNVERIFIED": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.952
+    },
+    "overflow_lossless_capture": {
+      "calls": {
+        "GGAL": 1,
+        "quote": 1,
+        "token": 1
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 1,
+        "TP": 0
+      },
+      "correct": 1,
+      "cpu_ms_median": 34.808,
+      "diagnoses": {
+        "OVERFLOW": 1
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 1
+      },
+      "outcome_counts": {
+        "HOLD": 1
+      },
+      "trials": 1,
+      "wall_ms_median": 36.153
+    },
+    "post_cutoff_print": {
+      "calls": {
+        "GGAL": 12,
+        "depth": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 0,
+        "TP": 12
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.705,
+      "diagnoses": {
+        "None": 12
+      },
+      "expected": "MATCH",
+      "match_paths": {
+        "INTERMEDIATE": 12
+      },
+      "outcome_counts": {
+        "MATCH": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.807
+    },
+    "retire_during_http": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.538,
+      "diagnoses": {
+        "UNVERIFIED": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.605
+    },
+    "same_timestamp_distinct_TS": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.46,
+      "diagnoses": {
+        "MULTIPLE": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.556
+    },
+    "unique_same_bucket": {
+      "calls": {
+        "GGAL": 12,
+        "depth": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 0,
+        "TP": 12
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.871,
+      "diagnoses": {
+        "None": 12
+      },
+      "expected": "MATCH",
+      "match_paths": {
+        "INTERMEDIATE": 12
+      },
+      "outcome_counts": {
+        "MATCH": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.936
+    },
+    "unique_split_bucket": {
+      "calls": {
+        "GGAL": 12,
+        "depth": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 0,
+        "TP": 12
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.728,
+      "diagnoses": {
+        "None": 12
+      },
+      "expected": "MATCH",
+      "match_paths": {
+        "INTERMEDIATE": 12
+      },
+      "outcome_counts": {
+        "MATCH": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.814
+    },
+    "zero_same_bucket": {
+      "calls": {
+        "GGAL": 12,
+        "quote": 12,
+        "token": 12
+      },
+      "confusion": {
+        "FN": 0,
+        "FP": 0,
+        "TN": 12,
+        "TP": 0
+      },
+      "correct": 12,
+      "cpu_ms_median": 1.465,
+      "diagnoses": {
+        "NONE": 12
+      },
+      "expected": "HOLD",
+      "match_paths": {
+        "None": 12
+      },
+      "outcome_counts": {
+        "HOLD": 12
+      },
+      "trials": 12,
+      "wall_ms_median": 1.513
+    }
+  },
+  "scope": "SYNTHETIC_OFFHOST_SAME_INPUTS_NOT_HISTORICAL_REPLAY"
+}
