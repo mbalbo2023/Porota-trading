@@ -1,0 +1,34 @@
+{
+  "schema": "rc6.debt-reentry-census.v1",
+  "source_zip_sha256": "791db26dd438beecf593ad52692eb09699148b1ef976f4dd0f9c053f47fd5fda",
+  "observed_release_source_sha": "23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b",
+  "method": "exact instrument key; exclude equal timestamp and later outcomes; same session only; factual subset, NOT counterfactual P&L",
+  "new_fills": null,
+  "alternative_pnl": null,
+  "days": [
+    {
+      "day": "2026-12-16",
+      "debt_closed": 36,
+      "distinct_debt_keys": 24,
+      "same_day_reentry_after_prior_known_loss": 11,
+      "factual_net_ars": "-229.927600",
+      "profitable": 0
+    },
+    {
+      "day": "2026-12-17",
+      "debt_closed": 42,
+      "distinct_debt_keys": 21,
+      "same_day_reentry_after_prior_known_loss": 21,
+      "factual_net_ars": "-432.469560",
+      "profitable": 0
+    },
+    {
+      "day": "2026-12-18",
+      "debt_closed": 44,
+      "distinct_debt_keys": 21,
+      "same_day_reentry_after_prior_known_loss": 23,
+      "factual_net_ars": "-391.625340",
+      "profitable": 0
+    }
+  ]
+}
