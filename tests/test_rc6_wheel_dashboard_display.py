@@ -73,8 +73,16 @@ class WheelDashboardTest(unittest.TestCase):
         self.assertIn("Aptitud del catálogo por familia", shadow)
         self.assertIn("Volver a seguimiento PAPER", shadow)
         universe = self.page("/universo")
-        self.assertIn("Embudo sin un corte verificable", universe)
+        self.assertIn("Embudo de observación sin corte verificable", universe)
+        self.assertIn("No se acredita la identidad de la base PAPER consultada.", universe)
         self.assertNotIn("id='operational-strip'", universe)
+        self.shadow.return_value = {"state":"COMMITTED_COHERENT_SHADOW", "report":{
+            "as_of":STAMP, "operational_funnel":{"status":"OBSERVED"}}}
+        learning_only = self.page("/universo")
+        self.assertIn("Embudo de observación sin corte verificable", learning_only)
+        self.assertIn("No se acredita la identidad de la base PAPER consultada.", learning_only)
+        self.assertNotIn("HOT prospectivos", learning_only)
+        self.shadow.return_value = REJECTED
         live = self.page("/en-vivo")
         self.assertIn("11:59:52 ART", live)
         self.assertRegex(live, r"Última recepción de mercado del scanner</b><span>[^<]*11:59:52 ART.*?"
