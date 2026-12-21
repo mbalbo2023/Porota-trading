@@ -1,0 +1,94 @@
+name: RC6 dependency comparison laboratory (proposed)
+on:
+  push:
+    branches:
+      - diag/rc6-dependency-lab-20261221
+    paths:
+      - 'ops/rc6_dependency_lab/**'
+      - '.github/workflows/rc6-dependency-lab.yml' 
+permissions:
+  contents: read
+jobs:
+  synthetic-finance:
+    # A single explicitly marked isolated owner push. Never retry or attach
+    # the experiment to normal CI/deploy. Integrator verifies push actor first.
+    if: >-
+      github.actor == 'mbalbo2023' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/diag/rc6-dependency-lab-20261221' &&
+      github.event.head_commit.message == 'chore(lab): run pinned synthetic dependency comparison once' 
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slot: "311"
+            abi: "311"
+            image: "python:3.11-slim@sha256:da047cb8f9d1d98e5c070f5300ba9f7274e33b8fc0e5be5ed88740aed1b95ba9"
+          - slot: "312"
+            abi: "312"
+            image: "python:3.12-slim"
+          - slot: "312-scipy118"
+            abi: "312"
+            image: "python:3.12-slim"
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: ops/rc6_dependency_lab
+      - name: Download wheel-only candidates, no execution of their code
+        env:
+          LAB_IMAGE: ${{ matrix.image }}
+          SLOT: ${{ matrix.slot }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          lab="$GITHUB_WORKSPACE/ops/rc6_dependency_lab"
+          out="$RUNNER_TEMP/rc6-dependency-lab"
+          mkdir -p "$out/wheels" "$out/receipts"
+          docker pull "$LAB_IMAGE"
+          id="$(docker image inspect --format '{{.Id}}' "$LAB_IMAGE")"
+          printf '%s\n' "$id" > "$out/receipts/image-id.txt"
+          docker image inspect --format '{{json .RepoDigests}}' "$LAB_IMAGE" > "$out/receipts/repo-digests.json"
+          # This container has no host env credentials, checkout except lab, deploy mounts or DB.
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$lab:/lab:ro" -v "$out/wheels:/wheels:rw" "$id" \
+            python -m pip --disable-pip-version-check download --no-cache-dir \
+              --index-url https://pypi.org/simple --only-binary=:all: \
+              -r "/lab/requirements-py$SLOT.txt" --dest /wheels
+          # Run only the checked-in stdlib wheel metadata reader, without network.
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v "$lab:/lab:ro" -v "$out/wheels:/wheels:ro" -v "$out/receipts:/receipts:rw" \
+            "$id" python -B /lab/wheel_lock.py /wheels "/lab/requirements-py$SLOT.txt" "$ABI" /receipts
+      - name: Immutable image and hash-locked offline fixture test
+        run: |
+          set -euo pipefail
+          lab="$GITHUB_WORKSPACE/ops/rc6_dependency_lab"
+          out="$RUNNER_TEMP/rc6-dependency-lab"
+          id="$(cat "$out/receipts/image-id.txt")"
+          # Network NONE and no source/host/account/DB mounts. Candidate packages
+          # are executed only as an unprivileged user inside an ephemeral container.
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g \
+              --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+              -e HOME=/tmp -e PIP_NO_CACHE_DIR=1 -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+              -v "$lab:/lab:ro" -v "$out/wheels:/wheels:ro" -v "$out/receipts:/receipts:ro" \
+              "$id" sh -eu -c '
+                python -m venv /tmp/labenv
+                /tmp/labenv/bin/python -m pip --disable-pip-version-check install --no-index \
+                  --find-links /wheels --require-hashes -r /receipts/requirements-resolved-hashes.txt >&2
+                /tmp/labenv/bin/python -m pip check >&2
+                /tmp/labenv/bin/python -B -m unittest discover -s /lab -p test_lab_fixtures.py >&2
+                /tmp/labenv/bin/python -B /lab/lab_finance.py
+              ' > "$out/receipts/lab-finance.json"
+      - name: Upload aggregate synthetic-only receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dependency-lab-py${{ matrix.slot }}
+          path: ${{ runner.temp }}/rc6-dependency-lab/receipts/*
+          if-no-files-found: error
+          retention-days: 7

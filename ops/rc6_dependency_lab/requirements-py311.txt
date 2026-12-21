@@ -1,0 +1,8 @@
+# Laboratory only: selected product numeric baseline plus candidate packages.
+numpy==2.4.6
+pandas==2.3.3
+scipy==1.17.1
+scikit-learn==1.9.1
+QuantLib==1.44.1
+vollib==1.0.11
+arch==9.0.0
