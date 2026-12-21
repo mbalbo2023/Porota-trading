@@ -124,6 +124,7 @@ PAPER_FAMILY_REASONS = {
     "OPTION_CURRENT_IDENTITY_UNVERIFIED": "Falta acreditar el contrato vigente de la opción",
     "SIGNAL_WARMUP": "La señal sigue reuniendo muestras",
     "IOL_REPO_NO_VERIFIED_TERMS": "La consulta no acreditó plazos de caución con vencimiento hábil para esta rueda.",
+    "CAUCION_REPO_BOOK_COUNTERPARTY_FILL_UNVERIFIED": "Hay una referencia de tasa del colocador; falta verificar liquidez de la contraparte y el modelo de ejecución PAPER.",
     "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS": "IOL confirmó los plazos, pero la consulta no devolvió una punta de libro utilizable.",
     "IOL_REPO_REFERENCE_SOURCE_UNVERIFIED": "La publicación disponible no acredita el estado de la sección de cauciones de IOL.",
     "IOL_REPO_REFERENCE_STALE_OR_FUTURE": "El reloj de la última consulta del libro está vencido o queda después del corte de evaluación.",
@@ -416,7 +417,7 @@ def _signal_cohort_measurements(row):
     bases = {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": "Contrato PAPER congelado",
         "LEGACY_GENERIC_FAMILY_SENSITIVITY": "Sensibilidad genérica",
         "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY": "Multiplicador/tarifa nativa congelada",
-        "LEGACY_BASIS_NO_VERIFICADO": "Base histórica no verificada"}
+        "LEGACY_BASIS_NO_VERIFICADO": "Base de costos histórica sin método acreditado"}
     def cost_basis(key, denominator):
         value = row.get(key)
         if (denominator is None or not isinstance(value, dict) or not set(value) <= set(bases)

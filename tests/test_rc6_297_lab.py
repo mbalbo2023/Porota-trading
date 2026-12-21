@@ -230,3 +230,25 @@ def test_zero_rate_is_not_missing_and_inconsistent_net_denominator_is_not_used()
     result = _signal_cohort_measurements(row)
     assert result["hit_rate_modeled_net_pct"] == "0"
     assert result["candidate_hit_rate_modeled_net_pct"] is None
+
+
+def test_historical_cost_basis_is_unaccredited_method_not_absent_receipt():
+    from rc6_trader_dashboard.datasets import _signal_cohort_measurements
+    from rc6_trader_dashboard.components import Field, value_html
+    row = {"observations": 3, "candidate_labels": 1, "net_economic_observations": 3,
+           "net_candidate_labels": 1, "distinct_native_market_inputs": 3, "path_censored_observations": 0,
+           "hit_rate_gross": 1, "candidate_hit_rate_gross": 1,
+           "hit_rate_modeled_net": 0, "candidate_hit_rate_modeled_net": 0,
+           "net_cost_basis_counts": {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": 1, "LEGACY_BASIS_NO_VERIFICADO": 2},
+           "net_candidate_cost_basis_counts": {"LEGACY_BASIS_NO_VERIFICADO": 1}}
+    values = _signal_cohort_measurements(row)
+    field = Field("net_cost_basis", "Bases de costo y denominadores")
+    shown = value_html(values, field)
+    assert shown == ("Contrato PAPER congelado: 1 (candidatas: 0); "
+                     "Base de costos histórica sin método acreditado: 2 (candidatas: 1)")
+    assert "SIN_RECIBO_PUBLICADO" not in shown
+    assert values["net_economic_observations"] == 3 and values["net_candidate_labels"] == 1
+    assert values["hit_rate_modeled_net_pct"] == "0"
+    malformed = dict(row, net_cost_basis_counts=None)
+    # Missing the entire cost-basis receipt is intentionally a distinct state.
+    assert _signal_cohort_measurements(malformed)["net_cost_basis"] == "NO_VERIFICADO"

@@ -1939,6 +1939,7 @@ class PaperBroker:
         This method does not call PPI/IOL, rewrite the catalog or grant entry.
         """
         audit = diagnostics if diagnostics is not None else {}
+        audit.pop("opening_block_reason_code", None)
         audit.update(status="UNDERLYING_CONTRACT_MISSING", entry_authority=False)
         if q.contract is None or not q.contract.underlying:
             return None
@@ -2007,7 +2008,13 @@ class PaperBroker:
                     audit["status"] = "UNDERLYING_BOOK_MISSING"
                     continue
                 if underlying.opening_block_reason:
+                    # The option remains HOLD. Preserve only a known internal
+                    # cause code, never the free text of a provider/catalog.
+                    from rc6_option_paper_strategy import underlying_opening_reason_code
                     audit["status"] = "UNDERLYING_OPENING_BLOCKED"
+                    if len(matches) == 1:
+                        audit["opening_block_reason_code"] = underlying_opening_reason_code(
+                            underlying.opening_block_reason)
                     continue
                 if underlying.time_error(at, require_trade=True,
                                          max_age_seconds=self.quote_max_age_seconds,

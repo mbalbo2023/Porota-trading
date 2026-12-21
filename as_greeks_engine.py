@@ -120,9 +120,13 @@ class ResultadoGriegas:
 # ---------------------------------------------------------------------------
 
 def _norm_cdf(x: float) -> float:
-    """Distribución normal acumulada. Se usa math.erf en vez de scipy para no
-    sumar una dependencia pesada por una sola función."""
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    """Distribución normal acumulada, con cola negativa numéricamente estable.
+
+    erfc evita la cancelación de 1 + erf(x / sqrt(2)) cuando x es negativo
+    y su probabilidad de cola es comparable o inferior a la precisión de
+    float. No introduce límites de volatilidad ni cambia el modelo europeo.
+    """
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
 def _norm_pdf(x: float) -> float:

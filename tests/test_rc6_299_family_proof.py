@@ -144,7 +144,8 @@ def test_repo_cache_rejects_conflicting_economics_or_missing_sides(repo_runtime,
     comparison = rows[0]["first_level_comparison"]
     publish(source, rows)
     offers, errors = iol_offers_from_store(store, at=AT)
-    assert len(offers) == 1 and not errors
+    from rc6_caucion_repo_book import COUNTERPARTY_FILL_UNVERIFIED
+    assert not offers and errors == [COUNTERPARTY_FILL_UNVERIFIED]
     for changed in ({"bid_diff": ["RATE"]}, {"ask_diff": ["AMOUNT"]}, {"ask_diff": ["OTHER"]},
                     {"bid_count": 1}, {"ask_count": 0}, {"rows": True}, {"parsed_rows_sha256": ""},
                     {"bid_diff": []}, {"other": "UNVERIFIED"}):

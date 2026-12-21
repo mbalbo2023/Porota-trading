@@ -69,13 +69,17 @@ def native_rows(tmp_path, tmp_path_factory, *, available=1000000):
 
 
 @pytest.mark.parametrize("available,principal", [(1000000, 100000), (50000, 5000)])
-def test_native_collector_places_restarts_and_settles_once_without_extra_publisher(
-        runtime, tmp_path, tmp_path_factory, available, principal):
+def test_legacy_native_lot_restarts_and_settles_once_after_fill_guard(
+        runtime, tmp_path, tmp_path_factory, available, principal, monkeypatch):
     store, source = runtime
     assert _read_tick(store, AT)["code"] == "IOL_REPO_REFERENCE_MISSING"
     rows = native_rows(tmp_path, tmp_path_factory, available=available)
     publish(source, rows)
-    placed = _read_tick(store, AT + timedelta(seconds=1))
+    # Construct the historic v1 lot in a test-only scope. Restore the new
+    # guard before restart/settlement to exercise backwards compatibility.
+    with monkeypatch.context() as historical:
+        historical.setattr(repo, "_native_counterparty_fill_error", lambda: "")
+        placed = _read_tick(store, AT + timedelta(seconds=1))
     assert placed["state"] == "PLACED_SIMULATED", placed
     repeated = _read_tick(PaperStore(store.path), AT + timedelta(seconds=2))
     assert repeated["paper_id"] == placed["paper_id"]
@@ -153,7 +157,7 @@ def test_fund_only_write_preserves_repo_proof_but_never_refreshes_the_book(
     assert updated["section_states"]["caucion:ARS"] == "REST_BOOK_REFERENCE_ONLY"
     assert updated["section_observed_at"]["caucion:ARS"] == AT.isoformat()
     offers, errors = repo.iol_offers_from_store(store, at=current)
-    assert len(offers) == 1 and errors == []
+    assert not offers and errors == [repo.COUNTERPARTY_FILL_UNVERIFIED]
     assert repo.iol_offers_from_store(store, at=AT + timedelta(seconds=91)) == (
         [], ["IOL_REPO_REFERENCE_STALE_OR_FUTURE"])
 
@@ -162,7 +166,9 @@ def test_native_costs_are_frozen_and_modified_ledger_fees_cannot_settle(
         runtime, tmp_path, tmp_path_factory, monkeypatch):
     store, source = runtime
     publish(source, native_rows(tmp_path, tmp_path_factory))
-    assert _read_tick(store, AT + timedelta(seconds=1))["state"] == "PLACED_SIMULATED"
+    with monkeypatch.context() as historical:
+        historical.setattr(repo, "_native_counterparty_fill_error", lambda: "")
+        assert _read_tick(store, AT + timedelta(seconds=1))["state"] == "PLACED_SIMULATED"
     with store.connect() as connection:
         position = dict(connection.execute("SELECT * FROM paper_cauciones").fetchone())
     offer = CaucionOffer(**json.loads(position["terms_json"]))
@@ -184,5 +190,57 @@ def test_installed_layout_reads_dataset_market_without_env_or_operator_ownership
     def operator_not_needed(*args, **kwargs):
         raise AssertionError("native PAPER model must not read a root-owned publisher pin")
     monkeypatch.setattr(operator, "_root_owned_receipt", operator_not_needed)
-    placed = _read_tick(store, AT + timedelta(seconds=1))
-    assert placed["state"] == "PLACED_SIMULATED", placed
+    held = _read_tick(store, AT + timedelta(seconds=1))
+    assert held["state"] == "HOLD" and held["code"] == repo.COUNTERPARTY_FILL_UNVERIFIED
+
+
+@pytest.mark.parametrize("ask_amount", [None, 1, 2000000])
+def test_new_reference_book_never_grants_fill_from_same_side_or_unverified_ask(
+        runtime, tmp_path, tmp_path_factory, ask_amount):
+    store, source = runtime
+    rows = native_rows(tmp_path, tmp_path_factory, available=1000000)
+    if ask_amount is None:
+        rows[0]["provider_book_sides"].pop("ask")
+    else:
+        rows[0]["provider_book_sides"]["ask"]["amount"] = ask_amount
+    # Exact bid and even a positive ask are observations, not proof of
+    # matching/queue execution. The reference is not modified by the gate.
+    publish(source, rows)
+    reference = (source / "iol_family_reference_latest.json").read_bytes()
+    assert repo.iol_offers_from_store(store, at=AT) == ([], [repo.COUNTERPARTY_FILL_UNVERIFIED])
+    tick = _read_tick(store, AT + timedelta(seconds=1))
+    assert tick["state"] == "HOLD" and tick["code"] == repo.COUNTERPARTY_FILL_UNVERIFIED
+    assert (source / "iol_family_reference_latest.json").read_bytes() == reference
+    with store.connect() as connection:
+        assert connection.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM paper_caucion_allocations").fetchone()[0] == 0
+        assert connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_direct_runtime_admission_cannot_reuse_legacy_bid_offer(runtime, tmp_path, tmp_path_factory):
+    from di_caucion_cash_sweep_runtime_hf6 import daily_sweep_request_id
+    store, source = runtime
+    rows = native_rows(tmp_path, tmp_path_factory)
+    publish(source, rows)
+    with store.connect() as db:
+        offers, errors = repo._native_reference_offers(store, db, AT)
+    legacy, = offers
+    assert not errors
+    broker = PaperBroker(store, initial_cash="2000000")
+    with pytest.raises(ValueError, match=repo.COUNTERPARTY_FILL_UNVERIFIED):
+        broker.place_caucion(legacy, 100000, daily_sweep_request_id(AT), AT)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_legacy_dashboard_bid_label_does_not_claim_tomador_or_fill():
+    from rc6_trader_dashboard.family_execution import _row
+    original = {"family": "CAUCIONES", "state": "OPEN", "source_at": AT.isoformat(),
+                "instrument": "PESOS1", "reason": "REPO_SHADOW_PLACED",
+                "basis": "OBSERVED_INPUT_MODEL", "provenance": {
+                    "fill_assumption": "TEN_PERCENT_OF_OBSERVED_BID", "entry_authority": False}}
+    projected = _row(original, AT)
+    label = projected["price_assumption"]
+    assert "monto bid del colocador" in label and "no acredita liquidez de contraparte ni ejecución" in label
+    assert original["provenance"]["fill_assumption"] == "TEN_PERCENT_OF_OBSERVED_BID"

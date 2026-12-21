@@ -53,13 +53,13 @@ def test_historical_journal_uses_art_day_and_dated_links(mixed):
         return BeautifulSoup(html,'html.parser').select_one('#terminal-content')
     selected=main({'rueda':'2026-12-04'})
     assert selected.select_one('input[name=rueda]')['value']=='2026-12-04'
-    assert [cell.text.strip() for cell in selected.select('#main-table td[data-label="Estrategia"]')] == ['FRI']
+    assert [cell.text.strip() for cell in selected.select('#main-table td[data-label="Versión del motor"]')] == ['FRI']
     assert selected.select_one('a[href="/analitica/contrafactuales?rueda=2026-12-04"]')
     assert not selected.select_one('a[href="/api/reports/action4"]')
     today=main({})
-    assert [cell.text.strip() for cell in today.select('#main-table td[data-label="Estrategia"]')] == ['SAT']
+    assert [cell.text.strip() for cell in today.select('#main-table td[data-label="Versión del motor"]')] == ['SAT']
     for invalid in ('2026-12-06','20261204','2026-02-30','2026-12-04Z'):
-        assert not main({'rueda':invalid}).select('#main-table td[data-label="Estrategia"]')
+        assert not main({'rueda':invalid}).select('#main-table td[data-label="Versión del motor"]')
 
 
 def test_archived_receipt_must_match_the_selected_session_source_and_release(mixed):

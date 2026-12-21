@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from math import ceil, isfinite
 from secrets import token_hex
+from sys import getsizeof
 from threading import Condition, Lock, Thread
 import time
 
@@ -32,6 +33,12 @@ RATE_LIMIT_SECONDS = 60
 # strategy's required event span without retaining the entire feed.
 WINDOW_BUCKET_SECONDS = 30
 WINDOW_BUCKETS = SCALPING_TEMPORAL_CONTRACT["lookback_limit_seconds"] // WINDOW_BUCKET_SECONDS + 2
+# The existing websocket transport limits are not strategy thresholds. Bound
+# the additional per-RPC witness to one receive queue's frame budget. Overflow
+# is explicit and cannot yield a falsely "unique" intermediate trade.
+WS_MAX_FRAME_BYTES = 64 * 1024
+WS_RECEIVE_QUEUE_HIGH_WATER = 16  # websockets.sync.client default
+QUOTE_MATCH_MEMORY_BUDGET = WS_MAX_FRAME_BYTES * WS_RECEIVE_QUEUE_HIGH_WATER
 
 
 class StreamError(RuntimeError):
@@ -162,7 +169,7 @@ def matched_trade(evidence, quote, received):
 MATCH_DIAGNOSTIC_VALUES = {
     **{f"{side}_match_{field}": frozenset(("MATCH", "MISMATCH", "UNVERIFIED", "ABSENT", "SCOPE_MISMATCH"))
        for side in ("before", "after") for field in ("price", "shares", "clock")},
-    "match_history": frozenset(("NOT_ELIGIBLE", "NONE", "MULTIPLE", "UNVERIFIED")),
+    "match_history": frozenset(("NOT_ELIGIBLE", "NONE", "MULTIPLE", "UNVERIFIED", "OVERFLOW")),
 }
 
 
@@ -203,6 +210,7 @@ class IOLTradeStream:
         self._wanted_revision = 0
         self._trades = {}
         self._windows = {}
+        self._quote_match_capture = None
         self._quotes = {}
         self._quotes_enabled = quotes
         self._accepted_frames = {"trade_at": 0, "quote_at": 0}
@@ -293,7 +301,85 @@ class IOLTradeStream:
                 rows.append(last)
             return tuple(dict(sample) for sample in rows)
 
+    def start_quote_match(self, key, *, clock=None):
+        """Pin the *complete observed* event sequence only for one in-flight REST quote.
+
+        The strategy history is intentionally sampled in 30s buckets. It
+        cannot prove uniqueness of an intermediate event in the REST RPC.
+        """
+        token = self._bearer()
+        with self._lock:
+            if (self._quote_match_capture is not None or not token
+                    or self._state != "SUBSCRIBED" or self._stream_token != token
+                    or key not in self._wanted or self._subscribed.get(key) != self._wanted[key]):
+                return None, None, None
+            prior = self._trades.get(key)
+            if not prior or not prior.get("stream_session") or prior.get("transport_key") != list(key):
+                return None, None, None
+            capture = {"key": key, "revision": self._wanted[key], "session": prior["stream_session"],
+                       "prior": dict(prior), "events": [], "bytes": 0, "status": "COMPLETE"}
+            started = aware_datetime((clock or self._clock)())
+            self._quote_match_capture = capture
+            return dict(prior), capture, started
+
+    def finish_quote_match(self, capture, *, received=None):
+        """Detach the window atomically with the last observed trade.
+
+        A socket/session/assignment change or incomplete collection cannot
+        authorize intermediate recovery. The handle is private to the gateway.
+        """
+        token = self._bearer()
+        with self._lock:
+            if capture is None or capture is not self._quote_match_capture:
+                return None, (), "UNVERIFIED"
+            self._quote_match_capture = None
+            key = capture["key"]
+            latest = self._trades.get(key)
+            if (not token or self._state != "SUBSCRIBED" or self._stream_token != token
+                    or self._wanted.get(key) != capture["revision"]
+                    or self._subscribed.get(key) != capture["revision"]
+                    or not latest or latest.get("stream_session") != capture["session"]
+                    or latest.get("transport_key") != list(key)):
+                return None, (), "UNVERIFIED"
+            events, status = tuple(capture["events"]), capture["status"]
+            if received is not None and status == "COMPLETE":
+                # The receive thread can observe another print between HTTP
+                # return and this lock. Its later knowledge is not the REST
+                # receipt's bookend. Use the last complete observation that
+                # was known at that causal cutoff, never a sampled fallback.
+                try:
+                    cutoff = aware_datetime(received)
+                    rows = (capture["prior"], *events)
+                    if any(aware_datetime(row["trade_at"]) > aware_datetime(row["received_at"])
+                           for row in rows):
+                        return None, (), "UNVERIFIED"
+                    receipts = tuple(aware_datetime(row["received_at"]) for row in rows)
+                    if receipts[0] > cutoff or any(later < earlier for earlier, later in zip(receipts, receipts[1:])):
+                        return None, (), "UNVERIFIED"
+                    known = tuple(row for row, clock in zip(rows, receipts) if clock <= cutoff)
+                    latest = known[-1]
+                    events = known[1:]
+                except (TypeError, KeyError, ValueError, OverflowError):
+                    return None, (), "UNVERIFIED"
+            return (dict(latest), ""), events, status
+
     def _remember_trade(self, key, sample):
+        capture = self._quote_match_capture
+        if capture is not None and key == capture["key"] and capture["status"] == "COMPLETE":
+            if sample.get("stream_session") != capture["session"]:
+                capture.update(status="UNVERIFIED", events=[])
+            else:
+                # Account the shallow dict, its bounded scalar fields and the
+                # only nested field (transport key) conservatively, including
+                # list allocations. Do not retain partially sampled history.
+                row = dict(sample)
+                size = getsizeof(row) + sum(getsizeof(k) + getsizeof(v) +
+                    (sum(getsizeof(item) for item in v) if isinstance(v, list) else 0)
+                    for k, v in row.items())
+                capture["bytes"] += size
+                capture["events"].append(row)
+                if capture["bytes"] + getsizeof(capture["events"]) > QUOTE_MATCH_MEMORY_BUDGET:
+                    capture.update(status="OVERFLOW", events=[])
         bucket = int(aware_datetime(sample["trade_at"]).timestamp()) // WINDOW_BUCKET_SECONDS
         rows = self._windows.setdefault(key, deque(maxlen=WINDOW_BUCKETS))
         if not rows or bucket > rows[-1][0]:
@@ -317,6 +403,9 @@ class IOLTradeStream:
 
     def _set_state(self, state, token=None, subscribed=()):
         with self._lock:
+            if (self._quote_match_capture is not None and
+                    (token is None or token != self._stream_token)):
+                self._quote_match_capture.update(status="UNVERIFIED", events=[])
             self._state, self._stream_token = state, token
             self._subscribed = (dict(subscribed) if isinstance(subscribed, dict) else
                                 {key: self._wanted[key] for key in subscribed if key in self._wanted})
@@ -353,7 +442,8 @@ class IOLTradeStream:
                 if pool is not None and not pool._session_allowed(token, authenticate=True):
                     continue
                 with connect(URL, proxy=None, open_timeout=5, close_timeout=1,
-                             ping_interval=None, max_size=64 * 1024) as socket:
+                             ping_interval=None, max_size=WS_MAX_FRAME_BYTES,
+                             max_queue=WS_RECEIVE_QUEUE_HIGH_WATER) as socket:
                     if pool is not None:
                         pool._socket_opened(slot)
                     self._session(socket, token, stop, pool=pool, slot=slot)
@@ -398,7 +488,20 @@ class IOLTradeStream:
                 sample, field = _best_quote(message, received), "quote_at"
             else:
                 sample, field = last_trade(message, received), "trade_at"
-            if sample is None or sample[0] not in active:
+            if sample is None:
+                # A malformed T frame explicitly for the pinned transport
+                # key might hide a second matching print. It does not become
+                # usable evidence and the RPC cannot claim a complete capture.
+                payload = message.get("msg")
+                if message.get("type") == "T" and isinstance(payload, dict):
+                    with self._lock:
+                        capture = self._quote_match_capture
+                        if (capture is not None and tuple(payload.get(k) for k in ("S", "M", "T")) == capture["key"]
+                                and active.get(capture["key"]) == capture["revision"]
+                                and self._wanted.get(capture["key"]) == capture["revision"]):
+                            capture.update(status="UNVERIFIED", events=[])
+                return
+            if sample[0] not in active:
                 return
             key, evidence = sample
             if field == "trade_at":
@@ -407,11 +510,25 @@ class IOLTradeStream:
             with self._lock:
                 cache = self._trades if field == "trade_at" else self._quotes
                 previous = cache.get(key)
+                capture = self._quote_match_capture
+                if (field == "trade_at" and capture is not None and capture["key"] == key
+                        and previous is not None and evidence[field] < previous[field]
+                        and self._wanted.get(key) == active[key]):
+                    # Accepted trade history is chronologically monotonic.
+                    # A late, earlier print makes a claimed complete RPC
+                    # sequence unverifiable; do not silently drop it there.
+                    capture.update(status="UNVERIFIED", events=[])
                 if (self._wanted.get(key) == active[key]
                         and (previous is None or evidence[field] >= previous[field])):
                     self._accepted_frames[field] += 1
                     repeated_trade = field == "trade_at" and previous is not None and all(
                         previous.get(name) == evidence.get(name) for name in TRADE_MARKER_FIELDS)
+                    if (field == "trade_at" and capture is not None and capture["key"] == key
+                            and "day_nominals" not in evidence and (repeated_trade or "TS" in message["msg"])):
+                        # With absent/invalid cumulative volume, two identical
+                        # marks can be a retransmission or distinct prints.
+                        # Preserve strategy dedup but never assert uniqueness.
+                        capture.update(status="UNVERIFIED", events=[])
                     if not repeated_trade:
                         cache[key] = evidence
                         if field == "trade_at":
@@ -1222,6 +1339,35 @@ class IOLTradeStreamPool:
                         if (retained := self._retained_trade(row, now)) is not None:
                             trades[key] = {**retained, "transport_key": list(key), "scalping_span": False}
             return tuple(sorted(trades.items()))
+
+    def start_quote_match(self, key, *, clock=None):
+        with self._lock:
+            token = self._bearer()
+            self._refresh_locked(token)
+            if (not token or not self._active() or self._blocked == "IOL_WS_AUTH_REJECTED"
+                    or key not in self._catalog or key in self._rejected_keys):
+                return None, None, None
+            slot = self._slot_for(key)
+            if slot is None:
+                return None, None, None
+            prior, capture, started = self._streams[slot].start_quote_match(key, clock=clock)
+            return prior, (slot, capture) if capture is not None else None, started
+
+    def finish_quote_match(self, handle, *, received=None):
+        if handle is None:
+            return None, (), "UNVERIFIED"
+        slot, capture = handle
+        with self._lock:
+            # Always detach, including revocation/rotation during the HTTP read.
+            result = self._streams[slot].finish_quote_match(capture, received=received)
+            token = self._bearer()
+            self._refresh_locked(token)
+            key = capture["key"]
+            if (not token or not self._active() or self._blocked == "IOL_WS_AUTH_REJECTED"
+                    or key not in self._catalog or key in self._rejected_keys
+                    or slot != self._slot_for(key)):
+                return None, (), "UNVERIFIED"
+            return result
 
     def trade_series(self, key):
         with self._lock:

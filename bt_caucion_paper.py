@@ -368,7 +368,7 @@ def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id,
         configured_paper_schedule, daily_sweep_request_id, obligation_snapshot_from_ledger,
         paper_sweep_enabled, required_reserve,
     )
-    from rc6_caucion_repo_book import iol_offers_from_store
+    from rc6_caucion_repo_book import iol_offers_from_store, COUNTERPARTY_FILL_UNVERIFIED, NATIVE_FILL_POLICY
 
     if not paper_sweep_enabled():
         return "CAUCION_REPO_BOOK_SWEEP_DISABLED"
@@ -376,12 +376,13 @@ def _runtime_iol_caucion_book_error(store, connection, offer, at, *, request_id,
     if (schedule is None or not schedule["sweep_start_at"] <= at < schedule["order_cutoff_at"]
             or request_id != daily_sweep_request_id(at)):
         return "CAUCION_REPO_BOOK_OUTSIDE_SWEEP"
-    verified, _ = iol_offers_from_store(store, at=at, connection=connection)
+    verified, errors = iol_offers_from_store(store, at=at, connection=connection)
     if offer not in verified:
+        if offer.paper_fill_policy == NATIVE_FILL_POLICY and COUNTERPARTY_FILL_UNVERIFIED in errors:
+            return COUNTERPARTY_FILL_UNVERIFIED
         return "CAUCION_REPO_BOOK_OR_TERMS_UNVERIFIED"
     deadline = schedule["liquidity_deadline"]
     if aware_datetime(offer.maturity_at) > deadline:
-        from rc6_caucion_repo_book import NATIVE_FILL_POLICY
         from rc6_caucion_horizon import native_review
         if offer.paper_fill_policy != NATIVE_FILL_POLICY:
             return "CAUCION_REPO_BOOK_MATURITY_OUTSIDE_LIQUIDITY_WINDOW"

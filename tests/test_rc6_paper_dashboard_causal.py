@@ -423,6 +423,38 @@ def test_decision_drawer_renders_the_five_identity_parts_and_first_filter(ledger
         assert text in html
 
 
+def test_decision_drawer_distinguishes_record_origin_from_quote_provenance(ledger):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard.views_live import render
+    from rc6_trader_dashboard.navigation import BY_KEY
+
+    for symbol in ("NATIVE", "LEGACY", "CONFLICT"):
+        currency = "USD" if symbol == "CONFLICT" else "ARS"
+        ledger.record_decision(symbol, event(symbol), "HOLD", Decimal(0), "HOLD_FIXTURE",
+                               {"currency": currency, "family": "ACCIONES", "market":"BYMA", "settlement":"A-24HS"})
+    with ledger.connect() as db:
+        db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='LEGACY'")
+        db.execute("UPDATE paper_decisions SET source='LEGACY_IMPORT' WHERE decision_key='LEGACY'")
+        origins = dict(db.execute("SELECT symbol,source FROM paper_decisions"))
+    expected = {"NATIVE": "paper_decisions + decision_evidence_snapshots",
+                "LEGACY": "paper_decisions", "CONFLICT": "paper_decisions (recibo en conflicto)"}
+    rows = decision_rows(ledger)
+    assert {s: row["decision_source"] for s,row in rows.items()} == origins
+    assert {s: row["source"] for s,row in rows.items()} == expected
+    with Store(ledger.path, now=at()) as ro:
+        doc = BeautifulSoup(render(Projection(ro), BY_KEY["en-vivo"], "decisiones"), "html.parser")
+    for row in doc.select("tr[data-row=true]"):
+        symbol = row.select_one('td[data-label="Instrumento"]').get_text(" ", strip=True)
+        dialog = row.select_one("dialog")
+        assert dialog.select_one(".dialog-heading h3").get_text(" ", strip=True).endswith(" · " + symbol)
+        fields = {dt.get_text(" ", strip=True):dt.find_next_sibling("dd").get_text(" ", strip=True)
+                  for dt in dialog.select(".dialog-body > dl > div > dt")}
+        assert fields["Origen del registro de decisión"] == origins[symbol]
+        assert fields["Fuente de identidad y cotización"] == expected[symbol]
+        assert "Fuente" not in fields
+    assert "El origen del registro identifica el productor declarado" in doc.get_text(" ", strip=True)
+
+
 @pytest.mark.parametrize("state, detail, explanation", [
     ("WAITING_MARKET", "", "esperaba la apertura del mercado de contado"),
     ("DEGRADED", "0 errores de lectura de abiertas; round_seconds=5.251490; critical_cadence_seconds=5; "

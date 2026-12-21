@@ -59,7 +59,10 @@ def render(p, destination, tab):
                              note=note) + timeline(events.rows, verified_empty=events.state == "AVAILABLE"))
     if tab == "decisiones":
         return render_table(p, destination, tab, p.decisions(), "Decisiones y señales observadas PAPER", DECISIONS, decision_detail,
-                            note="Las observaciones registran la señal y el cupo del scanner. La economía de entrada PAPER requiere llegar a la evaluación de compra.")
+                            note="Las observaciones registran la señal y el cupo del scanner. La economía de entrada PAPER requiere llegar a la evaluación de compra. "
+                                 "El origen del registro identifica el productor declarado al conservar la decisión; "
+                                 "la fuente de identidad y cotización identifica los recibos que acreditan esos datos o sólo el registro si faltan.",
+                            evidence=False)
     if tab == "posiciones":
         return render_table(p, destination, tab, p.positions(), "Posiciones y seguridad de salida", POSITIONS, POSITION_DETAIL,
                             note="La ganancia o pérdida PAPER no realizada usa el bid fresco, la entrada, la cantidad remanente, el multiplicador y el costo histórico. Un fill ejecutable requiere evidencia vigente y coherente. MFE y MAE requieren una trayectoria validada.")

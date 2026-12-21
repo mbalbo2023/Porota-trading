@@ -7,6 +7,7 @@ import pytest
 from be_paper_engine import PaperBroker
 from bt_caucion_paper import automatic_liquidity_cap, validate_position
 from iol_rest_readonly_rc6 import IOLRestError
+import rc6_caucion_repo_book as reference_model
 from rc6_caucion_repo_book import iol_offers_from_store
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
 from tests.test_rc6_iol_caucion_book_runtime import _read_tick
@@ -86,12 +87,26 @@ def capture(tmp_path, tmp_path_factory, maximum, depth=1000000):
     (12500, 1000000, 12500), (300000, 200000, 20000), (1000, 1000000, 1000),
 ])
 def test_repo_term_ceiling_applies_after_depth_participation_and_survives_settlement(
-        runtime, tmp_path, tmp_path_factory, maximum, depth, principal):
+        runtime, tmp_path, tmp_path_factory, maximum, depth, principal, monkeypatch):
     store, source = runtime
     rows = capture(tmp_path, tmp_path_factory, maximum, depth)
     publish(source, rows)
-    placed = _read_tick(store, AT + timedelta(seconds=1))
+    # This is a legacy-v1 sizing/settlement regression, not current market
+    # authority. Prove the live path first rejects the same-side reference,
+    # then construct a historical lot with a test-only admission override.
+    held = _read_tick(store, AT + timedelta(seconds=1))
+    assert (held["state"], held["code"]) == ("HOLD", reference_model.COUNTERPARTY_FILL_UNVERIFIED)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM paper_cauciones").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM paper_caucion_allocations").fetchone()[0] == 0
+    with monkeypatch.context() as historical:
+        historical.setattr(reference_model, "_native_counterparty_fill_error", lambda: "")
+        placed = _read_tick(store, AT + timedelta(seconds=2))
     assert placed["state"] == "PLACED_SIMULATED"
+    # The production guard is restored before checking persisted economics
+    # and maturity; this cannot grant authority to a second placement.
+    assert iol_offers_from_store(store, at=AT + timedelta(seconds=2)) == (
+        [], [reference_model.COUNTERPARTY_FILL_UNVERIFIED])
     with store.connect() as db:
         position = dict(db.execute("SELECT * FROM paper_cauciones").fetchone())
         assert Decimal(position["principal"]) == principal

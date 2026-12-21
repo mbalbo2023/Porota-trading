@@ -49,7 +49,7 @@ def test_equivalent_numbers_preserve_provenance_and_one_bid(runtime, tmp_path, t
     assert type(rate["available_amount"]) is type(levels[0]["bid"]["amount"])
     publish(source, rates)
     offers, errors = repo.iol_offers_from_store(store, at=AT)
-    assert not errors and len(offers) == 1 and offers[0].available_principal == 50000
+    assert not offers and errors == [repo.COUNTERPARTY_FILL_UNVERIFIED]
 
 
 def test_all_conflicts_are_diagnosed_per_side_with_no_raw_provider_details(tmp_path, tmp_path_factory):

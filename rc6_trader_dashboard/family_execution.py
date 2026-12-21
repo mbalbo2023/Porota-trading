@@ -57,10 +57,11 @@ REASONS = {
     "REPO_SHADOW_MATURED": "La colocación venció y el modelo acreditó capital e interés.",
     "REPO_REFERENCE_UNAVAILABLE": "Falta un libro de cauciones de IOL para esta moneda.",
     "IOL_REPO_NO_VERIFIED_TERMS": "La consulta no acreditó plazos de caución con vencimiento hábil para esta rueda.",
+    "CAUCION_REPO_BOOK_COUNTERPARTY_FILL_UNVERIFIED": "Hay una referencia de tasa del colocador; falta verificar liquidez de la contraparte y el modelo de ejecución PAPER.",
     "IOL_REPO_NO_BOOK_FOR_VERIFIED_TERMS": "IOL confirmó los plazos, pero la consulta no devolvió una punta de libro utilizable.",
     "REPO_BID_RATE_MISSING": "El libro no acredita la tasa para colocar.",
     "REPO_BID_AMOUNT_MISSING": "El libro no acredita el monto disponible para colocar.",
-    "REPO_COLOCADORA_BID_MISSING": "Falta una punta tomadora para modelar la colocación.",
+    "REPO_COLOCADORA_BID_MISSING": "Falta la referencia bid del colocador; la tasa no acredita una contraparte ejecutable.",
     "REPO_FREE_CASH_ASSIGNED_TO_BEST_NET": "El modelo asignó la caja de esta moneda al plazo con mejor interés neto.",
     "FI_SHADOW_LIQUIDITY_ENTRY": "El libro observado permitió modelar la compra.",
     "FI_SHADOW_HORIZON_EXIT": "Se cumplió el plazo de tenencia de la simulación.",
@@ -253,7 +254,7 @@ def _row(original, now):
             "IOL_REST_TOP_ASSUMED_PER_VERIFIED_QUOTED_LOT": "Mejores puntas de IOL asignadas al lote nominal del modelo.",
             "PUBLISHED_MINIMUM_ONCE_WITH_UNOBSERVED_DEPTH": "Se simuló una colocación por el mínimo publicado. Profundidad sin observar.",
             "MODELED_NOTIONAL_WITHOUT_BOOK_DEPTH": "Capital fijado por el modelo. El panel publicó montos agregados sin profundidad.",
-            "TEN_PERCENT_OF_OBSERVED_BID": "Participación modelada sobre el 10 % del monto tomador observado.",
+            "TEN_PERCENT_OF_OBSERVED_BID": "Hipótesis histórica: 10 % del monto bid del colocador (mismo lado); no acredita liquidez de contraparte ni ejecución.",
         }.get(assumption, assumption)
     if provenance.get("account_costs_verified") is False or detail.get("fee_basis") in {
             "PAPER_PUBLIC_ESTIMATE_NO_REBATE_ACCOUNT_UNVERIFIED", "IOL_PUBLIC_GOLD_ESTIMATE_ACCOUNT_UNVERIFIED"}:

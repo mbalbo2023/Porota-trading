@@ -1481,3 +1481,47 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
     assert "Autenticación PPI" not in strip.get_text(" ", strip=True)
     assert any("IOL REST" in reason.get_text(" ", strip=True) and "mercado" in reason.get_text(" ", strip=True)
                for reason in strip.select(".unverified-reason"))
+
+
+def test_historical_net_per_close_is_not_a_prediction_on_dashboard_surfaces(client, database, monkeypatch):
+    from rc6_trader_dashboard import routes
+    from rc6_trader_dashboard.views_analytics import _return_card_values
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    label = "Promedio neto por cierre PAPER (histórico)"
+    for path in ("/analitica", "/analitica/cierre-diario?rueda=2026-10-05", "/riesgo/pnl"):
+        response = client.get(path)
+        assert response.status_code == 200
+        soup = BeautifulSoup(response.text, "html.parser")
+        # This is the actual popup detail, not merely the table heading.
+        dialogs = soup.select("dialog.row-dialog")
+        facts = [{field.get_text(" ", strip=True): field.find_next_sibling("dd").get_text(" ", strip=True)
+                  for field in dialog.select("dl.facts > div > dt")}
+                 for dialog in dialogs]
+        ars = [row for row in facts if row.get("Moneda") == "ARS"]
+        assert ars and all(row[label].endswith("0,15 ARS") for row in ars)
+        assert all("Expectativa" not in row and "Expectancy" not in row for row in facts)
+    monthly = BeautifulSoup(_return_card_values({"net_pnl": "0.30", "expectancy": "0.15", "sample_size": 2}),
+                            "html.parser")
+    assert monthly.find("dt", string=label).find_next_sibling("dd").get_text(" ",strip=True).endswith("0,15 ARS")
+    assert monthly.find("dt", string="Expectativa por cierre") is None
+    # The link's established name is stable; explain real/inflation within it.
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=datetime(2026,12,20,tzinfo=timezone.utc)))
+    returns = BeautifulSoup(client.get("/analitica/contrafactuales?channel=rendimiento").text, "html.parser")
+    assert returns.find("h2", string="Rendimiento real")
+    assert "real significa ajustado por inflación, no operaciones con dinero real" in returns.get_text(" ",strip=True)
+    risk = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser")
+    assert "PnL por moneda · cierres PAPER" in risk.get_text(" ",strip=True)
+
+
+
+def test_version_of_motor_not_independent_strategy_in_risk_and_journal(client, monkeypatch):
+    from rc6_trader_dashboard import routes
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    for path in ("/riesgo/pnl", "/analitica/cierre-diario?rueda=2026-10-05"):
+        page = BeautifulSoup(client.get(path).text, "html.parser")
+        assert [cell.get_text(strip=True) for cell in page.select("td[data-label='Versión del motor']")] == ["S1"] * 4
+        assert not page.select("td[data-label='Estrategia']")
+        for dialog in page.select("tr[data-row] dialog"):
+            label = dialog.find("dt", string="Versión del motor")
+            assert label and label.find_next_sibling("dd").get_text(strip=True) == "S1"
+            assert dialog.find("dt", string="Estrategia") is None
