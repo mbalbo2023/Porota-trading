@@ -2977,25 +2977,8 @@ class PaperBroker:
 
     def _admission_fund_count(self, at, *, connection):
         """Global FCI position count at the admission clock, until actual payout."""
-        # A missing opening event is not a free slot: FCI's previously
-        # current-parent count would have reserved it. Fail closed on an
-        # orphan rather than changing its financial meaning during projection.
-        if connection.execute("""
-            SELECT 1 FROM paper_family_lifecycle l
-            WHERE l.family='FCI' AND NOT EXISTS (
-                SELECT 1 FROM paper_family_lifecycle_events e
-                WHERE e.family='FCI' AND e.lifecycle_id=l.lifecycle_id
-                  AND e.from_state IS NULL
-                  AND e.to_state IN ('SUBSCRIBE_REQUESTED','SUBSCRIBE')
-            ) LIMIT 1
-        """).fetchone():
-            raise ValueError("FCI_POSITION_LEDGER_UNVERIFIED")
-        return connection.execute("""
-            SELECT count(*) FROM (
-                SELECT lifecycle_id FROM paper_family_lifecycle_events
-                WHERE family='FCI' AND rc6_instant_us(occurred_at)<=?
-                GROUP BY lifecycle_id HAVING max(to_state='REDEEMED')=0
-            )""", (utc_microseconds(at),)).fetchone()[0]
+        from rc6_paper_family_lifecycle import fund_admission_position_count
+        return fund_admission_position_count(at, connection=connection)
 
     def _admission_funds(self, currency, at, *, connection):
         """Count globally, mark exposure only in the candidate's currency."""

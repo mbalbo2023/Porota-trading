@@ -313,7 +313,7 @@ def current_position_capacity(p):
     """
     from bs_instrument_contracts import register_exact_time_sql
     from de_concurrent_risk_capacity_hf6 import D, derive_emergency_position_cap
-    from be_paper_engine import PaperBroker
+    from rc6_paper_family_lifecycle import fund_admission_position_count
 
     unavailable = {"reason": "El corte no acredita la ocupación global y el techo técnico del release."}
     if not _paper_release_verified(p):
@@ -352,10 +352,10 @@ def current_position_capacity(p):
         spot = inventory("paper_positions", "OPEN", "WHERE source='PRODUCTION_PAPER'")
         futures = inventory("paper_future_positions", "ACTIVE", "")
         register_exact_time_sql(c)
-        # Use the broker's event-based FCI count including unpaid subscriptions,
+        # Use the shared event-based FCI count including unpaid subscriptions,
         # and cross-check it against the current parent state. This is a pure
-        # SELECT helper and does not instantiate a broker or call admission.
-        funds = PaperBroker._admission_fund_count(None, p.now, connection=c)
+        # SELECT helper shared with the broker, with no broker import/admission.
+        funds = fund_admission_position_count(p.now, connection=c)
         parent_funds, invalid_funds = c.execute("""SELECT COUNT(CASE WHEN state<>'REDEEMED' THEN 1 END),
             COUNT(CASE WHEN utc_clock(updated_at) IS NULL OR utc_clock(updated_at)>? THEN 1 END)
             FROM paper_family_lifecycle WHERE family='FCI'""", (cut,)).fetchone()

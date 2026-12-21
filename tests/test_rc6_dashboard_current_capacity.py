@@ -91,6 +91,28 @@ class CurrentCapacityTests(TestCase):
             self.assertIn("aunque exista margen global", dom)
             self.assertEqual(store.connection.total_changes, 0)
 
+    def test_fci_shared_count_and_broker_delegate_preserve_exact_cut_and_orphan_guard(self):
+        from be_paper_engine import PaperBroker
+        from bs_instrument_contracts import register_exact_time_sql
+        from rc6_paper_family_lifecycle import fund_admission_position_count
+        with Store(self.path, now=AT) as store:
+            c=store.connection
+            register_exact_time_sql(c)
+            opened=datetime.fromisoformat(OLD)
+            for cut,expected in ((opened-timedelta(microseconds=1),0),(opened,2),(AT,2)):
+                self.assertEqual(fund_admission_position_count(cut,connection=c),expected)
+                self.assertEqual(PaperBroker._admission_fund_count(None,cut,connection=c),expected)
+            self.assertEqual(c.total_changes,0)
+        with sqlite3.connect(self.path) as c:
+            c.execute("DELETE FROM paper_family_lifecycle_events WHERE lifecycle_id='a'")
+        with Store(self.path, now=AT) as store:
+            c=store.connection
+            register_exact_time_sql(c)
+            for count in (fund_admission_position_count,
+                          lambda at,*,connection: PaperBroker._admission_fund_count(None,at,connection=connection)):
+                with self.assertRaisesRegex(ValueError,"FCI_POSITION_LEDGER_UNVERIFIED"):
+                    count(AT,connection=c)
+
     def test_incomplete_or_future_ledgers_do_not_invent_free_slots(self):
         with sqlite3.connect(self.path) as c:
             c.execute("DELETE FROM paper_family_lifecycle_events WHERE lifecycle_id='a'")
