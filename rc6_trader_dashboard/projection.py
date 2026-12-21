@@ -1018,8 +1018,9 @@ class Projection:
             return page
         errors = len(s.errors)
         keys = [r.get("decision_key") for r in page.rows if r.get("decision_key")]
-        gates = {r["decision_key"]: r for r in s.by_keys("trade_gate_evaluations", "decision_key", keys)}
         from . import paper_evidence
+        gates = {r["decision_key"]: r for r in s.by_keys("trade_gate_evaluations", "decision_key", keys)}
+        gate_schema_available = paper_evidence.GATE_REASON_FIELDS <= s.columns("trade_gate_evaluations")
         evidence = paper_evidence.receipts_by_key(s, keys)
         frozen_quotes = paper_evidence.frozen_decision_quotes(s, page.rows)
         if len(s.errors) != errors:
@@ -1027,11 +1028,21 @@ class Projection:
         for row in page.rows:
             features = json_object(row.pop("features_json", None))
             gate = gates.get(row.get("decision_key"), {})
-            payload = paper_evidence.payload(evidence.get(row.get("decision_key"), {}), row.get("decision_key"))
+            # A matching key is necessary, but a conflicting native ticker
+            # must not replace this decision's original reason or gate stages.
+            gate_identity_conflict = bool(gate and gate.get("symbol") != row.get("symbol"))
+            if gate_identity_conflict:
+                gate = {}
+            receipt = evidence.get(row.get("decision_key"), {})
+            payload = paper_evidence.payload(receipt, row.get("decision_key"))
+            row.update(paper_evidence.decision_reason_provenance(
+                row, gate, receipt, payload, gate_schema_available=gate_schema_available,
+                gate_identity_conflict=gate_identity_conflict))
             # HOLD never enters the BUY-only economic/patrimonial gates in the
             # factual engine. An absent gate is therefore a known skipped stage
             # for HOLD, whereas a BUY without its gate remains unverified.
-            skipped_buy_gates = row.get("action") == "HOLD" and not gate
+            skipped_buy_gates = (row.get("action") == "HOLD" and not gate
+                                 and gate_schema_available and not gate_identity_conflict)
             result = gate.get("final_result")
             buy_without_result = row.get("action") == "BUY" and not result
             row.update(features=features, evidence=payload, gates=gate,

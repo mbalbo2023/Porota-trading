@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import cd_spot_ledger as spot_ledger
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, family_name
 from de_concurrent_risk_capacity_hf6 import capacity, full_trade_stop_risk
+from rc6_performance.writer_timing import WriterTiming
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 ZERO = Decimal("0")
@@ -178,8 +179,10 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
     if broker.daily_risk is None:
         raise ConcurrentRiskGateError("CONCURRENT_RISK_NOT_CONFIGURED")
     if connection is None:
-        with broker.store.connect() as c:
+        with WriterTiming("PORTFOLIO_CAPACITY_PREVIEW") as timing, broker.store.connect() as c:
+            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
+            timing.acquired()
             try:
                 return _capacity_locked(
                     broker, currency, at, candidate_risk=candidate_risk,

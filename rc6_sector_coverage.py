@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import timezone
 from hashlib import sha256
+from heapq import heapify, heappop, heappush
 import json
 from pathlib import Path
 import re
@@ -50,10 +51,48 @@ def _gate(sector):
         raise ValueError("W10_UNMAPPED_NOT_BLOCKED")
 
 
-def _contract_block(key, record, now, parents, underlying, debt_input):
+def _verified_option_expired(key, record, contract, expiry, now):
+    """Only classify the exact PPI description/BYMA-derived expiration as elapsed.
+
+    This is a scheduling hint, not permission to remove a catalogue identity,
+    its discovery/market-data scope or any open position from EXIT supervision.
+    Alternative, missing or contradictory provenance remains unverified.
+    """
+    # An unelapsed contract never needs an extra provenance/description parse.
+    if expiry is None or expiry > now:
+        return False
+    from bs_instrument_contracts import aware_datetime
+    from bu_instrument_catalog import ppi_option_full_key_evidence_reason
+    from rc6_ppi_option_contract_policy import OPTION_DERIVED_SOURCE_REF, parse_ppi_option_description
+    from decimal import Decimal
+
+    try:
+        raw = record["raw"]
+        proof = raw["financial_contract_v17"]["field_provenance"]["expires_at"]
+        terms = parse_ppi_option_description(record["description"])
+        if (contract.key != key or contract.metadata_source != "CONTRACT_EVIDENCE_V2_BOUND"
+                or ppi_option_full_key_evidence_reason(record) or not terms
+                or "description" in raw and raw["description"] != record["description"]
+                or proof["source_class"] != "DERIVED_OFFICIAL_RULE"
+                or proof["source_ref"] != OPTION_DERIVED_SOURCE_REF
+                or not re.fullmatch("[0-9a-f]{64}", proof["evidence_hash"])
+                or not aware_datetime(proof["observed_at"]) <= now
+                or proof.get("effective_at") and aware_datetime(proof["effective_at"]) > now
+                or contract.underlying != terms["underlying"] or contract.option_right != terms["option_right"]
+                or contract.strike != Decimal(terms["strike"])
+                or expiry != aware_datetime(terms["expires_at"])):
+            return False
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def _contract_block(key, record, now, parents, underlying, debt_input, *, option_contract=None, option_expiry=None):
     """Structural prerequisites only. No substitution between books or currencies."""
     from bu_instrument_catalog import contract_for
     if key[1] == "OPCIONES":
+        if _verified_option_expired(key, record, option_contract, option_expiry, now):
+            return "OPTION_CONTRACT_EXPIRED", "OPTION_LIFECYCLE_ONLY"
         from rc6_option_paper_strategy import iol_underlying_identity
         from rc6_ppi_option_contract_policy import PPI_OPTION_UNDERLYING_SETTLEMENT
         parent = iol_underlying_identity(underlying, parents.get(underlying, ()))
@@ -79,15 +118,25 @@ def _contract_block(key, record, now, parents, underlying, debt_input):
     return None
 
 
-def _scan_row(key, record, mapping, now, parents, debt_input):
+def _scan_row(key, record, mapping, now, parents, debt_input, *, expiry_candidates=None):
     from bu_instrument_catalog import contract_for
     from es_policy_context_rc6 import _candidate_mapping, sector_reason
     candidate = dict(zip(FIELDS, key))
+    option_contract = option_expiry = None
     if key[1] == "OPCIONES":
+        from bs_instrument_contracts import aware_datetime
         try:
-            candidate["underlying"] = contract_for(record).underlying
+            option_contract = contract_for(record)
+            candidate["underlying"] = option_contract.underlying
         except (AttributeError, KeyError, TypeError, ValueError):
             candidate["underlying"] = None
+        else:
+            # Expiry is an optional priority hint. A missing/unparseable
+            # clock must not invalidate independently resolved underlying.
+            try:
+                option_expiry = aware_datetime(option_contract.expires_at)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                pass
     resolved = _candidate_mapping(mapping, candidate)
     sector = (resolved or {}).get("sector")
     _gate(sector)
@@ -101,7 +150,8 @@ def _scan_row(key, record, mapping, now, parents, debt_input):
                 missing = "SECTOR_PRIMARY_ID_OR_REVIEWED_PRODUCT"
         return dict(sector=None, resolution=reason, entry="HOLD",
                     reason="SECTOR_UNMAPPED_BINDING", missing=missing)
-    block = _contract_block(key, record, now, parents, candidate.get("underlying"), debt_input)
+    block = _contract_block(key, record, now, parents, candidate.get("underlying"), debt_input,
+                            option_contract=option_contract, option_expiry=option_expiry)
     if block:
         return dict(sector=sector, resolution=resolved["resolution"], entry="HOLD",
                     reason=block[0], missing=block[1])
@@ -110,6 +160,10 @@ def _scan_row(key, record, mapping, now, parents, debt_input):
     missing = "CURRENT_IOL_IDENTITY_AND_BOOK"
     if key[1] == "OPCIONES":
         missing = "OPTION_TRADE_AND_UNDERLYING_BOOK"
+        # Schedule only a candidate which passed the structural gates; its
+        # future expiry clock is a wake-up hint, never an authority on its own.
+        if expiry_candidates is not None and option_expiry is not None and option_expiry > now:
+            expiry_candidates.append((option_expiry, key))
     elif key[1] in {"LETRAS", "OBLIGACIONES", "BONOS", "ON"}:
         missing = "ISSUER_TERMS_AND_CURRENT_BOOK"
     return dict(sector=sector, resolution=resolved["resolution"], entry="REQUIRES_LIVE_GATES",
@@ -221,6 +275,34 @@ class StreamCandidateHints:
     def clear(self):
         self.candidates = frozenset()
         self._keys = self._as_of = None
+        self._option_expiries = []
+
+    def _expire_candidates(self, inventory, now):
+        """On a cache hit, touch only due option identities, not the census."""
+        if not self._option_expiries or now < self._option_expiries[0][0]:
+            return
+        from bs_instrument_contracts import aware_datetime
+        from bu_instrument_catalog import contract_for
+
+        removed = set()
+        while self._option_expiries and self._option_expiries[0][0] <= now:
+            _, key = heappop(self._option_expiries)
+            try:
+                record = inventory[key]
+                contract = contract_for(record)
+                expiry = aware_datetime(contract.expires_at)
+                if expiry > now:
+                    # A current revision changed the date. Revisit the new
+                    # cutoff rather than applying the preceding snapshot.
+                    heappush(self._option_expiries, (expiry, key))
+                elif _verified_option_expired(key, record, contract, expiry, now):
+                    removed.add(key)
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+                # Unverified timing never manufactures an expired contract.
+                # The normal full TTL refresh will re-examine these records.
+                continue
+        if removed:
+            self.candidates = self.candidates.difference(removed)
 
     def refresh(self, store, inventory, scanner, now):
         from datetime import timedelta, timezone
@@ -232,6 +314,7 @@ class StreamCandidateHints:
         if (self._keys == scanner and self._as_of is not None
                 and self._as_of <= now < self._as_of + timedelta(seconds=SCANNER_ASSET_TTL_SECONDS)
                 and now.astimezone(art).date() == self._as_of.astimezone(art).date()):
+            self._expire_candidates(inventory, now)
             return
         # Use the catalogue already read by the owner. Close SQLite before
         # resolving any cash flows. No prices, scanner permissions or previous
@@ -247,9 +330,12 @@ class StreamCandidateHints:
             if key[1] in {"ACCIONES", "CEDEARS"}:
                 parents[key[0]].append(key)
         unambiguous = scanner.difference(_stream_holds(scanner))
+        expiries = []
         candidates = frozenset(key for key in unambiguous if
-            _scan_row(key, inventory[key], mapping, now, parents, debt_input)["entry"] == "REQUIRES_LIVE_GATES")
-        self._keys, self._as_of, self.candidates = scanner, now, candidates
+            _scan_row(key, inventory[key], mapping, now, parents, debt_input,
+                      expiry_candidates=expiries)["entry"] == "REQUIRES_LIVE_GATES")
+        heapify(expiries)
+        self._keys, self._as_of, self.candidates, self._option_expiries = scanner, now, candidates, expiries
 
 
 def snapshot(db_path, now):

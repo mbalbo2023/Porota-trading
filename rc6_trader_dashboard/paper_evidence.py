@@ -98,6 +98,77 @@ def receipts_by_key(store, keys):
     return {r["decision_key"]: r for r in rows}
 
 
+# This version identifies the exact reason read from a native row, not the
+# full (possibly size-bounded) detail_json and not a reconstructed PIT gate.
+# The id changes on the producer's INSERT OR REPLACE; the digest also detects
+# a change to the reason even when evaluated_at repeats.
+REASON_VERSION_SCHEMA = "rc6.dashboard.decision-reason.v1"
+GATE_REASON_FIELDS = {"id", "decision_key", "symbol", "evaluated_at", "reason"}
+
+
+def reason_version(table, row, *, clock_field):
+    values = (row.get("decision_key"), row.get("id"), row.get(clock_field), row.get("reason"))
+    key, row_id, recorded_at, reason = values
+    if (not isinstance(key, str) or not key or type(row_id) is not int or row_id <= 0
+            or not clock(recorded_at) or not isinstance(reason, str) or not reason):
+        return None
+    raw = json.dumps([REASON_VERSION_SCHEMA, table, *values], ensure_ascii=False,
+                     separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def decision_reason_provenance(row, gate, receipt, pit, *, gate_schema_available,
+                               gate_identity_conflict=False):
+    """Keep the native signal, live factual evaluation and first PIT capture distinct.
+
+    Called before overwriting row["reason"]. All values come from the same
+    request-scoped read transaction; no second lookup or new write is needed.
+    """
+    source = "trade_gate_evaluations" if gate.get("reason") else "paper_decisions"
+    reason_row = gate if source == "trade_gate_evaluations" else row
+    clock_field = "evaluated_at" if source == "trade_gate_evaluations" else "decided_at"
+    digest = reason_version(source, reason_row, clock_field=clock_field)
+    gate_digest = reason_version("trade_gate_evaluations", gate, clock_field="evaluated_at")
+    if not gate_schema_available:
+        state = "ESQUEMA_DE_EVALUACION_SIN_ACREDITAR"
+    elif gate_identity_conflict:
+        state = "IDENTIDAD_DE_EVALUACION_EN_CONFLICTO"
+    elif gate:
+        state = "VERSION_AL_CORTE" if gate_digest else "VERSION_SIN_ACREDITAR"
+    elif row.get("action") == "HOLD":
+        state = "SIN_EVALUACION_DE_ENTRADA_AL_CORTE"
+    else:
+        state = "SIN_RECIBO_DE_EVALUACION_AL_CORTE"
+    # The caller decoded pit using payload(), which checks the raw SHA and key.
+    first_capture = object_terms(pit.get("decision"))
+    # The immutable native receipt may be a later final BUY gate capture,
+    # not a receipt of the earlier BUY signal. Preserve its own clock and
+    # never call a newer mutable gate the historical captured version.
+    pit_valid = (pit.get("schema") == "rc6.decision-inputs.v1"
+                 and pit.get("capture_phase") == "NATIVE_DECISION"
+                 and pit.get("decision_key") == row.get("decision_key")
+                 and first_capture.get("symbol") == row.get("symbol")
+                 and clock(pit.get("captured_at")) is not None
+                 and isinstance(first_capture.get("reason"), str)
+                 and bool(first_capture["reason"])
+                 and isinstance(receipt.get("payload_sha256"), str))
+    return {
+        "native_reason": row.get("reason"),
+        "reason_source": source,
+        "reason_version": digest,
+        "reason_version_reason": "No hay clave, id, reloj y motivo acreditados en la fila fuente.",
+        "gate_version_state": state,
+        "gate_version_id": gate.get("id") if gate_digest else None,
+        "gate_version_at": gate.get("evaluated_at") if gate_digest else None,
+        "gate_reason_version": gate_digest,
+        "gate_reason_version_reason": "No se acreditó una evaluación factual exacta en este corte.",
+        "first_capture_reason": first_capture.get("reason") if pit_valid else None,
+        "first_capture_at": pit.get("captured_at") if pit_valid else None,
+        "first_capture_sha256": receipt.get("payload_sha256") if pit_valid else None,
+        "first_capture_reason_reason": "Falta la primera captura nativa con identidad, reloj y huella verificados.",
+    }
+
+
 def frozen_decision_quotes(store, rows):
     """Read decision-time quotes for native BUY/SELL rows in the displayed page."""
     from rc6_paper_causal_decision_receipt import read_verified_freeze
@@ -316,6 +387,7 @@ def _economics_terms(row, gate):
             row["economics_reason"] = "Este registro se detuvo antes de la evaluación económica de entrada PAPER."
         elif not row.get("economics_reason"):
             row["economics_reason"] = "El registro no acredita el resultado de la evaluación económica de entrada PAPER."
+        row["economics_display"] = row.get("economics")
         return
     observed = None
     if detail.get("error"):
@@ -344,8 +416,22 @@ def _economics_terms(row, gate):
         "modeled_tariff", "error") if detail.get(k) is not None})
     if observed:
         row["economics_detail"].update(observed)
-    if gate.get("economics_mode"):
-        row["economics_detail"]["modo"] = gate["economics_mode"]
+    mode = gate.get("economics_mode")
+    row["economics_display"] = state
+    if mode in ("SHADOW", "BINDING"):
+        row["economics_detail"]["modo"] = mode
+        row["economics_mode"] = mode
+        if state in ("PASS", "FAIL"):
+            row["economics_display"] = f"{state} · {mode}"
+    elif state in ("PASS", "FAIL"):
+        row["economics_display"] = f"{state} · modo sin acreditar"
+    if state == "FAIL":
+        if mode == "SHADOW":
+            row["economics_reason"] = "Resultado económico negativo en SHADOW: evaluación observacional, no veto de admisión."
+        elif mode == "BINDING":
+            row["economics_reason"] = "Resultado negativo del filtro económico vinculante; no habilita una nueva apertura."
+        else:
+            row["economics_reason"] = "El resultado es negativo, pero el recibo no acredita si el filtro era vinculante."
     row["expected_cost"] = detail.get("expected_cost")
 
 

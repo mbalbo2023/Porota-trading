@@ -441,7 +441,6 @@ def _commit_reviewed_sale(store, broker, *, paper_id, request_id, nominal,
     source, source_sha = _parsed(book_bytes, approved_book_sha256, book_schema, _SOURCE_FIELDS)
     fee, fee_sha = _parsed(fee_bytes, approved_fee_sha256, FEE_SCHEMA, _FEE_FIELDS)
     at = aware_datetime(applied_at)
-    at_iso = at.astimezone(timezone.utc).isoformat()
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if not _table(db):
@@ -451,9 +450,26 @@ def _commit_reviewed_sale(store, broker, *, paper_id, request_id, nominal,
                 type(safety[1]) is not int or safety[1] != 0):
             raise ValueError("FI_NATIVE_SALE_PAPER_ZERO_ORDERS_REQUIRED")
         from rc6_paper_runtime_safety import runtime_admission_context
-        _, runtime_error = runtime_admission_context(store, connection=db)
+        runtime_book, runtime_error = runtime_admission_context(store, connection=db)
         if runtime_error:
             raise ValueError(runtime_error)
+        # The signed Book2 and fee preview are not the actual execution clock.
+        # SQLite may have waited for another writer before BEGIN IMMEDIATE.
+        # Never book a new live PAPER sale at the pre-lock instant or extend
+        # the configured freshness/session limits. Historical fixture clocks remain deterministic; a runtime replay
+        # checks its current clock but does not create a second fill.
+        if runtime_book:
+            clock = getattr(broker, "clock_fn", None)
+            if not callable(clock):
+                raise ValueError("FI_NATIVE_SALE_WRITER_CLOCK_UNAVAILABLE")
+            try:
+                locked_at = aware_datetime(clock())
+            except (ValueError, TypeError, OSError) as exc:
+                raise ValueError("FI_NATIVE_SALE_WRITER_CLOCK_UNAVAILABLE") from exc
+            if locked_at < at:
+                raise ValueError("FI_NATIVE_SALE_WRITER_CLOCK_REGRESSION")
+            at = locked_at
+        at_iso = at.astimezone(timezone.utc).isoformat()
         causal_row = db.execute("""SELECT f.freeze_sha256,r.payload_sha256 FROM paper_causal_decision_freezes f
             JOIN paper_causal_decision_receipts r USING(decision_key) WHERE decision_key=?""",
             (causal_sale["decision_key"],)).fetchone()

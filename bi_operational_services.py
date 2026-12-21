@@ -511,8 +511,9 @@ def refresh_news(store, timeout=8):
     return {"state": state, "rows": inserted, "failures": failures}
 
 
-DECISION_REPORT_SQL = """SELECT * FROM paper_decisions
+DECISION_REPORT_WHERE = """FROM paper_decisions
   WHERE julianday(decided_at)>=julianday(?) AND julianday(decided_at)<julianday(?)"""
+DECISION_REPORT_SQL = "SELECT * " + DECISION_REPORT_WHERE
 
 
 def _period_decisions(connection, start, end):
@@ -526,7 +527,7 @@ def _period_decisions(connection, start, end):
     return rows
 
 
-def _period_data(store, start, end):
+def _period_data(store, start, end, *, summary_only=False):
     with store.connect() as c:
         c.execute("BEGIN")
         positions = [dict(r) for r in c.execute("""SELECT * FROM paper_positions
@@ -548,15 +549,24 @@ def _period_data(store, start, end):
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_cauciones'").fetchone():
             cauciones = [p for p in CaucionBook(store).positions(status='MATURED',connection=c)
                          if aware_datetime(start)<=aware_datetime(p['settled_at'])<aware_datetime(end)]
-        decisions = _period_decisions(c, start, end)
-        news = [dict(r) for r in c.execute("""SELECT * FROM financial_news
-          WHERE julianday(fetched_at)>=julianday(?) AND julianday(fetched_at)<julianday(?) ORDER BY COALESCE(published_at,fetched_at) DESC LIMIT 25""",
-          (start, end))]
-        try:
-            gates = [dict(r) for r in c.execute("""SELECT * FROM trade_gate_evaluations
-              WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY evaluated_at""", (start, end))]
-        except sqlite3.Error:
-            gates = []
+        if summary_only:
+            # Telegram needs the exact decision cardinality, not a second full
+            # copy/sort of feature and gate JSON after the durable daily report.
+            # Count the identical interval under the same financial snapshot.
+            # No reuse of a previous report: new settlements remain visible.
+            detail = {"decision_count": int(c.execute("SELECT COUNT(*) " + DECISION_REPORT_WHERE,
+                                                      (start, end)).fetchone()[0])}
+        else:
+            decisions = _period_decisions(c, start, end)
+            news = [dict(r) for r in c.execute("""SELECT * FROM financial_news
+              WHERE julianday(fetched_at)>=julianday(?) AND julianday(fetched_at)<julianday(?) ORDER BY COALESCE(published_at,fetched_at) DESC LIMIT 25""",
+              (start, end))]
+            try:
+                gates = [dict(r) for r in c.execute("""SELECT * FROM trade_gate_evaluations
+                  WHERE julianday(evaluated_at)>=julianday(?) AND julianday(evaluated_at)<julianday(?) ORDER BY evaluated_at""", (start, end))]
+            except sqlite3.Error:
+                gates = []
+            detail = {"decisions": decisions, "news": news, "gates": gates}
     pnl_by_currency = {}
     unverified_by_currency = {}
     for p in realizations:
@@ -583,8 +593,8 @@ def _period_data(store, start, end):
     wins = (None if any(p.get("net_pnl") is None for p in closed)
             else sum(1 for p in closed if float(p["net_pnl"]) > 0))
     currencies = set(pnl_by_currency) | set(unverified_by_currency)
-    return {"positions": positions, "closed": closed, "realizations": realizations, "decisions": decisions,
-            "news": news, "gates": gates, "pnl": pnl, "wins": wins,
+    return {"positions": positions, "closed": closed, "realizations": realizations, **detail,
+            "pnl": pnl, "wins": wins,
             "pnl_by_currency": {key: (None if unverified_by_currency.get(key)
                                       else str(pnl_by_currency.get(key, Decimal(0))))
                                 for key in sorted(currencies)},
@@ -903,7 +913,7 @@ def send_closing_summary(store):
             return 'YA_ENVIADO'
     start = datetime.combine(today, datetime.min.time(), TZ).isoformat()
     end = datetime.combine(today + timedelta(days=1), datetime.min.time(), TZ).isoformat()
-    data = _period_data(store, start, end)
+    data = _period_data(store, start, end, summary_only=True)
     win = "s/d" if data["win_rate"] is None else f"{data['win_rate']:.1f}%"
     pnl_text = ("NO_VERIFICADO" if data["pnl"] is None
                 else f"$ {data['pnl']:,.2f}")
@@ -918,7 +928,7 @@ def send_closing_summary(store):
             f"Win rate: {win}\nPnL paper neto ARS: {pnl_text}\n"
             f"Por moneda/plaza: {json.dumps(data.get('pnl_by_currency', {}), ensure_ascii=False)}\n"
             f"Cauciones vencidas: {len(data.get('cauciones_matured', []))}\n"
-            f"Decisiones evaluadas: {len(data['decisions'])}\n"
+            f"Decisiones evaluadas: {data['decision_count']}\n"
             f"{eod_line}\n"
             f"Órdenes reales: {REPORT_REAL_ORDERS_UNVERIFIED}\n"
             "Dashboard: disponible 24x7. Informe diario: menú Reportes.")

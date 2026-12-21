@@ -103,9 +103,9 @@ def badge(value, *, reason=None):
         tone, icon = "warm", "◇"
     elif key == "DISCOVERY":
         tone, icon = "discovery", "⌕"
-    elif key in {"PASS", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE", "GO"}:
+    elif key in {"PASS", "PASS · BINDING", "HEALTHY", "FRESH", "RUNNING", "OK", "VERDE", "CATALOG_ELIGIBLE", "GO"}:
         tone, icon = "pass", "✓"
-    elif key in {"FAIL", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO",
+    elif key in {"FAIL", "FAIL · BINDING", "BLOCKED", "STALE", "ERROR", "HARD_STOP", "SOFT_STOP", "SERVICE_FAILED", "ROJO",
                  "CATALOG_BLOCKED", "CATALOG_AMBIGUOUS"}:
         tone, icon = "blocked", "!"
     else:

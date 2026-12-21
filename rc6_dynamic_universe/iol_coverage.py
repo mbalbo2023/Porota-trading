@@ -638,8 +638,13 @@ def coverage_feasibility(coverage, *, cadence_seconds, freshness_seconds, window
             "rest_full_signal_window_possible": per_key_samples >= required_samples}
 
 
-def follow_fresh_discovery(active_plan, coverage, states):
-    """Use one existing cold REST slot for a trade just seen in the stream."""
+def follow_fresh_discovery(active_plan, coverage, states, *, previous=()):
+    """Reuse one COLD read only for an exact current-catalog key, never a grant.
+
+    ``previous`` is the preceding acknowledged slice filtered against the
+    current eligible set by plan_stream_coverage. The owner-wide recent stream
+    can still include keys not in today's scanner scope.
+    """
     if not active_plan or not active_plan["cold"]:
         return
     cold = active_plan["cold"][0]
@@ -655,9 +660,19 @@ def follow_fresh_discovery(active_plan, coverage, states):
     reserved.update(tuple(row["identity"]) for row in active_plan.get("iol_family_rechecks", ()))
     already_planned = {tuple(item) for name in ("warm", "pinned", "opening_identities")
                        for item in active_plan[name]}
+    # Other funded reads may be outside the WARM basket. Dispatch stores
+    # outcomes by the three-field request, so a different currency/venue on
+    # the same request must not replace the cold slot and collapse a receipt.
+    already_planned.update(tuple(row["request"]) for row in scopes)
+    # Each source was derived from the exact current scanner catalogue.
+    # ``iol_ws_not_selected`` is bound by trace_plan to that exact request/key.
+    eligible = set(map(tuple, coverage["discovery"])) | set(map(tuple, previous))
+    eligible.update(tuple(row["identity"]) for row in active_plan.get("iol_ws_not_selected", ()))
     for identity, state in states.items():
+        if state != "TRADE_FRESH" or identity not in eligible or identity in reserved:
+            continue
         request = (identity[0], identity[1], identity[4])
-        if state != "TRADE_FRESH" or identity in reserved or request in already_planned:
+        if request in already_planned:
             continue
         scope.update(request=request, identity=identity)
         scope.pop("catalog_digest", None)

@@ -144,10 +144,11 @@ def fixed_clock(monkeypatch):
     monkeypatch.setattr(reports, "datetime", Clock)
 
 
-def empty_period(*_args):
+def empty_period(*_args, summary_only=False):
+    detail = {"decision_count": 0} if summary_only else {"decisions": [], "news": [], "gates": []}
     return {
-        "positions": [], "closed": [], "realizations": [], "decisions": [],
-        "news": [], "gates": [], "cauciones_matured": [], "pnl": 0,
+        "positions": [], "closed": [], "realizations": [], **detail,
+        "cauciones_matured": [], "pnl": 0,
         "wins": None, "win_rate": None, "pnl_by_currency": {},
         "unverified_closed_by_currency": {},
     }

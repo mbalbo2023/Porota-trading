@@ -30,6 +30,7 @@ import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
 from rc6_performance.lineage import trace_spot_signal, mark as mark_lineage, native_clock
+from rc6_performance.writer_timing import WriterTiming
 
 # PAPER/SHADOW scope covers every known family. Specialized families
 # still fail closed in decide/_open unless their own contract and simulator
@@ -56,7 +57,14 @@ SOURCE = "PRODUCTION_PAPER"
 VISOR_SPACING_POLICY = "A3_VISOR_MINIMUM_EVENT_SPACING_V1"
 VISOR_HISTORY_POLICY = "A3_VISOR_BOUNDED_TRADE_WINDOW_V1"
 VISOR_SNAPSHOT_LIMIT = 1024
-VISOR_TRADE_LIMIT = 512
+# The same bounded native event count already used by the A3 fallback.
+# This is a local read bound, not a change to the temporal/trading thresholds.
+NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT = 512
+VISOR_TRADE_LIMIT = NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT
+IOL_SPOT_HISTORY_SPACING_POLICY = "IOL_BOUNDED_HISTORY_MINIMUM_EVENT_SPACING_V1"
+# Optional diagnostic/eligibility recovery must never wait behind a writer.
+# Reuse the 200ms bounded local-read scale; no strategy clock changes.
+IOL_SPOT_HISTORY_READ_BUDGET_SECONDS = 0.2
 FCI_PAPER_TICK_DETAIL_LIMIT = 32768
 STRATEGY_VERSION = f"paper-momentum-v{VERSION}"
 # Snapshot contemporáneo de evidencia por decisión. No es un replay, no consulta
@@ -911,11 +919,61 @@ class PaperStore:
                    and utc_microseconds(r["observed_at"]) <= last)
         return sorted(visible, key=lambda r: (r["source_us"], r["id"]), reverse=True)
 
-    def signal_prices(self, q, as_of, limit=20, window_minutes=30):
+    @staticmethod
+    def _signal_read_time_guard(deadline_ns):
+        if deadline_ns is not None and monotonic_ns() >= deadline_ns:
+            raise sqlite3.OperationalError("SIGNAL_HISTORY_READ_DEADLINE")
+
+    @contextmanager
+    def _bounded_signal_read(self, deadline_ns):
+        """Optional query-only local receipt: no lock wait, no WAL mutation.
+
+        Use the same READY identity checks as normal connect, but never call
+        its potentially 20s busy path for this additional read.
+        """
+        from cg_paper_workspace import assert_ready_database_inode, identity_from_connection
+        from rc6_signal_contracts import register_exact_time
+        path = Path(self._ready_main_path)
+        runtime_ready = self._ready_main_inode is not None or os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() == "1"
+        if runtime_ready:
+            if self._ready_main_inode is None:
+                raise sqlite3.OperationalError("SIGNAL_HISTORY_READY_IDENTITY_UNVERIFIED")
+            assert_ready_database_inode(self._ready_main_path, self._ready_main_inode)
+        before = path.stat()
+        self._signal_read_time_guard(deadline_ns)
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", timeout=0, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA busy_timeout=0")
+            db.set_progress_handler(lambda: int(monotonic_ns() >= deadline_ns), 200)
+            register_exact_time(db)
+            if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                raise sqlite3.OperationalError("SIGNAL_HISTORY_WAL_UNVERIFIED")
+            if runtime_ready:
+                assert_ready_database_inode(self._ready_main_path, self._ready_main_inode)
+                if identity_from_connection(db) != self._ready_main_identity:
+                    raise sqlite3.OperationalError("SIGNAL_HISTORY_DATABASE_REPLACED")
+            self._signal_read_time_guard(deadline_ns)
+            yield db
+            self._signal_read_time_guard(deadline_ns)
+            after = path.stat()
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                raise sqlite3.OperationalError("SIGNAL_HISTORY_DATABASE_REPLACED")
+            if runtime_ready:
+                assert_ready_database_inode(self._ready_main_path, self._ready_main_inode)
+            self._signal_read_time_guard(deadline_ns)
+
+    def signal_prices(self, q, as_of, limit=20, window_minutes=30, *, read_budget_seconds=None):
         """Distinct source events known at cutoff, from the exact five-part key."""
         from rc6_signal_contracts import instant_us
         from rc6_paper_admission_gate import iol_market_quote_reason
 
+        deadline_ns = None
+        if read_budget_seconds is not None:
+            if (type(read_budget_seconds) not in (int, float)
+                    or not 0 < read_budget_seconds <= IOL_SPOT_HISTORY_READ_BUDGET_SECONDS):
+                raise ValueError("SIGNAL_HISTORY_READ_BUDGET")
+            deadline_ns = monotonic_ns() + int(read_budget_seconds * 1_000_000_000)
         end = aware_datetime(as_of).astimezone(timezone.utc)
         currency, market = q.monetary_identity()
         start = end - timedelta(minutes=window_minutes)
@@ -942,7 +1000,7 @@ class PaperStore:
         # even when that revision withdrew a previously valid last trade.
         if not (iol or visor):
             conditions += " AND last_kind='TRADE'"
-        with self.connect() as c:
+        with (self._bounded_signal_read(deadline_ns) if deadline_ns is not None else self.connect()) as c:
             if visor:
                 rows = self._visor_trade_rows(c, q, identity, start, end, visor_contract)
             else:
@@ -962,6 +1020,8 @@ class PaperStore:
                    *identity, instant_us(start), instant_us(end), instant_us(end)))
             seen, prices, observations = set(), [], []
             for row in rows:
+                if deadline_ns is not None:
+                    self._signal_read_time_guard(deadline_ns)
                 if len(prices) >= limit:
                     break
                 if (q.asset_class == "FUTUROS"
@@ -1605,6 +1665,14 @@ class PaperBroker:
         from rc6_fixed_income_portfolio_bridge import position_at
         return position_at(connection, position['paper_id'], at)
 
+    @staticmethod
+    def _fi_valuation_at(connection, position, at, mark):
+        """A full FI lot validation and valuation in one walk; None means no lot."""
+        if family_name(position['asset_class']) not in {'BONOS', 'LETRAS', 'OBLIGACIONES'}:
+            return None
+        from rc6_fixed_income_portfolio_bridge import valuation_at
+        return valuation_at(connection, position['paper_id'], at, mark)
+
     def _cash(self, as_of=None, currency="ARS", *, connection=None, for_execution=False):
         """Caja disponible por moneda; no incluye ventas aún sin liquidar."""
         at = aware_datetime(as_of or (self.clock_fn() if self.clock_fn else now_iso()))
@@ -1929,6 +1997,71 @@ class PaperBroker:
                                     vector_selection=policy)
         rechecked = self._signal_temporal_check(spaced, q, at)
         return (spaced, rechecked) if rechecked["temporal_ready"] else (values, temporal)
+
+    def _equity_signal_prices_for_scoring(self, values, q, at, *, short_limit):
+        """Retry only a truncated IOL vector that cannot satisfy the old clocks.
+
+        Retain the exact original vector when any condition is unproven. The
+        second read uses the same identity, source generation and as-of cutoff
+        via signal_prices, no external provider traffic, and the existing
+        bounded native event limit. It cannot replace any originally observed
+        price or receipt: the complete original suffix must compare equal.
+        """
+        original, temporal = self._signal_prices_for_scoring(values, q, at)
+        # A vector already accepted by the shared scorer never needs a retry.
+        # Optional diagnostics may be absent on an accepted contract; only an
+        # explicit not-ready result plus an eligible reason can enable the read.
+        if (temporal.get("temporal_ready") is not False
+                or q.metadata_source != "IOL_REST" or original is not values
+                or temporal.get("reason_code") not in {
+                    "SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}
+                or len(values) != short_limit or short_limit >= NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT):
+            return original, temporal
+        # SPAN/INTERVAL are checked before GAP/STALE by the temporal guard.
+        # An older local prefix cannot make the same terminal fresher or fill
+        # a gap between the already observed distinct authoritative events.
+        gap = temporal.get("observed_maximum_gap_seconds")
+        if type(gap) not in (int, float) or not 0 < gap <= self.trade_max_age_seconds:
+            return original, temporal
+
+        def receipted_vector(vector):
+            observations = getattr(vector, "observations", None)
+            required = {"symbol", "asset_class", "market", "currency", "settlement",
+                        "price", "source_at", "received_at", "known_at"}
+            return (isinstance(vector, NativeSignalPrices) and isinstance(observations, list)
+                    and len(observations) == len(vector)
+                    and all(isinstance(row, dict) and required <= row.keys()
+                            and all(isinstance(row[field], str) and row[field] for field in required)
+                            and row["price"] == str(price)
+                            for row, price in zip(observations, vector)))
+
+        if not receipted_vector(values):
+            return original, temporal
+        try:
+            terminal_age = (aware_datetime(at) - aware_datetime(values.observations[-1]["source_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError, ArithmeticError, OverflowError):
+            return original, temporal
+        if not 0 <= terminal_age <= self.trade_max_age_seconds:
+            return original, temporal
+        try:
+            history = self.store.signal_prices(q, at, limit=NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT,
+                                              window_minutes=self.signal_window_minutes,
+                                              read_budget_seconds=IOL_SPOT_HISTORY_READ_BUDGET_SECONDS)
+        except (sqlite3.Error, OSError, ValueError):
+            # A failed optional local read never changes the prior HOLD.
+            return original, {**temporal, "bounded_history_read": "NO_VERIFICADO"}
+        if (not isinstance(history, NativeSignalPrices)
+                or not short_limit < len(history) <= NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT
+                or not receipted_vector(history)
+                or history[-short_limit:] != list(values)
+                or history.observations[-short_limit:] != values.observations):
+            return original, temporal
+        candidate, checked = self._signal_prices_for_scoring(history, q, at)
+        if (checked.get("temporal_ready") is not True or not isinstance(candidate, NativeSignalPrices)
+                or candidate.vector_selection != "IOL_MINIMUM_EVENT_SPACING"):
+            return original, temporal
+        candidate.vector_selection = IOL_SPOT_HISTORY_SPACING_POLICY
+        return candidate, checked
 
     def _option_underlying_evidence(self, q, at, *, diagnostics=None):
         """Read one exact underlying from the active provider's PAPER book.
@@ -2377,8 +2510,9 @@ class PaperBroker:
         if not check("BOOK_DEPTH", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
                      bid=q.bid, ask=q.ask, ask_size=q.ask_size):
             return hold("PRE_SIGNAL", "BOOK_DEPTH_INVALID", "Puntas o profundidad invalidas")
+        short_limit = max(20, self.signal_min_samples)
         values = self.store.signal_prices(
-            q, at, limit=max(20, self.signal_min_samples),
+            q, at, limit=short_limit,
             window_minutes=self.signal_window_minutes)
         if not check("SIGNAL_WARMUP", len(values) >= self.signal_min_samples,
                      samples=len(values), minimum=self.signal_min_samples, window_minutes=self.signal_window_minutes):
@@ -2386,7 +2520,7 @@ class PaperBroker:
                         f"Aprendiendo serie: {len(values)}/{self.signal_min_samples} muestras", {
                 "samples": len(values), "reason_code": "SIGNAL_WARMUP",
                 "entry_signal_inputs": self._entry_signal_inputs(values, q, at)})
-        values, temporal = self._signal_prices_for_scoring(values, q, at)
+        values, temporal = self._equity_signal_prices_for_scoring(values, q, at, short_limit=short_limit)
         if not check("SIGNAL_TEMPORAL_CONTRACT", temporal["temporal_ready"], **temporal):
             reason = temporal["reason_code"]
             return hold("SIGNAL_INPUTS", reason, reason, {
@@ -4108,10 +4242,12 @@ class PaperBroker:
             candidate_stop_risk=str(candidate_risk_value),
             concurrent_risk_preview=snapshot_dict(concurrent_preview))
         paper_id = "PAPER-" + uuid.uuid4().hex
-        with self.store.connect() as c:
+        with WriterTiming("SPOT_BUY_LOCKED") as timing, self.store.connect() as c:
             # Serializa contra otras compras y colocaciones de caución.
             # No se hace red ni IA dentro de esta transacción.
+            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
+            timing.acquired()
             key_error=self._decision_key_error(c,features)
             if key_error:
                 return False,key_error,None
@@ -4528,8 +4664,10 @@ class PaperBroker:
     def mark_equity(self, quotes: dict, as_of=None):
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
-        with self.store.connect() as c:
+        with WriterTiming("EQUITY_MARK") as timing, self.store.connect() as c:
+            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
+            timing.acquired()
             return self._mark_equity_locked(quotes, as_of, c)
 
     def _mark_equity_locked(self, quotes, as_of, c):
@@ -4579,10 +4717,8 @@ class PaperBroker:
                         previous = None
                     mark = D(previous["mark_price"]) if previous else D(p["entry_price"])
                     stale += 1
-                fi_view = self._fi_position_at(c, p, measured_at)
-                if fi_view is not None:
-                    from rc6_fixed_income_portfolio_bridge import valuation_at
-                    valuation = valuation_at(c, p['paper_id'], measured_at, mark)
+                valuation = self._fi_valuation_at(c, p, measured_at, mark)
+                if valuation is not None:
                     exposure += valuation.exposure
                     unrealized += valuation.unrealized_pnl
                     if valuation.realized_pnl is None:

@@ -50,19 +50,27 @@ def _with_fixed_income_model(detail):
 
 POSITION_DETAIL = _with_fixed_income_model(POSITION_DETAIL)
 CLOSE_DETAIL = _with_fixed_income_model(CLOSE_DETAIL)
-DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
+DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics_display|Economía|status;first_filter|Primer filtro o resultado")
 _DECISION_STAGE = fields("action|Acción PAPER|status;first_filter|Primer filtro o resultado;signal|Señal|status;"
-                         "score|Puntaje|score;economics|Economía|status;risk|Riesgo|status")
+                         "score|Puntaje|score;economics_display|Economía|status;risk|Riesgo|status")
 _DECISION_STAGE_DETAIL = fields("observed_signal_reason|Resultado de la señal observada;"
                                 "scanner_opening_reason|Motivo original del scanner;"
                                 "economics_reason|Alcance de la evaluación económica;"
                                 "economics_detail|Evaluación económica y costos")
-_DECISION_EVIDENCE = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;"
+_DECISION_EVIDENCE = fields("reason|Motivo registrado;reason_source|Fuente exacta del motivo registrado;"
+                            "reason_version|Huella del motivo registrado (v1);native_reason|Motivo de la decisión original;"
+                            "gate_version_state|Estado de versión del motivo de evaluación factual;"
+                            "gate_version_id|ID de versión de evaluación factual al corte;"
+                            "gate_version_at|Reloj de evaluación factual al corte (UTC en recibo)|datetime;"
+                            "first_capture_reason|Motivo de primera captura nativa;"
+                            "first_capture_at|Reloj de primera captura nativa|datetime;"
+                            "first_capture_sha256|SHA-256 del recibo inmutable de primera captura;"
+                            "identity_reason|Fuente de la identidad;"
                             "exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;"
                             "receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;"
                             "decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual;"
                             "decision_source|Origen del registro de decisión;source|Fuente de identidad y cotización;"
-                            "as_of|Reloj de la fuente|time;freshness|Freshness|status;reason|Motivo;entry_authority|Autoridad de entrada")
+                            "as_of|Reloj de la fuente|time;freshness|Freshness|status;entry_authority|Autoridad de entrada")
 
 
 def decision_detail(row):
@@ -82,7 +90,9 @@ def decision_detail(row):
                      "features.entry_horizon_shadow.stressed_window.missing_cost_rows|Casos sin costos conciliados|count;"
                      "features.entry_horizon_shadow.prior_sessions.count|Operaciones comparables de ruedas previas|count")
     return (_DECISION_STAGE + tuple(field for field in horizon if lookup(row, field.key) is not None) + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
-            + _DECISION_EVIDENCE)
+            + tuple(field for field in _DECISION_EVIDENCE
+                    if field.key not in {"gate_version_id", "gate_version_at", "first_capture_at", "first_capture_sha256"}
+                    or lookup(row, field.key) is not None))
 
 
 CATALOG = fields("symbol|Ticker;family|Familia;readiness|Aptitud de catálogo|status;market|Mercado;currency|Moneda;settlement|Settlement")
