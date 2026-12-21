@@ -48,25 +48,48 @@ def fixture(path):
             db.execute("INSERT INTO paper_decisions VALUES(?,?,?,?,?,?,?)",(day,"PRODUCTION_PAPER",a,key,"BUY","TEST_CANDIDATE",feature))
             detail=json.dumps({"exit_admission":{"evaluated_at":a,"reason":"READY","locked":True,"supervisor_state":"RUNNING","supervisor_heartbeat_at":a,"supervisor_age_us":0,"reader_state":"READY","reader_heartbeat_at":a,"reader_age_us":0,"reader_detail":"DO_NOT_EXPORT"}})
             db.execute("INSERT INTO trade_gate_evaluations VALUES(?,?,?,?)",(key,"OPENED_SIMULATED","PAPER_SIMULATED_BUY",detail))
-def execute(path,phase):
+def execute(path,phase,override=None):
     raw=io.StringIO()
-    env={"POROTA_IOL_SHADOW_ROOT":str(path.parent),"POROTA_BUILD_SHA":SHA,"POROTA_CANDIDATE_TREE_SHA":TREE,"POROTA_RC6_MARKET_PROVIDER":"IOL_REST","PAPER_RISK_PER_TRADE":"0.002","PAPER_DAILY_SOFT_STOP_PCT":"2.0","MAX_DAILY_LOSS_PCT":"2.5","PAPER_EMERGENCY_MAX_OPEN_POSITIONS":"AUTO"}
-    (path.parent/"iol_family_reference_latest.json").write_text(json.dumps({"caucion_observations":{"ARS":{"currency":"ARS","side":"COLOCADORA","entry_authority":False,
-         "cycle_at":"2026-12-18T19:30:00+00:00","status":"REST_NO_REPO_BOOK","terms":[{"term_days":1,"status":"TENOR_NOT_FOUND","checked_at":"2026-12-18T19:30:01+00:00"}]}}}))
+    env={"POROTA_BUILD_SHA":SHA,"POROTA_CANDIDATE_TREE_SHA":TREE,"POROTA_RC6_MARKET_PROVIDER":"IOL_REST","PAPER_RISK_PER_TRADE":"0.002","PAPER_DAILY_SOFT_STOP_PCT":"2.0","MAX_DAILY_LOSS_PCT":"2.5","PAPER_EMERGENCY_MAX_OPEN_POSITIONS":"AUTO"}
     def native_fixture(db,key,now):
         return {"state":"ACTIVE" if key=="f1" else "REDEEMED","entry":{"symbol":"FUND1" if key=="f1" else "FUND2"},"paid":"100","realized":"1"}
     with patch.object(rc6_fund_paper_runtime,"validate_native_lifecycle",native_fixture),patch.object(cg_paper_workspace,"database_path",lambda:path),patch.dict(os.environ,env),patch.object(os,"nice",lambda _:0),patch.object(sys,"argv",["probe",SHA,TREE,INSTALL,phase]),contextlib.redirect_stdout(raw):
+        os.environ.pop("POROTA_IOL_SHADOW_ROOT",None)
+        if override is not None:os.environ["POROTA_IOL_SHADOW_ROOT"]=str(override)
         exec(compile(OBSERVER,"historical","exec"),{})
     assert "DO_NOT_EXPORT" not in raw.getvalue()
     return json.loads(raw.getvalue())
+def receipt(path,days,*,term_count=1,authority=False):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_text(json.dumps({"schema":"rc6-iol-family-reference-v1","source":"IOL_REST","decision_effect":"OBSERVE_ONLY","real_money_authorized":False,
+        "caucion_observations":{"ARS":{"currency":"ARS","side":"COLOCADORA","entry_authority":authority,
+         "cycle_at":"2026-12-18T19:30:00+00:00","status":"REST_NO_REPO_BOOK","terms":[{"term_days":days,"status":"TENOR_NOT_FOUND","checked_at":"2026-12-18T19:30:01+00:00"}]*term_count}}}))
 def main():
     assert len(BASELINE_ZIP_SHA256)==64 and sum(v["closed"] for v in BASELINE.values())==129 and sum(v["fills"] for v in BASELINE.values())==264
     phase="baseline_diagnostic" if "--baseline" in sys.argv else "postdeploy"
     capstatus="NOT_REQUESTED_BASELINE_DIAGNOSTIC" if phase=="baseline_diagnostic" else "OBSERVED"
     assert compare_baseline({"status":"OBSERVED","phase":phase,"real_orders_sent":0,"days":[{"session_date_art":day,"ledger":{"status":"OBSERVED","census":v},"causal_buy_gate":{"status":"OBSERVED"},"family_scanner_rca":{"status":"OBSERVED"},"independent_family_rca":{"status":"OBSERVED"}} for day,v in BASELINE.items()],"installed_cap_guard":{"status":capstatus},"fci_current_accounting":{"status":"OBSERVED"}},phase=phase)
     with tempfile.TemporaryDirectory() as tmp:
-        path=Path(tmp)/"db.sqlite";fixture(path);before=path.read_bytes()
+        path=Path(tmp)/"data"/"paper"/"db.sqlite";path.parent.mkdir(parents=True)
+        fixture(path);before=path.read_bytes()
+        default=path.parent.parent/"market"/"iol_family_reference_latest.json"
+        override=Path(tmp)/"explicit"/"iol_family_reference_latest.json"
+        receipt(default,1);receipt(override,7)
         result=execute(path,phase);result["status"]="OBSERVED"
+        assert result["caucion_latest_per_tenor"]["reference_path_basis"]=="DATABASE_SIBLING_MARKET"
+        explicit=execute(path,phase,override.parent)["caucion_latest_per_tenor"]
+        assert explicit["reference_path_basis"]=="CONFIGURED_ROOT" and explicit["terms"][0]["term_days"]==7
+        assert explicit["scope"]=="LATEST_OVERWRITABLE_CACHE_NOT_ALL_HISTORICAL_ATTEMPTS"
+        # Configured-but-missing must not borrow the otherwise valid fallback.
+        assert execute(path,phase,Path(tmp)/"missing")["caucion_latest_per_tenor"]["error"]=="FileNotFoundError"
+        receipt(override,7,term_count=65)
+        assert execute(path,phase,override.parent)["caucion_latest_per_tenor"]["status"]=="NO_VERIFICADO"
+        receipt(override,7,authority=True)
+        assert execute(path,phase,override.parent)["caucion_latest_per_tenor"]["status"]=="NO_VERIFICADO"
+        with override.open("wb") as fd:fd.truncate(8*1024*1024+1)
+        assert execute(path,phase,override.parent)["caucion_latest_per_tenor"]["status"]=="NO_VERIFICADO"
+        override.unlink();override.symlink_to(default)
+        assert execute(path,phase,override.parent)["caucion_latest_per_tenor"]["status"]=="NO_VERIFICADO"
         for day in result["days"]:
             assert day["ledger"]["status"]=="OBSERVED",day["ledger"]
             s=day["ledger"]["census"]

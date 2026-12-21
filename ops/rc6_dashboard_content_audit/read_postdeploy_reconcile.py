@@ -11,7 +11,7 @@ OBSERVER = r'''
 from collections import Counter,defaultdict
 from datetime import date,datetime,time,timedelta,timezone
 from decimal import Decimal
-import hashlib,json,os,re,sqlite3,sys,time as clock
+import hashlib,json,os,re,sqlite3,stat,sys,time as clock
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -274,15 +274,22 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
     if mode=="postdeploy":part(out,"installed_cap_guard",guard,8)
     else:out["installed_cap_guard"]={"status":"NOT_REQUESTED_BASELINE_DIAGNOSTIC","scope":"NEW_GUARD_NOT_INSTALLED_ON_BASELINE"}
     def latest_caucion():
-        path=Path(os.getenv("POROTA_IOL_SHADOW_ROOT","/opt/porota-trading/data/market"))/"iol_family_reference_latest.json"
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        # Same root as installed FCI consumer and observer. An explicitly
+        # configured root is authoritative; never search a legacy path.
+        root=Path(os.getenv("POROTA_IOL_SHADOW_ROOT",database_path().parent.parent/"market"))
+        path=root/"iol_family_reference_latest.json"
+        basis="CONFIGURED_ROOT" if "POROTA_IOL_SHADOW_ROOT" in os.environ else "DATABASE_SIBLING_MARKET"
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         with os.fdopen(fd,"rb") as source:
             pre=os.fstat(source.fileno())
-            assert 0<pre.st_size<=8*1024*1024
+            assert stat.S_ISREG(pre.st_mode) and pre.st_nlink==1 and 0<pre.st_size<=8*1024*1024
             raw=source.read(pre.st_size+1)
             post=os.fstat(source.fileno())
             assert len(raw)==pre.st_size and (pre.st_ino,pre.st_mtime_ns,pre.st_size)==(post.st_ino,post.st_mtime_ns,post.st_size)
-        receipt=json.loads(raw)["caucion_observations"]["ARS"]
+        payload=json.loads(raw)
+        assert (payload["schema"],payload["source"],payload["decision_effect"])==("rc6-iol-family-reference-v1","IOL_REST","OBSERVE_ONLY")
+        assert payload["real_money_authorized"] is False
+        receipt=payload["caucion_observations"]["ARS"]
         assert receipt["currency"]=="ARS" and receipt["side"]=="COLOCADORA" and receipt["entry_authority"] is False
         terms=receipt["terms"];assert isinstance(terms,list) and len(terms)<=64
         from rc6_iol_market_gateway import _valid_repo_comparison
@@ -300,7 +307,7 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
         stamp=iso(receipt["cycle_at"])
         return {"status":"OBSERVED","cycle_at":stamp,"session_date_art":datetime.fromisoformat(stamp).astimezone(tz).date().isoformat(),
                 "source_status":tag(receipt.get("status")),"failure":tag(receipt.get("failure")),"terms":sanitized,
-                "scope":"LATEST_OVERWRITABLE_CACHE_NOT_ALL_HISTORICAL_ATTEMPTS","entry_authority":False}
+                "scope":"LATEST_OVERWRITABLE_CACHE_NOT_ALL_HISTORICAL_ATTEMPTS","entry_authority":False,"reference_path_basis":basis}
     part(out,"caucion_latest_per_tenor",latest_caucion,2)
     def fci_current():
         from rc6_fund_paper_runtime import validate_native_lifecycle
@@ -405,7 +412,9 @@ def main():
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"historical_ledger_match",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
-    return int(not matches)
+    latest=result.get("caucion_latest_per_tenor",{}).get("status")
+    print("CAUCION_LATEST_CACHE",latest)
+    return int(not matches or (args.phase=="postdeploy" and latest!="OBSERVED"))
 
 if __name__=="__main__":
     raise SystemExit(main())

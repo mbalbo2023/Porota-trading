@@ -1,4 +1,4 @@
-name: "RC6 #307 postdeploy historical reconciliation 16–18 ART READ_ONLY"
+name: "RC6 #307 postdeploy reconciliation and exact repo source-root READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
