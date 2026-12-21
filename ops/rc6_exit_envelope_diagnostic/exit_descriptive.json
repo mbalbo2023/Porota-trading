@@ -1,0 +1,71 @@
+{
+  "artifact_sha256": "7f61cc1f0ef3d06b86057f6b39abefc36afb9bbe830b994d8bf9075b13e68694",
+  "scope": "PERSISTED_DEGRADED_EXIT_DECISIONS_EVENTS_AND_ROLLING_GATEWAY_LATENCY",
+  "by_day": [
+    {
+      "day": "2026-12-16",
+      "rounds": {
+        "DEADLINE": 76,
+        "DEADLINE+FAILED_READS+COVERAGE_MISMATCH": 4,
+        "PORTFOLIO_OWNER_OR_OTHER_READY_PREDICATE_UNRESOLVED": 5,
+        "FAILED_READS+COVERAGE_MISMATCH": 8
+      },
+      "decision_counts": {
+        "FUTUROS_HOLD": 107,
+        "SPOT_BUY_BLOCKED": 11
+      }
+    },
+    {
+      "day": "2026-12-17",
+      "rounds": {
+        "DEADLINE": 57,
+        "PORTFOLIO_OWNER_OR_OTHER_READY_PREDICATE_UNRESOLVED": 3,
+        "FAILED_READS+COVERAGE_MISMATCH": 29,
+        "DEADLINE+FAILED_READS+COVERAGE_MISMATCH": 9
+      },
+      "decision_counts": {
+        "FUTUROS_HOLD": 100,
+        "SPOT_BUY_BLOCKED": 13
+      }
+    },
+    {
+      "day": "2026-12-18",
+      "rounds": {
+        "DEADLINE": 73,
+        "FAILED_READS+COVERAGE_MISMATCH": 13,
+        "DEADLINE+FAILED_READS+COVERAGE_MISMATCH": 3,
+        "PORTFOLIO_OWNER_OR_OTHER_READY_PREDICATE_UNRESOLVED": 4
+      },
+      "decision_counts": {
+        "FUTUROS_HOLD": 111,
+        "SPOT_BUY_BLOCKED": 11
+      }
+    }
+  ],
+  "distinct_degraded_rounds": 284,
+  "decision_cause_counts": {
+    "DEADLINE": 258,
+    "DEADLINE+FAILED_READS+COVERAGE_MISMATCH": 20,
+    "PORTFOLIO_OWNER_OR_OTHER_READY_PREDICATE_UNRESOLVED": 15,
+    "FAILED_READS+COVERAGE_MISMATCH": 60
+  },
+  "round_cause_counts": {
+    "DEADLINE": 206,
+    "DEADLINE+FAILED_READS+COVERAGE_MISMATCH": 16,
+    "PORTFOLIO_OWNER_OR_OTHER_READY_PREDICATE_UNRESOLVED": 12,
+    "FAILED_READS+COVERAGE_MISMATCH": 50
+  },
+  "round_budget_statuses": {
+    "NO_VERIFICADO": 284
+  },
+  "error_event_counts": {
+    "BROKER_BOOK/IOLRestError/None/IOL_FI_BOOK_STALE": 453,
+    "BROKER_BOOK/IOLRestError/None/IOL_GATEWAY_READ_DEADLINE": 84,
+    "PERSIST_QUOTE/OperationalError/SQLITE_BUSY/None": 1,
+    "BROKER_BOOK/IOLRestError/None/IOL_GATEWAY_RATE_HOLD": 1572,
+    "BROKER_BOOK/IOLRestError/None/IOL_FI_EXIT_ASSET_EXPIRED": 29,
+    "BROKER_BOOK/IOLRestError/None/IOL_REST_HTTP_ERROR": 142
+  },
+  "safe_capacity": "NO_VERIFICADO",
+  "global_round_success_rate": "NO_VERIFICADO"
+}
