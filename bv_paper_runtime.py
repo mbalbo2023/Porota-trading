@@ -738,6 +738,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     last_valuation = 0.0
     try:
         while not stop.is_set():
+            cycle_started = time.monotonic()
             children.poll()
             try:
                 publish_child_health(store, children, recorded_at=clock_fn())
@@ -776,7 +777,10 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
             except Exception as exc:
                 _best_effort_supervisor_heartbeat(
                     supervisor, clock_fn(), "DEGRADED", type(exc).__name__)
-            stop.wait(interval)
+            # A cadence is a start-to-start target, not an extra sleep after
+            # potentially expensive supervision and portfolio valuation. Do
+            # not extend the independent admission freshness deadline.
+            stop.wait(max(0.0, interval - (time.monotonic() - cycle_started)))
     finally:
         try:
             _best_effort_supervisor_heartbeat(
@@ -967,8 +971,17 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     after = reader.exit_status()
     remaining, now_invalid = _exit_portfolio(store, include_futures=False)
     elapsed = time.monotonic() - start
-    scoped = {p["paper_id"]: p for p in positions}
-    current = {p["paper_id"]: p for p in remaining}
+    # Spot horizon observation updates only these two path extrema while a
+    # lot is open. They are not position identity, execution or accounting
+    # inputs for the EXIT reader. Preserve equality of every other field,
+    # including quantity, contract, status and entry/cost basis.
+    def execution_scope(rows):
+        return {p["paper_id"]: {k: v for k, v in p.items()
+                               if k not in {"max_favorable", "max_adverse"}}
+                for p in rows}
+
+    scoped = execution_scope(positions)
+    current = execution_scope(remaining)
     generation = after.get("session_generation")
     registration = (after.get("registered_clients") or {}).get("exit_reader") or {}
     ready = (not stop.is_set() and not failures and not invalid and not now_invalid

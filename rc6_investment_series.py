@@ -244,7 +244,7 @@ def _filter_keys(store, filters, anchor, reverse, deadline):
 
 def _funds(p, filters):
     """Read exact IOL channel terms and signed-off archive plus causal daily NAVs."""
-    from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, frozen_histories, frozen_native_assets,
+    from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, exact_nav_conflict_receipt, frozen_histories, frozen_native_assets,
                                      observed_history, observed_iol_redemption_terms, same_day_nav_conflict,
                                      same_fund_description)
     from rc6_fund_paper_runtime import _reference
@@ -282,8 +282,10 @@ def _funds(p, filters):
                     same_fund_description(asset["description"], live.get("broker_description"))):
                 marks.update(archived[symbol])
             read = reads.get(symbol)
-            if (same_day_nav_conflict(read, symbol, currency, p.now)
-                    and (symbol not in current or instant(read["attempted_at"]) >= instant(live["last_read_at"]))):
+            if ((isinstance(read, dict) and exact_nav_conflict_receipt(
+                    read, symbol, currency, read.get("requested_valuation_date"), p.now))
+                    or (same_day_nav_conflict(read, symbol, currency, p.now)
+                        and (symbol not in current or instant(read["attempted_at"]) >= instant(live["last_read_at"])))):
                 output[key] = None
                 continue
             if symbol in current:

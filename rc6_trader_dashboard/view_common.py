@@ -106,7 +106,7 @@ def catalog_detail(row):
     return CATALOG_DETAIL + tuple(field for field in CATALOG_OPTIONAL if row.get(field.key))
 
 
-CAPACITY = fields("engine|Motor;state|Recomendación de apertura SHADOW|status;safe_capacity|Cupo OPEN demostrado (variantes)|count;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
+CAPACITY = fields("engine|Motor;safe_capacity|Cupo de prioridad recomendado (variantes)|count;selection_count|Seleccionadas SHADOW (variantes)|count;state|Recomendación de apertura SHADOW|status;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
 
 
 def capacity_columns(projection):

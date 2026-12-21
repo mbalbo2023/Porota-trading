@@ -996,7 +996,10 @@ def test_evidence_size_limit_xss_safe_logs_and_identity_deep_links(database, cli
 def test_package_contains_no_order_provider_network_or_mutation_code():
     forbidden = {"requests", "httpx", "aiohttp", "subprocess", "ppi_client", "be_paper_engine", "bd_ppi_readonly_guard"}
     root = Path(__file__).parents[1] / "rc6_trader_dashboard"
-    for path in root.glob("*.py"):
+    assert root.is_dir(), "Dashboard package root not found; safety scan cannot be skipped"
+    paths = tuple(root.glob("*.py"))
+    assert paths, "Dashboard Python safety scan must inspect at least one module"
+    for path in paths:
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

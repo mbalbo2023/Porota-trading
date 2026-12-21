@@ -1,7 +1,9 @@
 """Read-only PAPER coverage. The two SHADOW selection plans keep their own table."""
 from collections import Counter
+from datetime import datetime
 import os
 import re
+import sqlite3
 
 from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, verified_etf_quantity
@@ -14,7 +16,7 @@ from .components import clock_text, definition_list, e, fields, operator_text
 from .datasets import FAMILY_MOTORS, PAPER_FAMILY_REASONS, SELECTION_REASONS, paper_family_scan
 from .family_sources import FAMILIES
 from .paper_evidence import HOLD_REASONS
-from .projection import Page, age, freshness, json_object
+from .projection import Page, TZ, age, freshness, json_object, utc_clock
 from .views_home import admission_card
 from .views_trading import SCALPING_REASONS, fund_paper_receipt, scalping_evaluations
 
@@ -292,6 +294,174 @@ def _three_cycles(p):
             "El saldo de ese lote no es cupo REST disponible ahora. Una evaluación puede terminar en espera.</p>" + "".join(parts) + "</section>")
 
 
+def _paper_release_verified(p):
+    return (getattr(p.store, "connection", None) is not None
+            and bool(getattr(p, "release_evidence", ({}, ""))[0])
+            and p.runtime.get("mode") == "PRODUCTION_PAPER"
+            and type(p.runtime.get("real_orders_sent")) is int
+            and p.runtime["real_orders_sent"] == 0
+            and os.getenv("EXECUTION_MODE") == "SIMULATION"
+            and os.getenv("REAL_ORDER_CAPABILITY") == "BLOCKED")
+
+
+def current_position_capacity(p):
+    """Advisory global occupancy from one RO snapshot and the release's common PAPER configuration.
+
+    This is deliberately independent of scanner and SHADOW slots.  It is not
+    the broker's locked admission check. Only the active ledger inventory is
+    counted; historic admission receipts retain their own clocks.
+    """
+    from bs_instrument_contracts import register_exact_time_sql
+    from de_concurrent_risk_capacity_hf6 import D, derive_emergency_position_cap
+    from rc6_paper_family_lifecycle import fund_admission_position_count
+
+    unavailable = {"reason": "El corte no acredita la ocupación global y el techo técnico del release."}
+    if not _paper_release_verified(p):
+        return unavailable
+    try:
+        # The rootless runtime_environments contract supplies the same frozen
+        # settings to observer and dashboard. Never substitute a dashboard
+        # default or a strategy-specific risk fraction for the portfolio input.
+        soft = D(os.environ["PAPER_DAILY_SOFT_STOP_PCT"], "freno blando", positive=True)
+        hard = D(os.environ["MAX_DAILY_LOSS_PCT"], "freno duro", positive=True)
+        risk = D(os.environ["PAPER_RISK_PER_TRADE"], "riesgo de referencia", positive=True)
+        if not soft <= hard <= 100:
+            return unavailable
+        cap, basis = derive_emergency_position_cap(
+            soft_stop_pct=soft, risk_per_trade_fraction=risk,
+            configured=os.environ["PAPER_EMERGENCY_MAX_OPEN_POSITIONS"])
+        c = p.store.connection
+        cut = utc_clock(p.now)
+        # Count the recorded active parents in this transaction, reject
+        # future or contradictory clocks rather than present freed slots.
+        def inventory(table, active, where):
+            n, invalid = c.execute(f"""SELECT COUNT(CASE WHEN status=? THEN 1 END),
+                COUNT(CASE WHEN utc_clock(opened_at) IS NULL OR utc_clock(opened_at)>?
+                    OR (closed_at IS NOT NULL AND (utc_clock(closed_at) IS NULL OR utc_clock(closed_at)>?))
+                    OR (status=? AND closed_at IS NOT NULL) OR (status='CLOSED' AND closed_at IS NULL)
+                    THEN 1 END) FROM {table} {where}""",
+                (active, cut, cut, active)).fetchone()
+            if invalid:
+                raise ValueError("POSITION_CAPACITY_CLOCK_UNVERIFIED")
+            return n
+
+        # The technical admission guard counts every contract in the ledger,
+        # not a paginated or currency-filtered subset.
+        if c.execute("SELECT 1 FROM paper_positions WHERE source IS NOT 'PRODUCTION_PAPER' AND status='OPEN' LIMIT 1").fetchone():
+            return unavailable
+        spot = inventory("paper_positions", "OPEN", "WHERE source='PRODUCTION_PAPER'")
+        futures = inventory("paper_future_positions", "ACTIVE", "")
+        register_exact_time_sql(c)
+        # Use the shared event-based FCI count including unpaid subscriptions,
+        # and cross-check it against the current parent state. This is a pure
+        # SELECT helper shared with the broker, with no broker import/admission.
+        funds = fund_admission_position_count(p.now, connection=c)
+        parent_funds, invalid_funds = c.execute("""SELECT COUNT(CASE WHEN state<>'REDEEMED' THEN 1 END),
+            COUNT(CASE WHEN utc_clock(updated_at) IS NULL OR utc_clock(updated_at)>? THEN 1 END)
+            FROM paper_family_lifecycle WHERE family='FCI'""", (cut,)).fetchone()
+        if invalid_funds or funds != parent_funds:
+            return unavailable
+        total = spot + futures + funds
+        return {"as_of": cut, "spot": spot, "futures": futures, "funds": funds, "total": total,
+                "cap": cap, "basis": basis, "remaining": max(0, cap-total),
+                "soft_stop_pct": str(soft), "reference_risk_pct": str(risk * 100)}
+    except (KeyError, ValueError, TypeError, ArithmeticError, sqlite3.Error):
+        return unavailable
+
+
+def _position_capacity_panel(p):
+    row = current_position_capacity(p)
+    if "reason" in row:
+        return "<p class='source-line' id='current-position-capacity'>" + e(row["reason"]) + " No se deduce un saldo.</p>"
+    basis = ("Derivado del freno diario blando y el riesgo por operación de referencia"
+             if row["basis"] == "DERIVED" else "Tope explícito de la configuración")
+    return ("<section id='current-position-capacity'><h4>Ocupación global PAPER · inventario actual del ledger</h4>"
+            + definition_list(row, fields("as_of|Corte de consulta|datetime;spot|Spot abiertas|count;"
+                "futures|Futuros activos|count;funds|FCI comprometidos o en tenencia/rescate|count;"
+                "total|Posiciones registradas que ocupan cupo|count;cap|Tope técnico de emergencia configurado|count;"
+                "remaining|Margen técnico respecto del inventario registrado|count"))
+            + "<p class='source-line'>" + e(f"{basis}. Freno blando {row['soft_stop_pct']} %; "
+                f"riesgo de referencia {row['reference_risk_pct']} %. ")
+            + "Fuente: paper_positions, paper_future_positions, paper_family_lifecycle y sus eventos FCI, "
+            "configuración PAPER común del release. Todas las monedas y familias. "
+            "No acredita capacidad financiera ni autorización de otra posición; la admisión transaccional revalida sus guardas.</p></section>")
+
+
+def sector_capacity_context(p):
+    """Current configured sector rule and date-bounded observed BUY rejection counts.
+
+    These are two different clocks: the current configuration is not claimed
+    to have governed all earlier records. The gate projection uses the same
+    existing session index as decision history; no new provider calls/scan of
+    the full gate ledger. Count only matching native PAPER BUY decisions.
+    """
+    from ck_policy_gate_hf6 import active_policies, SECTOR_ENV, SECTOR_LIMIT_ENV
+
+    row = {"reason": "Sin configuración sectorial acreditada del release.",
+           "history_reason": "Sin inspección acreditada de los bloqueos sectoriales de hoy."}
+    if not _paper_release_verified(p):
+        return row
+    try:
+        if SECTOR_ENV in os.environ and SECTOR_LIMIT_ENV in os.environ:
+            policy = active_policies()
+            authority, limit = policy["sector_concentration"], policy["sector_limit"]
+            if authority in {"BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "SHADOW"} and limit > 0:
+                row.update(authority=authority, limit=limit, reason="")
+        c = p.store.connection
+        if not c.execute("""SELECT 1 FROM sqlite_master WHERE type='index' AND
+                    tbl_name='trade_gate_evaluations' AND name='idx_gate_hold_session'""").fetchone():
+            return row
+        local = p.now.astimezone(TZ)
+        start = utc_clock(datetime.combine(local.date(), datetime.min.time(), TZ))
+        cut = utc_clock(p.now)
+        # Julian bounds select today's index range; exact timestamps guard
+        # SQLite's millisecond-rounded boundary. The unique join cannot multiply rows.
+        codes = c.execute("""SELECT g.reason, COUNT(*) FROM trade_gate_evaluations g
+              INDEXED BY idx_gate_hold_session JOIN paper_decisions d ON d.decision_key=g.decision_key
+              WHERE g.final_result IN ('HOLD','BLOCKED') AND g.final_result='BLOCKED'
+              AND julianday(g.evaluated_at) BETWEEN julianday(?) AND julianday(?)
+              AND utc_clock(g.evaluated_at) BETWEEN ? AND ?
+              AND d.source='PRODUCTION_PAPER' AND d.action='BUY'
+              AND substr(g.reason,1,length('SECTOR_CONCENTRATION_LIMIT_'))='SECTOR_CONCENTRATION_LIMIT_'
+              GROUP BY g.reason""", (start, cut, start, cut)).fetchall()
+        groups = Counter()
+        for code, n in codes:
+            if _code(code) is None or type(n) is not int or n <= 0:
+                return row
+            sector = code.removeprefix("SECTOR_CONCENTRATION_LIMIT_").removesuffix("_BINDING")
+            if not sector:
+                return row
+            groups[sector] += n
+        row.update(session_date=local.date().isoformat(), as_of=cut,
+                   blocks=dict(sorted(groups.items())), total_blocks=sum(groups.values()), history_reason="")
+    except (KeyError, ValueError, TypeError, ArithmeticError, sqlite3.Error):
+        pass
+    return row
+
+
+def _sector_capacity_panel(p):
+    row = sector_capacity_context(p)
+    parts = ["<section id='sector-position-capacity'><h4>Concentración sectorial PAPER · independiente del tope global</h4>"]
+    if row["reason"]:
+        parts.append("<p>" + e(row["reason"]) + "</p>")
+    else:
+        parts.append("<p>" + e(f"Límite configurado SPOT: {row['limit']} posiciones por sector · "
+                    f"Autoridad de la política: {row['authority']}.") + " " +
+                    ("Un sector puede bloquear una entrada aunque exista margen global. "
+                     if row["authority"] == "BINDING" else "La política no tiene autoridad vinculante. ") +
+                    "Futuros verifica subyacentes por moneda con la misma configuración. "
+                    "Fuente: configuración común PAPER y guardas vigentes. No acredita ocupación actual por sector.</p>")
+    if row["history_reason"]:
+        parts.append("<p>" + e(row["history_reason"]) + "</p>")
+    else:
+        counts = " · ".join(f"{name.replace('_',' ')}: {n}" for name,n in row["blocks"].items())
+        parts.append("<p class='source-line'>" + e(f"Fecha ART {row['session_date']} · hasta {clock_text(row['as_of'])} · "
+                    f"Decisiones BUY PAPER con último resultado registrado BLOCKED por límite de concentración: {row['total_blocks']}. "
+                    + (counts + ". " if counts else "")) +
+                    "Fuente: trade_gate_evaluations vinculada a paper_decisions. No son posiciones simultáneas ni una prueba de aplicación histórica de la configuración actual.</p>")
+    return "".join(parts) + "</section>"
+
+
 def _last_position_capacity(p):
     """Show a bounded, release-bound admission receipt, never a live capacity proxy."""
     fields_required = {"id", "detail_json"}
@@ -349,7 +519,8 @@ def capacity_panel(p):
             "<p><strong>Posiciones:</strong> límite técnico de emergencia de la cartera PAPER; "
             "no se deduce de los pares frescos ni de las posiciones visibles en una sola familia. "
             "<a href='/en-vivo/posiciones'>Consultar posiciones PAPER</a>.</p>"
-            "<p class='source-line'>Fuente: trade_gate_evaluations · " + e(_last_position_capacity(p)) + "</p>"
+            + _position_capacity_panel(p) + _sector_capacity_panel(p)
+            + "<p class='source-line'>Fuente: trade_gate_evaluations · " + e(_last_position_capacity(p)) + "</p>"
             "<p><strong>Riesgo y capital:</strong> exposición, caja comprometida y presupuesto de pérdida por moneda. "
             "Tener lecturas o posiciones disponibles no acredita capacidad financiera. "
             "<a href='/riesgo/limites'>Consultar límites financieros</a> · "

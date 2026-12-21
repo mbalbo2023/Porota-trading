@@ -66,6 +66,64 @@ def same_day_nav_conflict(read, symbol, currency, at):
         return False
 
 
+_EXACT_CONFLICT_FIELDS = ("symbol", "market", "currency", "attempted_at", "state", "stage",
+                          "reason", "requested_valuation_date", "normalization_diagnostic")
+
+
+def exact_nav_conflict_receipt(read, symbol, currency, day, at):
+    """Return an unresolved exact-date conflict, never a NAV/entry authority.
+
+    A transient or empty follow-up can carry the prior negative proof without
+    rewriting its attempt clock or mistaking it for the current read's status.
+    A conflict on another date is not a veto on this obligation.
+    """
+    try:
+        day = day.isoformat() if type(day) is date else day
+        if (not isinstance(day, str) or date.fromisoformat(day).isoformat() != day
+                or not isinstance(read, dict)
+                or (read.get("symbol"), read.get("market"), read.get("requested_valuation_date"))
+                   != (symbol, "BCBA", day)
+                or read.get("currency", read.get("requested_currency")) != currency
+                or read.get("requested_currency", currency) != currency):
+            return None
+        attempted = aware_datetime(read["attempted_at"])
+        if not valuation_complete(date.fromisoformat(day), attempted) or attempted > at:
+            return None
+        if same_day_nav_conflict(read, symbol, currency, at):
+            proof = read
+        else:
+            proof = read.get("pending_nav_conflict")
+        if (not same_day_nav_conflict(proof, symbol, currency, at)
+                or proof.get("requested_valuation_date") != day
+                or not valuation_complete(date.fromisoformat(day), aware_datetime(proof["attempted_at"]))
+                or aware_datetime(proof["attempted_at"]) > attempted):
+            return None
+        return {key: proof[key] for key in _EXACT_CONFLICT_FIELDS}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def retain_exact_nav_conflict(prior, read, history, symbol, currency, day, at):
+    """Clear attempt-level ambiguity only on a positively verified exact-day reread."""
+    conflict = exact_nav_conflict_receipt(prior, symbol, currency, day, at)
+    if not conflict or exact_nav_conflict_receipt(read, symbol, currency, day, at):
+        return read
+    try:
+        fresh = ((read.get("symbol"), read.get("market"), read.get("currency")) == (symbol, "BCBA", currency)
+                 and read.get("requested_currency", currency) == currency
+                 and (read.get("state"), read.get("stage"), read.get("requested_valuation_date")) ==
+                 ("BARS_OBSERVED", "DAILY_BARS", day)
+                 and (history.get("requested_from"), history.get("requested_to"), history.get("last_read_state"),
+                      history.get("last_read_bar_count")) == (day, day, "BARS_OBSERVED", 1)
+                 and (read.get("attempted_at"), read.get("response_sha256")) ==
+                     (history["last_read_at"], history["last_response_sha256"])
+                 and aware_datetime(conflict["attempted_at"]) < aware_datetime(read["attempted_at"]) <= at
+                 and day in observed_history(history, symbol, currency, at))
+    except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+        fresh = False
+    return read if fresh else {**read, "pending_nav_conflict": conflict}
+
+
 def valid_nav_attempt_kind(stage, state, reason=None):
     """Only publish whitelisted daily rejection codes from verified diagnostics."""
     if reason is not None:

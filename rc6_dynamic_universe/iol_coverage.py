@@ -509,8 +509,20 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
     if adaptive and plan.get("feasible") is True and offset < free and not equity_fair:
         index = next((i for i in range(offset, min(free, len(ranked)))
                       if ranked[i][1] in EQUITY_FAMILIES), None)
-        if index is not None:
-            replacement = _fair_equity_candidate(ranked[offset:], plan)
+        replacement = _fair_equity_candidate(ranked[offset:], plan)
+        if (index is None and rotation.get("equity_due") is True and replacement is not None
+                and not any(request[1] in EQUITY_FAMILIES for request in ranked[:free])):
+            # A native turn may have left an Equity read due even when more
+            # than one ordinary slot was funded. With a native recurring
+            # backlog the previous branch only handled free == 1; the
+            # remaining ordinary slots could all be native forever.
+            # Replace exactly one ordinary observation, never the mature,
+            # prepared/native, revisit, pinned, or COLD turn. This cannot
+            # create an entry grant or increase the owner's wire budget.
+            ranked.remove(replacement)
+            ranked.insert(offset, replacement)
+            equity_fair = replacement
+        elif index is not None:
             if replacement != ranked[index] and replacement not in ranked[:free]:
                 ranked.remove(replacement)
                 ranked.insert(index, replacement)
