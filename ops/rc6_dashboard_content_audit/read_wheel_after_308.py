@@ -174,6 +174,19 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             values.append({"family":tag(family),"opened_at":iso(opened),"planned_deadline":iso(plan_cut),"deadline_elapsed":None if deadline is None else deadline<=now})
         return {"status":"OBSERVED","open_count":len(values),"deadlines":values,"scope":"PLANNED_EXIT_NOT_GUARANTEE_OF_CLOSE"}
     part(out,"active_exit_deadlines",exit_deadlines,3)
+    def verified_operator_pause():
+        from scripts.rc6_operator_paper_rearm import trusted_operator_pause
+        from rc6_paper_admission_gate import operator_pause_reason
+        proof=trusted_operator_pause(now=now,context="runtime")
+        reason=operator_pause_reason(now,context="runtime")
+        if not proof or proof.get("operator_comment_id")!=7919459653 or proof.get("rearm_run_id")!=50849859006 or proof.get("status")!="PAPER_PAUSED_BY_OPERATOR" or reason!="OPERATOR_NO_GO_PENDING_EXPLICIT_REARM":
+            return {"status":"NO_VERIFICADO","gate_reason":tag(reason)}
+        assert proof.get("candidate_sha")==sys.argv[1] and proof.get("candidate_tree_sha")==sys.argv[2]
+        issued=datetime.fromisoformat(proof["issued_at_ar"])
+        assert issued.tzinfo is not None and issued<=now
+        post=db.execute("SELECT COUNT(*) FROM paper_positions WHERE source='PRODUCTION_PAPER' AND julianday(opened_at)>julianday(?)",(issued.isoformat(),)).fetchone()[0]
+        return {"status":"OBSERVED","intent_status":proof["status"],"pause_comment_id":proof["operator_comment_id"],"pause_run":proof["rearm_run_id"],"issued_at":iso(proof["issued_at_ar"]),"gate_reason":reason,"spot_opens_after_recorded_issuance_second":post}
+    part(out,"operator_pause",verified_operator_pause,3)
     def current_wheel_accounting():
         day=now.astimezone(tz).date()
         start=datetime.combine(day,time.min,tzinfo=tz).isoformat()
@@ -284,7 +297,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("active_exit_deadlines",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
+    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("active_exit_deadlines",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED" and result.get("operator_pause",{}).get("status")=="OBSERVED"
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"LIVE_WHEEL_RECEIPT",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
