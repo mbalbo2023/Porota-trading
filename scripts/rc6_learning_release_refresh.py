@@ -179,7 +179,8 @@ def refresh():
     except (OSError, ValueError, sqlite3.Error) as exc:
         result["paper_retrospective"] = {"state": "BLOCKED", "reason": _error(exc)}
         result["state"] = "PARTIAL"
-    from rc6_scalping_retrospective import MAX_PUBLICATION_RESERVE, MAX_SECONDS, materialize_until_complete
+    from rc6_scalping_retrospective import (MAX_PUBLICATION_RESERVE, MAX_SECONDS, SCALPING_FAILURE_PHASES,
+                                            materialize_until_complete)
     try:
         # The rootless parent limits this command to 150 s. Preserve 5 s for
         # the final PAPER guard and receipt. Never borrow from a future scan.
@@ -194,6 +195,9 @@ def refresh():
             result["state"] = "PARTIAL_SCOPE"
     except (OSError, ValueError, sqlite3.Error) as exc:
         result["scalping"] = {"state": "BLOCKED", "reason": _error(exc)}
+        phase = getattr(exc, "failure_phase", None)
+        if isinstance(phase, str) and phase in SCALPING_FAILURE_PHASES:
+            result["scalping"]["failure_phase"] = phase
         result["state"] = "PARTIAL"
     if _paper_guard(source) != before:
         raise ValueError("LEARNING_RELEASE_SOURCE_REPLACED")

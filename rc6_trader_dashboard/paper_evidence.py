@@ -119,6 +119,25 @@ def frozen_decision_quotes(store, rows):
     return quotes
 
 
+# Local reader status codes only. Do not echo arbitrary receipt content.
+_EXIT_ROUND_FAILURES = {
+    "STOP_REQUESTED": "se solicitó detener el lector",
+    "READ_FAILURE": "falló una lectura de salida",
+    "LEDGER_BEFORE_INVALID": "la cartera inicial no pudo conciliarse",
+    "LEDGER_AFTER_INVALID": "la cartera final no pudo conciliarse",
+    "SCOPE_CHANGED": "cambió la cartera durante la ronda",
+    "BOOKS_UNVERIFIED": "faltó acreditar libros para todas las abiertas",
+    "DEADLINE": "se superó el plazo de la ronda",
+    "GENERATION_INVALID": "la generación del Gateway no estaba acreditada",
+    "GENERATION_CHANGED": "cambió la generación del Gateway",
+    "PROVIDER_UNVERIFIED": "el proveedor no coincidía",
+    "ROLE_UNVERIFIED": "el registro del lector en el Gateway no coincidía",
+    "AUTH_NOT_CURRENT": "la autenticación IOL del Gateway no estaba vigente",
+    "WIRE_BUDGET_UNATTACHED": "faltó acreditar el presupuesto compartido",
+    "SOCKET_UNVERIFIED": "el socket del Gateway no estaba acreditado o cambió",
+}
+
+
 def _reader_veto(receipt):
     """Describe the original EXIT round. A later heartbeat cannot explain this decision."""
     state = receipt.get("reader_state")
@@ -126,14 +145,23 @@ def _reader_veto(receipt):
         return "El lector de salidas esperaba la apertura del mercado de contado."
     if state == "DEGRADED":
         detail = receipt.get("reader_detail")
+        base, separator, raw_codes = (detail if isinstance(detail, str) else "").partition("; failed_checks=")
+        codes = raw_codes.split(",") if separator else []
+        valid_codes = not separator or (len(codes) == len(set(codes))
+                                       and all(code in _EXIT_ROUND_FAILURES for code in codes))
         match = re.fullmatch(
             r"\d{1,6} errores de lectura de abiertas; round_seconds=([0-9]{1,6}\.[0-9]{6}); "
             r"critical_cadence_seconds=([1-9][0-9]{0,4}(?:\.[0-9]{1,6})?); provider=IOL_REST; "
-            r"open_positions=\d{1,6}; verified_books=\d{1,6}; budget_round=NO_VERIFICADO",
-            detail if isinstance(detail, str) else "")
-        if match and Decimal(match[1]) > Decimal(match[2]):
-            elapsed, limit = (value.replace(".", ",") for value in match.groups())
-            return f"La ronda de salidas duró {elapsed} s y superó el límite de {limit} s."
+            r"open_positions=\d{1,6}; verified_books=\d{1,6}; budget_round=NO_VERIFICADO", base)
+        if match and valid_codes:
+            if Decimal(match[1]) > Decimal(match[2]):
+                elapsed, limit = (value.replace(".", ",") for value in match.groups())
+                message = f"La ronda de salidas duró {elapsed} s y superó el límite de {limit} s."
+                others = [_EXIT_ROUND_FAILURES[code] for code in codes if code != "DEADLINE"]
+                return message + (" Además, " + "; ".join(others) + "." if others else "")
+            if codes:
+                return "La ronda de salidas quedó degradada: " + "; ".join(
+                    _EXIT_ROUND_FAILURES[code] for code in codes) + "."
         return "La ronda de salidas quedó degradada. Faltó acreditar la cobertura para una nueva entrada."
     return None
 

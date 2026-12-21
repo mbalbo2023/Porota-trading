@@ -85,12 +85,16 @@ def _comparison(encoded, evaluated, currency):
 
 ALGORITHM = "rc6.scalping-stream-reconciliation.v3"
 PROCESSING_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
-# Previous releases used the same native projection. Only a finished census can cross
-# this publisher change, keeping the source SHA and processing hash intact.
+# Earlier publisher changes admit only completed cohorts. One separately
+# reviewed, exact #310 predecessor also permits its CANDIDATES checkpoint
+# because this successor changes only the roster read plan and diagnostics.
 _COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aab068632e17c1cbc0f4ee"
 _COMPLETED_PROJECTION_289 = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
 _COMPLETED_PROJECTION_299 = "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af"
 _COMPLETED_PROJECTION_302 = "722c9ea6655d495326e71590247a2e964b79a913b3e39cefacb926533a10baac"
+# This exact source hash is the sole partial compatibility exception. Keep
+# captured cycle claims, source coordinates, cutoff, cursor and processing hash.
+_COMPATIBLE_PROJECTION_310 = "91476b06ba06f0a144754bfa3886fc63702f8fd76b88b852a3d6f17892c615b9"
 # At most the two chunks already earmarked for publication in the drain loop.
 MAX_PUBLICATION_RESERVE = 2 * MAX_SECONDS
 BATCH = 128
@@ -155,12 +159,71 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
-def _roster(read, table, exists):
+SCALPING_FAILURE_PHASES = frozenset({
+    "SOURCE_IDENTITY_INITIAL", "CHECKPOINT_OPEN", "SOURCE_SNAPSHOT",
+    "SOURCE_IDENTITY_SNAPSHOT", "SOURCE_SCHEMA", "CHECKPOINT_LOOKUP",
+    "SOURCE_CANDIDATE_ROSTER", "SOURCE_CANDIDATE_PREFIX", "SOURCE_CYCLE_ROSTER",
+    "CHECKPOINT_CREATE", "SOURCE_CHUNK", "CHECKPOINT_SAVE", "SOURCE_IDENTITY_RECHECK",
+    "CHECKPOINT_COMMIT", "REPORT_BUILD", "REPORT_ENCODE", "PUBLICATION_PREPARE",
+    "PUBLICATION_REPLACE", "PUBLICATION_CONFIRM",
+})
+
+
+@contextmanager
+def _phase(name):
+    try:
+        yield
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if getattr(exc, "failure_phase", None) not in SCALPING_FAILURE_PHASES:
+            exc.failure_phase = name
+        raise
+
+
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+
+
+def _roster(read, table, exists, deadline=None):
     if not exists:
         return 0, 0
-    key = "id" if table == "scalping_candidates" else "rowid"
-    row = read.execute(f"SELECT COALESCE(MAX({key}),0),COUNT(*) FROM {table}").fetchone()
-    return row[0], row[1]
+    phase = "SOURCE_CANDIDATE_ROSTER" if table == "scalping_candidates" else "SOURCE_CYCLE_ROSTER"
+    with _phase(phase):
+        key = "id" if table == "scalping_candidates" else "rowid"
+        # Independent scalar subqueries permit SQLite's MAX fast path and
+        # exact b-tree COUNT operation. MAX+COUNT in one aggregate visits every
+        # entry even if this is an unchanged checkpoint. Same read transaction.
+        row = read.execute(f"SELECT COALESCE((SELECT MAX({key}) FROM {table}),0),"
+                           f"(SELECT COUNT(*) FROM {table})").fetchone()
+        # The fast COUNT opcode can run without calling the progress callback.
+        _check_deadline(deadline)
+        return row[0], row[1]
+
+
+def _candidate_prefix_count(read, upper, roster, deadline=None):
+    """Exact count under the frozen upper bound, including every row and gap."""
+    with _phase("SOURCE_CANDIDATE_PREFIX"):
+        latest, total = roster
+        if latest <= upper:
+            return total
+        # Most resumes have a small right tail of appended candidate ids.
+        # Count that short primary-key range rather than walking the old table
+        # pages (which contain full economics JSON). Holes are still counted
+        # exactly; the id difference only selects a query plan, never a count.
+        if latest - upper <= 1024:
+            tail = read.execute("SELECT COUNT(*) FROM scalping_candidates WHERE id>?", (upper,)).fetchone()[0]
+            retained = total - tail
+        else:
+            # The normal native schema already creates this unconditional
+            # covering index (evaluated_at,id). A historical fixture without
+            # it retains the original bounded exact plan; never create an
+            # index or otherwise mutate the source from the learning reader.
+            covered = any(row[1] == "idx_scalping_candidates_at" and row[4] == 0
+                          for row in read.execute("PRAGMA index_list(scalping_candidates)"))
+            hint = " INDEXED BY idx_scalping_candidates_at" if covered else ""
+            retained = read.execute("SELECT COUNT(*) FROM scalping_candidates" + hint + " WHERE id<=?", (upper,)).fetchone()[0]
+        _check_deadline(deadline)
+        return retained
 
 
 def _guard(read):
@@ -208,36 +271,54 @@ def _save(out, run, aggregate):
          run["stage"], _encode(aggregate), run["manifest"], run["id"]))
 
 
-def _run(out, read, source_meta, dataset, at):
-    tables = {row[0] for row in read.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+def _run(out, read, source_meta, dataset, at, deadline=None):
+    with _phase("SOURCE_SCHEMA"):
+        tables = {row[0] for row in read.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        _check_deadline(deadline)
     found = {"candidate_table": int("scalping_candidates" in tables),
              "cycle_table": int("intraday_scalping_iol_cycles" in tables)}
-    previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
-        AND source_inode=? AND algorithm=?
-        AND (processing_sha256=? OR (processing_sha256 IN (?,?,?,?) AND stage='DONE')) AND NOT EXISTS
-        (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
-        ORDER BY id DESC LIMIT 1""",
-        (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
-         _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299,
-         _COMPLETED_PROJECTION_302)).fetchone()
+    candidate_roster = cycle_roster = None
+    with _phase("CHECKPOINT_LOOKUP"):
+        previous = out.execute("""SELECT r.* FROM scalping_audit_runs r WHERE dataset=? AND source_dev=?
+            AND source_inode=? AND algorithm=?
+            AND (processing_sha256=? OR (processing_sha256 IN (?,?,?,?) AND stage='DONE')
+                OR (processing_sha256=? AND stage IN ('DONE','CANDIDATES'))) AND NOT EXISTS
+            (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
+            ORDER BY id DESC LIMIT 1""",
+            (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
+             _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299,
+             _COMPLETED_PROJECTION_302, _COMPATIBLE_PROJECTION_310)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
             raise ValueError("SCALPING_RETROSPECTIVE_CAPTURE_REWIND")
         if any(found[k] != run[k] for k in found):
             raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
+        if run["processing_sha256"] == _COMPATIBLE_PROJECTION_310 and run["stage"] == "CANDIDATES":
+            # The reviewed predecessor has frozen the complete cycle side.
+            # Do not adopt incomplete cycle capture, corrupt cursors or a
+            # different processing source as if it were the same cohort.
+            if not (run["cycle_table"] == run["candidate_table"] == 1
+                    and 0 <= run["cycle_scanned"] == run["cycle_expected"]
+                    and 0 <= run["cycle_cursor"] == run["cycle_upper"]
+                    and 0 <= run["candidate_scanned"] < run["candidate_expected"]
+                    and 0 <= run["candidate_cursor"] < run["candidate_upper"]
+                    and (run["candidate_scanned"] == 0) == (run["candidate_cursor"] == 0)):
+                raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
         # A normal cycle replacement/retention after capture cannot erase the
         # already frozen claim receipt. Candidate rows are append-only in the
         # native producer; deletion of unread source rows is never completion.
         if run["candidate_table"]:
-            retained = read.execute("SELECT COUNT(*) FROM scalping_candidates WHERE id<=?", (run["candidate_upper"],)).fetchone()[0]
+            candidate_roster = _roster(read, "scalping_candidates", True, deadline)
+            retained = _candidate_prefix_count(read, run["candidate_upper"], candidate_roster, deadline)
             if retained != run["candidate_expected"]:
                 raise ValueError("SCALPING_RETROSPECTIVE_CANDIDATE_COHORT_CHANGED")
         if run["stage"] not in {"DONE", "MISSING"}:
             return run
-        prepared = out.execute("SELECT prepared_sha256,published_sha256,published_summary "
-                               "FROM scalping_audit_publications WHERE run_id=?",
-                               (run["id"],)).fetchone()
+        with _phase("CHECKPOINT_LOOKUP"):
+            prepared = out.execute("SELECT prepared_sha256,published_sha256,published_summary "
+                                   "FROM scalping_audit_publications WHERE run_id=?",
+                                   (run["id"],)).fetchone()
         if run["stage"] == "DONE":
             if any(run[k + "_scanned"] != run[k + "_expected"] for k in ("candidate", "cycle")):
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_ROSTER_CHANGED")
@@ -251,24 +332,32 @@ def _run(out, read, source_meta, dataset, at):
             # Finish publication/compaction before allocating another full
             # working cohort, including after a crash just after replace().
             return run
-        upper, count = _roster(read, "scalping_candidates", found["candidate_table"])
-        cycle_upper, cycle_count = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"])
+        if candidate_roster is None:
+            candidate_roster = _roster(read, "scalping_candidates", found["candidate_table"], deadline)
+        cycle_roster = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"], deadline)
+        upper, count = candidate_roster
+        cycle_upper, cycle_count = cycle_roster
         if (upper, count, cycle_upper, cycle_count, found) == (run["candidate_upper"], run["candidate_expected"],
                 run["cycle_upper"], run["cycle_expected"], {k: run[k] for k in found}):
             return run
-    candidate_upper, candidate_expected = _roster(read, "scalping_candidates", found["candidate_table"])
-    cycle_upper, cycle_expected = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"])
+    if candidate_roster is None:
+        candidate_roster = _roster(read, "scalping_candidates", found["candidate_table"], deadline)
+    if cycle_roster is None:
+        cycle_roster = _roster(read, "intraday_scalping_iol_cycles", found["cycle_table"], deadline)
+    candidate_upper, candidate_expected = candidate_roster
+    cycle_upper, cycle_expected = cycle_roster
     aggregate = _aggregate()
     for field, table in (("candidate_table", "SCALPING_CANDIDATES"), ("cycle_table", "INTRADAY_SCALPING_IOL_CYCLES")):
         if not found[field]:
             aggregate["issues"]["MISSING_" + table] += 1
     stage = "CYCLES" if found["cycle_table"] else "CANDIDATES"
-    cursor = out.execute("""INSERT INTO scalping_audit_runs(dataset,source_dev,source_inode,algorithm,release_sha,
-        cutoff,candidate_upper,candidate_expected,cycle_upper,cycle_expected,stage,aggregates,cycle_table,candidate_table,processing_sha256)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM,
-        os.getenv("POROTA_BUILD_SHA"), _clock(at), candidate_upper, candidate_expected, cycle_upper, cycle_expected,
-        stage, _encode(aggregate), found["cycle_table"], found["candidate_table"], PROCESSING_SHA256))
-    return dict(out.execute("SELECT * FROM scalping_audit_runs WHERE id=?", (cursor.lastrowid,)).fetchone())
+    with _phase("CHECKPOINT_CREATE"):
+        cursor = out.execute("""INSERT INTO scalping_audit_runs(dataset,source_dev,source_inode,algorithm,release_sha,
+            cutoff,candidate_upper,candidate_expected,cycle_upper,cycle_expected,stage,aggregates,cycle_table,candidate_table,processing_sha256)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM,
+            os.getenv("POROTA_BUILD_SHA"), _clock(at), candidate_upper, candidate_expected, cycle_upper, cycle_expected,
+            stage, _encode(aggregate), found["cycle_table"], found["candidate_table"], PROCESSING_SHA256))
+        return dict(out.execute("SELECT * FROM scalping_audit_runs WHERE id=?", (cursor.lastrowid,)).fetchone())
 
 
 def _receipt_identity(value):
@@ -863,47 +952,51 @@ def _materialize(*, at, db_path, root, completion_deadline, publication_reserve_
     if db_path is not None and Path(db_path).absolute() != source:
         raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_UNVERIFIED")
     before = source.stat()
-    with source_reader(source) as initial:
+    with _phase("SOURCE_IDENTITY_INITIAL"), source_reader(source) as initial:
         initial_dataset = _guard(initial)
     directory = checked_path((Path(root) if root is not None else artifact_root(source) / "reports") / FILENAME).parent
     scan_deadline = time.monotonic() + MAX_SECONDS
     if completion_deadline is not None:
         scan_deadline = min(scan_deadline, completion_deadline)
     publication_deadline = completion_deadline if completion_deadline is not None else scan_deadline
-    with _checkpoint_writer(directory, source) as out:
-        with source_reader(source) as read:
+    with _phase("CHECKPOINT_OPEN"), _checkpoint_writer(directory, source) as out:
+        with _phase("SOURCE_SNAPSHOT"), source_reader(source) as read:
             read.set_progress_handler(lambda: int(time.monotonic() >= scan_deadline), 1000)
             read.execute("BEGIN")
-            dataset = _guard(read)
+            with _phase("SOURCE_IDENTITY_SNAPSHOT"):
+                dataset = _guard(read)
             if dataset != initial_dataset:
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
-            run = _run(out, read, before, dataset, at)
+            run = _run(out, read, before, dataset, at, deadline=scan_deadline)
             aggregate = _aggregate(run["aggregates"])
             previously_scanned = run["cycle_scanned"] + run["candidate_scanned"]
             try:
-                _, reason = _chunk(out, read, run, aggregate, scan_deadline)
+                with _phase("SOURCE_CHUNK"):
+                    _, reason = _chunk(out, read, run, aggregate, scan_deadline)
             except sqlite3.OperationalError as exc:
                 if getattr(exc, "sqlite_errorname", None) != "SQLITE_INTERRUPT":
                     raise
                 # Only rows already processed advance the cursor. A repeated
                 # chunk starts at that committed boundary, never at row one.
                 reason = "TIME_BUDGET"
-            _save(out, run, aggregate)
+            with _phase("CHECKPOINT_SAVE"):
+                _save(out, run, aggregate)
         after = source.stat()
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
             raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
-        with source_reader(source) as check:
+        with _phase("SOURCE_IDENTITY_RECHECK"), source_reader(source) as check:
             if _guard(check) != dataset:
                 raise ValueError("SCALPING_RETROSPECTIVE_SOURCE_REPLACED")
-        out.commit()
+        with _phase("CHECKPOINT_COMMIT"):
+            out.commit()
         if (completion_deadline is not None and run["stage"] in {"CYCLES", "CANDIDATES"}
                 and run["cycle_scanned"] + run["candidate_scanned"] > previously_scanned
                 and time.monotonic() + 2 * MAX_SECONDS < completion_deadline):
             # Reserve a chunk's worth of time for publication. The close producer
             # can advance without rebuilding the same export at every checkpoint.
             return None
-        if time.monotonic() >= publication_deadline:
-            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
+        with _phase("REPORT_BUILD"):
+            _check_deadline(publication_deadline)
         # The census is committed and the same writer still owns the lock.
         # Only a full, reconciled cohort can use the release publication
         # reserve. The scan deadline and all resumable chunk limits stand.
@@ -911,25 +1004,39 @@ def _materialize(*, at, db_path, root, completion_deadline, publication_reserve_
                 and all(run[k + "_scanned"] == run[k + "_expected"] for k in ("candidate", "cycle"))):
             publication_deadline += publication_reserve_seconds
         out.set_progress_handler(lambda: int(time.monotonic() >= publication_deadline), 1000)
-        try:
-            report = _report(out, run, aggregate, at, reason)
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT":
-                raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET") from None
-            raise
-        finally:
-            out.set_progress_handler(None, 0)
-        target = checked_path(directory / FILENAME)
-        encoded = _encode(report).encode()
-        if len(encoded) > 16 * 1024 * 1024:
-            raise ValueError("SCALPING_RETROSPECTIVE_REPORT_BYTE_BUDGET")
-        digest = sha256(encoded).hexdigest()
-        _prepare_publication(out, run, report, digest)
-        out.commit()
-        if time.monotonic() >= publication_deadline:
-            raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET")
-        _publish_report(target, encoded)
-        storage = _confirm_publication(out, run, report, digest, publication_deadline)
+        with _phase("REPORT_BUILD"):
+            try:
+                report = _report(out, run, aggregate, at, reason)
+                if (run["processing_sha256"] == _COMPATIBLE_PROJECTION_310
+                        and run["processing_sha256"] != PROCESSING_SHA256):
+                    # Preserve original capture provenance independently of
+                    # this equivalent successor's publication provenance.
+                    report["processing_compatibility"] = {
+                        "state": "EXACT_PROJECTION_COMPATIBLE",
+                        "scope": "ROSTER_READ_PLAN_AND_FAILURE_DIAGNOSTICS_ONLY",
+                        "capture_processing_module_sha256": run["processing_sha256"],
+                        "publication_module_sha256": PROCESSING_SHA256,
+                    }
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorname", None) == "SQLITE_INTERRUPT":
+                    raise ValueError("SCALPING_RETROSPECTIVE_TIME_BUDGET") from None
+                raise
+            finally:
+                out.set_progress_handler(None, 0)
+        with _phase("REPORT_ENCODE"):
+            target = checked_path(directory / FILENAME)
+            encoded = _encode(report).encode()
+            if len(encoded) > 16 * 1024 * 1024:
+                raise ValueError("SCALPING_RETROSPECTIVE_REPORT_BYTE_BUDGET")
+            digest = sha256(encoded).hexdigest()
+        with _phase("PUBLICATION_PREPARE"):
+            _prepare_publication(out, run, report, digest)
+            out.commit()
+            _check_deadline(publication_deadline)
+        with _phase("PUBLICATION_REPLACE"):
+            _publish_report(target, encoded)
+        with _phase("PUBLICATION_CONFIRM"):
+            storage = _confirm_publication(out, run, report, digest, publication_deadline)
     return {"state": report["state"], "path": str(target), "sha256": digest, "working_storage": storage,
             "counts": report["counts"], "coverage": report["coverage"], "issues": report["issues"]}
 

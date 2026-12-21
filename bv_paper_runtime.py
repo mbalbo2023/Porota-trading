@@ -986,17 +986,37 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     current = execution_scope(remaining)
     generation = after.get("session_generation")
     registration = (after.get("registered_clients") or {}).get("exit_reader") or {}
-    ready = (not stop.is_set() and not failures and not invalid and not now_invalid
-             and scoped == current and set(scoped) == verified and elapsed <= deadline_seconds
-             and isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)
-             and before.get("session_generation") == generation and after.get("provider") == "IOL_REST"
-             and registration.get("pid") == os.getpid()
-             and after.get("authenticated") is True and after.get("wire_budget_attached") is True
-             and (not proof_required or owner_socket is not None and owner_socket == iol_exit_socket_digest(store)))
+    # These are the same readiness predicates, not a weaker idle-round gate.
+    # Preserve the failed predicate names (never provider payloads, identities,
+    # PIDs or socket hashes) so a zero-book DEGRADED round is explainable.
+    checks = (
+        ("STOP_REQUESTED", not stop.is_set()),
+        ("READ_FAILURE", not failures),
+        ("LEDGER_BEFORE_INVALID", not invalid),
+        ("LEDGER_AFTER_INVALID", not now_invalid),
+        ("SCOPE_CHANGED", scoped == current),
+        ("BOOKS_UNVERIFIED", set(scoped) == verified),
+        ("DEADLINE", elapsed <= deadline_seconds),
+        ("GENERATION_INVALID", isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation)),
+        ("GENERATION_CHANGED", before.get("session_generation") == generation),
+        ("PROVIDER_UNVERIFIED", after.get("provider") == "IOL_REST"),
+        ("ROLE_UNVERIFIED", registration.get("pid") == os.getpid()),
+        ("AUTH_NOT_CURRENT", after.get("authenticated") is True),
+        ("WIRE_BUDGET_UNATTACHED", after.get("wire_budget_attached") is True),
+    )
+    failed_checks = [name for name, passed in checks if not passed]
+    # Keep the original conditional socket lstat: a prior failed check cannot
+    # cause extra filesystem access or imply a post-round proof was evaluated.
+    if not failed_checks and proof_required and (owner_socket is None
+            or owner_socket != iol_exit_socket_digest(store)):
+        failed_checks.append("SOCKET_UNVERIFIED")
+    ready = not failed_checks
     outcome = ("COMPLETE" if scoped else "IDLE_NO_OPEN_POSITIONS") if ready else "NO_VERIFICADO"
     detail = (f"{failures} errores de lectura de abiertas; round_seconds={elapsed:.6f}; "
               f"critical_cadence_seconds={deadline_seconds}; provider=IOL_REST; "
               f"open_positions={len(positions)}; verified_books={len(verified)}; budget_round={outcome}")
+    if failed_checks:
+        detail += "; failed_checks=" + ",".join(failed_checks)
     if ready and proof_required:
         expires = min(book_expiries, default=utc_microseconds(now_iso()) + 20 * 1_000_000)
         detail += f"; iol_exit_proof={exit_scope_digest(positions)}:{owner_socket}:{expires}"
