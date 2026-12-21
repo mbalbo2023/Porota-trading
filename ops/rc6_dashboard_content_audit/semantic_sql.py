@@ -210,7 +210,7 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
         assert clock(at)<=now
         reason=key_version(why) if isinstance(why,str) and 0<len(why)<=96 and re.fullmatch(r"[A-Z][A-Z0-9_]+",why) and not any(c in why for c in ("NO_VERIFICADO","NO_VERIFICADA","NOT_EVALUATED","PENDING_QUANTITY","EXIT_READER_UNAVAILABLE","SIGNAL_EVENT_SPAN_INSUFFICIENT")) else None
         decisions.append(dict(key=key_version(k),symbol=key_version(sym),strategy=key_version(version),
-                              at=clock(at).isoformat(),action=action,source=source,reason=reason))
+                              at=clock(at).isoformat(),action=action,record_origin=source,reason=reason))
     snapshot=dict(day=day,latest_day=latest_day,balances=balances,open=opened,today=moneyrows(day),
                   latest=moneyrows(latest_day),book=book,capacity=cap,catalog=catalog,
                   position_rows={scope:positions(scope) for scope in ("open","today","all")},decision_rows=decisions)

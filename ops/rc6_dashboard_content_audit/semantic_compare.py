@@ -599,7 +599,13 @@ def ledger_row_witness(item,expected_rows,snapshot,path,query=""):
         body=norm(item["surface"]["text"])
         checks["empty_message"]=("Sin registros en este scope." in body and "AVAILABLE" in body)
     source_fields_compared=0
+    rendered_provenance_fields=0
     reason_scope_gaps=0
+    if path=="/en-vivo/decisiones":
+        body=norm(item["surface"]["text"])
+        checks["record_origin_distinct_from_quote_provenance"]=(
+            "El origen del registro identifica el productor declarado al conservar la decisión;" in body
+            and "la fuente de identidad y cotización identifica los recibos que acreditan esos datos o sólo el registro si faltan." in body)
     def amount(text,raw,currency=""):
         predicted=money(raw,currency)
         n=Decimal(raw)
@@ -613,7 +619,13 @@ def ledger_row_witness(item,expected_rows,snapshot,path,query=""):
                     and key(row.get("Instrumento",""))==ref["symbol"] and key(row.get("Estrategia",""))==ref["strategy"])
                 checks[prefix+"clock"]=row.get("Decisión")==clock(ref["at"])
                 checks[prefix+"action"]=row.get("Acción PAPER") in (ref["action"],"· "+ref["action"],"✓ "+ref["action"],"! "+ref["action"])
-                checks[prefix+"source"]=row.get("Fuente")==ref["source"]
+                # The raw SQL source is the recorded origin, not the
+                # derived quote/dataset provenance in decision_terms.
+                checks[prefix+"record_origin"]=row.get("Origen del registro de decisión")==ref["record_origin"]
+                checks[prefix+"rendered_quote_provenance"]=row.get("Fuente de identidad y cotización") in {
+                    "paper_decisions","paper_decisions (recibo en conflicto)",
+                    "paper_decisions + decision_evidence_snapshots","paper_decisions + paper_causal_decision_freezes"}
+                rendered_provenance_fields+=1
                 source_fields_compared+=6
                 if ref.get("reason"):
                     checks[prefix+"reason"]=key(row.get("Motivo registrado",""))==ref["reason"]
@@ -648,6 +660,7 @@ def ledger_row_witness(item,expected_rows,snapshot,path,query=""):
                     checks[prefix+"version"]=key(row.get("Estrategia",""))==ref["strategy"]
                     source_fields_compared+=2
     return {"matched":all(checks.values()),"checks":checks,"rows_expected":len(expected),"rows_compared":len(rows),
-            "source_fields_compared":source_fields_compared,"reason_scope_gaps":reason_scope_gaps,
+            "source_fields_compared":source_fields_compared,"rendered_provenance_fields":rendered_provenance_fields,
+            "reason_scope_gaps":reason_scope_gaps,
             "state":"OBSERVED" if expected else "EMPTY_SQL_CONFIRMED",
             "scope":"PERSISTED_VISIBLE_LEDGER_FIELDS_NOT_LIVE_MARK_OR_PROVIDER_BOOK"}

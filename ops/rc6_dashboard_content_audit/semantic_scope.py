@@ -71,7 +71,7 @@ COMPARISONS = {
     "/analitica/salidas": ("SQL_BRACKET", ("FIRST_10_CLOSED_LEDGER_IDENTITIES_CLOCKS_NET_GROSS_FEES_CLOSE_REASON",)),
     "/en-vivo/cierres": ("SQL_BRACKET", ("FIRST_10_TODAY_CLOSED_LEDGER_IDENTITIES_CLOCKS_NET_GROSS_FEES_CLOSE_REASON",)),
     "/en-vivo/posiciones": ("SQL_BRACKET", ("FIRST_10_OPEN_LEDGER_IDENTITIES_CLOCKS_ORIGINAL_SIZE_ENTRY_PRICE_FEES",)),
-    "/en-vivo/decisiones": ("SQL_BRACKET", ("FIRST_10_DECISION_KEYS_CLOCKS_SYMBOL_VERSION_ACTION_SOURCE_AND_CODED_REASON",)),
+    "/en-vivo/decisiones": ("SQL_BRACKET", ("FIRST_10_DECISION_KEYS_CLOCKS_SYMBOL_VERSION_ACTION_RECORD_ORIGIN_AND_CODED_REASON",)),
     "/trading/tesoreria": ("SQL_BRACKET", ("FCI_CYCLE_COUNTS", "FULL_BOUNDED_FCI_PRIMARY_MOVEMENTS")),
     "/analitica/senales": ("COLD_WITNESS", ("FOUR_RATE_DENOMINATORS", "ZERO_SAMPLE_NOT_ZERO_RATE", "COST_BASIS_COUNTS", "EXACT_IDENTITY", "GENERATION_AND_HORIZON", "DISCLAIMERS")),
     "/analitica/experimentos": ("VISIBLE_TEXT_ARITHMETIC", ("REGISTERED_CASES", "RETAINED_SAMPLE", "HORIZON_COUNTS")),
@@ -90,6 +90,7 @@ def classify(path):
     mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
     wording={"/trading":("SAMPLED_MOTIVE_SCOPE_TEXT",),"/universo/familias":("SAMPLED_MOTIVE_SCOPE_TEXT",),
              "/analitica":("LIQUIDITY_NOT_DIRECTIONAL_EDGE_TEXT",),
+             "/en-vivo/decisiones":("RECORD_ORIGIN_DISTINCT_FROM_DECLARED_QUOTE_PROVENANCE_TEXT",),
              **{p:("FI_LIQUIDITY_RECEIPT_SCOPE_WHEN_PRESENT",) for p in ("/analitica/salidas","/en-vivo/cierres","/en-vivo/posiciones")}}
     return dict(source_classes=src,comparison_type=mode,independently_compared_fields=fields if mode in ("SQL_BRACKET","COLD_WITNESS") else (),
                 rendered_semantic_fields=fields if mode not in ("SQL_BRACKET","COLD_WITNESS") else wording.get(path,()),

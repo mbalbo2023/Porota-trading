@@ -117,6 +117,8 @@ def main():
         assert result["query_only"] and result["real_orders_sent"]==0 and path.read_bytes()==before
         actual=result["snapshot"]
         assert actual["open"]==1
+        assert actual["decision_rows"][0]["record_origin"]=="PRODUCTION_PAPER"
+        assert "source" not in actual["decision_rows"][0]
         assert actual["capacity"]["state"]=="OBSERVED" and actual["capacity"]["total"]==6
         perf=actual["latest"]["currencies"]["ARS"]
         assert perf["n"]==3 and perf["wins"]==1 and Decimal(perf["net"])==2 and Decimal(perf["fees"])==Decimal("0.9")
