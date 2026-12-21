@@ -1,0 +1,90 @@
+name: "RC6 #311 · fresh exposure before promotion READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-311-causal-followup-20261221]
+    paths: ['.github/workflows/rc6-prepromote-312-exposure-final-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  exit-capacity:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-311-causal-followup-20261221' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    # Exact installed #311 receipt; no host mutations.
+    env:
+      AUDIT_ART_DATE: '2026-12-21'
+      DEPLOYMENT_SHA: 'bc26e915429a153a9a162d8d42aaaa354a40ceeb'
+      SOURCE_SHA: '988225493b3f8034341e43f56efb9892cb4796ae'
+      SOURCE_TREE: '5a65fd2e294fda98a960e542313aa05eaf2aad8b'
+      ARTIFACT_ID: '17467808693'
+      ARTIFACT_DIGEST: '57adf1918630382ebff7beee8d3b0ce2638adb40f0f139811a02097909329400'
+      DEPLOY_ATTEMPT: '50868748509-1'
+      IMAGE_ID: 'sha256:8310ce9fc0fd5ef89924c8465d3b37a72c86f7dbc15a4f49d4bbca706c12b2ec'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged text reader
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_after_308.py)" = 40b4c0b10a0ac066394b676fbc74c79e1b979c8b
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py)" = aab8bfe0d2e9c61efc810844241f9ced2b4f6521
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_live_wheel_20261221.py)" = 6b9b0b9028dd7f493b6b8bb1be555dd1cb33ee05
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py)" = 3ed08da071802e72878b2854da11ec7d5c0f0b30
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          PY
+      - name: Count exact current PAPER exposure without modifying the ledger
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          python3 -B ops/rc6_dashboard_content_audit/prepromote_exposure.py --phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA" --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT" --out "$RUNNER_TEMP/prepromote-exposure.json"
+      - name: Preserve sanitized aggregate counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-prepromote-exposure-final-${{ github.run_id }}
+          path: ${{ runner.temp }}/prepromote-exposure.json
+          retention-days: 30
+          if-no-files-found: error
