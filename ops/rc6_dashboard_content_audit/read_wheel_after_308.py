@@ -190,17 +190,28 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
     def active_exit_clock():
         rows={}
         for table in ("paper_supervisor_state","paper_exit_reader_state"):
-            row=db.execute(f"SELECT heartbeat_at,state FROM {table} WHERE id=1").fetchone()
+            row=db.execute(f"SELECT heartbeat_at,state,detail FROM {table} WHERE id=1").fetchone()
             if row:
                 instant=datetime.fromisoformat(row[0])
                 assert instant.tzinfo is not None
                 rows[table]={"heartbeat_at":iso(row[0]),"age_seconds":round((now-instant).total_seconds(),3),"state":tag(row[1])}
+                if table=="paper_exit_reader_state":
+                    m=re.fullmatch(r"(\d+) errores de lectura de abiertas; round_seconds=(\d+\.\d+); critical_cadence_seconds=(\d+(?:\.\d+)?); provider=IOL_REST; open_positions=(\d+); verified_books=(\d+); budget_round=([A-Z_]+)(?:; iol_exit_proof=[0-9a-f]+:[0-9a-f]+:\d+)?",row[2])
+                    if m:
+                        rows[table]["round"]={"failures":int(m[1]),"round_seconds":float(m[2]),"critical_cadence_seconds":float(m[3]),"open_positions":int(m[4]),"verified_books":int(m[5]),"budget_round":tag(m[6])}
+                    else:
+                        rows[table]["round"]={"status":"NO_VERIFICADO","sqlite_contention":row[2]=="SQLite contention; reintento acotado, sin fill ni orden"}
             else:
                 rows[table]={"status":"NO_VERIFICADO"}
         details=[]
         for family,opened,intent,reason,supervised,evaluated,attempts in limited(db.execute("SELECT p.asset_class,p.opened_at,i.state,i.blocked_reason,i.supervised_at,a.evaluated_at,i.attempts FROM paper_positions p LEFT JOIN paper_exit_intents i ON i.paper_id=p.paper_id LEFT JOIN paper_exit_assessments a ON a.paper_id=p.paper_id AND a.phase='LATEST' WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 101"),100):
             details.append({"family":tag(family),"opened_at":iso(opened),"intent_state":tag(intent),"blocked_reason":tag(reason),"supervised_at":iso(supervised) if supervised else None,"latest_assessment":iso(evaluated) if evaluated else None,"attempts":attempts})
-        return {"status":"OBSERVED","clocks":rows,"active_spot":details}
+        err=Counter()
+        for event in limited(db.execute("SELECT e.detail FROM paper_events e JOIN paper_positions p ON p.paper_id=e.paper_id WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' AND e.event_type='EXIT_BOOK_ERROR' AND julianday(e.event_at)>=julianday(?) LIMIT 2001",((now-timedelta(minutes=15)).isoformat(),)),2000):
+            detail=event[0]
+            m=re.search(r": ([A-Za-z][A-Za-z0-9_]{0,80});stage=([A-Z_]+)(?:;sqlite=([A-Z_]+))?(?:;iol_reason=([A-Z0-9_]+))?;elapsed_ms=",detail)
+            err[(m[1],m[2],m[3],m[4]) if m else ("UNCLASSIFIED",None,None,None)]+=1
+        return {"status":"OBSERVED","clocks":rows,"active_spot":details,"last_15m_exit_errors":[{"exception":k[0],"stage":k[1],"sqlite":k[2],"iol_reason":k[3],"count":v} for k,v in err.items()]}
     part(out,"active_exit_clock",active_exit_clock,3)
     def current_wheel_accounting():
         day=now.astimezone(tz).date()
