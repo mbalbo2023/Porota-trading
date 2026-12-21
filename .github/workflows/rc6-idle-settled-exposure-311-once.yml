@@ -1,0 +1,106 @@
+name: "RC6 #311 · settled idle and fresh prepromote exposure READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-311-causal-followup-20261221]
+    paths: ['.github/workflows/rc6-idle-settled-exposure-311-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  exit-capacity:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-311-causal-followup-20261221' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # Exact baseline installed #311; no provider requests or host mutation.
+    env:
+      AUDIT_ART_DATE: '2026-12-21'
+      DEPLOYMENT_SHA: 'bc26e915429a153a9a162d8d42aaaa354a40ceeb'
+      SOURCE_SHA: '988225493b3f8034341e43f56efb9892cb4796ae'
+      SOURCE_TREE: '5a65fd2e294fda98a960e542313aa05eaf2aad8b'
+      ARTIFACT_ID: '17467808693'
+      ARTIFACT_DIGEST: '57adf1918630382ebff7beee8d3b0ce2638adb40f0f139811a02097909329400'
+      DEPLOY_ATTEMPT: '50868748509-1'
+      IMAGE_ID: 'sha256:8310ce9fc0fd5ef89924c8465d3b37a72c86f7dbc15a4f49d4bbca706c12b2ec'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged text reader
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_after_308.py)" = 40b4c0b10a0ac066394b676fbc74c79e1b979c8b
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py)" = aab8bfe0d2e9c61efc810844241f9ced2b4f6521
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_live_wheel_20261221.py)" = 6b9b0b9028dd7f493b6b8bb1be555dd1cb33ee05
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py)" = 3ed08da071802e72878b2854da11ec7d5c0f0b30
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          PY
+      - name: Verify bounded resource reader and stage witness fixtures
+        run: |
+          set -Eeuo pipefail
+          test "$(git hash-object ops/rc6_dashboard_content_audit/shadow_stage_followup_311.py)" = 13226019f0ff155c4faa5b28bbec36cc8761b8e1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/lock_causal_followup_311.py)" = f31a13f3d415de2c046cd2c86ee2c3f53cd40601
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/test_shadow_stage_followup_311.py
+      - name: Sequential native read-only shadow stage and current CPU and memory census
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA" --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
+          mkdir -p "$RUNNER_TEMP/evidence"
+          test "$(TZ=America/Argentina/Buenos_Aires date +%H)" -ge 18
+          result=0
+          python3 -B ops/rc6_dashboard_content_audit/shadow_stage_followup_311.py "${args[@]}" --out "$RUNNER_TEMP/evidence/shadow-stage.json" || result=1
+          python3 -B ops/rc6_dashboard_content_audit/lock_causal_followup_311.py "${args[@]}" --out "$RUNNER_TEMP/evidence/infra.json" || result=1
+          python3 -B ops/rc6_dashboard_content_audit/prepromote_exposure.py "${args[@]}" --out "$RUNNER_TEMP/evidence/prepromote-exposure.json" || result=1
+          exit "$result"
+      - name: Preserve bounded aggregate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-idle-settled-exposure-311-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/shadow-stage.json
+            ${{ runner.temp }}/evidence/infra.json
+            ${{ runner.temp }}/evidence/prepromote-exposure.json
+          retention-days: 30
+          if-no-files-found: error
