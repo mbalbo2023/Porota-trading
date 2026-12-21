@@ -62,8 +62,9 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
         # and the earlier release is not silently counted as current evidence.
         fams=("ACCIONES","CEDEARS","ETFS","BONOS","LETRAS","OBLIGACIONES","OPCIONES")
         names=("before_trade_at","before_received_at","after_trade_at","after_received_at","quote_started_at","quote_received_at")
+        categories={**{f"{side}_match_{field}":("MATCH","MISMATCH","UNVERIFIED","ABSENT","SCOPE_MISMATCH") for side in ("before","after") for field in ("price","shares","clock")},"match_history":("NOT_ELIGIBLE","NONE","MULTIPLE","UNVERIFIED","OVERFLOW")}
         fields=("request[1]","stage","reason","first_veto","scanner_reason","signal_veto","gate_veto","budget_cause","scanner_turn","action","read_started","fresh_pair")
-        paths=list(fields)+["source_evidence."+n for n in names]+["request","identity"]
+        paths=list(fields)+["source_evidence."+n for n in (*names,*categories)]+["request","identity"]
         packed=",".join("json_extract(j.value,'$."+p+"')" for p in paths)
         source="substr(detail,instr(detail,'{'))"
         q="""WITH cycles AS (
@@ -108,8 +109,8 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                     bad+=1;causes[str(exc) if str(exc) in known else "SCANNER_JSON_UNVERIFIED"]+=1;continue
                 g=groups.setdefault((s,tr),{"cycles":0,"families":{}});g["cycles"]+=1
                 for f,stage,reason,first_veto,sc,signal,gate,budget,turn,action,started,fresh,*tail in rows:
-                    clocks=tail[:len(names)];request,identity=tail[len(names):]
-                    x=g["families"].setdefault(f,{"selected":0,"reads":0,"fresh":0,"causes":Counter(),"clock_receipts":Counter(),"field_coverage":Counter(),"durations":defaultdict(list),"samples":{},"exact_identities":{},"identity_unverified":0})
+                    clocks=tail[:len(names)];category_values=tail[len(names):-2];request,identity=tail[-2:]
+                    x=g["families"].setdefault(f,{"selected":0,"reads":0,"fresh":0,"causes":Counter(),"clock_receipts":Counter(),"match_categories":defaultdict(Counter),"field_coverage":Counter(),"durations":defaultdict(list),"samples":{},"exact_identities":{},"identity_unverified":0})
                     x["selected"]+=1;x["reads"]+=int(started==1);x["fresh"]+=int(fresh==1)
                     why=(tag(turn),tag(stage),tag(first_veto),tag(reason),tag(sc),tag(signal),tag(gate),tag(budget),tag(action));x["causes"][why]+=1
                     # Do not identify an instrument by ticker alone. Only the exact
@@ -122,6 +123,8 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                     else:x["identity_unverified"]+=1
                     if reason!="IOL_TRADE_QUOTE_MISMATCH":continue
                     x["clock_receipts"]["mismatch_total"]+=1
+                    for (name,allow),value in zip(categories.items(),category_values):
+                        x["match_categories"][name][value if isinstance(value,str) and value in allow else "ABSENT_FIELD" if value is None else "UNVERIFIED_FIELD"]+=1
                     val={}
                     for name,raw_clock in zip(names,clocks):
                         if raw_clock:

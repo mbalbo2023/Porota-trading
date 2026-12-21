@@ -17,6 +17,7 @@ def outcome(i=1, market='BYMA', ccy='ARS', identity=True, f='ACCIONES'):
     req=[f'S{i}',f,'A-24HS'];k=[req[0],f,market,ccy,req[2]]
     row={'request':req,'identity':k if identity else None,'stage':'QUOTE_READ','reason':'IOL_TRADE_QUOTE_MISMATCH','first_veto':'IOL_TRADE_QUOTE_MISMATCH','scanner_turn':'REJECTED','read_started':True,'fresh_pair':False,
          'source_evidence':dict(zip(('before_trade_at','before_received_at','after_trade_at','after_received_at','quote_started_at','quote_received_at'),(AT,AT,AT2,AT2,AT,AT2))),'secret':'DO_NOT_EXPORT'}
+    row['source_evidence'].update(before_match_price='MATCH',after_match_shares='MISMATCH',before_match_clock='DO_NOT_EXPORT',match_history='NOT_ELIGIBLE')
     return row
 
 def cycle(rows,s=S,t=T,planned=None):
@@ -44,7 +45,7 @@ def main():
     else:raise AssertionError('Expected old cumulative chars failure')
     r=run(db,new);validate(r);assert r['status']=='OBSERVED' and r['cycles']==128 and r['current_cycles']==128,r
     x=r['releases'][0]['families']['ACCIONES']; assert x['selected']==128*64 and x['exact_identity_count']==64 and x['identity_unverified']==0 and sum(z['selected'] for z in x['exact_identities'].values())==x['selected'],x
-    assert x['clock_receipts']['all_six']==x['selected'];print('GREEN_RECENT_SCOPE',r['cycles'],x['selected'],x['exact_identity_count'])
+    assert x['clock_receipts']['all_six']==x['selected'];assert x['match_categories']['before_match_price']['MATCH']==x['selected'];assert x['match_categories']['after_match_shares']['MISMATCH']==x['selected'];assert x['match_categories']['before_match_clock']['UNVERIFIED_FIELD']==x['selected'];assert x['match_categories']['after_match_clock']['ABSENT_FIELD']==x['selected'];print('GREEN_RECENT_SCOPE',r['cycles'],x['selected'],x['exact_identity_count'])
     # Two variants of the same ticker must not collapse; missing identity counted.
     db=connect([cycle([outcome(1)]),cycle([outcome(1,ccy='USD_MEP')]),cycle([outcome(1,identity=False)]),cycle([outcome()],s=O,t=U)])
     r=run(db,new);validate(r);x=r['releases'][0]['families']['ACCIONES'];assert (r['cycles'],r['current_cycles'],r['other_release_cycles'],x['selected'],x['exact_identity_count'],x['identity_unverified'])==(4,3,1,3,2,1);assert r['latest_eligible']['total']==300;print('GREEN_EXACT_IDENTITY_AND_RELEASE')
