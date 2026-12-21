@@ -1,4 +1,4 @@
-name: "RC6 #310 · physical-only fresh exposure, pause and health READ_ONLY"
+name: "RC6 #310 · Scalping DB query plans and bounded checkpoint READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -47,7 +47,7 @@ jobs:
         run: |
           python3 -B - <<'PY'
           import ast,pathlib
-          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_physical_310_after_integral_failure.py")
+          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_scalping_query_plan_310.py")
           tree=ast.parse(p.read_text())
           compile(tree,"probe","exec")
           for stmt in tree.body:
@@ -55,7 +55,7 @@ jobs:
                   compile(ast.literal_eval(stmt.value),"embedded","exec")
           PY
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Verify current physical scope only; integral audit remains blocked
+      - name: EXPLAIN QUERY PLAN and bounded indexed checkpoint only
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -65,13 +65,13 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B ops/rc6_dashboard_content_audit/read_physical_310_after_integral_failure.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/physical_310_readonly.json" --deployment-sha 83dd407352c8cbdde078e740ebaa1e7e2f807467 --source-sha e28e11e3b85bf42b192b043f0ffcdb8b6340a389 --source-tree a9eb4b435b3a315be5f51280f2a9af242355bc28 --image-id sha256:6da6da0b36ff8a427b3d7d0dfb6c97640b575221195003d4e6f9f3a3cefdce6c --attempt 50859154228-1
+          python3 -B ops/rc6_dashboard_content_audit/read_scalping_query_plan_310.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/scalping_query_plan_310_readonly.json" --deployment-sha 83dd407352c8cbdde078e740ebaa1e7e2f807467 --source-sha e28e11e3b85bf42b192b043f0ffcdb8b6340a389 --source-tree a9eb4b435b3a315be5f51280f2a9af242355bc28 --image-id sha256:6da6da0b36ff8a427b3d7d0dfb6c97640b575221195003d4e6f9f3a3cefdce6c --attempt 50859154228-1
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-310-physical-only-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/physical_310_readonly.json
+          name: rc6-310-scalping-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/scalping_query_plan_310_readonly.json
           if-no-files-found: error
           retention-days: 30
 
