@@ -100,7 +100,7 @@ def test_local_ranking_records_each_known_deferral_without_expanding_on_missing_
 
     def priority(capacity, report, *, as_of, limit):
         assert limit == 50
-        return (None, "IOL_CAPACITY_UNVERIFIED") if safe is None else ((), "IOL_SCALPING_SHADOW_NO_HOT_KEYS")
+        return (None, "IOL_CAPACITY_UNVERIFIED") if safe is None else ((), "IOL_SCALPING_PAPER_NO_HOT_KEYS")
 
     monkeypatch.setattr(iol_capacity, "read_paper_selection", lambda *a, **k: (
         {"safe_limit": safe, "evidence_digest": "a" * 64, "live_evidence_digest": "b" * 64}, {}))

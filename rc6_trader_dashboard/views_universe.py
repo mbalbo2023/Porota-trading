@@ -2,7 +2,7 @@
 from .components import fields, metric, number
 from .capacity import capacity_panel
 from .catalog_controls import CATALOG_CLOCK_NOTE
-from .datasets import shadow_rows, family_summary
+from .datasets import shadow_rows, selection_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
                             family_catalog_note, family_view_link, render_paper_family_status, reference_catalog_panel)
@@ -10,9 +10,8 @@ from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_optio
 
 def render(p, destination, tab):
     if tab == "resumen":
-        # Universe eligibility belongs to the UNIVERSE_SHADOW cohort; the
-        # default NATIVE_FACTUAL group only measures signal evaluations.
-        p.filters.setdefault("channel", "UNIVERSE_SHADOW")
+        # Universo pertenece a la cohorte operativa PAPER de observación.
+        p.filters.setdefault("channel", "PAPER_OPERATIONAL_SELECTION")
         counts = p.counts()
         total = counts.get("catalog_candidates")
         catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
@@ -52,11 +51,11 @@ def render(p, destination, tab):
                 return panel
             coverage = panel + coverage + capacity_panel(p)
         return coverage + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Coverage causal · selección SHADOW", capacity_columns(p), CAPACITY_DETAIL,
+            p, destination, tab, selection_rows(p, "capacity"), "Coverage causal · selección PAPER", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
-            note="El selector SHADOW mide capacidad en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
+            note="El selector PAPER mide capacidad de observación en rueda para Equity Spot y Scalping. La detección tardía requiere evidencia causal.")
     kind = {"discovery": "discovery", "tradeability": "tradeability", "excluidos": "exclusions"}[tab]
-    page = shadow_rows(p, kind)
+    page = selection_rows(p, kind)
     note = "Cada fila identifica un contrato y una estrategia de observación. El detalle muestra la prioridad y los motivos."
     if kind == "exclusions" or (page.state == "AVAILABLE" and page.reason.startswith("Detalle retenido")):
         note = page.reason or note
@@ -66,5 +65,5 @@ def render(p, destination, tab):
     coverage = ""
     if kind == "discovery":
         coverage = capacity_panel(p)
-        title += " · selección SHADOW"
+        title += " · selección PAPER"
     return coverage + render_table(p, destination, tab, page, title, OPPORTUNITIES, OPPORTUNITY_DETAIL, note=note)

@@ -104,7 +104,7 @@ def _book(row):
     return book
 
 
-def _read(database, at, previous, row_limit):
+def _read(database, at, previous, row_limit, *, _capture=None):
     path = Path(database).resolve(strict=True)
     stat = path.stat()
     source_key = digest([str(path), stat.st_dev, stat.st_ino])
@@ -130,6 +130,8 @@ def _read(database, at, previous, row_limit):
         if valid_previous and any(tails[key] < valid_previous["cursors"][key] for key in TABLES):
             valid_previous = None
         if valid_previous is None:
+            if _capture is not None:
+                _capture.bootstrap(connection, tails, ())
             existing = list(connection.execute("SELECT paper_id FROM paper_positions WHERE status='OPEN' LIMIT ?",
                                                (row_limit + 1,)))
             return source_key, tails, {}, len(existing[:row_limit]), len(existing) > row_limit
@@ -148,8 +150,13 @@ def _read(database, at, previous, row_limit):
             size_terms = [f'COALESCE(length(CAST("{column}" AS BLOB)),0)' for column in READ_COLUMNS[table]
                           if column in columns]
             selected.append(f'({"+".join(size_terms)}>{MAX_ROW_BYTES}) AS _oversize')
-            batch = list(connection.execute(f'SELECT {",".join(selected)} FROM "{table}" WHERE rowid>? '
-                                            'ORDER BY rowid LIMIT ?', (valid_previous["cursors"][table], row_limit + 1)))
+            statement = connection.execute(f'SELECT {",".join(selected)} FROM "{table}" WHERE rowid>? '
+                                           'ORDER BY rowid LIMIT ?', (valid_previous["cursors"][table], row_limit + 1))
+            if _capture is None:
+                batch = list(statement)
+            else:
+                batch = _capture.read_batch(connection, table, statement, valid_previous["cursors"][table],
+                                            tails[table], row_limit)
             rows[table] = [dict(row) for row in batch[:row_limit]]
             truncated |= len(batch) > row_limit
         return source_key, tails, rows, 0, truncated
@@ -485,7 +492,7 @@ def _cohorts(records):
     return _json(list(cohorts.values()))
 
 
-def evaluate_runtime_lab(database, *, as_of, previous=None, row_limit=200, runtime_config=None):
+def evaluate_runtime_lab(database, *, as_of, previous=None, row_limit=200, runtime_config=None, _source_reader=None):
     """Return a nonbinding SHADOW report and bounded, JSON-safe checkpoint.
 
     Caller persists checkpoint atomically under its own exclusive evidence
@@ -510,7 +517,8 @@ def evaluate_runtime_lab(database, *, as_of, previous=None, row_limit=200, runti
         elif stamp(previous["last_as_of"]) > at:
             raise ValueError("SHADOW_LAB_TIME_REVERSED")
     prior = None if invalidated else previous
-    source_key, tails, rows, existing, truncated = _read(database, at, prior, row_limit)
+    reader = _read if _source_reader is None else _source_reader
+    source_key, tails, rows, existing, truncated = reader(database, at, prior, row_limit)
     if not rows:
         if prior and (source_key != prior.get("source_key") or tails != prior.get("cursors")):
             invalidated = "SOURCE_CHANGED_OR_CURSORS_REVERSED"

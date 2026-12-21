@@ -48,17 +48,19 @@ def test_bonds_consume_dispatch_but_not_equity_capacity(monkeypatch):
     exact = {(k[0], k[1], k[4]): k for k in keys}
     opened = list(exact)[:2]
     target = keys[-1]
-    engine = {"telemetry": [{"identity": target, "state": "WARM",
+    engine = {"telemetry": [{"identity": target, "state": "WARM", "entry_authority": False, "exit_priority": False,
               "pipeline": {"TRADEABLE": True, "STRATEGY_ELIGIBLE": True}}], "selected": [target]}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *a: engine)
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *a: engine)
+    measured = {**capacity((KEYS[:1], KEYS[1:3], KEYS)), "status": "PAPER_OPERATIONAL_CAPACITY",
+                "mode": "PRODUCTION_PAPER"}
     for limit in (2, 3):
         plan = {"iol_rest_budget": {"scanner_batch_limit": limit}, "opening_identities": opened,
                 "cold": [], "read_scopes": []}
         result, out = iol_capacity.prioritize_paper_equities(
-            tuple(exact)[:limit], plan, exact, opened, capacity((KEYS[:1], KEYS[1:3], KEYS)), {}, as_of=OPEN)
+            tuple(exact)[:limit], plan, exact, opened, measured, {}, as_of=OPEN)
         assert result[:2] == tuple(opened) and len(result) == limit
-        assert out["iol_shadow_selection"]["pinned_equity_slots"] == 0
-        assert out["iol_shadow_selection"]["promoted_slots"] == limit - 2
+        assert out["iol_paper_selection"]["pinned_equity_slots"] == 0
+        assert out["iol_paper_selection"]["promoted_slots"] == limit - 2
         assert out["opening_identities"] == opened
 
 
@@ -126,8 +128,11 @@ def test_iol_session_cooldown_and_safe_exit_error_projection():
     assert _fi_book_rejection(ValueError("private data")) == "IOL_FI_BOOK_RECEIPT_UNVERIFIED"
 
 
-def test_live_metrics_require_current_worker_without_certifying_cold_archive(tmp_path, monkeypatch):
+def test_paper_metrics_require_current_worker_without_certifying_cold_archive(tmp_path, monkeypatch):
     from scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE
+    from be_paper_engine import PaperStore
+    from rc6_paper_selection_contract import root as paper_root
+    from tests.test_rc6_live_selection_dashboard import publish_paper
 
     class Clock(datetime):
         @classmethod
@@ -138,14 +143,19 @@ def test_live_metrics_require_current_worker_without_certifying_cold_archive(tmp
     ns["datetime"] = Clock
     monkeypatch.setenv("POROTA_BUILD_SHA", SOURCE)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
+    database=tmp_path/"paper.db"
+    PaperStore(database)
     publish(tmp_path, make_live(capacity()))
-    measure = ns["live_selection_metrics"]
-    worker = {"pid_alive": True, "started_at": (OPEN - timedelta(seconds=60)).isoformat()}
-    assert measure(tmp_path, worker, SOURCE, TREE)["state"] == "LIVE_SELECTION"
-    assert measure(tmp_path, worker, SOURCE, "f" * 40)["state"] == "NO_VERIFICADO"
-    worker["started_at"] = (OPEN + timedelta(seconds=1)).isoformat()
-    assert measure(tmp_path, worker, SOURCE, TREE)["state"] == "NO_VERIFICADO"
-
+    measure=ns["paper_selection_metrics"]
+    worker={"pid_alive":True,"pid":42,"started_at":(OPEN-timedelta(seconds=60)).isoformat()}
+    assert measure(paper_root(database),worker,SOURCE,TREE,database=database)["state"]=="NO_VERIFICADO"
+    publish_paper(database,make_live(capacity()))
+    result=measure(paper_root(database),worker,SOURCE,TREE,database=database)
+    assert result["state"]=="PAPER_OPERATIONAL_SELECTION" and result["entry_authority"] is False
+    assert result["dataset_identity_verified"] is True and result["real_orders_sent"]==0
+    assert measure(paper_root(database),worker,SOURCE,"f"*40,database=database)["state"]=="NO_VERIFICADO"
+    worker["started_at"]=(OPEN+timedelta(seconds=1)).isoformat()
+    assert measure(paper_root(database),worker,SOURCE,TREE,database=database)["state"]=="NO_VERIFICADO"
 
 def test_exact_session_planner_recovers_funded_acciones_after_cursor_passed_them(tmp_path, monkeypatch):
     import json

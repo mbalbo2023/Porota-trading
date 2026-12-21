@@ -116,7 +116,7 @@ def catalog_detail(row):
     return CATALOG_DETAIL + tuple(field for field in CATALOG_OPTIONAL if row.get(field.key))
 
 
-CAPACITY = fields("engine|Motor;safe_capacity|Cupo de prioridad recomendado (variantes)|count;selection_count|Seleccionadas SHADOW (variantes)|count;state|Recomendación de apertura SHADOW|status;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
+CAPACITY = fields("engine|Motor;safe_capacity|Cupo de prioridad recomendado (variantes)|count;selection_count|Seleccionadas PAPER (variantes)|count;state|Capacidad de observación PAPER|status;baseline_mode|Ampliación automática del cupo base;baseline_limit|Cupo base configurado (variantes)|count;hot|HOT prospectivos|count;warm|WARM|count")
 
 
 def capacity_columns(projection):
@@ -125,7 +125,7 @@ def capacity_columns(projection):
     return CAPACITY
 
 
-_CAPACITY_PLAN = fields("as_of|Hora del plan SHADOW|datetime;evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
+_CAPACITY_PLAN = fields("as_of|Hora del plan PAPER|datetime;evaluated|Variantes evaluadas en este plan|count;retained|Variantes con detalle en la selección|count;exit_priority_count|Posiciones con prioridad de salida|count;discovery|DISCOVERY|count;p50_age_seconds|Discovery age p50 (s)|number;p95_age_seconds|Discovery age p95 (s)|number;max_discovery_age|Discovery age max (s)|number;touched_fraction_in_window|Touched fraction;fresh_useful_fraction|Useful observation fraction;distinct_observation_fraction|Distinct observation fraction;planned_revisit|Revisita prevista mín./máx. (s);achieved_revisit|Revisita medida mín./máx. (s);scanner_capacity_rejects|Scanner capacity rejects|number;opened_priority|Prioridad OPENED / EXIT;latency_p50|Latencia p50 (ms)|number;latency_p95|Latencia p95 (ms)|number;capacity|Evidencia de capacidad;by_family_source|Coverage por familia/fuente;missed_late_discovery|Late/missed discovery causal")
 _CAPACITY_RECOMMENDATION = fields(
     "capacity_clock|Hora de la recomendación OPEN|datetime;capacity_pairs|Variantes medidas en la recomendación IOL|count;"
     "capacity_cycles|Ciclos que sustentan la recomendación IOL|count;endpoint_budgets|Cupos recomendados por endpoint")
@@ -164,18 +164,18 @@ _CAPACITY_WORKER = fields(
     "paper_worker.evaluated_count|Variantes evaluadas en ese ciclo|count;paper_worker.code|Motivo del último ciclo PAPER;"
     "paper_worker.batch_limit|Cupo aplicado en la última selección PAPER|count;"
     "paper_worker.base_batch_limit|Cupo habitual del worker PAPER|count;"
-    "paper_worker.shadow_prioritized_count|Prioridades SHADOW aplicadas por Scalping|count;"
+    "paper_worker.paper_prioritized_count|Prioridades PAPER aplicadas por Scalping|count;"
     "paper_worker.capacity_reason|Motivo del cupo aplicado por Scalping")
 _EQUITY_DISPATCH = fields(
-    "equity_dispatch.measured_limit|Cupo SHADOW medido para ese lote|count;"
+    "equity_dispatch.measured_limit|Cupo PAPER medido para ese lote|count;"
     "equity_dispatch.funded_dispatch_limit|Turnos financiados del lote compartido|count;"
     "equity_dispatch.reserved_slots|Turnos reservados, incluidas las posiciones|count;"
     "equity_dispatch.pinned_slots|Posiciones protegidas en el lote|count;"
     "equity_dispatch.pinned_equity_slots|Posiciones que descuentan cupo de Equity|count;"
     "equity_dispatch.priority_room|Turnos de prioridad de Equity antes de asignar|count;"
     "equity_dispatch.eligible_candidates|Candidatas con prioridad verificada|count;"
-    "equity_dispatch.applied_limit|Límite de prioridades SHADOW en ese lote|count;"
-    "equity_dispatch.promoted_slots|Prioridades SHADOW aplicadas por Equity|count;"
+    "equity_dispatch.applied_limit|Límite de prioridades PAPER en ese lote|count;"
+    "equity_dispatch.promoted_slots|Prioridades PAPER aplicadas por Equity|count;"
     "equity_dispatch.unassigned_slots|Saldo de turnos de prioridad sin asignar|count;"
     "equity_dispatch.funded_hot_turns|Prioridades HOT con turno de señal financiado|count;"
     "equity_dispatch.status|Estado de asignación Equity;"
@@ -187,8 +187,17 @@ _EQUITY_DISPATCH = fields(
     "equity_dispatch.reason|Motivo del cupo aplicado por Equity")
 
 
+_CAPACITY_SELECTOR_TIMING = fields(
+    "selector_timing.state|Timing del selector PAPER (corte actual)|status;"
+    "selector_timing.reason|Motivo del timing no acreditado;"
+    "selector_timing.source_as_of|Reloj del corte de timing|datetime;"
+    "selector_timing.selector_wall_seconds|Tiempo total de cálculo del selector (s)|number;"
+    "selector_timing.selector_cpu_seconds|CPU total del selector (s)|number;"
+    "selector_timing.poll_seconds|Cadencia configurada del selector (s)|number")
+
+
 def CAPACITY_DETAIL(row):
-    columns = tuple(field for field in (*_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
+    columns = tuple(field for field in (*_CAPACITY_SELECTOR_TIMING, *_CAPACITY_WORKER, *_EQUITY_DISPATCH, *_CAPACITY_SAMPLE)
                     if lookup(row, field.key) is not None or lookup(row, field.key + "_reason"))
     if row.get("engine") == "SCALPING":
         columns += tuple(field for field in _CAPACITY_EVENT_TOTALS if lookup(row, field.key) is not None)
@@ -269,40 +278,21 @@ PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|W
 
 
 def selection_context(p):
-    """Keep the release-bound selector and the complete SHADOW archive distinct."""
-    import os
-    import re
-    from .components import clock_text
-    if getattr(p, "market_provider", None) != "IOL_REST":
+    """No historical Shadow plan can fill a current PAPER selection gap."""
+    from .components import PAGE_REASONS, notice
+    if not getattr(p, "selection_due", False):
         return ""
-    live = getattr(p, "live_selection", {})
-    if live.get("reason") != "LIVE_SELECTION_RELEASE_MISMATCH":
+    cut = p.paper_selection
+    if cut.get("state") == "PAPER_OPERATIONAL_SELECTION":
         return ""
-    def sha(value):
-        return value[:12] if isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) else "sin acreditar"
-
-    complete = getattr(p, "shadow", {}).get("report") or {}
-    complete_source = complete.get("source_sha")
-    if not complete and getattr(p, "shadow", {}).get("state") == "SHADOW_IDLE_MARKET_CLOSED":
-        complete = getattr(p, "shadow_history", {}).get("report") or {}
-        complete_source = complete.get("source_sha")
-    summary = (f"Selección actual sin cohorte · SHA {sha(os.getenv('POROTA_BUILD_SHA'))} · "
-               f"árbol {sha(os.getenv('POROTA_CANDIDATE_TREE_SHA'))}. "
-               f"Archivo integral SHADOW · {clock_text(complete.get('as_of'))} · SHA {sha(complete_source)}. ")
-    past = getattr(p, "historical_selection", {})
-    if not past:
-        return notice(summary + "Sin embudo histórico verificable para esta moneda.")
-    return notice(summary + f"Selección histórica {past['currency']} · {clock_text(past['as_of'])} · "
-                  f"SHA {sha(past['source_sha'])} · árbol {sha(past['source_tree'])}. "
-                  f"Evaluadas {past['evaluated']} · elegibles {past['eligible']} · "
-                  f"filtros de mercado {past['tradeable']} · WARM {past['warm']} · HOT {past['hot']} · "
-                  f"prioridad de salida {past['exit_priority']}. Sin autoridad de entrada.")
+    return notice("Selección operativa PAPER sin evidencia vigente. " +
+                  PAGE_REASONS.get(cut.get("reason"), "Falta un recibo PAPER verificable del corte."))
 
 
 def render_table(p, destination, tab, page, title, columns, detail=(), *, note="", aggregate=False, identity=True, evidence=True):
     from .navigation import view_path
     path = view_path(destination, tab)
-    context = selection_context(p) if page.reason == "LIVE_SELECTION_RELEASE_MISMATCH" else ""
+    context = selection_context(p) if str(page.reason).startswith("PAPER_SELECTION_") else ""
     return (context + (notice(note) if note else "") +
             table(page, title, columns, detail, path=path, filters=p.filters, aggregate=aggregate, identity=identity, evidence=evidence))
 
@@ -313,53 +303,29 @@ def selection_scope(p):
     if not data:
         return None
     cohort = p.live_cohort
-    return (f"{p.filters.get('currency') or 'ARS'} · selección IOL en rueda · {clock_text(data.get('as_of'))} · "
+    return (f"{p.filters.get('currency') or 'ARS'} · selección operativa PAPER en rueda · {clock_text(data.get('as_of'))} · "
             + (f"{cohort['evaluated']} variantes distintas evaluadas" if 'evaluated' in cohort
                else "la selección no publicó esta cohorte de moneda"))
 
 
 def committed_funnel(p):
-    from .components import PAGE_REASONS, funnel, e, clock, unverified
-    from urllib.parse import urlencode
-    if p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
-        context = selection_context(p)
-        if context:
-            return context
-    scope_live = selection_scope(p)
-    if scope_live and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
-        from .components import metric
-        from .datasets import iol_capacity_gaps
-        current = p.live_cohort
-        items = (("Elegibles por estrategia", "eligible"), ("Con filtros de mercado cumplidos", "tradeable"),
-                 ("WARM", "warm"), ("HOT prospectivos", "hot"), ("Con prioridad de salida", "exit_priority"))
-        gaps = iol_capacity_gaps(p, p.live_selection.get("report", {}))
-        reason = " ".join(dict.fromkeys(gap for gap in gaps if gap))
-        cards = "".join(metric(label, current.get(key), kind="count", reason="La selección no midió esta cohorte.")
-                        for label, key in items)
-        return ("<section class='panel'><h2>Embudo de observación en rueda</h2><p>" + e(scope_live) + "</p>"
-                + (notice(reason) if reason else "") + "<div class='metric-grid'>" + cards + "</div></section>")
-    if getattr(p, "selection_due", False) and p.filters.get("channel") in {None, "UNIVERSE_SHADOW"}:
-        return notice("Embudo sin un corte verificable. " + PAGE_REASONS.get(p.live_selection.get("reason"), "La selección de rueda no publicó los conteos de esta moneda."))
-    if not p.shadow_fresh:
-        reason = PAGE_REASONS.get(p.shadow.get("reason") or "SHADOW_CUT_NOT_FRESH", "Falta un corte SHADOW vigente.")
-        return notice("Embudo sin un corte verificable. " + reason)
-    report = p.shadow["report"].get("operational_funnel", {})
-    groups = report.get("by_currency_channel", []) if isinstance(report, dict) else []
-    groups = [r for r in groups if isinstance(r, dict) and isinstance(r.get("stages"), dict)]
-    if not groups:
-        return funnel({}, p.shadow["state"])
-    selected = p.funnel_group
-    if not selected:
-        return ("<div class='notice' role='note'>" +
-                unverified("El corte comprometido no contiene la cohorte de moneda y canal solicitada.") + "</div>")
-    names = {"READY": "CATALOG_READY", "ELIGIBLE": "STRATEGY_ELIGIBLE", "TRADEABLE": "TRADEABLE",
-             "DISCOVERY": "DISCOVERY_TOUCHED", "WARM": "WARM", "HOT": "HOT", "SIGNAL": "SIGNAL_CANDIDATE",
-             "ECONOMICS": "ECONOMICS_PASS", "RISK": "RISK_PASS", "PAPER": "PAPER_OPENED"}
-    # The producer's Counter only stores reached stages. Within a committed
-    # cohort a missing stage is an observed zero, not an absent dataset.
-    counts = {stage: selected["stages"].get(native, 0) for stage, native in names.items()}
-    timing=p.shadow_liveness
-    scope = (f"{selected.get('currency')} / {selected.get('channel')} · {clock(report.get('as_of'))} · CURRENT.json"
-             f" · edad {timing['age_seconds']}s / presupuesto {timing['budget_seconds']}s · {timing['basis']}")
-    links = "".join(f"<a class='button' href='?{e(urlencode({'currency': r.get('currency'), 'channel': r.get('channel')}))}'>{e(r.get('currency'))} / {e(r.get('channel'))}</a>" for r in groups[:10])
-    return f"<nav class='pager' aria-label='Scope del embudo'>{links}</nav>" + funnel(counts, scope)
+    """Observational PAPER selection funnel, never SHADOW archive/live learning."""
+    from .components import PAGE_REASONS, e, metric
+    if p.filters.get("channel") not in (None, "PAPER_OPERATIONAL_SELECTION"):
+        return notice("Embudo sin cohorte PAPER para el canal solicitado.")
+    scope = selection_scope(p)
+    if not scope:
+        cut = p.paper_selection
+        reason = PAGE_REASONS.get(cut.get("reason"), "La selección PAPER no publicó una cohorte vigente.")
+        return notice("Embudo de observación sin corte verificable. " + reason)
+    from .datasets import iol_capacity_gaps
+    cohort = p.live_cohort
+    items = (("Elegibles por estrategia", "eligible"), ("Con filtros de mercado cumplidos", "tradeable"),
+             ("WARM", "warm"), ("HOT prospectivos", "hot"), ("Con prioridad de salida", "exit_priority"))
+    gaps = iol_capacity_gaps(p, p.paper_selection.get("report", {}))
+    reason = " ".join(dict.fromkeys(gap for gap in gaps if gap))
+    cards = "".join(metric(label, cohort.get(key), kind="count", reason="La selección PAPER no midió esta cohorte.")
+                    for label, key in items)
+    return ("<section class='panel'><h2>Embudo de observación PAPER en rueda</h2><p>" + e(scope) + "</p>"
+            + (notice(reason) if reason else "") + "<div class='metric-grid'>" + cards + "</div>"
+            "<p>Prioridad de observación; no acredita admisión, apertura ni cobertura efectiva.</p></section>")

@@ -56,6 +56,10 @@ services:
     env_file:
       - path: ${POROTA_ENV_DIR:?private_env_required}/shadow.env
         format: raw
+    environment:
+      # Pinned source policy only in the network-isolated SHADOW follower.
+      # PAPER selector/observer and factual operations never read this flag.
+      POROTA_SHADOW_DEFERRED_LEARNING: "true"
     labels:
       io.porota.project: rc6
       io.porota.role: shadow

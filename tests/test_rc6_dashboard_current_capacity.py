@@ -155,24 +155,25 @@ class CurrentCapacityTests(TestCase):
             self.assertEqual(current_position_capacity(p)["total"], 0)
             self.assertEqual(sector_capacity_context(p)["total_blocks"], 0)
 
-    def test_shadow_measured_one_and_selected_zero_are_visible_together(self):
-        capacity = {"source":"IOL_REST", "status":"SHADOW_RECOMMENDATION", "mode":"SHADOW",
+    def test_paper_measured_one_and_selected_zero_are_visible_together(self):
+        capacity = {"source":"IOL_REST", "status":"PAPER_OPERATIONAL_CAPACITY", "mode":"PRODUCTION_PAPER",
             "real_orders_sent":0, "real_routes":"NOT_CALLED", "production_limit_modified":False,
             "safe_limit":1, "evidence_digest":"b"*64, "configuration_fingerprint":"c"*64,
             "generated_at":AT.isoformat(), "expires_at":(AT+timedelta(seconds=60)).isoformat()}
         plan = {"phase":"OPEN", "selected":[], "capacity":capacity, "hot_count":0, "warm_count":0}
         report = {"as_of":AT.isoformat(), "engines":{"EQUITY_SPOT":plan, "SCALPING":plan}}
         p = SimpleNamespace(market_provider="IOL_REST", now=AT, offset=0,
-            live_selection={"state":"LIVE_SELECTION", "report":report})
+            paper_selection={"state":"PAPER_OPERATIONAL_SELECTION", "report":report})
         page=shadow_rows(p, "capacity")
         self.assertEqual([(row["safe_capacity"],row["selection_count"]) for row in page.rows],[(1,0),(1,0)])
         columns = capacity_columns(p)
         self.assertEqual([col.key for col in columns[:3]], ["engine", "safe_capacity", "selection_count"])
         dom=table(page,"Capacidad",columns,CAPACITY_DETAIL,identity=False,evidence=False)
         self.assertIn("Cupo de prioridad recomendado (variantes)", dom)
-        self.assertIn("Seleccionadas SHADOW (variantes)", dom)
-        self.assertIn("data-label='Seleccionadas SHADOW (variantes)' class=''", dom)
+        self.assertIn("Seleccionadas PAPER (variantes)", dom)
+        self.assertIn("data-label='Seleccionadas PAPER (variantes)' class=''", dom)
         self.assertIsNone(selection_count({}))
         k=["GGAL","ACCIONES","BYMA","ARS","INMEDIATA"]
         self.assertIsNone(selection_count({"selected":[k,k]}))
         self.assertEqual(selection_count({"selected":[k]}),1)
+

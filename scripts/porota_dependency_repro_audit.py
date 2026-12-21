@@ -20,10 +20,16 @@ from packaging.version import InvalidVersion, Version
 REQ_RE = re.compile(r"^([A-Za-z0-9_.-]+)(.*)$")
 EXACT_RE = re.compile(r"^[A-Za-z0-9_.-]+==[^,;\s]+(?:\s*;.*)?$")
 FROM_RE = re.compile(r"^\s*FROM\s+([^\s]+)", re.MULTILINE)
-PYTHON_IMAGE_RE = re.compile(r"^python:(\d+\.\d+)(?:[-@]|$)")
+PYTHON_IMAGE_RE = re.compile(r"^python:(\d+\.\d+)(?:\.\d+)?(?:[-@]|$)")
 RUN_LOCK_INSTALL_RE = re.compile(
     r"^\s*RUN\s+(?:(?:python(?:3(?:\.\d+)?)?)\s+-m\s+)?pip\s+install\b"
     r"[^\n#]*\s(?:-r|--requirement)\s+requirements\.lock\.txt(?:\s|\\|$)",
+    re.MULTILINE,
+)
+RUN_HASHED_WHEELHOUSE_INSTALL_RE = re.compile(
+    r"^\s*RUN --network=none pip install\b(?=[^\n#]* --no-index\b)"
+    r"(?=[^\n#]* --no-deps\b)(?=[^\n#]* --require-hashes\b)"
+    r"[^\n#]* -r /tmp/rc6-wheelhouse/hashed\.lock -c requirements\.lock\.txt(?:\s|\\|$)",
     re.MULTILINE,
 )
 
@@ -101,7 +107,11 @@ def audit(requirements_text: str, lock_text: str, dockerfile_text: str) -> dict:
     bases = FROM_RE.findall(dockerfile_text)
     base = bases[0] if bases else ""
     digest_pinned = bool(bases) and all(re.search(r"@sha256:[0-9a-f]{64}$", image) for image in bases)
-    docker_uses_lock = bool(RUN_LOCK_INSTALL_RE.search(dockerfile_text))
+    docker_uses_lock = bool(RUN_LOCK_INSTALL_RE.search(dockerfile_text)) or bool(
+        RUN_HASHED_WHEELHOUSE_INSTALL_RE.search(dockerfile_text)
+        and "RUN --network=none python -B scripts/porota_dependency_wheelhouse.py build" in dockerfile_text
+        and "python -B scripts/porota_dependency_wheelhouse.py verify" in dockerfile_text
+    )
     environment = _target_environment(bases)
     pins, duplicate_lock_names, invalid_lock_rows = _pinned_requirements(lock_rows, environment)
     missing_direct_pins: set[str] = set()

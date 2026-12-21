@@ -248,7 +248,7 @@ def capacity_baseline(policy, engine):
 
 
 def current_open_capacity(p, plan, capacity):
-    """Display only an unexpired SHADOW recommendation from the live OPEN cut."""
+    """Display only an unexpired PAPER observation capacity from the live OPEN cut."""
     return not open_capacity_gap(p, plan, capacity)
 
 
@@ -308,19 +308,19 @@ def open_capacity_gap(p, plan, capacity):
     if getattr(p, "market_provider", None) == "IOL_REST" and capacity.get("source") != "IOL_REST":
         return "La capacidad del plan carece de una medición de la fuente IOL activa."
     if plan.get("phase") != "OPEN":
-        return "El plan SHADOW pertenece a otro tramo de la rueda."
-    if capacity.get("status") != "SHADOW_RECOMMENDATION":
+        return "El plan PAPER pertenece a otro tramo de la rueda."
+    if capacity.get("status") != "PAPER_OPERATIONAL_CAPACITY":
         causes = capacity.get("reason_codes") or []
         if capacity.get("source") == "IOL_REST" and isinstance(causes, list):
             for code in causes:
                 if isinstance(code, str) and code in CAPACITY_BLOCKER_TEXT:
                     return CAPACITY_BLOCKER_TEXT[code]
-        return "Falta una recomendación SHADOW vigente para este plan."
-    if (capacity.get("mode") != "SHADOW" or type(capacity.get("real_orders_sent")) is not int
+        return "Falta una capacidad PAPER de observación vigente para este plan."
+    if (capacity.get("mode") != "PRODUCTION_PAPER" or type(capacity.get("real_orders_sent")) is not int
             or capacity["real_orders_sent"] != 0
             or capacity.get("real_routes") != "NOT_CALLED"
             or capacity.get("production_limit_modified") is not False):
-        return "La recomendación no acredita SHADOW, cero órdenes reales y límite productivo intacto."
+        return "La medición no acredita PAPER, cero órdenes reales y límite productivo intacto."
     limit = capacity.get("safe_limit")
     if type(limit) is not int or limit <= 0:
         return "La recomendación OPEN no acredita un límite positivo."
@@ -352,9 +352,9 @@ CAPACITY_BLOCKER_TEXT = {
     "IOL_CAPACITY_CADENCE_UNVERIFIED": "El intervalo entre ciclos quedó fuera de la cadencia exigida.",
     "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED": "Cambió la generación del Gateway o el presupuesto acreditado.",
     "IOL_CAPACITY_STALE_OR_FUTURE": "El reloj de la medición quedó fuera de la ventana.",
-    "IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT": "El escáner conservó el lote financiado. Faltaron prioridades SHADOW aplicables.",
-    "IOL_SCALPING_SHADOW_NO_HOT_KEYS": "El cupo medido se aplicó a las ventanas locales disponibles.",
-    "IOL_SCALPING_SHADOW_PRIORITY": "El cupo medido se aplicó al lote con prioridad HOT.",
+    "IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT": "El escáner conservó el lote financiado. Faltaron prioridades PAPER aplicables.",
+    "IOL_SCALPING_PAPER_NO_HOT_KEYS": "El cupo medido se aplicó a las ventanas locales disponibles.",
+    "IOL_SCALPING_PAPER_PRIORITY": "El cupo medido se aplicó al lote con prioridad HOT.",
 }
 
 
@@ -596,48 +596,61 @@ def selection_count(plan):
     return len(selected)
 
 
+OPERATIONAL_KINDS = {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}
+
+
 def shadow_rows(p, kind):
+    """Analytical views use SHADOW only. Compatibility callers of old operational
+    kinds receive PAPER evidence, never a SHADOW plan or archive.
+    """
+    if kind in OPERATIONAL_KINDS:
+        return selection_rows(p, kind)
     if kind in {"signals", "experiments"}:
         return _signal_lab_rows(p)
-    live = None
-    if (getattr(p, "market_provider", None) == "IOL_REST"
-            and kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity", "families", "strategies"}):
-        live = p.live_selection
-    live_selection = live and live["state"] == "LIVE_SELECTION"
-    cut = live if live_selection else p.shadow
-    source_scope = "Selección SHADOW en rueda" if live_selection else "committed SHADOW"
-    mismatch = ((live or {}).get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH"
-                and kind not in {"families", "strategies"})
-    if not live_selection and (mismatch or not p.shadow_fresh or (live and getattr(p, "selection_due", False))):
-        return Page("CURRENT.json → committed SHADOW generation", state=UNKNOWN,
-                    offset=p.offset, reason=(live or {}).get("reason") or cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
-    report = cut["report"]
-    if not report:
-        return Page("CURRENT.json → read_committed_generation (#466)", state=cut["state"], reason=cut["reason"])
+    cut = p.shadow
+    if not p.shadow_fresh:
+        return Page("CURRENT.json · laboratorio SHADOW", state=UNKNOWN, offset=p.offset,
+                    reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
+    report = cut.get("report", {})
+    name = {"families": "family_routing", "strategies": "family_routing",
+            "exits": "economic_exit_lab", "event-risk": "event_risk"}.get(kind)
+    payload = report.get(name)
+    if name == "family_routing":
+        return family_routing_page(p, payload, report.get("as_of"))
+    if isinstance(payload, dict):
+        groups = [payload[k] for k in ("rows", "families", "evaluations", "registry")
+                  if isinstance(payload.get(k), list)]
+        payload = next((group for group in groups if group), groups[0] if groups else None)
+    if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+        return Page("CURRENT.json · laboratorio SHADOW", offset=p.offset,
+                    as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
+    rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
+             "source": f"laboratorio SHADOW · {name}", "mode": "SHADOW"} for row in payload]
+    return Page("CURRENT.json · laboratorio SHADOW", rows[p.offset:p.offset+10], len(rows),
+                "AVAILABLE", p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
+
+
+def selection_rows(p, kind):
+    """Read current PAPER observation priority. Missing/stale/closed => unknown.
+    No coherent SHADOW generation, historical plan or lab can fill a gap.
+    """
+    if kind not in OPERATIONAL_KINDS:
+        raise ValueError("PAPER_OPERATIONAL_KIND")
+    cut = p.paper_selection
+    source_scope = "operational-selection.json.gz · selección operativa PAPER"
+    if cut.get("state") != "PAPER_OPERATIONAL_SELECTION":
+        return Page(source_scope, state=UNKNOWN, offset=p.offset,
+                    reason=cut.get("reason") or "PAPER_SELECTION_NOT_PUBLISHED")
+    report = cut.get("report")
+    if not isinstance(report, dict) or not report:
+        return Page(source_scope, state=UNKNOWN, offset=p.offset, reason="PAPER_SELECTION_PLAN_UNAVAILABLE")
     rows = []
     measures = report.get("selection_measurements") or {}
     measured_plans = measures.get("plans") or {}
-    if live_selection and kind in {"families", "strategies"}:
-        routing = measures.get("families")
-        if not isinstance(routing, list) or any(
-                not isinstance(item, dict) or not isinstance(item.get("family"), str) or not item["family"]
-                or item.get("entry_authority", False) is not False for item in routing):
-            return Page(source_scope, as_of=report.get("as_of"), reason="LIVE_FAMILY_ROUTING_NOT_PUBLISHED")
-        inventory = family_catalog_counts(p)
-        for item in routing:
-            family = item["family"]
-            rows.append({**item, **inventory.get(family, {}), "source": source_scope,
-                         "entry_authority": False, "as_of": item.get("as_of") or report.get("as_of"),
-                         "blocker": ("El registro mantiene variantes en pausa explícita." if inventory.get(family, {}).get("paused")
-                                     else "La admisión PAPER se comprueba por variante en su motor."),
-                         "cadence": item.get("cadence_class"),
-                         "reason": "Política por familia y medición del universo de selección.",
-                         "mode": "SHADOW"})
-        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"))
     if kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}:
         engines = report.get("engines", {})
         if not isinstance(engines, dict):
-            return Page("committed SHADOW", reason="GENERATION_REPORT_SHAPE_UNAVAILABLE")
+            return Page(source_scope, reason="PAPER_SELECTION_PLAN_UNAVAILABLE")
         for engine, plan in engines.items():
             if not isinstance(plan, dict):
                 continue
@@ -665,7 +678,7 @@ def shadow_rows(p, kind):
                                          "promoted_started", "promoted_fresh")
                                         if type(native.get(key)) is int and native[key] >= 0}
                             # These counters belong to the same finished batch. The
-                            # new SHADOW recommendation can already have changed.
+                            # new PAPER observation measurement can already have changed.
                             for name, total, used in (("unassigned_slots", "priority_room", "promoted_slots"),
                                                        ("promoted_not_started", "promoted_slots", "promoted_started")):
                                 if total in dispatch and used in dispatch and dispatch[used] <= dispatch[total]:
@@ -673,7 +686,7 @@ def shadow_rows(p, kind):
                                 else:
                                     dispatch[name + "_reason"] = "El lote carece de contadores conciliados."
                             if "measured_limit" not in dispatch:
-                                dispatch["measured_limit_reason"] = "El lote no acredita su cupo SHADOW original."
+                                dispatch["measured_limit_reason"] = "El lote no acredita su cupo PAPER original."
                             dispatch["status"] = native["status"]
                             for key in ("promoted_by_reason", "excluded_by_reason"):
                                 counts = native.get(key)
@@ -692,7 +705,7 @@ def shadow_rows(p, kind):
                             "status": UNKNOWN, "status_reason": "Falta un registro vigente de la asignación de Equity."}
                 if getattr(p, "market_provider", None) != "IOL_REST":
                     evidence.update(capacity_baseline(report.get("capacity_policy"), engine))
-                if live_selection and engine == "SCALPING":
+                if engine == "SCALPING":
                     worker = getattr(p, "scalping_worker", {})
                     evidence["paper_worker"] = {"state": worker.get("state", UNKNOWN),
                         "state_reason": "El worker PAPER de scalping no publicó un latido válido."}
@@ -702,13 +715,19 @@ def shadow_rows(p, kind):
                         detail = json_object(worker.get("detail"))
                         if worker.get("freshness") == "FRESH":
                             evidence["paper_worker"].update({key: detail[key] for key in
-                                ("batch_limit", "base_batch_limit", "shadow_prioritized_count")
+                                ("batch_limit", "base_batch_limit", "paper_prioritized_count")
                                 if type(detail.get(key)) is int and detail[key] >= 0})
                             code = detail.get("capacity_reason")
                             if isinstance(code, str) and re.fullmatch("[A-Z][A-Z0-9_]{1,95}", code):
                                 evidence["paper_worker"]["capacity_reason"] = CAPACITY_BLOCKER_TEXT.get(code, PAGE_REASONS.get(code, code))
+                timing = getattr(p, "paper_selector_timing", {"state": "NO_VERIFICADO"})
+                # Total selector tick timing, not per-engine REST or coverage latency.
+                # The current capacity rows never display historical timing.
+                evidence["selector_timing"] = (timing if timing.get("current_open_cut") is True
+                    else {"state": "NO_VERIFICADO", "reason": timing.get("reason") or "PAPER_TIMING_CURRENT_CUT_UNVERIFIED"})
                 rows.append({**discovery, "engine": engine, "source": source_scope + " · engines.capacity",
-                             "state": "SHADOW_RECOMMENDATION" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
+                             "state": "PAPER_OPERATIONAL_CAPACITY" if open_verified else UNKNOWN, "as_of": report.get("as_of"),
+                             "entry_authority": False, "mode": "PRODUCTION_PAPER",
                              "state_reason": gap,
                              "selection_count": selection_count(plan),
                              "selection_count_reason": "El plan no acredita una lista de identidades seleccionadas sin duplicados.",
@@ -730,7 +749,7 @@ def shadow_rows(p, kind):
                              "opened_priority": plan.get("opened_priority"), "capacity": capacity_detail,
                              "planned_revisit": metrics.get("revisit_planned_range"), "achieved_revisit": metrics.get("revisit_measured_range"),
                              "hot": plan.get("hot_count"), "warm": plan.get("warm_count"), "discovery": plan.get("discovery_count"),
-                             "reason": ("Recomendación SHADOW medida. PAPER aplica una política de admisión independiente." if open_verified
+                             "reason": ("Capacidad de observación PAPER medida. La política de admisión es independiente de esta prioridad." if open_verified
                                         else gap)})
                 continue
             capacity = json_object(plan.get("capacity", {}))
@@ -751,7 +770,7 @@ def shadow_rows(p, kind):
                 symbol, family, market, currency, settlement = identity
                 row = {**raw, "symbol": symbol, "family": family, "market": market, "currency": currency,
                        "settlement": settlement, "identity": json.dumps(identity, separators=(",", ":")),
-                       "engine": engine, "entry_authority": False,
+                       "engine": engine, "entry_authority": False, "mode": "PRODUCTION_PAPER",
                        "as_of": raw.get("strategy_source_at") or raw.get("last_useful_observation_at"),
                        "signal": raw.get("signal_result", "NO_EVAL"), "economics": raw.get("economics_result", "NO_EVAL"),
                        "risk": raw.get("risk_result", "NOT_CALLED"), "warmup": raw.get("warmup_progress"),
@@ -763,7 +782,7 @@ def shadow_rows(p, kind):
                 priority = raw.get("exit_priority", tuple(identity) in opened_keys)
                 row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
                                         "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
-                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan SHADOW carece de una medición OPEN para asignar nuevos cupos.",
+                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan PAPER carece de una medición OPEN para asignar nuevos cupos.",
                     "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
                     raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
                     else "El plan registró un descarte por capacidad sin detallar el submotivo.")
@@ -804,24 +823,6 @@ def shadow_rows(p, kind):
             rows.sort(key=lambda row: row.get("as_of") or "", reverse=True)
         elif kind not in {"capacity"}:
             rows.sort(key=lambda row: ({"HOT": 0, "WARM": 1, "DISCOVERY": 2}.get(row.get("state"), 3), row.get("rank") or 10**9, row.get("symbol", "")))
-    else:
-        name = {"families": "family_routing",
-                "exits": "economic_exit_lab", "event-risk": "event_risk", "strategies": "family_routing"}[kind]
-        payload = report.get(name)
-        if name == "family_routing" and payload is not None:
-            return family_routing_page(p, payload, report.get("as_of"))
-        if isinstance(payload, dict):
-            groups = [payload[key] for key in ("rows", "families", "evaluations", "registry")
-                      if isinstance(payload.get(key), list)]
-            payload = next((group for group in groups if group), groups[0] if groups else None)
-        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
-            return Page("CURRENT.json · committed SHADOW generation", offset=p.offset,
-                        as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
-        rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
-                 "source": f"committed SHADOW · {name}", "mode": "SHADOW"} for row in payload]
-        if not rows:
-            return Page("CURRENT.json · committed SHADOW generation", total=0, state="AVAILABLE",
-                        offset=p.offset, as_of=report.get("as_of"))
     if kind == "exclusions":
         complete = bool(measured_plans) and not measures.get("missing_plans") and all(type(m.get("with_reasons")) is int for m in measured_plans.values())
         if complete:
@@ -835,21 +836,21 @@ def shadow_rows(p, kind):
                       if missing else "El corte anterior sólo guardó la muestra seleccionada. Se desconoce el total de exclusiones.")
         return Page(source_scope, rows[p.offset:p.offset+10], len(rows) if complete or rows else None,
                     "AVAILABLE" if complete or rows else UNKNOWN, p.offset, report.get("as_of"), reason)
-    if live_selection and kind in {"opportunities", "discovery", "tradeability"} and measured_plans:
+    if kind in {"opportunities", "discovery", "tradeability"} and measured_plans:
         counts = ", ".join(f"{engine} {m['retained']}/{m['evaluated']}" for engine, m in measured_plans.items())
         note = f"Detalle retenido / variantes evaluadas por plan · {counts}."
         if measures.get("missing_plans"):
             note += " Falta la telemetría de " + ", ".join(measures["missing_plans"]) + "."
         return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"), note)
-    if live_selection and kind == "events" and not rows:
+    if kind == "events" and not rows:
         measured = bool(measured_plans) and not measures.get("missing_plans") and all(
             isinstance(m.get("event_examples"), list) for m in measured_plans.values())
         return Page(source_scope, total=0 if measured else None, state="AVAILABLE" if measured else UNKNOWN,
                     as_of=report.get("as_of"), reason="" if measured else "La selección sólo conserva una muestra de eventos.")
-    return Page("live-selection.json.gz · SHADOW en rueda" if live_selection else "CURRENT.json · committed SHADOW generation",
-                rows[p.offset:p.offset + 10], len(rows),
-                "AVAILABLE" if rows or kind in {"opportunities", "events"} else UNKNOWN,
-                p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
+    return Page(source_scope,
+                rows[p.offset:p.offset + 10], len(rows) if rows else None,
+                "AVAILABLE" if rows else UNKNOWN,
+                p.offset, report.get("as_of"), "PAPER_OPERATIONAL_SELECTION; prioridad de observación; entry_authority=false")
 
 
 def contracts(p):

@@ -75,7 +75,7 @@ def render(p, destination, tab):
         cut = live if p.shadow_fresh else p.shadow_history
         pointer, manifest = cut.get("pointer", {}), cut.get("manifest", {})
         report, status = cut.get("report", {}), cut.get("status", {})
-        selector = p.shadow_worker()
+        selector = p.paper_selection_worker()
         selector_evidence = definition_list(selector, fields(
             "state|Estado del selector|status;source|Fuente del selector;as_of|Reloj del selector|datetime;"
             "age_seconds|Edad del recibo del selector (s)|number;freshness|Vigencia del selector|status"))
@@ -84,7 +84,17 @@ def render(p, destination, tab):
                 "last_success_at|Última publicación de selección|datetime;"
                 "detail.recibo_selección.sha256|Huella del recibo de selección;"
                 "detail.recibo_selección.file|Archivo del recibo de selección"),
-                "sistema-selector-shadow", 1, label="Recibo del selector SHADOW")
+                "sistema-selector-paper", 1, label="Recibo del selector PAPER")
+        timing = p.paper_selector_timing
+        scope = ("Recibo histórico PAPER · no constituye timing vigente de rueda."
+                 if timing.get("state") == "HISTORICAL_RECEIPT" else
+                 "Tiempo de cálculo del selector PAPER · recibo vinculado al corte; PID físico no acreditado desde el dashboard.")
+        selector_evidence += "<h3>Timing del selector PAPER</h3><p>" + e(scope) + "</p>"
+        selector_evidence += definition_list(timing, fields(
+            "state|Estado del timing|status;reason|Motivo;phase|Fase observada;"
+            "source_as_of|Reloj del corte|datetime;completed_at|Fin del cálculo|datetime;"
+            "selector_wall_seconds|Tiempo total (s)|number;selector_cpu_seconds|CPU total (s)|number;"
+            "poll_seconds|Cadencia configurada (s)|number"))
         if pointer and manifest and age(report.get("as_of"), p.now) is not None:
             quality = report.get("input_quality")
             truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
@@ -112,7 +122,7 @@ def render(p, destination, tab):
                 "<p>Los hitos separan implementación, revisión actual y campaña de poscierre. "
                 "M10 y M11 mantienen el bloqueo de órdenes reales.</p>"
                 "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>"
-                "<section class='panel' id='evidencia-selector-shadow'><h2>Selector SHADOW</h2>"
+                "<section class='panel' id='evidencia-selector-paper'><h2>Selector operativo PAPER</h2>"
                 + selector_evidence + "</section>"
                 "<section class='panel' id='evidencia-archivo-shadow'><h2>Archivo integral SHADOW</h2>"
                 + integrity + "</section>")

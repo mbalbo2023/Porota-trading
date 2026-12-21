@@ -103,10 +103,8 @@ def attention(p, positions, daily_risk=None):
     # Put safety and primary-source uncertainty before per-position detail so
     # the five-item preview cannot hide a current operational incident.
     iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
-    if iol_profile and getattr(p, "live_selection", {}).get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH":
-        alerts.append(("Selección SHADOW de otro release", "Ver corte", "/en-vivo/capacidad"))
-    elif not p.shadow_fresh:
-        alerts.append(("SHADOW sin corte comprometido fresco", "Evidencia SHADOW", "/sistema/evidencia"))
+    if iol_profile and getattr(p, "selection_due", False) and p.paper_selection.get("state") != "PAPER_OPERATIONAL_SELECTION":
+        alerts.append(("Selección operativa PAPER sin corte vigente", "Ver corte", "/en-vivo/capacidad"))
     market = p.store.query("SELECT state,checked_at FROM api_health WHERE component=? LIMIT 1",
                            ("IOL_REST_MARKETDATA" if iol_profile else "PPI_PRODUCTION_MARKETDATA",))
     health = market[0] if market else {}
@@ -174,7 +172,7 @@ def attention(p, positions, daily_risk=None):
 
 
 def render(p, destination, tab):
-    from .datasets import shadow_rows
+    from .datasets import selection_rows
     counts = p.counts()
     positions = p.positions(limit=5, detailed=False)
     daily_risk = p.risk(offset=0)
@@ -195,8 +193,8 @@ def render(p, destination, tab):
     if not balances.rows:
         cards.append(metric("Patrimonio / caja por moneda", None, balances.reason or "Ledger por moneda no publicado"))
     cards.extend((metric("Operaciones abiertas", counts.get("open_positions"), "paper_positions · OPEN", kind="number"),
-                  metric("HOT observados", counts.get("HOT"), "Alta prioridad de análisis · universo SHADOW", kind="count",
-                         reason="La selección SHADOW de este release no publicó una cohorte vigente."),
+                  metric("HOT observados", counts.get("HOT"), "Alta prioridad de observación · selector PAPER", kind="count",
+                         reason="La selección PAPER de este release no publicó una cohorte vigente."),
                   metric("Señales candidatas", counts.get("SIGNAL"), "Evaluación de señal nativa", kind="count",
                          reason="Falta un resultado de señal vinculado al corte vigente de selección."),
                   metric("Alertas para revisar", count, "Hasta cinco alertas priorizadas", kind="number"),
@@ -207,7 +205,7 @@ def render(p, destination, tab):
     risk = "".join(definition_list(r, fields("currency|Moneda;state|Estado|status;daily_pnl|PnL diario|money;loss_budget|Presupuesto|money;evaluated_at|Evaluado|time")) for r in daily_risk.rows)
     return ("<div class='metric-grid'>" + "".join(cards) + "</div>" + selection_context(p) + alerts +
             "<div class='split-panels'>" + preview(positions, "Posiciones abiertas", "/en-vivo/posiciones") +
-            preview(shadow_rows(p, "opportunities"), "Oportunidades HOT / WARM", "/en-vivo/oportunidades") + "</div>" +
+            preview(selection_rows(p, "opportunities"), "Oportunidades HOT / WARM", "/en-vivo/oportunidades") + "</div>" +
             "<div class='metric-grid'>" + (result_cards or metric("PnL de cierres PAPER hoy por moneda/estrategia", None, performance.reason or "Sin cierres medidos; las posiciones abiertas se muestran por separado")) + "</div>" +
             "<section class='panel'><h2>Riesgo resumido</h2>" + notice("PnL diario de riesgo = cambio del patrimonio PAPER desde la base del día; incluye valuación no realizada cuando hay libros vigentes. PnL de cierres muestra solo posiciones cerradas.") +
             (risk or "<div class='notice' role='note'>" + unverified("DailyRisk no publicó un corte de hoy.") + "</div>") +

@@ -484,3 +484,18 @@ def test_commented_out_docker_lock_install_is_not_counted_as_real_install():
     result = audit("requests>=2\n", "requests==2.34.2\n", docker)
     assert result["status"] == "REPRODUCIBILITY_GAP"
     assert result["docker_uses_lock"] is False
+
+
+
+def test_py312_patch_tag_and_exact_offline_hashed_wheelhouse_are_recognized():
+    docker = ("FROM python:3.12.16-slim-trixie@sha256:" + "a"*64 + "\n"
+              "RUN --network=none python -B scripts/porota_dependency_wheelhouse.py build\n"
+              "RUN --network=none pip install --no-index --no-deps --require-hashes --no-compile "
+              "-r /tmp/rc6-wheelhouse/hashed.lock -c requirements.lock.txt "
+              "&& python -B scripts/porota_dependency_wheelhouse.py verify\n")
+    result = audit("requests>=2.32.0\n", "requests==2.34.2\n", docker)
+    assert result["docker_uses_lock"] is True
+    assert result["target_python_version"] == "3.12"
+    assert result["status"] == "INPUTS_PINNED_ONLY"
+    assert audit("requests>=2.32.0\n", "requests==2.34.2\n",
+                 docker.replace("--require-hashes", "--no-compile"))["docker_uses_lock"] is False

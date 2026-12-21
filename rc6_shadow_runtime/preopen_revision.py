@@ -52,17 +52,11 @@ def _read(files, name, source_id, context, at):
     return value
 
 
-def resolve(files, *, source_id, context, at, iol, build):
-    """Select the last committed revision, or build at most one eligible cut.
-
-    The digest in the envelope is checked by EvidenceFiles before using it.
-    A failed refresh that loses previously observed inputs leaves the older
-    evidence intact. A small rejection receipt prevents retrying every tick.
-    """
+def read_existing(files, *, source_id, context, at, iol):
+    """Verify PAPER's committed preopen without rebuilding or modifying it."""
     stem = "preopen-" + context["session"]
     name = stem + ".json.gz"
     frozen = None
-    due = window(context, at) if iol else None
     if iol:
         for minutes in reversed(MILESTONES):
             candidate = f"{stem}-t{minutes}.json.gz"
@@ -72,6 +66,19 @@ def resolve(files, *, source_id, context, at, iol, build):
                 break
     if frozen is None:
         frozen = _read(files, name, source_id, context, at)
+    return name, frozen
+
+
+def resolve(files, *, source_id, context, at, iol, build):
+    """Select the last committed revision, or build at most one eligible cut.
+
+    The digest in the envelope is checked by EvidenceFiles before using it.
+    A failed refresh that loses previously observed inputs leaves the older
+    evidence intact. A small rejection receipt prevents retrying every tick.
+    """
+    stem = "preopen-" + context["session"]
+    due = window(context, at) if iol else None
+    name, frozen = read_existing(files, source_id=source_id, context=context, at=at, iol=iol)
     if at >= context["opening"]:
         return name, frozen
     if frozen is not None:

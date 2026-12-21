@@ -118,7 +118,7 @@ def _position_row(connection, table, column, value):
 
 
 def _read_rows(database, *, as_of, tables, cursors=None, source_key=None, row_limit=200,
-               join_positions=False):
+               join_positions=False, _capture=None):
     """One bounded readonly WAL transaction; optional native ledger joins.
 
     Used by the funnel too so all consumers enforce the same source safety.
@@ -151,6 +151,8 @@ def _read_rows(database, *, as_of, tables, cursors=None, source_key=None, row_li
                  if table in available else 0 for table in tables}
         bootstrap = source_key != key or cursors is None or any(tails[t] < cursors.get(t, 0) for t in tables)
         if bootstrap:
+            if _capture is not None:
+                _capture.bootstrap(c, tails, missing)
             return {"source_key": key, "tails": tails, "rows": {}, "positions": {}, "futures": {}, "future_lifecycles": {},
                     "bootstrap": True, "truncated": False, "missing_tables": missing}
         rows, truncated = {}, False
@@ -165,8 +167,12 @@ def _read_rows(database, *, as_of, tables, cursors=None, source_key=None, row_li
                 (f'CASE WHEN length(CAST("{name}" AS BLOB))>{MAX_ROW_BYTES} THEN NULL ELSE "{name}" END AS "{name}"'
                  if name in columns else f'NULL AS "{name}"') for name in names]
             selected.append(f'({"+".join(terms) or "0"}>{MAX_ROW_BYTES}) AS _oversize')
-            batch = list(c.execute(f'SELECT {",".join(selected)} FROM "{table}" WHERE rowid>? ORDER BY rowid LIMIT ?',
-                                   (cursors.get(table, 0), row_limit + 1)))
+            statement = c.execute(f'SELECT {",".join(selected)} FROM "{table}" WHERE rowid>? ORDER BY rowid LIMIT ?',
+                                  (cursors.get(table, 0), row_limit + 1))
+            if _capture is None:
+                batch = list(statement)
+            else:
+                batch = _capture.read_batch(c, table, statement, cursors[table], tails[table], row_limit)
             rows[table] = [dict(r) for r in batch[:row_limit]]
             truncated |= len(batch) > row_limit
         positions, futures, future_lifecycles = {}, {}, {}
@@ -739,7 +745,7 @@ def _seal_entry_checkpoint(checkpoint):
         archive = _hourly_sample(archive, len(archive) // 2)
 
 
-def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=200, registry_config=None):
+def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=200, registry_config=None, _source_reader=None):
     """Return (report, checkpoint) for the canonical worker's existing writer."""
     at = stamp(as_of)
     config = _json(registry_config or {})
@@ -761,7 +767,8 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
         elif stamp(previous["last_as_of"]) > at:
             raise ValueError("ENTRY_CHECKPOINT_FROM_FUTURE")
     prior = None if invalidation else previous
-    source = _read_rows(database, as_of=at, tables=("decision_evidence_snapshots", "market_snapshots"),
+    reader = _read_rows if _source_reader is None else _source_reader
+    source = reader(database, as_of=at, tables=("decision_evidence_snapshots", "market_snapshots"),
         cursors=(prior or {}).get("cursors"), source_key=(prior or {}).get("source_key"), row_limit=row_limit)
     rejections = Counter()
     if source["bootstrap"]:

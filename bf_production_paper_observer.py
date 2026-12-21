@@ -3118,7 +3118,7 @@ def _iol_activity_order(symbols, plan, trades):
         protected.update(request for request in opening if request in hit or
                          scopes.get(request, {}).get("priority") in {"WARM", "HOT", "STRATEGY_HOT"})
         protected.update(map(tuple, plan.get("iol_specialized_openings", ())))
-        protected.update(map(tuple, plan.get("iol_shadow_priorities", ())))
+        protected.update(map(tuple, plan.get("iol_paper_priorities", ())))
         specialized = plan.get("iol_specialized_turn") or {}
         for request in (plan.get("iol_mature_turn"), specialized.get("planned"), specialized.get("then")):
             if request:
@@ -5192,7 +5192,7 @@ def run():
                     metrics, capacity_pairs, active_plan.get("iol_rest_budget", {}),
                     complete=not hold_reason, owner_before=iol_metrics, scan=feasibility["paper_family_scan"])
                 receipt = feasibility["iol_capacity_cycle"]
-                equity_dispatch = active_plan.get("iol_shadow_selection")
+                equity_dispatch = active_plan.get("iol_paper_selection")
                 if equity_dispatch:
                     receipt["equity_dispatch"] = equity_dispatch
                 owner = receipt["generation"] if receipt["authenticated"] and receipt["subscribed"] else None

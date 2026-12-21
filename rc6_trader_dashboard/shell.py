@@ -29,38 +29,21 @@ def _real_order_receipt(state, release=None):
 
 
 def _selector_capacity(projection, *, iol_profile):
-    live = getattr(projection, "live_selection", {"state": "UNAVAILABLE"})
-    if iol_profile:
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        from .datasets import iol_capacity_gaps
-
-        phase = byma_paper_spot_phase(projection.now)
-        if phase != "OPEN":
-            return "La capacidad SHADOW se mide durante OPEN."
-        if live["state"] != "LIVE_SELECTION":
-            return unverified(PAGE_REASONS.get(live.get("reason"), "Falta una selección IOL vigente."))
-        gaps = iol_capacity_gaps(projection, live["report"])
-        if not any(gaps):
-            return badge("SHADOW_RECOMMENDATION")
-        return unverified(" ".join(dict.fromkeys(gap for gap in gaps if gap)))
-
-    active_report = live["report"] if live["state"] == "LIVE_SELECTION" else projection.shadow["report"]
-    policy = active_report.get("capacity_policy", {})
-    selector = policy.get("status", UNKNOWN) if isinstance(policy, dict) else UNKNOWN
-    if selector not in {"OFF", "OFF_BASELINE", "SHADOW", "SHADOW_BASELINE",
-                        "APPROVED_DYNAMIC", "ACTIVATION_BLOCKED_EXIT_CAPACITY",
-                        "BASELINE_FAIL_CLOSED"}:
-        selector = UNKNOWN
-    # The coherent generation has a measured liveness budget; a fixed 30 s
-    # clock incorrectly hides a fresh selector during normal native cycles.
-    if live["state"] != "LIVE_SELECTION" and (getattr(projection, "selection_due", False) or not projection.shadow_fresh or not active_report.get("as_of")):
-        selector = UNKNOWN
-    if selector == "BASELINE_FAIL_CLOSED":
-        return "<span data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada</span>"
-    if selector == UNKNOWN:
-        return unverified(PAGE_REASONS.get(projection.shadow.get("reason"),
-                          "El corte SHADOW no publica una política de capacidad vigente."))
-    return e(selector)
+    """Only a verified current PAPER plan qualifies operational capacity."""
+    if not iol_profile:
+        return unverified("No existe selección operativa PAPER acreditada para este perfil.")
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from .datasets import iol_capacity_gaps
+    phase = byma_paper_spot_phase(projection.now)
+    if phase != "OPEN":
+        return "La capacidad de observación PAPER se mide durante OPEN."
+    live = projection.paper_selection
+    if live.get("state") != "PAPER_OPERATIONAL_SELECTION":
+        return unverified(PAGE_REASONS.get(live.get("reason"), "Falta una selección operativa PAPER vigente."))
+    gaps = iol_capacity_gaps(projection, live["report"])
+    if not any(gaps):
+        return badge("PAPER_OPERATIONAL_CAPACITY")
+    return unverified(" ".join(dict.fromkeys(gap for gap in gaps if gap)))
 
 
 def _operational_strip(projection):

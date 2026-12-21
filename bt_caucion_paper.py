@@ -154,6 +154,8 @@ def sale_balances(connection, at, currencies):
 
 
 def _pending_from_sales(connection, at, currency, native_pending):
+    pinned = connection.in_transaction
+    changes = connection.total_changes
     rows = connection.execute("""SELECT p.*,r.paper_id AS receipt_id,r.currency AS receipt_currency,
         r.net_proceeds,r.available_at,r.basis FROM paper_positions p
         LEFT JOIN paper_sale_receivables r USING(paper_id) WHERE p.currency=? AND p.status='CLOSED'""",
@@ -162,8 +164,12 @@ def _pending_from_sales(connection, at, currency, native_pending):
     pending = spot_ledger.pending(connection,at,currency) + native_pending
     for row in rows:
         if row['close_reason'] in ('FI_NATIVE_MATURITY_REVIEWED', REASON):
-            # Durable terminal validation is mandatory even for old cutoffs.
-            spot_ledger.partition(connection, row, at)
+            # spot_ledger.pending above validates *every* position in this
+            # currency, including each terminal receipt at this cutoff. Reuse
+            # that proof only on the same pinned SQLite transaction without
+            # any local mutation; unpinned callers retain the independent check.
+            if not (pinned and connection.in_transaction and connection.total_changes == changes):
+                spot_ledger.partition(connection, row, at)
             continue
         if spot_ledger.sales(connection,row['paper_id']):
             continue

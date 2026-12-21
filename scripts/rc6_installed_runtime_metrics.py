@@ -220,20 +220,49 @@ def publication_window(files, worker, status, sha, tree):
             'open_cycle_p95_seconds': p95,
             'open_cycle_p95_state': 'OBSERVED' if p95 is not None else 'NO_VERIFICADO'}
 
-def live_selection_metrics(root, worker, sha, tree):
-    """A live plan is independent of a complete archive publication."""
-    from rc6_shadow_runtime.persistence import read_live_selection
+def paper_selection_metrics(root, worker, sha, tree, *, now=None, database=None):
+    """A PAPER selection is not a SHADOW publication or a native decision."""
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from rc6_paper_selection_reader import read_paper_operational_selection, paper_selection_source_identity
+    now = now or datetime.now(timezone.utc)
     if sha != os.getenv('POROTA_BUILD_SHA') or tree != os.getenv('POROTA_CANDIDATE_TREE_SHA'):
-        return {'state': 'NO_VERIFICADO', 'reason': 'LIVE_SELECTION_RELEASE_MISMATCH'}
-    live = read_live_selection(root, as_of=datetime.now(timezone.utc))
-    if live['state'] != 'LIVE_SELECTION':
-        return {'state': 'NO_VERIFICADO', 'reason': live['reason']}
-    clock = live['report']['as_of']
-    started, observed = instant(worker.get('started_at')), instant(clock)
-    if (worker.get('pid_alive') is not True or not started or not observed or observed < started):
-        return {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_NOT_FROM_CURRENT_WORKER'}
-    return {'state': 'LIVE_SELECTION', 'at': timestamp(clock), 'age_s': age(clock),
-            'after_worker_start': True, 'real_orders_sent': 0}
+        return {'state': 'NO_VERIFICADO', 'reason': 'PAPER_SELECTION_RELEASE_MISMATCH'}
+    phase = byma_paper_spot_phase(now)
+    started = instant(worker.get('started_at'))
+    if worker.get('pid_alive') is not True or started is None or started > now:
+        return {'state': 'NO_VERIFICADO', 'reason': 'PAPER_SELECTOR_CURRENT_WORKER_UNVERIFIED', 'phase': phase}
+    from rc6_paper_selector_timing import read_paper_selector_timing
+    source_id = None
+    if database is not None:
+        try:
+            with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=0.15)) as connection:
+                connection.execute('PRAGMA query_only=ON')
+                connection.execute('BEGIN')
+                source_id = paper_selection_source_identity(database, connection)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            pass
+    if phase != 'OPEN':
+        return {'state': 'PAPER_SELECTION_NOT_DUE', 'phase': phase,
+                'reason': 'PAPER_SELECTION_PHASE_NOT_OPEN', 'source_observation_required': False,
+                'at': None, 'age_s': None, 'timing_current': {'state': 'NOT_DUE'},
+                'timing_historical': read_paper_selector_timing(root, as_of=now, selection={},
+                    expected_source_identity=source_id)}
+    if source_id is None:
+        return {'state': 'NO_VERIFICADO', 'reason': 'PAPER_SELECTION_DATASET_UNVERIFIED', 'phase': phase}
+    cut = read_paper_operational_selection(root, as_of=now, expected_source_identity=source_id)
+    if cut['state'] != 'PAPER_OPERATIONAL_SELECTION':
+        return {'state': 'NO_VERIFICADO', 'reason': cut['reason'], 'phase': phase}
+    clock = cut['report']['as_of']
+    observed = instant(clock)
+    if observed is None or not started <= observed <= now or (now-observed).total_seconds() > 120:
+        return {'state': 'NO_VERIFICADO', 'reason': 'PAPER_SELECTION_NOT_FROM_CURRENT_WORKER', 'phase': phase}
+    return {'state': 'PAPER_OPERATIONAL_SELECTION', 'at': timestamp(clock),
+            'age_s': round((now-observed).total_seconds(), 3), 'phase': phase,
+            'after_worker_start': True, 'source_observation_required': True,
+            'dataset_identity_verified': True, 'real_orders_sent': 0,
+             'selection_authority': 'OBSERVATION_PRIORITY_ONLY', 'entry_authority': False,
+            'timing_current': read_paper_selector_timing(root, as_of=now, selection=cut,
+                expected_source_identity=source_id, worker=worker)}
 
 def shadow_metrics(worker, sha, tree):
     files = EvidenceFiles(artifact_root(HOT) / 'dynamic-shadow', payload_limit=131072)
@@ -266,7 +295,6 @@ def shadow_metrics(worker, sha, tree):
             result[name] = receipt
         else:
             result[name] = {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_RECEIPT_SAFETY_CONTRACT_UNVERIFIED'}
-    result['live_selection'] = live_selection_metrics(artifact_root(HOT) / 'dynamic-shadow', worker, sha, tree)
     result['publication_window'] = publication_window(files, worker, status, sha, tree)
     result['cold_queue'] = cold_queue(files, result['publication_window'].get('last_generation', {}))
     return result
@@ -406,6 +434,9 @@ def main():
                                      'wire_attempts': count(owner.get('wire_attempts')) if owner else None, 'provider_probed': False}
         controller = controller_metrics(sha, tree)
         result.update({'controller': controller, 'hot': hot_metrics(), 'cold': cold_metrics()})
+        selector = controller.get('workers', {}).get('paper_operational_selector', {}) if controller.get('fresh_within_120s') else {}
+        result['paper_operational_selection'] = paper_selection_metrics(
+            artifact_root(HOT) / 'paper-operational-selection', selector, sha, tree, database=HOT)
         if os.getenv(SHADOW_ISOLATED_ENV) != '1':
             worker = controller.get('workers', {}).get('dynamic_shadow', {}) if controller.get('fresh_within_120s') else {}
             result['dynamic_shadow'] = shadow_metrics(worker, sha, tree)

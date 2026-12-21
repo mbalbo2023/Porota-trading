@@ -13,11 +13,12 @@ from rc6_iol_market_gateway import scanner_exit_budget
 from tests.test_rc6_iol_migration_offhost import AT, GGAL, open_fixture_iol_gateway, register
 
 
-def test_equity_scanner_uses_current_funded_shadow_priority_and_reverts_on_gateway_429(tmp_path, monkeypatch):
+def test_equity_scanner_uses_current_funded_paper_priority_and_reverts_on_gateway_429(tmp_path, monkeypatch):
     import bf_production_paper_observer as scanner
     from cg_paper_workspace import artifact_root
     from rc6_iol_market_gateway import exit_scope_digest, exit_wire_demand
     from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+    from rc6_paper_selection_contract import (FILE, root, ledger_source_identity, operational_report, envelope)
 
     keys = [(f"TEST{i:02}", *GGAL[1:]) for i in range(12)]
     requests = [(key[0], key[1], key[4]) for key in keys]
@@ -46,7 +47,7 @@ def test_equity_scanner_uses_current_funded_shadow_priority_and_reverts_on_gatew
         db.execute("CREATE TABLE IF NOT EXISTS universe_cycle_metrics(id INTEGER PRIMARY KEY, started_at, finished_at, cursor_after, detail)")
 
     baseline, *_, base_plan = _cycle_plan(store, iol=True, iol_metrics=owner)
-    assert base_plan["iol_shadow_selection"]["status"] == "BASELINE"
+    assert base_plan["iol_paper_selection"]["status"] == "BASELINE"
     protected = {tuple(request) for request in base_plan["opening_identities"] + base_plan["cold"]}
     request = next(item for item in reversed(baseline[2:]) if item in base_plan["opening_identities"])
     target = keys[requests.index(request)]
@@ -60,24 +61,38 @@ def test_equity_scanner_uses_current_funded_shadow_priority_and_reverts_on_gatew
             receipt = cycle_evidence({**owner, "wire_attempts": 12 * (step + 1)}, pairs, budget, complete=True)
             cycles.append({**receipt, "started_at": clock, "finished_at": clock})
             db.execute("INSERT INTO universe_cycle_metrics(started_at,finished_at,cursor_after,detail) VALUES(?,?,?,?)",
-                       (clock, clock, 0, json.dumps({"iol_capacity_cycle": receipt})))
+                       (clock, clock, 0, json.dumps({"iol_capacity_cycle": receipt, "paper_family_scan": {
+                           "source_sha": release, "source_tree": tree}})))
     published_at = AT - timedelta(seconds=10)
     capacity = safe_iol_capacity(cycles[:3], as_of=published_at)
     assert capacity["safe_limit"] == 3
     hot = {"identity": target, "state": "HOT", "signal_result": "SAMPLES_READY",
+           "entry_authority": False, "exit_priority": False,
            "strategy_source_at": published_at.isoformat(), "book_at": published_at.isoformat(),
            "pipeline": {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}}
+    engine = {"phase": "OPEN", "preopen_digest": "e" * 64, "capacity": capacity,
+              "telemetry": [hot], "selected": [target], "opened_priority": []}
     report = {"as_of": published_at.isoformat(), "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW",
+              "session": published_at.date().isoformat(), "production_limits_modified": False,
+              "source_identity": ledger_source_identity(store.path), "runtime_configuration": "f"*64,
               "source_database_effect": "READ_ONLY", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
-              "provider_requests": 0, "factual_execution": "NOT_CALLED", "engines": {"EQUITY_SPOT": {
-                  "phase": "OPEN", "preopen_digest": "e" * 64, "capacity": capacity,
-                  "telemetry": [hot], "selected": [target]}}}
+              "provider_requests": 0, "factual_execution": "NOT_CALLED",
+              "engines": {"EQUITY_SPOT": engine, "SCALPING": engine}}
     with EvidenceFiles(artifact_root(store.path) / "dynamic-shadow") as files:
         files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report, "sha256": digest(report),
                                          "source_sha": release, "source_tree": tree})
 
+    # A valid legacy SHADOW publication cannot fund an operational PAPER turn.
+    ignored, *_, ignored_plan = _cycle_plan(store, iol=True, iol_metrics=owner)
+    assert ignored == baseline
+    assert ignored_plan["iol_paper_selection"]["status"] == "BASELINE"
+    assert ignored_plan["iol_paper_selection"]["reason_codes"] == ["PAPER_SELECTION_NOT_PUBLISHED"]
+    published = operational_report(report)
+    with EvidenceFiles(root(store.path)) as files:
+        files.write(FILE, envelope(published, {"status": "RETENTION_UNAVAILABLE"}, source_sha=release, source_tree=tree))
+
     chosen, *_, plan = _cycle_plan(store, iol=True, iol_metrics=owner)
-    applied = plan["iol_shadow_selection"]
+    applied = plan["iol_paper_selection"]
     assert applied["status"] == "APPLIED" and applied["promoted_slots"] == 1
     assert applied["live_evidence_digest"] != applied["evidence_digest"]
     assert chosen[:2] == (requests[0], request)
@@ -90,15 +105,15 @@ def test_equity_scanner_uses_current_funded_shadow_priority_and_reverts_on_gatew
 
     fallback, *_, held = _cycle_plan(store, iol=True, iol_metrics={**owner, "rate_limited_attempts": 1})
     assert fallback == baseline
-    assert held["iol_shadow_selection"]["status"] == "BASELINE"
-    assert held["iol_shadow_selection"]["reason_codes"] == ["IOL_CAPACITY_RATE_LIMITED"]
+    assert held["iol_paper_selection"]["status"] == "BASELINE"
+    assert held["iol_paper_selection"]["reason_codes"] == ["IOL_CAPACITY_RATE_LIMITED"]
     assert held["opening_identities"] == base_plan["opening_identities"]
     expires_at = AT + timedelta(seconds=88)
     assert capacity["expires_at"] == expires_at.isoformat()
     monkeypatch.setattr(scanner, "now_iso", lambda: expires_at.isoformat())
     expired, *_, expired_plan = _cycle_plan(store, iol=True, iol_metrics=owner)
     assert expired == baseline
-    assert expired_plan["iol_shadow_selection"]["reason_codes"] == ["IOL_CAPACITY_STALE_OR_FUTURE"]
+    assert expired_plan["iol_paper_selection"]["reason_codes"] == ["IOL_CAPACITY_STALE_OR_FUTURE"]
     with store.connect() as db:
         assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
 
@@ -321,12 +336,13 @@ def test_auto_plan_bridges_wire_rate_change_inside_first_cycle_and_before_live_p
     assert shadow["safe_limit"] == 1 and shadow["completed_cycles"] == 3
     assert {key[0] for key in shadow["measured_identities"]} == {"ALUA", "SUPV"}
     live_budget = loaded[-1]["budget"]
-    assert paper_capacity(loaded, owner, live_budget, as_of=at) == shadow
+    expected_paper = {**shadow, "mode": "PRODUCTION_PAPER", "status": "PAPER_OPERATIONAL_CAPACITY"}
+    assert paper_capacity(loaded, owner, live_budget, as_of=at) == expected_paper
     growth = {**owner["wire_budget"], "capacity_per_minute": 560, "rate_changes_total": 6,
               "last_rate_window": {"before_per_minute": 546, "after_per_minute": 560,
                                    "successful_reads": 25, "paced_successful_reads": 14}}
     assert paper_capacity(loaded, {**owner, "wire_budget": growth},
-                          {**live_budget, "calls_per_minute": 560}, as_of=at) == shadow
+                          {**live_budget, "calls_per_minute": 560}, as_of=at) == expected_paper
 
 
 @pytest.mark.parametrize("case, expected", [

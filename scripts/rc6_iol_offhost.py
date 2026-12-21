@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from xml.etree import ElementTree
 
 from scripts.porota_testing_scope import TESTING_ONLY_MARKER
@@ -360,21 +361,194 @@ def run_focus(output):
     return report["status"] == "PASS"
 
 
+FIXTURE_TIMEOUT_SECONDS = 360
+_PROGRESS_SCHEMA = "porota.iol.fixture-progress.v1"
+_PROGRESS_ENV = "POROTA_RC6_FIXTURE_PROGRESS"
+_RUN_STATES = {
+    "COMPLETED", "PYTEST_EXIT_NONZERO", "TIMEOUT", "PROCESS_UNAVAILABLE",
+    "JUNIT_INVALID", "COLLECTION_PROGRESS_UNVERIFIED",
+}
+_progress = None
+
+
+def _fixture_selection():
+    selected = sorted({test for patterns in DOMAINS.values() for test in patterns})
+    return [test for test in selected if "::" not in test or test.split("::", 1)[0] not in selected]
+
+
+def _progress_module(nodeid):
+    return nodeid.split("::", 1)[0]
+
+
+def _save_progress():
+    if _progress is None:
+        return
+    target = Path(os.environ[_PROGRESS_ENV])
+    temporary = target.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps(_progress, sort_keys=True))
+        temporary.replace(target)
+    except OSError:
+        # Diagnostics are not an authority. Missing proof cannot produce PASS.
+        return
+
+
+# These hooks are activated only by the explicit private pytest invocation.
+# Never retain node IDs, params, test output, environment, local paths or args.
+def pytest_collection_finish(session):
+    global _progress
+    if not os.environ.get(_PROGRESS_ENV):
+        return
+    modules = {_progress_module(selector): {"collected": 0, "completed": 0, "seconds": 0.0}
+               for selector in _fixture_selection()}
+    _progress = {"schema": _PROGRESS_SCHEMA, "collected": len(session.items), "completed": 0,
+                 "modules": modules, "last_module": None}
+    for item in session.items:
+        module = _progress_module(item.nodeid)
+        if module in modules:
+            modules[module]["collected"] += 1
+    _save_progress()
+
+
+def pytest_runtest_logreport(report):
+    if _progress is None:
+        return
+    module = _progress_module(report.nodeid)
+    row = _progress["modules"].get(module)
+    if row is None:
+        return
+    changed = _progress["last_module"] != module
+    _progress["last_module"] = module
+    if math.isfinite(report.duration) and report.duration >= 0:
+        row["seconds"] = round(row["seconds"] + report.duration, 3)
+    if report.when == "teardown":
+        row["completed"] += 1
+        _progress["completed"] += 1
+    # Bounded private receipts, including the first pending module and each
+    # transition, every 16 completed cases, and at normal session close.
+    if changed or (report.when == "teardown" and _progress["completed"] % 16 == 0):
+        _save_progress()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    _save_progress()
+
+
+def _valid_fixture_progress(result):
+    expected = {_progress_module(selector) for selector in _fixture_selection()}
+    try:
+        if (not isinstance(result, dict)
+                or set(result) != {"schema", "collected", "completed", "modules", "last_module"}
+                or result["schema"] != _PROGRESS_SCHEMA
+                or not isinstance(result["modules"], dict) or set(result["modules"]) != expected
+                or result["last_module"] not in (None, *expected)
+                or any(type(result[k]) is not int or not 0 <= result[k] <= 100000
+                       for k in ("collected", "completed"))):
+            return False
+        for row in result["modules"].values():
+            if (not isinstance(row, dict) or set(row) != {"collected", "completed", "seconds"}
+                    or any(type(row[k]) is not int or not 0 <= row[k] <= 100000
+                           for k in ("collected", "completed"))
+                    or row["completed"] > row["collected"]
+                    or type(row["seconds"]) not in (int, float)
+                    or not math.isfinite(row["seconds"]) or not 0 <= row["seconds"] <= 100000):
+                return False
+        return all(result[key] == sum(row[key] for row in result["modules"].values())
+                   for key in ("collected", "completed"))
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
+
+
+def _read_fixture_progress(path):
+    try:
+        if path.stat().st_size <= 65536:
+            result = json.loads(path.read_text())
+            return result if _valid_fixture_progress(result) else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    return None
+
+
+def _complete_fixture_progress(progress, count):
+    return (_valid_fixture_progress(progress) and type(count) is int and count > 0
+            and progress["collected"] == progress["completed"] == count
+            and all(row["collected"] > 0 for row in progress["modules"].values())
+            and progress["last_module"] is not None)
+
+
+def fixture_execution_valid(execution, report):
+    """Verify bounded receipt grammar again outside the disposable container."""
+    try:
+        if (not isinstance(execution, dict)
+                or set(execution) != {"state", "timeout_seconds", "elapsed_seconds", "pytest_exit_code", "progress"}
+                or not isinstance(execution["state"], str) or execution["state"] not in _RUN_STATES
+                or type(execution["timeout_seconds"]) is not int
+                or execution["timeout_seconds"] != FIXTURE_TIMEOUT_SECONDS
+                or type(execution["elapsed_seconds"]) not in (int, float)
+                or not math.isfinite(execution["elapsed_seconds"])
+                or not 0 <= execution["elapsed_seconds"] <= FIXTURE_TIMEOUT_SECONDS + 25):
+            return False
+        state, code, progress = execution["state"], execution["pytest_exit_code"], execution["progress"]
+        if state in {"TIMEOUT", "PROCESS_UNAVAILABLE"}:
+            if code is not None:
+                return False
+        elif state == "PYTEST_EXIT_NONZERO":
+            if type(code) is not int or code == 0 or not -255 <= code <= 255:
+                return False
+        elif type(code) is not int or code != 0:
+            return False
+        if progress is not None and not _valid_fixture_progress(progress):
+            return False
+        complete = _complete_fixture_progress(progress, report.get("count"))
+        if state == "COMPLETED" and not complete:
+            return False
+        if report.get("status") == "PASS":
+            return state == "COMPLETED" and complete
+        return report.get("status") == "FAIL"
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
+
+
 def run_fixture_suite():
-    """Run the established fixture suite and retain only its typed summary."""
+    """Exercise exactly the established selection; publish typed bounded evidence."""
     with tempfile.TemporaryDirectory(prefix="rc6-iol-validation-") as temporary:
         directory = Path(temporary)
-        junit = directory / "focused.xml"
-        selected = sorted({test for patterns in DOMAINS.values() for test in patterns})
-        # A module already selected by another domain owns its test cases once.
-        selected = [test for test in selected if "::" not in test or test.split("::", 1)[0] not in selected]
-        result = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                                 "-o", "xfail_strict=true", "--basetemp", str(directory / "cases"),
-                                 "--junitxml", str(junit), *selected], cwd=ROOT, check=False,
-                                timeout=360, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"))
-        return summarize_focus(junit, result.returncode,
-                               gateway_ipc=os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1")
+        junit, progress_file = directory / "focused.xml", directory / "progress.json"
+        selected = _fixture_selection()
+        command = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                   "-p", "scripts.rc6_iol_offhost", "-o", "xfail_strict=true",
+                   "--basetemp", str(directory / "cases"), "--junitxml", str(junit), *selected]
+        start = time.monotonic()
+        code, state = None, "PROCESS_UNAVAILABLE"
+        try:
+            result = subprocess.run(command, cwd=ROOT, check=False, timeout=FIXTURE_TIMEOUT_SECONDS,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                                             **{_PROGRESS_ENV: str(progress_file)}))
+            code = result.returncode
+            state = "COMPLETED" if code == 0 else "PYTEST_EXIT_NONZERO"
+        except subprocess.TimeoutExpired:
+            state = "TIMEOUT"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        elapsed = round(time.monotonic() - start, 3)
+        progress = _read_fixture_progress(progress_file)
+        try:
+            report = summarize_focus(junit, 0 if state == "COMPLETED" else 1,
+                                     gateway_ipc=os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1")
+        except (OSError, ValueError, ElementTree.ParseError):
+            if state == "COMPLETED":
+                state = "JUNIT_INVALID"
+            report = summarize_focus(directory / "absent.xml", 1, gateway_ipc=False)
+        if state == "COMPLETED" and not _complete_fixture_progress(progress, report["count"]):
+            state = "COLLECTION_PROGRESS_UNVERIFIED"
+        if state != "COMPLETED":
+            report.update(status="FAIL", native_gateway_transport="IN_PROCESS",
+                          iol_gateway_transport="IN_PROCESS")
+        report["fixture_execution"] = {"state": state, "timeout_seconds": FIXTURE_TIMEOUT_SECONDS,
+                                       "elapsed_seconds": elapsed, "pytest_exit_code": code,
+                                       "progress": progress}
+        return report
 
 
 def _read(directory, name):

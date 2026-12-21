@@ -92,7 +92,8 @@ def badge(value, *, reason=None):
     key = text.upper()
     labels = {"CATALOG_ELIGIBLE": "Apta en catálogo", "CATALOG_BLOCKED": "Sin aptitud de catálogo",
               "CATALOG_PENDING": "Evaluación pendiente", "CATALOG_AMBIGUOUS": "Identidad ambigua",
-              "SHADOW_RECOMMENDATION": "Medición SHADOW", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
+              "SHADOW_RECOMMENDATION": "Medición SHADOW", "PAPER_OPERATIONAL_CAPACITY": "Capacidad de observación PAPER",
+              "PAPER_OPERATIONAL_SELECTION": "Selección operativa PAPER", "BUY_CANDIDATE": "Señal BUY · sin resultado final",
               "OBSERVATION_ONLY": "Observación de señal", "OBSERVATION_PAIR_UNVERIFIED": "Observación sin par confirmado",
               "ECONOMICS_UNAVAILABLE": "Cálculo no disponible",
               "FI_LIQUIDITY_EXPERIMENT_ONLY": "Prueba de liquidez PAPER",
@@ -126,7 +127,19 @@ def fields(spec):
 
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
-PAGE_REASONS = {"PAPER_POSITION_SOURCE_UNVERIFIED": "El ledger no acredita el origen PRODUCTION_PAPER de sus posiciones.",
+PAGE_REASONS = {
+                "PAPER_SELECTION_NOT_PUBLISHED": "El selector operativo PAPER todavía no publicó un recibo.",
+                "PAPER_SELECTION_RELEASE_MISMATCH": "El recibo PAPER corresponde a otro SHA o árbol.",
+                "PAPER_SELECTION_DATASET_MISMATCH": "El recibo PAPER corresponde a otra base de datos.",
+                "PAPER_SELECTION_DATASET_UNVERIFIED": "No se acredita la identidad de la base PAPER consultada.",
+                "PAPER_SELECTION_ATTEMPT_FAILED": "Falló el intento actual del selector PAPER.",
+                "PAPER_SELECTION_STALE": "El recibo PAPER venció; no se lo usa como selección vigente.",
+                "PAPER_SELECTION_PHASE_NOT_OPEN": "La rueda PAPER no está abierta para prioridad operativa.",
+                "PAPER_SELECTION_NOT_APPLICABLE": "No aplica este selector PAPER al proveedor.",
+                "PAPER_SELECTION_PLAN_UNAVAILABLE": "El recibo PAPER no acredita un plan operativo.",
+                "PAPER_SELECTION_SAFETY_UNVERIFIED": "El recibo no acredita las restricciones PAPER/0 y sólo observación.",
+                "PAPER_SELECTION_UNVERIFIED": "No se acredita el recibo del selector operativo PAPER.",
+                "PAPER_POSITION_SOURCE_UNVERIFIED": "El ledger no acredita el origen PRODUCTION_PAPER de sus posiciones.",
                 "SHADOW_CUT_NOT_FRESH": "El corte SHADOW está vencido. Revisá el worker y su hora de publicación.",
                 "LIVE_SELECTION_NOT_PUBLISHED": "El selector de rueda aún no publicó una selección.",
                 "LIVE_SELECTION_RELEASE_MISMATCH": "El SHA o el árbol de la selección difiere del release instalado.",

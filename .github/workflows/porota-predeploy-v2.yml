@@ -43,7 +43,7 @@ jobs:
       - name: Select the release Python version
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12.16'
 
       - name: Classify the exact base and candidate trees
         id: impact
@@ -221,6 +221,19 @@ jobs:
             cat "$STAGE/isolated-replay.json"
             jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED" and .native_fund_paper.status == "PASS" and .native_fund_paper.collected >= 14 and .native_fund_paper.executed == .native_fund_paper.collected and .native_fund_paper.skipped == 0' "$STAGE/isolated-replay.json" >/dev/null
           fi
+          # Fixed synthetic CPU/RSS and semantic parity guard from the qualified
+          # Python 3.12 V3 receipts, against this exact combined release image.
+          pyparity="$(docker create "${common[@]}" --read-only --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+            -e PYTHONHASHSEED=0 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e TZ=UTC \
+            -e POROTA_MODE=PRODUCTION_PAPER -e POROTA_EXECUTION_MODE=SIMULATION \
+            --entrypoint python "$IMAGE_ID" -B -m scripts.porota_py312_runtime_benchmark)"
+          OWNED_CIDS+=("$pyparity")
+          owned "$pyparity"
+          echo "PYTHON_PARITY_RECEIPT=$STAGE/python-runtime-parity.json" >> "$GITHUB_ENV"
+          timeout 90 docker start -a "$pyparity" > "$STAGE/python-runtime-parity.json"
+          cat "$STAGE/python-runtime-parity.json"
+          test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$pyparity")" = '0|false'
+          jq -e '.status == "PASS" and .python == "3.12.16"' "$STAGE/python-runtime-parity.json" >/dev/null
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
           code="$(docker create "${common[@]}" \
@@ -287,13 +300,23 @@ jobs:
             rc6_fund_treasury.py rc6_spot_horizon.py \
             rc6_shadow_runtime rc6_performance rc6_paper_retrospective.py rc6_scalping_retrospective.py \
             rc6_paper_family_lifecycle.py rc6_dynamic_universe rc6_validation_projection.py \
-            rc6_iol_daily_eod.py rc6_iol_eod_catalog.py rc6_iol_family_reference.py; then
+            rc6_iol_daily_eod.py rc6_iol_eod_catalog.py rc6_iol_family_reference.py \
+            Dockerfile requirements.txt requirements.lock.txt requirements.lock.cp312-linux-amd64.json; then
             exit 0
           fi
           echo 'ran=true' >> "$GITHUB_OUTPUT"
           command -v google-chrome >/dev/null
           python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
           python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+
+      - name: Preserve exact-image Python runtime parity receipt
+        if: always() && env.PYTHON_PARITY_RECEIPT != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: porota-python-runtime-parity-${{ env.CANDIDATE_SHA }}
+          path: ${{ env.PYTHON_PARITY_RECEIPT }}
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Preserve the dashboard coverage receipt
         if: always() && steps.trader_browser.outputs.ran == 'true'

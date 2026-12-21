@@ -17,7 +17,9 @@ STATES = {"CLOSED": "Simulación cerrada", "OPEN": "Simulación abierta",
 PHASES = {"OPEN": "abierta", "PREOPEN": "en preapertura", "CLOSED": "cerrada"}
 CUTS = {"FAMILY_MODEL_CUT": "Publicación de los motores de familia",
         "FAMILY_MODEL_ARCHIVE": "Recibo archivado de los motores de familia",
-        "LIVE_SELECTION": "Selección de rueda", "COMMITTED": "Publicación integral del worker",
+        "PAPER_FAMILY_MODEL_CUT": "Modelo de familia publicado por el selector PAPER (simulación sin autoridad de entrada)",
+        "PAPER_FAMILY_MODEL_ARCHIVE": "Recibo archivado del modelo de familia del selector PAPER (simulación)",
+        "COMMITTED": "Publicación integral del worker SHADOW",
         "HISTORICAL": "Última publicación integral archivada"}
 BASIS = {"IOL_NAV_HOLD_MONTHS": "Tenencia mensual por VCP IOL · capital independiente y costos supuestos",
          "HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
@@ -164,13 +166,19 @@ def _receipt(p, phase):
     from rc6_shadow_runtime.timing import SOURCE_MAX_AGE_SECONDS
 
     candidates = []
+    # PAPER hosts these independent model receipts now; the payload itself is
+    # still a SHADOW simulation, not ledger exposure or operational selection.
+    separate_paper = read_cut(p.paper_selection_root, as_of=p.now)
+    if separate_paper["state"] == "FAMILY_MODEL_CUT":
+        seconds = age(separate_paper["report"]["as_of"], p.now)
+        fresh = (phase == "OPEN" and p.paper_selection.get("state") == "PAPER_OPERATIONAL_SELECTION"
+                 and seconds is not None and seconds <= SOURCE_MAX_AGE_SECONDS)
+        candidates.append((separate_paper, "PAPER_FAMILY_MODEL_CUT" if fresh else "PAPER_FAMILY_MODEL_ARCHIVE"))
     separate = read_cut(p.shadow_root, as_of=p.now)
     if separate["state"] == "FAMILY_MODEL_CUT":
         seconds = age(separate["report"]["as_of"], p.now)
         scope = "FAMILY_MODEL_CUT" if seconds is not None and seconds <= SOURCE_MAX_AGE_SECONDS else "FAMILY_MODEL_ARCHIVE"
         candidates.append((separate, scope))
-    if phase == "OPEN" and p.live_selection["state"] == "LIVE_SELECTION":
-        candidates.append((p.live_selection, "LIVE_SELECTION"))
     if p.shadow.get("report"):
         candidates.append((p.shadow, "COMMITTED" if p.shadow_fresh else "HISTORICAL"))
     else:
@@ -371,7 +379,8 @@ def render_execution(p, path):
     if not payload:
         return header
     from rc6_shadow_runtime.family_execution import additional_rows
-    indexed = additional_rows(p.shadow_root, payload)
+    root = p.paper_selection_root if scope.startswith("PAPER_FAMILY_MODEL_") else p.shadow_root
+    indexed = additional_rows(root, payload)
     retained = [r for r in payload["rows"] + indexed if not family or r["family"] == family]
     rows = [r for r in retained if (not state or r["state"] == state)
             and query.strip().casefold() in str(r.get("instrument") or "").casefold()]

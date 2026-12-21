@@ -179,10 +179,10 @@ def _native_evidence(p, key, family):
 def add_variant_evidence(p, page, tab):
     if not page.rows:
         return page
-    selection = p.live_selection
+    selection = p.paper_selection
     report = selection.get("report") or {}
     lanes = defaultdict(dict)
-    if selection.get("state") == "LIVE_SELECTION":
+    if selection.get("state") == "PAPER_OPERATIONAL_SELECTION":
         for name, plan in report.get("engines", {}).items():
             for candidate in plan.get("telemetry") or ():
                 key = candidate.get("identity")
@@ -215,7 +215,7 @@ def add_variant_evidence(p, page, tab):
         else:
             routing = (f"Ruta definida {lane} · {route.get('strategy') or 'sin estrategia acreditada'}. "
                        + ("La publicación de rueda no retuvo esta variante para esa ruta."
-                          if selection.get("state") == "LIVE_SELECTION"
+                          if selection.get("state") == "PAPER_OPERATIONAL_SELECTION"
                           else "Falta una publicación vigente de selección en rueda."))
         if route["family"] == "FCI":
             market = "La cuotaparte, su fecha de valuación y su recepción figuran en el recibo FCI PAPER de Tesorería."

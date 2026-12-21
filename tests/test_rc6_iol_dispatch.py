@@ -80,7 +80,7 @@ def test_three_completed_cycles_must_match_the_release_generation_and_exact_cons
 
 
 def test_dispatch_counts_actual_reads_not_selected_on_window_and_401():
-    plan = {"iol_shadow_priorities": [A, B], "iol_shadow_selection": {"promoted_slots": 2},
+    plan = {"iol_paper_priorities": [A, B], "iol_paper_selection": {"promoted_slots": 2},
             "read_scopes": [{"identity": key, "request": req, "priority": "WARM"} for req, key in EXACT.items()]}
     trace_plan(plan, {}, {k: "WARM" for k in KEYS}, EXACT, (A, B, C), {}, generation=GEN, at=AT)
     assert [row["identity"] for row in plan["iol_ws_not_selected"]] == [KEYS[3]]
@@ -91,7 +91,7 @@ def test_dispatch_counts_actual_reads_not_selected_on_window_and_401():
     rows = d.finish(AT)
     assert [r["ordinal"] for r in rows] == [1, 2, 3]
     assert rows[2]["stage"] == "NOT_DISPATCHED" and rows[2]["reason"] == "IOL_HTTP_401"
-    assert plan["iol_shadow_selection"] == dict(promoted_slots=2, promoted_started=1, promoted_fresh=0,
+    assert plan["iol_paper_selection"] == dict(promoted_slots=2, promoted_started=1, promoted_fresh=0,
                                                promoted_by_reason={DEFERRED: 1, "IOL_HTTP_401": 1})
 
 
@@ -193,15 +193,15 @@ def test_only_started_exact_non_exit_identity_errors_create_rechecks():
 
 
 def test_equity_rejections_reconcile_with_verified_candidates(monkeypatch):
-    engine = {"telemetry": [{"identity": key, "state": "WARM",
+    engine = {"telemetry": [{"identity": key, "state": "WARM", "entry_authority": False, "exit_priority": False,
               "pipeline": {"TRADEABLE": True, "STRATEGY_ELIGIBLE": True}} for key in KEYS], "selected": KEYS}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *args: engine)
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *args: engine)
     plan = {"iol_rest_budget": {"scanner_batch_limit": 2}, "opening_identities": [A], "cold": [], "read_scopes": []}
-    capacity = {"reason_codes": [], "status": "SHADOW_RECOMMENDATION", "safe_limit": 2,
+    capacity = {"reason_codes": [], "status": iol_capacity.CAPACITY_STATUS, "safe_limit": 2,
                 "measured_identities": KEYS[:3], "evidence_digest": GEN}
     selected, plan = iol_capacity.prioritize_paper_equities((A, C), plan, EXACT, [A], capacity, {}, as_of=AT)
     assert selected == (A, B)
-    assert plan["iol_shadow_selection"]["promoted_slots"] == 1
+    assert plan["iol_paper_selection"]["promoted_slots"] == 1
     assert {r["identity"]: r["reason"] for r in plan["iol_equity_exclusions"]} == {
         KEYS[0]: "IOL_PAPER_RESERVED_TURN", KEYS[2]: "IOL_PAPER_PRIORITY_LIMIT",
         KEYS[3]: "IOL_PAPER_PAIR_NOT_MEASURED"}
@@ -282,13 +282,13 @@ def test_dynamic_hot_turn_requires_unspent_capacity_confirmed_pair_and_broker_co
     request = (symbol, key[1], key[4])
     at = AT.isoformat()
     row = {"identity": key, "state": "HOT", "signal_result": "SAMPLES_READY", "rejection_reason": [],
-           "exit_priority": False, "strategy_source_at": at, "book_at": at,
+           "entry_authority": False, "exit_priority": False, "strategy_source_at": at, "book_at": at,
            "pipeline": dict(CATALOG_READY=True, TRADEABLE=True, STRATEGY_ELIGIBLE=True,
                             SIGNAL_READY=True, OBSERVABLE=True)}
     engine = {"telemetry": [row], "selected": [key]}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *args: engine)
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *args: engine)
     monkeypatch.setattr(observer, "now_iso", lambda: at)
-    capacity = {"reason_codes": [], "status": "SHADOW_RECOMMENDATION", "safe_limit": 2, "expires_at":
+    capacity = {"reason_codes": [], "status": iol_capacity.CAPACITY_STATUS, "safe_limit": 2, "expires_at":
                 (AT + timedelta(seconds=60)).isoformat(), "measured_identities": [key], "evidence_digest": GEN}
     pair = [list(key), at, at, at, GEN]
 

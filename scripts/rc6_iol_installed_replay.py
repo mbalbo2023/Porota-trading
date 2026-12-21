@@ -42,7 +42,7 @@ def workspace_volume(item):
 
 def run_host(manager, source_sha, source_tree, attempt):
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
-    from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES
+    from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES, fixture_execution_valid
 
     with scheduler_lock(manager.identity):
         manager, current, release = verified_host(manager.root, manager.identity)
@@ -72,15 +72,29 @@ def run_host(manager, source_sha, source_tree, attempt):
         try:
             volume = workspace_volume(inspect())
             proc = manager.docker.command_result("container", "start", "--attach", cid, timeout=385)
+            fixture_state = inspect()["State"]
+            require(fixture_state.get("OOMKilled") is False, "REPLAY_FIXTURE_OOM_OR_UNVERIFIED")
+            require(proc.returncode == 0 and fixture_state.get("ExitCode") == 0,
+                    "REPLAY_FIXTURE_PROCESS_EXIT_NONZERO")
+            require(bool(proc.stdout.strip()), "REPLAY_FIXTURE_RECEIPT_EMPTY")
             result = decode(proc.stdout.strip())
-            require(result.get("schema") == "porota.iol.focus.v1" and
-                    result.get("status") in {"PASS", "FAIL"} and proc.returncode == 0 and
-                    inspect()["State"].get("OOMKilled") is False, "REPLAY_FIXTURE_RECEIPT_UNVERIFIED")
+            require(isinstance(result, dict) and result.get("schema") == "porota.iol.focus.v1"
+                    and result.get("status") in {"PASS", "FAIL"}, "REPLAY_FIXTURE_RECEIPT_UNVERIFIED")
+            execution = result.get("fixture_execution")
+            require(fixture_execution_valid(execution, result), "REPLAY_FIXTURE_EXECUTION_UNVERIFIED")
             native = result.get("native_fund_paper")
-            require(isinstance(native, dict) and all(type(native.get(key)) is int for key in ("collected", "executed", "skipped", "failed"))
-                    and native["collected"] >= FCI_NATIVE_MIN_CASES and native.get("executed") == native["collected"]
-                    and native.get("skipped") == 0 and native["failed"] >= 0
-                    and native.get("status") in {"PASS", "FAIL"}, "REPLAY_NATIVE_FUND_NOT_EXERCISED")
+            if result["status"] == "PASS":
+                require(execution["state"] == "COMPLETED" and execution.get("pytest_exit_code") == 0,
+                        "REPLAY_FIXTURE_EXECUTION_INCOMPLETE")
+                require(isinstance(native, dict)
+                        and all(type(native.get(key)) is int for key in ("collected", "executed", "skipped", "failed"))
+                        and native["collected"] >= FCI_NATIVE_MIN_CASES and native["executed"] == native["collected"]
+                        and native["skipped"] == 0 and native["failed"] == 0 and native["status"] == "PASS",
+                        "REPLAY_NATIVE_FUND_NOT_EXERCISED")
+            # A typed FAIL (including timeout) is evidence of an incomplete or
+            # unsuccessful replay, *not* a completed native proof. Preserve
+            # its causal stage without promoting it to PASS or hiding it.
+
         finally:
             stopped = inspect()
             if stopped["State"].get("Running") is True:
@@ -92,7 +106,8 @@ def run_host(manager, source_sha, source_tree, attempt):
                 manager.docker.call("container", "rm", "--volumes", cid)
                 remaining = manager.docker.call("volume", "ls", "--quiet", "--filter", "name=" + volume)
                 require(volume not in remaining.splitlines(), "REPLAY_WORKSPACE_NOT_REMOVED")
-        require(database_snapshot(manager.root / DB_RELATIVE) == before, "REPLAY_DATABASE_IDENTITY_CHANGED")
+            # Failures must not bypass the same post-cleanup custody check.
+            require(database_snapshot(manager.root / DB_RELATIVE) == before, "REPLAY_DATABASE_IDENTITY_CHANGED")
         result.update({"source_sha": source_sha, "source_tree": source_tree, "image_id": image,
                        "attempt": attempt, "dataset": "SYNTHETIC_ISOLATED", "network": "NONE",
                        "operational_mounts": 0, "workspace": "DISPOSABLE_CONTAINER", "real_orders_sent": 0,

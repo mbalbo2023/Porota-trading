@@ -523,7 +523,8 @@ def render(p, destination, tab):
                             note="Las series de mercado se consultan por instrumento y variante. La última sesión de la serie y la hora de ingesta tienen alcances distintos. La autorización de estrategias se consulta en Trading.")
     if tab == "experimentos":
         from .experiments import render_experiments
-        return render_experiments(p)
+        from .deferred import render_deferred_status
+        return render_deferred_status(p) + render_experiments(p)
     if tab == "cierre-diario":
         from .daily import comparison_receipts, current_close, hold_reasons, report_session
         today = p.now.astimezone(TZ).date()

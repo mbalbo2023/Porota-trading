@@ -175,7 +175,7 @@ def scanner_turns(outcomes, plan):
             row["budget_cause"] = "IOL_RECURRING_TURN_DEFERRED"
         elif row.get("scanner_reason") in ("COLD_DISCOVERY_NO_SIGNAL_BUDGET", "OBSERVATION_NO_SIGNAL_BUDGET"):
             if family in EQUITY_FAMILIES:
-                reasons = plan.get("iol_shadow_selection", {}).get("reason_codes") or []
+                reasons = plan.get("iol_paper_selection", {}).get("reason_codes") or []
                 row["budget_cause"] = excluded.get(tuple(row.get("identity") or ())) or (
                     reasons[0] if reasons else "IOL_EQUITY_HOT_TURN_UNVERIFIED")
             else:
