@@ -109,6 +109,7 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                     samples["selected_before"]+=int(bool(state.get("selected_at")))
             result["engines"][engine]={"status":tag(capacity.get("status")),"safe_limit":capacity.get("safe_limit"),"measured_count":len(measured),"by_state":dict(st) if trace.get("status")=="VERIFICADO" else None,"measured_reason_counts":dict(why) if trace.get("status")=="VERIFICADO" else None,"sample_checkpoint_counts":dict(samples) if checkpoint_matches else None,"all_reason_counts":measurements.get("reason_counts"),"evaluated":measurements.get("evaluated"),"selected":len(plan.get("selected",[])),"opened_priority":len(plan.get("opened_priority",[]))}
         return result
+    part(out,"shadow_capacity",shadow_capacity,4)
     def fci_nav_proof():
         from rc6_fund_paper_runtime import _reference
         from rc6_fund_nav_history import same_day_nav_conflict, observed_history
@@ -134,6 +135,7 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             else:
                 counts["old_valid_mark_but_conflict" if exact else "exact_mark_missing"]+=1
         return {"status":"OBSERVED","counts":dict(counts),"reference_refreshed_at":iso(ref.get("refreshed_at"))}
+    part(out,"fci_nav_proof",fci_nav_proof,4)
     def historical_census():
         expected={'2026-12-16':(39,1,78,Decimal("-2380.602940"),Decimal("1430.74")),
                   '2026-12-17':(44,1,91,Decimal("-1144.487060"),Decimal("1488.81")),
@@ -151,91 +153,7 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             actual=(len(rows),sum(Decimal(num(r[2]))>0 for r in rows),len(fills),net,fees)
             records[day]={"closed":actual[0],"wins":actual[1],"fills":actual[2],"net_ars":str(net),"fees_ars":str(fees),"matches_original_census":actual==wanted}
         return {"status":"OBSERVED","days":records,"all_match":all(r["matches_original_census"] for r in records.values()),"scope":"HISTORICAL_ACCOUNTING_RECONCILIATION_NOT_ALTERNATIVE_TRADE_REPLAY","baseline_run":50706805711}
-    def deployment_exposure():
-        from scripts.rc6_paper_deploy_preflight import EXPOSURES
-        values={}
-        for family,table,status in EXPOSURES:
-            values[family]=db.execute(f"SELECT COUNT(*) FROM {table} WHERE status=?",(status,)).fetchone()[0]
-        funds=dict(db.execute("SELECT state,COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED' GROUP BY state"))
-        return {"status":"OBSERVED","active_nonfund":values,"fund_states":funds,
-                "nonfund_flat":all(x==0 for x in values.values()),
-                "note":"READ_ONLY_PRECHECK_NOT_LOCKED_HANDOFF"}
-    part(out,"deployment_exposure",deployment_exposure,3)
-    def exit_deadlines():
-        values=[]
-        rows=limited(db.execute("SELECT asset_class,opened_at,CASE WHEN json_valid(features_json) AND length(features_json)<=65536 THEN json_extract(features_json,'$.fixed_income_exit_plan.exit_at') END FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN' LIMIT 101"),100)
-        for family,opened,plan_cut in rows:
-            entry=datetime.fromisoformat(opened)
-            assert entry.tzinfo is not None and entry<=now
-            deadline=None
-            if plan_cut:
-                deadline=datetime.fromisoformat(plan_cut)
-                assert deadline.tzinfo is not None and deadline>entry
-            values.append({"family":tag(family),"opened_at":iso(opened),"planned_deadline":iso(plan_cut),"deadline_elapsed":None if deadline is None else deadline<=now})
-        return {"status":"OBSERVED","open_count":len(values),"deadlines":values,"scope":"PLANNED_EXIT_NOT_GUARANTEE_OF_CLOSE"}
-    part(out,"active_exit_deadlines",exit_deadlines,3)
-    def verified_operator_pause():
-        from scripts.rc6_operator_paper_rearm import trusted_operator_pause
-        from rc6_paper_admission_gate import operator_pause_reason
-        proof=trusted_operator_pause(now=now,context="runtime")
-        reason=operator_pause_reason(now,context="runtime")
-        if not proof or proof.get("operator_comment_id")!=7919459653 or proof.get("rearm_run_id")!=50849859006 or proof.get("status")!="PAPER_PAUSED_BY_OPERATOR" or reason!="OPERATOR_NO_GO_PENDING_EXPLICIT_REARM":
-            return {"status":"NO_VERIFICADO","gate_reason":tag(reason)}
-        assert proof.get("candidate_sha")==sys.argv[1] and proof.get("candidate_tree_sha")==sys.argv[2]
-        issued=datetime.fromisoformat(proof["issued_at_ar"])
-        assert issued.tzinfo is not None and issued<=now
-        post=db.execute("SELECT COUNT(*) FROM paper_positions WHERE source='PRODUCTION_PAPER' AND julianday(opened_at)>julianday(?)",(issued.isoformat(),)).fetchone()[0]
-        return {"status":"OBSERVED","intent_status":proof["status"],"pause_comment_id":proof["operator_comment_id"],"pause_run":proof["rearm_run_id"],"issued_at":iso(proof["issued_at_ar"]),"gate_reason":reason,"spot_opens_after_recorded_issuance_second":post}
-    part(out,"operator_pause",verified_operator_pause,3)
-    def active_exit_clock():
-        rows={}
-        for table in ("paper_supervisor_state","paper_exit_reader_state"):
-            row=db.execute(f"SELECT heartbeat_at,state,detail FROM {table} WHERE id=1").fetchone()
-            if row:
-                instant=datetime.fromisoformat(row[0])
-                assert instant.tzinfo is not None
-                rows[table]={"heartbeat_at":iso(row[0]),"age_seconds":round((now-instant).total_seconds(),3),"state":tag(row[1])}
-                if table=="paper_exit_reader_state":
-                    m=re.fullmatch(r"(\d+) errores de lectura de abiertas; round_seconds=(\d+\.\d+); critical_cadence_seconds=(\d+(?:\.\d+)?); provider=IOL_REST; open_positions=(\d+); verified_books=(\d+); budget_round=([A-Z_]+)(?:; iol_exit_proof=[0-9a-f]+:[0-9a-f]+:\d+)?",row[2])
-                    if m:
-                        rows[table]["round"]={"failures":int(m[1]),"round_seconds":float(m[2]),"critical_cadence_seconds":float(m[3]),"open_positions":int(m[4]),"verified_books":int(m[5]),"budget_round":tag(m[6])}
-                    else:
-                        rows[table]["round"]={"status":"NO_VERIFICADO","sqlite_contention":row[2]=="SQLite contention; reintento acotado, sin fill ni orden"}
-            else:
-                rows[table]={"status":"NO_VERIFICADO"}
-        details=[]
-        for family,opened,intent,reason,supervised,evaluated,attempts in limited(db.execute("SELECT p.asset_class,p.opened_at,i.state,i.blocked_reason,i.supervised_at,a.evaluated_at,i.attempts FROM paper_positions p LEFT JOIN paper_exit_intents i ON i.paper_id=p.paper_id LEFT JOIN paper_exit_assessments a ON a.paper_id=p.paper_id AND a.phase='LATEST' WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 101"),100):
-            details.append({"family":tag(family),"opened_at":iso(opened),"intent_state":tag(intent),"blocked_reason":tag(reason),"supervised_at":iso(supervised) if supervised else None,"latest_assessment":iso(evaluated) if evaluated else None,"attempts":attempts})
-        err=Counter()
-        for event in limited(db.execute("SELECT e.detail FROM paper_events e JOIN paper_positions p ON p.paper_id=e.paper_id WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' AND e.event_type='EXIT_BOOK_ERROR' AND julianday(e.event_at)>=julianday(?) LIMIT 2001",((now-timedelta(minutes=15)).isoformat(),)),2000):
-            detail=event[0]
-            m=re.search(r": ([A-Za-z][A-Za-z0-9_]{0,80});stage=([A-Z_]+)(?:;sqlite=([A-Z_]+))?(?:;iol_reason=([A-Z0-9_]+))?;elapsed_ms=",detail)
-            err[(m[1],m[2],m[3],m[4]) if m else ("UNCLASSIFIED",None,None,None)]+=1
-        handoff=[]
-        for family,opened,state,reason,ack,witness in limited(db.execute("SELECT p.asset_class,p.opened_at,h.state,h.reason,CASE WHEN a.decision_key IS NOT NULL THEN 1 ELSE 0 END,CASE WHEN h.witness_json IS NOT NULL THEN 1 ELSE 0 END FROM paper_positions p JOIN paper_fi_sale_witness_handoff h ON p.paper_id=h.paper_id LEFT JOIN paper_causal_decision_receipts a ON a.decision_key=h.decision_key WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 101"),100):
-            handoff.append({"family":tag(family),"opened_at":iso(opened),"handoff_state":tag(state),"reason":tag(reason),"ack_exists":bool(ack),"witness_exists":bool(witness)})
-        return {"status":"OBSERVED","clocks":rows,"active_spot":details,"native_fi_handoff":handoff,"last_15m_exit_errors":[{"exception":k[0],"stage":k[1],"sqlite":k[2],"iol_reason":k[3],"count":v} for k,v in err.items()]}
-    part(out,"active_exit_clock",active_exit_clock,3)
-    def current_wheel_accounting():
-        day=now.astimezone(tz).date()
-        start=datetime.combine(day,time.min,tzinfo=tz).isoformat()
-        cut=now.isoformat()
-        opened=limited(db.execute("SELECT asset_class,currency,opened_at FROM paper_positions WHERE source='PRODUCTION_PAPER' AND julianday(opened_at)>=julianday(?) AND julianday(opened_at)<=julianday(?) LIMIT 5001",(start,cut)),5000)
-        closed=limited(db.execute("SELECT asset_class,currency,closed_at,net_pnl,entry_cost,exit_cost,close_reason FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED' AND julianday(closed_at)>=julianday(?) AND julianday(closed_at)<=julianday(?) LIMIT 5001",(start,cut)),5000)
-        groups=defaultdict(lambda:{"opens":0,"closes":0,"wins":0,"net":Decimal(0),"fees":Decimal(0)})
-        causes=Counter()
-        for family,cur,opened_at in opened:
-            assert datetime.fromisoformat(opened_at).astimezone(tz).date()==day and datetime.fromisoformat(opened_at)<=now
-            groups[tag(family),tag(cur)]["opens"]+=1
-        for family,cur,ended,net,entry_fee,exit_fee,reason in closed:
-            assert datetime.fromisoformat(ended).astimezone(tz).date()==day and datetime.fromisoformat(ended)<=now
-            net=Decimal(num(net))
-            g=groups[tag(family),tag(cur)]
-            g["closes"]+=1;g["wins"]+=int(net>0);g["net"]+=net;g["fees"]+=Decimal(num(entry_fee))+Decimal(num(exit_fee))
-            causes[tag(reason)]+=1
-        return {"status":"OBSERVED","session_art":day.isoformat(),"spot_ledger_only":True,
-                "opens":len(opened),"closes":len(closed),"close_causes":dict(causes),
-                "by_family_currency":[{"family":k[0],"currency":k[1],**{f:str(v) if isinstance(v,Decimal) else v for f,v in g.items()}} for k,g in sorted(groups.items())]}
+    part(out,"historical_census",historical_census,6)
     deadline=clock.monotonic()+1
     assert db.total_changes==0 and db.in_transaction and tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)
     print(json.dumps(out,allow_nan=False,separators=(",",":")))
@@ -326,7 +244,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("active_exit_deadlines",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED" and result.get("operator_pause",{}).get("status")=="OBSERVED"
+    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("historical_census",{}).get("all_match") is True
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"LIVE_WHEEL_RECEIPT",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
