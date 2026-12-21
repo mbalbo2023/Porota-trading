@@ -1,0 +1,207 @@
+"""Parametrized successor of vista_20261216.py (READ_ONLY, actual text).
+
+Consumes the exact installed Deploy V2 runtime receipt; preserves only
+sanitized counts and comparison verdicts. No screenshot, DOM, raw SQL values,
+auth token, account information or page text is published. The independent
+SQL cut brackets navigation; if relevant data changed, do not claim parity.
+"""
+from datetime import datetime, timezone
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import time
+import traceback
+
+from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations)
+from semantic_sql import sql_cut
+from semantic_scope import classify
+
+STATUSES=frozenset("""PASS HOLD FAIL BLOCKED OK OPEN CLOSED CURRENT RUNNING READY DEGRADED SKIPPED
+STALE AVAILABLE UNAVAILABLE ERROR VERIFIED VERIFIED_CURRENT VERIFIED_HISTORICAL BLOCKED_BY_POLICY
+OPENED_SIMULATED OBSERVATION_ONLY PENDING PENDING_QUANTITY NOT_EVALUATED NO_VERIFICADO
+SUBSCRIBE_REQUESTED SUBSCRIBED REDEEM_REQUESTED REDEEMED SETTLED UNVERIFIED INCOMPLETE
+ECONOMICS_UNAVAILABLE FI_LIQUIDITY_EXPERIMENT_ONLY NO_VERIFICADO_OOS NO_VERIFICADO_AWAITING_RECONCILIATION
+MISSING NO_EVIDENCE EXPIRED PARTIAL FRESH HEALTHY OBSERVED PUBLISHED NO_DATA EMPTY APPROVED""".split())
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+def experiment_reconciliation(scope):
+    """Independent text/count reconciliation, adapted from #328."""
+    block=scope["summary"]
+    match=re.search(r"Acumulado del laboratorio · (\d{1,12}) decisiones observadas · (\d{1,12}) casos registrados\.",block)
+    totals=re.search(r"Grupos con resultados medidos en el corte · (\d{1,10})\.",block)
+    if not match or not totals or scope["retained"] is None:
+        return {"state":"NO_VERIFICADO","consistent":"no concilia" not in block.lower(),"reason":"EXPERIMENT_MEASURED_SCOPE_NOT_PRESENT"}
+    seen,registered=map(int,match.groups())
+    retained=int(scope["retained"])
+    if not (retained<=registered<=seen and "no concilia" not in block.lower()):
+        raise ValueError("EXPERIMENT_COUNT_CONTRADICTION")
+    if not re.search(rf"Última muestra conservada · {retained} casos\b",block):
+        raise ValueError("EXPERIMENT_RETAINED_TEXT_CONTRADICTION")
+    cases=cards=0
+    for entry in scope["cards"]:
+        n=int(entry["size"])
+        m=re.fullmatch(r"(\d+) casos · (\d+) de (\d+) evaluaciones con puntaje",entry["heading"])
+        if not(m and int(m[1])==n and n>0 and int(m[2])<=int(m[3])):
+            raise ValueError("EXPERIMENT_CARD_CONTRADICTION")
+        horizons=set()
+        for row in entry["items"]:
+            detail=re.fullmatch(r"(\d+) (min|s) · (\d+) con medición · (\d+) sin horizonte cumplido o libro válido(?: · (\d+) sin otra evidencia necesaria)?",row)
+            if not detail:
+                raise ValueError("EXPERIMENT_HORIZON_CONTRADICTION")
+            duration=int(detail[1])*(60 if detail[2]=="min" else 1)
+            counts=[int(v or 0) for v in detail.groups()[2:]]
+            if duration<=0 or duration in horizons or sum(counts)!=n:
+                raise ValueError("EXPERIMENT_HORIZON_CONTRADICTION")
+            horizons.add(duration)
+        cases+=n
+        cards+=1
+    if cases!=retained:
+        raise ValueError("EXPERIMENT_CASE_TOTAL_CONTRADICTION")
+    return {"state":"RECONCILED","consistent":True,"cases":cases,"cards":cards,"measured_groups":int(totals[1])}
+
+def metadata(item):
+    progress={}
+    statuses={}
+    for block in [item["surface"]]+[d["content"] for d in item["dialogs"]]+item["disclosures"]:
+        for _,state,_ in block["explained"]:
+            if state:
+                category=state if state in STATUSES else "OTHER"
+                statuses[category]=statuses.get(category,0)+1
+        for milestone,state,visible in block["progress"]:
+            if re.fullmatch(r"M(?:[0-9]|10|11)",milestone):
+                count=re.search(r"\b(\d{1,3}/\d{1,3}) criterios",visible)
+                progress[milestone]=[state if state in STATUSES else "OTHER",count[1] if count else None]
+    return {"milestones":progress,"visible_status_counts":statuses}
+
+def routes_for(mode,release,ui):
+    if mode=="menus":
+        routes=[(p,v,True) for p,v in release.CANONICAL_PATHS.items()]
+        routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
+        routes.extend((p,v,False) for p,v in ui.RELATED.items()
+            if p.startswith("/analitica/contrafactuales?channel=") and p not in release.SECONDARY_ROUTES and "&" not in p)
+        return routes
+    # Dedicated family/source workstream, distinct from menu coverage.
+    from rc6_trader_dashboard.family_execution import FAMILIES,execution_url
+    from rc6_trader_dashboard.family_sources import FAMILIES as sources
+    return [(execution_url("/trading",f),"trading/resumen",False) for f in FAMILIES] + [
+        ("/trading?family_view=fuentes&family="+f,"trading/resumen",False) for f in sources]
+
+def inspect(page,base,deadline,output,snapshot,mode,release,ui):
+    paths=routes_for(mode,release,ui)
+    output["expected"]=len(paths)
+    page.goto(base+"/",wait_until="domcontentloaded",timeout=10000)
+    for path,view,menu in paths:
+        row={"path":path,"menu":menu,"verified":False,"evidence_scope":classify(path)}
+        output["surface"].append(row)
+        if time.monotonic()>=deadline:
+            row["error"]="DEADLINE"
+            continue
+        try:
+            if menu:
+                nav={}
+                release.audit_route(page,base,path,view,nav)
+                row["via_menu"]=nav.get("menu_click_verified") is True
+                if not(nav["verified"] and row["via_menu"]):
+                    raise ValueError("MENU_TEXT_UNAVAILABLE")
+            elif not ui.read_related(page,base,path,view):
+                raise ValueError("RELATED_TEXT_UNAVAILABLE")
+            root=page.locator("#terminal-content")
+            header=page.locator("#terminal-header")
+            for device,width,height in (("desktop",1440,900),("tablet",800,1100)):
+                page.set_viewport_size(dict(width=width,height=height))
+                if time.monotonic()>=deadline:
+                    raise ValueError("VIEW_DEADLINE")
+                # Treasury pagination navigates the page; reset the exact first
+                # page before the other viewport's observation.
+                if device=="tablet" and path=="/trading/tesoreria":
+                    page.goto(base+path,wait_until="domcontentloaded",timeout=8500)
+                rows=row_expectations(root)
+                evidence=ui.contents(page,root,deadline)
+                summary=interpret(evidence,rows,header.evaluate(ui.TEXT))
+                summary.update(metadata(evidence))
+                summary["overflow"]=root.evaluate("n=>Math.max(0,document.documentElement.scrollWidth-window.innerWidth)")
+                summary["unexplained_labels"]=root.evaluate(release.UNKNOWN_AUDIT)["unexplained"]
+                if mode=="menus" and path=="/":
+                    summary["sql"]=home(extract_cards(root),snapshot)
+                elif mode=="menus" and path=="/en-vivo/capacidad":
+                    summary["sql"]=capacity(root,snapshot)
+                elif mode=="menus" and path=="/analitica":
+                    summary["sql"]=performance(root,snapshot)
+                elif mode=="menus" and path=="/trading/tesoreria":
+                    summary["sql"]=fund_ledger(root,page,base,snapshot,deadline)
+                if path=="/analitica/experimentos":
+                    scope=root.locator("[data-experiment-lab]").evaluate("""n=>({summary:n.innerText,
+                     retained:n.querySelector('[data-experiment-retained]')?.dataset.experimentRetained ?? null,
+                     cards:[...n.querySelectorAll('[data-experiment-cases]')].map(card=>({
+                         size:card.dataset.experimentCases, heading:card.querySelector('p').innerText,
+                         items:[...card.querySelectorAll('li')].map(li=>li.innerText)}))})""")
+                    summary["experiments"]=experiment_reconciliation(scope)
+                summary["verified"]=(summary["verified"] and not(summary["overflow"] or summary["unexplained_labels"])
+                    and summary.get("sql",{"matched":True})["matched"]
+                    and summary.get("experiments",{"state":"RECONCILED"})["state"]=="RECONCILED"
+                    and (path!="/sistema/validacion" or len(summary["milestones"])==12))
+                row[device]=summary
+                del evidence
+            row["verified"]=all(row[d]["verified"] for d in ("desktop","tablet"))
+        except Exception as error:
+            # Exception type/line only; Playwright exception messages may include raw DOM.
+            row.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
+            page.keyboard.press("Escape")
+        finally:
+            page.set_viewport_size(dict(width=1440,height=900))
+            row["at"]=utc()
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--runtime",required=True,type=Path)
+    parser.add_argument("--receipt",required=True,type=Path)
+    parser.add_argument("--mode",choices=("menus","families"),default="menus")
+    args=parser.parse_args()
+    from scripts import rc6_dashboard_playwright_postdeploy as release
+    import read_dashboard as ui  # exact existing helper of #328; no invocation of its stale main()
+    output={"state":"NO_VERIFICADO","read_only":True,"scope":args.mode,"surface":[],"started":utc()}
+    errors=[]
+    try:
+        runtime=release.decode_receipt(args.runtime.read_bytes())
+        expected=release.coordinates(runtime)
+        release.validate_runtime_receipt(runtime,expected,0)
+        output.update({k:runtime[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt")})
+        before=sql_cut(runtime)
+        output["sql_before"]=before["observed_at"]
+        with release.dashboard_tunnel(expected,os.environ) as base, ui.sync_playwright() as api:
+            deadline=time.monotonic()+release.PROXY_SECONDS-35
+            with api.chromium.launch(channel="chrome") as browser:
+                ctx=browser.new_context(viewport=dict(width=1440,height=900),service_workers="block",accept_downloads=False)
+                ctx.route("**/*",lambda r:r.continue_() if r.request.method=="GET" and
+                          r.request.url.startswith(base+"/") else r.abort())
+                page=ctx.new_page()
+                page.on("pageerror",lambda _:errors.append(1))
+                page.set_default_timeout(4500)
+                page.emulate_media(reduced_motion="reduce")
+                inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui)
+        after=sql_cut(runtime)
+        output["sql_after"]=after["observed_at"]
+        output["sql_values_stable"]=before["snapshot"]==after["snapshot"]
+        output["real_orders_sent"]=0
+        output["sql_source_comparisons"]=sum("sql" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
+        if (not errors and output["sql_values_stable"] and len(output["surface"])==output["expected"]
+                and all(row["verified"] for row in output["surface"])
+                and (args.mode!="menus" or output["sql_source_comparisons"]==8)):
+            output["state"]="VALIDADO_RUNTIME"
+        # Text/DOM/field parity is NOT an independent SQL binding for every page.
+        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and eight home/capacity/performance/fund comparisons for menus; other business fields require their own source contracts."
+    except Exception as error:
+        output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
+    finally:
+        output["js_errors"]=len(errors)
+        output["finished"]=utc()
+        args.receipt.write_text(json.dumps(output,sort_keys=True,ensure_ascii=False,allow_nan=False)+"\n")
+    print("SEMANTIC_AUDIT",output["state"],args.mode,len(output["surface"]),sum(x["verified"] for x in output["surface"]),len(errors))
+    return 0 if output["state"]=="VALIDADO_RUNTIME" else 1
+
+if __name__=="__main__":
+    raise SystemExit(main())

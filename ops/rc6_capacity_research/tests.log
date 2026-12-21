@@ -1,0 +1,18 @@
+test_bruteforce_independent_optimum_for_fixture_and_elastic_slots (test_allocation.TestAllocation.test_bruteforce_independent_optimum_for_fixture_and_elastic_slots) ... ok
+test_equal_constraints_different_allocations (test_allocation.TestAllocation.test_equal_constraints_different_allocations) ... ok
+test_exact_key_distinguishes_settlement_but_duplicate_rejected (test_allocation.TestAllocation.test_exact_key_distinguishes_settlement_but_duplicate_rejected) ... ok
+test_exact_validation_rejects_tiny_overrun (test_allocation.TestAllocation.test_exact_validation_rejects_tiny_overrun) ... ok
+test_existing_breach_is_infeasible (test_allocation.TestAllocation.test_existing_breach_is_infeasible) ... ok
+test_exposure_and_risk_guards (test_allocation.TestAllocation.test_exposure_and_risk_guards) ... ok
+test_infeasible_or_timeout_does_not_consume_incumbent (test_allocation.TestAllocation.test_infeasible_or_timeout_does_not_consume_incumbent) ... ok
+test_min_lots_and_no_nonpositive_score (test_allocation.TestAllocation.test_min_lots_and_no_nonpositive_score) ... ok
+test_missing_and_nonfinite_fail_closed (test_allocation.TestAllocation.test_missing_and_nonfinite_fail_closed) ... ok
+test_mixed_currency_cash_not_netted_and_fees_margin_reserved (test_allocation.TestAllocation.test_mixed_currency_cash_not_netted_and_fees_margin_reserved) ... ok
+test_no_candidates_and_solver_error (test_allocation.TestAllocation.test_no_candidates_and_solver_error) ... ok
+test_strict_integers_and_activation (test_allocation.TestAllocation.test_strict_integers_and_activation) ... ok
+test_unsafe_float_integer_encoding_rejected (test_allocation.TestAllocation.test_unsafe_float_integer_encoding_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.017s
+
+OK

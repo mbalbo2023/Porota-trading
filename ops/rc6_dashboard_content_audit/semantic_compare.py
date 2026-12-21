@@ -1,0 +1,257 @@
+"""Interpret actual visible text against bounded independent SQL facts."""
+from collections import Counter
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import hashlib
+import re
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+ART=ZoneInfo("America/Argentina/Buenos_Aires")
+PREFIX="PnL de cierres PAPER hoy · "
+MONEY_FMT=re.compile(r"[-+]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?")
+ERROR_TEXT=("Error 500","Traceback (most recent call last)","NaN","undefined","[object Object]","Invalid Date")
+
+def norm(text):
+    return " ".join((text or "").split())
+
+def money(value,currency="",decimals=2):
+    amount=Decimal(str(value))
+    assert amount.is_finite()
+    return format(amount,f",.{decimals}f").translate(str.maketrans(",.",".,"))+(" "+currency if currency else "")
+
+def key(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+def stamp(value):
+    d=datetime.fromisoformat(value.replace("Z","+00:00"))
+    assert d.utcoffset() is not None
+    return d.astimezone(ART)
+
+def clock(value,year=True):
+    return stamp(value).strftime(("%d/%m/%Y" if year else "%d/%m")+" %H:%M:%S ART")
+
+def extract_cards(root):
+    return root.evaluate("""n => Array.from(n.querySelectorAll('article.metric-card')).filter(k=>k.getClientRects().length).map(c=>{
+        const v=c.querySelector('.metric-value').cloneNode(true);
+        v.querySelectorAll('.sr-only').forEach(e=>e.remove());
+        const norm=t=>t.replace(/\\s+/g,' ').trim();
+        return [norm(c.querySelector('h2').innerText),norm(v.textContent),norm(c.querySelector('p').innerText)];
+    })""")
+
+def home(cards,snapshot):
+    checks={}
+    for currency,ref in snapshot["balances"].items():
+        for label,k in (("Caja disponible","cash"),("Patrimonio PAPER","equity"),("Exposición","exposure")):
+            checks[f"{k}_{currency}"]=[v for title,v,_ in cards if title==f"{label} · {currency}"]==[money(ref[k],currency)]
+    for label in ("Caja disponible","Patrimonio PAPER","Exposición"):
+        currencies=[t.removeprefix(label+" · ") for t,_,_ in cards if t.startswith(label+" · ")]
+        checks[f"currencies_{label.split()[0]}"]=Counter(currencies)==Counter(snapshot["balances"].keys())
+    checks["open"]=[v for t,v,_ in cards if t=="Operaciones abiertas"]==[money(snapshot["open"])]
+    actual=Counter()
+    for title,amount,subtitle in cards:
+        if not title.startswith(PREFIX):
+            continue
+        try:
+            currency,version=title.removeprefix(PREFIX).split(" · ",1)
+            match=re.fullmatch(r"Cerradas: (\d+) · Costos: ([0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)",subtitle)
+            if not match:
+                raise ValueError("SUBTITLE")
+            actual[currency,key(version),int(match[1]),amount,Decimal(match[2])]+=1
+        except (ValueError,InvalidOperation):
+            actual["INVALID"]+=1
+    # Home shows first ten groups; latest Performance verifies totals for all.
+    expected=Counter((r["currency"],r["strategy"],r["n"],money(r["net"],r["currency"]),Decimal(r["fees"]))
+                     for r in snapshot["today"]["groups"][:10])
+    checks["close_groups"]=actual==expected
+    if not expected:
+        checks["empty_close_message"]=any(title=="PnL de cierres PAPER hoy por moneda/estrategia"
+            and "0,00" not in value and bool(subtitle.strip()) for title,value,subtitle in cards)
+    return {"matched":all(checks.values()),"checks":checks,"groups_compared":sum(expected.values()),
+            "groups_in_sql":len(snapshot["today"]["groups"])}
+
+def performance(root,snapshot):
+    panels=root.evaluate("""n => [...n.querySelectorAll('section.panel')].filter(s=>s.querySelector(':scope > h2')?.innerText.startsWith('Totales del período · ')).map(s=>{
+      const labels=[...s.querySelectorAll('article.metric-card')].map(c=>{
+        const v=c.querySelector('.metric-value').cloneNode(true);v.querySelectorAll('.sr-only').forEach(x=>x.remove());
+        const norm=t=>t.replace(/\\s+/g,' ').trim();
+        return [norm(c.querySelector('h2').innerText),norm(v.textContent),norm(c.querySelector('p').innerText)];
+      }); return [s.querySelector(':scope > h2').innerText,labels]
+    })""")
+    body=norm(root.inner_text())
+    latest=datetime.fromisoformat(snapshot["latest_day"]).strftime("%d/%m/%Y")
+    checks={"period":f"Período ART · {latest} al {latest}" in body}
+    expected=snapshot["latest"]["currencies"]
+    actual={}
+    for title,cards in panels:
+        currency=title.removeprefix("Totales del período · ")
+        if currency not in expected or currency in actual:
+            checks["unexpected_currency_panel"]=False
+            continue
+        ref=expected[currency]
+        if len({x[0] for x in cards})!=len(cards):
+            checks[f"duplicate_{currency}"]=False
+        actual[currency]=cards
+        by_label={label:(value,subtitle) for label,value,subtitle in cards}
+        wins=money(100*ref["wins"]/ref["n"])+" %"
+        # The net win rate is exactly factual positive net closes / all closes.
+        checks[f"net_{currency}"]=by_label.get("Resultado neto",(None,))[0]==money(ref["net"],currency)
+        win=next((by_label[k] for k in ("Win rate","Win rate neto PAPER") if k in by_label),(None,None))
+        checks[f"win_{currency}"]=win==(wins,f"{ref['wins']} ganadoras de {ref['n']} cierres PAPER")
+        checks[f"fees_{currency}"]=by_label.get("Costos",(None,))[0]==money(ref["fees"],currency)
+        checks[f"last_{currency}"]=by_label.get("Último cierre",(None,))[0]==clock(ref["last"])
+    checks["currency_scope"]=set(actual)==set(expected)
+    return {"matched":all(checks.values()),"checks":checks,"close_count":snapshot["latest"]["count"],
+            "currency_count":len(expected)}
+
+def read_fund_rows(root,kind,deadline):
+    import time
+    from playwright.sync_api import Error
+    selector='details[data-fund-movement="REDEEMED"]' if kind=="redeemed" else 'details[data-fund-movement]:not([data-fund-movement="REDEEMED"])'
+    observations=[]
+    for detail in root.locator(selector).all():
+        if time.monotonic()>=deadline:
+            raise ValueError("FUND_PAGE_DEADLINE")
+        control=detail.locator("summary").first
+        was_open=detail.evaluate("n=>n.open")
+        if not was_open:
+            control.click(timeout=1800)
+        if not detail.evaluate("n=>n.open") or not detail.locator("dl").is_visible():
+            raise ValueError("FUND_DETAIL_NOT_VISUAL")
+        observations.append(detail.evaluate("""item=>[item.dataset.fundInstrument,item.dataset.fundMovement,
+            Object.fromEntries([...item.querySelectorAll('dt')].filter(d=>d.getClientRects().length)
+            .map(d=>[d.innerText.trim(),d.nextElementSibling.innerText.trim()]))]"""))
+        if not was_open:
+            control.click(timeout=1800)
+    return observations
+
+def full_ledger(items,book):
+    if len(items)!=len(book):
+        return False
+    for (symbol,state,fields),record in zip(items,book,strict=True):
+        if (symbol,state)!=(record["symbol"],record["state"]):
+            return False
+        if fields.get("Suscripción")!=clock(record["opened"]) or fields.get("Importe aplicado al ciclo")!=money(record["principal"],"ARS"):
+            return False
+        if state=="REDEEMED":
+            if (fields.get("Efectivo acreditado")!=money(record["credit"],"ARS")
+                or fields.get("Resultado realizado")!=money(record["realized"],"ARS")
+                or fields.get("Acreditación")!=clock(record["credited"])):
+                return False
+        elif any(k in fields for k in ("Acreditación","Efectivo acreditado","Resultado realizado")):
+            return False
+        if not fields.get("Secuencia"):
+            return False
+    return True
+
+def fund_ledger(root,page,base,snapshot,deadline):
+    """Each category has independent pagination; follow only rendered links."""
+    counts=[len(snapshot["book"][k]) for k in ("active","redeemed")]
+    checks={}
+    records_read=0
+    for kind,label,field in (("active","ciclos activos","fci_activos"),("redeemed","rescates acreditados","fci_rescates")):
+        page.goto(base+"/trading/tesoreria",wait_until="domcontentloaded",timeout=8500)
+        box=root.locator("[data-fund-ledger]")
+        checks[f"count_{kind}"]=box.locator("h3[data-fund-count]").evaluate_all("ns=>ns.map(n=>Number(n.dataset.fundCount))")==counts
+        expected=snapshot["book"][kind]
+        offset=0
+        while True:
+            items=read_fund_rows(box,kind,deadline)
+            book=expected[offset:offset+10]
+            checks[f"{kind}_{offset}"]=full_ledger(items,book)
+            records_read+=len(items)
+            more=box.get_by_role("link",name=f"Siguientes · {label}",exact=True)
+            if offset+10>=len(expected):
+                checks[f"end_{kind}"]=more.count()==0
+                break
+            if more.count()!=1 or not more.is_visible():
+                checks[f"link_{kind}_{offset}"]=False
+                break
+            target=urlsplit(more.get_attribute("href") or "")
+            q=parse_qs(target.query)
+            if (target.netloc or target.scheme or target.path!="/trading/tesoreria"
+                    or q.get(field)!=[str(offset+10)] or set(q)-{"fci_activos","fci_rescates"}):
+                checks[f"link_{kind}_{offset}"]=False
+                break
+            # Never fabricate the next URL or loop on unchanged offsets.
+            more.click(timeout=4000)
+            page.wait_for_url(lambda u: urlsplit(str(u)).path==target.path and parse_qs(urlsplit(str(u)).query)==q,
+                              wait_until="domcontentloaded",timeout=7500)
+            offset+=10
+    return {"matched":all(checks.values()) and records_read==sum(counts),
+            "checks":checks,"records_read":records_read,"records_expected":sum(counts)}
+
+def row_expectations(root):
+    return root.evaluate("""n=>Object.fromEntries([...n.querySelectorAll('tr[data-row=true] button[data-detail-dialog]')].filter(b=>b.getClientRects().length).map(b=>[
+      b.getAttribute('aria-controls'),[...b.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')].filter(c=>c.getClientRects().length).map(c=>[c.dataset.label,c.innerText])
+    ]))""")
+
+def interpret(item,expected_rows,header):
+    """Every visible text block and associated controls processed; only counts leave RAM."""
+    blocks=[header,item["surface"]]+[d["content"] for d in item["dialogs"]]+item["disclosures"]
+    numeric_total=numeric_mismatch=clock_total=clock_mismatch=win_total=win_mismatch=0
+    for block in blocks:
+        for _,raw,visible in block["structured"]:
+            numeric_total+=1
+            try:
+                val=Decimal(raw)
+                shown=norm(visible)
+                parsed=Decimal(shown.replace(".","").replace(",","."))
+                assert val.is_finite() and parsed.is_finite() and MONEY_FMT.fullmatch(shown) and val==parsed
+            except (AssertionError,InvalidOperation,TypeError,ValueError):
+                numeric_mismatch+=1
+        for shown,raw in block["clocks"]:
+            clock_total+=1
+            try:
+                assert norm(shown) in (clock(raw),clock(raw,year=False))
+            except (AssertionError,TypeError,ValueError,OverflowError):
+                clock_mismatch+=1
+        for label,shown in block["fields"]:
+            if ("win rate" in label.lower() or "hit rate" in label.lower()) and re.fullmatch(MONEY_FMT.pattern+r"\s*%",norm(shown)):
+                win_total+=1
+                v=Decimal(norm(shown).rstrip("%").strip().replace(".","").replace(",","."))
+                win_mismatch+=int(not 0<=v<=100)
+    details={d["target"]:d for d in item["dialogs"]}
+    row_mismatch=0
+    for target,cells in expected_rows.items():
+        fact=details.get(target,{}).get("content",{}).get("fields",())
+        rows={(norm(k),norm(v)) for k,v in fact}
+        if not all((norm(k),norm(v)) in rows for k,v in cells):
+            row_mismatch+=1
+    body="\n".join(x["text"] for x in blocks)
+    summary=dict(text_characters=len(body),fields=sum(len(x["fields"]) for x in blocks),
+         tables=sum(len(x["tables"]) for x in blocks),numeric_compared=numeric_total,numeric_mismatch=numeric_mismatch,
+         clocks_compared=clock_total,clock_mismatch=clock_mismatch,win_rates_compared=win_total,win_mismatch=win_mismatch,
+         rows_compared=len(expected_rows),row_mismatch=row_mismatch,detail_controls=item["detail_controls"],
+         details_read=len(item["dialogs"]),disclosure_controls=item["disclosure_controls"],
+         disclosures_read=len(item["disclosures"]),interaction_failures=len(item["failed"]),
+         apparent_render_errors=[term for term in ERROR_TEXT if re.search(r"(?<!\w)"+re.escape(term)+r"(?!\w)",body,re.I)])
+    summary["verified"]=bool(item["surface"]["text"].strip()) and not any(summary[k] for k in ("numeric_mismatch","clock_mismatch",
+        "win_mismatch","row_mismatch","interaction_failures","apparent_render_errors")) and summary["detail_controls"]==summary["details_read"] and summary["disclosure_controls"]==summary["disclosures_read"]
+    return summary
+
+def capacity(root,snapshot):
+    """Independently compare historical position-capacity evidence, not REST quota."""
+    panel=root.locator("#paper-capacity")
+    if panel.count()!=1 or not panel.is_visible():
+        return {"matched":False,"checks":{"panel_visible":False}}
+    text=norm(panel.inner_text())
+    ref=snapshot["capacity"]
+    checks={"three_limits":all(label in text for label in ("Tres límites distintos","Lecturas:","Posiciones:","Riesgo y capital:")),
+            "no_live_quota_from_history":"no se deduce de los pares frescos" in text,
+            "links":all(panel.locator("a[href="+url+"]").count()>=1 for url in ('"/en-vivo/posiciones"','"/riesgo/limites"','"/riesgo/exposicion"'))}
+    state=ref["state"]
+    if state=="OBSERVED":
+        control="control transaccional" if ref["control"]=="LOCKED" else "control preliminar"
+        expected=(f"{control} · {clock(ref['as_of'],year=False)} · {ref['total']}/{ref['cap']} posiciones antes del intento "
+                  f"(Spot {ref['spot']}, Futuros {ref['futures']}, FCI {ref['funds']}) · margen técnico de ese control "
+                  f"{max(0,ref['cap']-ref['total'])}. No acredita el cupo disponible ahora ni una compra autorizada.")
+        checks["historical_receipt"]=expected in text
+    else:
+        message={"ABSENT":"Sin recibo de cupo de posiciones de esta versión en los últimos 24 controles de admisión.",
+                 "RELEASE_MISMATCH":"El recibo de cupo de posiciones no acredita la versión instalada.",
+                 "INVALID_FORMAT":"El recibo de cupo de posiciones tiene un formato inválido.",
+                 "INVALID_FACT":"El recibo de cupo de posiciones no concilia cantidades o reloj."}[state]
+        checks["source_gap_explained"]=message in text
+    return {"matched":all(checks.values()),"checks":checks,"receipt_state":state,
+            "live_position_quota_certified":False}

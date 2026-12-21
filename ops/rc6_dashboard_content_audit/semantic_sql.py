@@ -1,0 +1,214 @@
+"""Bounded SQL witnesses for a live installed dashboard, not a trading job.
+
+Raw values never leave the runner as a published artifact. This transport uses
+the existing rootless release verification and Actions SSH client.
+"""
+from datetime import datetime, timezone
+import json
+import os
+import re
+from pathlib import Path
+
+OBSERVER = r'''
+from collections import defaultdict
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib, json, os, sqlite3, sys, time
+from zoneinfo import ZoneInfo
+from cg_paper_workspace import database_path
+from bs_instrument_contracts import CASH_CURRENCIES
+from rc6_trader_dashboard.projection import utc_clock
+
+if not __debug__: raise RuntimeError("ASSERTIONS_DISABLED")
+assert (os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+        os.getenv("POROTA_RC6_MARKET_PROVIDER")) == (*sys.argv[1:3], "IOL_REST")
+assert os.getenv("EXECUTION_MODE") == "SIMULATION"
+assert os.getenv("REAL_ORDER_CAPABILITY") == "BLOCKED"
+os.nice(8)
+def value(v):
+    d=Decimal(str(v))
+    assert d.is_finite()
+    return d
+def clock(v):
+    t=datetime.fromisoformat(str(v).replace("Z","+00:00"))
+    assert t.utcoffset() is not None
+    return t.astimezone(timezone.utc)
+def key_version(v):
+    assert isinstance(v,str) and 0 < len(v) <= 256
+    return hashlib.sha256(v.encode()).hexdigest()
+
+path=database_path()
+art=ZoneInfo("America/Argentina/Buenos_Aires")
+with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
+    db.create_function("utc_clock",1,utc_clock,deterministic=True)
+    db.execute("PRAGMA query_only=ON")
+    assert db.execute("PRAGMA query_only").fetchone()==(1,)
+    deadline=time.monotonic()+3
+    db.set_progress_handler(lambda: int(time.monotonic()>deadline),4000)
+    db.execute("BEGIN")
+    assert db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()==("PRODUCTION_PAPER",0)
+    now=datetime.now(timezone.utc)
+    asof=utc_clock(now)
+    day=now.astimezone(art).date().isoformat()
+    def moneyrows(session):
+        # Dashboard groups by currency/family/strategy, not just ticker.
+        start=datetime.fromisoformat(session).replace(tzinfo=art)
+        from datetime import timedelta
+        end=start+timedelta(days=1)
+        rows=db.execute("""SELECT currency,asset_class,strategy_version,net_pnl,entry_cost,exit_cost,closed_at
+          FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED'
+          AND julianday(closed_at)>=julianday(?) AND julianday(closed_at)<julianday(?)
+          AND julianday(closed_at)<=julianday(?) LIMIT 5001""",(start.isoformat(),end.isoformat(),asof)).fetchall()
+        assert len(rows)<=5000
+        groups=defaultdict(list)
+        by_currency=defaultdict(list)
+        for cur,family,version,pnl,fee1,fee2,ended in rows:
+            assert cur in CASH_CURRENCIES
+            amount,fees=value(pnl),value(fee1)+value(fee2)
+            assert fees>=0 and clock(ended)<=now
+            groups[cur,family,version].append((amount,fees,clock(ended)))
+            by_currency[cur].append((amount,fees,clock(ended)))
+        def stats(items):
+            return {"n":len(items),"net":str(sum(x[0] for x in items)),
+                    "fees":str(sum(x[1] for x in items)),
+                    "wins":sum(x[0]>0 for x in items),"last":max(x[2] for x in items).isoformat()}
+        return {
+            "groups":[dict(currency=c,strategy=key_version(s),**stats(items))
+                      for (c,f,s),items in sorted(groups.items())],
+            "currencies":{c:stats(items) for c,items in sorted(by_currency.items())},
+            "count":len(rows)
+        }
+    balances={}
+    for currency in sorted(CASH_CURRENCIES):
+        row=db.execute("""SELECT measured_at,cash,exposure,equity FROM paper_equity_by_currency
+                          WHERE currency=? ORDER BY id DESC LIMIT 1""",(currency,)).fetchone()
+        if row:
+            assert clock(row[0])<=now
+            balances[currency]={k:str(value(v)) for k,v in zip(("cash","exposure","equity"),row[1:])}
+    assert balances
+    opened=db.execute("SELECT COUNT(*) FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN'").fetchone()[0]
+    latest=db.execute("""SELECT MAX(utc_clock(closed_at)) FROM paper_positions WHERE source='PRODUCTION_PAPER'
+      AND status='CLOSED' AND utc_clock(closed_at)<=?""",(asof,)).fetchone()[0]
+    latest_day=clock(latest).astimezone(art).date().isoformat() if latest else day
+    book={}
+    for label,op in (("active","<>"),("redeemed","=")):
+        records=db.execute("""SELECT instrument,state,lifecycle_id,ledger_total FROM paper_family_lifecycle
+            WHERE family='FCI' AND state"""+op+"""'REDEEMED' AND utc_clock(updated_at)<=?
+            ORDER BY utc_clock(updated_at) DESC,lifecycle_id LIMIT 65""",(asof,)).fetchall()
+        assert len(records)<=64
+        book[label]=[]
+        for symbol,state,lifecycle,total in records:
+            parts=db.execute("""SELECT to_state,amount,occurred_at FROM paper_family_lifecycle_events
+                WHERE lifecycle_id=? AND family='FCI' AND utc_clock(occurred_at)<=?
+                ORDER BY rowid LIMIT 65""",(lifecycle,asof)).fetchall()
+            assert 0<len(parts)<=64 and parts[0][0]=="SUBSCRIBE_REQUESTED" and parts[-1][0]==state
+            amounts=[value(p[1]) for p in parts]
+            closed=state=="REDEEMED"
+            assert amounts[0]<0 and sum(amounts)==value(total)
+            assert all(v==0 for v in (amounts[1:-1] if closed else amounts[1:]))
+            assert sum(p[0]=="REDEEMED" for p in parts)==int(closed)
+            book[label].append(dict(symbol=symbol,state=state,principal=str(-amounts[0]),
+                opened=clock(parts[0][2]).isoformat(),realized=str(sum(amounts)) if closed else None,
+                credit=str(amounts[-1]) if closed else None,credited=clock(parts[-1][2]).isoformat() if closed else None))
+    # Independent reading of the latest 24 admission gates, same published
+    # historical scope as the panel but no invocation of its renderer.
+    cap={"state":"ABSENT"}
+    for (raw,) in db.execute("""SELECT CASE WHEN length(CAST(detail_json AS BLOB))<=32768 THEN detail_json END
+                  FROM trade_gate_evaluations ORDER BY id DESC LIMIT 24"""):
+        try:
+            detail=json.loads(raw)
+        except (TypeError,ValueError):
+            continue
+        if not isinstance(detail,dict):
+            continue
+        name=next((k for k in ("emergency_position_locked","emergency_position_preview") if k in detail),None)
+        if not name: continue
+        lineage=detail.get("performance_lineage")
+        if not isinstance(lineage,dict) or (lineage.get("git_sha"),lineage.get("candidate_tree_sha"),
+                    lineage.get("source_status"))!=(*sys.argv[1:3],"FROZEN_CANDIDATE_PYTHON_CLOSURE_VERIFIED"):
+            cap={"state":"RELEASE_MISMATCH"}
+            break
+        fact=detail[name]
+        if not isinstance(fact,dict):
+            cap={"state":"INVALID_FORMAT"}
+            break
+        try:
+            counts={k:fact[k] for k in ("spot","futures","funds","total","cap")}
+            assert all(type(v) is int and v>=0 for v in counts.values()) and counts["cap"]>=1
+            assert counts["spot"]+counts["futures"]+counts["funds"]==counts["total"] and clock(fact["as_of"])<=now
+            cap=dict(state="OBSERVED",control="LOCKED" if name.endswith("locked") else "PREVIEW",
+                     as_of=clock(fact["as_of"]).isoformat(),**counts)
+        except (AssertionError,KeyError,ValueError,TypeError,OverflowError):
+            cap={"state":"INVALID_FACT"}
+        break
+    snapshot=dict(day=day,latest_day=latest_day,balances=balances,open=opened,today=moneyrows(day),
+                  latest=moneyrows(latest_day),book=book,capacity=cap)
+    assert db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()==(1,)
+    assert db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()==("PRODUCTION_PAPER",0)
+    print(json.dumps(dict(observed_at=now.isoformat(),query_only=True,real_orders_sent=0,snapshot=snapshot),
+                     ensure_ascii=False,sort_keys=True,allow_nan=False))
+'''
+
+HOST = r'''
+import json, os, pwd, re, sys
+from pathlib import Path
+expected=json.loads(sys.argv[1]) if len(sys.argv)>1 else EXPECTED
+identity=pwd.getpwuid(os.getuid())
+assert identity.pw_name=="porotaadmin" and os.getuid()==os.geteuid()>0
+root=Path("/opt/porota-trading")
+source=Path(identity.pw_dir)/".local/state/porota-rc6/releases"/expected["source_sha"]/"source"
+assert source.is_dir() and not any(x.is_symlink() for x in (source,*source.parents))
+sys.path.insert(0,str(source))
+from scripts.porota_rootless_host import Identity, read_release_state, DB_RELATIVE, database_snapshot
+from scripts.porota_rootless_jobs import verified_host,scheduler_lock
+user=Identity.current()
+def bound(state):
+    return (all(state.get(k)==expected[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt"))
+        and state.get("roles")==expected["roles"] and state.get("operating_mode")=="PRODUCTION_PAPER"
+        and state.get("execution_mode")=="SIMULATION" and state.get("shadow_isolated") is True
+        and type(state.get("real_orders_sent")) is int and state["real_orders_sent"]==0
+        and state.get("health",{}).get("orders_guard")=="BLOCKED")
+with scheduler_lock(user):
+    initial,_=read_release_state(user)
+    assert bound(initial)
+manager,current,_=verified_host(root,user)
+assert current==initial and bound(current)
+for role in ("observer","dashboard","shadow"):
+    container=manager.check_role(current,role)
+    assert container["State"]["Running"] and container["Image"]==expected["image_id"]
+probe=manager.docker.command_result("container","exec",current["roles"]["observer"],
+    "python","-B","-c",OBSERVER,expected["source_sha"],expected["source_tree"],timeout=16)
+assert not probe.returncode and len(probe.stdout)<=524288
+receipt=json.loads(probe.stdout)
+assert receipt["query_only"] and receipt["real_orders_sent"]==0
+assert database_snapshot(root/DB_RELATIVE)==current["database"]
+with scheduler_lock(user):
+    after,_=read_release_state(user)
+    assert after==current and bound(after)
+print(json.dumps(receipt,ensure_ascii=False,allow_nan=False))
+'''
+
+def sql_cut(runtime):
+    """Read one short physical cut. No raw SQL values printed to Actions logs."""
+    from scripts.porota_actions_host import connection, ssh_run
+    expected={k:runtime[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt","roles")}
+    for key in ("deployment_sha","source_sha","source_tree"):
+        if not re.fullmatch(r"[a-f0-9]{40}",expected[key]):
+            raise ValueError("SQL_RELEASE_IDENTITY")
+    source="EXPECTED="+repr(expected)+"\nOBSERVER="+repr(OBSERVER)+"\n"+HOST
+    with connection(os.environ) as (ssh,_,_target):
+        received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=source.encode(),timeout=40)
+    if received.returncode or len(received.stdout)>524288:
+        raise ValueError("SQL_CUT_READ_UNVERIFIED")
+    result=json.loads(received.stdout)
+    stamp=datetime.fromisoformat(result["observed_at"])
+    if not result["query_only"] or type(result["real_orders_sent"]) is not int or result["real_orders_sent"]!=0:
+        raise ValueError("SQL_CUT_PAPER_GUARD")
+    if not 0 <= (datetime.now(timezone.utc)-stamp).total_seconds() <= 60:
+        raise ValueError("SQL_CUT_CLOCK")
+    return result
+
+if __name__ == "__main__":
+    # Syntax-only, no remote action.
+    compile(OBSERVER,"<observer>","exec")
+    compile(HOST,"<host>","exec")
