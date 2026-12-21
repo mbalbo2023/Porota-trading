@@ -30,6 +30,7 @@ import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
 from rc6_performance.lineage import trace_spot_signal, mark as mark_lineage, native_clock
+from rc6_performance.writer_timing import WriterTiming
 
 # PAPER/SHADOW scope covers every known family. Specialized families
 # still fail closed in decide/_open unless their own contract and simulator
@@ -4213,10 +4214,12 @@ class PaperBroker:
             candidate_stop_risk=str(candidate_risk_value),
             concurrent_risk_preview=snapshot_dict(concurrent_preview))
         paper_id = "PAPER-" + uuid.uuid4().hex
-        with self.store.connect() as c:
+        with WriterTiming("SPOT_BUY_LOCKED") as timing, self.store.connect() as c:
             # Serializa contra otras compras y colocaciones de caución.
             # No se hace red ni IA dentro de esta transacción.
+            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
+            timing.acquired()
             key_error=self._decision_key_error(c,features)
             if key_error:
                 return False,key_error,None
@@ -4633,8 +4636,10 @@ class PaperBroker:
     def mark_equity(self, quotes: dict, as_of=None):
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
-        with self.store.connect() as c:
+        with WriterTiming("EQUITY_MARK") as timing, self.store.connect() as c:
+            timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
+            timing.acquired()
             return self._mark_equity_locked(quotes, as_of, c)
 
     def _mark_equity_locked(self, quotes, as_of, c):

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, utc_microseconds
 from bt_caucion_paper import money
+from rc6_performance.writer_timing import WriterTiming
 
 TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 ZERO = Decimal('0')
@@ -184,8 +185,10 @@ class DailyRisk:
     def evaluate(self, at, *, connection=None, quotes=None, projection_only=False):
         at = aware_datetime(at)
         if connection is None:
-            with self.store.connect() as c:
+            with WriterTiming("DAILY_RISK") as timing, self.store.connect() as c:
+                timing.before_begin()
                 c.execute('BEGIN IMMEDIATE')
+                timing.acquired()
                 return self.evaluate(at, connection=c, quotes=quotes, projection_only=True)
         c = connection
         locked_live = not projection_only and getattr(self.broker, 'clock_fn', None) is not None
