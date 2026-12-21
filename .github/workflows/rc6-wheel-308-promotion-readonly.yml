@@ -1,4 +1,4 @@
-name: "RC6 #308 verify EXIT round and recent error classification READ_ONLY"
+name: "RC6 #308 final authorized pause / EXIT prepromotion cut READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
