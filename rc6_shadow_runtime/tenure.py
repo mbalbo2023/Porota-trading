@@ -144,9 +144,18 @@ def advance(previous, catalog, quotes, at, dataset):
             "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
 
 
-def publish(files, catalog, quotes, at, dataset):
+def publish(files, catalog, quotes, at, dataset, *, closed_observation=False):
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    if files.root.name=="paper-operational-selection":raise ValueError("PAPER_EXPERIMENTAL_MODEL_OWNER_FORBIDDEN")
+    if type(closed_observation) is not bool or closed_observation and byma_paper_spot_phase(stamp(at))!="CLOSED":
+        raise ValueError("SHADOW_TENURE_OBSERVATION_CLOCK_INVALID")
     previous = files.read(FILE)
     report = advance(previous, catalog, quotes, at, dataset)
+    if closed_observation:
+        # This preserves the prior case history and its exact clocks, but
+        # cannot invent an eligible OPEN observation or due-date exit.
+        report.update(observation_scope="CLOSED_STATE_PRESERVATION_ONLY",
+                      prospective_intraday_replay="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT")
     files.write(FILE, report, payload_limit=REPORT_BYTES)
 
 

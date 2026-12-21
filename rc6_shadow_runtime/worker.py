@@ -1001,28 +1001,39 @@ class ShadowRuntime:
             source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
             sources, source_errors = self._sources()
             family_cut = None
-            if self.market_provider == "IOL_REST":
+            # PAPER owns selection, not experimental family cash journals or
+            # buy-and-hold models. The downstream SHADOW owner observes the
+            # real CLOSED cut; an uncaptured OPEN cut is not reconstructed.
+            closed_models = self.downstream_paper and session_context(at)["phase"] == "CLOSED"
+            model_owner = (self.market_provider == "IOL_REST" and not self.paper_selection_owner
+                           and (not self.downstream_paper or closed_models))
+            if model_owner:
                 # Each family owns its window. A missing equity preopen plan
                 # must not suppress a fund NAV, debt mark or matured repo.
                 from . import family_execution
                 try:
-                    family_cut = family_execution.publish(files, sources, at, source_id)
+                    family_cut = family_execution.publish(files, sources, at, source_id,
+                        **({"closed_observation":True} if closed_models else {}))
                 except (OSError, sqlite3.Error):
                     LOG.exception("SHADOW_FAMILY_PUBLICATION_UNAVAILABLE")
-                    family_cut = family_execution.journal_unavailable(at)
+                    family_cut = family_execution.journal_unavailable(at, closed_observation=closed_models)
                 measured("family_execution")
-            tenure_quotes = {}
+            # The optional full-quote read is not a selection input. Avoid
+            # its SQL and quote reconstruction in PAPER and CLOSED SHADOW.
+            tenure_quotes = {} if model_owner and not closed_models else None
             inputs = read_runtime(self.database, as_of=at, tenure_quotes=tenure_quotes, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
                                   diagnostics=self.last_sqlite_diagnostics,
                                   live_selection=live_selection)
-            if self.market_provider == "IOL_REST":
+            if model_owner:
                 from . import tenure
                 try:
-                    tenure.publish(files, inputs["catalog"], tenure_quotes, at, source_id)
+                    tenure.publish(files, inputs["catalog"], tenure_quotes or {}, at, source_id,
+                                   **({"closed_observation":True} if closed_models else {}))
                 except (OSError, EOFError, KeyError, TypeError, ValueError, ArithmeticError):
                     LOG.exception("SHADOW_TENURE_PUBLICATION_UNAVAILABLE")
-                tenure_quotes.clear()
+                if tenure_quotes is not None:
+                    tenure_quotes.clear()
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
             if not reuse:

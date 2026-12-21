@@ -131,6 +131,8 @@ def _fund_realized_cash(connection, dataset, at):
 
 
 def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
+    if files.root.name == "paper-operational-selection":
+        raise ValueError("PAPER_EXPERIMENTAL_MODEL_OWNER_FORBIDDEN")
     at = stamp(as_of)
     results = {}
     with closing(sqlite3.connect(files.path(JOURNAL), timeout=2)) as connection, connection:
@@ -188,17 +190,27 @@ def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
             "rows_total": len(results), "rows": visible}
 
 
-def journal_unavailable(as_of):
-    return {"schema": SCHEMA, "as_of": stamp(as_of).isoformat(), "mode": "SHADOW",
+def _observation_scope(closed_observation):
+    return ({"observation_scope":"CLOSED_SOURCE_OBSERVATION_ONLY",
+             "prospective_intraday_replay":"NO_VERIFICADO_NO_DURABLE_OPEN_INPUT"}
+            if closed_observation else {})
+
+
+def journal_unavailable(as_of, *, closed_observation=False):
+    return {**_observation_scope(closed_observation),"schema": SCHEMA, "as_of": stamp(as_of).isoformat(), "mode": "SHADOW",
             "entry_authority": False, "real_routes_used": [], "rows_total": len(FAMILIES),
             "counts": {family: {"HOLD": 1} for family in FAMILIES},
             "rows": [_hold(family, "SHADOW_FAMILY_JOURNAL_UNAVAILABLE") for family in FAMILIES]}
 
 
-def publish(files, sources, at, dataset):
+def publish(files, sources, at, dataset, *, closed_observation=False):
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    if type(closed_observation) is not bool or closed_observation and byma_paper_spot_phase(stamp(at))!="CLOSED":
+        raise ValueError("SHADOW_FAMILY_OBSERVATION_CLOCK_INVALID")
     try:
         extra = []
         report = run(files, dict(sources, TENURE_OBSERVE=True), at, dataset=dataset, overflow=extra)
+        report.update(_observation_scope(closed_observation))
         if extra:
             size, rows = 0, []
             for row in extra[:INDEX_ROWS]:
@@ -215,7 +227,7 @@ def publish(files, sources, at, dataset):
                 except (OSError, ValueError):
                     report["index_error"] = "FAMILY_INDEX_UNAVAILABLE"
     except (OSError, sqlite3.Error):
-        report = journal_unavailable(at)
+        report = journal_unavailable(at, closed_observation=closed_observation)
     report.update(source_sha=os.getenv("POROTA_BUILD_SHA"), source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
     files.write(CUT, report)
     return report
