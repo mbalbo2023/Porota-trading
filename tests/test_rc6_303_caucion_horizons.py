@@ -25,6 +25,11 @@ def offer(days, rate, depth=1_000_000):
 
 @pytest.fixture
 def market(runtime, monkeypatch):
+    # Existing allocation/race tests below exercise the historical v1
+    # economics with a synthetic market only; production no longer admits
+    # such reference offers. New-source integration regressions verify HOLD.
+    import rc6_caucion_repo_book as reference_model
+    monkeypatch.setattr(reference_model, "_native_counterparty_fill_error", lambda: "")
     store, source = runtime
     monkeypatch.setenv('PAPER_MAX_TOTAL_EXPOSURE_PCT', '0.60')
     with store.connect() as db:

@@ -267,3 +267,96 @@ def test_authenticated_ws_capture_not_an_approximation_of_observed_trade_events(
     else:
         assert result == (None, "IOL_TRADE_QUOTE_MISMATCH")
         assert clocks["match_history"] == ("MULTIPLE" if second == "distinct_day_nominals" else "UNVERIFIED")
+
+
+@pytest.mark.parametrize("boundary", ["before_source_clock", "after_source_clock", "start_receive_clock",
+                                     "stale_source_clock"])
+def test_ambiguity_counts_matches_before_source_clock_eligibility(boundary):
+    """A disqualified match is still a possible competing native event."""
+    stream = configured_stream()
+    before, interior, after = sample(-1, 99), sample(1, 100), sample(3, 101)
+    if boundary == "before_source_clock":
+        competitor = sample(-1, 100)
+        competitor["received_at"] = sample(.5, 100)["received_at"]
+    elif boundary == "after_source_clock":
+        competitor = sample(3, 100)
+        after["received_at"] = sample(3.5, 101)["received_at"]
+    elif boundary == "start_receive_clock":
+        competitor = sample(0, 100)
+    else:
+        before = sample(-240, 99)
+        before["received_at"] = sample(-1, 99)["received_at"]
+        competitor = sample(-180, 100)
+        competitor["received_at"] = sample(.5, 100)["received_at"]
+    publish(stream, before)
+    prior, capture, started = stream.start_quote_match(KEY, clock=lambda: AT)
+    assert prior == before and started == AT
+    for row in ((interior, competitor, after) if boundary == "after_source_clock" else
+                (competitor, interior, after)):
+        publish(stream, row)
+    result, clocks = analyze(stream, prior, capture)
+    assert result == (None, "IOL_TRADE_QUOTE_MISMATCH")
+    assert clocks["match_history"] == "MULTIPLE"
+
+
+@pytest.mark.parametrize("boundary", ["before_source_clock", "after_source_clock"])
+def test_single_boundary_match_cannot_relax_strict_source_order(boundary):
+    stream = configured_stream()
+    before, after = sample(-1, 99), sample(3, 101)
+    if boundary == "before_source_clock":
+        target = sample(-1, 100)
+        target["received_at"] = sample(.5, 100)["received_at"]
+    else:
+        target = sample(3, 100)
+        after["received_at"] = sample(3.5, 101)["received_at"]
+    publish(stream, before)
+    prior, capture, started = stream.start_quote_match(KEY, clock=lambda: AT)
+    publish(stream, target)
+    publish(stream, after)
+    result, clocks = analyze(stream, prior, capture)
+    assert result == (None, "IOL_TRADE_QUOTE_MISMATCH")
+    assert clocks["match_history"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("boundary", ["before", "after"])
+def test_gateway_http_ambiguous_boundary_print_never_reaches_depth(tmp_path, tmp_path_factory, monkeypatch, boundary):
+    from urllib.parse import urlsplit
+    from iol_rest_readonly_rc6 import IOLRestError
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    from tests.test_rc6_iol_migration_offhost import AT as BASE, GGAL, open_fixture_iol_gateway, register
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as (server, client, transport, _):
+        register(client, "scanner")
+        transport.now = BASE + timedelta(seconds=29)
+        base = transport.now
+        stream = configured_stream()
+        server.trade_stream = stream
+
+        def row(offset, receive_offset, price, nominal):
+            return dict(transport_key=list(KEY), stream_session=SESSION,
+                        trade_at=(base + timedelta(seconds=offset)).isoformat(),
+                        received_at=(base + timedelta(seconds=receive_offset)).isoformat(),
+                        price=str(price), shares="100", day_nominals=str(nominal))
+
+        publish(stream, row(-1, -1, 99, 100))
+        original_open = transport.open
+
+        def open_quote(request, timeout):
+            response = original_open(request, timeout)
+            if urlsplit(request.full_url).path.endswith("/quote"):
+                if boundary == "before":
+                    publish(stream, row(-1, .5, 100, 200))
+                publish(stream, row(1, 1, 100, 300))
+                if boundary == "after":
+                    publish(stream, row(3, 3, 100, 400))
+                publish(stream, row(3, 3.5, 101, 500))
+                transport.now = base + timedelta(seconds=4)
+            return response
+
+        monkeypatch.setattr(transport, "open", open_quote)
+        market = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: transport.now)
+        with pytest.raises(IOLRestError, match="IOL_TRADE_QUOTE_MISMATCH") as error:
+            market.observe(GGAL)
+        assert error.value.scanner_evidence["match_history"] == "MULTIPLE"
+        assert transport.calls.count("quote") == 1
+        assert transport.calls.count("depth") == 0
+        assert stream._quote_match_capture is None

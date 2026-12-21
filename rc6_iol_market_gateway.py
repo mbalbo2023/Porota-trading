@@ -994,16 +994,25 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         and preceding["transport_key"] == latest["transport_key"] == list(key)
                         and aware_datetime(preceding["received_at"]) <= started
                         < aware_datetime(latest["received_at"]) <= received):
+                    # Count every exact competing observation in the complete
+                    # captured window BEFORE checking whether its clocks
+                    # qualify for intermediate recovery. A print tied to a
+                    # bookend, stale source or start clock can still make the
+                    # REST price/quantity ambiguous. Filtering it out first
+                    # would manufacture uniqueness for another print.
                     candidates = [row for row in events
                         if matched_trade(row, payload, received)
-                        and row.get("transport_key") == list(key) and row.get("stream_session") == session
-                        and started < aware_datetime(row["received_at"]) <= aware_datetime(latest["received_at"])
-                        and aware_datetime(preceding["trade_at"]) < aware_datetime(row["trade_at"])
-                        < aware_datetime(latest["trade_at"])
-                        and (received - aware_datetime(row["trade_at"])).total_seconds() <= RECENT_TRADE_SECONDS]
+                        and row.get("transport_key") == list(key) and row.get("stream_session") == session]
                     if len(candidates) == 1:
-                        return candidates[0], ""
-                    history_diagnostic = "MULTIPLE" if candidates else "NONE"
+                        row = candidates[0]
+                        if (started < aware_datetime(row["received_at"]) <= aware_datetime(latest["received_at"])
+                                and aware_datetime(preceding["trade_at"]) < aware_datetime(row["trade_at"])
+                                < aware_datetime(latest["trade_at"])
+                                and (received - aware_datetime(row["trade_at"])).total_seconds() <= RECENT_TRADE_SECONDS):
+                            return row, ""
+                        history_diagnostic = "UNVERIFIED"
+                    else:
+                        history_diagnostic = "MULTIPLE" if candidates else "NONE"
             except (KeyError, ValueError, TypeError, OverflowError):
                 history_diagnostic = "UNVERIFIED"
         if clocks is not None:

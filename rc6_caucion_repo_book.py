@@ -37,6 +37,7 @@ NATIVE_MODEL = "rc6.caucion-iol-reference-paper-model.v1"
 NATIVE_FILL_POLICY = "IOL_REFERENCE_BID_PARTICIPATION_MODEL"
 NATIVE_FEE_AUTHORITY = "IOL_PUBLIC_COLOCADORA_MODEL_V1"
 NATIVE_SOURCE_PREFIX = "IOL_REST_REFERENCE+PAPER_MODEL:"
+COUNTERPARTY_FILL_UNVERIFIED = "CAUCION_REPO_BOOK_COUNTERPARTY_FILL_UNVERIFIED"
 MAX_BOOK_AGE_SECONDS = 90
 _SOURCES = {"IOL_REST", "BYMA_STRUCTURED_API"}
 _BOOK_COUNT = 32
@@ -192,6 +193,17 @@ def _catalog_reason(connection, key, *, at, pending):
     return "CAUCION_REPO_BOOK_CANDIDATE_BLOCKED"
 
 
+def _native_counterparty_fill_error():
+    # IOL REST OpenAPI /broker/market-data/repos/quotes identifies bid as
+    # the colocador's offer and ask as the tomador's request. The existing
+    # BID-participation model provides same-side reference economics only,
+    # not matched counterparty capacity. The HTTP receipt also has no
+    # native book clock or execution evidence. Do not substitute ask
+    # without a separately versioned and verified matching model.
+    # https://developers.iolinversiones.com/api/llms
+    return COUNTERPARTY_FILL_UNVERIFIED
+
+
 def iol_offers_from_store(store, *, at, connection=None, diagnostic=None):
     """Use the same source and exact catalog checks in planning and placement."""
     if connection is None:
@@ -200,6 +212,11 @@ def iol_offers_from_store(store, *, at, connection=None, diagnostic=None):
             native = _native_reference_offers(store, db, aware_datetime(at), diagnostic=diagnostic)
     else:
         native = _native_reference_offers(store, connection, aware_datetime(at), diagnostic=diagnostic)
+    if native[0] and (side_error := _native_counterparty_fill_error()):
+        # Keep native reference observations and pre-existing rejected rows
+        # intact; gate only new placements. Existing positions still parse
+        # their frozen v1 economics and settle without a quote reread.
+        return [], sorted(set(native[1]) | {side_error})
     if native[1] != ["IOL_REPO_REFERENCE_MISSING"]:
         # The normal model has no dependency on ownership of an unrelated
         # legacy operator directory. An existing invalid/stale source fails
@@ -302,6 +319,7 @@ def _repo_observation_diagnostic(snapshot, at):
 
 
 def _native_reference_offers(store, connection, at, *, diagnostic=None):
+    """Decode legacy *reference scenarios*, not new placement authority."""
     from datetime import datetime
     from decimal import Decimal
     from bs_instrument_contracts import decimal_value
