@@ -458,12 +458,13 @@ def render(p, destination, tab):
         return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales y cohortes SHADOW",
                             fields("family|Familia;strategy|Estrategia;cohort|Variante;sample_size|Observaciones medidas|count;"
                                    "hit_rate_gross_pct|Positivas bruto|percent;net_economic_observations|Con neto modelado|count;"
-                                   "hit_rate_modeled_net_pct|Positivas neto modelado|percent;state|Fuera de muestra|status"),
-                            (*SIGNAL_DETAIL, *fields("auc|AUC fuera de muestra;calibration|Calibración OOS")),
+                                   "hit_rate_modeled_net_pct|Positivas neto modelado|percent;net_cost_basis|Bases de costo y denominadores;state|Fuera de muestra|status"),
+                            (*SIGNAL_DETAIL, *fields("net_cost_basis|Bases de costo y denominadores;auc|AUC fuera de muestra;calibration|Calibración OOS")),
                             aggregate=True,
                             note="SHADOW mide variaciones del bid posterior al horizonte, no cierres de cartera. "
                                  "El neto es una sensibilidad de costos PAPER y no garantiza un fill. Las tasas cuentan "
-                                 "evaluaciones con dato válido sobre su propio denominador; los insumos repetidos no son "
+                                 "evaluaciones con dato válido sobre su propio denominador. Si hay bases de costo mixtas, se "
+                                 "informan sus tamaños por separado; no son una única tarifa. Los insumos repetidos no son "
                                  "independientes. No comparar con el win rate de cierres PAPER. AUC y calibración OOS "
                                  "requieren una muestra independiente.")
     if tab == "salidas":

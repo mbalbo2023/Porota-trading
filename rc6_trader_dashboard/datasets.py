@@ -398,6 +398,29 @@ def _signal_cohort_measurements(row):
     result = {"sample_size": observations, "observations": observations, "candidate_labels": candidates,
               "net_economic_observations": net, "net_candidate_labels": net_candidates,
               "distinct_native_market_inputs": distinct, "path_censored_observations": censored}
+    # Do not silently present mixed cost models as one versioned contract.
+    # Labels are fixed and counts must reconcile to the published net sample.
+    bases = {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": "Contrato PAPER congelado",
+        "LEGACY_GENERIC_FAMILY_SENSITIVITY": "Sensibilidad genérica",
+        "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY": "Multiplicador/tarifa nativa congelada",
+        "LEGACY_BASIS_NO_VERIFICADO": "Base histórica no verificada"}
+    def cost_basis(key, denominator):
+        value = row.get(key)
+        if (denominator is None or not isinstance(value, dict) or not set(value) <= set(bases)
+                or any(type(n) is not int or n <= 0 for n in value.values())
+                or sum(value.values()) != denominator):
+            return None
+        return value
+    net_bases = cost_basis("net_cost_basis_counts", net)
+    candidate_bases = cost_basis("net_candidate_cost_basis_counts", net_candidates)
+    if (net_bases is None or candidate_bases is None
+            or any(n > net_bases.get(k, 0) for k, n in candidate_bases.items())):
+        result["net_cost_basis"] = "NO_VERIFICADO"
+    elif not net_bases:
+        result["net_cost_basis"] = "Sin neto medido"
+    else:
+        result["net_cost_basis"] = "; ".join(f"{bases[k]}: {n} (candidatas: {candidate_bases.get(k, 0)})"
+            for k, n in sorted(net_bases.items()))
     identity = row.get("identity")
     if (isinstance(identity, (list, tuple)) and len(identity) == 5
             and all(isinstance(part, str) and part.strip() and part not in ("UNKNOWN", "NO_VERIFICADO") for part in identity)

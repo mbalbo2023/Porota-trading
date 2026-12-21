@@ -384,3 +384,119 @@ def test_pure_snapshot_variants_are_isolated_even_with_input_mutation(monkeypatc
     results = entry.evaluate_entry_snapshot(inp, registry, decision_at=inp["decision_at"])
     assert results["momentum-volatility:v1"]["decision"]["accepted"] is True
     assert inp["features"]["momentum"] == ".006" and inp["quote"]["ask"] == "100.2"
+
+
+def _native_etf_with_frozen_receipt(at, *, rebate=False):
+    from rc6_performance.costs import paper_cost_contract
+    payload = native_decision(at)
+    quote = payload["quote_used"]
+    quote.update(symbol="MERV", bid="99.9", ask="100", metadata_source="IOL_REST")
+    policy = paper_cost_contract("ACCIONES", "ARS", at, symbol="MERV", market="BYMA",
+        settlement="A-24HS", market_data_channel="IOL_REST")
+    payload["inputs_used"]["entry_signal_inputs"]["quantity"] = "100"
+    payload["inputs_used"]["economics"] = {
+        "cost_contract": policy.diagnostic(), "intraday_rebate_eligible": rebate}
+    return payload
+
+
+def test_frozen_local_etf_cost_rebate_must_not_be_replaced_by_family_default(tmp_path):
+    at = FREEZE.replace(month=12, day=16) + timedelta(minutes=2)
+    start = at - timedelta(minutes=2)
+    store = PaperStore(str(tmp_path / "source.db"))
+    _, cp = entry.evaluate_runtime_entry_signals(store.path, as_of=start, registry_config={"horizons": [60]})
+    payload = _native_etf_with_frozen_receipt(at)
+    insert_decision(store, payload)
+    _, cp = entry.evaluate_runtime_entry_signals(store.path, as_of=at+timedelta(seconds=5),
+        previous=cp, registry_config={"horizons": [60]})
+    label_time = at+timedelta(seconds=63)
+    future = native_book(label_time, symbol="MERV", bid="101.1", ask="101.2")
+    future["metadata_source"] = "IOL_REST"
+    insert_book(store, future)
+    report, _ = entry.evaluate_runtime_entry_signals(store.path, as_of=label_time+timedelta(seconds=1),
+        previous=cp, registry_config={"horizons": [60]})
+    label = report["experiments"][0]["labels"][0]
+    assert label["status"] == "MEDIDO"
+    # Fixture uses the explicitly frozen local ETF policy (buy 66.55, sell 67.28)
+    # rather than a generic share commission and an assumed daily rebate.
+    assert label["economic_sensitivity"]["status"] == "MODELED_PAPER_SENSITIVITY"
+    assert Decimal(label["economic_sensitivity"]["net"]) == Decimal("-23.83")
+    assert label["economic_sensitivity"]["cost_basis"] == "FROZEN_VERSIONED_PAPER_COST_CONTRACT"
+    assert report["cohorts"][0]["hit_rate_modeled_net"] == 0
+
+
+@pytest.mark.parametrize("damage", ["missing", "bad_digest", "missing_rebate", "identity_mismatch", "time_future"])
+def test_native_etf_cost_sensitivity_fails_closed_without_exact_frozen_authority(damage):
+    at = FREEZE.replace(month=12, day=16)
+    payload = _native_etf_with_frozen_receipt(at)
+    inputs = payload["inputs_used"]
+    diag = inputs["economics"]["cost_contract"]
+    if damage == "missing":
+        del inputs["economics"]
+    elif damage == "bad_digest":
+        diag["policy_sha256"] = "0"*64
+    elif damage == "missing_rebate":
+        del inputs["economics"]["intraday_rebate_eligible"]
+    elif damage == "identity_mismatch":
+        payload["quote_used"]["settlement"] = "INMEDIATA"
+    elif damage == "time_future":
+        at = FREEZE
+    label = {"decision_at": at.isoformat()}
+    future = {"bid": "101.1", "book_at": (at+timedelta(minutes=1)).isoformat()}
+    cost = entry._label_cost(payload, label, future, Decimal("100"))
+    assert cost["status"] == "NO_VERIFICADO"
+    assert "net_return" not in cost
+
+
+def test_missing_old_etf_receipt_retires_legacy_net_not_gross_and_keeps_valid_labels():
+    at = FREEZE.replace(month=12, day=16)
+    quote = _native_etf_with_frozen_receipt(at)["quote_used"]
+    record = {"input": {"quote": quote}, "labels": [
+        {"status": "MEDIDO", "gross_forward_return": ".01",
+         "economic_sensitivity": {"status": "MODELED_PAPER_SENSITIVITY", "net_return": ".001"}},
+        {"status": "MEDIDO", "gross_forward_return": ".02",
+         "economic_sensitivity": {"status": "MODELED_PAPER_SENSITIVITY", "net_return": ".002",
+            "cost_basis": "FROZEN_VERSIONED_PAPER_COST_CONTRACT"}}]}
+    entry._invalidate_archived_cost_labels(record)
+    assert record["labels"][0]["status"] == "MEDIDO"
+    assert record["labels"][0]["gross_forward_return"] == ".01"
+    assert record["labels"][0]["economic_sensitivity"]["status"] == "NO_VERIFICADO"
+    assert record["labels"][1]["economic_sensitivity"]["net_return"] == ".002"
+
+
+def test_native_etf_explicit_rebate_true_uses_frozen_cash_fee_and_no_double_spread():
+    at = FREEZE.replace(month=12, day=16)
+    payload = _native_etf_with_frozen_receipt(at, rebate=True)
+    label = {"decision_at": at.isoformat()}
+    future = {"bid": "101.1", "book_at": (at+timedelta(minutes=1)).isoformat()}
+    cost = entry._label_cost(payload, label, future, Decimal("100"))
+    assert Decimal(cost["costs"]["rebate"]) == Decimal("60.50")
+    assert Decimal(cost["net"]) == Decimal("36.67")
+    assert Decimal(cost["costs"]["spread"]) == 0 and cost["execution_guaranteed"] is False
+
+
+def test_resume_recalculates_legacy_active_etf_label_without_frozen_receipt(tmp_path):
+    at = FREEZE.replace(month=12, day=16) + timedelta(minutes=2)
+    cfg = {"horizons": [60]}
+    store = PaperStore(str(tmp_path / "source.db"))
+    _, cp = entry.evaluate_runtime_entry_signals(store.path, as_of=at-timedelta(minutes=2), registry_config=cfg)
+    insert_decision(store, _native_etf_with_frozen_receipt(at))
+    _, cp = entry.evaluate_runtime_entry_signals(store.path, as_of=at+timedelta(seconds=5), previous=cp, registry_config=cfg)
+    label_time = at+timedelta(seconds=63)
+    future = native_book(label_time, symbol="MERV", bid="101.1", ask="101.2")
+    future["metadata_source"] = "IOL_REST"
+    insert_book(store, future)
+    _, cp = entry.evaluate_runtime_entry_signals(store.path, as_of=label_time+timedelta(seconds=1), previous=cp, registry_config=cfg)
+    record = cp["active"]["d1"]
+    # Emulate a prior valid v1 checkpoint: original reader discarded economics
+    # and assigned the unfrozen, generic label, without modifying the source.
+    del record["payload"]["inputs_used"]["economics"]
+    record["labels"][0]["economic_sensitivity"] = {
+        "status": "MODELED_PAPER_SENSITIVITY", "net_return": ".002443485"}
+    cp["checkpoint_sha256"] = entry._fingerprint(cp)
+    report, _ = entry.evaluate_runtime_entry_signals(store.path, as_of=label_time+timedelta(seconds=2),
+        previous=cp, registry_config=cfg)
+    label = report["experiments"][0]["labels"][0]
+    assert label["status"] == "MEDIDO" and label["economic_sensitivity"]["status"] == "NO_VERIFICADO"
+    assert report["cohorts"][0]["net_economic_observations"] == 0
+    assert report["cohorts"][0]["hit_rate_modeled_net"] is None
+    assert report["registered"] == 1 and report["checkpoint_invalidation"] is None

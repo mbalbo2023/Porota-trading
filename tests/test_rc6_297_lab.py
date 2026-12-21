@@ -162,6 +162,8 @@ def test_signal_cohorts_publish_gross_and_modeled_net_with_separate_denominators
 
     records = [record(".02", ".01", True), record(".01", "-.01", True),
                record("-.01", None, False), record(".03", None, False)]
+    records[0]["labels"][0]["economic_sensitivity"]["cost_basis"] = "FROZEN_VERSIONED_PAPER_COST_CONTRACT"
+    records[1]["labels"][0]["economic_sensitivity"]["cost_basis"] = "LEGACY_GENERIC_FAMILY_SENSITIVITY"
     cohorts = lab._cohorts(records)
     assert len(cohorts) == 1
     row = cohorts[0]
@@ -169,6 +171,7 @@ def test_signal_cohorts_publish_gross_and_modeled_net_with_separate_denominators
     assert row["distinct_native_market_inputs"] == 1
     assert row["net_cost_status"] == {"MODELED_PAPER_SENSITIVITY": 2, "NO_VERIFICADO": 2}
     assert row["hit_rate_gross"] == .75 and row["hit_rate_modeled_net"] == .5
+    assert row["net_cost_basis_counts"] == {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": 1, "LEGACY_GENERIC_FAMILY_SENSITIVITY": 1}
 
     stored, page = dashboard({"as_of": at.isoformat(), "cohorts": cohorts, "experiments": records})
     assert stored["cohorts"][0]["hit_rate_gross"] == .75
@@ -185,6 +188,13 @@ def test_signal_cohorts_publish_gross_and_modeled_net_with_separate_denominators
     html = render(page, BY_KEY["analitica"], "senales")
     assert "75,00 %" in html and "50,00 %" in html
     assert "No comparar con el win rate de cierres PAPER" in html
+    assert "Contrato PAPER congelado: 1 (candidatas: 1)" in html
+    assert "Sensibilidad genérica: 1 (candidatas: 1)" in html
+    from rc6_trader_dashboard.datasets import _signal_cohort_measurements
+    malformed = dict(row, net_candidate_cost_basis_counts={"LEGACY_GENERIC_FAMILY_SENSITIVITY": 2})
+    assert _signal_cohort_measurements(malformed)["net_cost_basis"] == "NO_VERIFICADO"
+    records[0]["labels"][0]["economic_sensitivity"]["cost_basis"] = []
+    assert lab._cohorts(records)[0]["net_cost_basis_counts"]["LEGACY_BASIS_NO_VERIFICADO"] == 1
 
 
 @pytest.mark.parametrize("row", [
