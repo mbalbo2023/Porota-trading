@@ -21,11 +21,11 @@ def document(path):
     main="".join(link(r,r==primary) for r in release.PRIMARY_ROUTES)
     # Real navigation contract: current destination's submenu only.
     sub="".join(link(r,r==path) for r in release.SUBROUTES[view[0]])
-    return ("<!doctype html><html><body>"
+    return ("<!doctype html><html><head><meta charset='utf-8'></head><body>"
             "<div id='porota-paper-mode' aria-label='MODO SIMULACIÓN PRODUCTIVA'></div>"
             f"<nav id='porota-canonical-nav'>{main}</nav><nav class='subnav'>{sub}</nav>"
             "<header id='terminal-header'></header>"
-            f"<main id='terminal-content' data-view='{'/'.join(view)}'>Fixture</main></body></html>")
+            f"<main id='terminal-content' data-view='{'/'.join(view)}'>Fixture</main></body></html>").encode('ascii','xmlcharrefreplace').decode('ascii')
 
 
 def test_targeted_signals_requires_primary_and_subplot_clicks():
@@ -41,22 +41,24 @@ def test_targeted_signals_requires_primary_and_subplot_clicks():
                 return
             if r.request.is_navigation_request():
                 requested.append(path)
-            r.fulfill(status=200,content_type="text/html",headers={"x-porota-projection":release.PROJECTION_SCHEMA},
+            r.fulfill(status=200,headers={"content-type":"text/html; charset=utf-8","x-porota-projection":release.PROJECTION_SCHEMA},
                       body=document(path))
         page.route("**/*",route)
         page.goto(BASE+"/")
+        assert page.locator("#porota-paper-mode").get_attribute("aria-label") == "MODO SIMULACIÓN PRODUCTIVA"
+        assert page.locator("#porota-canonical-nav").get_by_role("link", name="Analítica", exact=True).count()==1
         assert page.locator(".subnav a[href='/analitica/senales']").count()==0
         # Reproduce the exact old runner: it can load the document via direct
         # fallback, but does NOT prove actual menu navigation.
         old={}
         release.audit_route(page,BASE,"/analitica/senales",release.CANONICAL_PATHS["/analitica/senales"],old)
-        assert old["verified"] and not old["menu_click_verified"] and old["navigation"]=="DIRECT_FALLBACK"
+        assert old["verified"] and not old["menu_click_verified"] and old["navigation"]=="DIRECT_FALLBACK", old
         page.goto(BASE+"/")
         requested.clear()
         row={}
         nav=navigate_signal_menu(page,BASE,release,row)
-        assert row["via_parent_menu"] and row["parent_navigation"]=="PRIMARY_MENU"
-        assert nav["verified"] and nav["menu_click_verified"] and nav["navigation"]=="SUBMENU"
+        assert row["via_parent_menu"] and row["parent_navigation"]=="PRIMARY_MENU", row
+        assert nav["verified"] and nav["menu_click_verified"] and nav["navigation"]=="SUBMENU", nav
         assert requested==["/analitica","/analitica/senales"]
         assert page.url==BASE+"/analitica/senales"
 
@@ -84,3 +86,4 @@ def test_route_contract_no_direct_fallback_accepted():
     with pytest.raises(ValueError,match="ANALYTICS_PARENT_MENU_UNVERIFIED"):
         navigate_signal_menu(page,BASE,FakeRelease(),{})
     assert calls==["/analitica"]
+
