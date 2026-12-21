@@ -1,0 +1,96 @@
+name: "RC6 · Independent dashboard semantic audit READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-287-continuity-20261214]
+    paths: ['.github/workflows/rc6-dashboard-semantic-audit-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  semantic-content:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-287-continuity-20261214' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    # RE-PIN these values to the exact new receipt AFTER Promote succeeds.
+    env:
+      AUDIT_ART_DATE: '2026-12-21'
+      DEPLOYMENT_SHA: 1a3d04d13ac483ab5eb3f7c21483f3ce73774013
+      SOURCE_SHA: 6af4a539b8df53817db452694de5f6569f4e4c88
+      SOURCE_TREE: 2fa2063cb50e7cb136d8e49cc9540fa6faea6943
+      ARTIFACT_ID: '17402749238'
+      ARTIFACT_DIGEST: 29f871b8ee9e635fb36d27e9cf10c59cb4ea0f25da92b47054da482078b27be3
+      DEPLOY_ATTEMPT: 50716183673-1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged text reader
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = 19215c94ff2f6f665c245602fc2fcf6f58b8357c
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          PY
+      - name: Local fixture, text semantics and read-only SQL syntax
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/semantic"
+          "$RUNNER_TEMP/semantic/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_audit_regression.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
+      - name: Audit actual menus and family text through the attested tunnel
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          result=0
+          for mode in menus families; do
+            "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_visual_audit.py --mode "$mode" --runtime "$RUNNER_TEMP/runtime.json" --receipt "$RUNNER_TEMP/evidence/$mode.json" || result=1
+          done
+          exit "$result"
+      - name: Preserve sanitized observation only
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dashboard-semantic-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/menus.json
+            ${{ runner.temp }}/evidence/families.json
+          retention-days: 30
+          if-no-files-found: error

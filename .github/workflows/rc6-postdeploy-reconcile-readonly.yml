@@ -1,4 +1,4 @@
-name: "RC6 #306 fine historical RCA and reconciliation 16–18 ART READ_ONLY"
+name: "RC6 #307 postdeploy historical reconciliation 16–18 ART READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
+          ref: 6af4a539b8df53817db452694de5f6569f4e4c88
           path: installed-code
           persist-credentials: false
       - name: Pin the installed release and exact receipt
@@ -32,16 +32,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 83012fbfe52f0049026ec83cff87f03eef9f14c6
-          test "$(git -C installed-code rev-parse HEAD)" = 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 204c027bd786e73fc5e731e6986faabb714eb625
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .name)" = porota-runtime-49919216573-1
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .expired)" = false
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453 --jq .digest)" = sha256:13ad6cc86aed53d7dd4f66db503d5c01586fd73a534e145bacd84df934826ae5
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 1a3d04d13ac483ab5eb3f7c21483f3ce73774013
+          test "$(git -C installed-code rev-parse HEAD)" = 6af4a539b8df53817db452694de5f6569f4e4c88
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 2fa2063cb50e7cb136d8e49cc9540fa6faea6943
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17402749238 --jq .name)" = porota-runtime-50716183673-1
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17402749238 --jq .expired)" = false
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17402749238 --jq .digest)" = sha256:29f871b8ee9e635fb36d27e9cf10c59cb4ea0f25da92b47054da482078b27be3
           umask 077
           mkdir -p "$RUNNER_TEMP/rc6-attestation"
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17056338453/zip > "$RUNNER_TEMP/rc6-attestation/runtime.zip"
-          echo '13ad6cc86aed53d7dd4f66db503d5c01586fd73a534e145bacd84df934826ae5  '"$RUNNER_TEMP/rc6-attestation/runtime.zip" | sha256sum --check -
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17402749238/zip > "$RUNNER_TEMP/rc6-attestation/runtime.zip"
+          echo '29f871b8ee9e635fb36d27e9cf10c59cb4ea0f25da92b47054da482078b27be3  '"$RUNNER_TEMP/rc6-attestation/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/rc6-attestation/runtime.zip" runtime.json > "$RUNNER_TEMP/rc6-attestation/runtime.json"
       - name: Check probe syntax, embedded query and snapshot fixture
         run: |
@@ -54,7 +54,7 @@ jobs:
               if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER":
                   compile(ast.literal_eval(stmt.value),"embedded","exec")
           PY
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/test_read_postdeploy_reconcile_fixture.py --baseline
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/test_read_postdeploy_reconcile_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
       - name: Read exact historical ledger and per-family causal receipts
         env:
@@ -66,12 +66,12 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py --phase baseline_diagnostic --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/fine_historical_rca_16_18.json" --deployment-sha 83012fbfe52f0049026ec83cff87f03eef9f14c6 --source-sha 23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b --source-tree 204c027bd786e73fc5e731e6986faabb714eb625 --image-id sha256:26b85ddc6e67e7231fc5eb24baec40cd0627e07203ad757770b0d0490aa433bc --attempt 49919216573-1
+          python3 -B ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/fine_historical_rca_16_18.json" --deployment-sha 1a3d04d13ac483ab5eb3f7c21483f3ce73774013 --source-sha 6af4a539b8df53817db452694de5f6569f4e4c88 --source-tree 2fa2063cb50e7cb136d8e49cc9540fa6faea6943 --image-id sha256:5b35c2f96408c7c2ded91da4c5ab2729f1f63c9d2363a383b89a3082e9332087 --attempt 50716183673-1
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-fine-rca-${{ github.run_id }}
+          name: rc6-postdeploy-reconcile-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/fine_historical_rca_16_18.json
           if-no-files-found: error
           retention-days: 30
