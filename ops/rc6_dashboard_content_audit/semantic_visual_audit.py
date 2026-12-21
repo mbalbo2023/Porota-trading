@@ -14,9 +14,10 @@ import re
 import time
 import traceback
 
-from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations)
+from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals)
 from semantic_sql import sql_cut
 from semantic_scope import classify
+from semantic_shadow_transport import shadow_cut
 
 STATUSES=frozenset("""PASS HOLD FAIL BLOCKED OK OPEN CLOSED CURRENT RUNNING READY DEGRADED SKIPPED
 STALE AVAILABLE UNAVAILABLE ERROR VERIFIED VERIFIED_CURRENT VERIFIED_HISTORICAL BLOCKED_BY_POLICY
@@ -90,7 +91,7 @@ def routes_for(mode,release,ui):
     return [(execution_url("/trading",f),"trading/resumen",False) for f in FAMILIES] + [
         ("/trading?family_view=fuentes&family="+f,"trading/resumen",False) for f in sources]
 
-def inspect(page,base,deadline,output,snapshot,mode,release,ui):
+def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
     paths=routes_for(mode,release,ui)
     output["expected"]=len(paths)
     page.goto(base+"/",wait_until="domcontentloaded",timeout=10000)
@@ -111,6 +112,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui):
                 raise ValueError("RELATED_TEXT_UNAVAILABLE")
             root=page.locator("#terminal-content")
             header=page.locator("#terminal-header")
+            shadow=shadow_cut(runtime) if mode=="menus" and path=="/analitica/senales" else None
             for device,width,height in (("desktop",1440,900),("tablet",800,1100)):
                 page.set_viewport_size(dict(width=width,height=height))
                 if time.monotonic()>=deadline:
@@ -131,6 +133,8 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui):
                     summary["sql"]=capacity(root,snapshot)
                 elif mode=="menus" and path=="/analitica":
                     summary["sql"]=performance(root,snapshot)
+                elif mode=="menus" and path=="/analitica/senales":
+                    summary["shadow_source"]=signals(evidence,rows,shadow)
                 elif mode=="menus" and path=="/trading/tesoreria":
                     summary["sql"]=fund_ledger(root,page,base,snapshot,deadline)
                 if path=="/analitica/experimentos":
@@ -142,6 +146,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui):
                     summary["experiments"]=experiment_reconciliation(scope)
                 summary["verified"]=(summary["verified"] and not(summary["overflow"] or summary["unexplained_labels"])
                     and summary.get("sql",{"matched":True})["matched"]
+                    and summary.get("shadow_source",{"matched":True})["matched"]
                     and summary.get("experiments",{"state":"RECONCILED"})["state"]=="RECONCILED"
                     and (path!="/sistema/validacion" or len(summary["milestones"])==12))
                 row[device]=summary
@@ -182,18 +187,19 @@ def main():
                 page.on("pageerror",lambda _:errors.append(1))
                 page.set_default_timeout(4500)
                 page.emulate_media(reduced_motion="reduce")
-                inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui)
+                inspect(page,base,deadline,output,before["snapshot"],args.mode,release,ui,runtime)
         after=sql_cut(runtime)
         output["sql_after"]=after["observed_at"]
         output["sql_values_stable"]=before["snapshot"]==after["snapshot"]
         output["real_orders_sent"]=0
         output["sql_source_comparisons"]=sum("sql" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
+        output["shadow_source_comparisons"]=sum("shadow_source" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
         if (not errors and output["sql_values_stable"] and len(output["surface"])==output["expected"]
                 and all(row["verified"] for row in output["surface"])
-                and (args.mode!="menus" or output["sql_source_comparisons"]==8)):
+                and (args.mode!="menus" or (output["sql_source_comparisons"]==8 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
-        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and eight home/capacity/performance/fund comparisons for menus; other business fields require their own source contracts."
+        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and eight home/capacity/performance/fund and two SHADOW COLD signal comparisons for menus; other business fields require their own source contracts."
     except Exception as error:
         output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
     finally:

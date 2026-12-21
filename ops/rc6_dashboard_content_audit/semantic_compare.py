@@ -255,3 +255,84 @@ def capacity(root,snapshot):
         checks["source_gap_explained"]=message in text
     return {"matched":all(checks.values()),"checks":checks,"receipt_state":state,
             "live_position_quota_certified":False}
+
+# These labels are the operator-facing RC6 contract, not CSS or JS roles.
+SIGNAL_RATES=(
+    ("Observaciones medidas","Positivas bruto","gross"),
+    ("Candidatas medidas bruto","Positivas bruto de candidatas","candidate_gross"),
+    ("Con neto modelado","Positivas neto modelado","modeled_net"),
+    ("Candidatas con neto modelado","Positivas neto modelado de candidatas","candidate_net"),
+)
+COST_BASES={
+    "FROZEN_VERSIONED_PAPER_COST_CONTRACT":"Contrato PAPER congelado",
+    "LEGACY_GENERIC_FAMILY_SENSITIVITY":"Sensibilidad genérica",
+    "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY":"Multiplicador/tarifa nativa congelada",
+    "LEGACY_BASIS_NO_VERIFICADO":"Base histórica no verificada",
+}
+
+def signal_rows_from_text(visible_rows,body,source):
+    """Compare actual visible dialog text to independently re-read labels.
+    Return only counts/boolean verdicts, never percentages or raw identities.
+    """
+    import json
+    checks={"source":source.get("status")=="OBSERVED"}
+    counts={"rate_fields":0,"denominator_fields":0,"cost_basis_fields":0,"identities":0}
+    body=norm(body)
+    checks["meaning"]=all(x in body for x in (
+        "no cierres de cartera","sensibilidad de costos PAPER y no garantiza un fill",
+        "su propio denominador","no son una única tarifa","no son independientes",
+        "No comparar con el win rate de cierres PAPER","requieren una muestra independiente"))
+    expected=source.get("visible_hot_page",[])
+    checks["row_count"]=checks["source"] and len(visible_rows)==len(expected) and len(expected)>0
+    if checks["row_count"]:
+        for i,(pairs,row) in enumerate(zip(visible_rows,expected,strict=True)):
+            prefix=f"row_{i+1}_"
+            # A repeated label with contradictory values is a visual defect.
+            fields={}
+            for label,shown in pairs:
+                label,shown=norm(label),norm(shown)
+                if label in fields and fields[label]!=shown:
+                    checks[prefix+"duplicate_field"]=False
+                fields[label]=shown
+            ident=fields.get("Identidad exacta","").split(" · ")
+            actual_hash=hashlib.sha256(json.dumps(ident,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+            checks[prefix+"identity"]=(len(ident)==5 and actual_hash==row["identity_sha256"]
+                and fields.get("Familia")==row["family"] and fields.get("Moneda")==row["currency"]
+                and fields.get("Estrategia")==row["strategy"] and fields.get("Variante")==row["variant"]
+                and fields.get("Variante de cohorte")==row["variant"]
+                and fields.get("Horizonte (s)")==money(row["horizon_seconds"])
+                and fields.get("Hora de entrada ART")==str(row["entry_hour_art"])
+                and fields.get("Generación")==source["generation_id"])
+            counts["identities"]+=1
+            checks[prefix+"distinct_and_censored"]=(fields.get("Entradas de mercado distintas")==money(row["distinct_market_inputs"],decimals=0)
+                and fields.get("Trayectorias censuradas")==money(row["path_censored"],decimals=0))
+            for denominator,rate,keyname in SIGNAL_RATES:
+                n=row[keyname+"_positive"]; d=row[keyname+"_denominator"]
+                correct=type(n) is int and type(d) is int and 0<=n<=d
+                checks[prefix+keyname+"_denominator"]=correct and fields.get(denominator)==money(d,decimals=0)
+                shown=fields.get(rate,"")
+                checks[prefix+keyname+"_rate"]=correct and (
+                    shown==money(Decimal(n)*100/Decimal(d))+" %" if d else
+                    "Sin observaciones medidas en este denominador."==shown)
+                counts["rate_fields"]+=1
+                counts["denominator_fields"]+=1
+            vals=row.get("net_cost_basis_counts")
+            candidates=row.get("net_candidate_cost_basis_counts")
+            def valid(value,den):
+                return (isinstance(value,dict) and set(value)<=set(COST_BASES)
+                        and all(type(n) is int and n>0 for n in value.values()) and sum(value.values())==den)
+            valid_bases=(valid(vals,row["modeled_net_denominator"]) and valid(candidates,row["candidate_net_denominator"])
+                         and all(n<=vals.get(k,0) for k,n in candidates.items()))
+            expected_basis=("; ".join(f"{COST_BASES[k]}: {n} (candidatas: {candidates.get(k,0)})" for k,n in sorted(vals.items()))
+                if valid_bases and vals else "Sin neto medido")
+            checks[prefix+"cost_bases"]=valid_bases and fields.get("Bases de costo y denominadores")==expected_basis
+            counts["cost_basis_fields"]+=1
+    return {"matched":all(checks.values()),"checks":checks,**counts,"rows_expected":len(expected),
+            "rows_observed":len(visible_rows),"source_generation":source.get("generation_id"),"source_state":source.get("status")}
+
+def signals(item,expected_rows,source):
+    dialogs={d["target"]:d["content"]["fields"] for d in item["dialogs"]}
+    # Preserve exact rendered order; compare only actual row-target details,
+    # not the separate technical "Estado de lectura" detail control.
+    visible=[dialogs[target] for target in expected_rows if target in dialogs]
+    return signal_rows_from_text(visible,item["surface"]["text"],source)

@@ -66,6 +66,8 @@ jobs:
           "$RUNNER_TEMP/semantic/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_audit_regression.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
       - name: Audit actual menus and family text through the attested tunnel
         env:
           DO_HOST: ${{ secrets.DO_HOST }}

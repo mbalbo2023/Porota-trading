@@ -66,6 +66,7 @@ COMPARISONS = {
     "/en-vivo/capacidad": ("SQL_BRACKET", ("BOUNDED_HISTORICAL_EMERGENCY_POSITION_RECEIPT", "NO_LIVE_CLAIM")),
     "/analitica": ("SQL_BRACKET", ("LATEST_PAPER_CLOSE_PERIOD", "NET_WIN_RATE", "NET_PNL", "FEES", "LAST_CLOSE_PER_CURRENCY")),
     "/trading/tesoreria": ("SQL_BRACKET", ("FCI_CYCLE_COUNTS", "FULL_BOUNDED_FCI_PRIMARY_MOVEMENTS")),
+    "/analitica/senales": ("COLD_WITNESS", ("FOUR_RATE_DENOMINATORS", "ZERO_SAMPLE_NOT_ZERO_RATE", "COST_BASIS_COUNTS", "EXACT_IDENTITY", "GENERATION_AND_HORIZON", "DISCLAIMERS")),
     "/analitica/experimentos": ("VISIBLE_TEXT_ARITHMETIC", ("REGISTERED_CASES", "RETAINED_SAMPLE", "HORIZON_COUNTS")),
     "/sistema/validacion": ("VISIBLE_TEXT_STRUCTURE", ("M0_TO_M11", "CURRENT_STATE_AND_CRITERIA")),
 }
@@ -80,6 +81,6 @@ def classify(path):
     if path.startswith("/trading?family_view=fuentes"):
         src=("FAMILY_SOURCE_RECEIPTS","PROVIDER_RECEIPTS")
     mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
-    return dict(source_classes=src,comparison_type=mode,independently_compared_fields=fields if mode=="SQL_BRACKET" else (),
-                rendered_semantic_fields=fields if mode!="SQL_BRACKET" else (),
+    return dict(source_classes=src,comparison_type=mode,independently_compared_fields=fields if mode in ("SQL_BRACKET","COLD_WITNESS") else (),
+                rendered_semantic_fields=fields if mode not in ("SQL_BRACKET","COLD_WITNESS") else (),
                 other_fields_source_verified=False)
