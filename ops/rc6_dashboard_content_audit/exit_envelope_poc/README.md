@@ -1,0 +1,2 @@
+# Exit envelope / OFFHOST RESEARCH
+14 synthetic unit tests passed; not a deployed gate, no I/O/entry authority. Existing 5s policy retained, exact provider/generation/portfolio/book expiry, no inferred 120/min rate; bounded by measured wire rate, remaining room, actual pacing, exact successfully rehearsed portfolio. Source #50713766769 artifact SHA in descriptive.json contains only degraded rounds; do not infer total ready success or capacity. Sector-aware preference may reuse existing sector_verdict and current risk budget; no relaxation, no predicted P&L.
