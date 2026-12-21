@@ -1035,6 +1035,7 @@ class Projection:
             result = gate.get("final_result")
             buy_without_result = row.get("action") == "BUY" and not result
             row.update(features=features, evidence=payload, gates=gate,
+                       decision_source=row.get("source"),
                        strategy=row.get("strategy_version"), as_of=row.get("decided_at"),
                        family=features.get("asset_class") or features.get("family"),
                        market=features.get("market"), currency=features.get("currency"), settlement=features.get("settlement"),

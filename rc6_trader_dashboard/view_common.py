@@ -60,7 +60,9 @@ _DECISION_STAGE_DETAIL = fields("observed_signal_reason|Resultado de la señal o
 _DECISION_EVIDENCE = fields("reason|Motivo registrado;identity_reason|Fuente de la identidad;"
                             "exit_admission|Lector EXIT al decidir|exit_admission;provider_clock|Reloj del libro|time;"
                             "receipt_clock|Cotización observada|time;liquidity|Puntas y profundidad;"
-                            "decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual")
+                            "decision_key|ID de evidencia;evidence|Evidencia contemporánea;gates|Evaluación factual;"
+                            "decision_source|Origen del registro de decisión;source|Fuente de identidad y cotización;"
+                            "as_of|Reloj de la fuente|time;freshness|Freshness|status;reason|Motivo;entry_authority|Autoridad de entrada")
 
 
 def decision_detail(row):
