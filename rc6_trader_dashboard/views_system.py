@@ -39,15 +39,18 @@ def render(p, destination, tab):
             p, destination, tab, p.workers(), "Salud crítica", WORKERS, worker_detail, identity=False, evidence=False)
     if tab == "salud":
         state = p.runtime
+        worker_page = p.workers()
+        worker_states = {row.get("worker"): row.get("state") for row in worker_page.rows}
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
                                 "observer_state · reloj de proceso", kind="status"),
                          metric("Seguridad de órdenes reales", state.get("real_orders_sent"),
                                 "Contador factual; desconocido no equivale a cero", kind="number"),
-                         metric("Selector dinámico SHADOW", next((r["state"] for r in p.workers().rows
-                                if r["worker"] == "Selector dinámico SHADOW"), None),
-                                "Estado del selector en el corte", kind="status")))
+                         metric("Selector operativo PAPER", worker_states.get("Selector operativo PAPER"),
+                                "Prioridad de observación; sin autoridad BUY", kind="status"),
+                         metric("Aprendizaje SHADOW", worker_states.get("Aprendizaje SHADOW"),
+                                "Laboratorio; sin efecto sobre admisión PAPER", kind="status")))
         return "<div class='metric-grid'>" + cards + "</div>" + render_table(
-            p, destination, tab, p.workers(), "Salud de runtime y workers", WORKERS, worker_detail,
+            p, destination, tab, worker_page, "Salud de runtime y workers", WORKERS, worker_detail,
             identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":

@@ -233,7 +233,7 @@ def worker_detail(row):
         elif row.get("variant_results") is not None:
             columns += fields("variant_results|Resultado por variante del corte|variant_results")
         return columns
-    if row.get("worker") == "Selector dinámico SHADOW":
+    if row.get("worker") in {"Selector operativo PAPER", "Aprendizaje SHADOW"}:
         columns = fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;"
                          "last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
         return tuple(field for field in columns if row.get(field.key) is not None)
