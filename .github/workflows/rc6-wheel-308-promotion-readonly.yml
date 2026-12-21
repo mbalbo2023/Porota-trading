@@ -1,4 +1,4 @@
-name: "RC6 #308 original preopen depth and units evidence READ_ONLY"
+name: "RC6 #308 final immediate preflight exposure and wheel ledger READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -55,7 +55,7 @@ jobs:
                   compile(ast.literal_eval(stmt.value),"embedded","exec")
           PY
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
-      - name: Read existing verified selection and preopen quality receipt
+      - name: Read live ledger and per-family causal receipts
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -65,13 +65,13 @@ jobs:
           set -Eeuo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
-          python3 -B ops/rc6_dashboard_content_audit/read_wheel_after_308.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/wheel_308_preopen_quality.json" --deployment-sha 79590451218674e55534c81b913f9b360bdf858c --source-sha 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e --source-tree dfd110a22afa3f08a878d842d648bec0a3196e2b --image-id sha256:b71d211a826820acc6937f8db781c7ef90ddf46b832211a68b892ec7724baf1d --attempt 50730849026-1
+          python3 -B ops/rc6_dashboard_content_audit/read_wheel_after_308.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/wheel_308_pre_promotion.json" --deployment-sha 79590451218674e55534c81b913f9b360bdf858c --source-sha 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e --source-tree dfd110a22afa3f08a878d842d648bec0a3196e2b --image-id sha256:b71d211a826820acc6937f8db781c7ef90ddf46b832211a68b892ec7724baf1d --attempt 50730849026-1
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-wheel-308-preopen-quality-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/wheel_308_preopen_quality.json
+          name: rc6-wheel-308-pre-promotion-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/wheel_308_pre_promotion.json
           if-no-files-found: error
           retention-days: 30
 
