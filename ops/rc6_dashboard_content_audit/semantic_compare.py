@@ -393,8 +393,11 @@ def signal_rows_from_text(visible_rows,body,source):
                 if valid_bases and vals else "Sin neto medido")
             checks[prefix+"cost_bases"]=valid_bases and fields.get("Bases de costo y denominadores")==expected_basis
             counts["cost_basis_fields"]+=1
-    return {"matched":all(checks.values()),"checks":checks,**counts,"rows_expected":len(expected),
+    from semantic_audit_status import signal_scope
+    result={"matched":all(checks.values()),"checks":checks,**counts,"rows_expected":len(expected),
             "rows_observed":len(visible_rows),"source_generation":source.get("generation_id"),"source_state":source.get("status")}
+    result.update(signal_scope(source,result))
+    return result
 
 def signals(item,expected_rows,source):
     dialogs={d["target"]:d["content"]["fields"] for d in item["dialogs"]}

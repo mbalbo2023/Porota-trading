@@ -7,6 +7,7 @@ from scripts.porota_actions_host import connection,ssh_run
 import read_dashboard as ui
 from semantic_compare import row_expectations,ledger_row_witness,table_detail_expectations,interpret,detail_title_and_table_coverage
 from same_row_decisions import visible_keys
+from semantic_audit_status import reason_row_scope
 HOST=r'''
 import json,sys,os,pwd,subprocess
 from pathlib import Path
@@ -73,7 +74,7 @@ try:
     immutable={k:v for k,v in proof["checks"].items() if not k.endswith("_reason")}
     ui_result=interpret(item,rows,header.evaluate(ui.TEXT))
     table=detail_title_and_table_coverage(item["table_contract"],item)
-    out["device"][device]={"proof":proof,"immutable_matched":all(immutable.values()),"reason_postrender_matches":sum(mutable.values()),"reason_postrender_compared":len(mutable),"reason_version_at_render":"NO_VERIFICADO","ui_verified":ui_result["verified"],"table":{k:v for k,v in table.items() if k!="per_table"}}
+    out["device"][device]={"proof":proof,"immutable_matched":all(immutable.values()),"reason_postrender_matches":sum(mutable.values()),"reason_postrender_compared":len(mutable),**reason_row_scope(proof),"ui_verified":ui_result["verified"],"table":{k:v for k,v in table.items() if k!="per_table"}}
  if all(d["immutable_matched"] and d["ui_verified"] and d["table"]["matched"] for d in out["device"].values()) and len(out["device"])==2:out["state"]="IMMUTABLE_FIELDS_VALIDADO_RUNTIME"
 except Exception as exc:
  out.update(error=type(exc).__name__,line=traceback.extract_tb(exc.__traceback__)[-1].lineno)

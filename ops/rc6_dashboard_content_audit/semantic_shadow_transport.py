@@ -56,7 +56,8 @@ def shadow_cut(runtime):
     with connection(os.environ) as (ssh,_,_target):
         received=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=script.encode(),timeout=30)
     if received.returncode or len(received.stdout)>262144:
-        return {"status":"NO_VERIFICADO","state":"NO_VERIFICADO"}
+        return {"status":"NO_VERIFICADO","state":"NO_VERIFICADO",
+                "reason":"SOURCE_TRANSPORT_FAILED" if received.returncode else "SOURCE_RESPONSE_TOO_LARGE"}
     result=json.loads(received.stdout)
     if result.get("status")=="OBSERVED" and (result.get("source_sha"),result.get("source_tree"))!=(expected["source_sha"],expected["source_tree"]):
         raise ValueError("SHADOW_WITNESS_RELEASE")
