@@ -1,4 +1,4 @@
-name: "RC6 #308 second pre-promotion exposure and ledger READ_ONLY"
+name: "RC6 #308 third pre-promotion current wheel accounting READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]

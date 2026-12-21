@@ -164,6 +164,27 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                 "nonfund_flat":all(x==0 for x in values.values()),
                 "note":"READ_ONLY_PRECHECK_NOT_LOCKED_HANDOFF"}
     part(out,"deployment_exposure",deployment_exposure,3)
+    def current_wheel_accounting():
+        day=now.astimezone(tz).date()
+        start=datetime.combine(day,time.min,tzinfo=tz).isoformat()
+        cut=now.isoformat()
+        opened=limited(db.execute("SELECT asset_class,currency,opened_at FROM paper_positions WHERE source='PRODUCTION_PAPER' AND julianday(opened_at)>=julianday(?) AND julianday(opened_at)<=julianday(?) LIMIT 5001",(start,cut)),5000)
+        closed=limited(db.execute("SELECT asset_class,currency,closed_at,net_pnl,entry_cost,exit_cost,close_reason FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED' AND julianday(closed_at)>=julianday(?) AND julianday(closed_at)<=julianday(?) LIMIT 5001",(start,cut)),5000)
+        groups=defaultdict(lambda:{"opens":0,"closes":0,"wins":0,"net":Decimal(0),"fees":Decimal(0)})
+        causes=Counter()
+        for family,cur,opened_at in opened:
+            assert datetime.fromisoformat(opened_at).astimezone(tz).date()==day and datetime.fromisoformat(opened_at)<=now
+            groups[tag(family),tag(cur)]["opens"]+=1
+        for family,cur,ended,net,entry_fee,exit_fee,reason in closed:
+            assert datetime.fromisoformat(ended).astimezone(tz).date()==day and datetime.fromisoformat(ended)<=now
+            net=Decimal(num(net))
+            g=groups[tag(family),tag(cur)]
+            g["closes"]+=1;g["wins"]+=int(net>0);g["net"]+=net;g["fees"]+=Decimal(num(entry_fee))+Decimal(num(exit_fee))
+            causes[tag(reason)]+=1
+        return {"status":"OBSERVED","session_art":day.isoformat(),"spot_ledger_only":True,
+                "opens":len(opened),"closes":len(closed),"close_causes":dict(causes),
+                "by_family_currency":[{"family":k[0],"currency":k[1],**{f:str(v) if isinstance(v,Decimal) else v for f,v in g.items()}} for k,g in sorted(groups.items())]}
+    part(out,"current_wheel_accounting",current_wheel_accounting,5)
     deadline=clock.monotonic()+1
     assert db.total_changes==0 and db.in_transaction and tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)
     print(json.dumps(out,allow_nan=False,separators=(",",":")))
@@ -254,7 +275,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("historical_census",{}).get("all_match") is True
+    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("historical_census",{}).get("all_match") is True and result.get("current_wheel_accounting",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"LIVE_WHEEL_RECEIPT",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
