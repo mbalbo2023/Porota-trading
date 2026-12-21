@@ -1,0 +1,152 @@
+--- a/rc6_shadow_runtime/families.py
++++ b/rc6_shadow_runtime/families.py
+@@ -134,7 +134,16 @@
+     def __init__(self, rows, empty_fields=None):
+         super().__init__(rows)
+         self.empty_fields=empty_fields
+-        self.field_views = tuple(view for row in self for view in _views(row))
++        self._field_views = None
++
++    @property
++    def field_views(self):
++        # quote_for passes these rows into _quote, which creates a separate
++        # normalized _FieldRows and never consumes the original view tree.
++        # Decode the original only if a family field actually consumes it.
++        if self._field_views is None:
++            self._field_views = tuple(view for row in self for view in _views(row))
++        return self._field_views
+ 
+ 
+ def _field(name, rows, *, at, ttl=QUOTE_TTL_SECONDS, static=False, signed=False, numeric=False):
+@@ -142,8 +151,15 @@
+     views = getattr(rows, "field_views", None)
+     if views is None:
+         views = (view for row in rows for view in _views(row))
++    aliases = _ALIASES.get(name, (name,))
+     for view in views:
+-        value = next((view[key] for key in _ALIASES.get(name, (name,)) if view.get(key) is not None), None)
++        # Keep the original alias precedence and the exact None/missing
++        # distinction without allocating a generator for every evidence view.
++        value = None
++        for key in aliases:
++            value = view.get(key)
++            if value is not None:
++                break
+         if value is None:
+             continue
+         envelope = dict(view)
+@@ -572,6 +588,9 @@
+     empty_fields={} if compact_missing else None
+     quotes = {}
+     selected_options, excluded_options = [], []
++    # A cut has one immutable as_of. It has exactly one US session phase;
++    # preserve a separate result dictionary for each CEDEAR.
++    us_session = None
+ 
+     def quote_for(key):
+         # Resolve only quotes actually consumed by a family/underlying. Keep
+@@ -581,14 +600,17 @@
+         return quotes[key]
+ 
+     def equity(record, *, as_of):
++        nonlocal us_session
+         key = identity(record)
+         result = {"status": "OBSERVE_ONLY", "quote": quote_for(key),
+                   "entry_authority": False, "momentum_signal": "NOT_EVALUATED_BY_FAMILY_OBSERVER"}
+         if key[1] == "CEDEARS":
+             rows = _FieldRows(evidence[key],empty_fields)
++            if us_session is None:
++                us_session = calendar_status(at)
+             result["cedear_features"] = {
+                 "ratio": _field("ratio", rows, at=at, ttl=86400, static=True, numeric=True),
+-                "underlying_us_session": calendar_status(at),
++                "underlying_us_session": dict(us_session),
+                 "ccl": _field("ccl", rows, at=at, numeric=True),
+                 "local_divergence": _field("local_divergence", rows, at=at, signed=True, numeric=True),
+             }
+@@ -727,13 +749,15 @@
+                                         "lifecycle_called": False, "entry_authority": False}
+         instruments.append({"identity": list(key), **report, "status": "OBSERVE_ONLY"})
+     counts = Counter(str(row["identity"][1] or "UNKNOWN") for row in instruments)
++    dispatch_counts = Counter(str(row["identity"][1] or "UNKNOWN") for row in instruments
++                              if row.get("handler_result") is not None)
+     fixed_income_selection = _fixed_income_priority(instruments, at)
+     families = []
+     references = _family_references(sources, at)
+     for name in sorted(FAMILIES | set(counts)):
+         route = strategy_route(name)
+         families.append({**route, "status": "OBSERVE_ONLY", "catalog_count": counts[name],
+-                         "dispatch_count": sum(row.get("handler_result") is not None for row in instruments if str(row["identity"][1] or "UNKNOWN") == name),
++                         "dispatch_count": dispatch_counts[name],
+                          "reference_evidence": references.get(name, {}),
+                          "entry_authority": False})
+     selected_options.sort(key=lambda row: (row["identity"][2:5], row["underlying"], stamp(row["expires_at"]), row["moneyness"], row["spread_bps"],
+--- a/rc6_shadow_runtime/lab.py
++++ b/rc6_shadow_runtime/lab.py
+@@ -95,6 +95,20 @@
+     return digest({key: value for key, value in checkpoint.items() if key != "checkpoint_sha256"})
+ 
+ 
++def _checkpoint_seal(checkpoint):
++    """Hash and bound the exact canonical UTF-8 object without a second copy."""
++    unsigned = {key: value for key, value in checkpoint.items() if key != "checkpoint_sha256"}
++    raw = canonical(unsigned).encode()
++    fingerprint = hashlib.sha256(raw).hexdigest()
++    # Canonical JSON objects use "," and ":" separators and no whitespace.
++    # Insertion of the single fixed, ASCII digest member adds the same UTF-8
++    # bytes regardless of sorted key placement. The braces already exist.
++    member_bytes = len(canonical({"checkpoint_sha256": fingerprint}).encode()) - 2
++    sealed_bytes = len(raw) + member_bytes + bool(unsigned)
++    checkpoint["checkpoint_sha256"] = fingerprint
++    return sealed_bytes
++
++
+ def _book(row):
+     # An absent native clock is never replaced by observation/capture time.
+     keys = ("symbol", "asset_class", "settlement", "currency", "market", "bid", "ask",
+@@ -500,8 +514,12 @@
+         "fees": {family: asdict(paper_fee_model(family)) for family in ("ACCIONES", "CEDEARS", "ETFS")},
+         "limits": [row_limit, MAX_ACTIVE, MAX_ARCHIVED, MAX_IDENTITIES, HISTORY_POINTS, MODEL_HORIZON_SECONDS, MIN_MODEL_LABELS]})
+     invalidated = None
++    previous_bytes = None
+     if previous:
+-        if len(canonical(previous).encode()) > MAX_CHECKPOINT_BYTES:
++        # The same canonical bytes establish the size bound and supply the
++        # isolated mutable JSON clone. Never borrow or mutate the predecessor.
++        previous_bytes = canonical(previous).encode()
++        if len(previous_bytes) > MAX_CHECKPOINT_BYTES:
+             invalidated = "CHECKPOINT_CAPACITY_EXCEEDED"
+         elif previous.get("schema") != SCHEMA or previous.get("checkpoint_sha256") != _checkpoint_hash(previous):
+             invalidated = "CHECKPOINT_SCHEMA_OR_DIGEST_INVALID"
+@@ -510,8 +528,11 @@
+         elif stamp(previous["last_as_of"]) > at:
+             raise ValueError("SHADOW_LAB_TIME_REVERSED")
+     prior = None if invalidated else previous
++    if invalidated:
++        previous_bytes = None
+     source_key, tails, rows, existing, truncated = _read(database, at, prior, row_limit)
+     if not rows:
++        previous_bytes = None
+         if prior and (source_key != prior.get("source_key") or tails != prior.get("cursors")):
+             invalidated = "SOURCE_CHANGED_OR_CURSORS_REVERSED"
+         checkpoint = {"schema": SCHEMA, "source_key": source_key, "started_at": at.isoformat(),
+@@ -521,7 +542,8 @@
+         report = {"status": "START_AT_CURRENT_TAIL", "unverified_reason": "EXISTING_ENTRIES_NOT_RECONSTRUCTED",
+                   "existing_open_entries_unverified": existing, "entries": [], "entry_hour_cohorts": []}
+     else:
+-        checkpoint = _json(prior)
++        checkpoint = json.loads(previous_bytes) if previous_bytes is not None else _json(prior)
++        previous_bytes = None
+         rejections, registered = Counter(), 0
+         for table, batch in rows.items():
+             for row in batch:
+@@ -622,8 +644,7 @@
+                   "dropped_entries": checkpoint["dropped_entries"], "rejections": dict(rejections),
+                   "entries": entries, "entry_hour_cohorts": _cohorts(entries)}
+         checkpoint["last_as_of"] = at.isoformat()
+-    checkpoint["checkpoint_sha256"] = _checkpoint_hash(checkpoint)
+-    if len(canonical(checkpoint).encode()) > MAX_CHECKPOINT_BYTES:
++    if _checkpoint_seal(checkpoint) > MAX_CHECKPOINT_BYTES:
+         raise ValueError("SHADOW_LAB_CHECKPOINT_CAPACITY_EXCEEDED")
+     report.update(schema=SCHEMA, as_of=at.isoformat(), mode="SHADOW", decision_effect="NONE",
+                   real_orders_sent=0, real_order_routes=[], real_routes="NOT_CALLED",
