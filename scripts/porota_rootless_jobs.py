@@ -114,6 +114,18 @@ LEARNING_P7_FAILURE_PHASES = frozenset({
     "PAPER_EXIT_TRIGGERS", "PAPER_CAUCIONES", "PAPER_FAMILY_LIFECYCLE", "PAPER_FAMILY_LIFECYCLE_EVENTS",
     "PAPER_FUTURE_POSITIONS", "PAPER_FI_CASH_ENTRIES", "OPERATION_RECONCILIATION", "ROSTER", "LEGACY_GATE_REASONS",
 })
+# Mirror the installed child's closed phase vocabulary without importing the
+# child producer into the rootless host process.
+LEARNING_SCALPING_FAILURE_PHASES = frozenset({
+    "SOURCE_IDENTITY_INITIAL", "CHECKPOINT_OPEN", "SOURCE_SNAPSHOT",
+    "SOURCE_IDENTITY_SNAPSHOT", "SOURCE_SCHEMA", "CHECKPOINT_LOOKUP",
+    "SOURCE_CANDIDATE_ROSTER", "SOURCE_CANDIDATE_PREFIX", "SOURCE_CYCLE_ROSTER",
+    "CHECKPOINT_CREATE", "SOURCE_CHUNK", "CHECKPOINT_SAVE", "SOURCE_IDENTITY_RECHECK",
+    "CHECKPOINT_COMMIT", "REPORT_BUILD", "REPORT_ENCODE", "PUBLICATION_PREPARE",
+    "PUBLICATION_REPLACE", "PUBLICATION_CONFIRM",
+})
+LEARNING_FAILURE_PHASES = {"paper_retrospective": LEARNING_P7_FAILURE_PHASES,
+                           "scalping": LEARNING_SCALPING_FAILURE_PHASES}
 LEARNING_COVERAGE_BOOLS = frozenset({"all_retained_rows_read", "all_retained_rows_scanned", "cycle_capture_complete",
                                       "candidate_linkage_finalized"})
 LEARNING_COVERAGE_INTS = frozenset({"sessions", "unreconciled_positions", "candidate_source_rows",
@@ -653,8 +665,8 @@ def _learning_component_summary(key, value):
     result = {"state": state if isinstance(state, str) and state in LEARNING_STATES else "NO_VERIFICADO",
               "state_recognized": isinstance(state, str) and state in LEARNING_STATES,
               "reason": _learning_reason(row.get("reason")), "counts": {}, "invalid_counters": [], "coverage": {},
-              "failure_phase": (phase if key == "paper_retrospective" and isinstance(phase, str)
-                                and phase in LEARNING_P7_FAILURE_PHASES else None)}
+              "failure_phase": (phase if isinstance(phase, str)
+                                and phase in LEARNING_FAILURE_PHASES.get(key, ()) else None)}
     counts = row.get("counts") if isinstance(row.get("counts"), dict) else row
     for name in LEARNING_COUNTERS[key]:
         if name not in counts:
@@ -757,8 +769,8 @@ def _learning_failure_receipt_valid(value, release):
                 or type(row["state_recognized"]) is not bool
                 or row["reason"] is not None and row["reason"] not in LEARNING_REASON_CODES):
             return False
-        if row["failure_phase"] is not None and (key != "paper_retrospective"
-                or row["failure_phase"] not in LEARNING_P7_FAILURE_PHASES):
+        if row["failure_phase"] is not None and (not isinstance(row["failure_phase"], str)
+                or row["failure_phase"] not in LEARNING_FAILURE_PHASES.get(key, ())):
             return False
         counts, invalid, coverage = row["counts"], row["invalid_counters"], row["coverage"]
         if (not isinstance(counts, dict) or not set(counts) <= set(LEARNING_COUNTERS[key])

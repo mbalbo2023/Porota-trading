@@ -1,7 +1,7 @@
 """Exact IOL REST PAPER observations and reviewed nominal economics."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -132,7 +132,17 @@ def iol_native_book_fields(book, identity):
     except IOLRestError as exc:
         raise ValueError("FI_IOL_GATEWAY_BOOK_DEPTH_OR_CLOCK_UNVERIFIED") from exc
     if seen - aware_datetime(captured.provider_at) > timedelta(seconds=MAX_BOOK_AGE_SECONDS):
-        raise ValueError("FI_IOL_GATEWAY_BOOK_STALE")
+        error = ValueError("FI_IOL_GATEWAY_BOOK_STALE")
+        if book["consumer"] == "exit_reader":
+            # A rejected book has no execution authority. Preserve only the
+            # validated clocks and digest, never payload, prices or sizes.
+            error.fi_stale_evidence = {
+                "provider_at": aware_datetime(captured.provider_at).astimezone(timezone.utc).isoformat(),
+                "received_at": seen.astimezone(timezone.utc).isoformat(),
+                "asset_at": asset_seen.astimezone(timezone.utc).isoformat(),
+                "raw_depth_sha256": book["raw_depth_sha256"],
+            }
+        raise error
     if bid > ask:
         raise ValueError("FI_IOL_GATEWAY_BOOK_CROSSED")
     return {"book_at": captured.provider_at, "observed_at": captured.received_at,
