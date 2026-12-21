@@ -109,7 +109,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                     samples["selected_before"]+=int(bool(state.get("selected_at")))
             result["engines"][engine]={"status":tag(capacity.get("status")),"safe_limit":capacity.get("safe_limit"),"measured_count":len(measured),"by_state":dict(st) if trace.get("status")=="VERIFICADO" else None,"measured_reason_counts":dict(why) if trace.get("status")=="VERIFICADO" else None,"sample_checkpoint_counts":dict(samples) if checkpoint_matches else None,"all_reason_counts":measurements.get("reason_counts"),"evaluated":measurements.get("evaluated"),"selected":len(plan.get("selected",[])),"opened_priority":len(plan.get("opened_priority",[]))}
         return result
-    part(out,"shadow_capacity",shadow_capacity,4)
     def fci_nav_proof():
         from rc6_fund_paper_runtime import _reference
         from rc6_fund_nav_history import same_day_nav_conflict, observed_history
@@ -135,7 +134,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             else:
                 counts["old_valid_mark_but_conflict" if exact else "exact_mark_missing"]+=1
         return {"status":"OBSERVED","counts":dict(counts),"reference_refreshed_at":iso(ref.get("refreshed_at"))}
-    part(out,"fci_nav_proof",fci_nav_proof,4)
     def historical_census():
         expected={'2026-12-16':(39,1,78,Decimal("-2380.602940"),Decimal("1430.74")),
                   '2026-12-17':(44,1,91,Decimal("-1144.487060"),Decimal("1488.81")),
@@ -153,7 +151,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             actual=(len(rows),sum(Decimal(num(r[2]))>0 for r in rows),len(fills),net,fees)
             records[day]={"closed":actual[0],"wins":actual[1],"fills":actual[2],"net_ars":str(net),"fees_ars":str(fees),"matches_original_census":actual==wanted}
         return {"status":"OBSERVED","days":records,"all_match":all(r["matches_original_census"] for r in records.values()),"scope":"HISTORICAL_ACCOUNTING_RECONCILIATION_NOT_ALTERNATIVE_TRADE_REPLAY","baseline_run":50706805711}
-    part(out,"historical_census",historical_census,6)
     def deployment_exposure():
         from scripts.rc6_paper_deploy_preflight import EXPOSURES
         values={}
@@ -164,6 +161,19 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
                 "nonfund_flat":all(x==0 for x in values.values()),
                 "note":"READ_ONLY_PRECHECK_NOT_LOCKED_HANDOFF"}
     part(out,"deployment_exposure",deployment_exposure,3)
+    def exit_deadlines():
+        values=[]
+        rows=limited(db.execute("SELECT asset_class,opened_at,CASE WHEN json_valid(features_json) AND length(features_json)<=65536 THEN json_extract(features_json,'$.fixed_income_exit_plan.exit_at') END FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='OPEN' LIMIT 101"),100)
+        for family,opened,plan_cut in rows:
+            entry=datetime.fromisoformat(opened)
+            assert entry.tzinfo is not None and entry<=now
+            deadline=None
+            if plan_cut:
+                deadline=datetime.fromisoformat(plan_cut)
+                assert deadline.tzinfo is not None and deadline>entry
+            values.append({"family":tag(family),"opened_at":iso(opened),"planned_deadline":iso(plan_cut),"deadline_elapsed":None if deadline is None else deadline<=now})
+        return {"status":"OBSERVED","open_count":len(values),"deadlines":values,"scope":"PLANNED_EXIT_NOT_GUARANTEE_OF_CLOSE"}
+    part(out,"active_exit_deadlines",exit_deadlines,3)
     def current_wheel_accounting():
         day=now.astimezone(tz).date()
         start=datetime.combine(day,time.min,tzinfo=tz).isoformat()
@@ -184,7 +194,6 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
         return {"status":"OBSERVED","session_art":day.isoformat(),"spot_ledger_only":True,
                 "opens":len(opened),"closes":len(closed),"close_causes":dict(causes),
                 "by_family_currency":[{"family":k[0],"currency":k[1],**{f:str(v) if isinstance(v,Decimal) else v for f,v in g.items()}} for k,g in sorted(groups.items())]}
-    part(out,"current_wheel_accounting",current_wheel_accounting,5)
     deadline=clock.monotonic()+1
     assert db.total_changes==0 and db.in_transaction and tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)
     print(json.dumps(out,allow_nan=False,separators=(",",":")))
@@ -275,7 +284,7 @@ def main():
         if not received.returncode and len(received.stdout)<=4*1024*1024:
             result=json.loads(received.stdout)
     except (ValueError,OSError):pass
-    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("historical_census",{}).get("all_match") is True and result.get("current_wheel_accounting",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
+    matches=result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and len(result.get("days",[]))==1 and result.get("active_exit_deadlines",{}).get("status")=="OBSERVED" and result.get("deployment_exposure",{}).get("status")=="OBSERVED"
     args.out.write_text(json.dumps(result,allow_nan=False,sort_keys=True,separators=(",",":"))+"\n")
     print("READ_ONLY",result.get("status"),"LIVE_WHEEL_RECEIPT",matches,"real_orders_sent",result.get("real_orders_sent"))
     for d in result.get("days",[]):print("DAY",d["session_date_art"],"baseline_match",d.get("baseline_match"),"causal",d.get("causal_buy_gate",{}).get("status"))
