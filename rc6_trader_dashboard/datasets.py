@@ -516,7 +516,6 @@ def _signal_lab_rows(p):
             "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,
             "reason": "Cohorte SHADOW observada. Falta una muestra independiente para acreditar OOS.",
             "state_reason": "Falta validación fuera de muestra.",
-            "score_bucket_reason": "La publicación conserva la variante de la cohorte y su denominador.",
             "depth_reason": "La cohorte no publica una medición acreditada de profundidad por instrumento.",
         }
         if all(not filters.get(key) or str(measures[key]).upper() == filters[key].upper()
