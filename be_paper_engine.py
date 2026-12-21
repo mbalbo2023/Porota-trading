@@ -2008,15 +2008,34 @@ class PaperBroker:
         price or receipt: the complete original suffix must compare equal.
         """
         original, temporal = self._signal_prices_for_scoring(values, q, at)
-        if (q.metadata_source != "IOL_REST" or original is not values
-                or temporal["reason_code"] not in {
+        # A vector already accepted by the shared scorer never needs a retry.
+        # Optional diagnostics may be absent on an accepted contract; only an
+        # explicit not-ready result plus an eligible reason can enable the read.
+        if (temporal.get("temporal_ready") is not False
+                or q.metadata_source != "IOL_REST" or original is not values
+                or temporal.get("reason_code") not in {
                     "SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT"}
                 or len(values) != short_limit or short_limit >= NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT):
             return original, temporal
         # SPAN/INTERVAL are checked before GAP/STALE by the temporal guard.
         # An older local prefix cannot make the same terminal fresher or fill
         # a gap between the already observed distinct authoritative events.
-        if temporal["observed_maximum_gap_seconds"] > self.trade_max_age_seconds:
+        gap = temporal.get("observed_maximum_gap_seconds")
+        if type(gap) not in (int, float) or not 0 < gap <= self.trade_max_age_seconds:
+            return original, temporal
+
+        def receipted_vector(vector):
+            observations = getattr(vector, "observations", None)
+            required = {"symbol", "asset_class", "market", "currency", "settlement",
+                        "price", "source_at", "received_at", "known_at"}
+            return (isinstance(vector, NativeSignalPrices) and isinstance(observations, list)
+                    and len(observations) == len(vector)
+                    and all(isinstance(row, dict) and required <= row.keys()
+                            and all(isinstance(row[field], str) and row[field] for field in required)
+                            and row["price"] == str(price)
+                            for row, price in zip(observations, vector)))
+
+        if not receipted_vector(values):
             return original, temporal
         try:
             terminal_age = (aware_datetime(at) - aware_datetime(values.observations[-1]["source_at"])).total_seconds()
@@ -2033,12 +2052,13 @@ class PaperBroker:
             return original, {**temporal, "bounded_history_read": "NO_VERIFICADO"}
         if (not isinstance(history, NativeSignalPrices)
                 or not short_limit < len(history) <= NATIVE_SIGNAL_FALLBACK_TRADE_LIMIT
-                or len(history.observations) != len(history)
+                or not receipted_vector(history)
                 or history[-short_limit:] != list(values)
                 or history.observations[-short_limit:] != values.observations):
             return original, temporal
         candidate, checked = self._signal_prices_for_scoring(history, q, at)
-        if not checked["temporal_ready"] or candidate.vector_selection != "IOL_MINIMUM_EVENT_SPACING":
+        if (checked.get("temporal_ready") is not True or not isinstance(candidate, NativeSignalPrices)
+                or candidate.vector_selection != "IOL_MINIMUM_EVENT_SPACING"):
             return original, temporal
         candidate.vector_selection = IOL_SPOT_HISTORY_SPACING_POLICY
         return candidate, checked

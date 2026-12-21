@@ -59,6 +59,75 @@ class IolDenseHistoryTest(unittest.TestCase):
             decision=broker.decide(quote)
         return decision,calls
 
+    def test_ready_contract_without_optional_reason_never_retries(self):
+        broker = PaperBroker.__new__(PaperBroker)
+        values = [PRICE] * 20
+        quote = SimpleNamespace(metadata_source="IOL_REST")
+        for temporal in ({"temporal_ready": True},
+                         {"temporal_ready": True, "reason_code": "SIGNAL_EVENT_SPAN_INSUFFICIENT"},
+                         {"temporal_ready": False}):
+            with self.subTest(temporal=temporal):
+                broker._signal_prices_for_scoring = lambda *_: (values, temporal)
+                with patch.object(broker, "store", create=True) as store:
+                    result, contract = broker._equity_signal_prices_for_scoring(
+                        values, quote, NOW.isoformat(), short_limit=20)
+                    self.assertIs(result, values)
+                    self.assertIs(contract, temporal)
+                    store.signal_prices.assert_not_called()
+
+    def test_incomplete_retry_evidence_keeps_original_hold_without_read(self):
+        broker = PaperBroker.__new__(PaperBroker)
+        broker.trade_max_age_seconds = 120
+        quote = SimpleNamespace(metadata_source="IOL_REST")
+        row = dict(symbol="PAMP", asset_class="ACCIONES", market="BYMA", currency="ARS",
+                   settlement="A-24HS", price=str(PRICE), source_at=NOW.isoformat(),
+                   known_at=NOW.isoformat(), received_at=NOW.isoformat())
+        valid = NativeSignalPrices([PRICE] * 20, [row.copy() for _ in range(20)])
+        reasons = ("SIGNAL_EVENT_SPAN_INSUFFICIENT", "SIGNAL_EVENT_INTERVAL_TOO_SHORT")
+        malformed = [list(valid), NativeSignalPrices(valid, None),
+                     NativeSignalPrices(valid, []), NativeSignalPrices(valid, [None]*20),
+                     NativeSignalPrices(valid, [{k:v for k,v in row.items() if k!="source_at"}]*20),
+                     NativeSignalPrices(valid, [{**row,"known_at":None}]*20),
+                     NativeSignalPrices(valid, [{**row,"price":"999"}]*20)]
+        for reason in reasons:
+            base = {"temporal_ready": False, "reason_code": reason}
+            cases = [(valid, base)]
+            cases += [(valid, {**base, "observed_maximum_gap_seconds": gap})
+                      for gap in (None, "60", True, float("nan"), float("inf"), -1, 0, 121)]
+            cases += [(vector, {**base,"observed_maximum_gap_seconds": 60}) for vector in malformed]
+            for i, (vector, temporal) in enumerate(cases):
+                with self.subTest(reason=reason, case=i):
+                    broker._signal_prices_for_scoring = lambda *_: (vector, temporal)
+                    with patch.object(broker, "store", create=True) as store:
+                        result, contract = broker._equity_signal_prices_for_scoring(
+                            vector, quote, NOW.isoformat(), short_limit=20)
+                        self.assertIs(result, vector)
+                        self.assertIs(contract, temporal)
+                        self.assertFalse(contract["temporal_ready"])
+                        store.signal_prices.assert_not_called()
+
+    def test_optional_read_with_invalid_observation_shape_preserves_hold(self):
+        broker = PaperBroker.__new__(PaperBroker)
+        broker.trade_max_age_seconds = 120
+        broker.signal_window_minutes = 90
+        quote = SimpleNamespace(metadata_source="IOL_REST")
+        row = dict(symbol="PAMP", asset_class="ACCIONES", market="BYMA", currency="ARS",
+                   settlement="A-24HS", price=str(PRICE), source_at=NOW.isoformat(),
+                   known_at=NOW.isoformat(), received_at=NOW.isoformat())
+        vector = NativeSignalPrices([PRICE]*20, [row.copy() for _ in range(20)])
+        temporal = dict(temporal_ready=False, reason_code="SIGNAL_EVENT_SPAN_INSUFFICIENT",
+                        observed_maximum_gap_seconds=60)
+        broker._signal_prices_for_scoring = lambda *_: (vector, temporal)
+        for observations in (None, {}, [None]*30, [{}]*30):
+            with self.subTest(type=type(observations).__name__):
+                with patch.object(broker, "store", create=True) as store:
+                    store.signal_prices.return_value = NativeSignalPrices([PRICE]*30, observations)
+                    result, contract = broker._equity_signal_prices_for_scoring(
+                        vector, quote, NOW.isoformat(), short_limit=20)
+                    self.assertIs(result, vector)
+                    self.assertIs(contract, temporal)
+                    store.signal_prices.assert_called_once()
+
     def test_dense_valid_history_recovers_existing_score_gate(self):
         (action,_,_,features),calls=self.decision(range(600,-1,-15))
         self.assertEqual(action,'HOLD')  # fixed threshold independent of temporal repair
