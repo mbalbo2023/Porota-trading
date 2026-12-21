@@ -1,4 +1,4 @@
-name: "RC6 #310 · scoped physical-only dashboard observation READ_ONLY"
+name: "RC6 #310 · focused three-menu physical-only dashboard observation READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -60,10 +60,10 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_current_capacity_witness_fixture.py
           python3 -B - <<'PY'
           import ast,pathlib
-          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_dashboard_310_physical_scope.py")
+          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_dashboard_310_focus.py")
           compile(ast.parse(p.read_text()),"probe","exec")
           PY
-      - name: Observe eleven high-priority menus on actual physical dashboard without certifying integral release
+      - name: Observe three parent/submenu paths on actual physical dashboard without certifying integral release
         timeout-minutes: 4
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
@@ -75,13 +75,13 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/evidence"
           export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
-          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/read_dashboard_310_physical_scope.py --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/dashboard_310_physical_observation.json"
+          "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/read_dashboard_310_focus.py --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/dashboard_310_focus_observation.json"
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-310-dashboard-physical-scope-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/dashboard_310_physical_observation.json
+          name: rc6-310-dashboard-focus-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/dashboard_310_focus_observation.json
           if-no-files-found: error
           retention-days: 30
 
