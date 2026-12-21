@@ -121,6 +121,199 @@ def lock_census(shm,observer_pid):
    segments=segments if stable else [],shm_inode_stable=stable)
  return result
 
+# Resource observation only; no host mutations, process identities or raw paths exported.
+import os
+import re
+import stat
+import time
+from pathlib import Path
+
+
+def _bounded_file(path, limit=131072):
+    with open(path, 'rb') as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('RESOURCE_FILE_BOUND')
+    return data.decode('ascii', 'strict')
+
+
+def parse_flat(raw, allowed):
+    result = {}
+    for line in raw.splitlines():
+        p = line.split()
+        if len(p) >= 2 and p[0].rstrip(':') in allowed:
+            value = int(p[1]); assert value >= 0
+            result[p[0].rstrip(':')] = value
+    return result
+
+
+def parse_psi(raw):
+    result = {}
+    for line in raw.splitlines():
+        p = line.split()
+        if not p or p[0] not in ('some', 'full'):
+            continue
+        fields = dict(piece.split('=', 1) for piece in p[1:])
+        total = int(fields['total']); assert total >= 0
+        result[p[0]] = total
+    if 'some' not in result:
+        raise ValueError('PSI_UNVERIFIED')
+    return result
+
+
+def parse_cpu(raw):
+    # Aggregate /proc/stat, no process or CPU identifiers. Guest is already
+    # included in user/nice and must not be added again.
+    fields=('user','nice','system','idle','iowait','irq','softirq','steal')
+    matches=[line.split()[1:] for line in raw.splitlines() if line.startswith('cpu ')]
+    if len(matches)!=1 or len(matches[0])<len(fields):raise ValueError('CPU_STAT_UNKNOWN')
+    result=dict(zip(fields,map(int,matches[0][:len(fields)])))
+    if min(result.values())<0:raise ValueError('CPU_STAT_INVALID')
+    return result
+
+
+def parse_disk(raw, device):
+    matches = []
+    for line in raw.splitlines():
+        p = line.split()
+        if len(p) < 14:
+            continue
+        if (int(p[0]),int(p[1])) != device:
+            continue
+        a = list(map(int, p[3:14]))
+        if min(a) < 0:
+            raise ValueError('DISKSTATS_INVALID')
+        # Sector units are Linux ABI 512 bytes; times in ms.
+        matches.append(dict(reads=a[0], read_bytes=a[2]*512, read_ms=a[3],
+                            writes=a[4], write_bytes=a[6]*512, write_ms=a[7],
+                            in_flight=a[8], io_ms=a[9], weighted_io_ms=a[10]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def parse_cgroup(raw):
+    paths = [line.split(':',2)[2] for line in raw.splitlines() if line.startswith('0::')]
+    if len(paths) != 1:
+        raise ValueError('CGROUP_V2_UNVERIFIED')
+    path = Path(paths[0])
+    if not path.is_absolute() or '..' in path.parts or path == Path('/'):
+        raise ValueError('CGROUP_SCOPE_UNVERIFIED')
+    return Path('/sys/fs/cgroup') / path.relative_to('/')
+
+
+def parse_cgroup_io(raw):
+    sums = {k:0 for k in ('rbytes','wbytes','rios','wios')}
+    n=0
+    for line in raw.splitlines():
+        p = line.split()
+        if not p or not re.fullmatch(r'\d+:\d+', p[0]):
+            continue
+        fields=dict(piece.split('=',1) for piece in p[1:])
+        if not all(k in fields for k in sums):
+            raise ValueError('CGROUP_IO_UNKNOWN')
+        for key in sums:
+            v=int(fields[key]); assert v>=0
+            sums[key]+=v
+        n+=1
+    return sums if n else None
+
+
+def _read_best(fn):
+    try:return fn()
+    except (OSError, ValueError, KeyError, AssertionError, TypeError, OverflowError):return None
+
+
+def _db_file_size(path):
+    try:
+        s=path.lstat()
+    except FileNotFoundError:return 0
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1:
+        raise ValueError('DB_FILE_IDENTITY_UNVERIFIED')
+    return s.st_size
+
+
+def resource_snapshot(db, pids):
+    # Counters are cumulative; only deltas from same role/device are useful.
+    s=db.lstat()
+    assert stat.S_ISREG(s.st_mode) and s.st_nlink==1
+    device=(os.major(s.st_dev),os.minor(s.st_dev))
+    m= _read_best(lambda:parse_flat(_bounded_file('/proc/meminfo'),
+                         ('MemTotal','MemAvailable','SwapTotal','SwapFree')))
+    result={'db_device':device,'db_inode':s.st_ino,
+            'monotonic_ns':time.monotonic_ns(),
+            'psi':{kind:_read_best(lambda k=kind:parse_psi(_bounded_file('/proc/pressure/'+k)))
+                   for kind in ('cpu','memory','io')},
+            'memory_kib':m,
+            'cpu':_read_best(lambda:parse_cpu(_bounded_file('/proc/stat'))),
+            'vmstat':_read_best(lambda:parse_flat(_bounded_file('/proc/vmstat'),('pswpin','pswpout'))),
+            'disk_device':_read_best(lambda:parse_disk(_bounded_file('/proc/diskstats'),device)),
+            'wal_bytes':_read_best(lambda:_db_file_size(db.with_name(db.name+'-wal'))),
+            'database_bytes':s.st_size,'roles':{}}
+    for role,pid in pids.items():
+        cg=_read_best(lambda:parse_cgroup(_bounded_file('/proc/'+str(pid)+'/cgroup',8192))) if type(pid) is int and pid>0 else None
+        if cg is None:
+            result['roles'][role]=None
+            continue
+        result['roles'][role]={'_cgroup':str(cg), '_inode':_read_best(lambda:cg.stat().st_ino),
+            'cpu':_read_best(lambda:parse_flat(_bounded_file(cg/'cpu.stat'),('usage_usec','nr_throttled','throttled_usec'))),
+            'memory_events':_read_best(lambda:parse_flat(_bounded_file(cg/'memory.events'),('high','max','oom','oom_kill'))),
+            'memory_current':_read_best(lambda:int(_bounded_file(cg/'memory.current').strip())),
+            'io':_read_best(lambda:parse_cgroup_io(_bounded_file(cg/'io.stat')))}
+    return result
+
+
+def _delta(start,end):
+    if start is None or end is None or set(start)!=set(end):return None
+    values={k:end[k]-start[k] for k in start}
+    return values if min(values.values(),default=0)>=0 else None
+
+
+def resource_delta(before,after):
+    if before['db_device']!=after['db_device'] or before['db_inode']!=after['db_inode']:
+        return {'status':'NO_VERIFICADO','reason':'DB_IDENTITY_CHANGED'}
+    dur=(after['monotonic_ns']-before['monotonic_ns'])/1e9
+    if dur <= 0 or dur > 60:
+        return {'status':'NO_VERIFICADO','reason':'INTERVAL_UNVERIFIED'}
+    psi={}
+    for kind,row in before['psi'].items():
+        d=_delta(row,after['psi'][kind]); psi[kind]={k:round(v/(dur*1e4),4) for k,v in d.items()} if d is not None else None
+    host_ticks=_delta(before['cpu'],after['cpu'])
+    host_cpu=None
+    if host_ticks and sum(host_ticks.values())>0:
+        total=sum(host_ticks.values())
+        host_cpu={'busy_excluding_wait_steal_percent':round(100*sum(host_ticks[k] for k in ('user','nice','system','irq','softirq'))/total,4),
+                  **{k+'_percent':round(100*host_ticks[k]/total,4) for k in ('idle','iowait','steal')}}
+    disk_before,disk_after=before['disk_device'],after['disk_device']
+    disk=None
+    if disk_before and disk_after:
+        disk=_delta({k:v for k,v in disk_before.items() if k!='in_flight'},
+                    {k:v for k,v in disk_after.items() if k!='in_flight'})
+        if disk is not None:
+            disk['mean_activity_percent']=round(disk['io_ms']/dur/10,4)
+    roles={}
+    for role,a in before['roles'].items():
+        b=after['roles'][role]
+        if not a or not b or not a['_inode'] or (a['_inode'],a['_cgroup'])!=(b['_inode'],b['_cgroup']):
+            roles[role]=None;continue
+        roles[role]={'cpu_delta':_delta(a['cpu'],b['cpu']),'memory_events_delta':_delta(a['memory_events'],b['memory_events']),
+                     'memory_bytes_start':a['memory_current'],'memory_bytes_end':b['memory_current'],
+                     'io_delta':_delta(a['io'],b['io'])}
+        cpu=roles[role]['cpu_delta']
+        if cpu and 'usage_usec' in cpu:roles[role]['effective_cpu_cores_mean']=round(cpu['usage_usec']/dur/1e6,4)
+    memory_ok=all(isinstance(z,dict) and set(z)=={'MemTotal','MemAvailable','SwapTotal','SwapFree'} for z in (before['memory_kib'],after['memory_kib']))
+    swap=_delta(before['vmstat'],after['vmstat'])
+    complete=(host_cpu is not None and all(v is not None for v in psi.values()) and disk is not None
+              and memory_ok and isinstance(swap,dict) and set(swap)=={'pswpin','pswpout'}
+              and before['wal_bytes'] is not None and after['wal_bytes'] is not None
+              and all(x and all(v is not None for v in x.values()) for x in roles.values()))
+    return {'status':'OBSERVED' if complete else 'OBSERVED_PARTIAL',
+            'scope':'HOST_AND_VERIFIED_ROLE_DELTAS_NOT_TRANSACTION_CAUSATION','elapsed_s':round(dur,6),
+            'host_psi_percent':psi,'host_cpu':host_cpu,'host_memory_kib_start':before['memory_kib'],'host_memory_kib_end':after['memory_kib'],
+            'host_swap_page_delta':swap,'exact_db_device_delta':disk,
+            'wal_bytes_start':before['wal_bytes'],'wal_bytes_end':after['wal_bytes'],
+            'database_bytes_start':before['database_bytes'],'database_bytes_end':after['database_bytes'],
+            'roles':roles}
+
+
 def host():
     """This function runs streamed under rootless host identity; no host write."""
     import os, pwd, sys
@@ -144,15 +337,25 @@ def host():
     manager,verified,_=verified_host(ROOT,user)
     assert state==verified
     roles={}
+    pids={}
     for role in ("observer","dashboard","shadow"):
         ctr=manager.check_role(state,role)
         assert ctr["State"]["Running"] and ctr["Image"]==IMAGE
+        pids[role]=ctr["State"].get("Pid")
         roles[role]={"running":True,"health":ctr["State"].get("Health",{}).get("Status"),"restart_count":ctr.get("RestartCount"),"oom_killed":ctr["State"].get("OOMKilled")}
     # Verify the exact host database identity before sampling. Never open a writable DB.
     dbpath=ROOT/DB_RELATIVE
     assert database_snapshot(dbpath)==state["database"]
     ctr=manager.check_role(state,"observer")
+    # Start and end resource samples bracket exactly the existing lock census.
+    # A failed optional metric is typed unknown, never fabricated or an
+    # excuse to omit the lock sample or real-order counter check.
+    before=_read_best(lambda:resource_snapshot(dbpath,pids))
     locks=lock_census(dbpath.with_name(dbpath.name+"-shm"),ctr["State"].get("Pid"))
+    after_pids={role:manager.check_role(state,role)["State"].get("Pid") for role in pids}
+    after=_read_best(lambda:resource_snapshot(dbpath,after_pids))
+    resources=(_read_best(lambda:resource_delta(before,after)) if before and after and pids==after_pids else None)
+    if resources is None:resources={"status":"NO_VERIFICADO","reason":"RESOURCE_SNAPSHOT_OR_ROLE_PID_UNVERIFIED"}
     result=manager.docker.command_result("container","exec",state["roles"]["observer"],"python","-B","-c",OBSERVER,SOURCE,TREE,INSTALLED,MODE,timeout=15)
     if result.returncode: raise ValueError("OBSERVER_READ_UNVERIFIED")
     output=json.loads(result.stdout)
@@ -160,7 +363,7 @@ def host():
     with scheduler_lock(user):
         after,_=read_release_state(user)
         assert after==state and database_snapshot(ROOT/DB_RELATIVE)==state["database"]
-    output.update(status="OBSERVED",deployment_sha=PRODUCT,image_id=IMAGE,host_mutations=0,provider_requests=0,read_only=True,roles=roles,lock_census=locks,days=[{"session_date_art":datetime.now(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()}])
+    output.update(status="OBSERVED",deployment_sha=PRODUCT,image_id=IMAGE,host_mutations=0,provider_requests=0,read_only=True,roles=roles,lock_census=locks,resources=resources,days=[{"session_date_art":datetime.now(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()}])
     return output
 
 def compare_baseline(result,expected=BASELINE,phase="postdeploy"):
