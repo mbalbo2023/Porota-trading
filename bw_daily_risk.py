@@ -344,10 +344,9 @@ class DailyRisk:
                         exit_price = self.broker._spot_fill_price(q.bid, side="SELL", contract=grid, at=at)
                     else:
                         exit_price = (q.bid*(1-self.broker.slippage)).quantize(Decimal('0.0001'))
-                    fi_view = self.broker._fi_position_at(c, p, at)
-                    if fi_view is not None:
+                    fi_now = self.broker._fi_valuation_at(c, p, at, exit_price)
+                    if fi_now is not None:
                         from rc6_fixed_income_portfolio_bridge import valuation_at
-                        fi_now = valuation_at(c, p['paper_id'], at, exit_price)
                         # A payout in another denomination has no approved FX
                         # PnL basis: never convert it implicitly to buying power.
                         if fi_now.realized_pnl is None:
@@ -368,9 +367,9 @@ class DailyRisk:
                         # The cost of exiting the residual nominal is a PAPER
                         # reserve only, not a claim of native FI sale authority.
                         residual_exit_fee = (self.broker._cost(
-                            exit_price*factor, fi_view.residual_nominal,
+                            exit_price*factor, fi_now.residual_nominal,
                             p['asset_class'], currency=currency)
-                            if fi_view.residual_nominal > 0 else ZERO)
+                            if fi_now.residual_nominal > 0 else ZERO)
                         unrealized += fi_now.unrealized_pnl - residual_exit_fee
                         continue
                     unrealized += ((exit_price-Decimal(p['entry_price']))*qty*factor -

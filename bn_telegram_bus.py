@@ -148,6 +148,26 @@ class OutboxWorker:
     def claim(self):
         at = aware_datetime(self.clock_fn())
         with self.store.connect() as c:
+            # The outbox is polled every second. An idle claim must not reserve
+            # the sole WAL writer just to discover no claim or repair is due.
+            # This read is a hint only: every authority check and lease update
+            # below is repeated under BEGIN IMMEDIATE. A concurrent enqueue
+            # after a negative hint is seen on the next ordinary poll.
+            if not c.execute("""SELECT 1 FROM paper_notification_outbox
+              WHERE (state='SENDING' AND julianday(lease_until)<=julianday(?))
+                 OR (state='PENDING' AND (attempts>=? OR
+                     julianday(next_attempt_at)<=julianday(?))) LIMIT 1""",
+              (at.isoformat(), self.max_attempts, at.isoformat())).fetchone():
+                return None
+            # An otherwise actionable queue may still be in cooldown or have
+            # a live lease. Skip the writer only as an optimization; recheck
+            # both reasons inside the transaction before claiming anything.
+            worker = c.execute("SELECT * FROM paper_notification_worker WHERE id=1").fetchone()
+            if worker and worker['cooldown_until'] and aware_datetime(worker['cooldown_until']) > at:
+                return None
+            if c.execute("""SELECT 1 FROM paper_notification_outbox WHERE state='SENDING'
+              AND julianday(lease_until)>julianday(?) LIMIT 1""", (at.isoformat(),)).fetchone():
+                return None
             c.execute("BEGIN IMMEDIATE")
             worker = c.execute("SELECT * FROM paper_notification_worker WHERE id=1").fetchone()
             if worker and worker['cooldown_until'] and aware_datetime(worker['cooldown_until']) > at:

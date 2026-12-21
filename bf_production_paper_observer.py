@@ -3083,7 +3083,7 @@ def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=No
             coverage["recent_stream_hold_reason"] = _scanner_iol_error(exc)
         except (TypeError, KeyError, ValueError):
             coverage["recent_stream_hold_reason"] = "IOL_GATEWAY_COVERAGE_UNVERIFIED"
-    followed = follow_fresh_discovery(active_plan, coverage, states)
+    followed = follow_fresh_discovery(active_plan, coverage, states, previous=previous)
     if followed and (received_at := recent_received_at.get(coverage["rest_followed_trade"])):
         coverage["followed_trade_received_at"] = received_at
     requested = stream_batches(coverage, PREPARE_TRADES_LIMIT)

@@ -1665,6 +1665,14 @@ class PaperBroker:
         from rc6_fixed_income_portfolio_bridge import position_at
         return position_at(connection, position['paper_id'], at)
 
+    @staticmethod
+    def _fi_valuation_at(connection, position, at, mark):
+        """A full FI lot validation and valuation in one walk; None means no lot."""
+        if family_name(position['asset_class']) not in {'BONOS', 'LETRAS', 'OBLIGACIONES'}:
+            return None
+        from rc6_fixed_income_portfolio_bridge import valuation_at
+        return valuation_at(connection, position['paper_id'], at, mark)
+
     def _cash(self, as_of=None, currency="ARS", *, connection=None, for_execution=False):
         """Caja disponible por moneda; no incluye ventas aún sin liquidar."""
         at = aware_datetime(as_of or (self.clock_fn() if self.clock_fn else now_iso()))
@@ -4689,10 +4697,8 @@ class PaperBroker:
                         previous = None
                     mark = D(previous["mark_price"]) if previous else D(p["entry_price"])
                     stale += 1
-                fi_view = self._fi_position_at(c, p, measured_at)
-                if fi_view is not None:
-                    from rc6_fixed_income_portfolio_bridge import valuation_at
-                    valuation = valuation_at(c, p['paper_id'], measured_at, mark)
+                valuation = self._fi_valuation_at(c, p, measured_at, mark)
+                if valuation is not None:
                     exposure += valuation.exposure
                     unrealized += valuation.unrealized_pnl
                     if valuation.realized_pnl is None:
