@@ -163,45 +163,53 @@ def require_strategy_reason_wrap(page, database, now):
               "source_database_effect": "READ_ONLY", "factual_execution": "NOT_CALLED",
               "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
     stress = {"status": "NO_VERIFICADO", "status_reason": STRATEGY_REASON}
-    archive = {**report, "family_routing": [{"family": "ACCIONES", "strategy": "Equity", **stress}]}
+    archive = {**report, "family_routing": [
+        {"family": "ACCIONES", "strategy": "Equity", "entry_authority": False, **stress},
+        {"family": "BONOS", "strategy": "Debt", "status": "OBSERVE_ONLY", "entry_authority": False},
+    ]}
     status = {**report, "configuration_fingerprint": "c"*64, "report_digest": digest(archive)}
     root = database.parent / "strategy-proof"
     env = {"POROTA_SHADOW_RUNTIME_ROOT": str(root), "POROTA_BUILD_SHA": "a"*40, "POROTA_CANDIDATE_TREE_SHA": "b"*40}
     with patch.dict(os.environ, env), EvidenceFiles(root) as files:
-        files.write("status.json", status)
-        files.publish_generation(archive, status)
+        # A legacy live receipt is intentionally NOT a committed SHADOW cut.
+        # It must neither fill the PAPER table nor fabricate SHADOW routing.
+        live = {**report, "engines": {name: {"telemetry": []} for name in ("EQUITY_SPOT", "SCALPING")}}
+        live["selection_measurements"] = selection_measurements(live)
+        equity = next(item for item in live["selection_measurements"]["families"] if item["family"] == "ACCIONES")
+        equity.update(status="HOT", status_reason="LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE")
+        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": digest(live),
+                    "source_sha": env["POROTA_BUILD_SHA"], "source_tree": env["POROTA_CANDIDATE_TREE_SHA"]})
         paper = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
         table = page.get_by_role("table", name="Seguimiento PAPER por familia", exact=True)
         assert table.is_visible() and table.locator("td[data-label='Familia']").count() == 10
+        assert page.get_by_text("LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE", exact=True).count() == 0
         assert page.get_by_role("link", name="Ver observación SHADOW", exact=True).get_attribute("href") == "/trading?family_view=shadow"
         missing = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
         heading = "Aptitud del catálogo por familia"
-        note = "El selector de rueda aún no publicó una selección. Se muestra la aptitud del catálogo."
+        note = "El worker SHADOW aún no publicó una generación comprometida. Se muestra la aptitud del catálogo."
         assert page.get_by_role("heading", name=heading, exact=True).is_visible()
         assert page.get_by_text(note, exact=True).is_visible()
         assert page.locator("td[data-label='Estado de estrategia']").count() == 0
-        missing.update(source=heading, reason=note, strategy_cells=0)
+        missing.update(source=heading, reason=note, strategy_cells=0, legacy_live_selection_ignored=True)
 
+        # Only the committed analytical receipt owns this view, independently
+        # of the operational provider and of the old live selector receipt.
+        files.write("status.json", status)
+        files.publish_generation(archive, status)
         with patch.dict(os.environ, {"POROTA_RC6_MARKET_PROVIDER": "PPI"}):
             ppi = trading_case(page, database, "PPI", "OK")
             ppi.update(measure_strategy_reason(page, "CURRENT.json · committed SHADOW generation"))
 
-        live = {**report, "engines": {name: {"telemetry": []} for name in ("EQUITY_SPOT", "SCALPING")}}
-        live["selection_measurements"] = selection_measurements(live)
-        # One synthetic unverified strategy stresses the same real status cell as the archived case.
-        equity = next(item for item in live["selection_measurements"]["families"] if item["family"] == "ACCIONES")
-        equity.update(stress)
-        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": digest(live),
-                    "source_sha": env["POROTA_BUILD_SHA"], "source_tree": env["POROTA_CANDIDATE_TREE_SHA"]})
         iol = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
-        iol.update(measure_strategy_reason(page, "Selección SHADOW en rueda"))
+        iol.update(measure_strategy_reason(page, "CURRENT.json · committed SHADOW generation"))
+        assert page.get_by_text("LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE", exact=True).count() == 0
         bonds = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="BONOS", exact=True))
         status = bonds.locator("td[data-label='Estado de estrategia'] [data-status]")
         assert status.count() == 1 and status.get_attribute("data-status") == "OBSERVE_ONLY"
         assert bonds.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
         iol["observed_family_control"] = {"family": "BONOS", "status": "OBSERVE_ONLY", "entry_authority": False}
     return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(), "paper_family_default": paper,
-            "iol_without_selection": missing, "iol_live_selection": iol, "ppi_committed_control": ppi}
+            "iol_without_committed_shadow": missing, "iol_committed_shadow": iol, "ppi_committed_control": ppi}
 
 
 def require_journal_session(page, origin, today):
