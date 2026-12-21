@@ -14,8 +14,8 @@ from .projection import POSITION_FILTERS, TZ
 
 
 ANALYTICS_FIELDS = {"q": "Ticker", "family": "Familia", "currency": "Moneda",
-                    "market": "Mercado", "strategy": "Estrategia", "settlement": "Liquidación"}
-PERIOD_PERFORMANCE = fields("as_of|Último cierre ART|datetime;currency|Moneda;family|Familia;strategy|Estrategia;"
+                    "market": "Mercado", "strategy": "Versión del motor", "settlement": "Liquidación"}
+PERIOD_PERFORMANCE = fields("as_of|Último cierre ART|datetime;currency|Moneda;family|Familia;strategy|Versión del motor;"
                             "sample_size|Cierres|count;net_pnl|PnL neto|money;costs|Costos|money;win_rate|Win rate|percent")
 PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Perdedoras|count;expectancy|Expectativa|money;"
                        "profit_factor|Profit factor|number;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;"
@@ -95,7 +95,9 @@ def _period_close_view(p, *, performance=False):
     exits = (f"<p><a class='button primary' href='/analitica/salidas?{e(urlencode(filters))}'>"
              "Ver salidas de este período</a></p>")
     note = notice("Fuente PAPER: paper_positions. Una posición cerrada incluye sus ventas parciales. "
-                  "Los montos se agrupan por moneda. El win rate cuenta cierres netos positivos sobre todos los cierres, incluidos los empates.")
+                  "Los montos se agrupan por moneda. El win rate cuenta cierres netos positivos sobre todos los cierres, incluidos los empates. "
+                  "El agregado por familia y versión del motor incluye todos los resultados, también los de pruebas de liquidez. "
+                  "No es una medición de ventaja económica por objetivo de estrategia.")
     page = p.performance(period=period)
     cauciones = p.caucion_performance(period)
     specialized = ""

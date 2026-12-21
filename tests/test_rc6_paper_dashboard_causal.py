@@ -516,3 +516,33 @@ def test_native_debt_entry_shows_its_actual_simulated_liquidation(route):
     assert decision["economics"] == "FI_LIQUIDITY_EXPERIMENT_ONLY"
     assert decision["economics_detail"]["observed_liquidation_net"] == entry["observed_liquidation_net"]
     assert Decimal(entry["observed_liquidation_net"]) < 0
+
+
+def test_native_debt_position_economic_scope_is_not_a_forecast(route):
+    import json
+    ledger, held, _, _, _, _, http, _ = route
+    with Store(ledger.path, now=http.now) as store:
+        rows = Projection(store).positions().rows
+    position, = [p for p in rows if p["paper_id"] == held["paper_id"]]
+    terms = json.loads(held["features_json"])["economics"]
+    assert position["entry_authority"]
+    assert position["entry_economic_scope"] == "FI_LIQUIDITY_EXPERIMENT_ONLY"
+    assert position["expected_economics"] is None
+    assert position["observed_liquidation_net"] == terms["observed_liquidation_net"]
+    assert "sin pronóstico" in position["entry_economic_scope_reason"]
+    from rc6_trader_dashboard.components import definition_list
+    html = definition_list(position, view_common.POSITION_DETAIL(position))
+    assert "Prueba de liquidez PAPER" in html and "sin pronóstico" in html
+
+
+def test_native_debt_position_scope_requires_frozen_receipt(route):
+    ledger, held, _, _, _, _, http, _ = route
+    with ledger.connect() as db:
+        db.execute("UPDATE decision_evidence_snapshots SET payload_sha256='broken'")
+    with Store(ledger.path, now=http.now) as store:
+        rows = Projection(store).positions().rows
+    position, = [p for p in rows if p["paper_id"] == held["paper_id"]]
+    assert not position["entry_authority"]
+    assert position["entry_economic_scope"] == "NO_VERIFICADO"
+    assert not position.get("expected_economics")
+    assert "observed_liquidation_net" not in position

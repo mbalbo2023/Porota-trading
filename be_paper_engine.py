@@ -4068,6 +4068,17 @@ class PaperBroker:
             binding = min(limits, key=lambda name: limits[name])
             return False, (f"Portón patrimonial/liquidez: {binding} dejó cantidad "
                            f"ejecutable en {limits[binding]}"), None
+        from rc6_etf_minimum_investment import applicable, admission_amount, BELOW as ETF_MINIMUM_BELOW
+        native_etf_minimum = (q.metadata_source == "IOL_REST"
+                              and applicable((q.symbol, family, market, currency, q.settlement)))
+        if native_etf_minimum:
+            try:
+                minimum_receipt = admission_amount(q, at, entry * factor * qty)
+            except ValueError as exc:
+                return False, str(exc), None
+            features["native_etf_minimum_preview"] = minimum_receipt
+            if not minimum_receipt["passed"]:
+                return False, ETF_MINIMUM_BELOW, None
         if exact_etf or (cost_policy.market_data_identity is not None and not full_principal_risk):
             entry_cost = cost_policy.leg_cost(entry * factor * qty, decision_at=at)
             stop_cost = cost_policy.leg_cost(modeled_stop_fill * factor * qty, decision_at=at)
@@ -4150,6 +4161,14 @@ class PaperBroker:
                     return False, "SCALPING_ETF_RANGE_EVIDENCE_INVALID", None
                 if not features["scalping_range_screen"]["passed"]:
                     return False, "ECONOMICS_BINDING_RANGE_BELOW_COST", None
+            if native_etf_minimum:
+                try:
+                    locked_minimum = admission_amount(q, at, entry * factor * qty)
+                except ValueError as exc:
+                    return False, str(exc), None
+                features["native_etf_minimum_locked"] = locked_minimum
+                if locked_minimum != minimum_receipt or not locked_minimum["passed"]:
+                    return False, ETF_MINIMUM_BELOW, None
             # The exact policy captured before sizing also owns the locked cash
             # and risk amounts; a mutable environment cannot mix two tariffs.
             cost = cost_policy.leg_cost(entry * factor * qty, decision_at=at)

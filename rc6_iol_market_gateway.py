@@ -1843,7 +1843,12 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
                 raise IOLRestError("IOL_FI_BOOK_RECEIPT_UNVERIFIED")
             native_books.append(book)
         if read_receipts is not None:
-            read_receipts.append({"endpoint": endpoint, "received_at": proof["received_at"],
+            from rc6_etf_minimum_investment import applicable, native_asset_terms
+            # Derive the bounded amount directly from the verified payload
+            # before returning it to the market adapter. No raw text copied.
+            amount_fields = ({"etf_native_amount": native_asset_terms(proof["payload"], identity)}
+                             if endpoint == "asset" and applicable(identity) else {})
+            read_receipts.append({**amount_fields, "endpoint": endpoint, "received_at": proof["received_at"],
                                   "receipt_sha256": response["receipt_sha256"], "generation": generation,
                                   "wire_calls": wire_calls, "asset_reused": proof.get("asset_reused", False),
                                   "rpc_elapsed_ms": round((time.monotonic() - started) * 1000, 3)})
@@ -1912,7 +1917,9 @@ class IOLGatewayMarketReader:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         capture = partial(self.client.market_read, consumer=self.consumer, priority=priority)
         read_receipts = []
-        if exit_only or catalog_received is not None:
+        from rc6_etf_minimum_investment import applicable, bind_gateway
+        minimum_scope = applicable(identity) and not exit_only
+        if exit_only or catalog_received is not None or minimum_scope:
             capture = partial(capture, read_receipts=read_receipts)
         catalog_callback = None
         if catalog_received is not None:
@@ -1934,6 +1941,11 @@ class IOLGatewayMarketReader:
         observed = IOLMarketReader(None, capture=capture, trade_clock=self.trade_clock,
                                    clock=self.clock, gateway_evidence=True, catalog_received=catalog_callback).observe(
                                        identity, contract=contract, exit_only=exit_only)
+        if minimum_scope and observed.quote.iol_trade_evidence:
+            try:
+                observed = replace(observed, quote=bind_gateway(observed.quote, read_receipts))
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                raise IOLRestError("IOL_ETF_MINIMUM_INVESTMENT_EVIDENCE_INVALID") from exc
         if read_receipts:
             observed = replace(observed, reads=tuple(read_receipts))
         if native_books is None:

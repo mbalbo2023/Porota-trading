@@ -89,7 +89,7 @@ def _check_local_etf_lot(response, endpoint, *, required):
         raise IOLRestError(f"IOL_LOCAL_ETF_{endpoint}_LOT_UNVERIFIED")
 
 
-def _check_local_etf_quantity(trading, invalid, term):
+def _check_local_etf_quantity(trading, invalid, term, *, model_amount=False):
     """Keep the first binding constraint and its reported number, without inferring a unit."""
     def reject(field, condition, value=None):
         error = IOLRestError(ETF_QUANTITY_ERROR)
@@ -106,6 +106,16 @@ def _check_local_etf_quantity(trading, invalid, term):
         if field not in trading:
             continue
         raw = trading[field]
+        if model_amount and field == "minimum_investment":
+            # IOL REST schema separates the monetary floor from the unit
+            # floor. Preserve it for actual notional validation, not as lots.
+            try:
+                if type(raw) not in (int, float):
+                    reject(field, "INVALID_TYPE")
+                decimal_value(raw, "MERV native amount", nonnegative=True)
+            except (ValueError, TypeError, ArithmeticError):
+                reject(field, "INVALID_VALUE")
+            continue
         try:
             value = decimal_value(raw, "MERV native quantity", positive=True)
             issue = etf_quantity_conflict(field, value)
@@ -157,7 +167,8 @@ def validate_asset_identity(asset, identity):
                                       "unit_state": "MISSING" if asset.get("units_per_lot") is None else
                                       "CONFLICT_OR_INVALID"}
             raise error from None
-        _check_local_etf_quantity(trading, asset.get("provider_trading_info_invalid", {}), identity[4])
+        _check_local_etf_quantity(trading, asset.get("provider_trading_info_invalid", {}), identity[4],
+                                  model_amount=family == "ETFS")
 
 
 def iol_trade_stream_key(identity):
@@ -395,7 +406,14 @@ class IOLMarketReader:
             # reported for a different trade, term or snapshot is transferable.
             unit, reason, labels = _depth_units(depth, bid, ask)
             evidence = {k: v for k, v in evidence.items()
-                        if k not in ("depth_basis", "depth_unit_reason", "depth_trace", "local_etf_lot")}
+                        if k not in ("depth_basis", "depth_unit_reason", "depth_trace", "local_etf_lot",
+                                     "local_etf_amount_minimum")}
+            if local_etf:
+                from rc6_etf_minimum_investment import observed_amount
+                # This local projection is NOT yet an authenticated Gateway
+                # receipt. The Gateway adapter binds it after all 3 reads.
+                evidence["local_etf_amount_minimum"] = observed_amount(
+                    asset, identity, asset_at, current, book)
             if require_rest_lots:
                 # This proves the lot, never the unit of a resting order's size.
                 evidence["local_etf_lot"] = {

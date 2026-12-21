@@ -663,6 +663,12 @@ def iol_market_quote_reason(quote, now):
         return "IOL_MARKET_EVIDENCE_WRONG_SESSION"
     if not (0 < quote.bid <= quote.ask and quote.bid_size > 0 and quote.ask_size > 0):
         return "IOL_BOOK_TWO_SIDED_UNVERIFIED"
+    from rc6_etf_minimum_investment import applicable, minimum_for_quote
+    if applicable(key):
+        try:
+            minimum_for_quote(quote, now)
+        except ValueError as exc:
+            return str(exc)
     return ""
 
 
