@@ -102,11 +102,53 @@ def docker_failure(args, result, returncode=None):
     return error
 
 
+PAPER_EXIT_SQLITE_STAGES = frozenset((
+    "CONNECT", "BEGIN_READ", "BEGIN_WRITE", "DATABASE_IDENTITY",
+    "SET_PROGRESS_HANDLER", "STOPPED_OWNER", "NON_FCI_EXPOSURE",
+    "FUND_DISCOVERY", "FUND_NATIVE_HANDOFF", "FUND_STATE_COUNTS",
+))
+# Public diagnostics use fixed primary result codes, NOT sqlite_errorname or
+# error text supplied by an exception (which can contain database details).
+PAPER_EXIT_SQLITE_CODES = {
+    1: "SQLITE_ERROR", 2: "SQLITE_INTERNAL", 3: "SQLITE_PERM",
+    4: "SQLITE_ABORT", 5: "SQLITE_BUSY", 6: "SQLITE_LOCKED", 7: "SQLITE_NOMEM",
+    8: "SQLITE_READONLY", 9: "SQLITE_INTERRUPT", 10: "SQLITE_IOERR",
+    11: "SQLITE_CORRUPT", 12: "SQLITE_NOTFOUND", 13: "SQLITE_FULL",
+    14: "SQLITE_CANTOPEN", 15: "SQLITE_PROTOCOL", 17: "SQLITE_SCHEMA",
+    18: "SQLITE_TOOBIG", 19: "SQLITE_CONSTRAINT", 20: "SQLITE_MISMATCH",
+    21: "SQLITE_MISUSE", 22: "SQLITE_NOLFS", 23: "SQLITE_AUTH",
+    24: "SQLITE_FORMAT", 25: "SQLITE_RANGE", 26: "SQLITE_NOTADB",
+}
+
+
+def paper_exit_sqlite_hold(exc, stage):
+    raw_code = getattr(exc, "sqlite_errorcode", None)
+    code = raw_code & 0xFF if type(raw_code) is int and 0 <= raw_code <= 0xFFFF else None
+    code = code if code in PAPER_EXIT_SQLITE_CODES else None
+    error = Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED")
+    error.public_details = {"paper_exit_sqlite_failure": {
+        "stage": stage if stage in PAPER_EXIT_SQLITE_STAGES else "UNKNOWN",
+        "sqlite_errorcode": code,
+        "sqlite_errorname": PAPER_EXIT_SQLITE_CODES.get(code, "SQLITE_UNCLASSIFIED"),
+    }}
+    return error
+
+
 def failure_evidence(exc):
     evidence = {"failure_signature": str(exc) if isinstance(exc, Hold) else "UNCLASSIFIED_HOST_FAILURE"}
     details = getattr(exc, "public_details", {})
     if isinstance(details, dict) and "docker_failure" in details:
         evidence["docker_failure"] = details["docker_failure"]
+    if isinstance(exc, Hold) and isinstance(details, dict):
+        item = details.get("paper_exit_sqlite_failure")
+        if isinstance(item, dict):
+            stage, code = item.get("stage"), item.get("sqlite_errorcode")
+            if ((type(stage) is str and stage in PAPER_EXIT_SQLITE_STAGES | {"UNKNOWN"})
+                    and (code is None or (type(code) is int and code in PAPER_EXIT_SQLITE_CODES))):
+                evidence["paper_exit_sqlite_failure"] = {
+                    "stage": stage, "sqlite_errorcode": code,
+                    "sqlite_errorname": PAPER_EXIT_SQLITE_CODES.get(code, "SQLITE_UNCLASSIFIED"),
+                }
     return evidence
 
 
@@ -926,40 +968,48 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
         mode = "ro" if read_only else "rw"
         connection = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=3)
     except sqlite3.Error as exc:
-        raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+        raise paper_exit_sqlite_hold(exc, "CONNECT") from exc
     with closing(connection):
         pending_funds = 0
         try:
             # At cutover, reserve the writer so a late entry cannot commit
             # between the exposure check and retiring its owner.
+            stage = "BEGIN_READ" if read_only else "BEGIN_WRITE"
             connection.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
+            stage = "DATABASE_IDENTITY"
             require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
+            stage = "SET_PROGRESS_HANDLER"
             deadline = time.monotonic() + 3
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             # A stopped observer already had a separate fix-forward path for
             # spot, repos and futures. Keep that path, but never skip verification
             # of outstanding native debits or release the writer before retire.
+            stage = "STOPPED_OWNER"
             recovering = isinstance(predecessor, NativeFundTransfer) and predecessor.confirm_stopped()
             if not recovering:
+                stage = "NON_FCI_EXPOSURE"
                 for family, table, active in EXPOSURES:
                     row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
                     require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+            stage = "FUND_DISCOVERY"
             fund = connection.execute("SELECT 1 FROM paper_family_lifecycle "
                                       "WHERE family='FCI' AND state<>'REDEEMED' LIMIT 1").fetchone()
             if fund is not None:
                 require(allow_native_fund_handoff, "PAPER_EXIT_CONTINUITY_OPEN_FUND")
+                stage = "FUND_NATIVE_HANDOFF"
                 pending_funds = pending_native_fund_handoff(connection, datetime.now(timezone.utc),
                                                            predecessor=predecessor, transfer_receipt=transfer_receipt)
                 if recovering and transfer_receipt is not None:
                     transfer_receipt["stopped_observer_rechecked"] = True
                 if carried_by_state is not None:
+                    stage = "FUND_STATE_COUNTS"
                     carried_by_state.update(connection.execute(
                         "SELECT state,COUNT(*) FROM paper_family_lifecycle "
                         "WHERE family='FCI' AND state<>'REDEEMED' GROUP BY state"))
             elif recovering:
                 pending_funds = None  # No transfer. Never assert a flat non-FCI book here.
         except sqlite3.Error as exc:
-            raise Hold("PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED") from exc
+            raise paper_exit_sqlite_hold(exc, stage) from exc
         yield pending_funds
 
 

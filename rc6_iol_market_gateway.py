@@ -15,7 +15,7 @@ from secrets import token_hex
 from threading import Lock
 import time
 
-from bs_instrument_contracts import aware_datetime
+from bs_instrument_contracts import aware_datetime, utc_microseconds
 from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly, SOURCE, SYMBOL
 from iol_shadow_collector_rc6 import (
@@ -26,7 +26,8 @@ from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILI
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_digest
 from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
-from rc6_fixed_income_iol_evidence import create_iol_book, iol_contract_reason, iol_quote_book_fields
+from rc6_fixed_income_iol_evidence import (MAX_BOOK_AGE_SECONDS, create_iol_book, iol_contract_reason,
+                                          iol_quote_book_fields)
 from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
@@ -127,6 +128,63 @@ def _fi_book_rejection(error):
                       "FI_IOL_GATEWAY_BOOK_OVERSIZE", "FI_IOL_GATEWAY_BOOK_DEPTH_OR_CLOCK_UNVERIFIED"}:
         return str(error).replace("FI_IOL_GATEWAY_", "IOL_FI_")
     return "IOL_FI_BOOK_RECEIPT_UNVERIFIED"
+
+
+FI_STALE_SCHEMA = "rc6.fi-exit-stale-book.v1"
+FI_STALE_STATE = "IOL_FI_BOOK_STALE"
+FI_STALE_CLOCKS = ("provider_at", "received_at", "asset_at", "request_at")
+FI_STALE_FIELDS = frozenset((*FI_STALE_CLOCKS, "raw_depth_sha256"))
+
+
+def _fi_stale_digest(generation, consumer, endpoint, identity, state, evidence):
+    """A diagnostic only, bound to the existing authenticated Gateway peer.
+
+    This cannot be a native book receipt: no prices, quantity, paper authority,
+    or executable payload are included. Unknown/malformed diagnostics vanish.
+    """
+    if (consumer != "exit_reader" or endpoint != "depth" or state != FI_STALE_STATE
+            or not isinstance(identity, (tuple, list)) or len(identity) != 5
+            or identity[1] not in FIXED_INCOME_FAMILIES
+            or not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{64}", generation)
+            or not isinstance(evidence, dict) or set(evidence) != FI_STALE_FIELDS
+            or not isinstance(evidence["raw_depth_sha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", evidence["raw_depth_sha256"])):
+        return None
+    try:
+        clocks = []
+        for field in FI_STALE_CLOCKS:
+            stamp = evidence[field]
+            if (type(stamp) is not str or len(stamp) > 32
+                    or aware_datetime(stamp).astimezone(timezone.utc).isoformat() != stamp):
+                return None
+            clocks.append(utc_microseconds(stamp))
+        provider, received, asset, request = clocks
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if (received - provider <= MAX_BOOK_AGE_SECONDS * 1_000_000
+            or not 0 <= received - asset <= 30_000_000 or request > received):
+        return None
+    return _sha({"schema": FI_STALE_SCHEMA, "provider": SOURCE, "session_generation": generation,
+                 "consumer": consumer, "endpoint": endpoint, "identity": list(identity),
+                 "state": state, "evidence": evidence})
+
+
+def fi_stale_event_suffix(error, identity):
+    """Persist a bounded proof into the already existing EXIT_BOOK_ERROR event."""
+    if not isinstance(error, IOLRestError) or str(error) != FI_STALE_STATE:
+        return ""
+    receipt = getattr(error, "fi_stale_receipt", None)
+    if not isinstance(receipt, dict) or set(receipt) != {"generation", "proof_sha256", "evidence"}:
+        return ""
+    generation, evidence = receipt["generation"], receipt["evidence"]
+    proof = _fi_stale_digest(generation, "exit_reader", "depth", identity, FI_STALE_STATE, evidence)
+    if not proof or proof != receipt["proof_sha256"]:
+        return ""
+    provider, received, _, requested = (utc_microseconds(evidence[field]) for field in FI_STALE_CLOCKS)
+    return (f";fi_stale_schema={FI_STALE_SCHEMA};fi_generation={generation};fi_rejection_sha256={proof}"
+            + "".join(f";fi_{field}={evidence[field]}" for field in FI_STALE_CLOCKS)
+            + f";fi_depth_sha256={evidence['raw_depth_sha256']}"
+            + f";fi_age_us={received-provider};fi_age_at_request_us={requested-provider}")
 
 
 def _venue_rejection_digest(generation, consumer, endpoint, identity, state, evidence):
@@ -1118,7 +1176,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 budget = governor.snapshot(reserved_exit=exit_reserve, reserved_auth=auth_reserve)
                 if budget["available_non_exit"] - collector_left < needed:
                     return self._response("IOL_GATEWAY_RATE_HOLD")
+            depth_request_at = None
             if asset is None:
+                if fixed_income and consumer == "exit_reader" and endpoint == "depth":
+                    depth_request_at = aware_datetime(self._clock()).astimezone(timezone.utc).isoformat()
                 payload = read_iol_market_payload(self._rest, endpoint, identity)
                 received = aware_datetime(self._clock()).astimezone(timezone.utc)
                 if nominal_exit and endpoint == "asset":
@@ -1220,7 +1281,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         depth_at=received.isoformat(), depth_monotonic_ns=received_ns,
                         generation=self._generation, consumer=consumer, depth_sha256=_sha(payload))
                 except (KeyError, ValueError, TypeError, IOLRestError) as exc:
-                    raise IOLRestError(_fi_book_rejection(exc)) from exc
+                    state = _fi_book_rejection(exc)
+                    evidence = getattr(exc, "fi_stale_evidence", None)
+                    if isinstance(evidence, dict) and depth_request_at is not None:
+                        evidence = {**evidence, "request_at": depth_request_at}
+                        witness = _fi_stale_digest(self._generation, consumer, endpoint, identity, state, evidence)
+                        if witness:
+                            return wire_response(state, http_status=None, retry_after_seconds=None,
+                                                 fi_stale_evidence=evidence, fi_stale_evidence_sha256=witness)
+                    raise IOLRestError(state) from exc
                 fields["native_book"] = receipt
                 if len(_canonical_bytes({**body, **fields})) > 126_000:
                     raise IOLRestError("IOL_FI_BOOK_RECEIPT_OVERSIZE")
@@ -1859,6 +1928,13 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
                     raise IOLRestError("IOL_GATEWAY_RECEIPT_UNVERIFIED")
                 error.scanner_evidence = ({**evidence, "generation": generation, "proof_sha256": proof}
                                           if quantity_veto else evidence)
+            # Never let the optional diagnostic change a failure into a book,
+            # or a malformed/legacy diagnostic become trusted evidence.
+            evidence = response.get("fi_stale_evidence")
+            digest = _fi_stale_digest(generation, consumer, endpoint, identity, state, evidence)
+            if (digest and digest == response.get("fi_stale_evidence_sha256")
+                    and type(response.get("wire_calls")) is int and response["wire_calls"] >= 1):
+                error.fi_stale_receipt = {"generation": generation, "proof_sha256": digest, "evidence": evidence}
             raise error
         proof = {key: response.get(key) for key in
                  ("provider", "session_generation", "endpoint", "identity", "received_at", "payload")}

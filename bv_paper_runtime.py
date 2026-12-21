@@ -812,7 +812,7 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
     from bd_ppi_readonly_guard import retry_read, session_invalid
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
-    from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_gateway_reader_needs_reattach
+    from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_gateway_reader_needs_reattach, fi_stale_event_suffix
     from rc6_ppi_gateway_reader_adapter import gateway_reader_needs_reattach
     import bu_instrument_catalog as catalog
     from rc6_paper_family_lifecycle import future_position_contract
@@ -941,6 +941,8 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
             suffix = (";sqlite=" + sqlite_code) if sqlite_code else ""
             if isinstance(exc, IOLRestError) and re.fullmatch(r"[A-Z0-9_]{1,96}", str(exc)):
                 suffix += f";iol_reason={exc}"
+                if stage == "BROKER_BOOK" and isinstance(reader, IOLGatewayMarketReader):
+                    suffix += fi_stale_event_suffix(exc, identity)
             suffix += f";elapsed_ms={round((time.monotonic() - started) * 1000, 3)}"
             _best_effort_runtime_event(
                 store, "EXIT_BOOK_ERROR",
