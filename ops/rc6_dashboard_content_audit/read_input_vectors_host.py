@@ -62,7 +62,7 @@ def main():
     assert physical["state"]=="DESPLEGADO" and receipt["health"]["orders_guard"]=="BLOCKED"
     assert all(receipt[k]==v for k,v in expected.items()) and receipt["real_orders_sent"]==0
     assert receipt["operating_mode"]=="PRODUCTION_PAPER" and receipt["execution_mode"]=="SIMULATION" and receipt["shadow_isolated"] is True
-    text=Path(__file__).read_text().split("def main():",1)[0]
+    text=Path(__file__).read_text().rsplit("\ndef main():",1)[0]
     for label,key in (("PRODUCT","deployment_sha"),("SOURCE","source_sha"),("TREE","source_tree"),("IMAGE","image_id")):
         text+=f"\n{label}={expected[key]!r}\n"
     text+=f"\nINSTALLED={installed!r}\nMODE={args.phase!r}\n"

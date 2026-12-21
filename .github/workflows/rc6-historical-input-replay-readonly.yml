@@ -48,7 +48,9 @@ jobs:
           python3 -B - <<'PY'
           import ast,pathlib
           p=pathlib.Path("ops/rc6_dashboard_content_audit/read_input_vectors_host.py")
-          tree=ast.parse(p.read_text())
+          source=p.read_text()
+          compile(source.rsplit("\ndef main():",1)[0],"streamed-host","exec")
+          tree=ast.parse(source)
           compile(tree,"probe","exec")
           for stmt in tree.body:
               if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER":
