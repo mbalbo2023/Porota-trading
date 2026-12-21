@@ -1,0 +1,77 @@
+name: "RC6 #308 live capacity and quote RCA READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-287-continuity-20261214]
+    paths: ['.github/workflows/rc6-wheel-308-capacity-gateway-readonly.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  authenticated-content:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-287-continuity-20261214' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e
+          path: installed-code
+          persist-credentials: false
+      - name: Pin the installed release and exact receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 79590451218674e55534c81b913f9b360bdf858c
+          test "$(git -C installed-code rev-parse HEAD)" = 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = dfd110a22afa3f08a878d842d648bec0a3196e2b
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17409267090 --jq .name)" = porota-runtime-50730849026-1
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17409267090 --jq .expired)" = false
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17409267090 --jq .digest)" = sha256:1dbc9bf18be55454730d6fc75fe081f65a3e579618ad412927da5a0bce77443f
+          umask 077
+          mkdir -p "$RUNNER_TEMP/rc6-attestation"
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17409267090/zip > "$RUNNER_TEMP/rc6-attestation/runtime.zip"
+          echo '1dbc9bf18be55454730d6fc75fe081f65a3e579618ad412927da5a0bce77443f  '"$RUNNER_TEMP/rc6-attestation/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/rc6-attestation/runtime.zip" runtime.json > "$RUNNER_TEMP/rc6-attestation/runtime.json"
+      - name: Check probe syntax, embedded query and snapshot fixture
+        run: |
+          python3 -B - <<'PY'
+          import ast,pathlib
+          p=pathlib.Path("ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py")
+          tree=ast.parse(p.read_text())
+          compile(tree,"probe","exec")
+          for stmt in tree.body:
+              if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER":
+                  compile(ast.literal_eval(stmt.value),"embedded","exec")
+          PY
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Read live ledger and per-family causal receipts
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 -B ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py --phase postdeploy --receipt "$RUNNER_TEMP/rc6-attestation/runtime.json" --out "$RUNNER_TEMP/evidence/wheel_308_capacity_gateway.json" --deployment-sha 79590451218674e55534c81b913f9b360bdf858c --source-sha 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e --source-tree dfd110a22afa3f08a878d842d648bec0a3196e2b --image-id sha256:b71d211a826820acc6937f8db781c7ef90ddf46b832211a68b892ec7724baf1d --attempt 50730849026-1
+      - name: Preserve sanitized observation only
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-wheel-308-capacity-gateway-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/wheel_308_capacity_gateway.json
+          if-no-files-found: error
+          retention-days: 30
+
