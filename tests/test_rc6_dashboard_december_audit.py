@@ -91,14 +91,15 @@ def test_release_mismatch_keeps_history_separate_and_rejects_digest_tampering(tm
         p = Projection(store)
         p.shadow = dict(report=dict(as_of=NOW.isoformat()), state="COMMITTED_COHERENT_SHADOW")
         p.shadow_fresh = True
-        assert "HOT 5" in selection_context(p) and "cccccccccccc" in selection_context(p)
+        # An old SHADOW receipt is never even a historical operational fallback.
+        assert "HOT 5" not in selection_context(p) and "cccccccccccc" not in selection_context(p)
         assert p.counts()["HOT"] is None and p.live_cohort == {}
         for kind in ("opportunities", "capacity", "discovery", "tradeability", "exclusions"):
-            assert shadow_rows(p, kind).reason == "LIVE_SELECTION_RELEASE_MISMATCH"
+            assert shadow_rows(p, kind).reason.startswith("PAPER_SELECTION_")
         report["real_orders_sent"] = 1
         with EvidenceFiles(root) as files:
             files.write(LIVE_SELECTION_FILE, envelope)
-        assert Projection(store).historical_selection == {}
+        assert Projection(store).live_cohort == {}
 
 
 def test_daily_hold_queries_use_dated_partial_indexes(tmp_path):

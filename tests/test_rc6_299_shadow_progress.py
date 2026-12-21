@@ -6,7 +6,10 @@ import time
 import pytest
 
 from rc6_shadow_runtime import live_learning as learning, worker
-from rc6_shadow_runtime.persistence import EvidenceFiles, read_live_selection
+from rc6_shadow_runtime.persistence import EvidenceFiles
+from rc6_paper_selection_contract import root as paper_root, ledger_source_identity
+from rc6_paper_selection_reader import read_paper_operational_selection
+from rc6_paper_operational_selector import run_worker as paper_tick
 from rc6_trader_dashboard.counterfactuals import exits
 from rc6_trader_dashboard.datasets import shadow_rows
 from rc6_trader_dashboard.experiments import render_experiments
@@ -33,14 +36,24 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
     monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "dynamic-shadow"))
     monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda database: tmp_path)
+    monkeypatch.setattr("rc6_paper_selection_contract.artifact_root", lambda database: tmp_path)
+    # The incremental incumbent path remains tested separately from the new
+    # deferred scheduler (test_rc6_deferred_activation/local_archive).
+    monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING", "false")
     monkeypatch.setattr(worker.os, "nice", lambda n: 0)
     store, _ = make_store(tmp_path, count=2)
     return store, tmp_path / "dynamic-shadow"
 
 
 def tick(store, at):
-    worker.run_worker(store.path, Once(), clock_fn=at.isoformat)
-    return Projection(Store(store.path, now=at))
+    paper_tick(store.path, Once(), clock_fn=at.isoformat)
+    worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
+    # Real dashboard read transaction is required to attest the dataset.
+    with Store(store.path, now=at) as read_store:
+        projection = Projection(read_store)
+        _ = projection.paper_selection, projection.live_learning
+    read_store.connection = None
+    return projection
 
 
 def test_selector_then_incremental_experiments_restart_and_close(source, monkeypatch, tmp_path):
@@ -51,7 +64,7 @@ def test_selector_then_incremental_experiments_restart_and_close(source, monkeyp
     stamp = (root / "CURRENT.json").read_bytes()
     tick(store, PRE)
     first = tick(store, OPEN)
-    assert first.live_selection["state"] == "LIVE_SELECTION"
+    assert first.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
     assert first.live_learning["report"]["entry_signal_lab"]["registered"] == 0
     insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
     sample = tick(store, OPEN + timedelta(seconds=30))
@@ -79,7 +92,7 @@ def test_hold_for_learning_error_does_not_revoke_fresh_selector(source):
     insert_decision(store, native_decision(OPEN + timedelta(seconds=2)), corrupt=True)
     at = OPEN + timedelta(minutes=3)
     cut = tick(store, at)
-    assert cut.live_selection["state"] == "LIVE_SELECTION"
+    assert cut.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
     assert cut.live_learning == {}
     assert (root / learning.STATE).read_bytes() == cp
     assert EvidenceFiles(root).read(learning.REPORT)["as_of"] == OPEN.isoformat()
@@ -89,7 +102,8 @@ def test_only_verified_learning_is_visible_in_open(source):
     store, root = source
     tick(store, PRE)
     tick(store, OPEN)
-    select = read_live_selection(root, as_of=OPEN)
+    select = read_paper_operational_selection(paper_root(store.path), as_of=OPEN,
+                    expected_source_identity=ledger_source_identity(store.path))
     assert learning.read(root, now=OPEN, selection=select)["state"] == "LIVE_LEARNING"
     assert not learning.read(root, now=OPEN + timedelta(seconds=121), selection=select)
     assert not learning.read(root, now=OPEN - timedelta(seconds=1), selection=select)
