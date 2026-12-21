@@ -154,6 +154,16 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             records[day]={"closed":actual[0],"wins":actual[1],"fills":actual[2],"net_ars":str(net),"fees_ars":str(fees),"matches_original_census":actual==wanted}
         return {"status":"OBSERVED","days":records,"all_match":all(r["matches_original_census"] for r in records.values()),"scope":"HISTORICAL_ACCOUNTING_RECONCILIATION_NOT_ALTERNATIVE_TRADE_REPLAY","baseline_run":50706805711}
     part(out,"historical_census",historical_census,6)
+    def deployment_exposure():
+        from scripts.rc6_paper_deploy_preflight import EXPOSURES
+        values={}
+        for family,table,status in EXPOSURES:
+            values[family]=db.execute(f"SELECT COUNT(*) FROM {table} WHERE status=?",(status,)).fetchone()[0]
+        funds=dict(db.execute("SELECT state,COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED' GROUP BY state"))
+        return {"status":"OBSERVED","active_nonfund":values,"fund_states":funds,
+                "nonfund_flat":all(x==0 for x in values.values()),
+                "note":"READ_ONLY_PRECHECK_NOT_LOCKED_HANDOFF"}
+    part(out,"deployment_exposure",deployment_exposure,3)
     deadline=clock.monotonic()+1
     assert db.total_changes==0 and db.in_transaction and tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)
     print(json.dumps(out,allow_nan=False,separators=(",",":")))
