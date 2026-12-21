@@ -211,7 +211,10 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
             detail=event[0]
             m=re.search(r": ([A-Za-z][A-Za-z0-9_]{0,80});stage=([A-Z_]+)(?:;sqlite=([A-Z_]+))?(?:;iol_reason=([A-Z0-9_]+))?;elapsed_ms=",detail)
             err[(m[1],m[2],m[3],m[4]) if m else ("UNCLASSIFIED",None,None,None)]+=1
-        return {"status":"OBSERVED","clocks":rows,"active_spot":details,"last_15m_exit_errors":[{"exception":k[0],"stage":k[1],"sqlite":k[2],"iol_reason":k[3],"count":v} for k,v in err.items()]}
+        handoff=[]
+        for family,opened,state,reason,ack,witness in limited(db.execute("SELECT p.asset_class,p.opened_at,h.state,h.reason,CASE WHEN a.decision_key IS NOT NULL THEN 1 ELSE 0 END,CASE WHEN h.witness_json IS NOT NULL THEN 1 ELSE 0 END FROM paper_positions p JOIN paper_fi_sale_witness_handoff h ON p.paper_id=h.paper_id LEFT JOIN paper_causal_decision_receipts a ON a.decision_key=h.decision_key WHERE p.source='PRODUCTION_PAPER' AND p.status='OPEN' LIMIT 101"),100):
+            handoff.append({"family":tag(family),"opened_at":iso(opened),"handoff_state":tag(state),"reason":tag(reason),"ack_exists":bool(ack),"witness_exists":bool(witness)})
+        return {"status":"OBSERVED","clocks":rows,"active_spot":details,"native_fi_handoff":handoff,"last_15m_exit_errors":[{"exception":k[0],"stage":k[1],"sqlite":k[2],"iol_reason":k[3],"count":v} for k,v in err.items()]}
     part(out,"active_exit_clock",active_exit_clock,3)
     def current_wheel_accounting():
         day=now.astimezone(tz).date()

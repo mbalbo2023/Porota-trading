@@ -1,4 +1,4 @@
-name: "RC6 #308 final authorized pause / EXIT prepromotion cut READ_ONLY"
+name: "RC6 #308 native FI signed Book2 handoff READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
