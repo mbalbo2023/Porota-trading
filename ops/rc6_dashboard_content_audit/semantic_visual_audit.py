@@ -14,7 +14,7 @@ import re
 import time
 import traceback
 
-from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, family_scope, performance_scope_text, fi_detail_scope, dialog_fields)
+from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, family_scope, performance_scope_text, fi_detail_scope, dialog_fields, table_detail_expectations, detail_title_and_table_coverage, ledger_row_witness)
 from semantic_sql import sql_cut
 from semantic_scope import classify
 from semantic_shadow_transport import shadow_cut
@@ -122,13 +122,27 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
                 if device=="tablet" and path=="/trading/tesoreria":
                     page.goto(base+path,wait_until="domcontentloaded",timeout=8500)
                 rows=row_expectations(root)
-                evidence=ui.contents(page,root,deadline)
-                summary=interpret(evidence,rows,header.evaluate(ui.TEXT))
+                evidence=ui.contents(page,root,deadline,table_reader=table_detail_expectations)
+                table_contract=evidence["table_contract"]
+                # Include the actual newly opened disclosure table rows in
+                # the visible detail denominator; source scopes still use
+                # the original canonical first-page rows.
+                visible_rows={**rows}
+                for table in table_contract:
+                    for record in table["rows"]:
+                        for button in record["buttons"]:
+                            visible_rows.setdefault(button["target"],record["values"])
+                summary=interpret(evidence,visible_rows,header.evaluate(ui.TEXT))
+                summary["table_detail_contract"]=detail_title_and_table_coverage(table_contract,evidence)
+                summary["table_detail_contract"].update(evidence["disclosure_table_census"])
                 summary.update(metadata(evidence))
                 summary["overflow"]=root.evaluate("n=>Math.max(0,document.documentElement.scrollWidth-window.innerWidth)")
                 summary["unexplained_labels"]=root.evaluate(release.UNKNOWN_AUDIT)["unexplained"]
                 if mode=="menus" and path=="/":
                     summary["sql"]=home(extract_cards(root),snapshot)
+                elif mode=="menus" and path in ("/en-vivo/decisiones","/en-vivo/posiciones","/en-vivo/cierres","/analitica/salidas"):
+                    from urllib.parse import urlsplit
+                    summary["sql"]=ledger_row_witness(evidence,rows,snapshot,path,urlsplit(page.url).query)
                 elif mode=="menus" and path=="/en-vivo/capacidad":
                     summary["sql"]=capacity(root,snapshot)
                 elif mode=="menus" and path=="/analitica":
@@ -150,6 +164,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime):
                          items:[...card.querySelectorAll('li')].map(li=>li.innerText)}))})""")
                     summary["experiments"]=experiment_reconciliation(scope)
                 summary["verified"]=(summary["verified"] and not(summary["overflow"] or summary["unexplained_labels"])
+                    and summary["table_detail_contract"]["matched"]
                     and summary.get("sql",{"matched":True})["matched"]
                     and summary.get("shadow_source",{"matched":True})["matched"]
                     and summary.get("performance_scope",{"matched":True})["matched"]
@@ -203,10 +218,10 @@ def main():
         output["shadow_source_comparisons"]=sum("shadow_source" in row.get(d,{}) for row in output["surface"] for d in ("desktop","tablet"))
         if (not errors and output["sql_values_stable"] and len(output["surface"])==output["expected"]
                 and all(row["verified"] for row in output["surface"])
-                and (args.mode!="menus" or (output["sql_source_comparisons"]==14 and output["shadow_source_comparisons"]==2))):
+                and (args.mode!="menus" or (output["sql_source_comparisons"]==22 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
-        output["scope_limit"]="Visible text, controls, exact numeric/clock/row parity and fourteen SQL home/capacity/performance/fund/family-catalog comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
+        output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts; other business fields require their own source contracts."
     except Exception as error:
         output.update(error=type(error).__name__,line=traceback.extract_tb(error.__traceback__)[-1].lineno)
     finally:

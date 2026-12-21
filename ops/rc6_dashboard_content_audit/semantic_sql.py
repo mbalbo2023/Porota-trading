@@ -13,7 +13,7 @@ OBSERVER = r'''
 from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
-import hashlib, json, os, sqlite3, sys, time
+import hashlib, json, os, re, sqlite3, sys, time
 from zoneinfo import ZoneInfo
 from cg_paper_workspace import database_path
 from bs_instrument_contracts import CASH_CURRENCIES
@@ -34,7 +34,7 @@ def clock(v):
     assert t.utcoffset() is not None
     return t.astimezone(timezone.utc)
 def key_version(v):
-    assert isinstance(v,str) and 0 < len(v) <= 256
+    assert isinstance(v,str) and 0 < len(v) <= 512
     return hashlib.sha256(v.encode()).hexdigest()
 
 path=database_path()
@@ -175,8 +175,45 @@ with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.25) as db:
             catalog["paper"][family]["ready"]+=ready
     for family,row in catalog["reference"].items():
         row["labels"]=sorted(row["labels"]) or [family]
+    # First-page rows for the ledger and decision tables. Same transaction;
+    # no individual raw identifiers in the published semantic artifact.
+    # The runner only hashes exact row text for matching, never prints values.
+    def positions(scope):
+        from datetime import timedelta
+        start=datetime.fromisoformat(day).replace(tzinfo=art)
+        states={"open":("status='OPEN'","opened_at,paper_id",()),
+                "today":("status='CLOSED' AND julianday(closed_at)>=julianday(?) AND julianday(closed_at)<julianday(?)",
+                         "closed_at DESC,paper_id",(start.isoformat(),(start+timedelta(days=1)).isoformat())),
+                "all":("status='CLOSED'","closed_at DESC,paper_id",())}
+        where,order,args=states[scope]
+        rows=db.execute("""SELECT symbol,asset_class,market,currency,settlement,strategy_version,opened_at,closed_at,
+                       quantity,entry_price,gross_pnl,net_pnl,entry_cost,exit_cost,close_reason FROM paper_positions
+                       WHERE source='PRODUCTION_PAPER' AND """+where+" ORDER BY "+order+" LIMIT 10",args).fetchall()
+        facts=[]
+        for symbol,family,market,cur,term,version,opened_at,closed_at,qty,price,gross,net,fee1,fee2,reason in rows:
+            assert cur in CASH_CURRENCIES and all(isinstance(t,str) and t for t in (family,market,term))
+            fact=dict(symbol=key_version(symbol),family=family,market=market,currency=cur,settlement=term,
+                      strategy=key_version(version),opened=clock(opened_at).isoformat())
+            assert clock(opened_at)<=now
+            if scope=="open":
+                fact.update(quantity=str(value(qty)),entry_price=str(value(price)),entry_cost=str(value(fee1)))
+            else:
+                assert clock(closed_at)<=now
+                fact.update(closed=clock(closed_at).isoformat(),gross=str(value(gross)),net=str(value(net)),
+                            entry_cost=str(value(fee1)),exit_cost=str(value(fee2)),reason=key_version(reason))
+            facts.append(fact)
+        return facts
+    decisions=[]
+    for k,sym,version,at,action,source,why in db.execute("""SELECT d.decision_key,d.symbol,d.strategy_version,d.decided_at,
+        d.action,d.source,COALESCE(NULLIF(g.reason,''),d.reason) FROM paper_decisions d LEFT JOIN trade_gate_evaluations g
+        ON g.decision_key=d.decision_key ORDER BY d.id DESC LIMIT 10"""):
+        assert clock(at)<=now
+        reason=key_version(why) if isinstance(why,str) and 0<len(why)<=96 and re.fullmatch(r"[A-Z][A-Z0-9_]+",why) and not any(c in why for c in ("NO_VERIFICADO","NO_VERIFICADA","NOT_EVALUATED","PENDING_QUANTITY","EXIT_READER_UNAVAILABLE","SIGNAL_EVENT_SPAN_INSUFFICIENT")) else None
+        decisions.append(dict(key=key_version(k),symbol=key_version(sym),strategy=key_version(version),
+                              at=clock(at).isoformat(),action=action,source=source,reason=reason))
     snapshot=dict(day=day,latest_day=latest_day,balances=balances,open=opened,today=moneyrows(day),
-                  latest=moneyrows(latest_day),book=book,capacity=cap,catalog=catalog)
+                  latest=moneyrows(latest_day),book=book,capacity=cap,catalog=catalog,
+                  position_rows={scope:positions(scope) for scope in ("open","today","all")},decision_rows=decisions)
     assert db.total_changes==0 and db.execute("PRAGMA query_only").fetchone()==(1,)
     assert db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()==("PRODUCTION_PAPER",0)
     print(json.dumps(dict(observed_at=now.isoformat(),query_only=True,real_orders_sent=0,snapshot=snapshot),

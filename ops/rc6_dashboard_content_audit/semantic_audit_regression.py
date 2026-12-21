@@ -84,27 +84,29 @@ def main():
             db.executescript("""
             CREATE TABLE observer_state(id,mode,real_orders_sent);
             INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);
-            CREATE TABLE trade_gate_evaluations(id,detail_json);
+            CREATE TABLE trade_gate_evaluations(id,detail_json,decision_key,reason);
+            CREATE TABLE paper_decisions(id,decision_key,symbol,strategy_version,decided_at,action,source,reason);
             CREATE TABLE financial_instrument_catalog(instrument_type);
             CREATE TABLE candidate_identity_v2(instrument_type,can_simulate,status);
             INSERT INTO financial_instrument_catalog VALUES ('ACCIONES'),('ACCIONESUSA'),('FCI_EXTERIOR'),('INDICES'),('FCI_LOCAL');
             INSERT INTO candidate_identity_v2 VALUES ('ACCIONES',1,'AVAILABLE'),('ACCIONESUSA',1,'AVAILABLE'),
                 ('FCI_EXTERIOR',1,'AVAILABLE'),('INDICES',1,'AVAILABLE'),('FCI_LOCAL',1,'AVAILABLE');
-            CREATE TABLE paper_positions(currency,asset_class,strategy_version,net_pnl,entry_cost,exit_cost,closed_at,source,status);
+            CREATE TABLE paper_positions(currency,asset_class,strategy_version,net_pnl,entry_cost,exit_cost,closed_at,source,status,symbol,market,settlement,opened_at,quantity,entry_price,gross_pnl,close_reason,paper_id);
             CREATE TABLE paper_equity_by_currency(id,measured_at,cash,exposure,equity,currency);
             CREATE TABLE paper_family_lifecycle(instrument,state,lifecycle_id,ledger_total,updated_at,family);
             CREATE TABLE paper_family_lifecycle_events(to_state,amount,occurred_at,lifecycle_id,family);
             """)
-            for net in ("3.00","-1.00","0.00"):
-                db.execute("INSERT INTO paper_positions VALUES ('ARS','CEDEARS','EXAMPLE',?,'0.1','0.2',?,'PRODUCTION_PAPER','CLOSED')",(net,now))
-            db.execute("INSERT INTO paper_positions VALUES ('ARS','CEDEARS','EXAMPLE','0','0','0',NULL,'PRODUCTION_PAPER','OPEN')")
+            for index,net in enumerate(("3.00","-1.00","0.00")):
+                db.execute("INSERT INTO paper_positions VALUES ('ARS','CEDEARS','EXAMPLE',?,'0.1','0.2',?,'PRODUCTION_PAPER','CLOSED','TEST','BYMA','CI',?,'1','100',?,'TIME_EXIT',?)",(net,now,now,str(Decimal(net)+Decimal(".3")),str(index)))
+            db.execute("INSERT INTO paper_positions VALUES ('ARS','CEDEARS','EXAMPLE','0','0','0',NULL,'PRODUCTION_PAPER','OPEN','TEST','BYMA','CI',?,'1','100',NULL,NULL,'open')",(now,))
+            db.execute("INSERT INTO paper_decisions VALUES (1,'decision1','TEST','EXAMPLE',?,'HOLD','PRODUCTION_PAPER','TIME_GATE')",(now,))
             db.execute("INSERT INTO paper_equity_by_currency VALUES(1,?,'111','19.5','130.5','ARS')",(now,))
             db.execute("INSERT INTO paper_family_lifecycle VALUES('FCI_TEST','REDEEMED','a','5',?,'FCI')",(now,))
             for state,amount in (("SUBSCRIBE_REQUESTED","-100"),("SETTLED","0"),("REDEEM_REQUESTED","0"),("REDEEMED","105")):
                 db.execute("INSERT INTO paper_family_lifecycle_events VALUES(?,?,?,'a','FCI')",(state,amount,now))
             fact=dict(emergency_position_locked=dict(spot=1,futures=2,funds=3,total=6,cap=7,as_of=now),
                     performance_lineage=dict(git_sha="fixture",candidate_tree_sha="tree",source_status="FROZEN_CANDIDATE_PYTHON_CLOSURE_VERIFIED"))
-            db.execute("INSERT INTO trade_gate_evaluations VALUES(1,?)",(json.dumps(fact),))
+            db.execute("INSERT INTO trade_gate_evaluations VALUES(1,?,'decision1','TIME_GATE')",(json.dumps(fact),))
         before=path.read_bytes()
         # Stub only deployed identity/database-path boundary; actual query and
         # decimal aggregation remain unmodified. No real deployed data used.

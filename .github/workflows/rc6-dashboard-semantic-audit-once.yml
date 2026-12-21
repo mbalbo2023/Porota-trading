@@ -1,4 +1,4 @@
-name: "RC6 · Independent dashboard semantic audit READ_ONLY — disclosure fix"
+name: "RC6 · Independent dashboard first-ten table and SQL semantics READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -46,7 +46,7 @@ jobs:
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
-          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = c79bde887290bb279a40b1f1d9f6dd4116bf3fc9
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
           echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
@@ -69,6 +69,9 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_disclosure_clock_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_audit_regression.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_detail_table_contract_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_disclosure_table_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_ledger_row_witness_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
       - name: Audit actual menus and family text through the attested tunnel
         env:

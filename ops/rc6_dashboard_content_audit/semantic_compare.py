@@ -182,9 +182,21 @@ def fund_ledger(root,page,base,snapshot,deadline):
             "checks":checks,"records_read":records_read,"records_expected":sum(counts)}
 
 def row_expectations(root):
-    return root.evaluate("""n=>Object.fromEntries([...n.querySelectorAll('tr[data-row=true] button[data-detail-dialog]')].filter(b=>b.getClientRects().length).map(b=>[
-      b.getAttribute('aria-controls'),[...b.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')].filter(c=>c.getClientRects().length).map(c=>[c.dataset.label,c.innerText])
-    ]))""")
+    return root.evaluate("""n=>{
+      const visible=e=>{
+        if(!e.getClientRects().length||getComputedStyle(e).visibility!=='visible'||e.closest('dialog:not([open]),[hidden]'))return false;
+        for(let p=e.parentElement;p;p=p.parentElement){
+          if(p.tagName==='DETAILS'&&!p.open){
+            const summary=[...p.children].find(c=>c.tagName==='SUMMARY');
+            if(!summary||!summary.contains(e))return false;
+          }
+        }
+        return true;
+      };
+      return Object.fromEntries([...n.querySelectorAll('tr[data-row=true] button[data-detail-dialog]')].filter(visible).map(b=>[
+        b.getAttribute('aria-controls'),[...b.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')].filter(visible).map(c=>[c.dataset.label,c.innerText])
+      ]));
+    }""")
 
 def interpret(item,expected_rows,header):
     """Every visible text block and associated controls processed; only counts leave RAM."""
@@ -441,3 +453,201 @@ def fi_detail_scope(item):
             invalid+=1
     return {"matched":not invalid,"scope":"VISIBLE_TEXT_ONLY","liquidity_receipts_visible":observed,
             "contradictions":invalid,"sample_state":"OBSERVED" if observed else "NO_VISIBLE_SAMPLE"}
+
+
+def table_detail_expectations(root):
+    """Enumerate actual table rows/buttons before opening, per visible table."""
+    return root.evaluate("""n=>{const covered=e=>{
+       for(let p=e.parentElement;p;p=p.parentElement){
+         if(p.tagName==='DETAILS'&&!p.open){
+           const summary=[...p.children].find(c=>c.tagName==='SUMMARY');
+           if(!summary||!summary.contains(e))return true;
+         }
+       }
+       return false;
+     };
+     const visible=e=>e.getClientRects().length && getComputedStyle(e).visibility==='visible'
+     && !e.closest('dialog:not([open])') && !e.closest('[hidden]') && !covered(e);
+     return [...n.querySelectorAll('table')].filter(visible).map(table=>({
+       rows:[...table.querySelectorAll(':scope > tbody > tr[data-row=true]')].filter(visible).map((tr,index)=>{
+         const buttons=[...tr.querySelectorAll('button[data-detail-dialog]')].filter(visible);
+         const values=[...tr.querySelectorAll(':scope > td[data-label]:not([data-label="Detalle"])')].filter(visible)
+           .map(c=>[c.dataset.label,c.innerText]);
+         return {index:index+1,buttons:buttons.map(b=>({target:b.getAttribute('aria-controls'),label:b.innerText})),values};
+       })
+     }));}""")
+
+
+def detail_title_and_table_coverage(tables,item):
+    """Audit every successfully opened title, and first ten actual rows per table.
+    No raw headings, titles, tickers or fields leave RAM.
+    """
+    details=item["dialogs"]
+    by_target={d["target"]:d for d in details}
+    title_bad=title_count=table_bad=identity_bad=bound_identities=generic_titles=0
+    required=observed=static_tables=0
+    if len(by_target)!=len(details):
+        title_bad+=1
+    for d in details:
+        title_count+=1
+        if not norm(d.get("title")) or norm(d.get("title"))!=norm(d.get("label")):
+            title_bad+=1
+    per_table=[]
+    visited=set()
+    for table in tables:
+        rows=table["rows"]
+        if not rows:
+            static_tables+=1
+        req=got=0
+        for row in rows[:10]:
+            req+=1
+            buttons=row["buttons"]
+            if len(buttons)!=1:
+                table_bad+=1
+                continue
+            target=buttons[0]["target"]
+            if not target or target in visited:
+                table_bad+=1
+                continue
+            visited.add(target)
+            d=by_target.get(target)
+            if d is None:
+                table_bad+=1
+                continue
+            got+=1
+            label,title=norm(buttons[0]["label"]),norm(d.get("title"))
+            if title!=label:
+                table_bad+=1
+            # Direct row fields must still be the same actual rendered text.
+            facts={(norm(k),norm(v)) for k,v in d["content"]["fields"]}
+            if not row["values"] or not all((norm(k),norm(v)) in facts for k,v in row["values"]):
+                table_bad+=1
+            # Product generic title includes a local row ordinal. When it also
+            # carries an identity, require its exact visible context, not an
+            # arbitrary match against the entire document. Custom "Ver
+            # evidencia" labels identify a ticker/decision by name.
+            standard=re.fullmatch(r"Detalle fila (\d+)(?: · (.+))?",title)
+            custom=re.fullmatch(r"Ver evidencia (.+) · (\d+)",title)
+            name=None
+            if standard:
+                if int(standard[1])!=row["index"]:
+                    identity_bad+=1
+                name=standard[2]
+            elif custom:
+                name=custom[1] if custom[1]!="de decisión" else None
+            else:
+                # All other custom titles are checked exactly against the
+                # clicked button plus that row's complete visible fields.
+                generic_titles+=1
+            if name:
+                candidates=[norm(v) for _,v in row["values"]]+[v for _,v in facts]
+                # Exact named fields, explicit decorated identity components,
+                # and the same validated date prefix in a visible clock.
+                tokens={part.strip() for value in candidates for part in value.split(" · ")}
+                date_match=False
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}",name):
+                    try:
+                        date_display=datetime.fromisoformat(name).strftime("%d/%m/%Y")
+                        date_match=any(v.startswith(date_display+" ") or v==date_display for v in candidates)
+                    except ValueError:
+                        pass
+                if name in candidates or name in tokens or date_match:
+                    bound_identities+=1
+                else:
+                    # A generic source ID not displayed in a field does not
+                    # prove identity. Report separately; don't infer it.
+                    identity_bad+=1
+            elif standard or custom:
+                generic_titles+=1
+        required+=req
+        observed+=got
+        per_table.append({"visible_rows":len(rows),"first_page_required":req,"first_page_opened":got})
+    return {"matched":not(title_bad or table_bad or identity_bad) and required==observed,
+            "titles_compared":title_count,"title_mismatch":title_bad,
+            "named_titles_bound":bound_identities,"named_title_mismatch":identity_bad,
+            "generic_titles":generic_titles,"tables":len(tables),"tables_without_data_rows":static_tables,
+            "table_first10_required":required,"table_first10_opened":observed,
+            "table_mismatch":table_bad,"per_table":per_table}
+
+
+def ledger_row_witness(item,expected_rows,snapshot,path,query=""):
+    """Source compare first-page detail values only when canonical filter scope matches.
+    An independently read empty ledger is a proven zero, not a synthetic PASS.
+    """
+    from urllib.parse import parse_qs
+    filters=parse_qs(query,keep_blank_values=True)
+    # An explicit default empty filter or offset 0 doesn't change the SQL.
+    if any(any(v not in (("","0") if k=="offset" else ("",)) for v in vals) or k not in
+           {"q","family","market","currency","strategy","settlement","desde","hasta","offset"}
+           for k,vals in filters.items()):
+        return {"matched":False,"state":"SOURCE_FILTER_SCOPE_UNVERIFIED","rows_compared":0,"checks":{"canonical_filter":False}}
+    dialogs={d["target"]:d["content"]["fields"] for d in item["dialogs"]}
+    rows=[]
+    for target in expected_rows:
+        if target not in dialogs:
+            continue
+        fields={}
+        for label,val in dialogs[target]:
+            fields.setdefault(norm(label),norm(val))
+        rows.append(fields)
+    scopes={"/en-vivo/posiciones":"open","/en-vivo/cierres":"today","/analitica/salidas":"all"}
+    expected=snapshot["decision_rows"] if path=="/en-vivo/decisiones" else snapshot["position_rows"][scopes[path]]
+    checks={"row_count":len(rows)==len(expected)}
+    # Explicitly require the successful empty-table message, never count an
+    # unavailable-source or filtered-out error as a proven empty ledger.
+    if not expected:
+        body=norm(item["surface"]["text"])
+        checks["empty_message"]=("Sin registros en este scope." in body and "AVAILABLE" in body)
+    source_fields_compared=0
+    reason_scope_gaps=0
+    def amount(text,raw,currency=""):
+        predicted=money(raw,currency)
+        n=Decimal(raw)
+        accessible="Resultado positivo: " if n>0 else "Resultado negativo: " if n<0 else "Resultado neutro: "
+        return text in (predicted,accessible+predicted)
+    if checks["row_count"]:
+        for i,(row,ref) in enumerate(zip(rows,expected,strict=True)):
+            prefix=f"row_{i+1}_"
+            if path=="/en-vivo/decisiones":
+                checks[prefix+"keys"]=(key(row.get("ID de evidencia",""))==ref["key"]
+                    and key(row.get("Instrumento",""))==ref["symbol"] and key(row.get("Estrategia",""))==ref["strategy"])
+                checks[prefix+"clock"]=row.get("Decisión")==clock(ref["at"])
+                checks[prefix+"action"]=row.get("Acción PAPER") in (ref["action"],"· "+ref["action"],"✓ "+ref["action"],"! "+ref["action"])
+                checks[prefix+"source"]=row.get("Fuente")==ref["source"]
+                source_fields_compared+=6
+                if ref.get("reason"):
+                    checks[prefix+"reason"]=key(row.get("Motivo registrado",""))==ref["reason"]
+                    source_fields_compared+=1
+                else:
+                    reason_scope_gaps+=1
+                continue
+            cur=ref["currency"]
+            checks[prefix+"identity"]=(key(row.get("Instrumento",row.get("Ticker","")))==ref["symbol"]
+                and row.get("Familia")==ref["family"] and row.get("Moneda")==cur
+                and row.get("Mercado")==ref["market"] and row.get("Settlement")==ref["settlement"])
+            checks[prefix+"source"]=row.get("Fuente")=="PRODUCTION_PAPER"
+            source_fields_compared+=6
+            if path=="/en-vivo/posiciones":
+                checks[prefix+"clock"]=row.get("Apertura")==clock(ref["opened"])
+                checks[prefix+"version"]=key(row.get("Estrategia",""))==ref["strategy"]
+                checks[prefix+"quantity"]=amount(row.get("Cantidad original"),ref["quantity"])
+                checks[prefix+"entry_price"]=amount(row.get("Precio de entrada"),ref["entry_price"],cur)
+                checks[prefix+"entry_fee"]=amount(row.get("Costos de entrada pagados"),ref["entry_cost"],cur)
+                source_fields_compared+=5
+            else:
+                label="Cierre" if path=="/en-vivo/cierres" else "Cierre ART"
+                checks[prefix+"clock"]=row.get(label)==clock(ref["closed"])
+                checks[prefix+"net"]=amount(row.get("PnL neto"),ref["net"],cur)
+                checks[prefix+"gross"]=amount(row.get("PnL bruto"),ref["gross"],cur)
+                checks[prefix+"entry_cost"]=amount(row.get("Costo de entrada"),ref["entry_cost"],cur)
+                checks[prefix+"exit_cost"]=amount(row.get("Costo de salida"),ref["exit_cost"],cur)
+                checks[prefix+"close_reason"]=key(row.get("Código del asiento de cierre",""))==ref["reason"]
+                source_fields_compared+=6
+                if path=="/en-vivo/cierres":
+                    checks[prefix+"opened"]=row.get("Apertura")==clock(ref["opened"])
+                    checks[prefix+"version"]=key(row.get("Estrategia",""))==ref["strategy"]
+                    source_fields_compared+=2
+    return {"matched":all(checks.values()),"checks":checks,"rows_expected":len(expected),"rows_compared":len(rows),
+            "source_fields_compared":source_fields_compared,"reason_scope_gaps":reason_scope_gaps,
+            "state":"OBSERVED" if expected else "EMPTY_SQL_CONFIRMED",
+            "scope":"PERSISTED_VISIBLE_LEDGER_FIELDS_NOT_LIVE_MARK_OR_PROVIDER_BOOK"}

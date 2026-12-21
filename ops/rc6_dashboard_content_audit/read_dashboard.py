@@ -123,7 +123,16 @@ def nested_details(root, deadline):
     for node in root.locator("details > summary").all():
         if time.monotonic() >= deadline:
             raise ValueError("DISCLOSURE_WINDOW")
-        if not node.is_visible():
+        if not node.is_visible() or not node.evaluate("""n=>{
+            if(n.closest('dialog:not([open]),[hidden]')) return false;
+            for(let p=n.parentElement;p;p=p.parentElement){
+                if(p.tagName==='DETAILS'&&!p.open){
+                    const summary=[...p.children].find(c=>c.tagName==='SUMMARY');
+                    if(!summary||!summary.contains(n))return false;
+                }
+            }
+            return true;
+        }"""):
             continue
         parent=node.locator("xpath=..")
         if not parent.evaluate("d => d.open"):
@@ -134,8 +143,35 @@ def nested_details(root, deadline):
     return opened
 
 
-def contents(page, root, deadline):
+def contents(page, root, deadline, table_reader=None):
     item = {"surface": root.evaluate(TEXT), "dialogs": [], "disclosures": [], "failed": []}
+    public_opened=[]
+    if table_reader is not None:
+        # Preserve the original visual surface and then activate EVERY public
+        # disclosure, including nested summaries (but not content of unopened
+        # dialogs). Read newly visible tables and detail buttons there too.
+        initial=table_reader(root)
+        public_opened=nested_details(root,deadline)
+        item["table_contract"]=table_reader(root)
+        item["disclosure_table_census"]={"initially_visible_tables":len(initial),
+            "tables_after_opening_public_disclosures":len(item["table_contract"]),
+            "public_disclosures_opened":len(public_opened),
+            **root.evaluate("""n=>{
+                const publicNode=e=>!e.closest('dialog,[hidden]');
+                const closed=e=>{for(let p=e.parentElement;p;p=p.parentElement){
+                   if(p.tagName==='DETAILS'&&!p.open){
+                       const summary=[...p.children].find(c=>c.tagName==='SUMMARY');
+                       if(!summary||!summary.contains(e))return true;
+                   }
+                }return false;};
+                const count=selector=>[...n.querySelectorAll(selector)].filter(e=>publicNode(e)&&closed(e)).length;
+                return {public_tables_still_collapsed:count('table'),
+                        public_detail_buttons_still_collapsed:count('button[data-detail-dialog]'),
+                        public_summaries_still_collapsed:count('details > summary')};
+            }""")}
+        if any(item["disclosure_table_census"][k] for k in ("public_tables_still_collapsed",
+                 "public_detail_buttons_still_collapsed","public_summaries_still_collapsed")):
+            item["failed"].append(["DISCLOSURE_CONTENT_STILL_COLLAPSED",0])
     buttons = root.locator("button[data-detail-dialog]:visible")
     summaries = root.locator("details > summary:visible")
     item["detail_controls"] = buttons.count()
@@ -158,7 +194,21 @@ def contents(page, root, deadline):
                 item["failed"].append(["DETAIL_NOT_OPEN", index])
                 continue
             expanded=nested_details(dialog,deadline) if dialog.locator('details').count() else []
-            item["dialogs"].append({"label": label, "ordinal":index,"target":target, "content": dialog.evaluate(TEXT),
+            title=dialog.locator(".dialog-heading > h3")
+            if title.count()!=1 or not title.is_visible():
+                item["failed"].append(["DETAIL_VISIBLE_TITLE_MISSING",index])
+                title_text=""
+            else:
+                title_text=title.inner_text()
+            if table_reader is not None and dialog.locator("table").count():
+                # Dialog-internal static tables become auditable after opening.
+                # A further detail trigger is explicitly unproven rather than
+                # silently accepted (product currently contains none).
+                inner_tables=table_reader(dialog)
+                item["table_contract"].extend(inner_tables)
+                if any(row["buttons"] for t in inner_tables for row in t["rows"]):
+                    item["failed"].append(["ADDITIONAL_DIALOG_TABLE_DETAIL_REQUIRES_AUDIT",index])
+            item["dialogs"].append({"label": label, "title":title_text,"ordinal":index,"target":target, "content": dialog.evaluate(TEXT),
                                     "nested":len(expanded)})
             for control in reversed(expanded):
                 control.click(timeout=1_800)
@@ -193,6 +243,13 @@ def contents(page, root, deadline):
                 summary.click(timeout=1_800)
         except Error:
             item["failed"].append(["DISCLOSURE_PLAYWRIGHT", index])
+    for control in reversed(public_opened):
+        try:
+            control.click(timeout=1_800)
+            if control.locator("xpath=..").evaluate("d => d.open"):
+                item["failed"].append(["DISCLOSURE_NOT_RESTORED",0])
+        except Error:
+            item["failed"].append(["DISCLOSURE_RESTORE_PLAYWRIGHT",0])
     return item
 
 
