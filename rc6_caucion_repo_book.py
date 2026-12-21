@@ -192,14 +192,14 @@ def _catalog_reason(connection, key, *, at, pending):
     return "CAUCION_REPO_BOOK_CANDIDATE_BLOCKED"
 
 
-def iol_offers_from_store(store, *, at, connection=None):
+def iol_offers_from_store(store, *, at, connection=None, diagnostic=None):
     """Use the same source and exact catalog checks in planning and placement."""
     if connection is None:
         with closing(store.connect()) as db:
             db.execute("BEGIN")
-            native = _native_reference_offers(store, db, aware_datetime(at))
+            native = _native_reference_offers(store, db, aware_datetime(at), diagnostic=diagnostic)
     else:
-        native = _native_reference_offers(store, connection, aware_datetime(at))
+        native = _native_reference_offers(store, connection, aware_datetime(at), diagnostic=diagnostic)
     if native[1] != ["IOL_REPO_REFERENCE_MISSING"]:
         # The normal model has no dependency on ownership of an unrelated
         # legacy operator directory. An existing invalid/stale source fails
@@ -237,7 +237,71 @@ def reference_maximum(row, minimum):
     raise ValueError("IOL_REPO_REFERENCE_MAXIMUM_INVALID")
 
 
-def _native_reference_offers(store, connection, at):
+def _repo_observation_diagnostic(snapshot, at):
+    """Project only bounded native attempt classifications from the exact
+    already-read cache. The cut can predate evaluation; not entry authority.
+    """
+    states = frozenset(("REST_NO_VERIFIED_REPO_TERMS", "REST_NO_REPO_BOOK",
+        "REST_BOOK_REFERENCE_ONLY", "SOURCE_UNAVAILABLE_NO_LKG", "LKG_FRESH_SOURCE_UNAVAILABLE",
+        "LKG_STALE_SOURCE_UNAVAILABLE", "EMPTY_UNEXPECTED"))
+    book_reasons = frozenset(("REPO_FORMAT_UNVERIFIED", "REPO_EMPTY_RESPONSE", "REPO_FIRST_LEVEL_AMBIGUOUS",
+        "REPO_FIRST_LEVEL_METADATA_CONFLICT", "REPO_FIRST_LEVEL_INCOMPLETE", "REPO_FIRST_LEVEL_BID_CONFLICT",
+        "REPO_FIRST_LEVEL_ASK_CONFLICT", "REPO_FIRST_LEVEL_MISSING", "REPO_IDENTITY_MISMATCH",
+        "REPO_MATURITY_INVALID", "REPO_MATURITY_MISMATCH", "REPO_NO_POSITIVE_RATE_AND_AMOUNT", "REPO_CROSSED_BID_ASK"))
+    read_reasons = frozenset(("IOL_GATEWAY_RATE_HOLD", "IOL_GATEWAY_SCHEDULER_HOLD", "IOL_GATEWAY_READ_DEADLINE",
+        "IOL_GATEWAY_IPC_UNAVAILABLE", "IOL_GATEWAY_REPO_TERM_UNVERIFIED", "IOL_GATEWAY_RECEIPT_UNVERIFIED",
+        "IOL_GATEWAY_MARKET_WINDOW_CLOSED", "IOL_REST_TRANSPORT_UNAVAILABLE", "IOL_REST_RESPONSE_UNVERIFIED",
+        "IOL_REST_AUTH_ON_HOLD"))
+    output = {"scope": "EXACT_CACHE_FIRST_UNIQUE_COMMERCIAL_OUTCOME", "entry_authority": False,
+              "status": "NO_VERIFICADO", "terms": []}
+    def allowed(value, choices):
+        return isinstance(value, str) and value in choices
+    try:
+        section = snapshot.get("section_states", {}).get("caucion:ARS")
+        output["section_status"] = section if allowed(section, states) else "NO_VERIFICADO"
+        observation = snapshot.get("caucion_observations", {}).get("ARS")
+        if (not isinstance(observation, dict) or observation.get("currency") != "ARS"
+                or observation.get("side") != "COLOCADORA" or observation.get("entry_authority") is not False):
+            return output
+        cycle_at = aware_datetime(observation["cycle_at"])
+        if cycle_at > at or not allowed(observation.get("status"), states):
+            return output
+        output.update(cycle_at=cycle_at.isoformat(), observation_status=observation["status"],
+                      status="OBSERVED" if section == observation["status"] else "CUT_STATUS_DIFFERS")
+        failure = observation.get("failure")
+        if isinstance(failure, str) and re.fullmatch(r"(?:TERMS|BOOK)_(?:AUTH|RATE_LIMIT|SERVER|UNVERIFIED)", failure):
+            output["failure"] = failure
+        terms = observation.get("terms")
+        if not isinstance(terms, list) or len(terms)>_BOOK_COUNT:
+            output["status"] = "NO_VERIFICADO"
+            return output
+        for term in terms:
+            if not isinstance(term, dict):
+                output["status"] = "NO_VERIFICADO"
+                continue
+            days, status = term.get("term_days"), term.get("status")
+            if (type(days) is not int or not 1<=days<=999 or not allowed(status,
+                    ("READ_FAILED", "TENOR_NOT_FOUND", "BOOK_REFERENCE", "NO_VERIFIED_BOOK"))):
+                output["status"] = "NO_VERIFICADO"
+                continue
+            row = {"term_days": days, "status": status}
+            try:
+                checked = aware_datetime(term.get("checked_at"))
+                if cycle_at <= checked <= at:
+                    row["checked_at"] = checked.isoformat()
+            except (ValueError, TypeError, OverflowError):
+                pass
+            for field, choices in (("book_reason", book_reasons), ("read_reason", read_reasons)):
+                if allowed(term.get(field), choices):
+                    row[field] = term[field]
+            output["terms"].append(row)
+        return output
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        output["status"] = "NO_VERIFICADO"
+        return output
+
+
+def _native_reference_offers(store, connection, at, *, diagnostic=None):
     from datetime import datetime
     from decimal import Decimal
     from bs_instrument_contracts import decimal_value
@@ -252,6 +316,8 @@ def _native_reference_offers(store, connection, at):
         if snapshot.get("schema") != "rc6-iol-family-reference-v1" or snapshot.get("source") != "IOL_REST":
             return [], ["IOL_REPO_REFERENCE_SOURCE_UNVERIFIED"]
         state = snapshot.get("section_states", {}).get("caucion:ARS")
+        if diagnostic is not None:
+            diagnostic.update(_repo_observation_diagnostic(snapshot, at))
         if state == "REST_NO_VERIFIED_REPO_TERMS":
             return [], ["IOL_REPO_NO_VERIFIED_TERMS"]
         if state == "REST_NO_REPO_BOOK":

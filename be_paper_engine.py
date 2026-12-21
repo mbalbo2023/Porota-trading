@@ -3036,7 +3036,7 @@ class PaperBroker:
     def _future_locked_admission(self, q, at, candidate_notional, emergency_cap,
                                  candidate_risk,
                                  *, connection, features=None):
-        error = self._future_market_source_error(q, at)
+        error = self._future_market_source_error(q, at, diagnostic=features)
         if error:
             return error
         error = self._runtime_preopen_error(q, connection=connection)
@@ -3120,12 +3120,22 @@ class PaperBroker:
             return error
         return ""
 
-    def _future_market_source_error(self, q, at=None):
+    def _future_market_source_error(self, q, at=None, *, diagnostic=None):
         if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
             return "A3_VISOR_PROFILE_REQUIRED" if q and q.a3_book_evidence is not None else ""
-        if (q is not None and self.a3_future_feed is not None
-                and self.a3_future_feed.current(q, at or self.execution_time(q))):
-            return ""
+        if q is not None and self.a3_future_feed is not None:
+            checked_at = at or self.execution_time(q)
+            compare = getattr(self.a3_future_feed, "current_diagnostic", None)
+            if diagnostic is not None and callable(compare):
+                valid, evidence = compare(q, checked_at)
+                if not valid:
+                    diagnostic["future_source_diagnostic"] = evidence
+            else:
+                valid = self.a3_future_feed.current(q, checked_at)
+            if valid:
+                return ""
+        elif diagnostic is not None:
+            diagnostic["future_source_diagnostic"] = {"reason": "A3_VISOR_FEED_OR_QUOTE_ABSENT"}
         return "IOL_FUTURES_BOOK_UNVERIFIED"
 
     def _future_quote_callback(self, q, lifecycle_id, event_id, phase, clock):
@@ -3146,7 +3156,7 @@ class PaperBroker:
         return commit
 
     def _open_future(self, q: Quote, score: Decimal, features: dict):
-        source_error = self._future_market_source_error(q)
+        source_error = self._future_market_source_error(q, diagnostic=features)
         if source_error:
             return False, source_error, None
         gate_error = self._preopen_admission_error(q)
@@ -3635,7 +3645,7 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import _validate_future_contract
         features = {"family": "FUTUROS", "strategy": "futures-dlr-paper-v1",
                     "execution": "SPECIALIZED_PAPER_LIFECYCLE", "score_is_probability": False}
-        source_error = self._future_market_source_error(q)
+        source_error = self._future_market_source_error(q, diagnostic=features)
         if source_error:
             return "HOLD", ZERO, source_error, features
         try:

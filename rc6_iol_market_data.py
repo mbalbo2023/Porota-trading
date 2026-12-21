@@ -17,7 +17,8 @@ from bs_instrument_contracts import FAMILIES, aware_datetime, decimal_value
 from iol_rest_readonly_rc6 import IOLRestError
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_conflict
 from rc6_multisource_discovery import canonical_family
-from rc6_iol_trade_stream import TRADE_EVIDENCE, TRADE_HOLDS, TRADE_STATUS, matched_trade
+from rc6_iol_trade_stream import (TRADE_EVIDENCE, TRADE_HOLDS, TRADE_STATUS,
+                                  MATCH_DIAGNOSTIC_VALUES, matched_trade)
 
 
 MARKETS = {"BYMA": "BCBA", "NYSE": "NYSE", "NASDAQ": "NASDAQ"}
@@ -384,6 +385,10 @@ class IOLMarketReader:
                             error.scanner_evidence[field] = _instant(clocks[field]).isoformat()
                         except (KeyError, TypeError, IOLRestError):
                             pass
+                    for field, allowed in MATCH_DIAGNOSTIC_VALUES.items():
+                        value = clocks.get(field)
+                        if isinstance(value, str) and value in allowed:
+                            error.scanner_evidence[field] = value
                 raise error
             current = _capture(raw, received=received, venue_key=venue_key,
                                currency=wire_currency, source_time=source_time)

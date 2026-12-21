@@ -5,7 +5,7 @@ from .catalog_controls import CATALOG_CLOCK_NOTE
 from .datasets import shadow_rows, family_summary
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
-                            family_catalog_note, family_view_link, render_paper_family_status)
+                            family_catalog_note, family_view_link, render_paper_family_status, reference_catalog_panel)
 
 
 def render(p, destination, tab):
@@ -16,7 +16,8 @@ def render(p, destination, tab):
         counts = p.counts()
         total = counts.get("catalog_candidates")
         catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
-                         f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo",
+                         (f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo") +
+                         " · catálogo completo, no admisión PAPER",
                          kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
                    *FAMILY_CATALOG[2:])
@@ -25,12 +26,12 @@ def render(p, destination, tab):
                 type(r.get("candidates")) is int and type(r.get("ledger_rows")) is int for r in inventory.rows):
             physical = sum(r["candidates"] for r in inventory.rows)
             catalog += metric("Inventario físico por familia", physical,
-                              "Los inventarios y las evaluaciones de catálogo tienen relojes propios, distintos del plan IOL.",
+                              "Sólo las 10 familias de ejecución PAPER; inventario, evaluación y plan IOL conservan relojes propios.",
                               kind="count")
         return committed_funnel(p) + "<div class='metric-grid'>" + catalog + "</div>" + render_table(
             p, destination, tab, inventory, "Inventario y aptitud de catálogo por familia", columns,
             FAMILY_CATALOG_DETAIL, aggregate=True,
-            note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.")
+            note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.") + reference_catalog_panel(p)
     if tab == "familias":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
         if iol and p.filters.get("family_view") != "shadow":

@@ -510,7 +510,7 @@ def offers_from_store(store, *, now):
     return offers,errors
 
 def _persist_runtime(store, *, at, state, code, request_id=None, paper_id=None,
-                     detail="", result=None):
+                     detail="", result=None, source_diagnostic=None):
     init_runtime_schema(store)
     with store.connect() as connection:
         observer = connection.execute(
@@ -536,8 +536,15 @@ def _persist_runtime(store, *, at, state, code, request_id=None, paper_id=None,
         if result is not None:
             rendered = json.dumps(result, ensure_ascii=False, sort_keys=True,
                                   default=str, allow_nan=False)
+            # Preserve the established identity of each distinct commercial
+            # outcome. Annotate only the first inserted record; later identical
+            # outcomes cannot generate new rows or overwrite historical evidence.
+            commercial_digest = sha256(rendered.encode()).hexdigest()
+            attempt_id = sha256((str(request_id) + "|" + commercial_digest).encode()).hexdigest()
+            if source_diagnostic:
+                rendered = json.dumps({**result, "repo_source_diagnostic": source_diagnostic},
+                                      ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
             digest = sha256(rendered.encode()).hexdigest()
-            attempt_id = sha256((str(request_id) + "|" + digest).encode()).hexdigest()
             connection.execute("""INSERT OR IGNORE INTO paper_caucion_cash_sweep_attempts
               VALUES(?,?,?,?,?,?,?)""", (
                 attempt_id, request_id, aware_datetime(at).isoformat(), digest,
@@ -609,8 +616,9 @@ def run_worker(store, stop, *, clock_fn):
                     request_id = daily_sweep_request_id(at)
                     result = _existing_daily_allocation(store, request_id)
                     offers, errors = (), ()
+                    source_diagnostic = {}
                     if result is None:
-                        offers, errors = (iol_offers_from_store(store, at=at) if iol
+                        offers, errors = (iol_offers_from_store(store, at=at, diagnostic=source_diagnostic) if iol
                                           else offers_from_store(store, now=at))
                         if iol and not offers:
                             code = errors[0] if len(errors) == 1 else "CAUCION_NO_QUALIFIED_REPO_BOOK"
@@ -657,7 +665,8 @@ def run_worker(store, stop, *, clock_fn):
                         store, at=at, state=state,
                         code=result.get("code", "UNKNOWN"),
                         request_id=request_id, paper_id=paper_id,
-                        detail=detail, result=result)
+                        detail=detail, result=result,
+                        source_diagnostic=source_diagnostic if iol and not offers and state == "HOLD" else None)
             except Exception as exc:
                 _persist_runtime(store, at=at, state="ERROR",
                                  code=type(exc).__name__,

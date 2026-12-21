@@ -33,6 +33,7 @@ from rc6_iol_market_data import (
 )
 from rc6_iol_trade_stream import (
     IOLTradeStreamPool, MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade,
+    trade_match_diagnostic,
 )
 from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
 from rc6_ppi_shared_feed import (
@@ -982,6 +983,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # exact intermediate event observed during this RPC, in the same
         # subscription as both bookends. No network retry or price-only match.
         history = getattr(self.trade_stream, "trade_series", None)
+        history_diagnostic = "NOT_ELIGIBLE"
         if (callable(history) and started is not None and isinstance(preceding, dict)
                 and isinstance(latest, dict) and not hold):
             try:
@@ -999,8 +1001,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         and (received - aware_datetime(row["trade_at"])).total_seconds() <= RECENT_TRADE_SECONDS]
                     if len(candidates) == 1:
                         return candidates[0], ""
+                    history_diagnostic = "MULTIPLE" if candidates else "NONE"
             except (KeyError, ValueError, TypeError, OverflowError):
-                pass
+                history_diagnostic = "UNVERIFIED"
+        if clocks is not None:
+            for name, sample in (("before", preceding), ("after", latest)):
+                clocks.update({f"{name}_match_{field}": result for field, result in
+                               trade_match_diagnostic(sample, payload, received, key).items()})
+            clocks["match_history"] = history_diagnostic
         return None, hold or "IOL_TRADE_QUOTE_MISMATCH"
 
     def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True,

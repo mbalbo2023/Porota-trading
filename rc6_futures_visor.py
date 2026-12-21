@@ -259,8 +259,42 @@ class VisorFuturesFeed:
     def active_quotes(self, at):
         return self.observation(at)[1]
 
+    def _current_reason_locked(self, quote, at):
+        if self.session is None:
+            return "A3_VISOR_NO_LIVE_SESSION", None
+        current = self.quotes.get(quote.symbol)
+        if current is None:
+            return "A3_VISOR_NO_SYMBOL_BOOK", None
+        reason = book_clock_error(vars(current), at, book_seconds=self.book_seconds,
+                                  trade_seconds=self.trade_seconds)
+        if reason:
+            return reason, current
+        return ("" if current == quote else "A3_VISOR_BOOK_SUPERSEDED"), current
+
     def current(self, quote, at):
-        return self.active_quotes(at).get(quote.symbol) == quote
+        with self.lock:
+            return not self._current_reason_locked(quote, at)[0]
+
+    def current_diagnostic(self, quote, at):
+        """Read the exact same admission predicate under one feed lock. Only
+        public market receipt clocks/sequences are recorded, never frames,
+        prices, credentials or the stream session token.
+        """
+        with self.lock:
+            reason, current = self._current_reason_locked(quote, at)
+            result = {"reason": reason or "READY"}
+            for prefix, sample in (("candidate", quote), ("latest", current)):
+                if sample is None:
+                    continue
+                evidence = getattr(sample, "a3_book_evidence", None)
+                sequence = evidence.get("sequence") if isinstance(evidence, dict) else None
+                if type(sequence) is int and sequence > 0:
+                    result[prefix + "_sequence"] = sequence
+                try:
+                    result[prefix + "_observed_at"] = aware_datetime(sample.observed_at).isoformat()
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    pass
+            return not reason, result
 
     def serve(self, stop):
         from websockets.exceptions import WebSocketException

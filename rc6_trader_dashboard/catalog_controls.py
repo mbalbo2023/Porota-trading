@@ -2,6 +2,7 @@
 from datetime import timedelta
 
 from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
+from rc6_family_readiness import family_role, normalize_family
 from rc6_iol_catalog_receipt import KEY, CLOCKS, DIGESTS
 from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 
@@ -12,12 +13,23 @@ PRIVATE_CIRCUITS = {
     "FCI": "Tesorería controla clase, fecha de cuotaparte y rescate por símbolo y moneda.",
     "FUTUROS": "El Visor A3 controla el contrato, vencimiento y libro de la serie.",
     "CAUCIONES": "Cauciones controla plazo, vencimiento y libro de cada colocación.",
-    "INDICES": "Referencia de observación SHADOW.",
+    "INDICES": "Referencia de observación SHADOW; benchmark, sin admisión PAPER.",
+    "ACCIONES_USA": "Descubrimiento transfronterizo SHADOW; sin admisión PAPER.",
+    "FCI_EXTERIOR": "Descubrimiento transfronterizo SHADOW; sin admisión PAPER.",
 }
 WINDOW = timedelta(seconds=PAPER_PPI_IDENTITY_LKG_SECONDS)
 CATALOG_CLOCK_NOTE = ("El inventario y la evaluación original de candidatos conservan sus fechas. "
                       "Cada confirmación de identidad dura hasta " + str(WINDOW.days) + " días desde la ficha. "
                       "El precio, la apertura de rueda y la admisión PAPER se verifican aparte.")
+
+
+def reference_family(value):
+    """Resolve only explicit exploratory namespaces, before execution aliases."""
+    normalized = normalize_family(value)
+    # Legacy inventory spelling has the same namespace but no PAPER authority.
+    normalized = {"ACCIONESUSA": "ACCIONES_USA", "FCIEXTERIOR": "FCI_EXTERIOR"}.get(normalized, normalized)
+    role, _ = family_role(normalized)
+    return normalized if role in {"BENCHMARK_SHADOW_ONLY", "CROSS_BORDER_DISCOVERY_SHADOW"} else None
 
 
 def _valid(value, now):
@@ -38,11 +50,14 @@ def _inventory_age(row, now):
 def annotate(p, row, native, review):
     """Resolve only comparable, dated receipts. Rejections win temporal ties."""
     row["origin_age"] = _inventory_age(row, p.now)
+    reference = reference_family(row.get("family"))
+    if reference:
+        row["catalog_scope_reason"] = PRIVATE_CIRCUITS[reference]
     if p.market_provider != "IOL_REST":
         return
     row["catalog_provider"] = p.market_provider
     family = row["family"]
-    row["catalog_scope_reason"] = PRIVATE_CIRCUITS.get(family, CATALOG_CLOCK_NOTE)
+    row["catalog_scope_reason"] = PRIVATE_CIRCUITS.get(reference or family, CATALOG_CLOCK_NOTE)
     if row.get("status") == "OBSERVED_SHADOW":
         row["catalog_scope_reason"] += " Variante de observación SHADOW. La ficha no otorga admisión PAPER."
     if (row.get("readiness") == "CATALOG_AMBIGUOUS" or "AMBIG" in str(row.get("catalog_reason")).upper()):
@@ -87,6 +102,8 @@ def annotate(p, row, native, review):
         row.setdefault("catalog_control_source", "Escáner IOL · ficha y plazo")
         row["identity_check"] = ("Ficha corroborada por IOL" if row["iol_catalog_freshness"] == "FRESH"
                                  else "Confirmación IOL anterior al plazo de vigencia")
+    elif reference:
+        row["identity_check"] = "Observación SHADOW · sin admisión PAPER"
     elif family in PRIVATE_CIRCUITS:
         row["identity_check"] = {"FCI": "Control por cuotaparte", "FUTUROS": "Control por serie A3",
                                  "CAUCIONES": "Control por colocación", "INDICES": "Observación SHADOW"}[family]

@@ -1,9 +1,9 @@
 """Family-specific fields never fall back to an equity signal."""
 from .components import PAGE_REASONS, Field, clock_text, definition_list, e, fields, lookup, metric, notice, unverified, unknown_value
 from .projection import UNKNOWN, freshness, json_object
-from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity
+from .datasets import PAPER_FAMILY_REASONS, shadow_rows, family_summary, paper_family_activity, family_catalog_counts
 from .navigation import view_path
-from .catalog_controls import CATALOG_CLOCK_NOTE
+from .catalog_controls import CATALOG_CLOCK_NOTE, PRIVATE_CIRCUITS, reference_family
 from .view_common import render_table, CATALOG, catalog_detail, OPPORTUNITIES, OPPORTUNITY_DETAIL
 
 FAMILY_GROUPS = {
@@ -43,13 +43,15 @@ CANDIDATE_EVALUATION = {
     "CATALOG_AMBIGUOUS": "Identidad ambigua en el registro",
 }
 PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;"
-                      "reason|Motivo;catalog_check|Control de identidad")
+                      "reason|Motivo observado del corte;catalog_check|Control de identidad")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
 
 SCALPING_REASONS = {
     "IOL_SCALPING_WINDOW_WARMING": "Las ventanas aún están reuniendo muestras.",
     "IOL_INTERVAL_VOLUME_UNVERIFIED": "Falta acreditar volumen en las ventanas observadas.",
+    "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE": "El catálogo no confirmó la identidad apta de las variantes despachadas en este ciclo.",
+    "IOL_SCALPING_MULTIPLE_PRE_SIGNAL_VETOES": "Hubo distintos bloqueos previos a la evaluación. Consultá el resultado de cada variante.",
     "IOL_FRESH_TRADE_SAMPLE_UNAVAILABLE": "Las variantes priorizadas carecen de negocios recientes acreditados en este ciclo.",
     "IOL_SCALPING_REST_CONFIRMATION_PENDING": "Hay ventanas WebSocket completas que esperan confirmación REST de Current y libro.",
     "IOL_SCALPING_EVALUATING": "El worker verificó ventanas intradía.",
@@ -86,6 +88,11 @@ def prepare_catalog(page):
         row["contract_readiness"] = contract_readiness(row)
         row["candidate_evaluation"] = CANDIDATE_EVALUATION.get(row.get("readiness"))
         row["capability_reason"] = "La ficha de catálogo carece de una capacidad contractual publicada."
+        reference = reference_family(row.get("family"))
+        if reference:
+            row["catalog_scope_reason"] = PRIVATE_CIRCUITS[reference]
+            if row["candidate_evaluation"]:
+                row["candidate_evaluation"] += " · registro original, no permiso PAPER"
     return page
 
 
@@ -93,6 +100,11 @@ def contract_readiness(row):
     status = row.get("status")
     if row.get("readiness") == "CATALOG_AMBIGUOUS":
         return "Identidad de catálogo ambigua"
+    if reference_family(row.get("family")):
+        # Scope never obscures a separately verified conflict/clock.
+        identity_check = row.get("identity_check")
+        return ("Referencia SHADOW · sin admisión PAPER" +
+                (f" · {identity_check}" if identity_check and identity_check != "Observación SHADOW · sin admisión PAPER" else ""))
     if row.get("identity_check"):
         return row["identity_check"]
     if row.get("iol_catalog_freshness") == "FRESH":
@@ -115,6 +127,24 @@ def contract_readiness(row):
     return "Requisito contractual pendiente"
 
 
+def reference_catalog_panel(p):
+    """Keep exploratory inventory visible, with its own exact denominator."""
+    from urllib.parse import urlencode
+
+    inventory = family_catalog_counts(p, reference_only=True)
+    items = []
+    for family, row in inventory.items():
+        count = row.get("catalog_variants")
+        count_text = str(count) + " variantes del inventario" if type(count) is int else "Inventario sin lectura acreditada"
+        labels = row.get("reference_inventory_labels") or [family]
+        links = " · ".join(f"<a href='/instrumentos?{e(urlencode({'family': label}))}'>{e(label)}</a>"
+                           for label in labels)
+        items.append(f"<li>{links} · {e(count_text)}. {e(PRIVATE_CIRCUITS[family])}</li>")
+    return ("<section class='panel'><h2>Referencias SHADOW fuera de las 10 familias PAPER</h2>"
+            "<p>Estos inventarios no otorgan admisión ni se suman a las variantes de ejecución PAPER.</p>"
+            "<ul>" + "".join(items) + "</ul></section>")
+
+
 def render_paper_family_status(p, destination, tab):
     path = view_path(destination, tab)
     from .family_execution import execution_link, render_execution
@@ -129,7 +159,10 @@ def render_paper_family_status(p, destination, tab):
     return family_view_link(destination, tab, shadow=True) + sources + render_table(
         p, destination, tab, page, "Seguimiento PAPER por familia", PAPER_FAMILY,
         PAPER_FAMILY_DETAIL, aggregate=True, identity=False, evidence=False,
-        note=" ".join((page.reason or "", CATALOG_CLOCK_NOTE)))
+        note=" ".join((page.reason or "", CATALOG_CLOCK_NOTE,
+                       "El motivo del escáner es la última decisión nativa no Scalping en una muestra de hasta 256 registros "
+                       "del ciclo, o el estado general del ciclo; no es la causa de toda la familia. "
+                       "En los circuitos especializados identifica el circuito o su último estado publicado."))) + reference_catalog_panel(p)
 
 
 def family_view_link(destination, tab, *, shadow):

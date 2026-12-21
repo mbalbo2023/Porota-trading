@@ -39,12 +39,13 @@ SELECTION_REASONS = {
 }
 
 
-def family_catalog_counts(p):
+def family_catalog_counts(p, *, reference_only=False):
     """Return zero only for successfully read tables, preserving both inventory clocks."""
     from bs_instrument_contracts import FAMILIES, family_name
-    from .catalog_controls import family_controls
+    from rc6_family_readiness import EXPLORATORY_FAMILIES, family_role
+    from .catalog_controls import family_controls, reference_family
 
-    counts = {f: {} for f in sorted(FAMILIES)}
+    counts = {f: {} for f in sorted(EXPLORATORY_FAMILIES if reference_only else FAMILIES)}
     for table, required, sql, fields in (
         ("financial_instrument_catalog", {"instrument_type", "last_seen_at"},
          """SELECT instrument_type family, COUNT(*) catalog_variants,
@@ -70,9 +71,18 @@ def family_catalog_counts(p):
         for group in counts.values():
             group.update(dict.fromkeys(fields, 0))
         for row in rows:
-            try:
-                family = family_name("FCI" if row["family"] == "FCI_LOCAL" else row["family"])
-            except ValueError:
+            reference = reference_family(row["family"])
+            if reference_only:
+                family = reference
+            elif reference:
+                continue
+            else:
+                _, parent = family_role(row["family"])
+                try:
+                    family = parent or family_name(row["family"])
+                except ValueError:
+                    continue
+            if family not in counts:
                 continue
             group = counts[family]
             if table == "financial_instrument_catalog":
@@ -85,10 +95,13 @@ def family_catalog_counts(p):
                 if stamp and (not group.get(key) or stamp > group[key]):
                     group[key] = stamp
     if any(counts.values()):
-        family_controls(p, counts)
+        if not reference_only:
+            family_controls(p, counts)
         for group in counts.values():
             group.setdefault("identity_controls", "El registro de origen conserva la última evaluación de sus variantes.")
             labels = group.get("inventory_labels", {})
+            if reference_only:
+                group["reference_inventory_labels"] = sorted(labels)
             group["inventory_labels"] = (" · ".join(f"{name} {n}" for name, n in sorted(labels.items()))
                                          or "Sin filas de esta familia en el inventario de origen.")
             group.setdefault("catalog_check", "Registro original · " + clock_text(
