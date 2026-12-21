@@ -23,7 +23,10 @@ PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Pe
                        "exit_reasons|Motivos de salida;first_opened_at|Primera apertura|datetime")
 PERIOD_CLOSES = fields("symbol|Instrumento;reason|Motivo de salida;closed_at|Cierre ART|datetime;"
                        "sale_summary|Ventas parciales;net_pnl|PnL neto|money")
-SIGNAL_DETAIL = fields("currency|Moneda;cohort|Variante de cohorte;regime|Régimen;horizon_seconds|Horizonte (s)|number;"
+SIGNAL_DETAIL = fields("currency|Moneda;cohort_identity|Identidad exacta;cohort|Variante de cohorte;regime|Régimen;horizon_seconds|Horizonte (s)|number;"
+                       "candidate_labels|Candidatas medidas bruto|count;candidate_hit_rate_gross_pct|Positivas bruto de candidatas|percent;"
+                       "net_candidate_labels|Candidatas con neto modelado|count;candidate_hit_rate_modeled_net_pct|Positivas neto modelado de candidatas|percent;"
+                       "distinct_native_market_inputs|Entradas de mercado distintas|count;path_censored_observations|Trayectorias censuradas|count;"
                        "entry_hour_art|Hora de entrada ART;native_strategy_version|Versión nativa;"
                        "registry_version|Huella del registro;generation_id|Generación;cut_state|Estado de la evidencia;"
                        "depth|Profundidad;entry_authority|Autoridad de entrada")
@@ -453,11 +456,16 @@ def render(p, destination, tab):
         return _period_close_view(p, performance=True)
     if tab == "senales":
         return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales y cohortes SHADOW",
-                            fields("family|Familia;strategy|Estrategia;sample_size|Observaciones|count;"
-                                   "state|Fuera de muestra|status;score_bucket|Tramo de puntaje"),
+                            fields("family|Familia;strategy|Estrategia;cohort|Variante;sample_size|Observaciones medidas|count;"
+                                   "hit_rate_gross_pct|Positivas bruto|percent;net_economic_observations|Con neto modelado|count;"
+                                   "hit_rate_modeled_net_pct|Positivas neto modelado|percent;state|Fuera de muestra|status"),
                             (*SIGNAL_DETAIL, *fields("auc|AUC fuera de muestra;calibration|Calibración OOS")),
                             aggregate=True,
-                            note="Las cohortes SHADOW resumen observaciones agregadas. AUC y calibración OOS requieren una muestra independiente.")
+                            note="SHADOW mide variaciones del bid posterior al horizonte, no cierres de cartera. "
+                                 "El neto es una sensibilidad de costos PAPER y no garantiza un fill. Las tasas cuentan "
+                                 "evaluaciones con dato válido sobre su propio denominador; los insumos repetidos no son "
+                                 "independientes. No comparar con el win rate de cierres PAPER. AUC y calibración OOS "
+                                 "requieren una muestra independiente.")
     if tab == "salidas":
         return _period_close_view(p)
     if tab == "historico":

@@ -148,25 +148,22 @@ def _source(ref, at):
     return mandate, legal, calendar, fee, nav, mark, age_days
 
 
-def _position_limits(broker, db, *, spot_count, future_count):
+def _position_limits(broker, db, *, at, spot_count, future_count):
     """Use the common emergency guard and keep the active FCI book transferable."""
-    from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap, emergency_position_guard
+    from de_concurrent_risk_capacity_hf6 import emergency_position_guard
 
-    fund_count = db.execute("SELECT COUNT(*) FROM paper_family_lifecycle WHERE family='FCI' AND state<>'REDEEMED'").fetchone()[0]
+    fund_count = broker._admission_fund_count(at, connection=db)
     if fund_count >= MAX_OPEN_PER_FAMILY:
         raise ValueError("FCI_CONTINUITY_POSITION_CAP")
     try:
-        cap, source = derive_emergency_position_cap(
-            soft_stop_pct=broker.daily_risk.soft_limit_pct,
-            risk_per_trade_fraction=broker.risk_pct,
-            configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "AUTO"),
-        )
+        cap, source = broker._emergency_position_cap()
     except ValueError:
         raise ValueError("FCI_EMERGENCY_POSITION_CAP_CONFIG_INVALID") from None
     open_count = spot_count + future_count + fund_count
     if emergency_position_guard(open_count, emergency_cap=cap):
         raise ValueError("FCI_EMERGENCY_POSITION_CAP")
     return {"emergency_position_cap": cap, "emergency_position_cap_source": source,
+            "emergency_position_reference_risk_fraction": broker._emergency_position_reference(),
             "open_positions_before_entry": open_count,
             "fund_continuity_position_cap": MAX_OPEN_PER_FAMILY}
 
@@ -242,7 +239,7 @@ def locked_decision(broker, db, source, at):
         raise ValueError("FCI_FULL_PRINCIPAL_RISK_LIMIT")
     opened = broker._positions_at(at, db)[0]
     futures = future_positions(broker.store, connection=db, active_only=True, as_of=at)
-    position_limits = _position_limits(broker, db, spot_count=len(opened), future_count=len(futures))
+    position_limits = _position_limits(broker, db, at=at, spot_count=len(opened), future_count=len(futures))
     exposure = sum(Decimal(p["entry_price"]) * Decimal(p["quantity"]) * broker._position_multiplier(p)
                    for p in opened if p["currency"] == "ARS") + broker._future_exposure("ARS", connection=db, as_of=at)
     if exposure + amount > capital * broker.max_total_exposure_pct:
@@ -499,7 +496,7 @@ def _native_locked_decision(broker, db, source, at):
         raise ValueError("FCI_FULL_PRINCIPAL_RISK_LIMIT")
     opened = broker._positions_at(at, db)[0]
     futures = future_positions(broker.store, connection=db, active_only=True, as_of=at)
-    position_limits = _position_limits(broker, db, spot_count=len(opened), future_count=len(futures))
+    position_limits = _position_limits(broker, db, at=at, spot_count=len(opened), future_count=len(futures))
     from rc6_paper_family_lifecycle import fund_risk_snapshot
     fund = fund_risk_snapshot(broker.store, "ARS", at, connection=db)
     exposure = (sum(Decimal(p["entry_price"]) * Decimal(p["quantity"]) * broker._position_multiplier(p)

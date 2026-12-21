@@ -340,3 +340,111 @@ def test_acknowledged_stream_shrinks_dispatch_interval_at_same_rest_rate(tmp_pat
             assert plan["read_scopes"] == []
     assert fast["iol_stream_coverage"]["rest_scanner_keys_per_minute"] == 12
     assert fast["iol_stream_coverage"]["dispatch"]["rest_full_signal_window_possible"] is False
+
+
+def test_equity_observations_rotate_across_priority_lanes_under_one_funded_slot():
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads, scanner_rotation
+
+    at = "2026-12-14T14:00:00+00:00"
+    owner = "a" * 64
+    keys = [key(0, "ACCIONES"), key(1, "CEDEARS"), key(2, "ETFS")]
+    exact = {(k[0], k[1], k[4]): k for k in keys}
+    a, c, e = exact
+    rows = [{"identity": k, "state": "TRADE_OBSERVED", "trade_at": at, "received_at": at}
+            for k in keys]
+    rows[0].update(quote_at=at, spread_bps=10)
+    previous, observed = {}, []
+    for _ in range(6):
+        plan = {"pinned": [], "cold": [], "opening_identities": [a], "warm_slots": 1,
+                "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 1},
+                "iol_read_rotation": scanner_rotation(previous, owner)}
+        chosen = prioritize_ws_reads((a,), plan, exact, (), rows, at=at)
+        assert len(chosen) == 1
+        request = chosen[0]
+        observed.append(request)
+        scope = plan["read_scopes"][0]
+        assert scope["request"] == request
+        assert plan["opening_identities"] == [a]
+        if request != a:
+            assert plan["iol_recurring_turns"] == []
+            assert plan["iol_signal_observation"] == [request]
+            assert plan["iol_equity_fair_turn"] == request
+        row = {**scope, "read_started": True}
+        previous = {"active_plan": plan, "paper_family_scan": {"outcomes": [row]}}
+    assert observed == [a, c, e, a, c, e]
+    reset = scanner_rotation(previous, "b" * 64)
+    assert not reset["lanes"]
+    assert "EQUITY_ANY" not in scanner_rotation(
+        {"active_plan": {**plan, "iol_read_rotation": {"generation": owner, "lanes": {}}},
+         "paper_family_scan": {"outcomes": [{**row, "read_started": False}]}}, owner)["lanes"]
+
+
+def test_fair_equity_read_preserves_mature_exit_cold_and_native_turns():
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+    at = "2026-12-14T14:00:00+00:00"
+    owner = "a" * 64
+    keys = [key(0, "ACCIONES"), key(1, "ACCIONES"), key(2, "ACCIONES"),
+            key(3, "BONOS"), key(4, "ACCIONES"), key(5, "CEDEARS")]
+    exact = {(k[0], k[1], k[4]): k for k in keys}
+    opened, cold, mature, native, a, c = exact
+    rows = [{"identity": exact[r], "state": "TRADE_OBSERVED", "trade_at": at,
+             "received_at": at, "quote_at": at, "spread_bps": 10}
+            for r in (mature, native, a, c)]
+    rows[0]["scalping_span"] = True
+    rows[-1].pop("quote_at")
+    plan = {"pinned": [opened], "cold": [cold], "opening_identities": [opened, a],
+            "warm_slots": 3, "feasible": True,
+            "iol_adaptive_batch": {"dispatch_limit": 5, "requested_discovery": 1},
+            "iol_read_rotation": {"generation": owner, "lanes": {
+                "EQUITY_ANY": {"family": "ACCIONES", "after": {"ACCIONES": exact[a]}}}}}
+    chosen = prioritize_ws_reads((opened, cold, mature, native, a), plan, exact, [opened], rows, at=at)
+    assert chosen == (opened, mature, cold, native, c)
+    assert plan["iol_equity_fair_turn"] == c
+    assert plan["iol_mature_turn"] == mature
+    assert plan["iol_specialized_turn"]["candidate"] == native
+    assert plan["opening_identities"] == [opened, a]
+    assert c not in plan["iol_recurring_turns"]
+    assert len(plan["read_scopes"]) == 5
+
+
+def test_shadow_reordering_cannot_displace_fair_equity_observation(monkeypatch):
+    from rc6_dynamic_universe import iol_capacity
+
+    at = "2026-12-14T14:00:00+00:00"
+    a, c = key(0, "ACCIONES"), key(1, "CEDEARS")
+    ar, cr = ((k[0], k[1], k[4]) for k in (a, c))
+    exact = {ar: a, cr: c}
+    engine = {"selected": [a], "telemetry": [dict(identity=a, state="WARM",
+              pipeline={"TRADEABLE": True, "STRATEGY_ELIGIBLE": True})]}
+    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *_args: engine)
+    capacity = {"status": "SHADOW_RECOMMENDATION", "safe_limit": 1, "reason_codes": [],
+                "evidence_digest": "a"*64, "measured_identities": [a]}
+    plan = {"iol_rest_budget": {"scanner_batch_limit": 1},
+            "opening_identities": [], "cold": [], "read_scopes": [
+                {"request": cr, "identity": c, "priority": "WARM"}], "warm_slots": 1,
+            "feasible": True, "iol_equity_fair_turn": cr}
+    result, plan = iol_capacity.prioritize_paper_equities((cr,), plan, exact, [], capacity, {}, as_of=at)
+    assert result == (cr,)
+    assert plan["iol_shadow_selection"]["reserved_slots"] == 1
+    assert plan["opening_identities"] == []
+
+
+def test_infeasible_plan_cannot_retain_or_assign_fair_equity_turn():
+    from rc6_dynamic_universe.iol_coverage import prioritize_ws_reads
+
+    at = "2026-12-14T14:00:00+00:00"
+    keys = [key(0, "ACCIONES"), key(1, "CEDEARS")]
+    exact = {(k[0], k[1], k[4]): k for k in keys}
+    a, c = exact
+    rows = [{"identity": k, "state": "TRADE_OBSERVED", "trade_at": at, "received_at": at}
+            for k in keys]
+    rows[0].update(quote_at=at, spread_bps=10)
+    plan = {"pinned": [], "cold": [], "opening_identities": [], "warm_slots": 0,
+            "feasible": False, "iol_adaptive_batch": {"dispatch_limit": 1},
+            "iol_equity_fair_turn": c, "iol_read_rotation": {"lanes": {
+                "EQUITY_ANY": {"family": "ACCIONES", "after": {"ACCIONES": exact[a]}}}}}
+    chosen = prioritize_ws_reads((a,), plan, exact, (), rows, at=at)
+    assert chosen == (a,)
+    assert "iol_equity_fair_turn" not in plan
+    assert plan["iol_signal_budget"]["slots"] == 0

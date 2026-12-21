@@ -536,6 +536,12 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             spent = sum(consumer == "exit_reader" and endpoint != "oauth" and 0 <= now - started < 60
                         for started, _, consumer, endpoint, _, _ in self._wire)
         reserved = max(scope.exit_round_calls, planned - spent)
+        # At the AUTO backoff floor there is no room for a separate AUTH
+        # reservation. An open position still needs the only physical turn;
+        # EXIT can use it to authenticate if required. Otherwise an ordinary
+        # read from a previously funded batch could starve the exit reader.
+        if capacity == 1 and scope.opened:
+            return 1, 0
         return min(capacity - 1, reserved), int(capacity > 1)
 
     def _shared_entry_reserves(self, exit_reserve, auth_reserve):
@@ -1387,13 +1393,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 for identity, (trade_at, _, bbo) in observations.items()
             }
             ordered = sorted(observations, key=ranking.get)
-            if not scalping and self._live_candidates:
+            if not scalping:
                 # Keep an opportunity for each family even if the IPC envelope
-                # fills with equities. T/Q is a reason to seek the REST pair,
-                # never evidence of a book. A recent failed asset yields its turn.
-                ordered.sort(key=lambda k: (k not in scope.opened,
-                    k in self._last_scanner_attempts and self._last_scanner_attempts[k] >= recent_book_floor,
-                    k not in self._live_candidates, not observations[k][2]))
+                # fills with equities. This must not depend on optional sector
+                # hints. T/Q is a reason to seek the REST pair, not proof of a book.
+                if self._live_candidates:
+                    ordered.sort(key=lambda k: (k not in scope.opened,
+                        k in self._last_scanner_attempts and self._last_scanner_attempts[k] >= recent_book_floor,
+                        k not in self._live_candidates, not observations[k][2]))
+                else:
+                    ordered.sort(key=lambda k: k not in scope.opened)
                 family_seen = set()
                 first, rest = [], []
                 for key in ordered:

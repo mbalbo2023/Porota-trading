@@ -11,7 +11,7 @@ from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_p
 
 from .components import PAGE_REASONS, clock_text
 from .paper_evidence import NO_SIGNAL_BUDGET
-from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
+from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics, decimal_amount
 
 
 SELECTION_REASONS = {
@@ -374,6 +374,49 @@ def _lab_cut(p):
     return cut, phase, live, previous_empty_format
 
 
+def _signal_cohort_measurements(row):
+    """Publish observed gross/modelled net fractions with their actual denominators.
+
+    These are not realized PAPER returns or an independent OOS sample. In an
+    old or malformed receipt a missing denominator never becomes zero, and a
+    fractional rate is converted to percentage points exactly once.
+    """
+    def count(key, limit=None):
+        value = row.get(key)
+        return value if type(value) is int and value >= 0 and (limit is None or value <= limit) else None
+
+    observations = count("observations")
+    def bounded_count(key):
+        return count(key, observations) if observations is not None else None
+
+    candidates = bounded_count("candidate_labels")
+    net = bounded_count("net_economic_observations")
+    net_candidates = (count("net_candidate_labels", min(candidates, net))
+                      if candidates is not None and net is not None else None)
+    distinct = bounded_count("distinct_native_market_inputs")
+    censored = bounded_count("path_censored_observations")
+    result = {"sample_size": observations, "observations": observations, "candidate_labels": candidates,
+              "net_economic_observations": net, "net_candidate_labels": net_candidates,
+              "distinct_native_market_inputs": distinct, "path_censored_observations": censored}
+    identity = row.get("identity")
+    if (isinstance(identity, (list, tuple)) and len(identity) == 5
+            and all(isinstance(part, str) and part.strip() and part not in ("UNKNOWN", "NO_VERIFICADO") for part in identity)
+            and identity[1] == row.get("family") and identity[3] == row.get("currency")):
+        result["cohort_identity"] = " · ".join(identity)
+
+    for rate, denominator in (("hit_rate_gross", observations),
+                              ("candidate_hit_rate_gross", candidates),
+                              ("hit_rate_modeled_net", net),
+                              ("candidate_hit_rate_modeled_net", net_candidates)):
+        key = rate + "_pct"
+        value = decimal_amount(row.get(rate))
+        result[key] = str(value * 100) if denominator and value is not None and 0 <= value <= 1 else None
+        if result[key] is None:
+            result[key + "_reason"] = ("Sin observaciones medidas en este denominador." if denominator == 0 else
+                                        "Falta una tasa fraccional válida o su denominador en la publicación SHADOW.")
+    return result
+
+
 def _signal_lab_rows(p):
     """Read a measured SHADOW sample without treating an archive as live selection."""
     now = getattr(p, "now", None)
@@ -443,8 +486,8 @@ def _signal_lab_rows(p):
             "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
             "horizon_seconds": row.get("horizon_seconds"), "entry_hour_art": row.get("entry_hour_art"),
             "registry_version": row.get("registry_sha256"), "native_strategy_version": row.get("native_strategy_version"),
-            "state": UNKNOWN, "sample_size": row.get("observations"), "as_of": entry["as_of"], "score": None,
-            "observations": row.get("observations"), "cohort_total": count,
+            "state": UNKNOWN, "as_of": entry["as_of"], "score": None,
+            "cohort_total": count, **_signal_cohort_measurements(row),
             "cohorts_truncated": entry.get("cohorts_truncated"),
             "entry_authority": False, "promotion": "Deshabilitada",
             "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,

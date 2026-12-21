@@ -469,12 +469,13 @@ def _best_effort_supervisor_heartbeat(supervisor, at, state, detail):
 
 
 def broker_from_environment(store, **overrides):
+    portfolio_reference = os.getenv("PAPER_RISK_PER_TRADE", "0.002")
     values = dict(
         initial_cash=os.getenv("PAPER_INITIAL_CAPITAL_ARS", "1000000"),
         initial_cash_usd=os.getenv("PAPER_INITIAL_CAPITAL_USD", "0"),
         initial_cash_by_currency={"USD_MEP": os.getenv("PAPER_INITIAL_CAPITAL_USD_MEP", "0"),
                                   "USD_CCL": os.getenv("PAPER_INITIAL_CAPITAL_USD_CCL", "0")},
-        risk_pct=os.getenv("PAPER_RISK_PER_TRADE", "0.002"),
+        risk_pct=portfolio_reference,
         max_positions=os.getenv("PAPER_MAX_OPEN_POSITIONS", "5"),
         max_position_pct=os.getenv("PAPER_MAX_POSITION_PCT", "0.25"),
         max_total_exposure_pct=os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT", "0.60"),
@@ -492,6 +493,9 @@ def broker_from_environment(store, **overrides):
         daily_loss_pct=os.getenv('MAX_DAILY_LOSS_PCT','2.5'),
         daily_soft_stop_pct=os.getenv('PAPER_DAILY_SOFT_STOP_PCT'))
     values.update(overrides)
+    # All strategies share one ledger/technical cap, even when scalping
+    # supplies a narrower risk_pct for its individual position size.
+    values["emergency_reference_risk_pct"] = portfolio_reference
     return PaperBroker(store, **values)
 
 

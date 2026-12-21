@@ -401,6 +401,7 @@ def fund_paper_status(p):
         "FCI_FULL_PRINCIPAL_RISK_LIMIT": "El capital completo a suscribir supera el riesgo PAPER permitido.",
         "FCI_POSITION_CAP": "Este recibo registró el tope anterior de posiciones PAPER.",
         "FCI_EMERGENCY_POSITION_CAP": "La cartera alcanzó el límite técnico de emergencia PAPER.",
+        "FCI_POSITION_LEDGER_UNVERIFIED": "El ledger FCI no acredita el evento de apertura de un compromiso; no se libera el cupo.",
         "FCI_EMERGENCY_POSITION_CAP_CONFIG_INVALID": "Falta una configuración válida del límite técnico de emergencia PAPER.",
         "FCI_CONTINUITY_POSITION_CAP": "La cartera alcanzó el límite de compromisos FCI que admite la verificación de continuidad.",
         "FCI_TOTAL_EXPOSURE_CAP": "La suscripción superaría el límite de exposición PAPER.",

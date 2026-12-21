@@ -517,10 +517,12 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
                                               and row["observations"] >= 0 else 0),
                                            str(row.get("strategy_id") or ""),
                                            str(row.get("variant") or "")))[:10]
-        keys = ("strategy_id", "variant", "family", "currency", "observations",
+        keys = ("strategy_id", "variant", "family", "currency", "identity", "observations",
                 "horizon_seconds", "entry_hour_art", "regime", "native_strategy_version",
                 "native_configuration_fingerprint", "candidate_labels",
-                "net_economic_observations", "auc_gross", "auc_modeled_net",
+                "net_economic_observations", "net_candidate_labels", "distinct_native_market_inputs",
+                 "hit_rate_gross", "candidate_hit_rate_gross", "hit_rate_modeled_net",
+                 "candidate_hit_rate_modeled_net", "path_censored_observations", "auc_gross", "auc_modeled_net",
                 "registry_sha256")
         view["entry_signal_lab"] = {
             "experiment_coverage": experiment_coverage(entry),

@@ -417,3 +417,41 @@ def test_live_rate_room_and_source_counters_remain_independent_of_admission():
                    {"rate_reason": "HTTP_429"}, {"rate_changes_total": 7}):
         limited = {**owner, "wire_budget": {**owner["wire_budget"], **change}}
         assert paper_capacity(cycles, limited, budget, as_of=at)["safe_limit"] == 0
+
+
+def test_single_wire_budget_with_live_position_is_reserved_for_exit(tmp_path, tmp_path_factory):
+    """A previously funded scanner pair cannot consume the sole post-backoff read."""
+    from iol_rest_readonly_rc6 import IOLRestError
+    from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, rate=120) as fixture:
+        gateway, client, transport, advance = fixture
+        register(client, "scanner")
+        register(client, "exit_reader")
+        gateway.refresh_scope(gateway.allowed, opened=(GGAL,))
+        # Authenticate while normal service is available. Drop to the AUTO
+        # floor without renewing or duplicating this account's owner.
+        client.market_read("asset", GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
+        advance(121)
+        transport.now += timedelta(seconds=121)
+        prior = gateway._rest.governor
+        gateway._rest.governor = RateGovernor(
+            CollectionPolicy(max_calls_per_minute=1, min_interval_seconds=60),
+            clock=prior.clock, sleep=prior.sleep, max_wait_seconds=1, adaptive=True)
+        before = len(transport.calls)
+        with pytest.raises(IOLRestError, match="IOL_GATEWAY_RATE_HOLD"):
+            client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
+        assert len(transport.calls) == before
+        status = client.owner_status()["wire_budget"]
+        assert status["capacity_per_minute"] == status["reserved_exit"] == 1
+        assert status["available_non_exit"] == 0
+        client.market_read("depth", GGAL, consumer="exit_reader", priority="EXIT_CRITICAL")
+        assert len(transport.calls) == before + 1
+        assert client.owner_status()["wire_budget"]["used_last_minute"] == 1
+        # An empty portfolio may use the one-read recovery probe; the extra
+        # EXIT protection belongs only to a genuinely open book.
+        gateway.refresh_scope(gateway.allowed, opened=())
+        advance(61)
+        transport.now += timedelta(seconds=61)
+        status = client.owner_status()["wire_budget"]
+        assert status["reserved_exit"] == 0 and status["available_non_exit"] == 1

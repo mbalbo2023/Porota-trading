@@ -100,6 +100,12 @@ def scanner_rotation(previous, generation):
             continue
         if key[1] in EQUITY_FAMILIES:
             state["equity_due"] = False
+            # Track actual equity service across priority lanes. A perpetual
+            # OPENING/HOT family must not monopolize the ordinary turn over
+            # another family whose latest valid observation is WARM.
+            equity = state["lanes"].setdefault("EQUITY_ANY", {"after": {}})
+            equity["family"] = key[1]
+            equity["after"][key[1]] = tuple(key)
         if row.get("equity_priority"):
             name = "EQUITY_" + priority
         else:
@@ -133,6 +139,20 @@ def fair_reads(requests, identities, plan, lane):
             by_family[family] = items[start:] + items[:start]
     return [request for batch in zip_longest(*(by_family[f] for f in families))
             for request in batch if request is not None]
+
+
+def _fair_equity_candidate(requests, plan):
+    """Rotate families without changing the existing within-family rank."""
+    requests = [request for request in requests if request[1] in EQUITY_FAMILIES]
+    if not requests:
+        return None
+    lane = plan.get("iol_read_rotation", {}).get("lanes", {}).get("EQUITY_ANY", {})
+    previous = lane.get("family")
+    if not previous:
+        return requests[0]
+    families = sorted({request[1] for request in requests})
+    family = families[bisect_right(families, previous) % len(families)]
+    return next(request for request in requests if request[1] == family)
 
 
 def scanner_turns(outcomes, plan):
@@ -362,6 +382,7 @@ def _prepared_option(rotation, ranked, identities, parents, confirmed, at):
 def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirmed=None,
                         previous_specialized_family=None, option_underlyings=None, returning=()):
     """Spend existing scanner slots on fresh activity, preserving EXIT and discovery."""
+    plan.pop("iol_equity_fair_turn", None)
     rows = tuple(rows or ())
     mature = {}
     priorities = stream_priorities(rows, at=at, confirmed=confirmed, mature_events=mature)
@@ -420,7 +441,7 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
             if replaceable is not None:
                 protected.remove(replaceable)
                 free = 1
-    specialist = followup = None
+    specialist = followup = equity_fair = None
     if adaptive and plan.get("feasible") is True and free > int(preferred is not None):
         # Use a funded turn for a fresh native candidate. Rotate among the
         # requesting families so a busy feed cannot monopolize these turns.
@@ -428,12 +449,15 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
                        and request != preferred]
         families = sorted({request[1] for request in specialists})
         prepared = _prepared_option(rotation, specialists, identities, option_underlyings or {}, confirmed, at)
-        equity = next((request for request in ranked if request[1] in EQUITY_FAMILIES), None)
+        equity = _fair_equity_candidate(ranked, plan)
         if families and free == 1 and rotation.get("equity_due") and equity and not prepared:
             # When only one ordinary read fits, a permanent native backlog
             # must not consume every visit. This is still only a read.
+            ordinary = next(request for request in ranked if request[1] in EQUITY_FAMILIES)
             ranked.remove(equity)
             ranked.insert(0, equity)
+            if equity != ordinary:
+                equity_fair = equity
         elif families:
             index = bisect_right(families, rotation.get("last_native_family") or previous_specialized_family or "")
             family = prepared[1] if prepared else families[index % len(families)]
@@ -477,13 +501,29 @@ def prioritize_ws_reads(symbols, plan, identities, opened, rows, *, at, confirme
             ranked.insert(offset, revisit)
             plan["iol_pair_revisit"] = {"request": revisit, "reason": gap,
                                         "returning": revisit in proven}
+    # If the ordinary ranking would visit Equity again, use one such read
+    # for the next requesting equity family. Never take a mature, native,
+    # revisit, pinned or COLD turn, nor enlarge wire budget. This may observe
+    # an identity outside the recurring basket; it does not authorize entry.
+    offset = len({preferred, specialist, followup, revisit} - {None})
+    if adaptive and plan.get("feasible") is True and offset < free and not equity_fair:
+        index = next((i for i in range(offset, min(free, len(ranked)))
+                      if ranked[i][1] in EQUITY_FAMILIES), None)
+        if index is not None:
+            replacement = _fair_equity_candidate(ranked[offset:], plan)
+            if replacement != ranked[index] and replacement not in ranked[:free]:
+                ranked.remove(replacement)
+                ranked.insert(index, replacement)
+                equity_fair = replacement
+    if equity_fair is not None and equity_fair in ranked[:free]:
+        plan["iol_equity_fair_turn"] = equity_fair
     chosen = tuple(dict.fromkeys((*pinned, *protected, *ranked[:free], *symbols)))[:len(symbols)]
     # A ranking changes the read order only. In particular, a freshly
     # discovered key cannot use this result as opening authority.
     selected = {request: matched[request] for request in chosen if request in matched
                 and request not in cold and request not in pinned}
     ordered_chosen = tuple(sorted(chosen, key=lambda r: (
-        r not in pinned, r != preferred, r != specialist, r != followup, r != revisit, adaptive and r not in opening,
+        r not in pinned, r != preferred, r != specialist, r != followup, r != revisit, r != equity_fair, adaptive and r not in opening,
         selected.get(r) != "HOT", selected.get(r) != "WARM")))
     plan["read_scopes"] = [{"request": request, "identity": identities[request],
         "priority": ("OPENED_CRITICAL" if request in pinned else selected.get(request, "DISCOVERY"))}

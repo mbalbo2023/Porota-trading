@@ -36,7 +36,7 @@ CONFIG_METADATA = [
     # --- Kill switch ---
     ("PAPER_DAILY_SOFT_STOP_PCT", "Riesgo", "% de pérdida diaria que suspende aperturas sin liquidar.", "1.5", False),
     ("PAPER_MAX_OPEN_POSITIONS", "Riesgo", "LEGACY: no gobierna admisión normal; RC4 usa riesgo concurrente dinámico.", "5", False),
-    ("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "Riesgo", "Cap técnico anti-runaway: AUTO lo deriva de soft-stop/riesgo por trade; un entero es override explícita.", "AUTO", False),
+    ("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "Riesgo", "Cap técnico anti-runaway: AUTO lo deriva del soft-stop y riesgo por trade de referencia de cartera, no del riesgo específico de cada motor; entero = override explícito.", "AUTO", False),
     ("MAX_DAILY_LOSS_PCT", "Kill switch", "% de pérdida diaria que activa salidas PAPER y bloquea aperturas.", "2.5", False),
     ("MAX_DRAWDOWN_PCT", "Kill switch", "% de caída desde el máximo que corta las alertas.", "5.0", False),
     ("MAX_CONSECUTIVE_STOP_LOSSES", "Kill switch", "Pérdidas seguidas que activan el corte.", "3", False),

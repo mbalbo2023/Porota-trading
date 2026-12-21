@@ -161,3 +161,144 @@ def test_unverifiable_fund_book_rejects_without_opening_or_crashing(entry, monke
     result, _ = admit(broker, quote)
     assert result == (False, "FCI_RISK_OPENING_INVALID", None)
     assert_only_fund(broker)
+
+
+def test_global_preview_guard_rejects_fci_before_sizing(entry, monkeypatch):
+    broker, quote, _ = entry
+    subscribe(broker)
+    monkeypatch.setenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "1")
+
+    def forbidden_sizing(*args, **kwargs):
+        pytest.fail("An already-full global position cap must reject before sizing")
+
+    method = "_future_cost" if quote.asset_class == "FUTUROS" else "_quantity_in_budget"
+    monkeypatch.setattr(broker, method, forbidden_sizing)
+    result, detail = admit(broker, quote)
+    assert result == (False, "EMERGENCY_POSITION_CAP", None)
+    assert detail["emergency_position_preview"] == {
+        "spot": 0, "futures": 0, "funds": 1, "total": 1, "cap": 1,
+        "as_of": AT,
+    }
+    assert_only_fund(broker)
+
+
+def test_future_locked_emergency_cap_counts_other_currency(tmp_path, default_native_policy, monkeypatch):
+    # The current live DLR authority is ARS. This isolated projection fixture
+    # exercises the generic global count contract without inventing a live USD
+    # instrument, trading data, or permission to open one.
+    from types import SimpleNamespace
+    import rc6_paper_family_lifecycle as lifecycle
+    import dh_paper_dynamic_risk_gate_hf6 as risk_gate
+
+    broker = make_broker(tmp_path, [AT])
+    quote = future_quote(AT, symbol="DLR/NOV26")
+    broker.store.add_quote(quote)
+    native = lifecycle.future_positions
+
+    def project(store, currency=None, **kwargs):
+        rows = native(store, currency, **kwargs)
+        if currency is None:
+            return rows + [{"currency": "USD", "symbol": "OTHER_CURRENCY_SYNTHETIC"}]
+        return rows
+
+    monkeypatch.setattr(lifecycle, "future_positions", project)
+    monkeypatch.setattr(broker.daily_risk, "admission_error", lambda *a, **k: "")
+    monkeypatch.setattr(risk_gate, "portfolio_capacity", lambda *a, **k: SimpleNamespace(admitted=True))
+    with broker.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        detail = {}
+        result = broker._future_locked_admission(
+            quote, AT, Decimal("1500500"), 1, Decimal("100"),
+            connection=db, features=detail)
+        assert result == "EMERGENCY_POSITION_CAP"
+        assert detail["emergency_position_locked"] == {
+            "spot": 0, "futures": 1, "funds": 0, "total": 1, "cap": 1,
+            "as_of": AT,
+        }
+        result = broker._future_locked_admission(
+            quote, AT, Decimal("1500500"), 2, Decimal("100"),
+            connection=db, features={})
+        assert result == ""
+        assert db.execute("SELECT COUNT(*) FROM paper_future_positions").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+def test_fci_position_limits_use_visible_payment_clock(tmp_path, monkeypatch):
+    from rc6_fund_paper_runtime import _position_limits
+    from tests.test_rc6_fund_paper_reconciler import complete_cycle
+
+    store, broker, _, _ = complete_cycle(tmp_path)
+    monkeypatch.setenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "1")
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="FCI_EMERGENCY_POSITION_CAP"):
+            _position_limits(broker, db, at="2026-10-27T12:09:59+00:00", spot_count=0, future_count=0)
+        result = _position_limits(broker, db, at="2026-10-27T12:10:00+00:00", spot_count=0, future_count=0)
+        assert result["open_positions_before_entry"] == 0
+
+
+def test_orphan_fund_parent_cannot_become_free_global_slot(entry):
+    broker, quote, _ = entry
+    subscribe(broker)
+    with broker.store.connect() as db:
+        db.execute("DELETE FROM paper_family_lifecycle_events WHERE family='FCI'")
+        with pytest.raises(ValueError, match="FCI_POSITION_LEDGER_UNVERIFIED"):
+            broker._admission_fund_count(AT, connection=db)
+    result, _ = admit(broker, quote)
+    assert result[0] is False
+    with broker.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM paper_future_positions").fetchone()[0] == 0
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("configured, expected", [("AUTO", (10, "DERIVED")), ("7", (7, "OVERRIDE"))])
+def test_global_cap_is_identical_for_runtime_broker_strategy_risk_overrides(tmp_path, monkeypatch, configured, expected):
+    from bv_paper_runtime import broker_from_environment
+    from be_paper_engine import PaperStore
+    from rc6_fund_paper_runtime import _position_limits
+
+    monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
+    monkeypatch.setenv("PAPER_SCALPING_RISK_PER_TRADE", "0.001")
+    monkeypatch.setenv("PAPER_DAILY_SOFT_STOP_PCT", "2.0")
+    monkeypatch.setenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", configured)
+    store = PaperStore(str(tmp_path / "cap.db"))
+    regular = broker_from_environment(store)
+    scalping = broker_from_environment(store, risk_pct="0.001")
+    assert regular.risk_pct == Decimal("0.002")
+    assert scalping.risk_pct == Decimal("0.001")
+    assert regular._emergency_position_cap() == scalping._emergency_position_cap() == expected
+    for broker in (regular, scalping):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cap, source = expected
+            receipt = _position_limits(broker, db, at=AT, spot_count=cap - 1, future_count=0)
+            assert receipt["emergency_position_cap"] == cap
+            assert receipt["emergency_position_cap_source"] == source
+            with pytest.raises(ValueError, match="FCI_EMERGENCY_POSITION_CAP"):
+                _position_limits(broker, db, at=AT, spot_count=cap, future_count=0)
+
+
+def test_spot_and_future_preview_use_common_cap_not_local_trade_risk(entry, monkeypatch):
+    broker, quote, _ = entry
+    broker.risk_pct = Decimal("0.001")
+    broker.emergency_reference_risk_pct = "0.002"
+    broker.daily_risk.soft_limit_pct = Decimal("2.0")
+
+    def preview(at, cap, features):
+        assert cap == 10
+        return "EMERGENCY_POSITION_CAP"
+
+    monkeypatch.setattr(broker, "_emergency_position_preview", preview)
+    result, detail = admit(broker, quote)
+    assert result == (False, "EMERGENCY_POSITION_CAP", None)
+    assert detail["emergency_position_reference_risk_fraction"] == "0.002"
+
+
+@pytest.mark.parametrize("reference, configured", [("0", "AUTO"), ("invalid", "AUTO"), ("0.002", "0"), ("0.002", "invalid")])
+def test_invalid_global_cap_configuration_blocks_native_admission(entry, monkeypatch, reference, configured):
+    broker, quote, _ = entry
+    broker.emergency_reference_risk_pct = reference
+    monkeypatch.setenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", configured)
+    result, _ = admit(broker, quote)
+    assert result == (False, "EMERGENCY_POSITION_CAP_CONFIG_INVALID", None)

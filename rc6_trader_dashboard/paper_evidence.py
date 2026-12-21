@@ -31,6 +31,9 @@ NO_SIGNAL_BUDGET = dict.fromkeys(
 )
 HOLD_REASONS = {
     **NO_SIGNAL_BUDGET,
+    "EMERGENCY_POSITION_CAP": "La cartera PAPER alcanzó el límite técnico global de posiciones (Spot, Futuros y FCI).",
+    "EMERGENCY_POSITION_CAP_CONFIG_INVALID": "La configuración del límite técnico global de posiciones no es válida.",
+    "FCI_POSITION_LEDGER_UNVERIFIED": "El ledger FCI no acredita un evento de apertura para cada compromiso; no se puede considerar libre ese cupo.",
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
     "EXIT_READER_FUTURE": "El latido del lector de salidas es posterior al control de admisión",

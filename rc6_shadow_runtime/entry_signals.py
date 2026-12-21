@@ -535,7 +535,7 @@ def _cohorts(records):
             "auc_gross": auc(scores, [r > 0 for r in returns]),
             "hit_rate_gross": sum(r > 0 for r in returns) / len(returns),
             "candidate_hit_rate_gross": sum(number(l["gross_forward_return"]) > 0 for l, _ in candidates) / len(candidates) if candidates else None,
-            "net_economic_observations": len(net_values),
+            "net_economic_observations": len(net_values), "net_candidate_labels": len(net_candidates),
             "auc_modeled_net": auc([number(d["score"]) for _, d in net_values], [r > 0 for r in net_returns]),
             "hit_rate_modeled_net": sum(r > 0 for r in net_returns) / len(net_returns) if net_returns else None,
             "candidate_hit_rate_modeled_net": sum(number(l["economic_sensitivity"]["net_return"]) > 0 for l, _ in net_candidates) / len(net_candidates) if net_candidates else None,
@@ -544,7 +544,8 @@ def _cohorts(records):
             "mae_observed": distribution(l["mae_observed"] for l in labels), "score_is_probability": False,
             "path_censored_observations": sum(bool(l.get("path_censored")) for l in labels),
             "continuous_mfe_mae_coverage": "NO_VERIFICADO", "observed_excursions_only": True,
-            "net_cost_status": Counter(l.get("economic_sensitivity", {}).get("status") for l in labels),
+            "net_cost_status": Counter(l.get("economic_sensitivity", {}).get("status") or "NO_VERIFICADO"
+                                       for l in labels),
             "economic_edge_validated": False, "sample_is_independent": False}))
     return reports
 
