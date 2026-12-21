@@ -1,0 +1,235 @@
+{
+  "aggregations": {
+    "pandas_decimal_object": {
+      "benchmark": {
+        "iterations": 31,
+        "median_ms": 1.222302,
+        "p95_ms": 1.410237,
+        "tracemalloc_peak_bytes": 54717
+      },
+      "comparison": {
+        "at_recorded_quantum_all_fields": 15,
+        "exact_all_fields": 15,
+        "exact_counts": 15,
+        "groups": 15,
+        "max_abs_money_error": "0",
+        "quantum_for_comparison": "0.000001"
+      }
+    },
+    "pandas_float64": {
+      "benchmark": {
+        "iterations": 31,
+        "median_ms": 1.138005,
+        "p95_ms": 1.479102,
+        "tracemalloc_peak_bytes": 60705
+      },
+      "comparison": {
+        "at_recorded_quantum_all_fields": 15,
+        "exact_all_fields": 0,
+        "exact_counts": 15,
+        "groups": 15,
+        "max_abs_money_error": "1.982698449864983558654785156E-13",
+        "quantum_for_comparison": "0.000001"
+      }
+    },
+    "pandas_int64": {
+      "benchmark": {
+        "iterations": 31,
+        "median_ms": 1.377738,
+        "p95_ms": 1.549929,
+        "tracemalloc_peak_bytes": 68693
+      },
+      "comparison": {
+        "at_recorded_quantum_all_fields": 15,
+        "exact_all_fields": 15,
+        "exact_counts": 15,
+        "groups": 15,
+        "max_abs_money_error": "0",
+        "quantum_for_comparison": "0.000001"
+      }
+    },
+    "stdlib_decimal": {
+      "benchmark": {
+        "iterations": 31,
+        "median_ms": 0.084488,
+        "p95_ms": 0.124829,
+        "tracemalloc_peak_bytes": 7840
+      },
+      "comparison": {
+        "at_recorded_quantum_all_fields": 15,
+        "exact_all_fields": 15,
+        "exact_counts": 15,
+        "groups": 15,
+        "max_abs_money_error": "0",
+        "quantum_for_comparison": "0.000001"
+      }
+    }
+  },
+  "environment": {
+    "packages": {
+      "arch": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "chromadb": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "duckdb": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "langgraph": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "numpy": {
+        "requires_python": ">=3.12",
+        "version": "2.5.5"
+      },
+      "pandas": {
+        "requires_python": ">=3.11",
+        "version": "3.1.2"
+      },
+      "polars": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "ppi-client": {
+        "requires_python": null,
+        "version": "1.3.0"
+      },
+      "pyarrow": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "quantlib": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "requests": {
+        "requires_python": ">=3.10",
+        "version": "2.34.2"
+      },
+      "scikit-learn": {
+        "requires_python": ">=3.11",
+        "version": "1.8.0"
+      },
+      "scipy": {
+        "requires_python": ">=3.11",
+        "version": "1.17.0"
+      },
+      "signalrcoreppi": {
+        "requires_python": null,
+        "version": "0.9.2"
+      },
+      "statsmodels": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "ta": {
+        "requires_python": null,
+        "version": "0.11.0"
+      },
+      "vollib": {
+        "state": "NOT_INSTALLED_LOCAL"
+      },
+      "websocket-client": {
+        "requires_python": ">=3.6",
+        "version": "1.0.0"
+      }
+    },
+    "python": "3.12.16"
+  },
+  "historical_reconciliation": {
+    "count": 129,
+    "currency": "ARS",
+    "dates": {
+      "2026-12-16": {
+        "fees": "1430.74",
+        "fills": 78,
+        "n": 39,
+        "net": "-2380.602940",
+        "wins": 1
+      },
+      "2026-12-17": {
+        "fees": "1488.81",
+        "fills": 91,
+        "n": 44,
+        "net": "-1144.487060",
+        "wins": 1
+      },
+      "2026-12-18": {
+        "fees": "1418.09",
+        "fills": 95,
+        "n": 46,
+        "net": "-394.669010",
+        "wins": 1
+      }
+    },
+    "fills": 264,
+    "total_cost": "4337.64",
+    "total_net": "-3919.759010"
+  },
+  "input_sha256": {
+    "reconcile-50718141586.zip": "dfcc63bf654da1c6f24abe1fd86fa7e34b1bf1791b0bf28944b4bbad5c43f86d",
+    "runtime-50716183673.zip": "29f871b8ee9e635fb36d27e9cf10c59cb4ea0f25da92b47054da482078b27be3"
+  },
+  "migration_api_walk_forward": {
+    "causal_training": "closed strictly before target session 00:00 ART; no future inputs",
+    "excluded_entry_economics_capture_after_admission": 129,
+    "folds": [
+      {
+        "dummy_brier": 0.0222192337576953,
+        "dummy_log_loss": 0.10864789912431488,
+        "family_logistic_brier": 0.022405295232457437,
+        "family_logistic_log_loss": 0.11180739350710311,
+        "test_date": "2026-12-17",
+        "test_rows": 44,
+        "test_wins": 1,
+        "train_rows": 39,
+        "train_wins": 1
+      },
+      {
+        "dummy_brier": 0.021272097294363412,
+        "dummy_log_loss": 0.10485453951790898,
+        "family_logistic_brier": 0.01960638583267057,
+        "family_logistic_log_loss": 0.08169673814944188,
+        "test_date": "2026-12-18",
+        "test_rows": 46,
+        "test_wins": 1,
+        "train_rows": 83,
+        "train_wins": 2
+      }
+    ],
+    "not_pnl_forecast": "3 sessions 3 wins, insufficient out-of-sample market universe; no entry authority",
+    "scope": "CLOSED_PAPER_SELECTED_COHORT_EXPLORATORY_ONLY"
+  },
+  "native_metric_comparison": {
+    "int64_trade_drawdown_equal": true,
+    "n": 129,
+    "native_costs": "4337.64",
+    "native_net": "-3919.759010",
+    "native_trade_drawdown": "-5002.889430",
+    "score_auc": "NOT_MEASURED_NO_NATIVE_SCORE_INPUT",
+    "win_rate": 0.023255813953488372,
+    "wins": 3
+  },
+  "process_peak_rss_kb": 174440,
+  "scalping_recheck": {
+    "above_full_modeled_cost": 24,
+    "above_reduced_modeled_cost": 80,
+    "candidate_rows": 1827,
+    "comparable": 1157,
+    "decimal_benchmark": {
+      "iterations": 31,
+      "median_ms": 0.084117,
+      "p95_ms": 0.175105,
+      "tracemalloc_peak_bytes": 10000
+    },
+    "native_decimal_check": 1157,
+    "not_comparable": 670,
+    "numpy_float_benchmark": {
+      "iterations": 31,
+      "median_ms": 1.091594,
+      "p95_ms": 1.136371,
+      "tracemalloc_peak_bytes": 155712
+    },
+    "numpy_float_exact_flag_rows": 1157,
+    "rebate_changes_modeled_screen": 56,
+    "scope": "RECORDED_RANGE_VS_COST_NOT_FILL_FORECAST"
+  },
+  "scope": "LOCAL_AUTHORIZED_RECEIPTS_ONLY_NO_NETWORK_NO_BROKER_NO_NEW_TRADES"
+}
