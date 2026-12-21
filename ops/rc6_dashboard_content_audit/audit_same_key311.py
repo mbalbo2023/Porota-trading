@@ -7,7 +7,7 @@ from scripts.porota_actions_host import connection,ssh_run
 import read_dashboard as ui
 from semantic_compare import row_expectations,ledger_row_witness,table_detail_expectations,interpret,detail_title_and_table_coverage
 from same_row_decisions import visible_keys
-from semantic_audit_status import reason_row_scope
+from reason_version_witness import extend_visible_clock_mapping, observed_reason_versions, summarize_versions
 HOST=r'''
 import json,sys,os,pwd,subprocess
 from pathlib import Path
@@ -40,24 +40,30 @@ with sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.25) a
  deadline=time.monotonic()+3
  db.set_progress_handler(lambda:int(time.monotonic()>deadline),3000)
  facts=same_rows(db,KEYS,datetime.now(timezone.utc))
- print(json.dumps({"facts":facts,"real_orders_sent":0,"query_only":True}))
+ # Compare raw reason on the host; the Actions runner gets only ordinal
+ # statuses, not raw reason, gate IDs/clocks or reason digests.
+ for fact in facts: fact["reason"]=None
+ versions=same_key_reason_versions(db,KEYS,OBSERVED)
+ print(json.dumps({"facts":facts,"versions":versions,"real_orders_sent":0,"query_only":True}))
 '''
-def facts(runtime,keys):
+def facts(runtime,keys,observed):
  expected={k:runtime[k] for k in ("deployment_sha","source_sha","source_tree","image_id","attempt","roles")}
  source=Path(__file__).with_name("same_row_decisions.py").read_text()
- observer=source+"\nKEYS="+repr(keys)+"\nSOURCE="+repr(expected["source_sha"])+"\nTREE="+repr(expected["source_tree"])+"\n"+OBSERVER_TAIL
+ source+="\n"+Path(__file__).with_name("reason_version_witness.py").read_text()
+ observer=source+"\nOBSERVED="+repr(observed)+"\nKEYS="+repr(keys)+"\nSOURCE="+repr(expected["source_sha"])+"\nTREE="+repr(expected["source_tree"])+"\n"+OBSERVER_TAIL
  script="EXPECTED="+repr(expected)+"\nOBSERVER="+repr(observer)+"\n"+HOST
  with connection(os.environ) as (ssh,_,_):
   p=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=script.encode(),timeout=25)
  assert p.returncode==0 and len(p.stdout)<16384
  d=json.loads(p.stdout)
  assert d["real_orders_sent"]==0 and d["query_only"] is True and len(d["facts"])==len(keys)
- return d["facts"]
+ return d["facts"],summarize_versions(d["versions"],len(keys))
 def utc():return datetime.now(timezone.utc).isoformat()
 runtime=release.decode_receipt(Path(sys.argv[1]).read_bytes())
 coords=release.coordinates(runtime);release.validate_runtime_receipt(runtime,coords,0)
 out={"state":"NO_VERIFICADO","started":utc(),"source_sha":runtime["source_sha"],"device":{},"real_orders_sent":0}
 try:
+ ui.TEXT=extend_visible_clock_mapping(ui.TEXT)
  with release.dashboard_tunnel(coords,os.environ) as base,ui.sync_playwright() as api:
   with api.chromium.launch(channel="chrome") as browser:
    ctx=browser.new_context(service_workers="block",accept_downloads=False)
@@ -68,16 +74,27 @@ try:
     page.goto(base+"/en-vivo/decisiones",wait_until="domcontentloaded",timeout=8500)
     root=page.locator("#terminal-content");header=page.locator("#terminal-header")
     rows=row_expectations(root);item=ui.contents(page,root,time.monotonic()+35,table_reader=table_detail_expectations)
-    keys=visible_keys(item,rows);snap={"decision_rows":facts(runtime,keys)}
+    keys=visible_keys(item,rows)
+    observed=observed_reason_versions(item,rows)
+    sql_facts,version_proof=facts(runtime,keys,observed)
+    snap={"decision_rows":sql_facts}
     proof=ledger_row_witness(item,rows,snap,"/en-vivo/decisiones")
-    mutable={k:v for k,v in proof["checks"].items() if k.endswith("_reason")}
     immutable={k:v for k,v in proof["checks"].items() if not k.endswith("_reason")}
+    # Legacy comparator deliberately received no reason hashes. Its scope
+    # gap count is replaced by the exact version witness, not silently accepted.
+    proof.pop("reason_scope_gaps",None)
     ui_result=interpret(item,rows,header.evaluate(ui.TEXT))
     table=detail_title_and_table_coverage(item["table_contract"],item)
-    out["device"][device]={"proof":proof,"immutable_matched":all(immutable.values()),"reason_postrender_matches":sum(mutable.values()),"reason_postrender_compared":len(mutable),**reason_row_scope(proof),"ui_verified":ui_result["verified"],"table":{k:v for k,v in table.items() if k!="per_table"}}
- if all(d["immutable_matched"] and d["ui_verified"] and d["table"]["matched"] for d in out["device"].values()) and len(out["device"])==2:out["state"]="IMMUTABLE_FIELDS_VALIDADO_RUNTIME"
+    out["device"][device]={"proof":proof,"immutable_matched":all(immutable.values()),"reason_version_proof":version_proof,"ui_verified":ui_result["verified"],"table":{k:v for k,v in table.items() if k!="per_table"}}
+ if all(d["immutable_matched"] and d["ui_verified"] and d["table"]["matched"] for d in out["device"].values()) and len(out["device"])==2:
+  if all(d["reason_version_proof"]["complete"] for d in out["device"].values()):
+   out["state"]="SAME_KEYS_EXACT_REASONS_VALIDADO_RUNTIME"
+  elif any(d["reason_version_proof"]["exact_mismatch"] for d in out["device"].values()):
+   out["state"]="EXACT_REASON_MISMATCH"
+  else:
+   out["state"]="IMMUTABLE_FIELDS_VALIDADO_RUNTIME_REASON_VERSION_GAPS"
 except Exception as exc:
  out.update(error=type(exc).__name__,line=traceback.extract_tb(exc.__traceback__)[-1].lineno)
 out["finished"]=utc()
 Path(sys.argv[2]).write_text(json.dumps(out,sort_keys=True)+"\n")
-print("SAME_KEYS",out["state"]);sys.exit(out["state"]!="IMMUTABLE_FIELDS_VALIDADO_RUNTIME")
+print("SAME_KEYS",out["state"]);sys.exit(out["state"]!="SAME_KEYS_EXACT_REASONS_VALIDADO_RUNTIME")
