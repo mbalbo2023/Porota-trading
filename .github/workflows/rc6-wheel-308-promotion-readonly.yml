@@ -1,4 +1,4 @@
-name: "RC6 #308 verify persistent PAPER pause and natural exit exposure READ_ONLY"
+name: "RC6 #308 verify EXIT clock, pause and natural exposure READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
