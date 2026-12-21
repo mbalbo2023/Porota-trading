@@ -70,10 +70,25 @@ def add_identity_routes(root, path, visits, chosen):
 
 
 TEXT = """root => {
-    const visible = node => node.getClientRects().length &&
+    const legacyVisible = node => node.getClientRects().length &&
         getComputedStyle(node).visibility === 'visible' &&
         !node.closest('dialog:not([open])');
+    // Chromium may retain layout boxes inside collapsed disclosure content.
+    // A clock is visible there only after opening the disclosure (except its
+    // own summary). Traverse every ancestor, including nested disclosures.
+    const coveredByClosedDisclosure = node => {
+        for (let cur=node.parentElement; cur; cur=cur.parentElement) {
+            if (cur.tagName === 'DETAILS' && !cur.open) {
+                const summary = [...cur.children].find(c => c.tagName === 'SUMMARY');
+                if (!summary || !summary.contains(node)) return true;
+            }
+        }
+        return false;
+    };
+    const visible = node => legacyVisible(node) && !coveredByClosedDisclosure(node);
     const collect = (selector, map) => [...root.querySelectorAll(selector)].filter(visible).map(map);
+    const omitted = [...root.querySelectorAll('time')].filter(node =>
+        legacyVisible(node) && coveredByClosedDisclosure(node));
     return {
         text: root.innerText,
         review: collect('[data-evidence-kind="review-criterion"]', node => [
@@ -82,6 +97,8 @@ TEXT = """root => {
         progress: collect('[data-review-progress]', node => [
             node.dataset.reviewProgress, node.querySelector('[data-review-state]')?.dataset.reviewState, node.innerText]),
         clocks: collect('time', node => [node.innerText, node.dateTime]),
+        closed_disclosure_clocks_excluded: omitted.length,
+        closed_disclosure_clocks_blank: omitted.filter(node=>!node.innerText.trim()).length,
         tables: collect('table', table => ({
             title: table.getAttribute('aria-label') || table.querySelector('caption')?.innerText || '',
             headings: [...table.querySelectorAll('thead th')].filter(visible).map(node => node.innerText),

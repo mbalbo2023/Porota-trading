@@ -221,7 +221,10 @@ def interpret(item,expected_rows,header):
     body="\n".join(x["text"] for x in blocks)
     summary=dict(text_characters=len(body),fields=sum(len(x["fields"]) for x in blocks),
          tables=sum(len(x["tables"]) for x in blocks),numeric_compared=numeric_total,numeric_mismatch=numeric_mismatch,
-         clocks_compared=clock_total,clock_mismatch=clock_mismatch,win_rates_compared=win_total,win_mismatch=win_mismatch,
+         clocks_compared=clock_total,clock_mismatch=clock_mismatch,
+         closed_disclosure_clocks_excluded=sum(x.get("closed_disclosure_clocks_excluded",0) for x in blocks),
+         closed_disclosure_clocks_blank=sum(x.get("closed_disclosure_clocks_blank",0) for x in blocks),
+         win_rates_compared=win_total,win_mismatch=win_mismatch,
          rows_compared=len(expected_rows),row_mismatch=row_mismatch,detail_controls=item["detail_controls"],
          details_read=len(item["dialogs"]),disclosure_controls=item["disclosure_controls"],
          disclosures_read=len(item["disclosures"]),interaction_failures=len(item["failed"]),
@@ -267,7 +270,7 @@ COST_BASES={
     "FROZEN_VERSIONED_PAPER_COST_CONTRACT":"Contrato PAPER congelado",
     "LEGACY_GENERIC_FAMILY_SENSITIVITY":"Sensibilidad genérica",
     "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY":"Multiplicador/tarifa nativa congelada",
-    "LEGACY_BASIS_NO_VERIFICADO":"Base histórica no verificada",
+    "LEGACY_BASIS_NO_VERIFICADO":"Base de costos histórica sin método acreditado",
 }
 
 def signal_rows_from_text(visible_rows,body,source):

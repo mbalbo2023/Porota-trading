@@ -47,3 +47,13 @@ bad=deepcopy(source)
 bad["visible_hot_page"][0]["net_cost_basis_counts"]["LEGACY_GENERIC_FAMILY_SENSITIVITY"]=3
 assert not evaluate(bad)["matched"]
 print("SIGNAL_SEMANTIC_FIXTURE PASS")
+
+# The legacy cost model retains measured net even if its method is unaccredited.
+legacy=deepcopy(source)
+legacy["visible_hot_page"][0]["net_cost_basis_counts"]={"FROZEN_VERSIONED_PAPER_COST_CONTRACT":1,"LEGACY_BASIS_NO_VERIFICADO":2}
+legacy["visible_hot_page"][0]["net_candidate_cost_basis_counts"]={"LEGACY_BASIS_NO_VERIFICADO":1}
+legacy_fields={**fields,"Bases de costo y denominadores":"Contrato PAPER congelado: 1 (candidatas: 0); Base de costos histórica sin método acreditado: 2 (candidatas: 1)"}
+assert evaluate(legacy,legacy_fields)["matched"]
+assert not evaluate(legacy,{**legacy_fields,"Bases de costo y denominadores":"Contrato PAPER congelado: 1 (candidatas: 0); Base histórica SIN_RECIBO_PUBLICADO: 2 (candidatas: 1)"})["matched"]
+assert not evaluate(legacy,{**legacy_fields,"Bases de costo y denominadores":"Contrato PAPER congelado: 1 (candidatas: 0); Base de costos histórica sin método acreditado: 2 (candidatas: 0)"})["matched"]
+print("LEGACY_COST_BASIS_TEXT_FIXTURE PASS")
