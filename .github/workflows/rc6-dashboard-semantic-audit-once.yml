@@ -1,4 +1,4 @@
-name: "RC6 · Independent dashboard first-ten table and SQL semantics READ_ONLY"
+name: "RC6 #311 · postdeploy dashboard semantic, live wheel and exact historical reconciliation READ_ONLY"
 on:
   push:
     branches: [audit/rc6-287-continuity-20261214]
@@ -17,16 +17,17 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 35
     # RE-PIN these values to the exact new receipt AFTER Promote succeeds.
     env:
       AUDIT_ART_DATE: '2026-12-21'
-      DEPLOYMENT_SHA: 79590451218674e55534c81b913f9b360bdf858c
-      SOURCE_SHA: 1f3b52e5efe7a2b2e5ec67fc33f143fb891fb40e
-      SOURCE_TREE: dfd110a22afa3f08a878d842d648bec0a3196e2b
-      ARTIFACT_ID: '17409267090'
-      ARTIFACT_DIGEST: 1dbc9bf18be55454730d6fc75fe081f65a3e579618ad412927da5a0bce77443f
-      DEPLOY_ATTEMPT: 50730849026-1
+      DEPLOYMENT_SHA: 'bc26e915429a153a9a162d8d42aaaa354a40ceeb'
+      SOURCE_SHA: '988225493b3f8034341e43f56efb9892cb4796ae'
+      SOURCE_TREE: '5a65fd2e294fda98a960e542313aa05eaf2aad8b'
+      ARTIFACT_ID: '17467808693'
+      ARTIFACT_DIGEST: '57adf1918630382ebff7beee8d3b0ce2638adb40f0f139811a02097909329400'
+      DEPLOY_ATTEMPT: '50868748509-1'
+      IMAGE_ID: 'sha256:8310ce9fc0fd5ef89924c8465d3b37a72c86f7dbc15a4f49d4bbca706c12b2ec'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -37,6 +38,7 @@ jobs:
           path: installed-code
           persist-credentials: false
       - name: Verify exact current release, immutable receipt, and unchanged text reader
+        id: release_pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -47,6 +49,14 @@ jobs:
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_after_308.py)" = 40b4c0b10a0ac066394b676fbc74c79e1b979c8b
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py)" = aab8bfe0d2e9c61efc810844241f9ced2b4f6521
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_live_wheel_20261221.py)" = 6b9b0b9028dd7f493b6b8bb1be555dd1cb33ee05
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py)" = 3ed08da071802e72878b2854da11ec7d5c0f0b30
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
           gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
           echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
@@ -55,11 +65,12 @@ jobs:
           from pathlib import Path
           from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
           receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
-          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT")):
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
               assert receipt[key] == os.environ[env], key
           validate_runtime_receipt(receipt,receipt,0)
           PY
       - name: Local fixture, text semantics and read-only SQL syntax
+        id: fixture_gate
         run: |
           set -Eeuo pipefail
           python3 -m venv "$RUNNER_TEMP/semantic"
@@ -73,7 +84,50 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_disclosure_table_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_ledger_row_witness_fixture.py
           PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
-      - name: Audit actual menus and family text through the attested tunnel
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_current_capacity_witness_fixture.py
+          python3 -B ops/rc6_dashboard_content_audit/semantic_sql.py
+          python3 -B - <<'PY'
+          import ast,pathlib
+          for name in ("read_wheel_after_308.py","read_postdeploy_reconcile.py","read_live_wheel_20261221.py","read_wheel_308_capacity_gateway.py"):
+              p=pathlib.Path("ops/rc6_dashboard_content_audit")/name
+              tree=ast.parse(p.read_text())
+              compile(tree,name,"exec")
+              obs=[stmt for stmt in tree.body if isinstance(stmt,ast.Assign) and getattr(stmt.targets[0],"id","")=="OBSERVER"]
+              assert len(obs)==1
+              compile(ast.literal_eval(obs[0].value),name+" embedded","exec")
+          PY
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/test_read_postdeploy_reconcile_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/snapshot_guard_20261216.py
+      - name: Current wheel all ten families, ledger, independent native causes and worker clocks
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          timeout 140s python3 -B ops/rc6_dashboard_content_audit/read_live_wheel_20261221.py --phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA" --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT" --out "$RUNNER_TEMP/evidence/live_family_rca_21.json"
+      - name: Exact-release funded slots and quote causality (bounded existing probe)
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          timeout 140s python3 -B ops/rc6_dashboard_content_audit/read_wheel_308_capacity_gateway.py --phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA" --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT" --out "$RUNNER_TEMP/evidence/live_gateway_capacity_21.json"
+      - name: Sequential bounded live wheel, actual menu and family text, and historical row digests
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -85,9 +139,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/evidence"
           export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
           result=0
+          # First record the live wheel immediately after rearm; no provider requests.
+          # Keep physical probes sequential and evaluate each exit code.
+          args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA"
+                --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
+          python3 -B ops/rc6_dashboard_content_audit/read_wheel_after_308.py "${args[@]}" --out "$RUNNER_TEMP/evidence/live_wheel.json" || result=1
           for mode in menus families; do
             "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_visual_audit.py --mode "$mode" --runtime "$RUNNER_TEMP/runtime.json" --receipt "$RUNNER_TEMP/evidence/$mode.json" || result=1
           done
+          python3 -B ops/rc6_dashboard_content_audit/read_postdeploy_reconcile.py "${args[@]}" --out "$RUNNER_TEMP/evidence/fine_historical_rca_16_18.json" || result=1
           exit "$result"
       - name: Preserve sanitized observation only
         if: success() || failure()
@@ -97,5 +157,9 @@ jobs:
           path: |
             ${{ runner.temp }}/evidence/menus.json
             ${{ runner.temp }}/evidence/families.json
+            ${{ runner.temp }}/evidence/live_wheel.json
+            ${{ runner.temp }}/evidence/live_family_rca_21.json
+            ${{ runner.temp }}/evidence/live_gateway_capacity_21.json
+            ${{ runner.temp }}/evidence/fine_historical_rca_16_18.json
           retention-days: 30
           if-no-files-found: error
