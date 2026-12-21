@@ -9,10 +9,10 @@ A3=Position('hyp-3',('SYN03','FUTUROS','A3','ARS','INMEDIATA'),'r1')
 
 def fixture():
     # Arbitrary illustrative owner RATE (not a claim about IOL), reserves and clocks.
-    b=Budget(NOW-2*US,NOW+US,'sock1','gen1','cfg1',(P,),75,12,10,4,500_000,0,2,2,20*US,20*US,True,True,True)
+    b=Budget(NOW-2*US,NOW+US,'sock1','gen1','cfg1',(P,),75,12,10,4,500_000,0,2,2,20*US,20*US,True,True,True,True,NOW-1,True)
     def proof(scope,kind):
         rounds=[]
-        for start in (NOW-9*US,NOW-4*US):
+        for start in (NOW-(59-5*i)*US for i in range(ROUNDS_PER_MINUTE)):
             books=tuple(Book(p,start+100_000,start+200_000,start+300_000,start+100_000+b.book_max_age_us,True) for p in scope)
             rounds.append(Round(start,start+3*US,3*US,scope,scope,b.owner,b.owner,b.generation,b.generation,b.config,0,True,True,True,True,True,books))
         return Series(kind,scope,tuple(rounds),True,b.expires)
@@ -66,13 +66,16 @@ class TestEnvelope(unittest.TestCase):
         r=self.result(candidate=A3,a3_proof=a3);self.assertEqual(r.status,'A3_INDEPENDENT_RECOMMENDATION');self.assertFalse(r.entry_authority);self.assertEqual(r.max_supervisable,1)
         for actual in (self.modify(self.actual,failures=1),self.modify(self.actual,elapsed_us=CADENCE+1)):
             self.assertFalse(self.result(candidate=A3,a3_proof=a3,actual=actual).recommendation)
+        for b in (replace(self.b,global_supervisor_ready=False),replace(self.b,all_open_exit_intents_ready=False),replace(self.b,global_supervisor_heartbeat=NOW-21*US)):
+            self.assertFalse(self.result(candidate=A3,a3_proof=a3,b=b).recommendation)
         self.assertFalse(self.result(candidate=A3,a3_proof=replace(a3,expiry=NOW-1)).recommendation)
         self.assertFalse(self.result(candidate=A3,a3_proof=None).recommendation)
     def test_hypothetical_service_never_substitutes_actual_proof(self):
         r=self.result(actual=replace(self.actual,kind='HYPOTHETICAL_SERVICE_REHEARSAL'));self.assertFalse(r.recommendation)
     def test_missing_round_between_verified_rows(self):
-        old=self.rehearsal.rounds[0];new=self.rehearsal.rounds[1]
-        changed=replace(old,start=old.start-10*US,end=old.end-10*US)
-        r=self.result(rehearsal=replace(self.rehearsal,rounds=(changed,new)));self.assertFalse(r.recommendation)
+        incomplete=self.rehearsal.rounds[:5]+self.rehearsal.rounds[6:]
+        r=self.result(rehearsal=replace(self.rehearsal,rounds=incomplete));self.assertFalse(r.recommendation)
+        stale=replace(self.rehearsal,rounds=self.rehearsal.rounds[:2],complete_window=True)
+        r=self.result(rehearsal=stale); self.assertEqual(r.reason,'SERIES_INCOMPLETE_OR_STALE')
 
 if __name__=='__main__':unittest.main()

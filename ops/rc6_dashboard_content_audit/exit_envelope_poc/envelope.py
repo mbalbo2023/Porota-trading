@@ -37,6 +37,9 @@ class Budget:
     authenticated: bool
     circuit_closed: bool
     evidence_complete: bool
+    global_supervisor_ready: bool
+    global_supervisor_heartbeat: int
+    all_open_exit_intents_ready: bool
 
 
 @dataclass(frozen=True)
@@ -163,8 +166,13 @@ def _round_error(r: Round, expected, b: Budget):
 
 def series_error(s: Series, kind: str, expected, b: Budget, now: int):
     if s.kind!=kind or _scope(s.scope)!=expected: return "SERIES_SCOPE_OR_KIND_MISMATCH"
-    if not s.rounds or s.complete_window is not True or not now<=s.valid_until<=b.expires:
+    # Measure the existing rolling minute's 12 planned traversals, not a
+    # p95, filtered subset or extrapolation from a single faster book.
+    if (len(s.rounds)<ROUNDS_PER_MINUTE or s.complete_window is not True
+            or not now<=s.valid_until<=b.expires):
         return "SERIES_INCOMPLETE_OR_STALE"
+    if s.rounds[-1].start-s.rounds[0].start < (ROUNDS_PER_MINUTE-1)*CADENCE:
+        return "SERIES_WINDOW_NOT_COVERED"
     previous=None
     for r in s.rounds:
         if previous is not None and (r.start<previous.end or r.start-previous.start>CADENCE):
@@ -185,6 +193,10 @@ def evaluate(b: Budget, actual: Series, candidate: Position, now: int,
     """Return only a feasibility recommendation; preserve global safety gate."""
     try:
         current=_scope(b.portfolio); cap=wire_cap(b,now)
+        _positive_int(b.global_supervisor_heartbeat)
+        if (b.global_supervisor_ready is not True or b.all_open_exit_intents_ready is not True
+                or not 0<=now-b.global_supervisor_heartbeat<=b.max_silence_us):
+            return Result("NO_VERIFICADO",cap,reason="GLOBAL_SUPERVISION_UNVERIFIED")
         if any(p.key[2] == "A3" for p in current):
             return Result("NO_VERIFICADO",cap,reason="IOL_SCOPE_INCLUDES_A3")
         why=series_error(actual,"ACTUAL",current,b,now)

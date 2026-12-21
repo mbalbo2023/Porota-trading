@@ -1,0 +1,19 @@
+test_a3_proof_does_not_bypass_global (test_envelope.TestEnvelope.test_a3_proof_does_not_bypass_global) ... ok
+test_actual_portfolio_change_blocks_even_if_hypothesis_passes (test_envelope.TestEnvelope.test_actual_portfolio_change_blocks_even_if_hypothesis_passes) ... ok
+test_all_books_complete_but_deadline_failed (test_envelope.TestEnvelope.test_all_books_complete_but_deadline_failed) ... ok
+test_book_expired_after_complete_round_still_blocks_admission (test_envelope.TestEnvelope.test_book_expired_after_complete_round_still_blocks_admission) ... ok
+test_book_stale_or_forged_expiry (test_envelope.TestEnvelope.test_book_stale_or_forged_expiry) ... ok
+test_complete_exact_series_only (test_envelope.TestEnvelope.test_complete_exact_series_only) ... ok
+test_hypothetical_service_never_substitutes_actual_proof (test_envelope.TestEnvelope.test_hypothetical_service_never_substitutes_actual_proof) ... ok
+test_incomplete_prospective_no_extrapolation (test_envelope.TestEnvelope.test_incomplete_prospective_no_extrapolation) ... ok
+test_missing_round_between_verified_rows (test_envelope.TestEnvelope.test_missing_round_between_verified_rows) ... ok
+test_owner_circuit_and_freshness (test_envelope.TestEnvelope.test_owner_circuit_and_freshness) ... ok
+test_partial_failed_or_wrong_scope (test_envelope.TestEnvelope.test_partial_failed_or_wrong_scope) ... ok
+test_rate_collapse_does_not_certify_unmeasured_smaller_subset (test_envelope.TestEnvelope.test_rate_collapse_does_not_certify_unmeasured_smaller_subset) ... ok
+test_wire_rate_and_reserves_dynamic_not_fixed (test_envelope.TestEnvelope.test_wire_rate_and_reserves_dynamic_not_fixed) ... ok
+test_worst_case_cold_not_cache_assumption (test_envelope.TestEnvelope.test_worst_case_cold_not_cache_assumption) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.003s
+
+OK
