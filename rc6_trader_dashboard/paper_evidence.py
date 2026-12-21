@@ -387,6 +387,7 @@ def _economics_terms(row, gate):
             row["economics_reason"] = "Este registro se detuvo antes de la evaluación económica de entrada PAPER."
         elif not row.get("economics_reason"):
             row["economics_reason"] = "El registro no acredita el resultado de la evaluación económica de entrada PAPER."
+        row["economics_display"] = row.get("economics")
         return
     observed = None
     if detail.get("error"):
@@ -415,8 +416,22 @@ def _economics_terms(row, gate):
         "modeled_tariff", "error") if detail.get(k) is not None})
     if observed:
         row["economics_detail"].update(observed)
-    if gate.get("economics_mode"):
-        row["economics_detail"]["modo"] = gate["economics_mode"]
+    mode = gate.get("economics_mode")
+    row["economics_display"] = state
+    if mode in ("SHADOW", "BINDING"):
+        row["economics_detail"]["modo"] = mode
+        row["economics_mode"] = mode
+        if state in ("PASS", "FAIL"):
+            row["economics_display"] = f"{state} · {mode}"
+    elif state in ("PASS", "FAIL"):
+        row["economics_display"] = f"{state} · modo sin acreditar"
+    if state == "FAIL":
+        if mode == "SHADOW":
+            row["economics_reason"] = "Resultado económico negativo en SHADOW: evaluación observacional, no veto de admisión."
+        elif mode == "BINDING":
+            row["economics_reason"] = "Resultado negativo del filtro económico vinculante; no habilita una nueva apertura."
+        else:
+            row["economics_reason"] = "El resultado es negativo, pero el recibo no acredita si el filtro era vinculante."
     row["expected_cost"] = detail.get("expected_cost")
 
 

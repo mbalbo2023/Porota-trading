@@ -656,6 +656,16 @@ def test_counterfactual_channel_does_not_hide_daily_funnel_on_other_tab(client, 
 
 
 def test_source_scope_score_and_trajectory_semantics(database, monkeypatch):
+    # HOLD skipping BUY-only gates is known only when the native gate table
+    # is readable and no matching evaluation exists. An absent schema is
+    # not evidence of non-evaluation (covered separately below).
+    with sqlite3.connect(database) as c:
+        c.execute("""CREATE TABLE trade_gate_evaluations(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, evaluated_at TEXT NOT NULL,
+            decision_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
+            technical_gate TEXT NOT NULL, ai_gate TEXT NOT NULL,
+            patrimonial_gate TEXT NOT NULL, final_result TEXT NOT NULL,
+            reason TEXT NOT NULL, paper_id TEXT, detail_json TEXT NOT NULL)""")
     root = Path(database).parent
     (root / "iol_shadow_latest.json").write_text(json.dumps({"refreshed_at": STAMP, "cache_state": "LIVE",
         "symbols": [{"state": "LIVE", "source_state": "LIVE_FRESH"},
@@ -687,6 +697,20 @@ def test_source_scope_score_and_trajectory_semantics(database, monkeypatch):
     assert freshness(STAMP, NOW) == "FRESH"
     assert freshness("2026-10-05 16:00:00", NOW) == "NO_VERIFICADO"
     assert freshness((NOW + timedelta(seconds=1)).isoformat(), NOW) == "NO_VERIFICADO"
+
+
+@pytest.mark.parametrize("incomplete_schema", [False, True])
+def test_hold_with_unverified_gate_schema_remains_unverified(database, incomplete_schema):
+    if incomplete_schema:
+        with sqlite3.connect(database) as c:
+            c.execute("CREATE TABLE trade_gate_evaluations(decision_key TEXT PRIMARY KEY)")
+    with Store(database, now=NOW) as s:
+        decision = Projection(s).decisions().rows[0]
+    assert decision["reason"] == "LIQUIDITY_BLOCKED"
+    assert decision["economics"] == decision["risk"] == "NO_VERIFICADO"
+    assert decision["gate_version_state"] == "ESQUEMA_DE_EVALUACION_SIN_ACREDITAR"
+    assert decision["final"] == "HOLD"
+    assert decision["score_is_probability"] is False
 
 
 def test_buy_without_gate_remains_unverified(database):

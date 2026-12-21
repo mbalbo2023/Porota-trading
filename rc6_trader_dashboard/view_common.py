@@ -50,9 +50,9 @@ def _with_fixed_income_model(detail):
 
 POSITION_DETAIL = _with_fixed_income_model(POSITION_DETAIL)
 CLOSE_DETAIL = _with_fixed_income_model(CLOSE_DETAIL)
-DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics|Economía|status;first_filter|Primer filtro o resultado")
+DECISIONS = fields("decided_at|Decisión|datetime;symbol|Instrumento;result_display|Estado de la decisión|status;strategy|Estrategia;economics_display|Economía|status;first_filter|Primer filtro o resultado")
 _DECISION_STAGE = fields("action|Acción PAPER|status;first_filter|Primer filtro o resultado;signal|Señal|status;"
-                         "score|Puntaje|score;economics|Economía|status;risk|Riesgo|status")
+                         "score|Puntaje|score;economics_display|Economía|status;risk|Riesgo|status")
 _DECISION_STAGE_DETAIL = fields("observed_signal_reason|Resultado de la señal observada;"
                                 "scanner_opening_reason|Motivo original del scanner;"
                                 "economics_reason|Alcance de la evaluación económica;"

@@ -267,10 +267,55 @@ def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys
     result = {"state": "RECORDED_ATOMIC_ADMISSION", "reason": "LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED",
               "atomic_admission_key": key, "atomic_admission_sha256": digest,
               "admission_at": body["admission_at"], "captured_at": body["captured_at"]}
+    # Only the already hash- and identity-verified atomic receipt can
+    # establish its original admission mode. Never use today's engine default.
+    atomic_inputs = body.get("inputs_used")
+    if isinstance(atomic_inputs, dict):
+        mode = atomic_inputs.get("economics_mode")
+        if mode in ("SHADOW", "BINDING"):
+            result["atomic_economics_mode"] = mode
+        economics = atomic_inputs.get("economics")
+        if isinstance(economics, dict) and type(economics.get("passed")) is bool:
+            result["atomic_economics_passed"] = economics["passed"]
     if single_gate and position["asset_class"] in FI_FAMILIES and features.get("paper_model") == FI_MODEL:
         terms = _fi_liquidity_terms(position, features, learning, body, single_gate, buys)
         if terms:
             result["recorded_economics"] = terms
+    return result
+
+
+def _economics_context(linked, atomic, outcomes, admitted):
+    """Assess policy context separately from the recorded economic boolean."""
+    gate_modes = []
+    for gate in linked:
+        detail = _object(gate["detail_json"])
+        economics = detail.get("economics")
+        if isinstance(economics, dict) and type(economics.get("passed")) is bool:
+            mode = detail.get("economics_mode")
+            gate_modes.append(mode if mode in ("SHADOW", "BINDING") else None)
+    observed = {mode for mode in gate_modes if mode is not None}
+    frozen = atomic.get("atomic_economics_mode")
+    frozen_pass = atomic.get("atomic_economics_passed")
+    result = {"recorded_economics_mode": "NO_VERIFICADO",
+              "economics_mode_source": "NO_VERIFICADO",
+              "economic_admission_effect": "NO_VERIFICADO"}
+    if (len(observed) > 1 or frozen in ("SHADOW", "BINDING") and observed - {frozen}
+            or len(outcomes) > 1 or type(frozen_pass) is bool and outcomes and frozen_pass not in outcomes):
+        result["economic_admission_effect"] = "ECONOMIC_RECEIPT_CONFLICT"
+        return result
+    if frozen in ("SHADOW", "BINDING") and (len(linked) == 1 or gate_modes and None not in gate_modes):
+        result.update(recorded_economics_mode=frozen,
+                      economics_mode_source="ATOMIC_AND_GATE" if observed == {frozen} else "ATOMIC_ADMISSION")
+    elif len(observed) == 1 and None not in gate_modes:
+        result.update(recorded_economics_mode=next(iter(observed)), economics_mode_source="RETAINED_GATE")
+    mode = result["recorded_economics_mode"]
+    if outcomes == {False} and mode == "SHADOW":
+        result["economic_admission_effect"] = "SHADOW_FAILURE_OBSERVATIONAL"
+    elif outcomes == {False} and mode == "BINDING":
+        result["economic_admission_effect"] = ("BINDING_FAILURE_ADMISSION_REVIEW" if admitted
+                                                else "BINDING_FAILURE_RECORDED")
+    elif outcomes == {True} and mode in ("SHADOW", "BINDING"):
+        result["economic_admission_effect"] = "ECONOMIC_PASS_NOT_ADMISSION_AUTHORITY"
     return result
 
 
@@ -289,6 +334,9 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
         result["safe_error_types"].update(_safe_error_types(detail))
         economics = detail.get("economics")
         if isinstance(economics, dict):
+            mode = detail.get("economics_mode")
+            result["gate_receipts"][-1]["economics_mode"] = mode if mode in ("SHADOW", "BINDING") else None
+            result["gate_receipts"][-1]["economics_passed"] = economics.get("passed") if type(economics.get("passed")) is bool else None
             result["recorded_economics"] = {key: economics[key] for key in
                 ("passed", "net_return_pct", "gross_return_pct", "round_trip_cost_pct", "hurdle_prorated_pct", "reason")
                 if key in economics and _economic_value(economics[key])}
@@ -309,6 +357,8 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
         "RECORDED_GATE_PASSED" if True in outcomes else
         "RECORDED_GATE_FAILED" if False in outcomes else
         "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED")
+    result.update(_economics_context(linked, atomic, outcomes,
+                                     bool(approved or atomic.get("state") == "RECORDED_ATOMIC_ADMISSION")))
     # A correct local ledger/admission does not establish expected profitability.
     result["edge_state"] = "NO_VERIFICADO"
     result["edge_reason"] = "REALIZED_PNL_DOES_NOT_ESTABLISH_EX_ANTE_EDGE"
