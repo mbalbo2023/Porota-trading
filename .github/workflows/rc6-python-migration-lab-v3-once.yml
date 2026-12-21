@@ -1,0 +1,173 @@
+name: RC6 Python runtime qualification V3 (offhost only)
+on:
+  push:
+    branches: [audit/rc6-python-migration-lab-v3-20261221]
+    paths: ['.github/workflows/rc6-python-migration-lab-v3-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rc6-python-migration-offhost-lab-v3
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/audit/rc6-python-migration-lab-v3-20261221' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - version: '3.11'
+            base: python:3.11-slim@sha256:da047cb8f9d1d98e5c070f5300ba9f7274e33b8fc0e5be5ed88740aed1b95ba9
+          - version: '3.12.16'
+            base: python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 130c0466bf11fbbcb1eb281c1dc8a144b5f89646
+          path: exact-source
+          persist-credentials: false
+      - name: Isolated amd64 2 CPU / 2 GB dependency, ABI and parity qualification
+        env:
+          BASE: ${{ matrix.base }}
+          EXPECTED_PYTHON: ${{ matrix.version }}
+        run: |
+          set -Eeuo pipefail
+          bash ops/rc6_python_migration_lab_v3/run_python_lab.sh "$GITHUB_WORKSPACE/exact-source" "$GITHUB_WORKSPACE/ops/rc6_python_migration_lab_v3" "$RUNNER_TEMP/python-lab" "$BASE" "$EXPECTED_PYTHON" locked
+      - name: Retain sanitized qualification receipts only (not packages, source or data)
+        if: success() || failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: python-lab-${{ matrix.version }}
+          path: |
+            ${{ runner.temp }}/python-lab/*-rc.txt
+            ${{ runner.temp }}/python-lab/base-image-id.txt
+            ${{ runner.temp }}/python-lab/compiler-image-id.txt
+            ${{ runner.temp }}/python-lab/compiler-python-version.txt
+            ${{ runner.temp }}/python-lab/python-soabi.txt
+            ${{ runner.temp }}/python-lab/build.log
+            ${{ runner.temp }}/python-lab/build-receipt.json
+            ${{ runner.temp }}/python-lab/python-version.txt
+            ${{ runner.temp }}/python-lab/wheel-matrix.json
+            ${{ runner.temp }}/python-lab/downloads.json
+            ${{ runner.temp }}/python-lab/abi.json
+            ${{ runner.temp }}/python-lab/abi-compile.log
+            ${{ runner.temp }}/python-lab/abi-smoke.log
+            ${{ runner.temp }}/python-lab/wheel-matrix.log
+            ${{ runner.temp }}/python-lab/install.log
+            ${{ runner.temp }}/python-lab/install-receipt.json
+            ${{ runner.temp }}/python-lab/installed-closure.json
+            ${{ runner.temp }}/python-lab/candidate.lock.txt
+            ${{ runner.temp }}/python-lab/candidate-hashed.lock.txt
+            ${{ runner.temp }}/python-lab/native-import.log
+            ${{ runner.temp }}/python-lab/test.log
+            ${{ runner.temp }}/python-lab/parity.log
+            ${{ runner.temp }}/python-lab/parity.json
+          if-no-files-found: error
+          retention-days: 7
+  compare_locked:
+    if: always() && !cancelled() && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/audit/rc6-python-migration-lab-v3-20261221' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    needs: [qualify]
+    outputs:
+      qualified: ${{ steps.gate.outputs.qualified }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          pattern: python-lab-*
+          path: ${{ runner.temp }}/receipts
+      - run: python3 -B ops/rc6_python_migration_lab_v3/qualify.py "$RUNNER_TEMP/receipts" "$RUNNER_TEMP/comparison.json"
+      - id: gate
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib
+          d=json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"comparison.json").read_text())
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("qualified="+("true" if d["highest_qualified_offhost_only"]=="3.12.16" else "false")+"\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: locked-comparison-${{ github.run_id }}
+          path: ${{ runner.temp }}/comparison.json
+          if-no-files-found: error
+          retention-days: 7
+  numeric_modern_trial:
+    if: needs.compare_locked.outputs.qualified == 'true' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/audit/rc6-python-migration-lab-v3-20261221' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    needs: [compare_locked]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 130c0466bf11fbbcb1eb281c1dc8a144b5f89646
+          path: exact-source
+          persist-credentials: false
+      - name: Isolated amd64 2 CPU / 2 GB dependency, ABI and parity qualification
+        env:
+          BASE: python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+          EXPECTED_PYTHON: '3.12.16'
+        run: |
+          set -Eeuo pipefail
+          bash ops/rc6_python_migration_lab_v3/run_python_lab.sh "$GITHUB_WORKSPACE/exact-source" "$GITHUB_WORKSPACE/ops/rc6_python_migration_lab_v3" "$RUNNER_TEMP/python-lab" "$BASE" "$EXPECTED_PYTHON" numeric-modern
+      - name: Retain sanitized qualification receipts only (not packages, source or data)
+        if: success() || failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: python-lab-3.12.16-numeric-modern
+          path: |
+            ${{ runner.temp }}/python-lab/*-rc.txt
+            ${{ runner.temp }}/python-lab/base-image-id.txt
+            ${{ runner.temp }}/python-lab/compiler-image-id.txt
+            ${{ runner.temp }}/python-lab/compiler-python-version.txt
+            ${{ runner.temp }}/python-lab/python-soabi.txt
+            ${{ runner.temp }}/python-lab/build.log
+            ${{ runner.temp }}/python-lab/build-receipt.json
+            ${{ runner.temp }}/python-lab/python-version.txt
+            ${{ runner.temp }}/python-lab/wheel-matrix.json
+            ${{ runner.temp }}/python-lab/downloads.json
+            ${{ runner.temp }}/python-lab/abi.json
+            ${{ runner.temp }}/python-lab/abi-compile.log
+            ${{ runner.temp }}/python-lab/abi-smoke.log
+            ${{ runner.temp }}/python-lab/wheel-matrix.log
+            ${{ runner.temp }}/python-lab/install.log
+            ${{ runner.temp }}/python-lab/install-receipt.json
+            ${{ runner.temp }}/python-lab/installed-closure.json
+            ${{ runner.temp }}/python-lab/candidate.lock.txt
+            ${{ runner.temp }}/python-lab/candidate-hashed.lock.txt
+            ${{ runner.temp }}/python-lab/native-import.log
+            ${{ runner.temp }}/python-lab/test.log
+            ${{ runner.temp }}/python-lab/parity.log
+            ${{ runner.temp }}/python-lab/parity.json
+          if-no-files-found: error
+          retention-days: 7
+  compare_modern_trial:
+    if: always() && !cancelled() && needs.compare_locked.outputs.qualified == 'true' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/audit/rc6-python-migration-lab-v3-20261221' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    needs: [compare_locked, numeric_modern_trial]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          pattern: python-lab-*
+          path: ${{ runner.temp }}/receipts
+      - run: python3 -B ops/rc6_python_migration_lab_v3/qualify.py "$RUNNER_TEMP/receipts" "$RUNNER_TEMP/comparison.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: modern-comparison-${{ github.run_id }}
+          path: ${{ runner.temp }}/comparison.json
+          if-no-files-found: error
+          retention-days: 7
