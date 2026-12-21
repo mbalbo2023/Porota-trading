@@ -93,6 +93,25 @@ def routes_for(mode,release,ui):
     return [(execution_url("/trading",f),"trading/resumen",False) for f in FAMILIES] + [
         ("/trading?family_view=fuentes&family="+f,"trading/resumen",False) for f in sources]
 
+def navigate_signal_menu(page,base,release,row):
+    """The target submenu exists only inside its actual primary analytics desk.
+
+    Both steps must be proven main-frame menu clicks. The release audit helper
+    may attempt a direct fallback, but we explicitly reject such a result.
+    """
+    parent={}
+    release.audit_route(page,base,"/analitica",release.CANONICAL_PATHS["/analitica"],parent)
+    row["via_parent_menu"]=parent.get("menu_click_verified") is True
+    row["parent_navigation"]=parent.get("navigation")
+    row["parent_menu_verified"]=parent.get("verified") is True and row["via_parent_menu"]
+    if not row["parent_menu_verified"]:
+        row["parent_navigation_failure"]=parent.get("menu_navigation_failure") or "ANALYTICS_PARENT_UNVERIFIED"
+        raise ValueError("ANALYTICS_PARENT_MENU_UNVERIFIED")
+    nav={}
+    release.audit_route(page,base,"/analitica/senales",release.CANONICAL_PATHS["/analitica/senales"],nav)
+    return nav
+
+
 def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_before):
     paths=routes_for(mode,release,ui)
     output["expected"]=len(paths)
@@ -111,10 +130,14 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_befor
             continue
         try:
             if menu:
-                nav={}
-                release.audit_route(page,base,path,view,nav)
+                if mode=="signals" and path=="/analitica/senales":
+                    nav=navigate_signal_menu(page,base,release,row)
+                else:
+                    nav={}
+                    release.audit_route(page,base,path,view,nav)
                 row["via_menu"]=nav.get("menu_click_verified") is True
                 if not(nav["verified"] and row["via_menu"]):
+                    row["menu_navigation_failure"]=nav.get("menu_navigation_failure") or "MENU_TEXT_UNAVAILABLE"
                     raise ValueError("MENU_TEXT_UNAVAILABLE")
             elif not ui.read_related(page,base,path,view):
                 raise ValueError("RELATED_TEXT_UNAVAILABLE")
@@ -260,4 +283,5 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
+
 
