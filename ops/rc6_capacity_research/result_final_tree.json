@@ -1,0 +1,42 @@
+{
+  "state": "CANDIDATE_CAPACITY_GUARD_VERIFIED_OFFHOST_ONLY",
+  "candidate_tree": "d6ad1aef49c91cc3d428fc85551187ac0a2d3fbb",
+  "source_input_sha256": "99b29a1baf7bcf255af8e0ec2706adb65099cc913231b806102922a0cecca5c7",
+  "scenario_cap": 10,
+  "cap_source": "DERIVED",
+  "guard_module_sha256": "dc1e21eef3172ec031f86bc3dd86c2df404bced17daa9dbcc73804dbf4329945",
+  "real_routes_used": [],
+  "results": [
+    {
+      "session": "2026-12-16",
+      "factual_intents": 281,
+      "guard_verdicts": {
+        "would_fail_capacity_only": 153,
+        "would_pass_capacity_only": 128
+      },
+      "configured_cap_PIT_verified": true,
+      "new_fills": null,
+      "candidate_pnl": null
+    },
+    {
+      "session": "2026-12-17",
+      "factual_intents": 264,
+      "guard_verdicts": {
+        "would_pass_capacity_only": 264
+      },
+      "configured_cap_PIT_verified": false,
+      "new_fills": null,
+      "candidate_pnl": null
+    },
+    {
+      "session": "2026-12-18",
+      "factual_intents": 258,
+      "guard_verdicts": {
+        "would_pass_capacity_only": 258
+      },
+      "configured_cap_PIT_verified": false,
+      "new_fills": null,
+      "candidate_pnl": null
+    }
+  ]
+}
