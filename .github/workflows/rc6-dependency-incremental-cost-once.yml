@@ -1,0 +1,65 @@
+name: RC6 dependency incremental cost — isolated laboratory
+on:
+  push:
+    branches: [diag/rc6-dependency-lab-20261221]
+    paths: ['.github/workflows/rc6-dependency-incremental-cost-once.yml']
+permissions:
+  contents: read
+jobs:
+  lab-only:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.ref == 'refs/heads/diag/rc6-dependency-lab-20261221' &&
+      github.run_attempt == 1 &&
+      github.event.head_commit.message == 'chore(lab): measure exact incremental financial dependency cost once'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LAB_BASE: 'python:3.11-slim@sha256:da047cb8f9d1d98e5c070f5300ba9f7274e33b8fc0e5be5ed88740aed1b95ba9'
+      EXPECTED_IMAGE_ID: 'sha256:da047cb8f9d1d98e5c070f5300ba9f7274e33b8fc0e5be5ed88740aed1b95ba9'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: ops/rc6_dependency_lab
+      - name: Retrieve only exact previously attested wheels; do not import them
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$GITHUB_WORKSPACE/ops/rc6_dependency_lab"
+          out="$RUNNER_TEMP/rc6-dependency-incremental-cost"
+          mkdir -p "$out/wheels" "$out/receipt"
+          printf '%s  %s\n' a6366f3c2741669cd12c1c0bae4c3b68998e8ac4552691bb9c27017674fbbd05 "$lab/incremental-py311-lock.txt" | sha256sum -c -
+          docker pull "$LAB_BASE"
+          id="$(docker image inspect --format '{{.Id}}' "$LAB_BASE")"
+          test "$id" = "$EXPECTED_IMAGE_ID"
+          printf '%s\n' "$id" > "$out/receipt/image-id.txt"
+          docker image inspect --format '{{json .RepoDigests}}' "$LAB_BASE" > "$out/receipt/repo-digests.json"
+          start="$(date +%s%N)"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$lab/incremental-py311-lock.txt:/lock.txt:ro" -v "$out/wheels:/wheels:rw" "$id" \
+            python -m pip --disable-pip-version-check download --no-cache-dir --index-url https://pypi.org/simple \
+              --only-binary=:all: --no-deps --require-hashes -r /lock.txt --dest /wheels
+          end="$(date +%s%N)"
+          printf '%s\n' "$(( (end-start)/1000000 ))" > "$out/receipt/full-wheel-download-ms.txt"
+      - name: Same host, same image; compare fresh isolated environments without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$GITHUB_WORKSPACE/ops/rc6_dependency_lab"
+          out="$RUNNER_TEMP/rc6-dependency-incremental-cost"
+          id="$(cat "$out/receipt/image-id.txt")"
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g \
+            --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            -e HOME=/tmp -e TMPDIR=/tmp -e PIP_CONFIG_FILE=/dev/null -e PIP_NO_CACHE_DIR=1 -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+            -v "$lab:/lab:ro" -v "$out/wheels:/wheels:ro" "$id" \
+            python -B /lab/incremental_cost.py /wheels /lab/incremental-py311-lock.txt \
+            > "$out/receipt/incremental-cost.json"
+      - name: Aggregate immutable laboratory receipt; no market or account data
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-dependency-incremental-cost-py311
+          path: ${{ runner.temp }}/rc6-dependency-incremental-cost/receipt/*
+          if-no-files-found: error
+          retention-days: 7
