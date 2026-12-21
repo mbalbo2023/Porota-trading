@@ -17,7 +17,7 @@ ANALYTICS_FIELDS = {"q": "Ticker", "family": "Familia", "currency": "Moneda",
                     "market": "Mercado", "strategy": "Versión del motor", "settlement": "Liquidación"}
 PERIOD_PERFORMANCE = fields("as_of|Último cierre ART|datetime;currency|Moneda;family|Familia;strategy|Versión del motor;"
                             "sample_size|Cierres|count;net_pnl|PnL neto|money;costs|Costos|money;win_rate|Win rate|percent")
-PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Perdedoras|count;expectancy|Expectativa|money;"
+PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Perdedoras|count;expectancy|Promedio neto por cierre PAPER (histórico)|money;"
                        "profit_factor|Profit factor|number;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;"
                        "drawdown|Drawdown realizado|money;holding_time|Duración media (s)|number;"
                        "exit_reasons|Motivos de salida;first_opened_at|Primera apertura|datetime")
@@ -97,7 +97,7 @@ def _period_close_view(p, *, performance=False):
     note = notice("Fuente PAPER: paper_positions. Una posición cerrada incluye sus ventas parciales. "
                   "Los montos se agrupan por moneda. El win rate cuenta cierres netos positivos sobre todos los cierres, incluidos los empates. "
                   "El agregado por familia y versión del motor incluye todos los resultados, también los de pruebas de liquidez. "
-                  "No es una medición de ventaja económica por objetivo de estrategia.")
+                  "No es una medición de ventaja económica por objetivo de estrategia. El promedio neto por cierre es histórico, no un pronóstico.")
     page = p.performance(period=period)
     cauciones = p.caucion_performance(period)
     specialized = ""
@@ -287,7 +287,7 @@ def _return_card_values(row, *, cumulative=False):
         ("win_rate", "Win rate", "percent", "close_reason"),
         ("net_pnl", "PnL neto de cierres", "money", "close_reason"),
         ("costs", "Costos de cierres", "money", "close_reason"),
-        ("expectancy", "Expectativa por cierre", "money", "close_reason"),
+        ("expectancy", "Promedio neto por cierre PAPER (histórico)", "money", "close_reason"),
         ("drawdown_pct", "Drawdown de cartera", "percent", "drawdown_reason"),
     )
     values = {**row, "currency": "ARS"}
@@ -352,7 +352,7 @@ def _monthly_returns(p):
     empty = notice(evidence.get("reason") or "Sin publicación verificable para el mes consultado.") if not cards else ""
     return ("<section><h2>Rendimiento real</h2>"
             "<p>Retorno neto de la cartera PAPER en pesos frente a la inflación del mismo período. "
-            "El REM del BCRA publica estimaciones y el IPC del INDEC publica la medición observada.</p>"
+            "Aquí real significa ajustado por inflación, no operaciones con dinero real. El REM del BCRA publica estimaciones y el IPC del INDEC publica la medición observada.</p>"
             + selector + empty + "".join(cards) + aggregate + source + "</section>")
 
 
@@ -555,9 +555,9 @@ def render(p, destination, tab):
             heading = "Recibo de la rueda · correspondencia con el release actual pendiente"
         learning = f"<a href='/analitica/contrafactuales?rueda={day}'>Aprendizaje de la rueda seleccionada</a>"
         note = ("Por moneda, familia y estrategia. Cada posición cerrada cuenta una vez e incluye sus parciales. "
-                "El drawdown realizado sigue el PnL neto en orden de cierre. La valuación de cartera usa su serie patrimonial.")
+                "El promedio neto por cierre PAPER es histórico, no un pronóstico. El drawdown realizado sigue el PnL neto en orden de cierre. La valuación de cartera usa su serie patrimonial.")
         detail = fields("family|Familia;gross_pnl|PnL bruto|money;wins|Cierres ganadores|count;losses|Cierres perdedores|count;"
-                        "win_rate|Win rate de la muestra|percent;expectancy|Expectancy|money;avg_win|Ganancia media de ganadoras|money;"
+                        "win_rate|Win rate de la muestra|percent;expectancy|Promedio neto por cierre PAPER (histórico)|money;avg_win|Ganancia media de ganadoras|money;"
                         "avg_loss|Pérdida media de perdedoras|money;drawdown|Drawdown realizado entre cierres|money;"
                         "holding_time|Duración media de posición (s)|number;clock_coverage|Muestra de duración;"
                         "exit_reasons|Motivos de salida;reason_coverage|Muestra de motivos;as_of|Último cierre|datetime")

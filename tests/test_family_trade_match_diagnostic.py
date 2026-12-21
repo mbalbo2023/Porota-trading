@@ -63,11 +63,10 @@ def test_duplicate_intermediate_is_diagnosed_without_making_either_trade_authori
                 'trade_at':(AT+timedelta(seconds=i)).isoformat(),
                 'received_at':(AT+timedelta(seconds=i)).isoformat()}
     prior=trade(-1,99);latest=trade(3,101);x=trade(1,100);y=trade(2,100)
-    stream=SimpleNamespace(observation=lambda _: (latest,''),trade_series=lambda _:[prior,x,y,latest])
+    stream=SimpleNamespace(observation=lambda _: (latest,''))
     clocks={}
-    assert IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream),KEY,QUOTE,AT+timedelta(seconds=3),AT,prior,clocks=clocks)==(None,'IOL_TRADE_QUOTE_MISMATCH')
+    assert IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream),KEY,QUOTE,AT+timedelta(seconds=3),AT,prior,clocks=clocks,match_window=((latest,''),(prior,x,y,latest),'COMPLETE'))==(None,'IOL_TRADE_QUOTE_MISMATCH')
     assert clocks['match_history']=='MULTIPLE'
-    stream.trade_series=lambda _:[prior,x,latest]
     clocks={}
-    assert IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream),KEY,QUOTE,AT+timedelta(seconds=3),AT,prior,clocks=clocks)==(x,'')
+    assert IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream),KEY,QUOTE,AT+timedelta(seconds=3),AT,prior,clocks=clocks,match_window=((latest,''),(prior,x,latest),'COMPLETE'))==(x,'')
     assert 'match_history' not in clocks

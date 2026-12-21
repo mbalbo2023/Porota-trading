@@ -52,6 +52,30 @@ class UnderlyingEvidence:
     observation_only: bool = False
 
 
+# Closed vocabulary of causes written by the scanner, catalog and native
+# IOL observation paths. This is a diagnostic classification only; a raw
+# provider message, arbitrary uppercase identifier or compound text cannot
+# leak through an option's persisted decision receipt.
+_UNDERLYING_OPENING_CODES = frozenset({
+    "CATALOG_READ_ERROR", "CAUCION_LEDGER_INVALID", "IOL_GATEWAY_RATE_HOLD",
+    "IOL_SERVICE_WINDOW_DEFERRED", "IOL_ASSET_DOLLAR_VENUE_RECHECK_PENDING",
+    "IOL_ASSET_FAMILY_RECHECK_PENDING", "IOL_ASSET_RECHECK_PENDING", "IOL_HTTP_401",
+    "IOL_HTTP_429", "IOL_EXIT_OBSERVATION_ONLY", "IOL_SPECIALIZED_ENTRY_EVIDENCE_REQUIRED",
+    "IOL_NATIVE_CONTRACT_REVALIDATION_REQUIRED", "PPI_PRIMARY_IDENTITY_NOT_VERIFIED",
+    "PPI_FULL_KEY_NOT_PROVIDER_ATTESTED", "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED",
+    "PPI_NATIVE_SETTLEMENT_RECEIPT_INVALID", "CONTRACT_EVIDENCE_STALE", "PPI_FRESHNESS_STALE",
+    "IOL_CATALOG_LINEAGE_CLOCK_INVALID", "PPI_DIRECT_REST_OBSERVE_ONLY",
+    "PPI_DIRECT_PROVIDER_429_BREAKER", "PPI_DIRECT_SINGLE_WIRE_BUSY", "PPI_HTTP_429",
+    "PPI_NATIVE_HTTP_429", "PPI_NATIVE_PROVIDER_BACKOFF_ACTIVE",
+})
+
+
+def underlying_opening_reason_code(reason):
+    if type(reason) is str and reason in _UNDERLYING_OPENING_CODES:
+        return reason
+    return "UNDERLYING_OPENING_CAUSE_UNCLASSIFIED"
+
+
 def iol_underlying_identity(symbol, candidates):
     """An exact immediate series has priority. T+1 can only feed a SHADOW study."""
     from rc6_ppi_option_contract_policy import OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT

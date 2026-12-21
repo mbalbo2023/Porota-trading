@@ -949,8 +949,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return None
         return _FIExitAsset(fields, received, tick, scope, binding)
 
-    def _matched_quote_trade(self, key, payload, received, started, preceding, *, clocks=None):
-        latest, hold = self.trade_stream.observation(key)
+    def _matched_quote_trade(self, key, payload, received, started, preceding, *, clocks=None,
+                             match_window=None):
+        window_end, events, window_status = match_window or (None, (), "NOT_ELIGIBLE")
+        latest, hold = window_end if window_end is not None else self.trade_stream.observation(key)
         if clocks is not None:
             for name, sample in (("before", preceding), ("after", latest)):
                 if not isinstance(sample, dict) or sample.get("transport_key") != list(key):
@@ -982,9 +984,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # Several trades can cross one REST request. Only recover a unique
         # exact intermediate event observed during this RPC, in the same
         # subscription as both bookends. No network retry or price-only match.
-        history = getattr(self.trade_stream, "trade_series", None)
-        history_diagnostic = "NOT_ELIGIBLE"
-        if (callable(history) and started is not None and isinstance(preceding, dict)
+        history_diagnostic = ("NOT_ELIGIBLE" if window_status == "COMPLETE" else window_status)
+        if (window_status == "COMPLETE" and window_end is not None
+                and started is not None and isinstance(preceding, dict)
                 and isinstance(latest, dict) and not hold):
             try:
                 session = preceding["stream_session"]
@@ -992,7 +994,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         and preceding["transport_key"] == latest["transport_key"] == list(key)
                         and aware_datetime(preceding["received_at"]) <= started
                         < aware_datetime(latest["received_at"]) <= received):
-                    candidates = [row for row in history(key)
+                    candidates = [row for row in events
                         if matched_trade(row, payload, received)
                         and row.get("transport_key") == list(key) and row.get("stream_session") == session
                         and started < aware_datetime(row["received_at"]) <= aware_datetime(latest["received_at"])
@@ -1052,6 +1054,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             self._rest.wire_reserve += max(scanner_left, reservation.pending_calls if reservation else 0)
         original_renew = self._rest.allow_renew
         captured_book_ns = None
+        match_capture = None
+        match_source = None
         try:
             self._rest.wire_guard = partial(self._require_read_window, consumer, endpoint, arguments)
             exact_key = self._rest.wire_guard(False)
@@ -1079,8 +1083,15 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                     if trade_key is not None:
                         self.trade_stream.want(trade_key)
                 if trade_key is not None:
-                    preceding, _ = self.trade_stream.observation(trade_key)
-                    quote_started = aware_datetime(self._clock())
+                    # Atomically start a lossless capture before issuing the
+                    # Current RPC. Strategy buckets are never intermediate evidence.
+                    match_source = self.trade_stream
+                    start_match = getattr(match_source, "start_quote_match", None)
+                    if callable(start_match) and callable(getattr(match_source, "finish_quote_match", None)):
+                        preceding, match_capture, quote_started = start_match(trade_key, clock=self._clock)
+                    if match_capture is None:
+                        preceding, _ = match_source.observation(trade_key)
+                        quote_started = aware_datetime(self._clock())
             reusable = (consumer in ROLE_ENDPOINTS and endpoint == "asset"
                         and identity[1] in EQUITY_FAMILIES and scope.state == "CURRENT")
             asset = self._cached_asset(consumer, identity, scope) if reusable else None
@@ -1134,9 +1145,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if self.trade_stream is not None:
                     clocks = {}
                     evidence, hold = None, "IOL_TRADE_STREAM_NOT_READY"
-                    if trade_key is not None and self._scope.stream_keys.get(identity) == trade_key:
+                    match_window = None
+                    if match_capture is not None:
+                        match_window = match_source.finish_quote_match(match_capture, received=received)
+                        match_capture = None
+                        if scope is not self._scope:
+                            match_window = (None, (), "UNVERIFIED")
+                    if (trade_key is not None and match_source is self.trade_stream
+                            and self._scope.stream_keys.get(identity) == trade_key):
                         evidence, hold = self._matched_quote_trade(
-                            trade_key, payload, received, quote_started, preceding, clocks=clocks)
+                            trade_key, payload, received, quote_started, preceding, clocks=clocks,
+                            match_window=match_window)
                     if evidence is not None:
                         payload[TRADE_EVIDENCE] = {**evidence, "identity": list(identity),
                                                    "gateway_generation": self._generation,
@@ -1243,6 +1262,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         except (ValueError, TypeError, OSError):
             return wire_response("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
         finally:
+            if match_capture is not None:
+                match_source.finish_quote_match(match_capture)
             if consumer == "exit_reader" and endpoint == "depth":
                 self._fi_assets.pop(consumer, None)
             # An asset rejection consumed a turn too. Do not charge an OAuth-only

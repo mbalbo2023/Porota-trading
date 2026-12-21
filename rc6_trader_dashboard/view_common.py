@@ -252,8 +252,8 @@ BALANCE_DETAIL = fields("caucion_principal|Capital en cauciones|exact_cash;cauci
                         "freshness|Frescura del corte|status;stale_positions|Posiciones con marcas vencidas|number")
 DAILY_RISK = fields("currency|Moneda;state|Riesgo diario|status;daily_pnl|PnL diario de DailyRisk|money;loss_budget|Presupuesto de pérdida|money;limit_pct|Límite hard (%)|percent")
 RISK_DETAIL = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio actual|money;latched_at|Latched desde|time;evaluated_at|Evaluado|time;detail|Guard / motivo;daily_consumed|Riesgo usado|money;soft_stop|Soft stop;position_cap|Position cap;emergency_cap|Emergency cap;family_guards|Guards por familia;risk_per_trade|Riesgo por operación|money")
-PERFORMANCE = fields("currency|Moneda;strategy|Estrategia;net_pnl|PnL neto|money;first_opened_at|Primera apertura|datetime;sample_size|Muestra (trades)|number;costs|Costos|money;profit_factor|Profit factor|number")
-PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|Win rate · con muestra|percent;expectancy|Expectancy|money;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;drawdown|Drawdown|money;holding_time|Duración media|number;edge|Edge / OOS;as_of|Último cierre|datetime")
+PERFORMANCE = fields("currency|Moneda;strategy|Versión del motor;net_pnl|PnL neto|money;first_opened_at|Primera apertura|datetime;sample_size|Muestra (trades)|number;costs|Costos|money;profit_factor|Profit factor|number")
+PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|Win rate · con muestra|percent;expectancy|Promedio neto por cierre PAPER (histórico)|money;avg_win|Ganancia media|money;avg_loss|Pérdida media|money;drawdown|Drawdown|money;holding_time|Duración media|number;edge|Edge / OOS;as_of|Último cierre|datetime")
 
 
 def selection_context(p):

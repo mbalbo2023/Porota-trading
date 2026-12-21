@@ -223,10 +223,11 @@ def test_intermediate_ws_event_must_be_unique_exact_and_causal(bad):
     if bad == "future":
         target["received_at"] = sample(6, 100)["received_at"]
     history = [before, target, after] + ([sample(2, 100)] if bad == "duplicate" else [])
-    stream = SimpleNamespace(observation=lambda _: (after, ""), trade_series=lambda _: history)
+    stream = SimpleNamespace(observation=lambda _: (after, ""))
     clocks = {}
     result = IOLMarketGateway._matched_quote_trade(SimpleNamespace(trade_stream=stream), KEYS[0],
-        {"prices": {"current": "100"}, "volume": {"shares": "80"}}, AT+timedelta(seconds=4), AT, before, clocks=clocks)
+        {"prices": {"current": "100"}, "volume": {"shares": "80"}}, AT+timedelta(seconds=4), AT, before, clocks=clocks,
+        match_window=((after, ""), tuple(history), "COMPLETE"))
     assert result == ((None, "IOL_TRADE_QUOTE_MISMATCH") if bad else (target, ""))
     assert clocks["before_trade_at"] == before["trade_at"] and clocks["after_trade_at"] == after["trade_at"]
 

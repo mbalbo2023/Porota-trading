@@ -416,7 +416,7 @@ def _signal_cohort_measurements(row):
     bases = {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": "Contrato PAPER congelado",
         "LEGACY_GENERIC_FAMILY_SENSITIVITY": "Sensibilidad genérica",
         "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY": "Multiplicador/tarifa nativa congelada",
-        "LEGACY_BASIS_NO_VERIFICADO": "Base histórica no verificada"}
+        "LEGACY_BASIS_NO_VERIFICADO": "Base de costos histórica sin método acreditado"}
     def cost_basis(key, denominator):
         value = row.get(key)
         if (denominator is None or not isinstance(value, dict) or not set(value) <= set(bases)
