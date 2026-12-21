@@ -755,6 +755,33 @@ def seal_cut(cut):
     return cut
 
 
+def paper_cut(*, by_currency=None, blockers=()):
+    """Synthetic output of the verified PAPER reader, independent of the SHADOW cut."""
+    from rc6_shadow_runtime.selection_measurements import FIELDS
+
+    groups = {currency: {**dict.fromkeys(FIELDS, 0), **values}
+              for currency, values in (by_currency or {
+                  "ARS": {"evaluated": 1, "eligible": 1, "hot": 1}
+              }).items()}
+    row = {"identity": ["PAPER01", "ACCIONES", "BYMA", "ARS", "INMEDIATA"],
+           "state": "HOT", "rank": 1, "tradeability_score": "80", "strategy": "S1",
+           "entry_authority": False, "prospective_hot": True, "strategy_source_at": STAMP,
+           "rejection_reason": list(blockers)}
+    return {"state": "PAPER_OPERATIONAL_SELECTION", "reason": "PAPER_OPERATIONAL_SELECTION_VERIFIED",
+            "pointer": {"generation_id": "b" * 32},
+            "manifest": {"configuration_fingerprint": "fixture-paper-config"},
+            "report": {"as_of": STAMP, "mode": "PRODUCTION_PAPER", "entry_authority": False,
+                       "real_orders_sent": 0, "real_routes": "NOT_CALLED",
+                       "engines": {"EQUITY_SPOT": {"telemetry": [row]}, "SCALPING": {"telemetry": []}},
+                       "selection_measurements": {"as_of": STAMP, "missing_plans": [], "by_currency": groups}}}
+
+
+def set_paper_cut(p, cut):
+    # Exercise the consumer of a verified reader result, not artifact verification.
+    p.__dict__["market_provider"] = "IOL_REST"
+    p.__dict__["paper_selection"] = cut
+
+
 def test_adapter_uses_only_canonical_reader_and_never_promotes_shadow(database):
     calls = []
     cut = coherent_cut()
@@ -763,21 +790,26 @@ def test_adapter_uses_only_canonical_reader_and_never_promotes_shadow(database):
         return cut
     with Store(database, now=NOW) as s:
         p = Projection(s, generation_reader=reader)
+        set_paper_cut(p, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_NOT_PUBLISHED", "report": {}})
+        assert shadow_rows(p, "opportunities").rows == []
+        assert shadow_rows(p, "discovery").rows == []
+        assert calls == []  # The operational reader must not consult SHADOW.
+        assert p.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
+        assert shadow_rows(p, "opportunities").rows == []
+        set_paper_cut(p, paper_cut())
         page = shadow_rows(p, "opportunities")
+        assert [row["symbol"] for row in page.rows] == ["PAPER01"]  # Not T000 from SHADOW.
         assert page.rows[0]["entry_authority"] is False
         assert page.rows[0]["currency"] == "ARS"
-        assert p.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
-        assert shadow_rows(p, "discovery").rows
+        assert shadow_rows(p, "discovery").rows == page.rows
     assert len(calls) == 1 and calls[0][1]["payload_limit"] == generation.PAYLOAD_LIMIT
 
 
 def test_hot_reason_summary_keeps_all_original_blockers_in_detail(database):
-    cut = coherent_cut()
     blockers = ["SCANNER_CAPACITY", "DEPTH_NO_VERIFICADO", "SOURCE_UNAVAILABLE", "SPREAD_NO_VERIFICADO"]
-    cut["report"]["engines"]["EQUITY_SPOT"]["telemetry"][0]["rejection_reason"] = blockers
-    seal_cut(cut)
     with Store(database, now=NOW) as s:
-        p = Projection(s, generation_reader=lambda root, **kwargs: cut)
+        p = Projection(s)
+        set_paper_cut(p, paper_cut(blockers=blockers))
         row = shadow_rows(p, "opportunities").rows[0]
     assert row["state"] == "HOT" and row["entry_authority"] is False
     assert row["reason_summary"] == "SCANNER_CAPACITY · DEPTH_NO_VERIFICADO · +2 motivos (ver detalle)"
@@ -906,49 +938,74 @@ def test_signal_lab_distinguishes_zero_measured_cohorts_from_unpublished_rows(da
                 assert "cero cohortes con medición" not in page.empty_message
 
 
-def test_funnel_uses_one_committed_cohort_not_current_ready_or_other_currency(database):
-    cut = coherent_cut()
-    cut["report"]["operational_funnel"] = {"as_of": STAMP, "by_currency_channel": [
-        {"currency": "ARS", "channel": "NATIVE_FACTUAL", "stages": {"CATALOG_READY": 3,
-            "STRATEGY_ELIGIBLE": 2, "TRADEABLE": 1, "HOT": 1, "PAPER_OPENED": 1}},
-        {"currency": "USD", "channel": "SHADOW", "stages": {"CATALOG_READY": 99,
-            "STRATEGY_ELIGIBLE": 99, "TRADEABLE": 99, "HOT": 99, "PAPER_OPENED": 9}}]}
-    seal_cut(cut)
+def test_funnel_uses_one_paper_cohort_not_current_ready_or_other_currency(database):
+    shadow = coherent_cut()
+    shadow["report"]["operational_funnel"] = {"as_of": STAMP, "by_currency_channel": [
+        {"currency": "ARS", "channel": "NATIVE_FACTUAL", "stages": {"HOT": 99, "PAPER_OPENED": 99}}]}
+    seal_cut(shadow)
+    paper = paper_cut(by_currency={
+        "ARS": {"evaluated": 3, "eligible": 2, "tradeable": 1, "hot": 1},
+        "USD": {"evaluated": 99, "eligible": 99, "tradeable": 99, "hot": 99}})
     with Store(database, now=NOW) as s:
-        p = Projection(s, generation_reader=lambda *args, **kwargs: cut)
+        p = Projection(s, generation_reader=lambda *args, **kwargs: shadow)
+        set_paper_cut(p, paper)
         html = committed_funnel(p)
         assert {key: p.counts()[key] for key in ("ELIGIBLE", "TRADEABLE", "HOT")} == {
             "ELIGIBLE": 2, "TRADEABLE": 1, "HOT": 1}
-        selected = Projection(s, {"currency": "USD", "channel": "SHADOW"},
-                              generation_reader=lambda *args, **kwargs: cut)
+        assert p.counts()["READY"] == 25 and "PAPER" not in p.counts()
+        selected = Projection(s, {"currency": "USD", "channel": "PAPER_OPERATIONAL_SELECTION"},
+                              generation_reader=lambda *args, **kwargs: shadow)
+        set_paper_cut(selected, paper)
         assert selected.counts()["ELIGIBLE"] == 99
-    assert "ARS / NATIVE_FACTUAL" in html
-    assert "<b>3</b>" in html and "<b>99</b>" not in html and "<b>25</b>" not in html
+        rejected = Projection(s, {"currency": "USD", "channel": "SHADOW"},
+                              generation_reader=lambda *args, **kwargs: shadow)
+        set_paper_cut(rejected, paper)
+        assert "ELIGIBLE" not in rejected.counts()
+        assert "sin cohorte PAPER para el canal solicitado" in committed_funnel(rejected)
+    assert "ARS · selección operativa PAPER en rueda" in html
+    assert "3 variantes distintas evaluadas" in html
+    assert "99 variantes distintas evaluadas" not in html and "25 variantes distintas evaluadas" not in html
+    cards = {card.h2.get_text(): card.select_one(".metric-value").get_text()
+             for card in BeautifulSoup(html, "html.parser").select(".metric-card")}
+    assert cards["Elegibles por estrategia"] == "2" and cards["HOT prospectivos"] == "1"
+    assert "99" not in cards.values() and "25" not in cards.values()
 
 
-def test_universe_cards_read_the_actual_cohort_stage_schema(database):
+def test_universe_cards_read_the_actual_paper_cohort_schema(database):
     from rc6_trader_dashboard.views_universe import render
-    cut = coherent_cut()
-    cut["report"]["operational_funnel"] = {"as_of": STAMP, "by_currency_channel": [
-        {"currency": "ARS", "channel": "NATIVE_FACTUAL", "stages": {"SIGNAL_EVALUATED": 584}},
-        {"currency": "ARS", "channel": "SHADOW_ENTRY_EXPERIMENT", "stages": {"SIGNAL_CANDIDATE": 374}},
+    shadow = coherent_cut()
+    shadow["report"]["operational_funnel"] = {"as_of": STAMP, "by_currency_channel": [
+        {"currency": "ARS", "channel": "NATIVE_FACTUAL", "stages": {"SIGNAL_EVALUATED": 999}},
+        {"currency": "ARS", "channel": "SHADOW_ENTRY_EXPERIMENT", "stages": {"SIGNAL_CANDIDATE": 999}},
         {"currency": "ARS", "channel": "UNIVERSE_SHADOW", "stages": {
-            "CATALOG_READY": 11530, "STRATEGY_ELIGIBLE": 1070, "DISCOVERY_TOUCHED": 258}},
-        {"currency": "USD", "channel": "UNIVERSE_SHADOW", "stages": {"STRATEGY_ELIGIBLE": 30}}]}
-    seal_cut(cut)
+            "CATALOG_READY": 999, "STRATEGY_ELIGIBLE": 999, "DISCOVERY_TOUCHED": 999}}]}
+    seal_cut(shadow)
+    paper = paper_cut(by_currency={
+        "ARS": {"evaluated": 11530, "eligible": 1070, "signal_evaluated": 584, "signals": 374},
+        "USD": {"evaluated": 30, "eligible": 30}})
     with Store(database, now=NOW) as store:
-        p = Projection(store, generation_reader=lambda *args, **kwargs: cut)
-        assert p.counts()["SIGNAL"] == 374
+        p = Projection(store, generation_reader=lambda *args, **kwargs: shadow)
+        set_paper_cut(p, paper)
+        assert p.counts()["SIGNAL"] == 374 and p.counts()["SIGNAL_EVALUATED"] == 584
         html = render(p, BY_KEY["universo"], "resumen")
-        assert p.funnel_group["channel"] == "UNIVERSE_SHADOW"
+        assert p.filters["channel"] == "PAPER_OPERATIONAL_SELECTION"
         assert p.counts()["ELIGIBLE"] == 1070 and p.counts()["TRADEABLE"] == 0
-        assert "1.070" in html and "ARS / UNIVERSE_SHADOW" in html
-        assert "<b>0</b>" in html and "<b>NO_VERIFICADO</b>" not in html
-        assert "Variantes de catálogo agrupadas por familia" in html
+        assert "1.070" in html and "ARS · selección operativa PAPER en rueda" in html
+        cards = {card.h2.get_text(): card.select_one(".metric-value").get_text()
+                 for card in BeautifulSoup(html, "html.parser").select(".metric-card")}
+        assert cards["Con filtros de mercado cumplidos"] == "0"
+        assert cards["Elegibles por estrategia"] == "1.070"
+        assert cards["Variantes aptas en catálogo"] == "25"
+        assert "999" not in cards.values()
+        assert "Inventario y aptitud de catálogo por familia" in html
         assert "<dt>Ticker</dt>" not in html and "<dt>Settlement</dt>" not in html
         unknown = Projection(store, {"currency": "USD", "channel": "NATIVE_FACTUAL"},
-                             generation_reader=lambda *args, **kwargs: cut)
+                             generation_reader=lambda *args, **kwargs: shadow)
+        set_paper_cut(unknown, paper)
         assert "ELIGIBLE" not in unknown.counts()
+        missing = Projection(store, {"currency": "USD_CCL"})
+        set_paper_cut(missing, paper)
+        assert missing.counts()["ELIGIBLE"] is None
 
 
 def test_read_only_snapshot_parameterization_and_large_catalog(database):
@@ -1302,25 +1359,33 @@ def test_json_detail_redacts_secrets_and_reader_root_matches_canonical_default(d
     assert "[REDACTED]" in html and "spread" in html
 
 
-def test_stale_committed_shadow_cannot_populate_live_cards_or_tables(database):
+def test_fresh_or_stale_shadow_cannot_populate_live_cards_or_tables(database):
     from rc6_trader_dashboard.views_home import attention
-    cut = coherent_cut()
-    cut["report"]["operational_funnel"] = {"counts": {"HOT": 3, "SIGNAL": 1}}
-    seal_cut(cut)
+    shadow = coherent_cut()
+    shadow["report"]["operational_funnel"] = {"counts": {"HOT": 99, "SIGNAL": 99}}
+    seal_cut(shadow)
+    paper = paper_cut(by_currency={"ARS": {"evaluated": 3, "hot": 3, "signal_evaluated": 1, "signals": 1}})
     with Store(database, now=NOW) as store:
-        fresh = Projection(store, generation_reader=lambda root, **kwargs: cut)
+        fresh = Projection(store, generation_reader=lambda root, **kwargs: shadow)
+        set_paper_cut(fresh, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_NOT_PUBLISHED", "report": {}})
         assert fresh.shadow_fresh
-        assert fresh.counts()["HOT"] == 3
-        assert len(shadow_rows(fresh, "opportunities").rows) == 1
+        assert fresh.counts()["HOT"] is None and fresh.counts()["SIGNAL"] is None
+        assert shadow_rows(fresh, "opportunities").rows == []
+        set_paper_cut(fresh, paper)
+        assert fresh.counts()["HOT"] == 3 and fresh.counts()["SIGNAL"] == 1
+        assert [row["symbol"] for row in shadow_rows(fresh, "opportunities").rows] == ["PAPER01"]
     with Store(database, now=NOW + timedelta(minutes=1)) as store:
-        stale = Projection(store, generation_reader=lambda root, **kwargs: cut)
+        stale = Projection(store, generation_reader=lambda root, **kwargs: shadow)
+        set_paper_cut(stale, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_STALE", "report": {}})
         assert stale.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
         assert not stale.shadow_fresh
-        assert "HOT" not in stale.counts() and "SIGNAL" not in stale.counts()
+        assert stale.counts()["HOT"] is None and stale.counts()["SIGNAL"] is None
         page = shadow_rows(stale, "opportunities")
-        assert page.rows == [] and page.reason == "SHADOW_CUT_NOT_FRESH"
+        assert page.rows == [] and page.reason == "PAPER_SELECTION_STALE"
+        assert stale.selection_due
         alert_html, count = attention(stale, Page("paper_positions"))
-        assert count > 0 and "SHADOW sin corte comprometido fresco" in alert_html
+        assert count > 0 and "Selección operativa PAPER sin corte vigente" in alert_html
+        assert "SHADOW sin corte" not in alert_html
 
 
 def test_equity_latest_index_migrates_existing_history_without_changing_currency_cut(tmp_path):
@@ -1393,11 +1458,13 @@ def test_connector_states_distinguish_observed_record_from_expected_cadence(data
     assert rows["PPI_PRODUCTION_AUTH"]["state"] == "NO_VERIFICADO"
 
 
-def test_home_attention_keeps_shadow_and_primary_source_in_five_item_preview():
+def test_home_attention_keeps_paper_and_primary_source_in_five_item_preview():
     from types import SimpleNamespace
     from rc6_trader_dashboard.views_home import attention
     projection = SimpleNamespace(
-        shadow_fresh=False, now=NOW,
+        shadow_fresh=False, now=NOW, market_provider="IOL_REST", selection_due=True,
+        paper_selection={"state": "NO_VERIFICADO"}, iol_scanner_sample={},
+        iol_authentication={"state": "NO_VERIFICADO"},
         store=SimpleNamespace(query=lambda *_args, **_kwargs: []),
         runtime={"ppi_auth": "ERROR", "heartbeat_freshness": "STALE"},
         risk=lambda *, offset=None: SimpleNamespace(rows=[]),
@@ -1406,8 +1473,9 @@ def test_home_attention_keeps_shadow_and_primary_source_in_five_item_preview():
                                       for i in range(10)])
     html, count = attention(projection, positions)
     assert count == 15
-    assert html.index("SHADOW sin corte") < html.index("PPI market data")
-    assert "Autenticación PPI sin estado OK" in html
+    assert html.index("Selección operativa PAPER sin corte vigente") < html.index("IOL REST")
+    assert "Autenticación IOL REST sin vigencia acreditada" in html
+    assert "SHADOW sin corte" not in html and "PPI market data" not in html
     assert "Heartbeat runtime sin verificación fresca" in html
     assert "T9" not in html  # Detailed position alerts are below the first five.
 

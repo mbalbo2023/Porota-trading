@@ -1,9 +1,12 @@
 """Independent buy-and-hold price scenarios. No order or PAPER cash interface."""
 from calendar import monthrange
 from collections import Counter
+from contextlib import closing
 from decimal import Decimal
 import os
 import re
+import sqlite3
+import time
 
 from bs_instrument_contracts import decimal_value
 from co_market_sessions_hf6 import byma_paper_spot_open, TZ
@@ -21,6 +24,8 @@ SLIP = Decimal("0.0002")
 # Reserve a full set for each identity, including any partially recorded v1 set.
 MAX_IDENTITIES = 3000
 REPORT_BYTES = len(TERMS) * 4 * 1024**2
+# Legacy due-only catch-up never scans every market book on a hot tick.
+LEGACY_DUE_PER_TICK = 128
 
 
 def anniversary(day, months):
@@ -74,7 +79,7 @@ def _pair(key, quote, at):
             leg(quote.ask, "BUY"), leg(quote.bid, "SELL"))
 
 
-def advance(previous, catalog, quotes, at, dataset):
+def advance(previous, catalog, quotes, at, dataset, *, continuation_only=False):
     """First eligible observation only. An overdue case waits for a comparable bid."""
     at = stamp(at)
     day = at.astimezone(TZ).date()
@@ -115,6 +120,8 @@ def advance(previous, catalog, quotes, at, dataset):
             case_id = digest([dataset, SCHEMA, key, months])
             case = cases.get(case_id)
             if case is None:
+                if continuation_only:
+                    continue
                 if reason:
                     if not counted:
                         issues[reason] += 1
@@ -124,7 +131,7 @@ def advance(previous, catalog, quotes, at, dataset):
                 case = cases[case_id] = {"identity": list(key), "months": months, "entry": buy, "qty": qty,
                     "due": anniversary(day, months).isoformat(), "contract": contract, "cap": str(limit),
                     "state": "OPEN", "observations": 0}
-            if case["state"] == "CLOSED":
+            if case["state"] == "CLOSED" or (continuation_only and day.isoformat() < case["due"]):
                 continue
             if case["contract"] != contract or case["identity"] != list(key):
                 issues["CHANGED_CONTRACT"] += 1
@@ -142,6 +149,105 @@ def advance(previous, catalog, quotes, at, dataset):
             "eligible_identities": len(ready), "reserved_identities": len(reserved),
             "identity_capacity": MAX_IDENTITIES, "issues": dict(issues), "session_open": active,
             "source_sha": os.getenv("POROTA_BUILD_SHA"), "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
+
+
+def continue_due(files, database, at, dataset):
+    """Read exact latest native books for existing due cases only; no new scenarios."""
+    from be_paper_engine import PaperStore
+    from cg_paper_workspace import checked_path, identity_from_connection
+    from rc6_paper_admission_gate import iol_market_quote_reason
+    from .persistence import EvidenceFiles
+    from .timing import POLL_SECONDS
+    if files.root.name != "dynamic-shadow":
+        raise ValueError("SHADOW_LEGACY_TENURE_OWNER_REQUIRED")
+    at = stamp(at)
+    result = {"due": 0, "updated": 0}
+    if not byma_paper_spot_open(at) or not files.path(FILE).is_file():
+        return result
+    previous = EvidenceFiles(files.root, protected=files.protected, payload_limit=REPORT_BYTES).read(FILE)
+    if previous is None:
+        return result
+    if (previous["schema"] != SCHEMA or previous["dataset"] != dataset or stamp(previous["as_of"]) > at
+            or previous["entry_authority"] is not False or previous["real_routes_used"] != []
+            or not isinstance(previous["cases"], dict) or len(previous["cases"]) > MAX_IDENTITIES*len(TERMS)):
+        raise ValueError("TENURE_CONTINUITY")
+    day = at.astimezone(TZ).date().isoformat()
+    due = set()
+    for case_id,r in previous["cases"].items():
+        key = tuple(r["identity"])
+        if case_id != digest([dataset,SCHEMA,key,r["months"]]) or r["months"] not in TERMS:
+            raise ValueError("TENURE_CONTINUITY")
+        if r["state"] == "OPEN" and r["due"] <= day:
+            due.add(key)
+    if not due:
+        return result
+    if len(due) > MAX_IDENTITIES or any(len(k) != 5 or k[1] not in ELIGIBLE or k[2] != "BYMA" for k in due):
+        raise ValueError("TENURE_CONTINUITY")
+    result["due"] = len(due)
+    keys = sorted(due)
+    if len(keys) > LEGACY_DUE_PER_TICK:
+        # Shuffle the starting offset by the existing tick clock so missing
+        # books at the head cannot permanently starve other due positions.
+        start = (int(at.timestamp()) // POLL_SECONDS * LEGACY_DUE_PER_TICK) % len(keys)
+        keys = (keys[start:] + keys[:start])[:LEGACY_DUE_PER_TICK]
+    result["examined"] = len(keys)
+    path = checked_path(database)
+    before = path.stat()
+    deadline = time.monotonic() + 2.0
+    catalog, quotes = [], {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA query_only=ON")
+        c.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        c.execute("BEGIN")
+        safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+        if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+            raise ValueError("TENURE_LEDGER_SAFETY")
+        source = digest({"dataset": identity_from_connection(c)["dataset_id"], "path": str(path),
+                         "inode": before.st_ino, "device": before.st_dev})
+        if dataset != source:
+            raise ValueError("TENURE_LEDGER_REPLACED")
+        # Only exact catalog identities and newest quote IDs; no historical or
+        # catalog scan. Quote validity is checked after, never before, LIMIT 1.
+        for k in keys:
+            if time.monotonic() > deadline:
+                raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
+            row = c.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,capability
+                               FROM financial_instrument_catalog
+                               WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", k).fetchone()
+            if row is None:
+                continue
+            catalog.append(dict(row))
+            record = c.execute("""SELECT q.symbol,q.asset_class,q.market,q.currency,q.settlement,
+                   q.last,q.trade_at,q.book_at,q.observed_at,q.bid,q.ask,q.bid_size,q.ask_size,
+                   q.last_kind,q.metadata_source,q.contract_json,q.iol_trade_evidence,q.opening_block_reason
+                FROM market_snapshots q WHERE q.id=(
+                    SELECT x.id FROM market_snapshots x WHERE
+                    (x.symbol,x.asset_class,x.market,x.currency,x.settlement)=(?,?,?,?,?)
+                    ORDER BY x.id DESC LIMIT 1)
+                AND length(q.contract_json)<=65536 AND length(q.iol_trade_evidence)<=65536""", k).fetchone()
+            if record is None:
+                continue
+            try:
+                quote = PaperStore.quote_from_snapshot(record)
+                if quote.contract and quote.contract.key == k and not iol_market_quote_reason(quote, at):
+                    quotes[k] = quote
+            except (TypeError, KeyError, ArithmeticError, ValueError, OverflowError, AttributeError, RecursionError):
+                continue
+    after = checked_path(path).stat()
+    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        raise ValueError("TENURE_LEDGER_REPLACED")
+    if not quotes:
+        return result
+    report = advance(previous, catalog, quotes, at, dataset, continuation_only=True)
+    if time.monotonic() > deadline:
+        raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
+    result["updated"] = report["updates"]
+    if report["updates"]:
+        report.update(observation_scope="LEGACY_DUE_CASE_CONTINUATION_ONLY",
+                      prospective_intraday_replay="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT")
+        files.write(FILE, report, payload_limit=REPORT_BYTES)
+    return result
 
 
 def publish(files, catalog, quotes, at, dataset, *, closed_observation=False):

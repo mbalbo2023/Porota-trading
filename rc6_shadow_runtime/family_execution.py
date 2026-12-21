@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 
 from rc6_dynamic_universe.common import digest, stamp
 
@@ -25,6 +26,7 @@ INDEX_ROWS = 8000
 INDEX_BYTES = 3 * 1024**2
 KEY = ("family", "instrument", "currency", "reference")
 STATES = {"OPEN", "CLOSED", "HOLD", "EVALUATED"}
+LEGACY_CLOSE_SCOPE = "EXISTING_OPEN_CASE_REAL_OPEN"
 
 
 def _evaluators():
@@ -130,11 +132,12 @@ def _fund_realized_cash(connection, dataset, at):
     return str(sum((_cash(pnl) for settled, pnl in rows if stamp(settled) <= at), Decimal(0)))
 
 
-def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
+def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None, include_legacy_closed=False):
     if files.root.name == "paper-operational-selection":
         raise ValueError("PAPER_EXPERIMENTAL_MODEL_OWNER_FORBIDDEN")
     at = stamp(as_of)
     results = {}
+    legacy_visibility = {}
     with closing(sqlite3.connect(files.path(JOURNAL), timeout=2)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("""CREATE TABLE IF NOT EXISTS family_cases(
@@ -176,6 +179,8 @@ def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
                 results[(family, "empty")] = _hold(family, "SHADOW_MODEL_INPUT_UNAVAILABLE")
         for row in _open_cases(connection, dataset):
             results.setdefault(tuple(row[k] for k in KEY) + ("OPEN",), row)
+        if include_legacy_closed:
+            legacy_visibility = _include_legacy_closed(connection, dataset, at, results)
     counts, visible = {}, []
     for family in FAMILIES:
         members = [r for r in results.values() if r["family"] == family]
@@ -187,7 +192,103 @@ def run(files, sources, as_of, *, dataset, evaluators=None, overflow=None):
             overflow.extend(members[DISPLAY_PER_FAMILY:])
     return {"schema": SCHEMA, "as_of": at.isoformat(), "mode": "SHADOW",
             "entry_authority": False, "real_routes_used": [], "counts": counts,
-            "rows_total": len(results), "rows": visible}
+            "rows_total": len(results), "rows": visible, **legacy_visibility}
+
+
+def _include_legacy_closed(connection, dataset, at, results):
+    """Expose only durable compatibility exits in the subsequent CLOSED cut."""
+    count = size = 0
+    status = "AVAILABLE"
+    deadline = time.monotonic()+.75
+    connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    try:
+        for *stored_key, raw in connection.execute("""SELECT family,instrument,currency,reference,payload
+            FROM family_cases WHERE dataset=? AND state='CLOSED'
+            AND json_extract(payload,'$.legacy_continuation')=?
+            ORDER BY family,instrument,currency,reference LIMIT ?""", (dataset, LEGACY_CLOSE_SCOPE, INDEX_ROWS+1)):
+            size += len(raw)
+            if count >= INDEX_ROWS or size > INDEX_BYTES or time.monotonic() > deadline:
+                status = "PARTIAL_BUDGET"
+                break
+            row = _validated(json.loads(raw), FAMILIES, at)
+            key = tuple(row[k] for k in KEY)
+            if key != tuple(stored_key) or row["state"] != "CLOSED":
+                raise ValueError("SHADOW_LEGACY_CASE_IDENTITY_MISMATCH")
+            for state in STATES-{"CLOSED"}:
+                results.pop((*key,state),None)
+            results[(*key,"CLOSED")] = row
+            count += 1
+    except (sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+        status = "PARTIAL_OR_UNAVAILABLE"
+    finally:
+        connection.set_progress_handler(None,0)
+    return {"legacy_closed_visibility":{"state":status, "rows":count, "scope":LEGACY_CLOSE_SCOPE}}
+
+
+def continue_open_cases(files, source_loader, as_of, *, dataset):
+    """Finalize only previously journaled positions on real OPEN observations.
+
+    The CLOSED model still owns all new analytical cases and publications.
+    No journal, new reference, archive replay or input-provider call is made
+    by this compatibility path. Do not refresh the full report clock here.
+    """
+    from co_market_sessions_hf6 import byma_paper_spot_open
+    at = stamp(as_of)
+    if files.root.name != "dynamic-shadow":
+        raise ValueError("SHADOW_LEGACY_FAMILY_OWNER_REQUIRED")
+    result = {"active": 0, "updated": 0, "status": "NO_EXISTING_CASES"}
+    path = files.path(JOURNAL)
+    if not byma_paper_spot_open(at) or not path.is_file():
+        return result
+    deadline = time.monotonic() + 2.0
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=.005)) as connection, connection:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, INDEX_BYTES)
+        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        connection.execute("BEGIN IMMEDIATE")
+        active = {}
+        bytes_read = 0
+        for *stored_key, raw in connection.execute("""SELECT o.family,o.instrument,o.currency,o.reference,o.payload FROM family_cases AS o
+            WHERE o.dataset=? AND o.state='OPEN' AND o.family IN ('FCI','BONOS','LETRAS','OBLIGACIONES')
+              AND NOT EXISTS (SELECT 1 FROM family_cases AS c
+                WHERE (c.dataset,c.family,c.instrument,c.currency,c.reference,c.state)=
+                    (o.dataset,o.family,o.instrument,o.currency,o.reference,'CLOSED'))
+            ORDER BY o.family,o.instrument,o.currency,o.reference LIMIT ?""", (dataset, INDEX_ROWS+1)):
+            bytes_read += len(raw)
+            if len(active) == INDEX_ROWS or bytes_read > INDEX_BYTES:
+                return {**result, "status": "LEGACY_CASE_BUDGET_EXCEEDED"}
+            row = _validated(json.loads(raw), FAMILIES, at)
+            actual_key = tuple(row[k] for k in KEY)
+            if row["state"] != "OPEN" or actual_key != tuple(stored_key):
+                raise ValueError("SHADOW_LEGACY_CASE_IDENTITY_MISMATCH")
+            active[actual_key] = row
+        if not active:
+            return result
+        result = {"active": len(active), "updated": 0, "status": "LEGACY_EXISTING_CASES_ONLY"}
+        sources = source_loader()
+        for families, evaluate in _evaluators():
+            prior = [r for r in active.values() if r["family"] in families]
+            if not prior:
+                continue
+            if time.monotonic() > deadline:
+                raise ValueError("SHADOW_LEGACY_CASE_BUDGET_EXCEEDED")
+            rows = evaluate(dict(sources, OPEN_FAMILY_CASES=prior, TENURE_OBSERVE=True),
+                            at, continuation_only=True)
+            for original in rows:
+                row = _validated(original, families, at)
+                old = active.get(tuple(row.get(k) for k in KEY))
+                if (old is None or row["state"] not in ("OPEN", "CLOSED")
+                        or row.get("basis") != old.get("basis") or stamp(row["source_at"]) < stamp(old["source_at"])
+                        or _cash(row["entry_cash"]) != _cash(old["entry_cash"])
+                        or stamp(row["entry_at"]) != stamp(old["entry_at"])):
+                    continue
+                if row != old:
+                    if row["state"] == "CLOSED":
+                        row = {**row, "legacy_continuation": LEGACY_CLOSE_SCOPE}
+                    recorded = _record(connection, dataset, row, at)
+                    result["updated"] += int(recorded["state"] in ("OPEN", "CLOSED"))
+        if time.monotonic() > deadline:
+            raise ValueError("SHADOW_LEGACY_CASE_BUDGET_EXCEEDED")
+    return result
 
 
 def _observation_scope(closed_observation):
@@ -209,7 +310,8 @@ def publish(files, sources, at, dataset, *, closed_observation=False):
         raise ValueError("SHADOW_FAMILY_OBSERVATION_CLOCK_INVALID")
     try:
         extra = []
-        report = run(files, dict(sources, TENURE_OBSERVE=True), at, dataset=dataset, overflow=extra)
+        report = run(files, dict(sources, TENURE_OBSERVE=True), at, dataset=dataset, overflow=extra,
+                     include_legacy_closed=closed_observation)
         report.update(_observation_scope(closed_observation))
         if extra:
             size, rows = 0, []

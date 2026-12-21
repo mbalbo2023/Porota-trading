@@ -10,7 +10,7 @@ from rc6_dynamic_universe.common import digest, identity
 from rc6_dynamic_universe.orchestrator import EnginePolicy, UniverseOrchestrator
 from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
 from tests.test_rc6_live_selection_dashboard import KEYS, OPEN, iol_capacity
-from tests.test_rc6_postflight_290 import dispatch
+from tests.test_rc6_postflight_290 import dispatch, paper_observation_report
 from tests.test_rc6_shadow_preopen_runtime import A, AS_OF, _books, _make_database, _rank, _read, _sessions
 
 
@@ -115,8 +115,7 @@ def _plan(*, family="ACCIONES", bad=None, previous=None, event=False):
                   events=[dict(identity=target, at=OPEN, promotion_candidate=True)] if event else [])
     plan = planner.plan(**params, previous=previous)
     assert params["frozen"]["digest"] == digest(payload)
-    report = dict(as_of=OPEN.isoformat(), mode="SHADOW", status="SHADOW_OBSERVING", phase="OPEN",
-                  real_orders_sent=0, real_routes="NOT_CALLED", engines={"EQUITY_SPOT": plan})
+    capacity, report = paper_observation_report(capacity, "EQUITY_SPOT", plan)
     return capacity, report, plan
 
 
@@ -136,7 +135,7 @@ def test_irregular_trades_only_use_spare_observation_room(family):
 def test_observation_has_no_hot_turn_or_opening():
     capacity, report, _ = _plan()
     scheduled = dispatch(capacity, report)
-    assert scheduled["iol_shadow_selection"]["live_sampling_slots"] == 1
+    assert scheduled["iol_paper_selection"]["live_sampling_slots"] == 1
     assert not scheduled["iol_equity_turns"] and not scheduled["opening_identities"]
 
 
@@ -158,7 +157,7 @@ def test_scanner_rechecks_activity_and_rejects_promoted_or_altered_receipt(chang
     if change == "signal":
         row["pipeline"]["SIGNAL_READY"] = True
     rejected = dispatch(capacity, report)
-    assert rejected["iol_shadow_selection"]["status"] == "BASELINE"
+    assert rejected["iol_paper_selection"]["status"] == "BASELINE"
     assert rejected["iol_equity_exclusions"][0]["reason"] == "IOL_PAPER_PIPELINE_UNVERIFIED"
 
 

@@ -785,6 +785,7 @@ class ShadowRuntime:
         self.shutdown_requested = shutdown_requested
         self.defer_audit = defer_audit
         self.pointer_committed_monotonic = None
+        self._legacy_tenure_no_due = None
         self.publication_history = deque(maxlen=PUBLICATION_HISTORY_LIMIT)
         if type(spool_audit) is not bool:
             raise ValueError('SHADOW_SPOOL_MODE_INVALID')
@@ -887,9 +888,11 @@ class ShadowRuntime:
         finally:
             c.close()
 
-    def _sources(self):
+    def _sources(self, *, only=None):
         reports, errors = {}, []
         for source, paths in self.source_paths.items():
+            if only is not None and source not in only:
+                continue
             for path in paths:
                 try:
                     value = _json_input(path)
@@ -899,6 +902,40 @@ class ShadowRuntime:
                 except (OSError, ValueError, TypeError):
                     errors.append({"source": source, "reason": "SOURCE_UNAVAILABLE_OR_INVALID"})
         return reports, errors
+
+    def _continue_legacy_cases(self, at):
+        # Existing SHADOW obligations may finish on a current, real OPEN
+        # observation without reviving full OPEN analytics or PAPER coupling.
+        from . import family_execution, tenure
+        from rc6_paper_selection_contract import ledger_source_identity
+        if (self.paper_selection_owner or not self.downstream_paper or self.market_provider != "IOL_REST"
+                or session_context(at)["phase"] != "OPEN"):
+            return
+        if not any(self.files.path(name).is_file() for name in (family_execution.JOURNAL, tenure.FILE)):
+            return
+        dataset = ledger_source_identity(self.database)
+        with self.files as files:
+            try:
+                family = family_execution.continue_open_cases(
+                    files, lambda: self._sources(only={"IOL_FAMILY_REFERENCE", "IOL_MCP"})[0],
+                    at, dataset=dataset)
+                if family["active"] or family["status"] != "NO_EXISTING_CASES":
+                    LOG.info("SHADOW_LEGACY_FAMILY_CONTINUATION %s provider_requests=0", family)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+                LOG.warning("SHADOW_LEGACY_FAMILY_CONTINUATION_UNAVAILABLE")
+            try:
+                path = files.path(tenure.FILE)
+                if path.is_file():
+                    stat = path.stat()
+                    token = (dataset, stamp(at).astimezone(TZ).date(), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    if token != self._legacy_tenure_no_due:
+                        result = tenure.continue_due(files, self.database, at, dataset)
+                        if result["due"]:
+                            LOG.info("SHADOW_LEGACY_TENURE_CONTINUATION %s provider_requests=0", result)
+                        else:
+                            self._legacy_tenure_no_due = token
+            except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+                LOG.warning("SHADOW_LEGACY_TENURE_CONTINUATION_UNAVAILABLE")
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
@@ -1381,6 +1418,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     idle_heartbeat = 0.0
     deep_checked = 0.0
     last_paper_publication = None
+    last_legacy_continuation = None
     # The existing deployment contract observes two plus ten native cuts
     # after an image restart. Only then may CLOSED enter steady idle. A
     # restart/configuration transition is material; this is bounded startup
@@ -1430,6 +1468,16 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                              downstream.get("status"),downstream.get("backlog"))
                     except (OSError, ValueError, KeyError, TypeError):
                         LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
+                    # The regular committed-input capture has priority. This
+                    # separately scheduled compatibility action also works
+                    # when no new PAPER publication exists.
+                    now = time.monotonic()
+                    if last_legacy_continuation is None or now-last_legacy_continuation >= POLL_SECONDS:
+                        last_legacy_continuation = now
+                        try:
+                            worker._continue_legacy_cases(clock_fn())
+                        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                            LOG.warning("SHADOW_LEGACY_CASE_CONTINUATION_UNAVAILABLE")
                 stop.wait(1)
                 continue
             if live_selection:
