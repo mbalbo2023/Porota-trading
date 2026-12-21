@@ -79,13 +79,10 @@ logger = logging.getLogger("greeks")
 # cayó a este valor en vez de usar la caución real.
 TASA_LIBRE_RIESGO_DEFAULT = float(os.getenv("GREEKS_RISK_FREE_DEFAULT", "0.29"))
 
-# Límites de la búsqueda de volatilidad implícita. Una IV del 500% anual no es
-# un error de cálculo en el mercado argentino: es perfectamente posible en una
-# opción muy corta y muy fuera del dinero. El techo está alto a propósito.
-IV_MINIMA = 0.01
-IV_MAXIMA = 6.0
+# Precisión numérica del inversor, no tolerancia de ejecución ni tick de mercado.
+# Se conserva el valor previo 1e-6, aplicado como máximo error *relativo* de
+# repricing: la unidad monetaria y el tamaño de la prima no cambian el criterio.
 TOLERANCIA = 1e-6
-MAX_ITERACIONES = 100
 
 # Lotes estándar de BYMA. IMPORTANTE: no son iguales para todo.
 #   · Opciones sobre acciones: 100 nominales (Circular 3562 de BYMA).
@@ -154,66 +151,81 @@ def precio_teorico(S: float, K: float, T: float, r: float, sigma: float,
 
 def volatilidad_implicita(prima: float, S: float, K: float, T: float, r: float,
                           es_call: bool = True) -> Optional[float]:
+    """Invert the European model; no arbitrary annualized IV floor or ceiling.
+
+    The theoretical bounds correspond to zero and infinite volatility. A finite
+    positive root can only exist strictly between them. Expand a bracket in
+    dimensionless total standard deviation (sigma * sqrt(T)), not a fixed annual
+    volatility range. Bisection stops when floating-point values are adjacent.
+    Accept only a finite, positive result that reprices at the documented
+    relative numerical precision; otherwise return None (not a market verdict).
     """
-    Despeja la volatilidad de la fórmula de Black-Scholes por bisección.
-
-    Se usa bisección y no Newton-Raphson a propósito: Newton es más rápido
-    pero puede divergir cuando vega es muy chica, que es exactamente lo que
-    pasa en opciones muy dentro o muy fuera del dinero — o sea, buena parte de
-    las series listadas en BYMA. La bisección es más lenta y siempre converge
-    dentro del intervalo. Con cien iteraciones sobre un rango de 1% a 600%, la
-    precisión sobra y el costo en tiempo es despreciable.
-
-    Devuelve None cuando no hay solución posible. Ese None es información: si
-    la prima de mercado está por debajo del valor intrínseco, no hay ninguna
-    volatilidad que explique ese precio, y significa que el dato es malo o que
-    hay un arbitraje. Inventar un número ahí sería lo peor que se puede hacer.
-    """
-    if prima <= 0 or S <= 0 or K <= 0 or T <= 0:
-        return None
-
-    # Cota inferior de no arbitraje. OJO: para una opción europea NO es
-    # max(S-K, 0) sino max(S - K·e^(-rT), 0), porque el strike se paga recién
-    # al vencimiento y hay que descontarlo.
-    #
-    # Esta distinción, que en un mercado con tasas del 4% es casi irrelevante,
-    # acá es enorme: con la caución al 29% anual, descontar un strike a dos
-    # meses cambia la cota en varios puntos porcentuales del subyacente. Y
-    # tiene una consecuencia práctica concreta: las opciones de BYMA son de
-    # ejercicio AMERICANO, así que su prima de mercado puede ubicarse
-    # legítimamente por debajo de la cota europea. Cuando eso pasa, no hay
-    # ninguna volatilidad que explique el precio con este modelo — y hay que
-    # decirlo, no devolver el piso del intervalo como si fuera una respuesta.
-    if es_call:
-        cota_inferior = max(S - K * math.exp(-r * T), 0.0)
-    else:
-        cota_inferior = max(K * math.exp(-r * T) - S, 0.0)
-
-    if prima < cota_inferior - TOLERANCIA:
-        logger.info("Prima %.4f por debajo de la cota europea %.4f (S=%.2f K=%.2f r=%.2f T=%.3f): "
-                    "sin solución con el modelo europeo.", prima, cota_inferior, S, K, r, T)
-        return None
-
-    bajo, alto = IV_MINIMA, IV_MAXIMA
-    precio_alto = precio_teorico(S, K, T, r, alto, es_call)
-    if precio_alto is not None and prima > precio_alto:
-        # Ni con 600% de volatilidad se explica esta prima.
-        return None
-
-    for _ in range(MAX_ITERACIONES):
-        medio = (bajo + alto) / 2.0
-        precio = precio_teorico(S, K, T, r, medio, es_call)
-        if precio is None:
+    try:
+        if not all(math.isfinite(value) for value in (prima, S, K, T, r)):
             return None
-        if abs(precio - prima) < TOLERANCIA:
-            return medio
-        if precio > prima:
-            alto = medio
-        else:
-            bajo = medio
+        if prima <= 0 or S <= 0 or K <= 0 or T <= 0:
+            return None
+        discounted_strike = K * math.exp(-r * T)
+        if not math.isfinite(discounted_strike) or discounted_strike <= 0:
+            return None
+        cota_inferior = (max(S - discounted_strike, 0.0) if es_call
+                        else max(discounted_strike - S, 0.0))
+        cota_superior = S if es_call else discounted_strike
+        # Equality at either bound does not identify a positive finite IV.
+        # American-market prices outside European bounds may be legitimate;
+        # this function must not invent a European IV to explain those prices.
+        if not cota_inferior < prima < cota_superior:
+            return None
 
-    resultado = (bajo + alto) / 2.0
-    return resultado if IV_MINIMA < resultado < IV_MAXIMA else None
+        root_T = math.sqrt(T)
+
+        def price_at(total_stddev):
+            sigma = total_stddev / root_T
+            if not math.isfinite(sigma) or sigma <= 0:
+                raise ValueError("IV_NOT_IDENTIFIABLE")
+            price = precio_teorico(S, K, T, r, sigma, es_call)
+            if price is None or not math.isfinite(price):
+                raise ValueError("IV_PRICE_NOT_FINITE")
+            return price
+
+        low, high = 0.0, 1.0
+        low_price, high_price = cota_inferior, price_at(high)
+        while high_price < prima:
+            low, low_price = high, high_price
+            high *= 2.0
+            if not math.isfinite(high):
+                return None
+            high_price = price_at(high)
+
+        while math.nextafter(low, high) < high:
+            middle = low + (high - low) / 2.0
+            if not low < middle < high:
+                break
+            middle_price = price_at(middle)
+            if middle_price == prima:
+                low = high = middle
+                low_price = high_price = middle_price
+                break
+            if middle_price < prima:
+                low, low_price = middle, middle_price
+            else:
+                high, high_price = middle, middle_price
+
+        candidates = [(bound, value) for bound, value in
+                      ((low, low_price), (high, high_price)) if bound > 0]
+        total_stddev, _ = min(candidates, key=lambda pair: abs(pair[1] - prima))
+        sigma = total_stddev / root_T
+        # Reprice the actual returned sigma. No fallback to the bracket's
+        # edge, no relative precision exemption for tiny premiums.
+        if not math.isfinite(sigma) or sigma <= 0:
+            return None
+        repriced = precio_teorico(S, K, T, r, sigma, es_call)
+        if (repriced is None or not math.isfinite(repriced)
+                or abs(repriced - prima) / prima > TOLERANCIA):
+            return None
+        return sigma
+    except (ArithmeticError, ValueError, TypeError):
+        return None
 
 
 def calcular(prima: float, precio_subyacente: float, strike: float,
@@ -265,8 +277,9 @@ def calcular(prima: float, precio_subyacente: float, strike: float,
                 f"griegas con este modelo. Pasa sobre todo en opciones bien dentro del dinero.")
             resultado.advertencias.append("Fuera del alcance del modelo europeo.")
         else:
-            resultado.motivo = ("No se pudo despejar la volatilidad implícita: ningún valor entre "
-                                "1% y 600% explica esta prima. El dato de mercado es inconsistente.")
+            resultado.motivo = ("No se pudo identificar una volatilidad europea positiva y finita "
+                                "que reproduzca la prima con la precisión numérica del modelo. "
+                                "No implica por sí sola una inconsistencia de mercado.")
         return resultado
 
     resultado.volatilidad_implicita = round(iv, 4)

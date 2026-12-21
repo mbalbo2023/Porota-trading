@@ -140,3 +140,93 @@ def test_inconsistent_or_unbounded_history_rejected_without_affecting_other_proj
     assert view["session_history"] is None and view["experiment_coverage"]["retained"] == 1
     assert "private" not in str(view)
     assert "no concilia" in render_experiments(page)
+
+
+def test_signal_cohorts_publish_gross_and_modeled_net_with_separate_denominators():
+    from rc6_trader_dashboard.datasets import _signal_lab_rows
+    from rc6_trader_dashboard.views_analytics import render
+    from rc6_trader_dashboard.navigation import BY_KEY
+
+    at = FREEZE.replace(hour=22)
+    inp = {"strategy_id": "SPOT_MOMENTUM_BASELINE", "identity": ["A", "ACCIONES", "A-24HS", "ARS", "BYMA"],
+           "decision_at": at.isoformat(), "features": {"regime": "test"}, "strategy_version": "v1",
+           "native_configuration_fingerprint": "fixture", "registry_sha256": "fixture"}
+
+    def record(gross, modeled_net, accepted):
+        label = {"status": "MEDIDO", "horizon_seconds": 300, "gross_forward_return": gross,
+                 "native_market_input_sha256": "same-book", "mfe_observed": gross, "mae_observed": gross}
+        if modeled_net is not None:
+            label["economic_sensitivity"] = {"status": "MODELED_PAPER_SENSITIVITY", "net_return": modeled_net}
+        return {"input": inp, "labels": [label], "variants": {
+            "native-baseline:v1": {"decision": {"status": "EVALUATED", "score": ".5", "accepted": accepted}}}}
+
+    records = [record(".02", ".01", True), record(".01", "-.01", True),
+               record("-.01", None, False), record(".03", None, False)]
+    records[0]["labels"][0]["economic_sensitivity"]["cost_basis"] = "FROZEN_VERSIONED_PAPER_COST_CONTRACT"
+    records[1]["labels"][0]["economic_sensitivity"]["cost_basis"] = "LEGACY_GENERIC_FAMILY_SENSITIVITY"
+    cohorts = lab._cohorts(records)
+    assert len(cohorts) == 1
+    row = cohorts[0]
+    assert (row["observations"], row["net_economic_observations"], row["net_candidate_labels"]) == (4, 2, 2)
+    assert row["distinct_native_market_inputs"] == 1
+    assert row["net_cost_status"] == {"MODELED_PAPER_SENSITIVITY": 2, "NO_VERIFICADO": 2}
+    assert row["hit_rate_gross"] == .75 and row["hit_rate_modeled_net"] == .5
+    assert row["net_cost_basis_counts"] == {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": 1, "LEGACY_GENERIC_FAMILY_SENSITIVITY": 1}
+
+    stored, page = dashboard({"as_of": at.isoformat(), "cohorts": cohorts, "experiments": records})
+    assert stored["cohorts"][0]["hit_rate_gross"] == .75
+    assert stored["cohorts"][0]["hit_rate_modeled_net"] == .5
+    page.filters = {}
+    measures = _signal_lab_rows(page).rows[0]
+    assert measures["sample_size"] == 4 and measures["net_economic_observations"] == 2
+    assert float(measures["hit_rate_gross_pct"]) == 75
+    assert float(measures["hit_rate_modeled_net_pct"]) == 50
+    assert float(measures["candidate_hit_rate_gross_pct"]) == 100
+    assert float(measures["candidate_hit_rate_modeled_net_pct"]) == 50
+    assert measures["cohort_identity"] == "A · ACCIONES · A-24HS · ARS · BYMA"
+    assert measures["state"] == "NO_VERIFICADO" and measures["entry_authority"] is False
+    html = render(page, BY_KEY["analitica"], "senales")
+    assert "75,00 %" in html and "50,00 %" in html
+    assert "No comparar con el win rate de cierres PAPER" in html
+    assert "Contrato PAPER congelado: 1 (candidatas: 1)" in html
+    assert "Sensibilidad genérica: 1 (candidatas: 1)" in html
+    from rc6_trader_dashboard.datasets import _signal_cohort_measurements
+    malformed = dict(row, net_candidate_cost_basis_counts={"LEGACY_GENERIC_FAMILY_SENSITIVITY": 2})
+    assert _signal_cohort_measurements(malformed)["net_cost_basis"] == "NO_VERIFICADO"
+    records[0]["labels"][0]["economic_sensitivity"]["cost_basis"] = []
+    assert lab._cohorts(records)[0]["net_cost_basis_counts"]["LEGACY_BASIS_NO_VERIFICADO"] == 1
+
+
+@pytest.mark.parametrize("row", [
+    {"observations": 0, "hit_rate_gross": 1},
+    {"observations": False, "hit_rate_gross": 1},
+    {"observations": 2, "hit_rate_gross": None},
+    {"observations": 2, "hit_rate_gross": 101},
+    {"observations": 2, "hit_rate_gross": "NaN"},
+    {"observations": 2, "hit_rate_gross": True},
+])
+def test_invalid_or_empty_signal_rates_are_not_displayed_as_numeric(row):
+    from rc6_trader_dashboard.datasets import _signal_cohort_measurements
+
+    result = _signal_cohort_measurements(row)
+    assert result["hit_rate_gross_pct"] is None
+    assert result["hit_rate_gross_pct_reason"]
+
+
+def test_zero_rate_is_not_missing_and_inconsistent_net_denominator_is_not_used():
+    from rc6_trader_dashboard.datasets import _signal_cohort_measurements
+
+    row = {"observations": 2, "hit_rate_gross": 0, "candidate_labels": 1,
+           "net_economic_observations": 3, "hit_rate_modeled_net": 1,
+           "net_candidate_labels": 1, "candidate_hit_rate_modeled_net": 1}
+    result = _signal_cohort_measurements(row)
+    assert result["hit_rate_gross_pct"] == "0"
+    assert result["net_economic_observations"] is None
+    assert result["hit_rate_modeled_net_pct"] is None
+    assert result["candidate_hit_rate_modeled_net_pct"] is None
+    # Existing immutable receipts do not publish this candidate denominator.
+    row.update(net_economic_observations=1, hit_rate_modeled_net=0)
+    del row["net_candidate_labels"]
+    result = _signal_cohort_measurements(row)
+    assert result["hit_rate_modeled_net_pct"] == "0"
+    assert result["candidate_hit_rate_modeled_net_pct"] is None

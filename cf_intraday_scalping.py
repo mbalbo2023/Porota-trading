@@ -1091,6 +1091,17 @@ def _defer_iol_confirmation(window, reason, *, seen=0):
     return "IOL_SCALPING_REST_CONFIRMATION_PENDING"
 
 
+def _native_etf_reference_eligible(record, at):
+    """Requalify only the existing exact local model, not arbitrary ETF metadata."""
+    from bu_instrument_catalog import _iol_local_etf_reference, quote_terms
+    from rc6_etf_native_paper_model import exact_variant
+    key = _identity(record)
+    if key[1] != "ETFS" or not exact_variant(key) or record != _iol_local_etf_reference(key):
+        return False
+    terms = quote_terms(record, now=at, iol_live_settlement=True)
+    return not terms["opening_block_reason"] and terms["contract"].key == key
+
+
 def evaluate_candidate(store, record, *, at, iol_windows=None):
     identity = _identity(record)
     reason = ""
@@ -1136,7 +1147,8 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
         reason = operator_hold
     elif not _market_open(at):
         reason = "OUTSIDE_SCALPING_PAPER_SESSION"
-    elif record.get("capability") not in SCALPING_PAPER_CAPABILITIES:
+    elif (record.get("capability") not in SCALPING_PAPER_CAPABILITIES
+          and not (iol and _native_etf_reference_eligible(record, at))):
         reason = record.get("capability") or "CONTRACT_NOT_SIMULATABLE"
     elif freshness_reason:
         reason = freshness_reason
@@ -1669,6 +1681,24 @@ def _wait_iol_confirmations(store, stop, watched, deadline):
     return ()
 
 
+def _iol_cycle_catalog_summary(reason, variants, dispatched_count, evaluated_count):
+    """Do not mislabel a real catalogue veto as a missing volume interval.
+
+    Keep the existing progress summary in cycles that evaluated a candidate.
+    In unevaluated cycles with a catalogue veto, report that cause only if it
+    is consistent across all dispatched keys; deferred keys were not assessed.
+    The per-variant receipts remain the authority for distinct first vetoes.
+    """
+    if evaluated_count:
+        return reason
+    causes = {row["result"] for row in variants[:dispatched_count]}
+    if "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE" not in causes:
+        return reason
+    if len(causes) == 1:
+        return "IOL_CATALOG_IDENTITY_NOT_ELIGIBLE"
+    return "IOL_SCALPING_MULTIPLE_PRE_SIGNAL_VETOES"
+
+
 def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from bu_instrument_catalog import iol_spot_catalog
     from iol_rest_readonly_rc6 import IOLRestError
@@ -1810,8 +1840,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                     phase = "CATALOG_LOOKUP"
                     # One confirmation needs one exact contract. Multiple ready
                     # windows share a single coherent catalog projection.
-                    eligible = (iol_spot_catalog(store, now=at, identity=ready[0])
-                                if len(ready) == 1 else iol_spot_catalog(store, now=at))
+                    eligible = iol_spot_catalog(store, now=at,
+                        identity=ready[0] if len(ready) == 1 else None,
+                        include_local_etf_reference=True)
                     for key in ready:
                         if key not in eligible:
                             continue
@@ -1881,6 +1912,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         per_identity[-1].update(cycle_intervals(window, at))
                         if "confirmation_pending" in window:
                             per_identity[-1]["confirmation_pending"] = window["confirmation_pending"]
+                reason = _iol_cycle_catalog_summary(reason, per_identity, dispatched_count, len(evaluated))
                 cycle = {"source": iol_intraday.SOURCE, "reason": reason,
                          "priority_source": priority_source,
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),

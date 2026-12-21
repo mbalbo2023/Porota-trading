@@ -31,6 +31,9 @@ NO_SIGNAL_BUDGET = dict.fromkeys(
 )
 HOLD_REASONS = {
     **NO_SIGNAL_BUDGET,
+    "EMERGENCY_POSITION_CAP": "La cartera PAPER alcanzó el límite técnico global de posiciones (Spot, Futuros y FCI).",
+    "EMERGENCY_POSITION_CAP_CONFIG_INVALID": "La configuración del límite técnico global de posiciones no es válida.",
+    "FCI_POSITION_LEDGER_UNVERIFIED": "El ledger FCI no acredita un evento de apertura para cada compromiso; no se puede considerar libre ese cupo.",
     "EXIT_READER_UNAVAILABLE": "El lector de salidas no estaba disponible para admitir nuevas posiciones",
     "EXIT_READER_STALE": "Venció el latido del lector de salidas",
     "EXIT_READER_FUTURE": "El latido del lector de salidas es posterior al control de admisión",
@@ -344,12 +347,30 @@ def financial_terms(row, features, learning, receipt):
     row["entry_authority"] = "Admisión PAPER registrada junto al fill" if good else None
     row["entry_authority_reason"] = "No se encontró el recibo atómico de admisión de esta posición con hash, identidad y hora coincidentes."
     row["admission_at"] = pit.get("admission_at") if good else None
-    if good:
-        economics = object_terms(pit.get("inputs_used")).get("economics") or {}
-        row["expected_economics"] = {k: economics[k] for k in (
-            "passed","reason_code","net_reward_risk","net_reward_per_unit","net_loss_per_unit",
-            "entry_cost","stop_exit_cost","target_exit_cost") if economics.get(k) is not None} or None
     row["expected_economics_reason"] = "No existe un pronóstico económico vinculado a este fill."
+    if good:
+        economics = object_terms(object_terms(pit.get("inputs_used")).get("economics"))
+        if economics.get("paper_model") == FI_MODEL:
+            # The atomic receipt's passed flag authorizes the liquidity
+            # experiment only. Do not make a negative observed liquidation
+            # ratio look like the expected directional reward/risk.
+            observed = _fi_liquidity_amounts(row, economics)
+            row["expected_economics"] = None
+            if observed:
+                row.update(entry_economic_scope="FI_LIQUIDITY_EXPERIMENT_ONLY",
+                    entry_economic_scope_reason="Permiso para probar liquidez en PAPER, sin pronóstico de ganancia.",
+                    observed_liquidation_net=observed["observed_liquidation_net"])
+                row["expected_economics_reason"] = row["entry_economic_scope_reason"]
+            else:
+                row.update(entry_economic_scope="ECONOMICS_UNAVAILABLE",
+                    entry_economic_scope_reason="El recibo atómico no acredita los importes de la prueba de liquidez.")
+        else:
+            row["expected_economics"] = {k: economics[k] for k in (
+                "passed","reason_code","net_reward_risk","net_reward_per_unit","net_loss_per_unit",
+                "entry_cost","stop_exit_cost","target_exit_cost") if economics.get(k) is not None} or None
+    elif object_terms(features.get("economics")).get("paper_model") == FI_MODEL:
+        row.update(entry_economic_scope="NO_VERIFICADO",
+            entry_economic_scope_reason="Sin recibo atómico conciliado, no se acredita el permiso económico de liquidez.")
     unit = features.get("quantity_unit")
     contract = object_terms(features.get("financial_contract"))
     spec = {**contract, "asset_class": contract.get("family")}

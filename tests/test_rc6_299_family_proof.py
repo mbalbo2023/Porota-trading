@@ -65,11 +65,12 @@ class LocalEtfLotTest(unittest.TestCase):
         with self.assertRaisesRegex(IOLRestError, "IOL_LOCAL_ETF_UNIT_UNVERIFIED"):
             self.read()
         self.asset.pop("units_per_lot")
-        for key in ("minimum_investment", "minimum_quantity"):
-            self.asset["trading_info"][key] = 10
-            with self.assertRaisesRegex(IOLRestError, "IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED"):
-                self.read()
-            self.asset["trading_info"][key] = 0 if key == "minimum_investment" else 1
+        self.asset["trading_info"]["minimum_investment"] = 10
+        self.assertEqual(self.read().iol_trade_evidence["local_etf_amount_minimum"]["amount"], "10")
+        self.asset["trading_info"]["minimum_quantity"] = 10
+        with self.assertRaisesRegex(IOLRestError, "IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED"):
+            self.read()
+        self.asset["trading_info"]["minimum_quantity"] = 1
         self.asset["asset_type"] = "INDICE"
         with self.assertRaisesRegex(IOLRestError, "IOL_ASSET_FAMILY_UNVERIFIED"):
             self.read()

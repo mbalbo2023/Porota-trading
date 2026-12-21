@@ -117,6 +117,7 @@ def test_native_merv_scanner_entry_partial_restart_exit_without_test_fee_overrid
         http.now = AT
         http.responses["MERV"] = {"symbol": "MERV", "market": "BCBA", "currency": "ARS",
                                   "asset_type": "FONDOS COTIZ.", "units_per_lot": 1,
+                                  "trading_info": {"minimum_investment": 1},
                                   "description": "ETF gForce MSCI MERVAL FCIA"}
         register(client, "scanner")
         register(client, "exit_reader")
@@ -156,6 +157,10 @@ def test_native_merv_scanner_entry_partial_restart_exit_without_test_fee_overrid
         frozen = features["economics"]["cost_contract"]
         assert frozen["paper_model"] == model.manifest()
         assert features["economics"]["passed"] is True
+        constraint = features["native_etf_minimum_locked"]
+        assert constraint == features["native_etf_minimum_preview"]
+        assert constraint["minimum_investment"] == "1" and constraint["passed"] is True
+        assert constraint["identity"] == list(key) and constraint["currency"] == "ARS"
         policy = costs.VersionedPaperCostContract.from_diagnostic(frozen)
         quantity = Decimal(position["quantity"])
         buy_notional = Decimal(position["entry_price"]) * quantity
@@ -384,8 +389,72 @@ def test_model_cannot_discard_known_native_quantity_constraints(family, trading)
     key = ("MERV", family, "BYMA", "ARS", "A-24HS")
     asset = {"symbol": "MERV", "market": "BCBA", "currency": "ARS", "type": family,
              "units_per_lot": 1, "provider_trading_info": trading}
-    with pytest.raises(IOLRestError, match="IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED"):
+    if family == "ETFS" and "minimum_investment" in trading:
         validate_asset_identity(asset, key)
+        assert asset["provider_trading_info"]["minimum_investment"] == 1000
+    else:
+        with pytest.raises(IOLRestError, match="IOL_LOCAL_ETF_QUANTITY_TERMS_NOT_MODELED"):
+            validate_asset_identity(asset, key)
     validate_asset_identity({**asset, "provider_trading_info": {"lot_size": 1, "minimum_quantity": 1}}, key)
     # Integer units are also compatible with a native sub-unit lot/minimum.
     validate_asset_identity({**asset, "provider_trading_info": {"lot_size": ".1", "minimum_quantity": ".1"}}, key)
+
+
+@pytest.mark.parametrize("term", ["INMEDIATA", "A-24HS"])
+def test_native_merv_amount_is_a_monetary_floor_not_lot_or_forced_size(
+        tmp_path, tmp_path_factory, monkeypatch, term):
+    from rc6_etf_minimum_investment import admission_amount, minimum_for_quote, BELOW
+    from rc6_ppi_shared_feed import _sha
+    key = ("MERV", "ETFS", "BYMA", "ARS", term)
+    store = PaperStore(str(tmp_path / "paper.db"))
+    observer._support_schema(store)
+    store.state(mode="PRODUCTION_PAPER", real_orders_sent=0)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
+    monkeypatch.setattr(Clock, "value", AT)
+    monkeypatch.setattr(admission, "datetime", Clock)
+    preopen_fixture(tmp_path, monkeypatch)
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, key) as (server, client, http, advance):
+        http.now = AT
+        http.responses["MERV"] = {"symbol": "MERV", "market": "BCBA", "currency": "ARS",
+                                  "asset_type": "FONDOS COTIZ.", "units_per_lot": 1,
+                                  "trading_info": {"minimum_investment": 1000000}}
+        register(client, "scanner")
+        monkeypatch.setattr(observer, "now_iso", lambda: http.now.isoformat())
+        server.trade_stream = SimpleNamespace(want=lambda key: None,
+            observation=lambda key: ({"trade_at": (http.now-timedelta(seconds=3)).isoformat(),
+                "received_at": (http.now-timedelta(seconds=2)).isoformat(),
+                "price": str(http.price), "shares": "100"}, ""), state="SUBSCRIBED")
+        scanner = IOLGatewayMarketReader(client, consumer="scanner", clock=lambda: http.now)
+        broker = PaperBroker(store, clock_fn=lambda: http.now.isoformat(), ai_mode="OFF",
+                             economics_mode="BINDING", target_gain_pct=".05",
+                             session_policy=PaperSessionPolicy(), admission_guard=admission.paper_admission_guard)
+        quote = observer._read_scanner_quote(scanner, store, *key[:2], key[-1], identity=key,
+                                             priority="HOT", persist_iol=True)
+        # The data remain readable at both terms; only the amount of this BUY
+        # is blocked, and existing cash, risk, lot and depth do not resize up.
+        amount, fact = minimum_for_quote(quote, AT)
+        assert amount == Decimal("1000000") and fact["currency"] == "ARS"
+        assert admission_amount(quote, AT, amount)["passed"]
+        assert not admission_amount(quote, AT, amount - Decimal(".01"))["passed"]
+        result = broker._open(quote, Decimal(".8"), {})
+        assert result == (False, BELOW, None)
+        assert not store.open_positions()
+
+        evidence = dict(quote.iol_trade_evidence)
+        changed = dict(fact, amount="1")
+        corrupted = replace(quote, iol_trade_evidence=dict(evidence, local_etf_amount_minimum=changed))
+        with pytest.raises(ValueError, match="EVIDENCE_INVALID"):
+            minimum_for_quote(corrupted, AT)
+        for field, value in (("identity", list((*key[:4], "OTHER"))), ("currency", "USD"),
+                             ("depth_sha256", "a" * 64), ("asset_at", (AT+timedelta(seconds=1)).isoformat())):
+            altered = {**fact, field: value}
+            altered["projection_sha256"] = _sha({k:v for k,v in altered.items() if k != "projection_sha256"})
+            corrupted = replace(quote, iol_trade_evidence=dict(evidence, local_etf_amount_minimum=altered))
+            with pytest.raises(ValueError, match="EVIDENCE_INVALID"):
+                minimum_for_quote(corrupted, AT)
+        with pytest.raises(ValueError, match="EVIDENCE_STALE"):
+            minimum_for_quote(quote, AT + timedelta(seconds=121))
+        with store.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
+            assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0

@@ -11,7 +11,7 @@ from rc6_scheduler_snapshot import freshness_budget, instant, scheduled_export_p
 
 from .components import PAGE_REASONS, clock_text
 from .paper_evidence import NO_SIGNAL_BUDGET
-from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics
+from .projection import Page, UNKNOWN, age, freshness, json_object, contract_labels, utc_clock, validated_metrics, decimal_amount
 
 
 SELECTION_REASONS = {
@@ -39,12 +39,13 @@ SELECTION_REASONS = {
 }
 
 
-def family_catalog_counts(p):
+def family_catalog_counts(p, *, reference_only=False):
     """Return zero only for successfully read tables, preserving both inventory clocks."""
     from bs_instrument_contracts import FAMILIES, family_name
-    from .catalog_controls import family_controls
+    from rc6_family_readiness import EXPLORATORY_FAMILIES, family_role
+    from .catalog_controls import family_controls, reference_family
 
-    counts = {f: {} for f in sorted(FAMILIES)}
+    counts = {f: {} for f in sorted(EXPLORATORY_FAMILIES if reference_only else FAMILIES)}
     for table, required, sql, fields in (
         ("financial_instrument_catalog", {"instrument_type", "last_seen_at"},
          """SELECT instrument_type family, COUNT(*) catalog_variants,
@@ -70,9 +71,18 @@ def family_catalog_counts(p):
         for group in counts.values():
             group.update(dict.fromkeys(fields, 0))
         for row in rows:
-            try:
-                family = family_name("FCI" if row["family"] == "FCI_LOCAL" else row["family"])
-            except ValueError:
+            reference = reference_family(row["family"])
+            if reference_only:
+                family = reference
+            elif reference:
+                continue
+            else:
+                _, parent = family_role(row["family"])
+                try:
+                    family = parent or family_name(row["family"])
+                except ValueError:
+                    continue
+            if family not in counts:
                 continue
             group = counts[family]
             if table == "financial_instrument_catalog":
@@ -85,10 +95,13 @@ def family_catalog_counts(p):
                 if stamp and (not group.get(key) or stamp > group[key]):
                     group[key] = stamp
     if any(counts.values()):
-        family_controls(p, counts)
+        if not reference_only:
+            family_controls(p, counts)
         for group in counts.values():
             group.setdefault("identity_controls", "El registro de origen conserva la última evaluación de sus variantes.")
             labels = group.get("inventory_labels", {})
+            if reference_only:
+                group["reference_inventory_labels"] = sorted(labels)
             group["inventory_labels"] = (" · ".join(f"{name} {n}" for name, n in sorted(labels.items()))
                                          or "Sin filas de esta familia en el inventario de origen.")
             group.setdefault("catalog_check", "Registro original · " + clock_text(
@@ -374,6 +387,72 @@ def _lab_cut(p):
     return cut, phase, live, previous_empty_format
 
 
+def _signal_cohort_measurements(row):
+    """Publish observed gross/modelled net fractions with their actual denominators.
+
+    These are not realized PAPER returns or an independent OOS sample. In an
+    old or malformed receipt a missing denominator never becomes zero, and a
+    fractional rate is converted to percentage points exactly once.
+    """
+    def count(key, limit=None):
+        value = row.get(key)
+        return value if type(value) is int and value >= 0 and (limit is None or value <= limit) else None
+
+    observations = count("observations")
+    def bounded_count(key):
+        return count(key, observations) if observations is not None else None
+
+    candidates = bounded_count("candidate_labels")
+    net = bounded_count("net_economic_observations")
+    net_candidates = (count("net_candidate_labels", min(candidates, net))
+                      if candidates is not None and net is not None else None)
+    distinct = bounded_count("distinct_native_market_inputs")
+    censored = bounded_count("path_censored_observations")
+    result = {"sample_size": observations, "observations": observations, "candidate_labels": candidates,
+              "net_economic_observations": net, "net_candidate_labels": net_candidates,
+              "distinct_native_market_inputs": distinct, "path_censored_observations": censored}
+    # Do not silently present mixed cost models as one versioned contract.
+    # Labels are fixed and counts must reconcile to the published net sample.
+    bases = {"FROZEN_VERSIONED_PAPER_COST_CONTRACT": "Contrato PAPER congelado",
+        "LEGACY_GENERIC_FAMILY_SENSITIVITY": "Sensibilidad genérica",
+        "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY": "Multiplicador/tarifa nativa congelada",
+        "LEGACY_BASIS_NO_VERIFICADO": "Base histórica no verificada"}
+    def cost_basis(key, denominator):
+        value = row.get(key)
+        if (denominator is None or not isinstance(value, dict) or not set(value) <= set(bases)
+                or any(type(n) is not int or n <= 0 for n in value.values())
+                or sum(value.values()) != denominator):
+            return None
+        return value
+    net_bases = cost_basis("net_cost_basis_counts", net)
+    candidate_bases = cost_basis("net_candidate_cost_basis_counts", net_candidates)
+    if (net_bases is None or candidate_bases is None
+            or any(n > net_bases.get(k, 0) for k, n in candidate_bases.items())):
+        result["net_cost_basis"] = "NO_VERIFICADO"
+    elif not net_bases:
+        result["net_cost_basis"] = "Sin neto medido"
+    else:
+        result["net_cost_basis"] = "; ".join(f"{bases[k]}: {n} (candidatas: {candidate_bases.get(k, 0)})"
+            for k, n in sorted(net_bases.items()))
+    identity = row.get("identity")
+    if (isinstance(identity, (list, tuple)) and len(identity) == 5
+            and all(isinstance(part, str) and part.strip() and part not in ("UNKNOWN", "NO_VERIFICADO") for part in identity)
+            and identity[1] == row.get("family") and identity[3] == row.get("currency")):
+        result["cohort_identity"] = " · ".join(identity)
+
+    for rate, denominator in (("hit_rate_gross", observations),
+                              ("candidate_hit_rate_gross", candidates),
+                              ("hit_rate_modeled_net", net),
+                              ("candidate_hit_rate_modeled_net", net_candidates)):
+        key = rate + "_pct"
+        value = decimal_amount(row.get(rate))
+        result[key] = str(value * 100) if denominator and value is not None and 0 <= value <= 1 else None
+        if result[key] is None:
+            result[key + "_reason"] = ("Sin observaciones medidas en este denominador." if denominator == 0 else
+                                        "Falta una tasa fraccional válida o su denominador en la publicación SHADOW.")
+    return result
+
+
 def _signal_lab_rows(p):
     """Read a measured SHADOW sample without treating an archive as live selection."""
     now = getattr(p, "now", None)
@@ -443,14 +522,13 @@ def _signal_lab_rows(p):
             "strategy": row.get("strategy_id"), "cohort": row.get("variant"), "regime": row.get("regime"),
             "horizon_seconds": row.get("horizon_seconds"), "entry_hour_art": row.get("entry_hour_art"),
             "registry_version": row.get("registry_sha256"), "native_strategy_version": row.get("native_strategy_version"),
-            "state": UNKNOWN, "sample_size": row.get("observations"), "as_of": entry["as_of"], "score": None,
-            "observations": row.get("observations"), "cohort_total": count,
+            "state": UNKNOWN, "as_of": entry["as_of"], "score": None,
+            "cohort_total": count, **_signal_cohort_measurements(row),
             "cohorts_truncated": entry.get("cohorts_truncated"),
             "entry_authority": False, "promotion": "Deshabilitada",
             "generation_id": cut.get("pointer", {}).get("generation_id"), "cut_state": expected, "source": source,
             "reason": "Cohorte SHADOW observada. Falta una muestra independiente para acreditar OOS.",
             "state_reason": "Falta validación fuera de muestra.",
-            "score_bucket_reason": "La publicación conserva la variante de la cohorte y su denominador.",
             "depth_reason": "La cohorte no publica una medición acreditada de profundidad por instrumento.",
         }
         if all(not filters.get(key) or str(measures[key]).upper() == filters[key].upper()

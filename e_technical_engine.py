@@ -116,6 +116,10 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100 - (100 / (1 + rs))
+    # A positive smoothed gain and exactly zero loss means RSI tends to 100,
+    # not that the value is absent. Preserve the existing neutral convention
+    # for flat histories (0/0), the initial point and missing observations.
+    rsi = rsi.mask(avg_loss.eq(0) & avg_gain.gt(0) & delta.notna(), 100.0)
     return rsi.fillna(50)
 
 

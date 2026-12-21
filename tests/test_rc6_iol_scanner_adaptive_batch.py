@@ -228,3 +228,25 @@ def test_gateway_hints_respect_sector_ambiguity_expiry_and_leave_exit_untouched(
     monkeypatch.setattr(policy, "_explicit_sector_map", lambda *a, **kw: (_ for _ in ()).throw(ValueError()))
     assert _iol_gateway_scopes(store, now=now, hints=hints)[0] == scan
     assert not hints.candidates
+
+
+def test_gateway_family_turns_survive_missing_optional_sector_hints(tmp_path, tmp_path_factory):
+    """A bounded scanner roster may not hide a family when advisory hints are empty."""
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as (server, client, transport, _):
+        keys = [("AAA", *GGAL[1:]), ("BBB", *GGAL[1:]),
+                ("ZZZ", "CEDEARS", *GGAL[2:])]
+        rows = [(iol_trade_stream_key(key), {
+            "transport_key": list(iol_trade_stream_key(key)),
+            "trade_at": AT.isoformat(), "received_at": AT.isoformat()}) for key in keys]
+        server.trade_stream = SimpleNamespace(state="SUBSCRIBED", sync_catalog=lambda _: None,
+                                              retire=lambda _: None, recent_trades=lambda: tuple(rows))
+        server.refresh_scope({"scanner": keys, "exit_reader": ()})
+        register(client, "scanner")
+        assert not server._live_candidates
+        before = len(transport.calls)
+        response = client.recent_trades(limit=2)
+        assert [tuple(row["identity"]) for row in response] == [keys[0], keys[2]]
+        server.refresh_scope(server.allowed, opened=(keys[1],))
+        response = client.recent_trades(limit=3)
+        assert [tuple(row["identity"]) for row in response] == [keys[1], keys[0], keys[2]]
+        assert len(transport.calls) == before

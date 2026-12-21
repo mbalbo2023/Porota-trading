@@ -83,7 +83,7 @@ def resolved_configuration(broker):
     Only the hash leaves this function. Callback internals are explicitly opaque;
     this fingerprint certifies the spot engine configuration, not AI internals.
     """
-    names = ("initial_balances", "risk_pct", "max_positions", "fee_rate", "slippage",
+    names = ("initial_balances", "risk_pct", "emergency_reference_risk_pct", "max_positions", "fee_rate", "slippage",
              "participation", "max_position_pct", "max_total_exposure_pct", "require_ai",
              "require_supervisor", "quote_max_age_seconds", "trade_max_age_seconds",
              "signal_min_samples", "signal_window_minutes", "score_threshold", "ai_mode",

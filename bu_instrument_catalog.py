@@ -1162,7 +1162,7 @@ def _eod_row_digest(row, key, etf_hint, decimal_context):
 
 
 def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_keys_only=False,
-                     scanner_plan=False):
+                     scanner_plan=False, include_local_etf_reference=False):
     """Select exact stored keys for requalification against IOL market data."""
     from contextlib import closing
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
@@ -1336,6 +1336,7 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
     if include_contracts:
         for key, record in reviewed.items():
             result.setdefault(key, record)
+    if include_contracts or include_local_etf_reference:
         for key in references:
             # The listing still reserves its transport against an unattested
             # stock alias even when the ETF itself has a pending veto.

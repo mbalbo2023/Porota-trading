@@ -197,10 +197,20 @@ class FamilyUiContractTests(unittest.TestCase):
             self.assertEqual(views_analytics.render(None, None, "senales"), "rendered")
         columns = render.call_args.args[5]
         details = render.call_args.args[6]
-        self.assertIn("score_bucket", [f.key for f in columns])
-        self.assertNotIn("score", [f.key for f in columns])
-        self.assertNotIn("symbol", [f.key for f in details])
+        column_keys = [f.key for f in columns]
+        detail_keys = [f.key for f in details]
+        # The immutable lab publishes variant identity and measured rates, not
+        # a score bucket. An obsolete empty column does not prove OOS validity.
+        self.assertIn("cohort", column_keys)
+        self.assertIn("sample_size", column_keys)
+        self.assertIn("hit_rate_gross_pct", column_keys)
+        self.assertIn("net_economic_observations", column_keys)
+        self.assertIn("hit_rate_modeled_net_pct", column_keys)
+        self.assertIn("net_cost_basis", column_keys)
+        for field in ("score", "score_bucket", "symbol"):
+            self.assertNotIn(field, column_keys + detail_keys)
         self.assertIn("AUC", render.call_args.kwargs["note"])
+        self.assertIn("No comparar con el win rate de cierres PAPER", render.call_args.kwargs["note"])
 
 
 if __name__ == "__main__":

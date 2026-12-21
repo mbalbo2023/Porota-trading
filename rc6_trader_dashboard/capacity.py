@@ -55,6 +55,16 @@ def _count(values, key):
     return value if type(value) is int and value >= 0 else None
 
 
+def _reading_counts(scan, family):
+    """Validate comparable counters; pinned exits need not be in the eligible universe."""
+    values = {key: _count(scan.get(key), family) for key in ("eligible", "selected", "reads_started", "fresh_pairs")}
+    selected, started, fresh = (values[key] for key in ("selected", "reads_started", "fresh_pairs"))
+    ordered = [value for value in (selected, started, fresh) if value is not None]
+    if ordered != sorted(ordered, reverse=True):
+        return None
+    return values
+
+
 def _turns(scan, family, measures):
     counts = scan.get("scanner_turns")
     turns = counts.get(family, {}) if isinstance(counts, dict) else None
@@ -75,8 +85,16 @@ def _turns(scan, family, measures):
         status += (f" Señal SHADOW bajo veto de salida · favorables {buys}, en espera {holds}, "
                    f"sin verificar {unknown}. De las favorables, {sector} con límite sectorial. "
                    "Sin permiso de compra ni turnos adicionales.")
+    decisions, observed_buys, native, fills = (_count(turns, name) for name in
+        ("DECISIONS", "OBSERVED_BUY", "NATIVE_BUY", "BUY_SIMULATED"))
+    if (None not in (decisions, observed_buys, native, fills)
+            and 0 <= fills <= native <= decisions <= selected and observed_buys <= selected):
+        status += (f" Decisiones registradas {decisions} · señales BUY observadas {observed_buys}"
+                   f" · decisiones nativas BUY {native} · compras PAPER simuladas {fills}."
+                   " Son etapas distintas del mismo corte, no nuevas posiciones garantizadas.")
+    else:
+        status += " Los contadores de decisión y compra no concilian con la selección."
     repeated = _count(turns, "EXIT_SHADOW_REOBSERVED")
-    native = _count(turns, "NATIVE_BUY")
     if repeated and native and repeated <= native <= entries:
         status += (f" Señales observadas otra vez tras el veto de salida en un nuevo turno con par fresco"
                    f" · {repeated}. El vínculo SHADOW no confirma una compra.")
@@ -174,19 +192,25 @@ def capacity_by_family(p):
             row.update(resource="Circuito propio", measurement=status, turns=FAMILY_MOTORS[family],
                        origin=source + (" · " + clock_text(at) if at else " · Sin recibo verificable"))
         elif family in EQUITY_FAMILIES | SPECIALIZED_SCANNER_FAMILIES:
-            values = {key: _count(scan.get(key), family) for key in ("eligible", "selected", "reads_started", "fresh_pairs")}
+            values = _reading_counts(scan, family)
             labels = {"eligible": "Universo", "selected": "Selección", "reads_started": "Lecturas iniciadas",
                       "fresh_pairs": "Pares frescos"}
-            measured = [f"{labels[key]} {n}" for key, n in values.items() if n is not None]
+            measured = [f"{labels[key]} {n}" for key, n in values.items() if n is not None] if values is not None else []
             origin = "universe_cycle_metrics · paper_family_scan"
-            row.update(resource="Escáner IOL compartido", measurement=" · ".join(measured) or "Sin medición vigente",
+            measurement = ("Los contadores de selección, lecturas y pares del corte no concilian."
+                           if values is None else " · ".join(measured) or "Sin medición vigente")
+            row.update(resource="Escáner IOL compartido", measurement=measurement,
                        origin=origin + (" · " + clock_text(cycle["finished_at"]) if scan else " · " + note))
-            row["turns"], row["admission"] = _turns(scan, family, values)
-            if family in causes:
-                reasons = []
-                for codes, count in causes[family].most_common(3):
-                    reasons.append(f"{count} × " + " · ".join(REASONS.get(c, c) for c in codes if c))
-                row["causes"] = " / ".join(reasons)
+            if values is None:
+                row["turns"] = "Sin desglose de turnos conciliado con la selección."
+                row["admission"] = "Falta evidencia de evaluación de entrada."
+            else:
+                row["turns"], row["admission"] = _turns(scan, family, values)
+                if family in causes:
+                    reasons = []
+                    for codes, count in causes[family].most_common():
+                        reasons.append(f"{count} × " + " · ".join(REASONS.get(c, c) for c in codes if c))
+                    row["causes"] = " / ".join(reasons)
             if family in EQUITY_FAMILIES:
                 row["scalping"] = scalp_source
                 row["scalping_count"] = (f"evaluadas {scalp_counts[family]}" if family in scalp_counts
@@ -206,7 +230,7 @@ def capacity_by_family(p):
 def _details(row):
     extra = fields("turns|Turnos o circuito;origin|Fuente y hora;admission|Admisión PAPER")
     if "causes" in row:
-        extra += fields("causes|Principales motivos del corte (hasta tres)")
+        extra += fields("causes|Motivos publicados del corte (sin truncar, no imputan motivos a claves sin turno)")
     if "scalping" in row:
         extra += fields("scalping|Scalping PAPER · lote propio del worker")
     family = e(row["family"])
@@ -261,10 +285,48 @@ def _three_cycles(p):
             deferred = sample.get("deferred_before_rest", 0)
             partial = f"lote parcial · {deferred} postergadas antes de REST · " if deferred else ""
             parts.append("<p>" + e(f"{clock_text(sample['finished_at'])} · {partial}consumo {sample['started']}/{limit} · "
+                                     f"sin consumir en ese lote {limit - sample['started']} · "
                                     + funding + " / ".join(detail)) + "</p>")
     return ("<section><h3>Últimos tres ciclos · consumo por motor y familia</h3>"
             "<p>El denominador es el límite del lote de lectura. Cada motor tiene su propio reloj. "
-            "Una evaluación puede terminar en espera.</p>" + "".join(parts) + "</section>")
+            "El saldo de ese lote no es cupo REST disponible ahora. Una evaluación puede terminar en espera.</p>" + "".join(parts) + "</section>")
+
+
+def _last_position_capacity(p):
+    """Show a bounded, release-bound admission receipt, never a live capacity proxy."""
+    fields_required = {"id", "detail_json"}
+    if not fields_required <= p.store.columns("trade_gate_evaluations"):
+        return "Sin recibos de cupo de posiciones en el registro de admisión."
+    # A gate's evaluated_at is the quote clock, not the broker's capacity clock.
+    # Read only the newest 24 recorded gates and their bounded detail.
+    rows = p.store.query("""SELECT CASE WHEN length(CAST(detail_json AS BLOB)) <= 32768
+                            THEN detail_json END AS detail_json FROM trade_gate_evaluations
+                            ORDER BY id DESC LIMIT 24""")
+    sha, tree = (os.getenv(name, "") for name in ("POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA"))
+    for row in rows:
+        detail = json_object(row.get("detail_json"))
+        kind = next((name for name in ("emergency_position_locked", "emergency_position_preview")
+                     if name in detail), None)
+        if kind is None:
+            continue
+        receipt = detail[kind]
+        lineage = json_object(detail.get("performance_lineage"))
+        if (not all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (sha, tree))
+                or lineage.get("source_status") != "FROZEN_CANDIDATE_PYTHON_CLOSURE_VERIFIED"
+                or (lineage.get("git_sha"), lineage.get("candidate_tree_sha")) != (sha, tree)):
+            return "El recibo de cupo de posiciones no acredita la versión instalada."
+        if not isinstance(receipt, dict):
+            return "El recibo de cupo de posiciones tiene un formato inválido."
+        spot, futures, funds, total, cap = (receipt.get(k) for k in ("spot", "futures", "funds", "total", "cap"))
+        if (any(type(n) is not int or n < 0 for n in (spot, futures, funds, total, cap))
+                or cap < 1 or spot + futures + funds != total or age(receipt.get("as_of"), p.now) is None):
+            return "El recibo de cupo de posiciones no concilia cantidades o reloj."
+        scope = ("control transaccional" if kind == "emergency_position_locked" else "control preliminar")
+        return (f"Último recibo SPOT/FUTUROS en el registro de admisión · {scope} · "
+                f"{clock_text(receipt['as_of'])} · {total}/{cap} posiciones antes del intento "
+                f"(Spot {spot}, Futuros {futures}, FCI {funds}) · margen técnico de ese control "
+                f"{max(0, cap-total)}. No acredita el cupo disponible ahora ni una compra autorizada.")
+    return "Sin recibo de cupo de posiciones de esta versión en los últimos 24 controles de admisión."
 
 
 def capacity_panel(p):
@@ -279,7 +341,19 @@ def capacity_panel(p):
             "La tabla SHADOW muestra la prioridad de lectura que comparten Equity Spot y Scalping. "
             "Un cupo prioritario de cero permite que PAPER continúe su selección habitual. "
             "En los lotes parciales sólo cuentan los pares verificados. "
-            "Los pares frescos acreditan negocio y libro. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
+            "Los pares frescos acreditan negocio y libro. La selección incluye la gestión de posiciones abiertas, "
+            "que pueden quedar fuera del universo elegible del catálogo. Cada entrada exige admisión de rueda y controles por instrumento.</p>"
+            "<section><h3>Tres límites distintos</h3>"
+            "<p><strong>Lecturas:</strong> cantidad de variantes que puede atender el lote financiado; "
+            "la recomendación de prioridad SHADOW no limita por sí sola las compras PAPER.</p>"
+            "<p><strong>Posiciones:</strong> límite técnico de emergencia de la cartera PAPER; "
+            "no se deduce de los pares frescos ni de las posiciones visibles en una sola familia. "
+            "<a href='/en-vivo/posiciones'>Consultar posiciones PAPER</a>.</p>"
+            "<p class='source-line'>Fuente: trade_gate_evaluations · " + e(_last_position_capacity(p)) + "</p>"
+            "<p><strong>Riesgo y capital:</strong> exposición, caja comprometida y presupuesto de pérdida por moneda. "
+            "Tener lecturas o posiciones disponibles no acredita capacidad financiera. "
+            "<a href='/riesgo/limites'>Consultar límites financieros</a> · "
+            "<a href='/riesgo/exposicion'>Consultar exposición</a>.</p></section>"
             + _three_cycles(p) + "".join(_details(row) for row in page.rows)
             + "<nav class='pager' aria-label='Evidencia por motor'>"
             "<a class='button' href='/universo/coverage?channel=claves'>Admisión por instrumento</a>"

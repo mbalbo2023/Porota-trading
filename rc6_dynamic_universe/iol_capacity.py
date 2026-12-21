@@ -984,7 +984,8 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         cold = set(map(tuple, plan["cold"]))
         pinned = {request for request in symbols if request in opened}
         specialized = plan.get("iol_specialized_turn") or {}
-        turns = (plan.get("iol_mature_turn"), specialized.get("planned"), specialized.get("then"))
+        turns = (plan.get("iol_mature_turn"), specialized.get("planned"), specialized.get("then"),
+                 plan.get("iol_equity_fair_turn"))
         urgent = pinned | {tuple(turn) for turn in turns if turn}
         urgent.update(map(tuple, plan.get("iol_specialized_openings", ())))
         opening = set(map(tuple, plan["opening_identities"]))

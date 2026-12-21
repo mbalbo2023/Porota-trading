@@ -157,6 +157,40 @@ def matched_trade(evidence, quote, received):
     return None
 
 
+# Only bounded diagnostic categories, never native prices, volumes, session IDs
+# or provider payloads. These fields are not consulted for entry authority.
+MATCH_DIAGNOSTIC_VALUES = {
+    **{f"{side}_match_{field}": frozenset(("MATCH", "MISMATCH", "UNVERIFIED", "ABSENT", "SCOPE_MISMATCH"))
+       for side in ("before", "after") for field in ("price", "shares", "clock")},
+    "match_history": frozenset(("NOT_ELIGIBLE", "NONE", "MULTIPLE", "UNVERIFIED")),
+}
+
+
+def trade_match_diagnostic(evidence, quote, received, key):
+    """Bounded comparison of the exact observed bookend, not a causal claim
+    about an unobserved trade. An intermediate trade may still differ.
+    """
+    fields = ("price", "shares", "clock")
+    if not isinstance(evidence, dict):
+        return dict.fromkeys(fields, "ABSENT")
+    if evidence.get("transport_key") != list(key):
+        return dict.fromkeys(fields, "SCOPE_MISMATCH")
+    result = dict.fromkeys(fields, "UNVERIFIED")
+    for field, container, item in (("price", "prices", "current"), ("shares", "volume", "shares")):
+        try:
+            equal = (decimal_value(quote[container][item], "IOL quote", positive=True) ==
+                     decimal_value(evidence[field], "IOL trade", positive=True))
+            result[field] = "MATCH" if equal else "MISMATCH"
+        except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
+            pass
+    try:
+        valid = aware_datetime(evidence["trade_at"]) <= aware_datetime(evidence["received_at"]) <= received
+        result["clock"] = "MATCH" if valid else "MISMATCH"
+    except (KeyError, ValueError, TypeError, ArithmeticError, OverflowError):
+        pass
+    return result
+
+
 class IOLTradeStream:
     """One connection for recently requested scanner keys, sharing its REST bearer."""
 

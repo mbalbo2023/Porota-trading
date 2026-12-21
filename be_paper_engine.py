@@ -1257,7 +1257,8 @@ class PaperBroker:
                  economics_mode="SHADOW", min_net_reward_risk="1.20",
                  stop_loss_pct="0.02", target_gain_pct="0.035",
                  daily_loss_pct="2.5", daily_soft_stop_pct=None,
-                 intraday_fee_rebate=None, admission_guard=None, market_sale_witness=None):
+                 intraday_fee_rebate=None, admission_guard=None, market_sale_witness=None,
+                 emergency_reference_risk_pct=None):
         self.store = store
         self.a3_future_feed = None
         self._exit_shadow_pending = {}
@@ -1265,6 +1266,10 @@ class PaperBroker:
         self.market_sale_witness = market_sale_witness
         self.initial_cash = D(initial_cash)
         self.risk_pct = D(risk_pct)
+        # Runtime callers supply the release-owned portfolio reference, not a
+        # strategy sizing override. Direct isolated fixtures keep their own
+        # risk fraction when a common portfolio policy is not specified.
+        self.emergency_reference_risk_pct = emergency_reference_risk_pct
         self.max_positions = int(max_positions)
         self.fee_rate = D(fee_rate)
         self.slippage = D(slippage_bps) / D(10000)
@@ -2963,30 +2968,75 @@ class PaperBroker:
             * decimal_value(row["cash_multiplier"], "multiplicador futuro", positive=True)
             for row in rows), ZERO)
 
-    def _admission_funds(self, currency, at, *, connection):
-        """Open count is global. Exposure is marked in the candidate's currency.
-
-        Match the FCI worker's exposure guard in both directions. A redemption
-        request still occupies a slot until payment. Use the events visible at
-        this cut even if a later payment has already updated the parent row.
-        Principal-at-risk and spendable cash have their own ledger projections.
-        """
-        from rc6_paper_family_lifecycle import fund_risk_snapshot
-        count = connection.execute("""
+    def _admission_fund_count(self, at, *, connection):
+        """Global FCI position count at the admission clock, until actual payout."""
+        # A missing opening event is not a free slot: FCI's previously
+        # current-parent count would have reserved it. Fail closed on an
+        # orphan rather than changing its financial meaning during projection.
+        if connection.execute("""
+            SELECT 1 FROM paper_family_lifecycle l
+            WHERE l.family='FCI' AND NOT EXISTS (
+                SELECT 1 FROM paper_family_lifecycle_events e
+                WHERE e.family='FCI' AND e.lifecycle_id=l.lifecycle_id
+                  AND e.from_state IS NULL
+                  AND e.to_state IN ('SUBSCRIBE_REQUESTED','SUBSCRIBE')
+            ) LIMIT 1
+        """).fetchone():
+            raise ValueError("FCI_POSITION_LEDGER_UNVERIFIED")
+        return connection.execute("""
             SELECT count(*) FROM (
                 SELECT lifecycle_id FROM paper_family_lifecycle_events
                 WHERE family='FCI' AND rc6_instant_us(occurred_at)<=?
                 GROUP BY lifecycle_id HAVING max(to_state='REDEEMED')=0
             )""", (utc_microseconds(at),)).fetchone()[0]
+
+    def _admission_funds(self, currency, at, *, connection):
+        """Count globally, mark exposure only in the candidate's currency."""
+        from rc6_paper_family_lifecycle import fund_risk_snapshot
+        count = self._admission_fund_count(at, connection=connection)
         if not count:
             return 0, ZERO
         funds = fund_risk_snapshot(self.store, currency, at, connection=connection)
         return count, funds["committed"] + funds["exposure"] + funds["redeeming"]
 
+    def _emergency_position_cap(self):
+        """Global technical cap, independent of strategy-specific trade sizing."""
+        from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap
+        if self.daily_risk is None:
+            raise ValueError("CONCURRENT_RISK_NOT_CONFIGURED")
+        reference = self.emergency_reference_risk_pct
+        return derive_emergency_position_cap(
+            soft_stop_pct=self.daily_risk.soft_limit_pct,
+            risk_per_trade_fraction=self.risk_pct if reference is None else reference,
+            configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "AUTO"),
+        )
+
+    def _emergency_position_reference(self):
+        reference = self.emergency_reference_risk_pct
+        return str(self.risk_pct if reference is None else reference)
+
+    def _emergency_position_preview(self, at, emergency_cap, features):
+        """Advisory count from one read snapshot; the locked guard remains authoritative."""
+        from de_concurrent_risk_capacity_hf6 import emergency_position_guard
+        from rc6_paper_family_lifecycle import future_positions
+        with self.store.connect() as connection:
+            connection.execute("BEGIN")
+            spot_count = len(spot_ledger.positions_at(connection, aware_datetime(at))[0])
+            future_count = len(future_positions(
+                self.store, connection=connection, active_only=True, as_of=at))
+            fund_count = self._admission_fund_count(at, connection=connection)
+        open_count = spot_count + future_count + fund_count
+        features["emergency_position_preview"] = {
+            "spot": spot_count, "futures": future_count, "funds": fund_count,
+            "total": open_count, "cap": emergency_cap,
+            "as_of": aware_datetime(at).isoformat(),
+        }
+        return emergency_position_guard(open_count, emergency_cap=emergency_cap)
+
     def _future_locked_admission(self, q, at, candidate_notional, emergency_cap,
                                  candidate_risk,
                                  *, connection, features=None):
-        error = self._future_market_source_error(q, at)
+        error = self._future_market_source_error(q, at, diagnostic=features)
         if error:
             return error
         error = self._runtime_preopen_error(q, connection=connection)
@@ -3018,13 +3068,24 @@ class PaperBroker:
         except ConcurrentRiskGateError as exc:
             exc.record_block(features, "FUTURES_LOCKED")
             return str(exc)
+        from de_concurrent_risk_capacity_hf6 import emergency_position_guard
         from rc6_paper_family_lifecycle import future_positions
-        future_open = future_positions(
-            self.store, q.currency, connection=connection, active_only=True, as_of=at)
+        all_future_open = future_positions(
+            self.store, connection=connection, active_only=True, as_of=at)
         spot_open = spot_ledger.positions_at(connection, aware_datetime(at))[0]
         fund_count, fund_exposure = self._admission_funds(q.currency, at, connection=connection)
-        if len(spot_open) + len(future_open) + fund_count >= emergency_cap:
+        open_count = len(spot_open) + len(all_future_open) + fund_count
+        if features is not None:
+            features["emergency_position_locked"] = {
+                "spot": len(spot_open), "futures": len(all_future_open), "funds": fund_count,
+                "total": open_count, "cap": emergency_cap,
+                "as_of": aware_datetime(at).isoformat(),
+            }
+        if emergency_position_guard(open_count, emergency_cap=emergency_cap):
             return "EMERGENCY_POSITION_CAP"
+        # The emergency cap is global; preserve the existing currency-scoped
+        # concentration/exposure policy rather than equating slots with cash.
+        future_open = [row for row in all_future_open if row["currency"] == q.currency]
         if any(row["symbol"] == q.symbol for row in future_open):
             return "FUTURES_POSITION_ALREADY_OPEN"
         import ck_policy_gate_hf6 as policy_gate
@@ -3059,12 +3120,22 @@ class PaperBroker:
             return error
         return ""
 
-    def _future_market_source_error(self, q, at=None):
+    def _future_market_source_error(self, q, at=None, *, diagnostic=None):
         if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
             return "A3_VISOR_PROFILE_REQUIRED" if q and q.a3_book_evidence is not None else ""
-        if (q is not None and self.a3_future_feed is not None
-                and self.a3_future_feed.current(q, at or self.execution_time(q))):
-            return ""
+        if q is not None and self.a3_future_feed is not None:
+            checked_at = at or self.execution_time(q)
+            compare = getattr(self.a3_future_feed, "current_diagnostic", None)
+            if diagnostic is not None and callable(compare):
+                valid, evidence = compare(q, checked_at)
+                if not valid:
+                    diagnostic["future_source_diagnostic"] = evidence
+            else:
+                valid = self.a3_future_feed.current(q, checked_at)
+            if valid:
+                return ""
+        elif diagnostic is not None:
+            diagnostic["future_source_diagnostic"] = {"reason": "A3_VISOR_FEED_OR_QUOTE_ABSENT"}
         return "IOL_FUTURES_BOOK_UNVERIFIED"
 
     def _future_quote_callback(self, q, lifecycle_id, event_id, phase, clock):
@@ -3085,7 +3156,7 @@ class PaperBroker:
         return commit
 
     def _open_future(self, q: Quote, score: Decimal, features: dict):
-        source_error = self._future_market_source_error(q)
+        source_error = self._future_market_source_error(q, diagnostic=features)
         if source_error:
             return False, source_error, None
         gate_error = self._preopen_admission_error(q)
@@ -3143,15 +3214,20 @@ class PaperBroker:
         if self.daily_risk is None:
             return False, "CONCURRENT_RISK_NOT_CONFIGURED", None
 
-        from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap
         try:
-            emergency_cap, emergency_cap_source = derive_emergency_position_cap(
-                soft_stop_pct=self.daily_risk.soft_limit_pct,
-                risk_per_trade_fraction=self.risk_pct,
-                configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "AUTO"),
-            )
+            emergency_cap, emergency_cap_source = self._emergency_position_cap()
         except ValueError:
             return False, "EMERGENCY_POSITION_CAP_CONFIG_INVALID", None
+
+        features.update(emergency_position_cap=emergency_cap,
+                        emergency_position_cap_source=emergency_cap_source,
+                        emergency_position_reference_risk_fraction=self._emergency_position_reference())
+        try:
+            preview_error = self._emergency_position_preview(at, emergency_cap, features)
+        except ValueError as exc:
+            return False, str(exc), None
+        if preview_error:
+            return False, preview_error, None
 
         entry = contract.executable_fill(q.ask * (1 + self.slippage), side="BUY")
         stop = entry * (1 - self.stop_loss_pct)
@@ -3569,7 +3645,7 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import _validate_future_contract
         features = {"family": "FUTUROS", "strategy": "futures-dlr-paper-v1",
                     "execution": "SPECIALIZED_PAPER_LIFECYCLE", "score_is_probability": False}
-        source_error = self._future_market_source_error(q)
+        source_error = self._future_market_source_error(q, diagnostic=features)
         if source_error:
             return "HOLD", ZERO, source_error, features
         try:
@@ -3776,23 +3852,25 @@ class PaperBroker:
         if self.store.open_position(q.symbol):
             return False, "Ya existe una posicion abierta del simbolo", None
         from de_concurrent_risk_capacity_hf6 import (
-            derive_emergency_position_cap, emergency_position_guard, full_trade_stop_risk)
+            emergency_position_guard, full_trade_stop_risk)
         from dh_paper_dynamic_risk_gate_hf6 import (
             ConcurrentRiskGateError, candidate_stop_risk, portfolio_capacity, snapshot_dict)
         if self.daily_risk is None:
             return False, "CONCURRENT_RISK_NOT_CONFIGURED", None
         try:
-            emergency_cap, emergency_cap_source = derive_emergency_position_cap(
-                soft_stop_pct=self.daily_risk.soft_limit_pct,
-                risk_per_trade_fraction=self.risk_pct,
-                configured=os.getenv("PAPER_EMERGENCY_MAX_OPEN_POSITIONS", "AUTO"),
-            )
+            emergency_cap, emergency_cap_source = self._emergency_position_cap()
         except ValueError:
             return False, "EMERGENCY_POSITION_CAP_CONFIG_INVALID", None
-        opened_now = self.store.open_positions()
-        if emergency_position_guard(len(opened_now) + len(self.store.active_future_positions()), emergency_cap=emergency_cap):
+        features.update(emergency_position_cap=emergency_cap,
+                        emergency_position_cap_source=emergency_cap_source,
+                        emergency_position_reference_risk_fraction=self._emergency_position_reference())
+        try:
+            preview_error = self._emergency_position_preview(at, emergency_cap, features)
+        except ValueError as exc:
+            return False, str(exc), None
+        if preview_error:
             self.store.event("REJECTED_PAPER", f"{q.symbol}: cap técnico anti-runaway")
-            return False, "EMERGENCY_POSITION_CAP", None
+            return False, preview_error, None
         try:
             entry = self._spot_fill_price(q.ask, side="BUY", contract=q.contract, at=at)
             stop = entry * (1 - self.stop_loss_pct)
@@ -4000,6 +4078,17 @@ class PaperBroker:
             binding = min(limits, key=lambda name: limits[name])
             return False, (f"Portón patrimonial/liquidez: {binding} dejó cantidad "
                            f"ejecutable en {limits[binding]}"), None
+        from rc6_etf_minimum_investment import applicable, admission_amount, BELOW as ETF_MINIMUM_BELOW
+        native_etf_minimum = (q.metadata_source == "IOL_REST"
+                              and applicable((q.symbol, family, market, currency, q.settlement)))
+        if native_etf_minimum:
+            try:
+                minimum_receipt = admission_amount(q, at, entry * factor * qty)
+            except ValueError as exc:
+                return False, str(exc), None
+            features["native_etf_minimum_preview"] = minimum_receipt
+            if not minimum_receipt["passed"]:
+                return False, ETF_MINIMUM_BELOW, None
         if exact_etf or (cost_policy.market_data_identity is not None and not full_principal_risk):
             entry_cost = cost_policy.leg_cost(entry * factor * qty, decision_at=at)
             stop_cost = cost_policy.leg_cost(modeled_stop_fill * factor * qty, decision_at=at)
@@ -4082,6 +4171,14 @@ class PaperBroker:
                     return False, "SCALPING_ETF_RANGE_EVIDENCE_INVALID", None
                 if not features["scalping_range_screen"]["passed"]:
                     return False, "ECONOMICS_BINDING_RANGE_BELOW_COST", None
+            if native_etf_minimum:
+                try:
+                    locked_minimum = admission_amount(q, at, entry * factor * qty)
+                except ValueError as exc:
+                    return False, str(exc), None
+                features["native_etf_minimum_locked"] = locked_minimum
+                if locked_minimum != minimum_receipt or not locked_minimum["passed"]:
+                    return False, ETF_MINIMUM_BELOW, None
             # The exact policy captured before sizing also owns the locked cash
             # and risk amounts; a mutable environment cannot mix two tariffs.
             cost = cost_policy.leg_cost(entry * factor * qty, decision_at=at)
@@ -4123,7 +4220,13 @@ class PaperBroker:
                 fund_count, fund_exposure = self._admission_funds(currency, at, connection=c)
             except ValueError as exc:
                 return False, str(exc), None
-            if emergency_position_guard(len(opened) + len(future_open) + fund_count, emergency_cap=emergency_cap):
+            open_count = len(opened) + len(future_open) + fund_count
+            features["emergency_position_locked"] = {
+                "spot": len(opened), "futures": len(future_open), "funds": fund_count,
+                "total": open_count, "cap": emergency_cap,
+                "as_of": aware_datetime(at).isoformat(),
+            }
+            if emergency_position_guard(open_count, emergency_cap=emergency_cap):
                 return False, "EMERGENCY_POSITION_CAP", None
             try:
                 concurrent_locked = portfolio_capacity(

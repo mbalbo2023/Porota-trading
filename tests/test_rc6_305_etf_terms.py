@@ -36,7 +36,6 @@ def normalized(payload):
     ("lot_size", 10, "LOT_STEP_CONFLICT"),
     ("lot_size", .4, "LOT_STEP_CONFLICT"),
     ("minimum_quantity", 2, "QUANTITY_ABOVE_ONE"),
-    ("minimum_investment", 50.01, "AMOUNT_MINIMUM_PRESENT"),
 ])
 def test_native_rejection_reaches_scanner_and_expires_from_original_asset(
         tmp_path, tmp_path_factory, monkeypatch, key, field, value, cause):
@@ -123,9 +122,11 @@ def test_no_change_to_compatible_terms_or_other_assets(fields):
 def test_rest_lot_route_keeps_minimum_constraints_independent_of_explicit_unit():
     data = raw({"lot_size": 1, "minimum_investment": 12})
     del data["units_per_lot"]
-    with pytest.raises(IOLRestError, match=HOLD) as error:
-        validate_asset_identity(normalized(data), T1)
-    assert error.value.scanner_evidence["quantity_condition"] == "AMOUNT_MINIMUM_PRESENT"
+    # A monetary minimum is preserved for execution-time notional validation.
+    # The lot itself is still independently required.
+    asset = normalized(data)
+    validate_asset_identity(asset, T1)
+    assert asset["provider_trading_info"]["minimum_investment"] == 12
     data["trading_info"]["minimum_investment"] = 0
     validate_asset_identity(normalized(data), T1)
     data["trading_info"]["lot_size"] = 2
@@ -195,7 +196,7 @@ def test_malformed_minimum_is_a_hold_but_never_suppresses_new_lookup(
 def test_missing_unrelated_or_future_evidence_cannot_fund_recheck_or_detailed_display(tmp_path, tmp_path_factory):
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, T1) as (_, client, http, _):
         register(client, "scanner")
-        http.responses["MERV"] = raw({"minimum_investment": 30})
+        http.responses["MERV"] = raw({"minimum_quantity": 30})
         with pytest.raises(IOLRestError, match=HOLD) as error:
             client.market_read("asset", T1, consumer="scanner", priority="HOT")
         fact = error.value.scanner_evidence

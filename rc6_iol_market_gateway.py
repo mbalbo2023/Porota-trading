@@ -33,6 +33,7 @@ from rc6_iol_market_data import (
 )
 from rc6_iol_trade_stream import (
     IOLTradeStreamPool, MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade,
+    trade_match_diagnostic,
 )
 from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
 from rc6_ppi_shared_feed import (
@@ -536,6 +537,12 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             spent = sum(consumer == "exit_reader" and endpoint != "oauth" and 0 <= now - started < 60
                         for started, _, consumer, endpoint, _, _ in self._wire)
         reserved = max(scope.exit_round_calls, planned - spent)
+        # At the AUTO backoff floor there is no room for a separate AUTH
+        # reservation. An open position still needs the only physical turn;
+        # EXIT can use it to authenticate if required. Otherwise an ordinary
+        # read from a previously funded batch could starve the exit reader.
+        if capacity == 1 and scope.opened:
+            return 1, 0
         return min(capacity - 1, reserved), int(capacity > 1)
 
     def _shared_entry_reserves(self, exit_reserve, auth_reserve):
@@ -976,6 +983,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # exact intermediate event observed during this RPC, in the same
         # subscription as both bookends. No network retry or price-only match.
         history = getattr(self.trade_stream, "trade_series", None)
+        history_diagnostic = "NOT_ELIGIBLE"
         if (callable(history) and started is not None and isinstance(preceding, dict)
                 and isinstance(latest, dict) and not hold):
             try:
@@ -993,8 +1001,14 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         and (received - aware_datetime(row["trade_at"])).total_seconds() <= RECENT_TRADE_SECONDS]
                     if len(candidates) == 1:
                         return candidates[0], ""
+                    history_diagnostic = "MULTIPLE" if candidates else "NONE"
             except (KeyError, ValueError, TypeError, OverflowError):
-                pass
+                history_diagnostic = "UNVERIFIED"
+        if clocks is not None:
+            for name, sample in (("before", preceding), ("after", latest)):
+                clocks.update({f"{name}_match_{field}": result for field, result in
+                               trade_match_diagnostic(sample, payload, received, key).items()})
+            clocks["match_history"] = history_diagnostic
         return None, hold or "IOL_TRADE_QUOTE_MISMATCH"
 
     def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True,
@@ -1387,13 +1401,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 for identity, (trade_at, _, bbo) in observations.items()
             }
             ordered = sorted(observations, key=ranking.get)
-            if not scalping and self._live_candidates:
+            if not scalping:
                 # Keep an opportunity for each family even if the IPC envelope
-                # fills with equities. T/Q is a reason to seek the REST pair,
-                # never evidence of a book. A recent failed asset yields its turn.
-                ordered.sort(key=lambda k: (k not in scope.opened,
-                    k in self._last_scanner_attempts and self._last_scanner_attempts[k] >= recent_book_floor,
-                    k not in self._live_candidates, not observations[k][2]))
+                # fills with equities. This must not depend on optional sector
+                # hints. T/Q is a reason to seek the REST pair, not proof of a book.
+                if self._live_candidates:
+                    ordered.sort(key=lambda k: (k not in scope.opened,
+                        k in self._last_scanner_attempts and self._last_scanner_attempts[k] >= recent_book_floor,
+                        k not in self._live_candidates, not observations[k][2]))
+                else:
+                    ordered.sort(key=lambda k: k not in scope.opened)
                 family_seen = set()
                 first, rest = [], []
                 for key in ordered:
@@ -1834,7 +1851,12 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
                 raise IOLRestError("IOL_FI_BOOK_RECEIPT_UNVERIFIED")
             native_books.append(book)
         if read_receipts is not None:
-            read_receipts.append({"endpoint": endpoint, "received_at": proof["received_at"],
+            from rc6_etf_minimum_investment import applicable, native_asset_terms
+            # Derive the bounded amount directly from the verified payload
+            # before returning it to the market adapter. No raw text copied.
+            amount_fields = ({"etf_native_amount": native_asset_terms(proof["payload"], identity)}
+                             if endpoint == "asset" and applicable(identity) else {})
+            read_receipts.append({**amount_fields, "endpoint": endpoint, "received_at": proof["received_at"],
                                   "receipt_sha256": response["receipt_sha256"], "generation": generation,
                                   "wire_calls": wire_calls, "asset_reused": proof.get("asset_reused", False),
                                   "rpc_elapsed_ms": round((time.monotonic() - started) * 1000, 3)})
@@ -1903,7 +1925,9 @@ class IOLGatewayMarketReader:
             raise IOLRestError("IOL_GATEWAY_ROLE_SCOPE_DENIED")
         capture = partial(self.client.market_read, consumer=self.consumer, priority=priority)
         read_receipts = []
-        if exit_only or catalog_received is not None:
+        from rc6_etf_minimum_investment import applicable, bind_gateway
+        minimum_scope = applicable(identity) and not exit_only
+        if exit_only or catalog_received is not None or minimum_scope:
             capture = partial(capture, read_receipts=read_receipts)
         catalog_callback = None
         if catalog_received is not None:
@@ -1925,6 +1949,11 @@ class IOLGatewayMarketReader:
         observed = IOLMarketReader(None, capture=capture, trade_clock=self.trade_clock,
                                    clock=self.clock, gateway_evidence=True, catalog_received=catalog_callback).observe(
                                        identity, contract=contract, exit_only=exit_only)
+        if minimum_scope and observed.quote.iol_trade_evidence:
+            try:
+                observed = replace(observed, quote=bind_gateway(observed.quote, read_receipts))
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                raise IOLRestError("IOL_ETF_MINIMUM_INVESTMENT_EVIDENCE_INVALID") from exc
         if read_receipts:
             observed = replace(observed, reads=tuple(read_receipts))
         if native_books is None:

@@ -368,7 +368,12 @@ def test_performance_to_salidas_reconciles_same_art_period_filters_and_all_costs
         assert p.performance(today=True, session=period[0]).total == 3
     month = BeautifulSoup(client.get("/analitica", params={**filters, "desde": "2026-12-01", "hasta": "2026-12-08",
                                                           "strategy": ""}).text, "html.parser")
-    assert [x.get_text(strip=True) for x in month.select("td[data-label='Estrategia']")] == ["S-DEC", "S-AUG"]
+    # The ledger groups by strategy_version (motor release), not by an
+    # independently validated strategy or economic objective. Keep the same
+    # groups and amounts while requiring the truthful label and disclosure.
+    assert [x.get_text(strip=True) for x in month.select("td[data-label='Versión del motor']")] == ["S-DEC", "S-AUG"]
+    assert not month.select("td[data-label='Estrategia']")
+    assert "también los de pruebas de liquidez" in month.get_text(" ", strip=True)
     assert month.select_one("tr[data-row] time")["datetime"].startswith("2026-12-05T03:00")
 
 

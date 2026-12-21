@@ -20,6 +20,10 @@ def _with_fixed_income_model(detail):
     def displayed(row):
         extra_analysis = fields("close_analysis|Resultado, costos y alternativas SHADOW") if row.get("close_analysis") else ()
         visible = detail + extra_analysis
+        if row.get("entry_economic_scope"):
+            visible += fields("entry_economic_scope|Alcance económico acreditado|status;"
+                "entry_economic_scope_reason|Objetivo de la admisión;"
+                "observed_liquidation_net|Neto al bid registrado · escenario, no cierre|exact_cash")
         if row.get("carry"):
             carry = fields("carry.evaluated_at|Evaluación de permanencia al cierre|datetime;"
                            "carry.decision|Decisión de permanencia PAPER;carry.reason|Motivo de permanencia o salida;"
@@ -39,8 +43,7 @@ def _with_fixed_income_model(detail):
             "features.fixed_income_runtime_evidence.account_tariff_verified|Tarifa de cuenta acreditada;"
             "features.fixed_income_runtime_evidence.oos_edge_verified|Ventaja fuera de muestra acreditada;"
             "features.fixed_income_runtime_evidence.projected_payments_booked|Pagos proyectados contabilizados;"
-            "features.economics.paper_model|Modelo económico PAPER;"
-            "features.economics.observed_liquidation_net|Resultado neto observado de liquidación|money")
+            "features.economics.paper_model|Modelo económico PAPER")
         return visible + tuple(field for field in extra if lookup(row, field.key) is not None)
     return displayed
 

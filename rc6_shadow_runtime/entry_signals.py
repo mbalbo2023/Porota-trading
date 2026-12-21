@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo
 
 from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA
 from rc6_performance.common import canonical, digest, identity, number, stamp
-from rc6_performance.costs import FeeModel, expected_round_trip_cost, paper_fee_model
+from rc6_performance.costs import (FeeModel, VersionedPaperCostContract, expected_round_trip_cost,
+    is_local_merv_listing, paper_fee_model)
 from rc6_performance.metrics import auc, distribution
 from rc6_performance.shadow import evaluate_same_snapshot, forward_labels, usable_book
 
@@ -467,12 +468,72 @@ def _book(row):
     return q
 
 
+def _requires_frozen_spot_cost(q):
+    family = q.get("asset_class")
+    if family not in {"ACCIONES", "CEDEARS", "ETFS"}:
+        return False
+    return (family == "ETFS" or (q.get("metadata_source") or q.get("source")) == "IOL_REST"
+        or is_local_merv_listing(family, q.get("currency"), symbol=q.get("symbol"),
+            market=q.get("market"), settlement=q.get("settlement")))
+
+
+def _frozen_spot_round_trip(q, economics, label, book, entry, exit_price, qty):
+    # This is the simulated cash-fee policy at the frozen decision; no broker
+    # tariff, fill, slippage or profitable execution is inferred from a quote.
+    receipt = economics["cost_contract"]
+    policy = VersionedPaperCostContract.from_diagnostic(receipt)
+    ident = (q["symbol"], q["asset_class"], q["market"], q["currency"], q["settlement"])
+    local_etf = is_local_merv_listing(ident[1], ident[3], symbol=ident[0],
+        market=ident[2], settlement=ident[4])
+    iol = (q.get("metadata_source") or q.get("source")) == "IOL_REST"
+    if (policy.family != ("ETFS" if local_etf else ident[1]) or policy.currency != ident[3]
+            or (policy.market_data_identity is not None and (not iol or policy.market_data_identity != ident))
+            or ((iol or local_etf or ident[1] == "ETFS") and policy.market_data_identity != ident)):
+        raise ValueError("FROZEN_COST_IDENTITY_MISMATCH")
+    decision, book_at = stamp(label["decision_at"]), stamp(book["book_at"])
+    if decision > book_at:
+        raise ValueError("FROZEN_COST_CLOCK_INVALID")
+    same_day = (decision.astimezone(ART).date() == book_at.astimezone(ART).date()
+        and ident[2] == "BYMA")
+    rebate = economics.get("intraday_rebate_eligible")
+    if (same_day and policy.rebate_policy == "COMMISSION_ON_SMALLER_INTRADAY_LEG"
+            and type(rebate) is not bool):
+        raise ValueError("FROZEN_REBATE_ELIGIBILITY_UNAVAILABLE")
+    buy, sell = entry * qty, exit_price * qty
+    buy_fee = policy.leg_cost(buy, decision_at=decision)
+    eligible = same_day and rebate is True and policy.rebate_policy == "COMMISSION_ON_SMALLER_INTRADAY_LEG"
+    sale_fee, applied_rebate = policy.sale_cost(buy_notional=buy, sell_notional=sell,
+        buy_quantity=qty, sell_quantity=qty, bought_at=decision, decision_at=book_at,
+        intraday_eligible=eligible)
+    fees = buy_fee + sale_fee
+    return {"entry_fee": buy_fee, "exit_fee": sale_fee, "rebate": applied_rebate,
+        "explicit_fees": fees, "total_expected_friction": fees,
+        "spread": Decimal(0), "entry_slippage": Decimal(0), "exit_slippage": Decimal(0),
+        "price_anchor": "EXECUTION_PRICE_SENSITIVITY_NOT_FILL",
+        "intraday_discount": eligible, "provenance": policy.source,
+        "account_terms": policy.account_terms, "policy_sha256": receipt["policy_sha256"]}
+
+
 def _label_cost(payload, label, book, entry_price):
-    q, native = payload["quote_used"], (payload.get("inputs_used") or {}).get("entry_signal_inputs") or {}
+    q = payload["quote_used"]
+    inputs = payload.get("inputs_used") or {}
+    native, economics = inputs.get("entry_signal_inputs") or {}, inputs.get("economics") or {}
     try:
         family = q["asset_class"]
+        qty = number(native.get("quantity", 1), positive=True)
+        exit_price = number(book["bid"], positive=True)
         if family in {"ACCIONES", "CEDEARS", "ETFS"}:
-            fees, factor = paper_fee_model(family), Decimal(1)
+            factor = Decimal(1)
+            if _requires_frozen_spot_cost(q) or "cost_contract" in economics:
+                costs = _frozen_spot_round_trip(q, economics, label, book, entry_price, exit_price, qty)
+                basis = "FROZEN_VERSIONED_PAPER_COST_CONTRACT"
+            else:
+                # This historical family-wide estimate has no frozen receipt.
+                # It remains a named hypothetical scenario, not an exact cost.
+                intraday = stamp(label["decision_at"]).astimezone(ART).date() == stamp(book["book_at"]).astimezone(ART).date() and q["market"] == "BYMA"
+                costs = expected_round_trip_cost(entry_price, exit_price, qty, factor,
+                    paper_fee_model(family), intraday_eligible=intraday)
+                basis = "LEGACY_GENERIC_FAMILY_SENSITIVITY"
         else:
             factor = number((q.get("financial_contract") or {}).get("cash_multiplier"), positive=True)
             if native.get("cash_multiplier") is not None and number(native["cash_multiplier"], positive=True) != factor:
@@ -484,19 +545,32 @@ def _label_cost(payload, label, book, entry_price):
                     raise ValueError("FROZEN_FEE_PROVENANCE_REQUIRED")
                 fees = FeeModel(number(native.get("fee_rate"), nonnegative=True), 0, 0, False, False,
                                 str(native["fee_provenance"]) + "; FROZEN_PAPER_ESTIMATE; broker terms NO_VERIFICADO")
-        qty = number(native.get("quantity", 1), positive=True)
-        exit_price = number(book["bid"], positive=True)
-        intraday = stamp(label["decision_at"]).astimezone(ART).date() == stamp(book["book_at"]).astimezone(ART).date() and q["market"] == "BYMA" and family != "FUTUROS"
-        costs = expected_round_trip_cost(entry_price, exit_price, qty, factor, fees, intraday_eligible=intraday)
+            intraday = stamp(label["decision_at"]).astimezone(ART).date() == stamp(book["book_at"]).astimezone(ART).date() and q["market"] == "BYMA" and family != "FUTUROS"
+            costs = expected_round_trip_cost(entry_price, exit_price, qty, factor, fees, intraday_eligible=intraday)
+            basis = "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY"
         gross = (exit_price - entry_price) * qty * factor
         return _json({"status": "MODELED_PAPER_SENSITIVITY", "currency": q["currency"], "gross": gross,
-            "costs": costs, "net": gross - costs["total_expected_friction"],
+            "costs": costs, "cost_basis": basis, "net": gross - costs["total_expected_friction"],
             "entry_notional": entry_price * qty * factor,
             "net_return": (gross - costs["total_expected_friction"]) / (entry_price * qty * factor),
             "sizing_basis": "NATIVE_SIZE" if native.get("quantity") else "UNIT_DIAGNOSTIC",
             "execution_guaranteed": False, "economic_edge_validated": False})
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
         return {"status": "NO_VERIFICADO", "reason": "FROZEN_COST_OR_CONTRACT_INPUT_UNAVAILABLE", "currency": q["currency"]}
+
+
+def _invalidate_archived_cost_labels(record):
+    # Archived v1 records have no original native payload. Keep their gross
+    # labels and counters; don't resurrect an unbound, legacy ETF/IOL net rate
+    # from the derived checkpoint and don't fabricate a new receipt.
+    q = record["input"]["quote"]
+    if not _requires_frozen_spot_cost(q):
+        return
+    for label in record["labels"]:
+        observed = label.get("economic_sensitivity") or {}
+        if observed.get("status") == "MODELED_PAPER_SENSITIVITY" and observed.get("cost_basis") != "FROZEN_VERSIONED_PAPER_COST_CONTRACT":
+            label["economic_sensitivity"] = {"status": "NO_VERIFICADO",
+                "reason": "ARCHIVED_LEGACY_FROZEN_COST_RECEIPT_NOT_RETAINED", "currency": q["currency"]}
 
 
 def _cohorts(records):
@@ -526,6 +600,10 @@ def _cohorts(records):
             l.get("economic_sensitivity", {}).get("status") == "MODELED_PAPER_SENSITIVITY"]
         net_returns = [number(l["economic_sensitivity"]["net_return"]) for l, _ in net_values]
         net_candidates = [(l, d) for l, d in net_values if d.get("accepted") is True]
+        def basis_for(label):
+            basis = label["economic_sensitivity"].get("cost_basis")
+            return basis if isinstance(basis, str) and basis in {"FROZEN_VERSIONED_PAPER_COST_CONTRACT",
+                "LEGACY_GENERIC_FAMILY_SENSITIVITY", "NATIVE_FROZEN_MULTIPLIER_FEE_SENSITIVITY"} else "LEGACY_BASIS_NO_VERIFICADO"
         reports.append(_json({"strategy_id": key[0], "variant": key[1], "horizon_seconds": key[2],
             "family": key[3], "identity": key[4], "entry_hour_art": key[5], "regime": key[6], "currency": key[7],
             "native_strategy_version": key[8], "native_configuration_fingerprint": key[9], "registry_sha256": key[10],
@@ -535,7 +613,9 @@ def _cohorts(records):
             "auc_gross": auc(scores, [r > 0 for r in returns]),
             "hit_rate_gross": sum(r > 0 for r in returns) / len(returns),
             "candidate_hit_rate_gross": sum(number(l["gross_forward_return"]) > 0 for l, _ in candidates) / len(candidates) if candidates else None,
-            "net_economic_observations": len(net_values),
+            "net_economic_observations": len(net_values), "net_candidate_labels": len(net_candidates),
+            "net_cost_basis_counts": Counter(basis_for(l) for l, _ in net_values),
+            "net_candidate_cost_basis_counts": Counter(basis_for(l) for l, _ in net_candidates),
             "auc_modeled_net": auc([number(d["score"]) for _, d in net_values], [r > 0 for r in net_returns]),
             "hit_rate_modeled_net": sum(r > 0 for r in net_returns) / len(net_returns) if net_returns else None,
             "candidate_hit_rate_modeled_net": sum(number(l["economic_sensitivity"]["net_return"]) > 0 for l, _ in net_candidates) / len(net_candidates) if net_candidates else None,
@@ -544,7 +624,8 @@ def _cohorts(records):
             "mae_observed": distribution(l["mae_observed"] for l in labels), "score_is_probability": False,
             "path_censored_observations": sum(bool(l.get("path_censored")) for l in labels),
             "continuous_mfe_mae_coverage": "NO_VERIFICADO", "observed_excursions_only": True,
-            "net_cost_status": Counter(l.get("economic_sensitivity", {}).get("status") for l in labels),
+            "net_cost_status": Counter(l.get("economic_sensitivity", {}).get("status") or "NO_VERIFICADO"
+                                       for l in labels),
             "economic_edge_validated": False, "sample_is_independent": False}))
     return reports
 
@@ -697,6 +778,8 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
         status = "START_AT_CURRENT_TAIL"
     else:
         checkpoint = _json(prior)
+        for archived in checkpoint["archive"]:
+            _invalidate_archived_cost_labels(archived)
         # A v1 checkpoint may contain only the last 128 of many thousands
         # of retired cases. Preserve its cursor and disclose the uncovered
         # prefix instead of treating that tail as a complete session.
@@ -728,9 +811,17 @@ def evaluate_runtime_entry_signals(database, *, as_of, previous=None, row_limit=
                         raise ValueError("ENTRY_EXPERIMENT_CAPACITY_CENSORED")
                     projected["label_horizon_seconds"] = max(registry["horizons"])
                     variants = evaluate_entry_snapshot(projected, registry, decision_at=projected["decision_at"])
+                    native_inputs = payload.get("inputs_used") or {}
+                    economics = native_inputs.get("economics") or {}
+                    # Preserve only the decision-bound cost inputs; no outcome
+                    # fields or mutable/current account terms enter the label.
+                    frozen_cost = {name: economics[name] for name in
+                        ("cost_contract", "intraday_rebate_eligible") if isinstance(economics, dict)
+                        and name in economics}
                     checkpoint["active"][key] = {"decision_key": key, "input": projected, "variants": variants,
-                        "payload": {"quote_used": payload["quote_used"], "inputs_used": {"entry_signal_inputs":
-                            (payload.get("inputs_used") or {}).get("entry_signal_inputs") or {}}},
+                        "payload": {"quote_used": payload["quote_used"], "inputs_used": {
+                            "entry_signal_inputs": native_inputs.get("entry_signal_inputs") or {},
+                            "economics": frozen_cost}},
                         "registered_at": at.isoformat(), "horizons": registry["horizons"], "books": [], "labels": [],
                         "source_payload_sha256": row["payload_sha256"], "path_censored": bool(source["truncated"])}
                     checkpoint["registered"] += 1

@@ -308,7 +308,8 @@ def test_iol_confirmation_race_defers_without_consuming_trade_or_backdating_snap
         def close(self):
             pass
 
-    def catalogue(store, *, now, identity):
+    def catalogue(store, *, now, identity, include_local_etf_reference):
+        assert include_local_etf_reference is True
         assert identity == KEY
         if now == AT and arrival != "future_before_selection":
             if arrival == "future_trade":
