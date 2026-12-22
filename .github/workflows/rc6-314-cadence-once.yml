@@ -35,6 +35,7 @@ jobs:
           umask 077
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = '2026-12-22'
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 7a58eec63f81a52c748cf313f1c3de69bfa18028
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/fix/rc6-316-deferred-incomplete-20261222 --jq .object.sha)" = d6f064872cc69e975628df8a92fc812475377581
           test "$(git -C installed-code rev-parse HEAD)" = 9140671332ee4199d6aa773f6b9924c7ab8b2ad8
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 04ee296f90b8462c69c26b823b82b8b6f306b96e
           test "$(git hash-object ops/rc6_dashboard_content_audit/deferred_custody_plan_wrapper.py)" = 3d41b6fca71283878f59688b08c0aa8cf2a44bc1
