@@ -9,9 +9,9 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from semantic_sql import OBSERVER,HOST
-from semantic_compare import money, clock, key, home, interpret, full_ledger, family_scope_text, performance_scope_text, fi_detail_scope
+from semantic_compare import money, clock, key, home, interpret, full_ledger, family_scope_text, performance_scope_text, fi_detail_scope, trader_navigation_text
 from semantic_visual_audit import experiment_reconciliation
-from semantic_scope import SOURCES, classify
+from semantic_scope import SOURCES, classify, PAPER_SELECTION_ROUTES
 
 def block(text="Campo de prueba"):
     return dict(text=text,review=[],structured=[],progress=[],clocks=[],tables=[],fields=[],explained=[])
@@ -23,6 +23,32 @@ def main():
     assert "REFERENCE_CATALOG_COUNTS" in classify("/universo")["independently_compared_fields"]
     assert "SAMPLED_MOTIVE_SCOPE_TEXT" in classify("/trading")["rendered_semantic_fields"]
     assert classify("/analitica/experimentos")["comparison_type"]=="VISIBLE_TEXT_ARITHMETIC"
+    for path in PAPER_SELECTION_ROUTES:
+        assert "PAPER_OPERATIONAL_SELECTION" in classify(path)["source_classes"]
+        assert "SHADOW_GENERATION" not in classify(path)["source_classes"]
+        assert not classify(path)["independently_compared_fields"]
+        cut=dict(title="Selección", columns=["Instrumento"], rows=1, links=[], menu="", sources=[
+            "Fuente: operational-selection.json.gz · selección operativa PAPER · NO_VERIFICADO"])
+        assert trader_navigation_text(path,"",cut,[])["matched"]
+        assert not trader_navigation_text(path,"",{**cut,"sources":["Fuente: CURRENT.json · laboratorio SHADOW"]},[])["matched"]
+    assert classify("/universo/familias?family_view=motores")["source_classes"]==("SHADOW_FAMILY_EXECUTION_RECEIPTS","SHADOW_GENERATION")
+    assert classify("/riesgo/pnl")["source_classes"]==("paper_positions",)
+    exit_columns=["Instrumento", "Liquidez de salida observada", "Cantidad remanente verificada", "Profundidad del lado de salida",
+        "Precio de salida observado", "Reloj del libro de salida", "Supervisor de salida", "Detalle"]
+    liquidity=dict(title="Liquidez de salida de posiciones PAPER · libro spot",columns=exit_columns,rows=1,links=[
+        ["Consultar reserva y prioridad de lecturas de salida","/en-vivo/capacidad"]], menu="Liquidez & Salidas",sources=[])
+    disclaimer="su unidad puede diferir de la del lote. Un libro fresco no acredita capacidad de cerrar todo el remanente ni continuidad de ejecución."
+    details=[{k:"v" for k in exit_columns+["Unidad contractual", "Recepción del libro de salida", "Última supervisión", "Cobertura y lado de los libros"]}]
+    assert trader_navigation_text("/riesgo/liquidez",disclaimer,liquidity,details)["matched"]
+    assert not trader_navigation_text("/riesgo/liquidez",disclaimer,{**liquidity,"columns":exit_columns+["Cantidad original"]},details)["matched"]
+    assert not trader_navigation_text("/riesgo/liquidez",disclaimer,liquidity,[])["matched"]
+    assert trader_navigation_text("/riesgo/liquidez",disclaimer,{**liquidity,"rows":0},[])["matched"]
+    pnl=dict(title="PnL por moneda · cierres PAPER",columns=["Moneda","PnL neto"],rows=0,links=[
+        ["Consultar drawdown de cartera PAPER ARS · Rendimiento real","/analitica/contrafactuales?channel=rendimiento"]],menu="P&L realizado",sources=[])
+    pnl_body="El resultado de cierres no es drawdown patrimonial."
+    assert trader_navigation_text("/riesgo/pnl",pnl_body,pnl,[])["matched"]
+    assert not trader_navigation_text("/riesgo/pnl",pnl_body,{**pnl,"menu":"P&L / Drawdown"},[])["matched"]
+    assert not trader_navigation_text("/riesgo/pnl",pnl_body,{**pnl,"links":[]},[])["matched"]
     compile(HOST,"host","exec")
     compile(OBSERVER,"observer","exec")
     assert money("1234567.89","ARS")=="1.234.567,89 ARS"
@@ -135,6 +161,20 @@ def main():
         dialogues=[{"Familia":f,"Variantes en catálogo":str(row["n"]),"Aptas en el registro de catálogo":str(row["ready"])}
                    for f,row in actual["catalog"]["paper"].items()]
         assert family_scope_text(panel,body,dialogues,[],actual,"/trading")["matched"]
+        coverage_body="Cobertura PAPER por familia · catálogo y escáner. Son universos con relojes propios. Los pares son datos de cobertura, no admisión ni ejecución PAPER."
+        coverage_body=coverage_body.replace("Son universos", "son universos")
+        coverage_dialogs=[{**d,"Variantes en el registro de aptitud":str(actual["catalog"]["paper"][d["Familia"]]["ledger"]),
+            **{label:"v" for label in ("Variantes elegibles IOL", "Seleccionadas en el ciclo", "Pares frescos", "Corte del escáner", "Último inventario de origen", "Evaluación original de candidatos")}} for d in dialogues]
+        assert family_scope_text(panel,coverage_body,coverage_dialogs,[],actual,"/universo/familias")["matched"]
+        broken=copy.deepcopy(coverage_dialogs);broken[0]["Variantes en el registro de aptitud"]="999"
+        assert not family_scope_text(panel,coverage_body,broken,[],actual,"/universo/familias")["matched"]
+        assert not family_scope_text(panel,body,dialogues,[],actual,"/universo/familias")["matched"]
+        cov=dict(title="Cobertura PAPER por familia · catálogo y escáner",columns=["Familia", "Variantes en catálogo", "Variantes en el registro de aptitud", "Aptas en el registro de catálogo", "Variantes elegibles IOL", "Seleccionadas en el ciclo", "Pares frescos"],rows=10,menu="Familias",sources=[],links=[
+            ["Ver seguimiento PAPER por familia","/trading"],["Ver observación SHADOW","/trading?family_view=shadow"],
+            ["Resultados SHADOW por familia","/trading?family_view=motores"],["Fuentes por familia","/trading?family_view=fuentes"]])
+        assert trader_navigation_text("/universo/familias",coverage_body,cov,coverage_dialogs)["matched"]
+        assert not trader_navigation_text("/universo/familias",coverage_body,{**cov,"title":"Seguimiento PAPER por familia"},coverage_dialogs)["matched"]
+        assert not trader_navigation_text("/universo/familias",coverage_body,{**cov,"links":cov["links"]+[cov["links"][0]]},coverage_dialogs)["matched"]
         wrong=copy.deepcopy(panel)
         wrong["items"][0]["text"]=wrong["items"][0]["text"].replace("1 variantes","2 variantes")
         assert not family_scope_text(wrong,body,dialogues,[],actual,"/trading")["matched"]

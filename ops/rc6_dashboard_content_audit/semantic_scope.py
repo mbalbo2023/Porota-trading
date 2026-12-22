@@ -4,10 +4,15 @@ The projection renders SQL, versioned files, generated reports, configuration
 and market/provider-specific receipts, each with its own provenance. This
 table is an audit denominator, not a claim that every source has been reread.
 """
+from urllib.parse import parse_qs, urlsplit
+
+PAPER_SELECTION_ROUTES = frozenset(("/en-vivo/oportunidades", "/universo/discovery", "/universo/tradeability", "/universo/excluidos"))
+TRADER_NAV_SCOPE_ROUTES = PAPER_SELECTION_ROUTES | {"/universo/familias", "/riesgo/liquidez", "/riesgo/pnl"}
+
 SOURCES = {
     "/": ("PAPER_SQL", "candidate_identity_v2", "SHADOW_GENERATION"),
     "/en-vivo": ("PAPER_SQL", "SHADOW_GENERATION", "WORKER_RECEIPTS"),
-    "/en-vivo/oportunidades": ("SHADOW_GENERATION", "SELECTION_RECEIPTS"),
+    "/en-vivo/oportunidades": ("PAPER_OPERATIONAL_SELECTION", "SELECTION_RECEIPTS"),
     "/en-vivo/decisiones": ("paper_decisions", "trade_gate_evaluations", "FROZEN_MARKET_RECEIPTS"),
     "/en-vivo/posiciones": ("paper_positions", "EXIT_READER_RECEIPTS"),
     "/en-vivo/cierres": ("paper_positions", "PAPER_EXIT_FILL_RECEIPTS"),
@@ -21,12 +26,12 @@ SOURCES = {
     "/trading/derivados": ("candidate_identity_v2", "VARIANT_CONTRACT_RECEIPTS", "VARIANT_ADMISSION_RECEIPTS"),
     "/trading/cauciones": ("paper_cauciones", "paper_caucion_cash_sweep_state", "paper_caucion_cash_sweep_attempts"),
     "/trading/tesoreria": ("paper_family_lifecycle", "paper_family_lifecycle_events", "FCI_PAPER_TICK", "candidate_identity_v2"),
-    "/universo": ("candidate_identity_v2", "SHADOW_GENERATION", "CATALOG_INVENTORY"),
-    "/universo/discovery": ("SHADOW_GENERATION", "SELECTION_RECEIPTS"),
-    "/universo/tradeability": ("SHADOW_GENERATION",),
-    "/universo/coverage": ("SHADOW_GENERATION", "SELECTION_RECEIPTS", "SECTOR_COVERAGE_RECEIPTS"),
-    "/universo/excluidos": ("SHADOW_GENERATION", "EXCLUSION_RECEIPTS"),
-    "/universo/familias": ("FAMILY_RUNTIME_RECEIPTS", "SHADOW_GENERATION", "candidate_identity_v2", "financial_instrument_catalog"),
+    "/universo": ("candidate_identity_v2", "PAPER_OPERATIONAL_SELECTION", "CATALOG_INVENTORY"),
+    "/universo/discovery": ("PAPER_OPERATIONAL_SELECTION", "SELECTION_RECEIPTS"),
+    "/universo/tradeability": ("PAPER_OPERATIONAL_SELECTION", "SELECTION_RECEIPTS"),
+    "/universo/coverage": ("PAPER_OPERATIONAL_SELECTION", "SELECTION_RECEIPTS", "SECTOR_COVERAGE_RECEIPTS"),
+    "/universo/excluidos": ("PAPER_OPERATIONAL_SELECTION", "SELECTION_RECEIPTS"),
+    "/universo/familias": ("universe_cycle_metrics", "candidate_identity_v2", "financial_instrument_catalog"),
     "/instrumentos": ("candidate_identity_v2", "CATALOG_CONTRACT_RECEIPTS"),
     "/instrumentos/ficha": ("candidate_identity_v2", "EXACT_IDENTITY_RECEIPTS"),
     "/instrumentos/contrato": ("EXACT_CONTRACT_RECEIPTS", "candidate_identity_v2"),
@@ -36,8 +41,8 @@ SOURCES = {
     "/riesgo/exposicion": ("paper_positions", "paper_family_lifecycle", "PAPER_RISK_RECEIPTS"),
     "/riesgo/limites": ("paper_daily_risk", "PAPER_RISK_RECEIPTS"),
     "/riesgo/posiciones": ("paper_positions", "PAPER_EXIT_FILL_RECEIPTS"),
-    "/riesgo/liquidez": ("paper_positions", "EXIT_READER_RECEIPTS"),
-    "/riesgo/pnl": ("paper_positions", "PAPER_VALUATION_SERIES"),
+    "/riesgo/liquidez": ("paper_positions", "paper_fills", "paper_spot_sales", "paper_exit_intents", "paper_exit_assessments", "market_snapshots", "EXIT_READER_RECEIPTS"),
+    "/riesgo/pnl": ("paper_positions",),
     "/riesgo/event-risk": ("SHADOW_GENERATION", "PROVIDER_RECEIPTS"),
     "/analitica": ("paper_positions", "paper_cauciones"),
     "/analitica/senales": ("SHADOW_GENERATION", "ENTRY_SIGNAL_LAB"),
@@ -67,7 +72,10 @@ COMPARISONS = {
     "/analitica": ("SQL_BRACKET", ("LATEST_PAPER_CLOSE_PERIOD", "NET_WIN_RATE", "NET_PNL", "FEES", "LAST_CLOSE_PER_CURRENCY", "VISIBLE_MOTOR_VERSION_GROUPS")),
     "/trading": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS")),
     "/universo": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS", "PAPER_PHYSICAL_INVENTORY")),
-    "/universo/familias": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS")),
+    "/universo/familias": ("SQL_BRACKET", ("TEN_PAPER_FAMILIES", "REFERENCE_CATALOG_COUNTS", "PAPER_CATALOG_EVALUATED_COUNT")),
+    "/riesgo/liquidez": ("VISIBLE_TEXT_STRUCTURE", ("EXIT_LIQUIDITY_SCOPE", "RESIDUAL_BOOK_DEPTH_AND_CLOCK_FIELDS", "LINK_TO_CAPACITY_RECEIPTS")),
+    "/riesgo/pnl": ("VISIBLE_TEXT_STRUCTURE", ("REALIZED_PNL_NAVIGATION_LABEL", "PATRIMONIAL_DRAWDOWN_OWNER_LINK")),
+    **{path:("VISIBLE_TEXT_STRUCTURE", ("PAPER_SELECTION_SOURCE_LABEL",)) for path in PAPER_SELECTION_ROUTES},
     "/analitica/salidas": ("SQL_BRACKET", ("FIRST_10_CLOSED_LEDGER_IDENTITIES_CLOCKS_NET_GROSS_FEES_CLOSE_REASON",)),
     "/en-vivo/cierres": ("SQL_BRACKET", ("FIRST_10_TODAY_CLOSED_LEDGER_IDENTITIES_CLOCKS_NET_GROSS_FEES_CLOSE_REASON",)),
     "/en-vivo/posiciones": ("SQL_BRACKET", ("FIRST_10_OPEN_LEDGER_IDENTITIES_CLOCKS_ORIGINAL_SIZE_ENTRY_PRICE_FEES",)),
@@ -83,12 +91,16 @@ def classify(path):
     if base=="/validacion":
         base="/sistema/validacion"
     src=SOURCES[base]
-    if path.startswith("/trading?family_view=motores"):
-        src=("SHADOW_FAMILY_EXECUTION_RECEIPTS","SHADOW_GENERATION")
-    if path.startswith("/trading?family_view=fuentes"):
-        src=("FAMILY_SOURCE_RECEIPTS","PROVIDER_RECEIPTS")
+    if base in ("/trading", "/universo/familias"):
+        view=parse_qs(urlsplit(path).query).get("family_view", [None])
+        if view==["motores"]:
+            src=("SHADOW_FAMILY_EXECUTION_RECEIPTS","SHADOW_GENERATION")
+        elif view==["fuentes"]:
+            src=("FAMILY_SOURCE_RECEIPTS","PROVIDER_RECEIPTS")
+        elif view==["shadow"]:
+            src=("SHADOW_GENERATION","candidate_identity_v2","financial_instrument_catalog")
     mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
-    wording={"/trading":("SAMPLED_MOTIVE_SCOPE_TEXT",),"/universo/familias":("SAMPLED_MOTIVE_SCOPE_TEXT",),
+    wording={"/trading":("SAMPLED_MOTIVE_SCOPE_TEXT",),"/universo/familias":("FAMILY_COVERAGE_SCOPE_TEXT", "DISTINCT_ACTIVITY_LINKS", "SEPARATE_CATALOG_AND_SCANNER_CLOCKS"),
              "/analitica":("LIQUIDITY_NOT_DIRECTIONAL_EDGE_TEXT",),
              "/en-vivo/decisiones":("RECORD_ORIGIN_DISTINCT_FROM_DECLARED_QUOTE_PROVENANCE_TEXT",),
              **{p:("FI_LIQUIDITY_RECEIPT_SCOPE_WHEN_PRESENT",) for p in ("/analitica/salidas","/en-vivo/cierres","/en-vivo/posiciones")}}

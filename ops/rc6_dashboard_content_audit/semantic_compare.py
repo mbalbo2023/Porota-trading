@@ -466,6 +466,16 @@ def family_scope_text(panel,body,dialogs,cards,snapshot,path):
         total=sum(row["n"] for row in expected["paper"].values())
         checks["physical_total"]=[v for t,v,_ in cards if t=="Inventario físico por familia"]==[money(total,decimals=0)]
         checks["all_registry_not_admission"]="catálogo completo, no admisión PAPER" in norm(body)
+    elif path=="/universo/familias":
+        checks["coverage_not_activity"]=("Cobertura PAPER por familia · catálogo y escáner" in norm(body)
+            and "son universos con relojes propios" in norm(body)
+            and "no admisión ni ejecución PAPER" in norm(body)
+            and "Motivo observado del corte" not in norm(body))
+        required={"Variantes elegibles IOL", "Seleccionadas en el ciclo", "Pares frescos", "Corte del escáner", "Último inventario de origen", "Evaluación original de candidatos"}
+        checks["coverage_clock_and_count_fields"]=all(required<=set(fields) and "Motivo observado del corte" not in fields
+            for fields in observed.values())
+        for family,row in expected["paper"].items():
+            checks[f"ledger_{family}"]=observed.get(family,{}).get("Variantes en el registro de aptitud")==money(row["ledger"],decimals=0)
     else:
         checks["sampled_motive"]=("Motivo observado del corte" in norm(body) or any("Motivo observado del corte" in fields for fields in dialogs)) and "muestra de hasta 256 registros del ciclo" in norm(body) and "no es la causa de toda la familia" in norm(body)
     return {"matched":all(checks.values()),"checks":checks,"paper_families":len(observed),"reference_families":len(actual)}
@@ -478,6 +488,68 @@ def family_scope(root,item,snapshot,path):
       const s=matches[0];return {title:s.querySelector('h2').innerText,text:s.innerText,items:[...s.querySelectorAll('li')].map(li=>({
       text:li.innerText,links:[...li.querySelectorAll('a')].map(a=>[a.innerText,a.getAttribute('href')])}))};}""")
     return family_scope_text(panel,item["surface"]["text"],dialog_fields(item),extract_cards(root),snapshot,path)
+
+
+
+def trader_navigation_text(path, body, surface, dialogs):
+    """Visible source/UX assertions, not independent market or ledger proof."""
+    from semantic_scope import PAPER_SELECTION_ROUTES
+    body=norm(body)
+    title=surface["title"]
+    columns=surface["columns"]
+    links=[tuple(pair) for pair in surface["links"]]
+    n=surface["rows"]
+    checks={}
+    if path in PAPER_SELECTION_ROUTES:
+        sources=[norm(line) for line in surface["sources"]]
+        checks["paper_selection_source_label"]=any("Fuente: operational-selection.json.gz · selección operativa PAPER" in line for line in sources)
+        checks["no_shadow_fallback"]=not any("Fuente: CURRENT.json · laboratorio SHADOW" in line for line in sources)
+    elif path=="/universo/familias":
+        checks["coverage_not_activity"]=(title=="Cobertura PAPER por familia · catálogo y escáner"
+            and "Motivo observado del corte" not in columns and "Estado PAPER" not in columns)
+        expected={"Variantes en catálogo", "Variantes en el registro de aptitud", "Aptas en el registro de catálogo",
+                  "Variantes elegibles IOL", "Seleccionadas en el ciclo", "Pares frescos"}
+        checks["coverage_columns"]=expected<=set(columns)
+        for label,href in (("Ver seguimiento PAPER por familia","/trading"),
+            ("Ver observación SHADOW","/trading?family_view=shadow"),
+            ("Resultados SHADOW por familia","/trading?family_view=motores"),
+            ("Fuentes por familia","/trading?family_view=fuentes")):
+            checks["single_"+label]=(links.count((label,href))==1)
+    elif path=="/riesgo/liquidez":
+        expected={"Liquidez de salida observada","Cantidad remanente verificada","Profundidad del lado de salida",
+                  "Precio de salida observado","Reloj del libro de salida","Supervisor de salida"}
+        checks["exit_liquidity_not_position_duplicate"]=(title=="Liquidez de salida de posiciones PAPER · libro spot"
+            and expected<=set(columns) and "Cantidad original" not in columns and "Ganancia/pérdida PAPER" not in columns)
+        checks["quote_not_guaranteed_fill"]=("su unidad puede diferir de la del lote" in body
+            and "no acredita capacidad de cerrar todo el remanente ni continuidad de ejecución" in body)
+        checks["capacity_reservation_owner"]=links.count(("Consultar reserva y prioridad de lecturas de salida","/en-vivo/capacidad"))==1
+        # Actual row dialogs, not the separate technical reading-status dialog.
+        visible=[d for d in dialogs if "Instrumento" in d]
+        detail=expected | {"Unidad contractual", "Recepción del libro de salida", "Última supervisión", "Cobertura y lado de los libros"}
+        checks["visible_exit_detail_fields"]=len(visible)==n and all(detail<=set(d) for d in visible)
+    elif path=="/riesgo/pnl":
+        checks["realized_pnl_menu"]=(surface["menu"]=="P&L realizado" and title=="PnL por moneda · cierres PAPER")
+        checks["not_mislabeled_drawdown"]=("Drawdown" not in columns and all("Drawdown" not in fields for fields in dialogs)
+            and "El resultado de cierres no es drawdown patrimonial." in body)
+        checks["patrimonial_drawdown_owner"]=links.count(("Consultar drawdown de cartera PAPER ARS · Rendimiento real",
+            "/analitica/contrafactuales?channel=rendimiento"))==1
+    else:
+        raise ValueError("TRADER_NAV_SCOPE_NOT_MAPPED")
+    checks["no_duplicate_column_labels"]=len(columns)==len(set(columns))
+    return {"matched":all(checks.values()),"checks":checks,"row_samples":n,"independent_source_verified":False}
+
+
+def trader_navigation_scope(root,item,path):
+    # Keep raw DOM local. Even on tablet, the generic dialog witness proves
+    # secondary columns appear in the opened detail; compare their contracts here.
+    surface=root.evaluate("""n => {const t=n.querySelector('#main-table');
+       return {title:t?.querySelector('caption')?.textContent.trim()||'',
+       columns:[...(t?.querySelectorAll('thead th')||[])].map(e=>e.textContent.trim()),
+       rows:t?.querySelectorAll('tr[data-row]').length||0,
+       sources:[...n.querySelectorAll('#main-table-panel .source-line')].filter(e=>e.getClientRects().length).map(e=>e.innerText),
+       menu:document.querySelector('.subnav a[aria-current="page"]')?.innerText.trim()||'',
+       links:[...n.querySelectorAll('a[href]')].filter(e=>e.getClientRects().length&&!e.closest('dialog:not([open])')).map(a=>[a.innerText.trim(),a.getAttribute('href')])};}""")
+    return trader_navigation_text(path,item["surface"]["text"],surface,dialog_fields(item))
 
 
 def performance_scope_text(body,dialogs,snapshot):
