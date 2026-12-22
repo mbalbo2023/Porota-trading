@@ -49,7 +49,7 @@ jobs:
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
-          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = aa9d9feda8a59334d2bab9486b79586d86f584d2
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = a64310aa0050e44e01350e5f83d60465baab8297
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
@@ -126,3 +126,5 @@ jobs:
 # One-shot T10 observation; reuse existing bounded diagnostic, no new scheduler.
 
 # One-shot OPEN observation initiated by operator request (2026-12-22T13:30Z).
+
+# Second bounded OPEN measurement to discriminate startup vs persistent load; no schedule.
