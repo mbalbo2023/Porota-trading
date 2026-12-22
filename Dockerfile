@@ -54,6 +54,8 @@ RUN --network=none pip install --no-index --no-deps --require-hashes --no-compil
        -type f -name '*.pyc' -delete
 
 FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+# Existing scheduler jobs require GNU timeout; enforce in the immutable release image.
+RUN /usr/bin/timeout --version | grep -q "GNU coreutils" && /usr/bin/timeout --signal=TERM --kill-after=2s 1s /bin/true
 
 # Code and artifact provenance tests run in this exact image; Git is required
 # by their real checkout fixtures. Native ABI checks also require readelf.

@@ -953,6 +953,15 @@ def _observe_structured_public_capture(store):
         _sync_state(store, "BYMA_STRUCTURED_CAPTURE", "ROJO", 0, detail)
 
 
+def _plain_public_probe_due(phase, last_check, now):
+    # Web availability diagnostics only; not a native market-data or
+    # admission receipt. Two synchronous HTTP probes must not delay PAPER
+    # scanner dispatch or preopen. Keep the actual observed clock; the
+    # structured local publication follows its separate live/cierre cadence.
+    return (operations.postclose_maintenance_start(phase, datetime.fromtimestamp(now, TZ))
+            and now - last_check >= PUBLIC_CHECK_SECONDS)
+
+
 def _public_probe(store, *, structured=False):
     if structured:
         return _observe_structured_public_capture(store)
@@ -4751,7 +4760,7 @@ def run():
                             last_caucion_live_refresh=time.time()
                     except Exception as exc:
                         store.event("CAUCION_LIVE_BOOK_REFRESH_ERROR", type(exc).__name__)
-                if time.time() - last_public_check >= PUBLIC_CHECK_SECONDS:
+                if _plain_public_probe_due(phase, last_public_check, time.time()):
                     _public_probe(store)
                     last_public_check = time.time()
                 should_capture = phase == "OPEN" and time.time() - last_structured_capture >= PUBLIC_STRUCTURED_CAPTURE_SECONDS

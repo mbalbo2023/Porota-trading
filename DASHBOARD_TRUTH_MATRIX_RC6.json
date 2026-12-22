@@ -2282,7 +2282,7 @@
       "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
       "ready_counter_authority": "NOT_APPLICABLE",
       "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Riesgo > P&L / Drawdown",
+      "title_or_surface": "Riesgo > P&L realizado",
       "write_route": false
     },
     {

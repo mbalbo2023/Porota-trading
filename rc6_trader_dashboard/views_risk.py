@@ -325,6 +325,57 @@ def fund_risk_panel(p):
             f"<p>{note}</p><a href='/trading/tesoreria#fondos'>Ver suscripciones y rescates</a></section>")
 
 
+
+# A book with positive depth is not a guarantee that an entire residual lot
+# can exit, nor is the most recent valuation necessarily an executable quote.
+# Preserve the exact quote-reader and ledger terms rather than inferring a fill.
+EXIT_LIQUIDITY = fields(
+    "symbol|Instrumento;executable_mark|Liquidez de salida observada|status;"
+    "remaining_quantity|Cantidad remanente verificada|exact_number;"
+    "bid_depth|Profundidad del lado de salida|exact_number;"
+    "exit_quote_price|Precio de salida observado|exact_cash;"
+    "exit_quote_at|Reloj del libro de salida|datetime;exit_state|Supervisor de salida|status")
+
+
+def exit_liquidity_detail(row):
+    # Keep the observed book clock separate from the valuation and supervision
+    # clocks. The existing receipt also distinguishes BID from ASK by side.
+    core = fields("side|Lado de la posición;unit|Unidad contractual;"
+                  "exit_quote_received_at|Recepción del libro de salida|datetime;"
+                  "mark|Marca indicativa|exact_cash;mark_as_of|Reloj de la marca|datetime;"
+                  "freshness|Frescura de la marca (no del libro de salida)|status;"
+                  "supervised_at|Última supervisión|datetime;exit_due_at|Intención de salida desde|datetime;"
+                  "exit_reason|Motivo de salida o bloqueo;"
+                  "sale_summary|Ventas parciales;estimated_exit_cost|Costo estimado de salida con tarifa PAPER de entrada, sin rebaja|exact_cash;"
+                  "trajectory_coverage|Cobertura y lado de los libros;trajectory_reason|Alcance de la medición")
+    retained = {"maxhold_at", "maxhold_remaining", "eod_at", "eod_remaining", "trigger", "workers",
+                "exit_original_cause", "exit_original_assessment", "exit_latest_assessment",
+                "exit_remaining_before", "exit_first_fill_latency_ms", "exit_final_fill_latency_ms",
+                "features.fixed_income_runtime_evidence.depth_size_unit", "entry_economic_scope",
+                "entry_economic_scope_reason", "observed_liquidation_net"}
+    return core + tuple(field for field in POSITION_DETAIL(row)
+                        if field.key in retained or field.key.startswith("carry."))
+
+
+def render_exit_liquidity(p, destination, tab):
+    page = p.positions()
+    # Missing receipts never become a zero depth or a claim of no blocked exits.
+    for row in page.rows:
+        row.setdefault("remaining_quantity_reason", "El ledger no acredita la cantidad remanente de esta posición.")
+        row.setdefault("exit_state_reason", "Falta un estado de intención de salida acreditado para esta posición.")
+        row.setdefault("exit_due_at_reason", "El ledger no publica una intención de salida acreditada en este corte.")
+        row.setdefault("supervised_at_reason", "El ledger no publica un reloj de supervisión para esta posición.")
+    page.empty_message = "Sin posiciones spot PAPER abiertas en el ledger consultado."
+    return ("<p class='source-line'><a class='button' href='/riesgo/posiciones'>Ver posiciones y exposición individual</a> "
+            "<a class='button' href='/en-vivo/capacidad'>Consultar reserva y prioridad de lecturas de salida</a> "
+            "<a href='/trading/tesoreria'>Rescates FCI</a> · <a href='/trading/cauciones'>Vencimientos de cauciones</a></p>"
+            + render_table(p, destination, tab, page, "Liquidez de salida de posiciones PAPER · libro spot", EXIT_LIQUIDITY,
+                           exit_liquidity_detail, note=("Cantidad remanente: ledger PAPER y ventas conciliadas. Intención y supervisión: recibos EXIT. Precio, profundidad y reloj: "
+                           "market_snapshots, libro exacto de mercado validado al corte. Profundidad del lado de salida (BID para largo, ASK para corto); su unidad puede diferir de la del lote. "
+                           "Un libro fresco con profundidad positiva no acredita capacidad de cerrar todo el remanente ni continuidad de ejecución. "
+                           "La reserva de lecturas del selector es una medición aparte, no una garantía individual de salida.")))
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         balances = p.balances()
@@ -362,15 +413,19 @@ def render(p, destination, tab):
                             fields("family|Familia;market|Mercado;settlement|Plazo;mark|Marca por unidad|money;mark_as_of|Reloj del libro|datetime;equity_as_of|Reloj del patrimonio|datetime;cash_multiplier|Factor monetario"),
                             identity=False, evidence=False,
                             note="La valuación usa la cantidad residual y la marca vigente. La proporción exige patrimonio de la misma moneda y del mismo corte.")
-    if tab in {"posiciones", "liquidez"}:
-        return portfolio_bridge(p) + render_table(
+    if tab == "posiciones":
+        return (portfolio_bridge(p) + render_table(
                             p, destination, tab, p.positions(), dict(destination.tabs)[tab] + " · libro spot", POSITIONS, POSITION_DETAIL,
                             note="La liquidez de salida exige un libro vigente de la variante.")
+                + "<p><a class='button' href='/riesgo/liquidez'>Ver liquidez de salida de las posiciones</a></p>")
+    if tab == "liquidez":
+        return render_exit_liquidity(p, destination, tab)
     if tab == "pnl":
         detail = tuple(field for field in PERFORMANCE_DETAIL if field.key not in {"drawdown", "holding_time"})
         return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres PAPER", PERFORMANCE, detail,
                             identity=False, evidence=False,
-                            note="El ledger de simulación PAPER atribuye el resultado realizado y los costos por estrategia, familia y moneda. El promedio neto por cierre es histórico, no un pronóstico.")
+                            note="El ledger de simulación PAPER atribuye el resultado realizado y los costos por estrategia, familia y moneda. El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
+                            "<p><a class='button' href='/analitica/contrafactuales?channel=rendimiento'>Consultar drawdown de cartera PAPER ARS · Rendimiento real</a></p>")
     return render_table(p, destination, tab, event_risk_page(p), "Event Risk · observación SHADOW",
                         fields("symbol|Identidad;mode|Canal|status;state|Evento|status;as_of|Reloj del evento|datetime;reason|Motivo"),
                         fields("decision_effect|Efecto;source|Fuente;cut_at|Reloj del corte|datetime"),

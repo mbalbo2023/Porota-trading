@@ -1225,8 +1225,14 @@ def audit_execution_clock(panel, installed):
     if installed:
         require(abs((datetime.now(timezone.utc) - seen).total_seconds()) <= 120,
                 "DASHBOARD_FAMILY_REQUEST_CLOCK_STALE")
+    require(re.fullmatch(r"\d+", fields.get("offset", "")) and
+            re.fullmatch(r"\d+", fields.get("visibleTotal", "")) and
+            fields.get("paginationReset") in {"true", "false"},
+            "DASHBOARD_FAMILY_PAGINATION_RECEIPT_MISSING")
     result = {"market_phase": phase, "date_art": fields["dateArt"], "viewed_at": fields["viewedAt"],
-              "scope": fields["scope"]}
+              "scope": fields["scope"], "offset": int(fields["offset"]),
+              "visible_total": int(fields["visibleTotal"]), "pagination_reset": fields["paginationReset"] == "true",
+              "family_snapshot": fields.get("familySnapshot", "")}
     if fields["scope"] not in CUTS:
         require(fields["scope"] in {"UNAVAILABLE", "INVALID"}, "DASHBOARD_FAMILY_CUT_UNKNOWN")
         return result
@@ -1235,6 +1241,8 @@ def audit_execution_clock(panel, installed):
             and CUTS[fields["scope"]] in panel.inner_text()
             and panel.locator("time").nth(1).inner_text() == clock(cut, include_year=True),
             "DASHBOARD_FAMILY_CUT_UNVERIFIED")
+    require(re.fullmatch("[a-f0-9]{64}", result["family_snapshot"]),
+            "DASHBOARD_FAMILY_SNAPSHOT_UNVERIFIED")
     result.update(as_of=fields["asOf"], generation_id=fields["generation"])
     for attribute, key in (("sourceSha", "source_sha"), ("sourceTree", "source_tree")):
         if fields.get(attribute):
@@ -1367,11 +1375,29 @@ def audit_execution_case(page, button, family, observation):
         require(button.evaluate("b => document.activeElement === b"), "DASHBOARD_FAMILY_DIALOG_FOCUS_LOST")
 
 
+def family_pagination_reset(observation, pages, offset, visible_text):
+    """Validate actual navigation, rather than assigning the requested offset."""
+    if observation["pagination_reset"]:
+        require(offset > 0 and pages and observation["offset"] == 0 and
+                observation["family_snapshot"] != pages[0]["family_snapshot"] and
+                "Se volvió a la primera página" in visible_text,
+                "DASHBOARD_FAMILY_PAGINATION_RESET_INVALID")
+        return True
+    require(observation["offset"] == offset and
+            (not pages or all(observation[field] == pages[0][field]
+                              for field in ("family_snapshot", "generation_id", "visible_total"))),
+            "DASHBOARD_FAMILY_SNAPSHOT_MIXED")
+    return False
+
+
 def audit_family_execution(page, base_url, receipt, *, installed):
     from rc6_trader_dashboard.family_execution import DISPLAY_PER_FAMILY, FAMILIES, FAMILY_NAMES, TITLE, execution_url
     from rc6_shadow_runtime.family_execution import INDEX_ROWS
 
-    proof = receipt["family_execution"] = {"state": "NO_VERIFICADO", "families": {}}
+    proof = receipt["family_execution"] = {
+        "state": "NO_VERIFICADO", "families": {}, "pagination_coverage": {},
+        "scope": "ROWS_VERIFIED_WITHIN_ONE_SNAPSHOT_PER_FAMILY",
+    }
     path = "/trading"
     target = base_url + execution_url(path)
     link = page.get_by_role("link", name=TITLE, exact=True)
@@ -1386,8 +1412,17 @@ def audit_family_execution(page, base_url, receipt, *, installed):
             for offset in range(0, DISPLAY_PER_FAMILY + INDEX_ROWS, 10):
                 panel = page.locator("#family-execution")
                 observation = audit_execution_clock(panel, installed)
+                # The producer keeps only its current cut. On drift the UI
+                # restarts explicitly instead of pretending this is offset N
+                # of the previous cut. Keep only the verified coherent prefix.
+                if family_pagination_reset(observation, pages, offset,
+                                           panel.inner_text() if observation["pagination_reset"] else ""):
+                    proof["pagination_coverage"][key] = {
+                        "state": "PARTIAL_SNAPSHOT_CHANGED", "next_offset_not_verified": offset,
+                        "replacement_generation": observation.get("generation_id"),
+                    }
+                    break
                 pages.append(observation)
-                observation["offset"] = offset
                 require(panel.get_by_role("link", name="Consultar fuentes de " + FAMILY_NAMES[key], exact=True).is_visible(),
                         "DASHBOARD_FAMILY_REFERENCE_LINK_MISSING")
                 rows = observation["rows"] = []
@@ -1395,14 +1430,23 @@ def audit_family_execution(page, base_url, receipt, *, installed):
                     rows.append(audit_execution_case(page, button, FAMILY_NAMES[key], observation))
                 more = page.locator("#family-cases-panel").get_by_role("link", name="Mostrar 10 más", exact=True)
                 if not more.count():
+                    require(sum(len(cut["rows"]) for cut in pages) == observation["visible_total"],
+                            "DASHBOARD_FAMILY_PAGINATION_INCOMPLETE")
+                    proof["pagination_coverage"][key] = {"state": "COMPLETE_VISIBLE_SNAPSHOT"}
                     break
                 href = more.get_attribute("href")
                 query = parse_qs(urlsplit(href).query)
                 require(urlsplit(href).path == path and query == {"family_view": ["motores"], "family": [key],
-                        "offset": [str(offset + 10)]} and click_document(page, more, base_url + href, {}).ok,
+                        "offset": [str(offset + 10)], "family_snapshot": [observation["family_snapshot"]]}
+                        and click_document(page, more, base_url + href, {}).ok,
                         "DASHBOARD_FAMILY_PAGINATION_INVALID")
             else:
                 raise ValueError("DASHBOARD_FAMILY_INDEX_EXCEEDS_BOUND")
+            coverage = proof["pagination_coverage"][key]
+            coverage.update(rows_verified=sum(len(cut["rows"]) for cut in pages),
+                            visible_total=pages[0]["visible_total"], family_snapshot=pages[0]["family_snapshot"])
+        proof["pagination_complete"] = all(coverage["state"] == "COMPLETE_VISIBLE_SNAPSHOT"
+                                           for coverage in proof["pagination_coverage"].values())
         observed = all(any(row.get("reason") and not row["reason"].startswith("SHADOW_")
                            for cut in pages for row in cut["rows"]) for pages in proof["families"].values())
         if installed:
@@ -1578,20 +1622,43 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                     audit_route(page, base_url, path, view, row)
                     if row["verified"]:
                         if path in {"/trading", "/universo/familias"}:
-                            families = page.get_by_role("table", name="Seguimiento PAPER por familia", exact=True)
+                            trading = path == "/trading"
+                            activity_title = "Seguimiento PAPER por familia"
+                            coverage_title = "Cobertura PAPER por familia · catálogo y escáner"
+                            families = page.get_by_role("table", name=activity_title if trading else coverage_title, exact=True)
                             expect(families).to_be_visible()
+                            expect(page.get_by_role("table", name=coverage_title if trading else activity_title, exact=True)).to_have_count(0)
                             labels = families.locator("td[data-label='Familia']").all_text_contents()
                             require(len(labels) == len(FAMILIES) and set(labels) == FAMILIES,
                                     "DASHBOARD_PAPER_FAMILY_COVERAGE_INCOMPLETE")
                             shadow_link = page.get_by_role("link", name="Ver observación SHADOW", exact=True)
-                            expect(shadow_link).to_have_attribute("href", path + "?family_view=shadow")
+                            expect(shadow_link).to_have_attribute("href", "/trading?family_view=shadow")
                             row["paper_family_coverage"] = sorted(labels)
-                            if path == "/trading":
+                            if trading:
+                                expect(families.get_by_role("columnheader", name="Motivo observado del corte", exact=True)).to_be_visible()
                                 row["family_source_queries"] = audit_family_sources(page, base_url)
                                 audit_family_execution(page, base_url, receipt, installed=installed)
                             else:
+                                for label in ("Variantes en catálogo", "Variantes en el registro de aptitud", "Aptas en el registro de catálogo",
+                                              "Variantes elegibles IOL", "Seleccionadas en el ciclo", "Pares frescos"):
+                                    expect(families.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
+                                expect(families.get_by_role("columnheader", name="Motivo observado del corte", exact=True)).to_have_count(0)
+                                expect(page.get_by_role("link", name="Ver seguimiento PAPER por familia", exact=True)).to_have_attribute("href", "/trading")
                                 expect(page.get_by_role("link", name="Resultados SHADOW por familia", exact=True)).to_have_attribute(
-                                    "href", path + "?family_view=motores")
+                                    "href", "/trading?family_view=motores")
+                                expect(page.get_by_role("link", name="Fuentes por familia", exact=True)).to_have_attribute(
+                                    "href", "/trading?family_view=fuentes")
+                        if path == "/riesgo/liquidez":
+                            quotes = page.get_by_role("table", name="Liquidez de salida de posiciones PAPER · libro spot", exact=True)
+                            expect(quotes).to_be_visible()
+                            for label in ("Liquidez de salida observada", "Cantidad remanente verificada", "Profundidad del lado de salida",
+                                          "Precio de salida observado", "Reloj del libro de salida", "Supervisor de salida"):
+                                expect(quotes.get_by_role("columnheader", name=label, exact=True)).to_be_visible()
+                            expect(quotes.get_by_role("columnheader", name="Cantidad original", exact=True)).to_have_count(0)
+                            expect(page.get_by_role("link", name="Consultar reserva y prioridad de lecturas de salida", exact=True)).to_have_attribute("href", "/en-vivo/capacidad")
+                        if path == "/riesgo/pnl":
+                            expect(page.get_by_role("link", name="Consultar drawdown de cartera PAPER ARS · Rendimiento real", exact=True)).to_have_attribute(
+                                "href", "/analitica/contrafactuales?channel=rendimiento")
                         if path == "/trading/tesoreria":
                             audit_fci_paper(page, base_url, receipt, installed=installed)
                         if path == "/analitica/experimentos":

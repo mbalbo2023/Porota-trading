@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import sqlite3
+from urllib.parse import parse_qsl, urlsplit
 
 from bs4 import BeautifulSoup
 import pytest
@@ -184,6 +185,127 @@ def test_filter_pagination_and_search_preserve_family_and_state(desk):
     assert len(view.select("#family-cases tr[data-row]")) == 10
     more = view.find("a", string="Mostrar 10 más")
     assert all(item in more["href"] for item in ("family_view=motores", "family=FCI", "state=EVALUATED", "q=FONDO", "offset=10"))
-    assert len(page(family="FCI", state="EVALUATED", q="FONDO", offset=10).select("#family-cases tr[data-row]")) == 3
+    query = dict(parse_qsl(urlsplit(more["href"]).query))
+    assert query["family_snapshot"] == view.select_one("#family-execution")["data-family-snapshot"]
+    second = page(**query)
+    assert len(second.select("#family-cases tr[data-row]")) == 3
+    assert second.select_one("#family-execution")["data-offset"] == "10"
+    assert second.select_one("#family-execution")["data-pagination-reset"] == "false"
+    previous = dict(parse_qsl(urlsplit(second.find("a", string="Mostrar menos")["href"]).query))
+    assert previous["family_snapshot"] == query["family_snapshot"]
+    assert len(page(**previous).select("#family-cases tr[data-row]")) == 10
     assert not page(family="BONOS", state="EVALUATED").select("#family-cases tr[data-row]")
     assert not page(family="FCI", q="<script>").select("#family-cases tr[data-row]")
+
+def evaluated_rows(count, start=0):
+    return [{"family": "FCI", "state": "EVALUATED", "instrument": f"FONDO{i}", "currency": "ARS",
+             "reason": "FCI_OUTSIDE_CASH_PARKING_MANDATE", "source_at": OPEN.isoformat(),
+             "reference": f"REF{i}"} for i in range(start, start + count)]
+
+
+def row_symbols(view):
+    return [cell.text for cell in view.select("#family-cases tr[data-row] td[data-label='Instrumento']")]
+
+
+def test_generation_drift_restarts_authenticated_http_navigation_without_mixing_rows(desk, monkeypatch):
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    root, _page = desk
+    app = FastAPI()
+    def authorize(_token, header, _cookie):
+        if header != "Bearer local-test":
+            raise HTTPException(401, "test authorization")
+    routes.install(app, authorize, lambda: root.parent / "paper.sqlite")
+    monkeypatch.setattr(routes, "Store", partial(Store, now=CLOSED))
+    payload = {**sample(), "rows": evaluated_rows(13), "counts": {"FCI": {"EVALUATED": 13}}}
+    cut(root, payload, "family")
+
+    with TestClient(app) as client:
+        for path in ("/trading", "/universo/familias"):
+            # Revert to first receipt for each independent route.
+            cut(root, payload, "family")
+            start = path + "?family_view=motores&family=FCI&state=EVALUATED&q=FONDO"
+            assert client.get(start).status_code == 401
+            headers = {"Authorization": "Bearer local-test"}
+            def get(url):
+                response = client.get(url, headers=headers)
+                assert response.status_code == 200 and "no-store" in response.headers["Cache-Control"]
+                return BeautifulSoup(response.text, "html.parser")
+            first = get(start)
+            assert row_symbols(first) == [f"FONDO{i}" for i in range(10)]
+            old_more = first.find("a", string="Mostrar 10 más")["href"]
+            old_snapshot = first.select_one("#family-execution")["data-family-snapshot"]
+            # A publish inserts a new case and reorders existing rows.
+            changed = {**payload, "rows": evaluated_rows(1, 99) + list(reversed(payload["rows"])),
+                       "counts": {"FCI": {"EVALUATED": 14}}}
+            cut(root, changed, "family")
+            restarted = get(old_more)
+            panel = restarted.select_one("#family-execution")
+            assert panel["data-offset"] == "0" and panel["data-pagination-reset"] == "true"
+            assert panel["data-family-snapshot"] != old_snapshot
+            assert "Se volvió a la primera página" in panel.text
+            assert row_symbols(restarted)[0] == "FONDO99"
+            new_more = restarted.find("a", string="Mostrar 10 más")["href"]
+            second = get(new_more)
+            assert second.select_one("#family-execution")["data-offset"] == "10"
+            assert second.select_one("#family-execution")["data-pagination-reset"] == "false"
+            assert sorted(row_symbols(restarted) + row_symbols(second)) == sorted(
+                row["instrument"] for row in changed["rows"])
+
+
+def test_replaced_index_restarts_same_generation_without_false_completeness(desk):
+    root, page = desk
+    payload = {**sample(), "rows": evaluated_rows(12), "rows_total": 25,
+               "counts": {"FCI": {"EVALUATED": 25}}}
+    base = {k: v for k, v in payload.items() if k not in ("source_sha", "source_tree")}
+    index = {"cut": digest(base), "rows": evaluated_rows(13, 12), "sha": SHA, "tree": TREE}
+    payload["index_digest"] = digest(index)
+    cut(root, payload, "family")
+    with EvidenceFiles(root) as files:
+        files.write(producer.INDEX, index)
+    first = page(family="FCI", q="FONDO", state="EVALUATED")
+    panel = first.select_one("#family-execution")
+    assert panel["data-visible-total"] == "25"
+    old_query = dict(parse_qsl(urlsplit(first.find("a", string="Mostrar 10 más")["href"]).query))
+    # Same CUT, but concurrent replacement of the INDEX: no valid overflow.
+    with EvidenceFiles(root) as files:
+        files.write(producer.INDEX, {**index, "cut": "different-cut"})
+    restarted = page(**old_query)
+    changed = restarted.select_one("#family-execution")
+    assert changed["data-generation"] == panel["data-generation"]
+    assert changed["data-family-snapshot"] != panel["data-family-snapshot"]
+    assert (changed["data-visible-total"], changed["data-offset"], changed["data-pagination-reset"]) == ("12", "0", "true")
+    assert "Cobertura parcial" in restarted.text
+    assert row_symbols(restarted) == row_symbols(first)
+    next_query = dict(parse_qsl(urlsplit(restarted.find("a", string="Mostrar 10 más")["href"]).query))
+    assert len(row_symbols(page(**next_query))) == 2
+
+
+def test_offset_without_snapshot_and_changed_filters_cannot_skip_to_an_unverified_page(desk):
+    root, page = desk
+    payload = {**sample(), "rows": evaluated_rows(13), "counts": {"FCI": {"EVALUATED": 13}}}
+    cut(root, payload, "family")
+    first = page(family="FCI", state="EVALUATED")
+    next_query = dict(parse_qsl(urlsplit(first.find("a", string="Mostrar 10 más")["href"]).query))
+    for changed in ({"family_snapshot": ""}, {"family_snapshot": next_query["family_snapshot"] + "X"}, {"q": "FONDO1"}):
+        restarted = page(**{**next_query, **changed})
+        panel = restarted.select_one("#family-execution")
+        assert (panel["data-offset"], panel["data-pagination-reset"]) == ("0", "true")
+
+def test_auditor_refuses_cross_generation_offsets_and_accepts_only_explicit_reset():
+    from scripts.rc6_dashboard_playwright_postdeploy import family_pagination_reset
+    first = {"generation_id": "g1", "family_snapshot": "s1", "visible_total": 25,
+             "pagination_reset": False, "offset": 0}
+    second = {**first, "offset": 10}
+    assert not family_pagination_reset(first, [], 0, "")
+    assert not family_pagination_reset(second, [first], 10, "")
+    for changed in ({"generation_id": "g2"}, {"family_snapshot": "s2"}, {"visible_total": 24}, {"offset": 0}):
+        with pytest.raises(ValueError, match="DASHBOARD_FAMILY_SNAPSHOT_MIXED"):
+            family_pagination_reset({**second, **changed}, [first], 10, "")
+    reset = {**first, "family_snapshot": "s2", "visible_total": 12, "pagination_reset": True}
+    assert family_pagination_reset(reset, [first], 10, "Se volvió a la primera página")
+    for invalid in ({**reset, "family_snapshot": "s1"}, {**reset, "offset": 10}):
+        with pytest.raises(ValueError, match="DASHBOARD_FAMILY_PAGINATION_RESET_INVALID"):
+            family_pagination_reset(invalid, [first], 10, "Se volvió a la primera página")
+    with pytest.raises(ValueError, match="DASHBOARD_FAMILY_PAGINATION_RESET_INVALID"):
+        family_pagination_reset(reset, [first], 10, "")

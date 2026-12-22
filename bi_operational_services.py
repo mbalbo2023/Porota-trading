@@ -943,18 +943,49 @@ def send_closing_summary(store):
     return 'EN_COLA'
 
 
+def postclose_maintenance_start(phase, at):
+    """Dispatch only in the evening CLOSED window, never before the next wheel.
+
+    The observed phase must be CLOSED and the audited daily source
+    publication floor must pass (including the extended T+1 source
+    collection window). This is unrelated to PAPER admission itself: only
+    ancillary dispatch waits. It does not cancel an in-flight request or
+    backup, and unknown calendar/source evidence does not authorize a start.
+    """
+    if phase != "CLOSED":
+        return False
+    try:
+        from ak_byma_calendar import ANIOS_AUDITADOS
+        from co_market_sessions_hf6 import byma_eod_publication_floor
+        if at.tzinfo is None or at.utcoffset() is None:
+            return False
+        local = at.astimezone(TZ)
+        if local.date().year not in ANIOS_AUDITADOS:
+            return False
+        return (local.time() >= BYMA_PAPER_SPOT_CLOSE
+                and local >= byma_eod_publication_floor(local))
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return False
+
+
 def service_tick(store, phase, force=False):
     """Trabajos no críticos; cada familia conserva su propio TTL."""
     init_schema(store)
     if force or _job_due(store, "SRE_SNAPSHOT", 300):
         collect_sre(store)
-    if not backups_suspended():
-        if force or _job_due(store, "DAILY_BACKUP", 20 * 3600):
-            create_backup(store, force=force)
-        if force or _job_due(store, "HISTORY_BACKUP", 20 * 3600):
-            create_history_backup(store, force=force)
-    if force or _job_due(store, "FINANCIAL_REFRESH", 12 * 3600):
-        refresh_financial(store)
+    # These synchronous maintenance jobs have no PAPER admission/EXIT
+    # consumer. An expired TTL is only eligibility, not authority to reserve
+    # the scanner during PREOPEN/OPEN. Do not stamp an attempt until actually
+    # run; CLOSED will pick up overdue work. A force request must also respect
+    # that phase and the operator's backup suspension.
+    if postclose_maintenance_start(phase, datetime.now(TZ)):
+        if not backups_suspended():
+            if force or _job_due(store, "DAILY_BACKUP", 20 * 3600):
+                create_backup(store, force=force)
+            if force or _job_due(store, "HISTORY_BACKUP", 20 * 3600):
+                create_history_backup(store, force=force)
+        if force or _job_due(store, "FINANCIAL_REFRESH", 12 * 3600):
+            refresh_financial(store)
     news_enabled = os.getenv("PAPER_NEWS_INGEST_ENABLED", "false").lower() in {"1", "true", "yes"}
     if news_enabled and (force or _job_due(store, "NEWS_REFRESH", 45 * 60)):
         refresh_news(store)

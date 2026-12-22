@@ -1,12 +1,49 @@
-from pathlib import Path
+"""Scheduler rows may describe receipts, but never infer liveness or fills."""
+
+from de_scheduler_catalog_hf6 import internal_rows, WORKER_RECEIPT_JOBS
+
+STAMP = "2026-12-21T17:00:00-03:00"
+ATTEMPT = "2026-12-21T16:55:00-03:00"
 
 
-def test_scheduler_catalog_excludes_disabled_contract_and_caucion_jobs_from_active_rows():
-    source = Path("de_scheduler_catalog_hf6.py").read_text(encoding="utf-8")
+def test_historical_non_runtime_rows_stay_excluded():
+    keys = ["CAUCION_CASH_SWEEP", "CAUCION_OLD", "SCALPING_IOL", "SCALP_OLD",
+            "FCI_PAPER_TICK", "CONTRACT_EVIDENCE_CAUCIONES"]
+    rows = internal_rows([{"job_key": key, "last_run_at": STAMP, "state": "VERDE"} for key in keys])
+    assert not set(keys).intersection(row["key"] for row in rows)
 
-    assert "DISABLED_SCOPE_JOB_PREFIXES" in source
-    assert '"CAUCION_",' in source
-    assert '"CONTRACT_EVIDENCE_",' in source
-    assert '"SCALP",' in source
-    assert "for job in active_internal_jobs():" in source
-    assert "if key in known or not _is_active_scope_job(key):" in source
+
+def test_explicit_worker_receipts_not_confused_with_legacy_jobs_or_proven_liveness():
+    receipts = [
+        {"job_key": key, "receipt_at": STAMP, "last_run_at": ATTEMPT, "detail": "HOLD",
+         "evidence_table": table} for key, table in WORKER_RECEIPT_JOBS.items()
+    ]
+    receipts.extend([{"job_key": "CONTRACT_EVIDENCE_CAUCIONES", "receipt_at": STAMP,
+                      "evidence_table": "paper_caucion_cash_sweep_state"},
+                     {"job_key": "CAUCION_OLD", "receipt_at": STAMP,
+                      "evidence_table": "paper_caucion_cash_sweep_state"}])
+    by = {row["key"]: row for row in internal_rows([], worker_receipts=receipts)}
+    assert set(WORKER_RECEIPT_JOBS) <= by.keys()
+    assert "CONTRACT_EVIDENCE_CAUCIONES" not in by
+    assert "CAUCION_OLD" not in by
+    for key, source in WORKER_RECEIPT_JOBS.items():
+        row = by[key]
+        assert row["state"] == "RECIBO_PERSISTIDO"
+        assert row["last_run_at"] == ATTEMPT
+        assert row["last_success_at"] is None and row["next_run_at"] is None
+        assert row["evidence_table"] == source and "liveness NO_VERIFICADO" in row["detail"]
+    assert "30 s" in by["CAUCION_CASH_SWEEP"]["description"]
+    assert "5 min" in by["FCI_PAPER_TICK"]["description"] and "Subtarea" in by["FCI_PAPER_TICK"]["description"]
+
+
+def test_no_attempt_clock_inferred_from_heartbeat():
+    receipts = [{"job_key": "CAUCION_CASH_SWEEP", "receipt_at": STAMP, "last_run_at": None,
+                 "evidence_table": WORKER_RECEIPT_JOBS["CAUCION_CASH_SWEEP"]},
+                {"job_key": "SCALPING_IOL", "receipt_at": STAMP, "last_run_at": "2026-12-21T17:05:00-03:00",
+                 "evidence_table": WORKER_RECEIPT_JOBS["SCALPING_IOL"]},
+                {"job_key": "FCI_PAPER_TICK", "receipt_at": STAMP, "last_run_at": ATTEMPT,
+                 "evidence_table": "wrong"}]
+    by = {row["key"]: row for row in internal_rows([], worker_receipts=receipts)}
+    assert by["CAUCION_CASH_SWEEP"]["last_run_at"] is None
+    assert by["SCALPING_IOL"]["last_run_at"] is None
+    assert "FCI_PAPER_TICK" not in by

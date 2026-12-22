@@ -1021,12 +1021,16 @@ def artifact(p, kind):
             mono_next = instant(row.get("next_elapse_monotonic_at"))
             deadlines = [stamp for stamp in (wall_next, mono_next) if stamp is not None]
             last_trigger = systemd_clock(row.get("last_trigger"))
+            service_started = systemd_clock(row.get("service_started_at"))
+            service_finished = systemd_clock(row.get("service_finished_at"))
             if not current:
                 snapshot_reason = ("Venció el snapshot del exportador systemd." if snapshot_freshness == "STALE"
                                    else "El exportador systemd no publicó un snapshot OK con reloj válido.")
                 reason = f"{snapshot_reason} Último resultado: {outcome}." if outcome else snapshot_reason
             row = {**row, "state": row_state if current else UNKNOWN,
-                   "enabled": enabled, "active": active,
+                   "enabled": enabled, "active": active, "snapshot_budget_seconds": budget,
+                   "service_started_clock": service_started.isoformat() if service_started else None,
+                   "service_finished_clock": service_finished.isoformat() if service_finished else None,
                    "next_run": min(deadlines).isoformat() if deadlines else None,
                    "next_run_reason": ("La unidad está suspendida en la captura." if row_state == "SUSPENDED"
                                        else "La captura de systemd carece de un próximo disparo acreditado."),

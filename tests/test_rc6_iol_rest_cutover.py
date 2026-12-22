@@ -303,7 +303,11 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
             # Activation and execution traces can change while a timer is
             # legitimately firing; neither is persistent service configuration.
             trace = " ; pid=456 ; start_time=new ; code=exited ; status=0 ; }" if updated else " ; pid=123 ; start_time=old ; code=(null) ; }"
+            budget_path = tmp_path / (units.POSTCLOSE + ".d") / units.POSTCLOSE_BUDGET_OVERRIDE
+            installed_budget = updated and budget_path.exists()
             return postclose_base | {"ActiveState":"active" if updated else "inactive",
+                                     "DropInPaths":postclose_base["DropInPaths"] + (" " + str(budget_path) if installed_budget else ""),
+                                     "TimeoutStartUSec":"7min" if installed_budget else "5min",
                                      "ExecStart":postclose_base["ExecStart"].replace(" ; }", trace)}
         path = tmp_path / (unit + ".d") / units.OVERRIDE
         installed = updated or already_installed
@@ -326,7 +330,11 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
         return
     receipt = units.reconcile(account, install=True)
     assert receipt["state"] == "EFFECTIVE"
-    assert receipt["postclose_timer"]["same_service_config"] is True
+    assert receipt["postclose_timer"]["same_service_config"] is False
+    assert receipt["postclose_timer"]["same_legacy_service_config"] is True
+    assert receipt["postclose_timer"]["postclose_budget_effective"] is True
+    assert receipt["postclose_timer"]["service_changed"] is True
+    assert (tmp_path / (units.POSTCLOSE + ".d") / units.POSTCLOSE_BUDGET_OVERRIDE).read_bytes() == units.POSTCLOSE_BUDGET_CONTENT
     assert receipt["postclose_timer"]["execution_profile"] == ("ROOT_RUNUSER" if postclose_user == "root" else "DIRECT_ACCOUNT")
     assert set(receipt["iol_timer_configuration"]) == set(iol_timers)
     assert all(item["same_timer_config"] and len(item["sha256"]) == 64 for item in receipt["iol_timer_configuration"].values())
@@ -340,7 +348,10 @@ def test_iol_unit_cutover_is_idempotent_and_preserves_timers(tmp_path, monkeypat
                for unit in units.LEGACY)
     assert b"WorkingDirectory=/opt/porota-trading\n" in (tmp_path / (health + ".d") / units.OVERRIDE).read_bytes()
     commands.clear()
-    assert units.reconcile(account, install=True)["state"] == "EFFECTIVE"
+    second = units.reconcile(account, install=True)
+    assert second["state"] == "EFFECTIVE"
+    assert second["postclose_timer"]["same_service_config"] is True
+    assert second["postclose_timer"]["service_changed"] is False
     assert commands == []
 
 

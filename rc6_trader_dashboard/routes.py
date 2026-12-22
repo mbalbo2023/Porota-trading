@@ -45,6 +45,11 @@ def build_page(path, params, database_path):
             filters["sale_day"] = str(params["sale_day"])[:11]
     if (destination.key, tab) in {("trading", "resumen"), ("universo", "familias")} and params.get("family_view") in ("shadow", "fuentes", "motores"):
         filters["family_view"] = params["family_view"]
+        if filters["family_view"] == "motores" and "family_snapshot" in params:
+            # This is only a read-consistency cursor, not an authorization or
+            # a request to recover old producer files. Preserve an overlong
+            # input as invalid rather than silently matching a truncated hash.
+            filters["family_snapshot"] = str(params["family_snapshot"])[:65]
     if destination.key == "analitica" and tab in {"contrafactuales", "cierre-diario"} and params.get("rueda"):
         filters["rueda"] = str(params["rueda"])[:11]
     if destination.key == "analitica" and tab == "contrafactuales":

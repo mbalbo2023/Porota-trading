@@ -11,9 +11,11 @@ from .view_common import render_table, WORKERS, worker_detail, SOURCES, source_d
 
 
 SCHEDULER_DETAIL = fields(
-    "enabled|Habilitado;active|Activo;execution_label|Ejecución observada;"
+    "as_of|Captura del exportador|datetime;snapshot_budget_seconds|Vigencia aplicable a la captura (s)|count;"
+    "enabled|Habilitado;active|Activo;service|Servicio asociado en la captura;execution_label|Ejecución observada;"
     "last_result|Resultado informado por systemd;exec_main_status|Código de salida del servicio;"
-    "next_calendar|Próximo por calendario|time;next_monotonic|Próximo por reloj monotónico|time;"
+    "service_started_clock|Inicio del servicio según systemd|datetime;service_finished_clock|Fin del servicio según systemd|datetime;"
+    "next_calendar|Próximo por calendario|datetime;next_monotonic|Próximo por reloj monotónico|datetime;"
     "next_elapse_monotonic|Lectura monotónica original;description|Descripción;reason|Detalle"
 )
 
@@ -55,22 +57,23 @@ def render(p, destination, tab):
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
-                            source_detail, identity=False, evidence=False)
+                            source_detail, identity=False, evidence=False,
+                            note="El estado vigente depende de la frescura y del alcance del chequeo. El último estado registrado se conserva como texto del recibo, no como veredicto actual. Un chequeo de integración no acredita cotización ni admisión PAPER.")
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(critical=False), "Workers & lag", WORKERS,
-                            worker_detail,
-                            identity=False, evidence=False)
+                            worker_detail, identity=False, evidence=False,
+                            note="Fuentes de observación de los workers del dashboard, no un censo de procesos o hilos del host. El estado vigente se separa del último estado publicado; consultá Scheduler para los timers y sus servicios.")
     if tab == "scheduler":
         page = artifact(p, "scheduler")
         for row in page.rows:
             if row.get("next_elapse_monotonic") == "infinity":
                 row["next_elapse_monotonic"] = "Sin plazo monotónico programado (systemd informa infinity)"
         return render_table(p, destination, tab, page, "Scheduler · snapshot read-only",
-                            fields("unit|Unidad / job;state|Estado|status;freshness|Vigencia de la captura|status;next_run|Próximo disparo|time;last_run|Último disparo|time"),
+                            fields("unit|Unidad / job;state|Estado|status;freshness|Vigencia de la captura|status;next_run|Próximo disparo en la captura|datetime;last_run|Último disparo en la captura|datetime"),
                             lambda row: tuple(field for field in SCHEDULER_DETAIL
                                               if row.get(field.key) not in (None, "") or row.get(field.key + "_reason")),
                             identity=False, evidence=False,
-                            note="El próximo disparo usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica.")
+                            note="Timers porota-* del exportador y servicio asociado, no un censo de procesos. El próximo disparo informado en la captura usa el primero de los relojes disponibles. Los tiempos de un snapshot vencido se conservan como evidencia histórica; activo no equivale a ejecución exitosa.")
     if tab == "evidencia":
         receipt, _ = _real_order_receipt(p.runtime, p.release_evidence)
         from rc6_shadow_runtime.persistence import DASHBOARD_GENERATIONS_RETAINED

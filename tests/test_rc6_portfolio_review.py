@@ -96,3 +96,24 @@ def test_rejected_issuer_schedule_never_claims_an_amount():
     assert "proyectado" not in r["reason_label"] and "projected_flow" not in r
     assert all("999" not in s for s in r["investment_lines"])
     assert r["investment_sources"] == ["https://example.org/prospectus"]
+
+
+def test_family_cards_label_shared_desks_without_claiming_a_family_only_filter(tmp_path):
+    from bs4 import BeautifulSoup
+    from urllib.parse import parse_qs, urlsplit
+
+    now = datetime(2026, 12, 12, 15, tzinfo=timezone.utc)
+    with patch("rc6_trader_dashboard.routes.Store", partial(Store, now=now)):
+        html, _ = build_page("/trading", {"inversion": "cartera"}, tmp_path / "none.db")
+    view = BeautifulSoup(html, "html.parser")
+    for names, path, label in (
+        (("ACCIONES", "CEDEARS", "ETFS"), "/trading/equity-spot", "Mesa Equity Spot · acciones, CEDEARs y ETF"),
+        (("FUTUROS", "OPCIONES"), "/trading/derivados", "Mesa de derivados · futuros y opciones"),
+    ):
+        for family in names:
+            link = view.select_one(f"#invest-{family} a[href='{path}']")
+            assert link and link.get_text(strip=True) == label
+    for family in ("FCI", "LETRAS", "BONOS", "OBLIGACIONES", "CAUCIONES"):
+        link = view.select_one(f"#invest-{family} a[href^='/trading?family_view=motores']")
+        assert link and link.get_text(strip=True).startswith("Motor de ")
+        assert parse_qs(urlsplit(link["href"]).query)["family"] == [family]

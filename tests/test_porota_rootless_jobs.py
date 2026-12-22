@@ -11,7 +11,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import rc6_preopen as preopen
@@ -79,20 +79,23 @@ class DispatcherTests(unittest.TestCase):
     def test_postclose_preserves_three_commands_and_publishes_campaign_on_dashboard(self):
         self.current.update(deployment_sha="d" * 40, source_tree="e" * 40,
                             health={"orders_guard": "BLOCKED"})
-        def call(*args, **kwargs):
+        def command_result(*args, timeout):
             self.calls.append(args)
-            if args[5:6] == ("/app/rc6_validation_publish.py",):
-                return json.dumps({"state": "PUBLISHED", "session_date": "2026-11-20", "records": 12})
+            output = json.dumps({"state": "PUBLISHED", "session_date": "2026-11-20", "records": 12}) if "/app/rc6_validation_publish.py" in args else ""
+            self.assertGreater(timeout, 0)
+            return subprocess.CompletedProcess(args, 0, stdout=output)
 
-        self.manager.docker.call = call
+        self.manager.docker.command_result = command_result
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+             patch.object(jobs, "postclose_deadline", return_value=jobs.monotonic()+100), \
              patch.object(jobs, "database_snapshot", return_value={"real_orders_sent": 0}), \
              patch.object(jobs, "disk_usage", return_value=types.SimpleNamespace(free=2**34)):
             result = jobs.run_job(jobs.POSTCLOSE, root=self.root, identity=self.identity)
-        self.assertEqual([command[4] for command in self.calls[:3]], ["/app/rc6_snapshot.py",
+        self.assertEqual([command[9] for command in self.calls[:3]], ["/app/rc6_snapshot.py",
             "/app/rc6_postclose_review.py", "/app/rc6_decision_evidence_report.py"])
         self.assertTrue(all(command[:3] == ("container", "exec", "2" * 64) for command in self.calls))
-        self.assertEqual(self.calls[-1][5:7], ("/app/rc6_validation_publish.py", "--runtime-proof"))
+        self.assertTrue(all(command[3:7] == ("python","-B","-c",jobs.POSTCLOSE_CHILD_BUDGET) for command in self.calls))
+        self.assertEqual(self.calls[-1][10:12], ("/app/rc6_validation_publish.py", "--runtime-proof"))
         proof = json.loads(self.calls[-1][-1])
         self.assertEqual(proof["deployment_sha"], "d" * 40)
         self.assertEqual(proof["orders_guard"], "BLOCKED")

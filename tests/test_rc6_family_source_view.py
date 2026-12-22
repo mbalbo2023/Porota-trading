@@ -94,3 +94,18 @@ def test_fci_reference_detail_shows_two_observed_closes_and_missing_quotes(rende
     assert "05/12 11:04:48 ART" in page
     assert "dos cierres del 2026-12-03 y 2026-12-04" in rendered(family_view="fuentes", family="FCI", q="BAVPESA")
     assert is_runtime_relevant("docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json")
+
+
+def test_fixed_income_desk_links_all_three_family_shadow_models(tmp_path, monkeypatch):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard.family_execution import FAMILY_NAMES
+    from rc6_trader_dashboard.routes import build_page
+
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    html, _ = build_page("/trading/renta-fija", {}, tmp_path / "missing.db")
+    view = BeautifulSoup(html, "html.parser")
+    nav = view.select_one("nav[aria-label='Motores SHADOW']")
+    assert nav
+    expected = {"BONOS", "LETRAS", "OBLIGACIONES"}
+    links = {dict(parse_qsl(urlsplit(a["href"]).query))["family"]: a.get_text(strip=True) for a in nav.select("a")}
+    assert links == {family: "Resultados SHADOW de " + FAMILY_NAMES[family] for family in expected}

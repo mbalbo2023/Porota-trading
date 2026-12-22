@@ -3217,7 +3217,38 @@ def scheduler_content():
             contract_runs=_rows('SELECT job_key,started_at,finished_at,state,detail FROM contract_evidence_v2_runs ORDER BY started_at DESC')
         elif _table('contract_evidence_runs'):
             contract_runs=_rows("SELECT 'CONTRACT_EVIDENCE_DYNAMIC' job_key,started_at,finished_at,'OK' state,detail FROM contract_evidence_runs ORDER BY started_at DESC")
-    internal=internal_rows(db_jobs,source_sync_rows=source_sync,api_health_rows=api_health,contract_run_rows=contract_runs)
+    # PAPER children publish their own receipts; historical operational_jobs
+    # flags cannot replace these clocks or prove current process liveness.
+    worker_receipts = []
+    sweep = _rows("SELECT heartbeat_at,last_attempt_at,state,code,real_orders_sent FROM paper_caucion_cash_sweep_state WHERE id=1") if _table("paper_caucion_cash_sweep_state") else []
+    if sweep and sweep[0].get("real_orders_sent") == 0:
+        row = sweep[0]
+        worker_receipts.append({"job_key": "CAUCION_CASH_SWEEP", "receipt_at": row["heartbeat_at"],
+            "last_run_at": row["last_attempt_at"], "detail": f"{row['state']} · {row['code']}",
+            "evidence_table": "paper_caucion_cash_sweep_state"})
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+        scalp = _rows("SELECT heartbeat_at,state,real_orders_sent FROM intraday_scalping_worker_state WHERE id=1") if _table("intraday_scalping_worker_state") else []
+        cycles = _rows("SELECT attempted_at,completed_at FROM intraday_scalping_iol_cycles ORDER BY attempted_at DESC LIMIT 1") if _table("intraday_scalping_iol_cycles") else []
+        if scalp and scalp[0].get("real_orders_sent") == 0:
+            row = scalp[0]
+            worker_receipts.append({"job_key": "SCALPING_IOL", "receipt_at": row["heartbeat_at"],
+                "last_run_at": cycles[0]["attempted_at"] if cycles else None, "detail": row["state"],
+                "evidence_table": "intraday_scalping_worker_state + intraday_scalping_iol_cycles"})
+        from rc6_trader_dashboard.views_trading import FCI_TICK_SQL
+        fund_tick = _rows(FCI_TICK_SQL) if _table("paper_events") else []
+        if fund_tick and fund_tick[0].get("source") == "PRODUCTION_PAPER":
+            row = fund_tick[0]
+            try:
+                receipt = json.loads(row["detail"])
+            except (ValueError, TypeError):
+                receipt = {}
+            if (isinstance(receipt, dict) and receipt.get("worker") == "caucion_cash_sweep"
+                    and receipt.get("real_routes_used") == []):
+                worker_receipts.append({"job_key": "FCI_PAPER_TICK", "receipt_at": row["event_at"],
+                    "last_run_at": receipt.get("evaluated_at"), "detail": f"{receipt.get('state')} · {receipt.get('code')}",
+                    "evidence_table": "paper_events:FCI_PAPER_TICK"})
+    internal=internal_rows(db_jobs,source_sync_rows=source_sync,api_health_rows=api_health,
+                           contract_run_rows=contract_runs,worker_receipts=worker_receipts)
     systemd=load_systemd_snapshot()
     timers=systemd.get('timers',[]) if isinstance(systemd,dict) else []
     recorded_at=systemd.get('recorded_at') if isinstance(systemd,dict) else None

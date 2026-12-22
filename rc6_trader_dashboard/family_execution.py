@@ -326,8 +326,30 @@ def render_execution(p, path):
     phase = byma_paper_spot_phase(p.now)
     payload, pointer, scope, problem = _receipt(p, phase)
     now = p.now.isoformat()
+    family, query, state = (p.filters.get(key, "") for key in ("family", "q", "state"))
+    from rc6_shadow_runtime.family_execution import additional_rows
+    from rc6_dynamic_universe.common import digest
+
+    # The producer only retains its latest independent CUT and INDEX. A
+    # valid index can disappear during publication; its digest is validated
+    # by additional_rows, so availability must be included in the cursor.
+    indexed = additional_rows(p.shadow_root, payload) if payload else []
+    retained = [r for r in payload["rows"] + indexed if not family or r["family"] == family] if payload else []
+    rows = [r for r in retained if (not state or r["state"] == state)
+            and query.strip().casefold() in str(r.get("instrument") or "").casefold()]
+    rows.sort(key=lambda r: tuple(STATES).index(r["state"]))
+    generation = pointer.get("generation_id")
+    snapshot = (digest({"generation": generation or digest(payload),
+                        "index": payload.get("index_digest") if indexed else None,
+                        "family": family, "q": query, "state": state})
+                if payload else "")
+    requested = p.filters.get("family_snapshot", "")
+    reset = (p.offset > 0 or bool(requested)) and (not snapshot or requested != snapshot)
+    offset = 0 if reset else p.offset
     attrs = {"scope": scope, "phase": phase, "date-art": p.now.astimezone(TZ).date().isoformat(),
-             "viewed-at": now, "as-of": payload.get("as_of", "")}
+             "viewed-at": now, "as-of": payload.get("as_of", ""),
+             "offset": offset, "pagination-reset": "true" if reset else "false",
+             "family-snapshot": snapshot, "visible-total": len(rows)}
     for name, value, size in (("generation", pointer.get("generation_id"), 64),
                               ("source-sha", payload.get("source_sha"), 40),
                               ("source-tree", payload.get("source_tree"), 40)):
@@ -353,7 +375,10 @@ def render_execution(p, path):
     if problem:
         header += notice(problem)
 
-    family, query, state = (p.filters.get(key, "") for key in ("family", "q", "state"))
+    if reset:
+        header += notice("Cambió el corte, la cobertura o la selección, o falta identificar el corte anterior. "
+                         "Se volvió a la primera página para no mezclar resultados. "
+                         "La publicación anterior no está fijada a esta consulta.")
     choices = (("", "Todas las familias"), *((key, FAMILY_NAMES[key]) for key in FAMILIES))
     links = "".join(f"<a class='button' href='{e(execution_url(path, key))}'"
                     + (" aria-current='page'" if family == key else "") + f">{e(label)}</a>" for key, label in choices)
@@ -373,14 +398,8 @@ def render_execution(p, path):
                "<button class='button' type='submit'>Filtrar resultados</button></form></section>")
     if not payload:
         return header
-    from rc6_shadow_runtime.family_execution import additional_rows
-    indexed = additional_rows(p.shadow_root, payload)
-    retained = [r for r in payload["rows"] + indexed if not family or r["family"] == family]
-    rows = [r for r in retained if (not state or r["state"] == state)
-            and query.strip().casefold() in str(r.get("instrument") or "").casefold()]
-    rows.sort(key=lambda r: tuple(STATES).index(r["state"]))
-    page = Page(CUTS[scope], [_row(r, p.now) for r in rows[p.offset:p.offset + 10]],
-                len(rows), "AVAILABLE", p.offset, payload["as_of"],
+    page = Page(CUTS[scope], [_row(r, p.now) for r in rows[offset:offset + 10]],
+                len(rows), "AVAILABLE", offset, payload["as_of"],
                 empty_message="Sin casos publicados para esta selección.")
     counts = payload.get("counts") or {}
     totals = [counts.get(key) for key in FAMILIES if not family or key == family] if isinstance(counts, dict) else []
@@ -395,4 +414,5 @@ def render_execution(p, path):
                              f"y publicó el detalle de {number(len(retained), 0)}. "
                              "Cobertura parcial. Un filtro vacío no descarta casos fuera del corte legible.")
     return header + table(page, "Casos de los motores SHADOW", COLUMNS, _details, path=path,
-                          filters=p.filters, table_id="family-cases", identity=False, evidence=False)
+                          filters={**p.filters, "family_snapshot": snapshot},
+                          table_id="family-cases", identity=False, evidence=False)

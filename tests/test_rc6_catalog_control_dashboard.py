@@ -244,3 +244,41 @@ def test_contract_document_has_independent_effective_clock_not_catalog_ttl(path)
         row, = datasets.contracts(Projection(store, {"identity": json.dumps(BOND)})).rows
         assert row["state"] == "NO_VERIFICADO" and row["contract"] is None
         assert row["reason"] == "CONTRACT_EVIDENCE_CLOCK_INVALID"
+
+
+def test_exact_contract_and_evidence_have_different_purpose_and_preserve_identity(path):
+    from urllib.parse import parse_qs, urlsplit
+
+    payload = {"state": "AVAILABLE", "nominal_unit": "VN 100", "maturity": "2029-03-15"}
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = sha256(body.encode()).hexdigest()
+    key = (BOND[1], BOND[0], *BOND[2:], "PPI")
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO contract_evidence_v2_current VALUES(?,?,?,?,?,?,?,?,?)", (*key, 1, digest, LAST))
+        db.execute("INSERT INTO contract_evidence_v2_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (1, *key, ORIGIN, digest, body, ORIGIN))
+    identity = json.dumps(BOND)
+    with Store(path, now=NOW) as store:
+        p = Projection(store, {"identity": identity})
+        contract = BeautifulSoup(views_instruments.render(p, BY_KEY["instrumentos"], "contrato"), "html.parser")
+        evidence = BeautifulSoup(views_instruments.render(p, BY_KEY["instrumentos"], "evidencia"), "html.parser")
+    assert "Condiciones del contrato por fuente" in contract.text
+    assert "Convención nominal" in contract.text and "VN 100" in contract.text
+    assert "Datos del recibo contractual" in contract.text and "Hash de evidencia" not in contract.text
+    assert "Evidencia por fuente y versión" in evidence.text and digest in evidence.text
+    assert "Autoridad de entrada" in evidence.text and "no acredita" in evidence.text.lower()
+    assert "Convención nominal" not in evidence.text and "VN 100" not in evidence.text
+    assert "Fecha de efecto" in contract.text and "Fecha de efecto" in evidence.text
+    for view, target in ((contract, "evidencia"), (evidence, "contrato")):
+        link = view.select_one(f"a[href^='/instrumentos/{target}?identity=']")
+        assert link and json.loads(parse_qs(urlsplit(link["href"]).query)["identity"][0]) == list(BOND)
+    # A digest-invalid receipt cannot reveal any of the unverified conditions
+    # in either projection. Evidence retains the reason for rejection.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE contract_evidence_v2_snapshots SET evidence_json='{}'")
+    with Store(path, now=NOW) as store:
+        p = Projection(store, {"identity": identity})
+        contract = _render(p, "instrumentos", "contrato")
+        evidence = _render(p, "instrumentos", "evidencia")
+    assert "VN 100" not in contract and "VN 100" not in evidence
+    assert "difiere del hash publicado" in evidence
