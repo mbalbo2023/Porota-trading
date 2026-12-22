@@ -128,9 +128,11 @@ def test_paper_sweep_refreshes_ars_book_before_other_references_on_the_existing_
 
     original = reference._collect_debt_references
 
-    def debt(*args):
+    def debt(*args, **kwargs):
         assert calls[0] == ("get_caucion_rates", "ARS")
-        return original(*args)
+        assert str(kwargs["db"]) == str(runtime.path)
+        assert kwargs["clock"] == AT
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(reference, "_collect_debt_references", debt)
     assert reference.cash_reference_priority(root=tmp_path, db_path=runtime.path, now=AT)
