@@ -1,4 +1,4 @@
-name: "RC6 #316 exact terminal custody and FI plan READ_ONLY"
+name: "RC6 #316 · physical FI, SHADOW custody, cadence and last 20 READ_ONLY"
 on:
   push:
     branches: [audit/rc6-314-cadence-readonly-20261222]
@@ -17,36 +17,51 @@ jobs:
       github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 8
+    # Exact physical/runtime receipt for new candidate. Independent READ_ONLY audit.
+    env:
+      AUDIT_ART_DATE: '2026-12-22'
+      DEPLOYMENT_SHA: '88a0257ba54cd68fb427bb7da3d4858a258ead1f'
+      SOURCE_SHA: 'd6f064872cc69e975628df8a92fc812475377581'
+      SOURCE_TREE: '2193f3e1dcb179ff1fc72db81d5297629f3c59b5'
+      ARTIFACT_ID: '17606215326'
+      ARTIFACT_DIGEST: 'f790e88d7fb3732ca370aca6a07b11f447a197fcf856e5ba28d9ba61f53de6f3'
+      DEPLOY_ATTEMPT: '51192957463-1'
+      IMAGE_ID: 'sha256:36dd9d2eb731da70393b325ff9ee20fb775986655f21bbb26a8fd608305261e2'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 9140671332ee4199d6aa773f6b9924c7ab8b2ad8
+          ref: ${{ env.SOURCE_SHA }}
           path: installed-code
           persist-credentials: false
-      - name: Verify pinned physical predecessor and unchanged product merge
+      - name: Verify exact current release, immutable receipt, and unchanged audit base and receipt
+        id: release_pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           umask 077
-          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = '2026-12-22'
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 7a58eec63f81a52c748cf313f1c3de69bfa18028
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/fix/rc6-316-deferred-incomplete-20261222 --jq .object.sha)" = d6f064872cc69e975628df8a92fc812475377581
-          test "$(git -C installed-code rev-parse HEAD)" = 9140671332ee4199d6aa773f6b9924c7ab8b2ad8
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 04ee296f90b8462c69c26b823b82b8b6f306b96e
-          test "$(git hash-object ops/rc6_dashboard_content_audit/deferred_custody_plan_wrapper.py)" = 3d41b6fca71283878f59688b08c0aa8cf2a44bc1
-          test "$(git hash-object ops/rc6_dashboard_content_audit/probe_deferred_block_fragment.py)" = 14c62c7ca87be7236699e08e4fbc5bd325295121
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17506820356 --jq .digest)" = sha256:acd33bc6b459f29c17317fa32090cb37cb0f19c9ebdbac62e0d50c2be62dda20
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17506820356/zip > "$RUNNER_TEMP/runtime.zip"
-          echo "acd33bc6b459f29c17317fa32090cb37cb0f19c9ebdbac62e0d50c2be62dda20  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py)" = bf73b26a527a5a0efce8f7cf8fcdeb2fb65c0de4
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
           mkdir -p "$RUNNER_TEMP/evidence"
-      - name: Verify exact candidate custody and FI plan query-only
-        timeout-minutes: 4
+      - name: Syntax gate before remote observation
+        run: |
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py").read_text())'
+      - name: Bounded exact host role census and SQL query-only evidence
+        timeout-minutes: 5
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -55,15 +70,23 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          python3 -B ops/rc6_dashboard_content_audit/deferred_custody_plan_wrapper.py --receipt "$RUNNER_TEMP/runtime.json" --fragment ops/rc6_dashboard_content_audit/probe_deferred_block_fragment.py --out "$RUNNER_TEMP/evidence/deferred-continuity.json"
-      - name: Preserve sanitized read-only evidence
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA"
+                --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
+          python3 -B ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py "${args[@]}" \
+            --target-sha256 f9427b1f6962b718eec7e4f99ca6d6308c3251ccf549c4d44e0eb5145d43fc47 \
+            --plan-sha256 473cbe2ad827413a8240903cf9283054c600fd3dddf5f1b5bc5f1677fc184f8e \
+            --approval-comment-id 7970118833 \
+            --custody-plan-sha256 0b09886276febd749692748e9e579bb07976cfcfe35af8a31f03a2be685486e2 \
+            --out "$RUNNER_TEMP/evidence/fi-custody-last20.json"
+      - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-316-custody-plan-readonly-${{ github.run_id }}
-          path: ${{ runner.temp }}/evidence/deferred-continuity.json
+          name: rc6-316-fi-custody-last20-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/fi-custody-last20.json
           retention-days: 30
           if-no-files-found: error
-
-# Explicit one-shot exact candidate terminal custody PLAN ONLY and FI eligibility via predecessor, no scheduling, writers, or provider calls.
 
