@@ -2,7 +2,7 @@ from datetime import timedelta,date
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
-import hashlib,json,os,sqlite3
+import hashlib,importlib,json,os,sqlite3
 from pathlib import Path
 import pytest
 
@@ -70,7 +70,8 @@ def test_normal_deploy_holds_before_mutation_and_stopped_recovery_custody(tmp_pa
     item={'Config':{'Env':['POROTA_SHADOW_DEFERRED_LEARNING=true']},'State':state}
     manager=SimpleNamespace(root=tmp_path,receipt=receipt,check_role=lambda *_:item,identity=SimpleNamespace(state=tmp_path,uid=os.getuid()))
     proof={'state':'UNBRIDGED_EVIDENCE','enabled':True,'unbridged':[{'source_sha':SHA,'source_tree':TREE}]}
-    monkeypatch.setattr('scripts.rc6_deferred_deploy_continuity.observe',lambda *a,**kw:dict(proof))
+    continuity = importlib.import_module('scripts.rc6_deferred_deploy_continuity')
+    monkeypatch.setattr(continuity, 'observe', lambda *a,**kw:dict(proof))
     with pytest.raises(host.Hold,match='DEFERRED_LEARNING_CONTINUITY_BLOCKED'):
         host.Host.deferred_preflight(manager,current)
     assert receipt['deferred_deploy_continuity']==proof

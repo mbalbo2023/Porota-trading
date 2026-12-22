@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -64,8 +65,10 @@ class RootlessContracts(unittest.TestCase):
         self.base = Path(self.temp.name)
 
     def test_terminal_incomplete_custody_requires_exact_plan_and_all_retired_roles(self):
-        from scripts import rc6_deferred_deploy_continuity as continuity
-        from scripts import rc6_deferred_incomplete_custody as custody
+        # Resolve the very module that the host imports lazily. Package
+        # attributes can outlive a sys.modules patch from another test.
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        custody = importlib.import_module("scripts.rc6_deferred_incomplete_custody")
         manager = host.Host.__new__(host.Host)
         manager.root = self.base
         manager.receipt = {"source_sha": "e"*40, "source_tree": "f"*40}
@@ -119,8 +122,10 @@ class RootlessContracts(unittest.TestCase):
             manager.verify_incomplete_history(old)
 
     def test_deferred_incomplete_recoverable_or_foreign_epoch_still_blocks(self):
-        from scripts import rc6_deferred_deploy_continuity as continuity
-        from scripts import rc6_deferred_incomplete_custody as custody
+        # Resolve the very module that the host imports lazily. Package
+        # attributes can outlive a sys.modules patch from another test.
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        custody = importlib.import_module("scripts.rc6_deferred_incomplete_custody")
         manager = host.Host.__new__(host.Host)
         manager.root = self.base
         manager.receipt = {"source_sha": "e"*40, "source_tree": "f"*40}
@@ -263,8 +268,7 @@ class RootlessContracts(unittest.TestCase):
             self.assertIsNotNone(db.execute('SELECT 1 FROM mock_admin_receipt WHERE paper_id=?', (target,)).fetchone())
             return proof
 
-        module = types.SimpleNamespace(plan_open_fi_admin_cancel=plan,
-            cancel_open_fi_position=cancel, validate_cancellation=validate)
+        module = importlib.import_module('rc6_fixed_income_admin_cancel')
         journal = [{'event': 'fund-prefix'}]
         prefix = host._fund_digest(journal)
 
@@ -272,7 +276,9 @@ class RootlessContracts(unittest.TestCase):
             predecessor.prefixes = (('fund', len(journal), prefix),)
             return 1
 
-        with patch.dict(sys.modules, {'rc6_fixed_income_admin_cancel': module}), \
+        with patch.object(module, 'plan_open_fi_admin_cancel', plan), \
+                patch.object(module, 'cancel_open_fi_position', cancel), \
+                patch.object(module, 'validate_cancellation', validate), \
                 patch.object(host, 'fi_admin_window'), patch.object(predecessor, 'verify_owner'), \
                 patch.object(host, 'pending_native_fund_handoff', side_effect=fund_handoff), \
                 patch.object(host, '_fund_chain', return_value=(None, None, journal)), \
@@ -1262,7 +1268,7 @@ class AttemptsDirectoryTests(unittest.TestCase):
 class DeploymentFailureTests(unittest.TestCase):
     """Explicit fake Docker commands exercise host journaling, not real runtime."""
     def setUp(self):
-        from scripts.porota_release import _json
+        release_module = importlib.import_module('scripts.porota_release')
 
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -1288,8 +1294,11 @@ class DeploymentFailureTests(unittest.TestCase):
             "members": {"porota-predeploy-image.tar.gz": {"bytes": 1, "sha256": "e" * 64},
                         "porota-deploy-bundle-v2.tgz": {"bytes": 1},
                         "porota-deploy-bundle-v2-manifest.json": {"sha256": hashlib.sha256(manifest).hexdigest()}}}
-        self.verifier = patch.dict(sys.modules, {"scripts.porota_release": types.SimpleNamespace(
-            verify_release=lambda *args, **kwargs: copy.deepcopy(self.release), _json=_json)})
+        # Patch only the one dependency; patch.dict(sys.modules) restores
+        # the entire registry, evicting unrelated lazy imports and leaving
+        # stale package attributes that invalidate later host-contract mocks.
+        self.verifier = patch.object(release_module, "verify_release",
+            side_effect=lambda *args, **kwargs: copy.deepcopy(self.release))
         self.verifier.start()
         self.addCleanup(self.verifier.stop)
         self.disk = patch.object(host.shutil, "disk_usage", return_value=types.SimpleNamespace(free=20 * 1024**3))
@@ -1375,6 +1384,19 @@ class DeploymentFailureTests(unittest.TestCase):
             docker.images.add(old["image_id"])
             host.write_json(self.identity.state / "current.json", old)
         return manager
+
+    def test_deploy_fixture_does_not_evict_unrelated_lazy_imports(self):
+        # Regression for full-image CI #1654: a whole-sys.modules snapshot
+        # in the release mock deleted modules loaded while a fixture ran.
+        name = "_rc6_fixture_late_import_sentinel"
+        self.assertNotIn(name, sys.modules)
+        late = types.ModuleType(name)
+        sys.modules[name] = late
+        try:
+            self.verifier.stop()
+            self.assertIs(sys.modules.get(name), late)
+        finally:
+            sys.modules.pop(name, None)
 
     def test_validated_host_projects_distinct_deployment_sha_from_download_receipt(self):
         self.release.update(build_run_id=91, build_run_attempt=1)
