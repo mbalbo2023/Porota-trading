@@ -4697,7 +4697,9 @@ class PaperBroker:
                 q = (quotes.get((p["symbol"], p["asset_class"], p["settlement"], currency, p["market"]))
                      or quotes.get((p["symbol"], p["asset_class"], p["settlement"])) or quotes.get(p["symbol"]))
                 try:
-                    stored = self.store.latest_quote(p)
+                    # Use the same pinned writer cut as every other input to
+                    # this valuation, not a second independently opened handle.
+                    stored = self.store.quote_from_snapshot(self.store.latest_quote_row(c, p))
                     if (stored is not None and aware_datetime(stored.observed_at) <= aware_datetime(measured_at)
                             and (q is None or aware_datetime(stored.observed_at) >= aware_datetime(q.observed_at))):
                         q = stored

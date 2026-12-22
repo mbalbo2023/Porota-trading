@@ -413,6 +413,31 @@ def _json_input(path, *, limit=8 * 1024**2):
     return json.loads(raw)
 
 
+def _paper_public_source_input(path, *, limit=8 * 1024**2):
+    """Read the public-capture envelope, not a renamed SHADOW cache."""
+    import stat
+    from rc6_source_consolidation import SCHEMA as PUBLIC_SCHEMA
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > limit
+                or path.resolve() != path.absolute()):
+            raise ValueError("PAPER_PUBLIC_SOURCE_FILE_UNVERIFIED")
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("PAPER_PUBLIC_SOURCE_FILE_UNVERIFIED")
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("schema") != PUBLIC_SCHEMA
+            or value.get("decision_effect") != "OBSERVE_ONLY"
+            or value.get("real_money_authorized") is not False
+            or not isinstance(value.get("sources"), list)):
+        raise ValueError("PAPER_PUBLIC_SOURCE_ENVELOPE_UNVERIFIED")
+    return value
+
 def _fits_hot_report(value, limit_bytes=1024**2):
     size = 0
     encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"),
@@ -832,12 +857,20 @@ class ShadowRuntime:
                     (self.root.resolve() == root(self.database).resolve()) is not paper_selection_owner):
                 raise ValueError("PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID")
         self.maximum_bytes, self.row_limit = maximum_bytes, row_limit
-        self.source_paths = {source: [root / name for root in self.source_roots]
-                             for source, name in SOURCE_FILES.items()}
+        all_source_paths = {source: [root / name for root in self.source_roots]
+                            for source, name in SOURCE_FILES.items()}
         configured_iol = os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "").strip()
         if configured_iol:
-            self.source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
-        self.source_inputs = [p for paths in self.source_paths.values() for p in paths]
+            all_source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
+        # PAPER samples native IOL from the ledger/runtime. The rotating audit
+        # cache is not a native strategy sample but previously could generate
+        # promotion events via the radar. Keep only independent public BYMA
+        # capture as an external observation source for the owning selector.
+        self.source_paths = ({"BYMA": all_source_paths["BYMA"]}
+                             if self.paper_selection_owner else all_source_paths)
+        # Excluding a read MUST NOT remove the no-write protection or the
+        # existing shadow-directory alias check for any source input.
+        self.source_inputs = [p for paths in all_source_paths.values() for p in paths]
         self.source_inputs += [root / "rc6_ppi_capacity_latest.json" for root in self.source_roots]
         if self.paper_selection_owner:
             from cg_paper_workspace import artifact_root
@@ -852,6 +885,8 @@ class ShadowRuntime:
             "provider_additional_requests": 0, "tick_seconds": 30,
             "policies": self.policies, "history": str(self.history_database),
             "sources": {k: list(map(str, v)) for k, v in self.source_paths.items()},
+            **({"source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1"}
+               if self.paper_selection_owner else {}),
             "capacity": str(self.capacity_path)})
 
     def _metadata(self, at, since):
@@ -912,9 +947,14 @@ class ShadowRuntime:
         for source, paths in self.source_paths.items():
             if only is not None and source not in only:
                 continue
+            # Defence in depth if a future caller extends source_paths. Only
+            # the official source capture envelope is a permitted PAPER read.
+            if self.paper_selection_owner and source != "BYMA":
+                continue
             for path in paths:
                 try:
-                    value = _json_input(path)
+                    value = (_paper_public_source_input(path) if self.paper_selection_owner
+                             else _json_input(path))
                     if value is not None:
                         reports[source] = value
                         break
@@ -1003,6 +1043,9 @@ class ShadowRuntime:
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
     def tick(self, as_of, *, live_selection=False, planned_attempt=None):
+        # In-memory diagnostic only. A failed/new cut cannot reuse a prior
+        # live profile; its digest is bound later by the PAPER timing writer.
+        self.last_live_selector_profile = None
         tick_started = time.monotonic()
         measured_at = tick_started
         tick_cpu_started = time.process_time()
@@ -1029,6 +1072,17 @@ class ShadowRuntime:
             phase_cpu_seconds[name] = round(max(0, cpu_ended-measured_cpu_at), 3)
             phase_peak_rss[name] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             measured_at, measured_cpu_at = ended, cpu_ended
+        def measured_live(name):
+            # No additional SQL, files, allocator work or authority. Missing
+            # measurements invalidate the profile, never the live selection.
+            nonlocal measured_at, measured_cpu_at
+            try:
+                ended, cpu_ended = time.monotonic(), time.process_time()
+                phase_seconds[name] = round(max(0, ended-measured_at), 3)
+                phase_cpu_seconds[name] = round(max(0, cpu_ended-measured_cpu_at), 3)
+                measured_at, measured_cpu_at = ended, cpu_ended
+            except Exception:
+                pass
         at = stamp(as_of)
         self.last_closed_learning_progress = None
         self.last_closed_audit_reference = None
@@ -1244,6 +1298,8 @@ class ShadowRuntime:
                     LOG.warning("SHADOW_LIVE_RECEIPT_RETENTION_UNAVAILABLE")
                 files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
                 if self.paper_selection_owner:
+                    measured_live("receipt_and_checkpoint")
+                if self.paper_selection_owner:
                     from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, envelope
                     files.write(FILE, envelope(live, receipt, source_sha=source, source_tree=tree),
                                 payload_limit=PAYLOAD_LIMIT)
@@ -1253,13 +1309,35 @@ class ShadowRuntime:
                         "report": live, "sha256": fingerprint, "source_sha": source,
                         "source_tree": tree, "retained_receipt": receipt})
                     trace_ready = live["status"] == "SHADOW_OBSERVING"
+                if self.paper_selection_owner:
+                    measured_live("selection_publication")
+                trace_state = "NOT_ATTEMPTED"
                 if live["phase"] == "OPEN" and trace_ready:
                     try:
                         from .selection_trace import publish
                         publish(files, report, live, fingerprint, started=tick_started, stop=self.shutdown_requested)
+                        trace_state = "RETURNED"
                     except Exception as error:
                         # A diagnostic cannot revoke an already committed selection.
+                        trace_state = "FAILED"
                         LOG.warning("SHADOW_SELECTION_TRACE_UNAVAILABLE:%s", type(error).__name__)
+                if self.paper_selection_owner:
+                    measured_live("selection_trace")
+                    try:
+                        # No SQL plans, identities, or exception text enter the
+                        # receipt. Keep the report and its fingerprint untouched.
+                        sql = self.last_sqlite_diagnostics
+                        self.last_live_selector_profile = {"selector_digest": fingerprint,
+                            "profile": {"stages": {name: {"wall_seconds": seconds,
+                                "cpu_seconds": phase_cpu_seconds[name]}
+                                for name, seconds in phase_seconds.items()},
+                                "sql": {"elapsed_ms": sql["sql_elapsed_ms"],
+                                        "transform_ms": sql["transform_elapsed_ms"],
+                                        "stage_count": len(sql["stages"])}
+                                    if {"sql_elapsed_ms", "transform_elapsed_ms", "stages"} <= sql.keys() else None,
+                                "trace_state": trace_state}}
+                    except Exception:
+                        self.last_live_selector_profile = None
                 return live
             hot = report
             if spool:

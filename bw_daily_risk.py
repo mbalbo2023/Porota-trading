@@ -4,6 +4,7 @@ Base de medianoche reconstruida del ledger, nunca la riqueza al reiniciar.
 Sin marca de cierre anterior conciliada para un carry spot: bloquea el día.
 La caución se devenga por contrato; su principal no es ganancia ni caja libre.
 """
+from contextlib import closing
 from datetime import datetime, time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -185,7 +186,7 @@ class DailyRisk:
     def evaluate(self, at, *, connection=None, quotes=None, projection_only=False):
         at = aware_datetime(at)
         if connection is None:
-            with WriterTiming("DAILY_RISK") as timing, self.store.connect() as c:
+            with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
                 timing.before_begin()
                 c.execute('BEGIN IMMEDIATE')
                 timing.acquired()

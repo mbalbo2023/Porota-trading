@@ -489,3 +489,111 @@ def test_exit_book_gateway_auth_reaches_reattach_and_429_counts_once(position, c
         with pytest.raises(GatewayEvidenceRejected, match=code):
             collect_exit_books(Reader(), broker.store, PaperSessionPolicy(), q.observed_at)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('locked_risk_ok', [True, False])
+def test_risk_projection_failure_blocks_new_entry_before_independent_exit(position, monkeypatch, locked_risk_ok):
+    broker, held, opening = position
+    broker.store.add_quote(opening)
+    clock = [opening.observed_at]
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: clock[0])
+    supervisor.tick({key(held): opening})
+    with broker.store.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,'READY','fixture')", (clock[0],))
+        assert db.execute("SELECT state FROM paper_daily_risk WHERE currency='ARS'").fetchone()[0] == 'READY'
+    assert admission_error(broker.store, clock[0]) == ''
+    original_risk = broker.daily_risk.evaluate
+    def risk(at, *, connection=None, **kwargs):
+        if connection is None or not locked_risk_ok:
+            raise sqlite3.OperationalError('synthetic risk projection failure')
+        return original_risk(at, connection=connection, **kwargs)
+    monkeypatch.setattr(broker.daily_risk, 'evaluate', risk)
+    clock[0] = '2026-08-28T11:00:05-03:00'
+    exit_quote = quote(price='90', at=clock[0])
+    broker.store.add_quote(exit_quote)
+    assert admission_error(broker.store, clock[0]) == ''  # prior health still current
+    checked = []
+    def close(held_position, q, cause, *, as_of):
+        # The previous READY risk row must not authorize concurrent entries.
+        # DEGRADED must be durable *before* the independent exit is attempted.
+        assert admission_error(broker.store, as_of) == 'EXIT_SUPERVISOR_UNAVAILABLE'
+        checked.append(cause)
+        return broker._close(held_position, q, cause, as_of=as_of)
+    supervisor.close_fn = close
+    verdict, = supervisor.tick({key(held): exit_quote})
+    assert checked == ['STOP_PAPER']
+    assert verdict.state == ('CLOSED' if locked_risk_ok else 'EXIT_PENDING_EXECUTION')
+    assert admission_error(broker.store, clock[0]) == 'EXIT_SUPERVISOR_UNAVAILABLE'
+    with broker.store.connect() as db:
+        health = db.execute('SELECT state,detail FROM paper_supervisor_state').fetchone()
+        assert health[0] == 'DEGRADED' and 'DAILY_RISK_EVALUATION_BLOCKED' in health[1]
+        assert 'synthetic risk projection failure' not in health[1]
+        assert db.execute("SELECT COUNT(*) FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()[0] == int(locked_risk_ok)
+        assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('fault', [ValueError, sqlite3.OperationalError])
+def test_settlement_failure_publishes_degraded_before_supervising_valid_spot(position, monkeypatch, fault):
+    broker, held, opening = position
+    broker.store.add_quote(opening)
+    clock = [opening.observed_at]
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: clock[0])
+    supervisor.tick({key(held): opening})
+    with broker.store.connect() as db:
+        db.execute("INSERT OR REPLACE INTO paper_exit_reader_state VALUES(1,?,'READY','fixture')", (clock[0],))
+        prior_cash_events = db.execute("SELECT COUNT(*) FROM paper_cauciones").fetchone()[0]
+    assert admission_error(broker.store, clock[0]) == ''
+    def reject(_at):
+        raise fault('synthetic settlement failure')
+    monkeypatch.setattr(broker, 'settle_cauciones', reject)
+    clock[0] = '2026-08-28T11:00:05-03:00'
+    exit_quote = quote(price='90', at=clock[0])
+    broker.store.add_quote(exit_quote)
+    assert admission_error(broker.store, clock[0]) == ''  # prior health still current
+    checked = []
+    def close(held_position, q, cause, *, as_of):
+        assert admission_error(broker.store, as_of) == 'EXIT_SUPERVISOR_UNAVAILABLE'
+        checked.append(cause)
+        return broker._close(held_position, q, cause, as_of=as_of)
+    supervisor.close_fn = close
+    verdict, = supervisor.tick({key(held): exit_quote})
+    assert checked == ['STOP_PAPER'] and verdict.state == 'CLOSED'
+    assert admission_error(broker.store, clock[0]) == 'EXIT_SUPERVISOR_UNAVAILABLE'
+    with broker.store.connect() as db:
+        state, detail = db.execute('SELECT state,detail FROM paper_supervisor_state').fetchone()
+        assert state == 'DEGRADED' and 'CAUCION_SETTLEMENT_BLOCKED' in detail
+        assert 'synthetic settlement failure' not in detail
+        assert db.execute("SELECT COUNT(*) FROM paper_cauciones").fetchone()[0] == prior_cash_events
+        assert db.execute("SELECT COUNT(*) FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()[0] == 1
+        assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0] == 0
+
+
+def test_supervisor_risk_error_keeps_heartbeat_write_failure_failclosed(position, monkeypatch):
+    broker, held, opening = position
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: opening.observed_at)
+    def risk(*_args, **_kwargs):
+        raise ValueError('synthetic risk projection error')
+    def heartbeat(*_args, **_kwargs):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(broker.daily_risk, 'evaluate', risk)
+    monkeypatch.setattr(supervisor, 'heartbeat', heartbeat)
+    monkeypatch.setattr(broker.store, 'exit_positions', lambda: pytest.fail('cannot attest degraded heartbeat'))
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        supervisor.tick({key(held): opening})
+
+
+def test_supervisor_runtime_contexts_close_before_return(position, monkeypatch):
+    broker, held, opening = position
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: opening.observed_at)
+    original, handles = broker.store.connect, []
+    def connect():
+        db = original()
+        handles.append(db)
+        return db
+    monkeypatch.setattr(broker.store, 'connect', connect)
+    supervisor.heartbeat(opening.observed_at)
+    assert supervisor.supervise(held, opening, opening.observed_at).state == 'OPEN'
+    assert len(handles) >= 3
+    for db in handles:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            db.execute('SELECT 1')

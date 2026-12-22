@@ -7,9 +7,12 @@ The PAPER broker still owns cash/risk and its independent signed Book2 sale.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
+import stat
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -22,6 +25,7 @@ AUTHORITY = "VERSIONED_PAPER_INTRADAY_MODEL_IOL_DATED_NOMINAL_ECONOMICS"
 FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
 STRATEGY_IDS = {family: "FI_NATIVE_INTRADAY_" + family + "_PAPER_V1" for family in FAMILIES}
 PROPOSAL_POLICY = "PRE_REVIEW_FULL_PRINCIPAL_V1"
+_MAX_REFERENCE_BYTES = 8 * 1024 * 1024
 
 
 def _canonical(value):
@@ -50,16 +54,20 @@ def policy_digest():
                    "depth_unit": "PAPER_ASSUMED_VN", "payments": "NO_PROJECTED_CASH_BOOKING"})
 
 
-def reference_snapshot(store=None):
-    """Read the existing bounded collector output; no query or new freshness."""
+def _reference_path(store):
     from rc6_iol_family_reference import DEFAULT_ROOT
     fallback = Path(store.path).parent.parent / "market" if store is not None else DEFAULT_ROOT
     root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(fallback)))
-    path = root / "iol_family_reference_latest.json"
+    return root / "iol_family_reference_latest.json"
+
+
+def reference_snapshot(store=None):
+    """Read the existing bounded collector output; no query or new freshness."""
+    path = _reference_path(store)
     try:
         with path.open("rb") as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
-        if len(raw) > 8 * 1024 * 1024:
+            raw = stream.read(_MAX_REFERENCE_BYTES + 1)
+        if len(raw) > _MAX_REFERENCE_BYTES:
             raise ValueError("FI_MODEL_REFERENCE_OVERSIZE")
         result = json.loads(raw)
         if not isinstance(result, dict):
@@ -67,6 +75,61 @@ def reference_snapshot(store=None):
         return result
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
+
+
+def _reference_version(meta):
+    if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= _MAX_REFERENCE_BYTES:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _reference_route_index(path, version):
+    """One bounded index per collector publication, never a cached decision."""
+    import rc6_fixed_income_paper_contract as debt
+    with path.open("rb") as stream:
+        if _reference_version(os.fstat(stream.fileno())) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+        # The verified stat size bounds this read as well as the 8 MiB cap.
+        # Read one extra byte to detect growth without preallocating 8 MiB.
+        raw = stream.read(version[2] + 1)
+        if len(raw) != version[2] or _reference_version(os.fstat(stream.fileno())) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    routes = {}
+    # Match the exact prefilter in debt._receipt_groups. Preserve *all* valid
+    # FI families/currencies sharing the route (including future and invalid
+    # clocks); the existing PIT selector will decide them at each call.
+    for row in payload.get("records", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        key = debt._key(row)
+        if key[1] not in debt.FAMILIES or not isinstance(key[0], str) or not debt.SYMBOL.fullmatch(key[0]):
+            continue
+        routes.setdefault((key[0], key[2], key[4]), []).append(row)
+    return payload.get("source"), routes
+
+
+def _nominal_reference_snapshot(store, key):
+    path = _reference_path(store)
+    try:
+        version = _reference_version(path.stat())
+    except FileNotFoundError:
+        return {}  # Preserve the dated-source fallback when no collector exists.
+    except (OSError, ValueError) as exc:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
+    try:
+        source, routes = _reference_route_index(path, version)
+        # Only copy this route, not the entire publication. No mutable cache
+        # objects escape into the economics model or its returned terms.
+        snapshot = {"source": deepcopy(source), "records": deepcopy(routes.get((key[0], key[2], key[4]), []))}
+        if _reference_version(path.stat()) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+        return snapshot
     except (OSError, ValueError) as exc:
         raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
 
@@ -82,7 +145,7 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
     if (len(key) != 5 or key[1] not in FAMILIES or key[2:] != ("BYMA", "ARS", "A-24HS")
             or contract is None or contract.key != key):
         raise ValueError("FI_MODEL_EXACT_NOMINAL_VARIANT_REQUIRED")
-    snapshot = reference_snapshot(store) if snapshot is None else snapshot
+    snapshot = _nominal_reference_snapshot(store, key) if snapshot is None else snapshot
     prior = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
     prior_at = aware_datetime(prior["source_collection_through_utc"])
     base = None

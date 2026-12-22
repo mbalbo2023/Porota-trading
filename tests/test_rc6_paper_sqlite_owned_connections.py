@@ -77,3 +77,47 @@ def test_owned_exception_rolls_back_but_borrowed_cash_cut_stays_live(tmp_path):
     with closing(store.connect()) as db:
         assert db.execute("SELECT COUNT(*) FROM paper_events").fetchone()[0] == 0
         assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='caller_uncommitted'").fetchone()
+
+
+def test_standalone_daily_risk_owns_and_closes_writer(tmp_path):
+    store = runtime_store(tmp_path/'paper.db')
+    broker = PaperBroker(store, daily_loss_pct='1')
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert not _open_db_handles(store.path)
+        for _ in range(4):
+            assert broker.daily_risk.evaluate(quote().observed_at)['ARS']['state'] == 'READY'
+            assert not _open_db_handles(store.path)
+        # Caller-owned DB remains in its own transaction when passed explicitly.
+        with closing(store.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            assert broker.daily_risk.evaluate(quote().observed_at, connection=db)['ARS']['state'] == 'READY'
+            assert db.in_transaction
+            db.rollback()
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_equity_mark_reuses_pinned_snapshot_without_secondary_connection(tmp_path, monkeypatch):
+    from tests.test_rc6_final_shared_risk import make_broker, open_ok, spot_quote
+    monkeypatch.setenv('PAPER_SECTOR_CONCENTRATION_POLICY', 'OBSERVATION_ONLY')
+    original_quote = spot_quote('2026-12-15T14:17:28+00:00')
+    clock = [original_quote.observed_at]
+    broker = make_broker(tmp_path, clock)
+    open_ok(broker, original_quote)
+    clock[0] = '2026-12-15T14:17:33+00:00'
+    mark = spot_quote(clock[0], bid='1100', ask='1101')
+    broker.store.add_quote(mark)
+    with closing(broker.store.connect()) as db:
+        db.execute('BEGIN IMMEDIATE')
+        # The pinned writer is the source of valuation (and already excludes
+        # competing writers). A second connection must not be opened.
+        monkeypatch.setattr(broker.store, 'connect', lambda: pytest.fail('equity escaped pinned snapshot'))
+        result = broker._mark_equity_locked({}, clock[0], db)
+        assert result['ARS']['exposure'] > Decimal('0')
+        assert db.execute('SELECT mark_price FROM paper_position_marks').fetchone()[0] == '1100'
+        assert db.in_transaction
+        db.rollback()

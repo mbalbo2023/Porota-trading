@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_paper_selector_timing import FILE, TIMING_SCHEMA, read_paper_selector_timing
+from rc6_paper_selector_timing import (FILE, TIMING_SCHEMA, PROFILE_TIMING_SCHEMA,
+    PROFILE_STAGES, read_paper_selector_timing)
 from rc6_paper_selection_reader import SCHEMA, REPORT_SCHEMA, PUBLISHER, STATE
 
 NOW=datetime(2026,12,21,15,tzinfo=timezone.utc)
@@ -60,6 +61,46 @@ def test_exact_current_and_ui_only_diagnostic(evidence):
     ui=read(evidence,worker=None)
     assert ui["state"]=="OBSERVED_RECEIPT" and ui["current_process_bound"] is False
     assert ui["current_open_cut"] is True
+    assert ui["phase_profile_state"] == "NO_VERIFICADO"
+
+
+def _profile():
+    return {"stages": {name: {"wall_seconds": .4, "cpu_seconds": .15}
+                       for name in PROFILE_STAGES},
+            "sql": {"elapsed_ms": 120, "transform_ms": 100, "stage_count": 6},
+            "trace_state": "RETURNED"}
+
+
+def test_profile_v2_exact_current_and_historical(evidence):
+    root,_,receipt,_=evidence
+    profile=_profile()
+    receipt.update(schema=PROFILE_TIMING_SCHEMA, phase_profile=profile)
+    write(root/FILE,receipt)
+    current=read(evidence)
+    assert current["state"]=="OBSERVED_CURRENT_WORKER"
+    assert current["phase_profile_state"]=="OBSERVED" and current["phase_profile"]==profile
+    historical=read(evidence,as_of=NOW+timedelta(hours=9),selection={})
+    assert historical["state"]=="HISTORICAL_RECEIPT" and historical["phase_profile"]==profile
+
+
+@pytest.mark.parametrize("corruption", ["unknown_stage", "boolean_cpu", "over_total",
+    "unknown_sql", "sql_over_phase", "invalid_trace", "schema", "missing_stage", "unknown_key"])
+def test_invalid_profile_is_not_a_measurement(evidence,corruption):
+    root,_,receipt,_=evidence
+    profile=_profile()
+    receipt.update(schema=PROFILE_TIMING_SCHEMA,phase_profile=profile)
+    if corruption=="unknown_stage":profile["stages"]["raw"]={"wall_seconds":0,"cpu_seconds":0}
+    elif corruption=="boolean_cpu":profile["stages"]["preopen"]["cpu_seconds"]=True
+    elif corruption=="over_total":profile["stages"]["preopen"]["wall_seconds"]=4
+    elif corruption=="unknown_sql":profile["sql"]["plan"]="unexpected"
+    elif corruption=="sql_over_phase":profile["sql"]["elapsed_ms"]=400
+    elif corruption=="invalid_trace":profile["trace_state"]="untrusted"
+    elif corruption=="schema":receipt["schema"]=TIMING_SCHEMA
+    elif corruption=="missing_stage":del profile["stages"]["preopen"]
+    elif corruption=="unknown_key":profile["identity"]="unexpected"
+    write(root/FILE,receipt)
+    result=read(evidence)
+    assert result["state"]=="NO_VERIFICADO" and "phase_profile" not in result
 
 
 @pytest.mark.parametrize("key,value",
