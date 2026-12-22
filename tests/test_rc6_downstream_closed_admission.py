@@ -14,7 +14,7 @@ from tests.test_rc6_shadow_runtime_wiring import OPEN, make_store
 @pytest.mark.parametrize("scenario,expected_ticks", [
     ("stable", 1), ("unavailable", 2), ("proof_recovers", 2),
     ("known_backlog", 3), ("incomplete_cold", 2),
-    ("after_proof_lost", 2), ("unsettled", 8), ("phase_boundary", 1),
+    ("after_proof_lost", 2), ("unsettled", 0), ("phase_boundary", 1),
     ("missing_freeze", 2), ("missing_current", 2), ("unsafe_status", 2),
     ("stagnant_backlog", 3), ("advancing_backlog", 8), ("active_clock_backlog", 8),
     ("stagnant_source_changes", 4),
@@ -101,6 +101,10 @@ def test_downstream_closed_admission_and_recheck(tmp_path, monkeypatch, scenario
     with instance.files as files:
         status, idle = files.read("status.json"), files.read("idle.json")
         pointer = files.read("CURRENT.json")
+        if scenario=="unsettled":
+            assert pointer is None and status is None and idle is None
+            assert files.read("checkpoint.json.gz") is None
+            return
         if scenario=="missing_current":
             assert pointer is None
         else:
@@ -204,3 +208,18 @@ def test_exact_cursor_progress_witness_changes_only_for_real_tail_or_cursor(tmp_
     assert new_input["cursor_progress_sha256"] != advanced["cursor_progress_sha256"]
     checkpoint["lab"]["active"]["p"] = {}
     assert runtime.closed_learning_progress(fake, checkpoint, report)["no_active_clock_work"] is False
+
+
+def test_downstream_learning_closed_uses_all_native_market_clocks():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    art = ZoneInfo("America/Argentina/Buenos_Aires")
+    def at(hour, minute, day=22):
+        return datetime(2026, 12, day, hour, minute, tzinfo=art)
+    assert runtime.downstream_learning_closed(at(9, 29))
+    assert not runtime.downstream_learning_closed(at(9, 30))  # A3 PREOPEN
+    assert not runtime.downstream_learning_closed(at(17, 10))  # spot CLOSED, A3/USA OPEN
+    assert not runtime.downstream_learning_closed(at(17, 59))
+    assert runtime.downstream_learning_closed(at(18, 0))
+    assert not runtime.downstream_learning_closed(at(15, 0, day=8))  # AR holiday, US OPEN
+    assert runtime.downstream_learning_closed(at(15, 0, day=25))  # both CLOSED
