@@ -7,6 +7,7 @@ siempre con el mismo ID. Nunca se repite una operación para reenviar un aviso.
 import json
 import os
 import uuid
+from contextlib import closing
 from datetime import timedelta
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -14,9 +15,29 @@ from urllib.request import Request, urlopen
 from bs_instrument_contracts import aware_datetime
 from eu_telegram_policy_rc6 import decide_row as telegram_delivery_decision
 
+# Both dashboard worker consumers use an existing 30 s freshness budget.
+# The ordinary loop remains 1 s and the transport timeout is 15 s: 10 s
+# bounds idle heartbeat age with margin for one in-flight synchronous send.
+HEARTBEAT_SECONDS = 10
+POLL_SECONDS = 1
+
+# Separate pending and sending arms so the idle poll can use partial indexes
+# over live queue rows only. Retain julianday comparisons for offset-aware
+# timestamps, expiry boundaries and malformed legacy values.
+CLAIM_HINT_SQL = """SELECT 1 FROM paper_notification_outbox
+  WHERE state='SENDING' AND julianday(lease_until)<=julianday(?)
+  UNION ALL SELECT 1 FROM paper_notification_outbox
+  WHERE state='PENDING' AND (attempts>=? OR julianday(next_attempt_at)<=julianday(?))
+  LIMIT 1"""
+LIVE_LEASE_SQL = """SELECT 1 FROM paper_notification_outbox WHERE state='SENDING'
+  AND julianday(lease_until)>julianday(?) LIMIT 1"""
+NEXT_PENDING_SQL = """SELECT * FROM paper_notification_outbox
+  WHERE state='PENDING' AND julianday(next_attempt_at)<=julianday(?)
+  ORDER BY priority,id LIMIT 1"""
+
 
 def init_schema(store):
-    with store.connect() as c:
+    with closing(store.connect()) as c, c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS paper_notification_outbox(
           id INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
@@ -25,6 +46,12 @@ def init_schema(store):
           attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL,
           lease_token TEXT, lease_until TEXT, sent_at TEXT, message_id TEXT,
           last_error TEXT NOT NULL DEFAULT '');
+        -- The terminal receipt history is intentionally retained. Do not make
+        -- each one-second claim scan it or create a temporary priority sort.
+        CREATE INDEX IF NOT EXISTS idx_rc6_notification_pending
+          ON paper_notification_outbox(priority,id) WHERE state='PENDING';
+        CREATE INDEX IF NOT EXISTS idx_rc6_notification_sending
+          ON paper_notification_outbox(id) WHERE state='SENDING';
         CREATE TABLE IF NOT EXISTS paper_notification_worker(
           id INTEGER PRIMARY KEY CHECK(id=1), heartbeat_at TEXT NOT NULL,
           state TEXT NOT NULL, cooldown_until TEXT, detail TEXT NOT NULL);
@@ -137,26 +164,41 @@ class OutboxWorker:
         if max_attempts < 1 or lease_seconds < 60:
             raise ValueError("Política de entrega inválida")
         self.max_attempts, self.lease_seconds = max_attempts, lease_seconds
+        self._last_loop_status = None
+        self._last_heartbeat = None
 
     def status(self, state, detail=""):
-        at = aware_datetime(self.clock_fn()).isoformat()
-        with self.store.connect() as c:
-            c.execute("""INSERT INTO paper_notification_worker VALUES(1,?,?,NULL,?)
-              ON CONFLICT(id) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,
-                state=excluded.state,detail=excluded.detail""", (at,state,detail))
+        at = aware_datetime(self.clock_fn())
+        same = self._last_loop_status == (state, detail)
+        if (same and self._last_heartbeat is not None
+                and 0 <= (at - self._last_heartbeat).total_seconds() < HEARTBEAT_SECONDS):
+            # No SQLite write transaction at all when a repeated idle tick
+            # does not owe a heartbeat. Do not delay a newly enqueued send.
+            return
+        with closing(self.store.connect()) as c, c:
+            if not same or not c.execute(
+                "UPDATE paper_notification_worker SET heartbeat_at=? WHERE id=1",
+                (at.isoformat(),),
+            ).rowcount:
+                # State transitions, initial publication and stop/error are
+                # immediate. A liveness refresh cannot erase the previous
+                # committed ACK, delivery error, suppression or cooldown.
+                c.execute("""INSERT INTO paper_notification_worker VALUES(1,?,?,NULL,?)
+                  ON CONFLICT(id) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,
+                    state=excluded.state,detail=excluded.detail""", (at.isoformat(),state,detail))
+        # Advance only after COMMIT, so a failed pulse is retried on next tick.
+        self._last_loop_status = (state, detail)
+        self._last_heartbeat = at
 
     def claim(self):
         at = aware_datetime(self.clock_fn())
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             # The outbox is polled every second. An idle claim must not reserve
             # the sole WAL writer just to discover no claim or repair is due.
             # This read is a hint only: every authority check and lease update
             # below is repeated under BEGIN IMMEDIATE. A concurrent enqueue
             # after a negative hint is seen on the next ordinary poll.
-            if not c.execute("""SELECT 1 FROM paper_notification_outbox
-              WHERE (state='SENDING' AND julianday(lease_until)<=julianday(?))
-                 OR (state='PENDING' AND (attempts>=? OR
-                     julianday(next_attempt_at)<=julianday(?))) LIMIT 1""",
+            if not c.execute(CLAIM_HINT_SQL,
               (at.isoformat(), self.max_attempts, at.isoformat())).fetchone():
                 return None
             # An otherwise actionable queue may still be in cooldown or have
@@ -165,25 +207,21 @@ class OutboxWorker:
             worker = c.execute("SELECT * FROM paper_notification_worker WHERE id=1").fetchone()
             if worker and worker['cooldown_until'] and aware_datetime(worker['cooldown_until']) > at:
                 return None
-            if c.execute("""SELECT 1 FROM paper_notification_outbox WHERE state='SENDING'
-              AND julianday(lease_until)>julianday(?) LIMIT 1""", (at.isoformat(),)).fetchone():
+            if c.execute(LIVE_LEASE_SQL, (at.isoformat(),)).fetchone():
                 return None
             c.execute("BEGIN IMMEDIATE")
             worker = c.execute("SELECT * FROM paper_notification_worker WHERE id=1").fetchone()
             if worker and worker['cooldown_until'] and aware_datetime(worker['cooldown_until']) > at:
                 return None
             # Un solo envío en vuelo para esta cola/bot, incluso con dos workers.
-            if c.execute("""SELECT 1 FROM paper_notification_outbox WHERE state='SENDING'
-              AND julianday(lease_until)>julianday(?) LIMIT 1""", (at.isoformat(),)).fetchone():
+            if c.execute(LIVE_LEASE_SQL, (at.isoformat(),)).fetchone():
                 return None
             c.execute("""UPDATE paper_notification_outbox SET state='PENDING',lease_token=NULL,
               lease_until=NULL,last_error='DELIVERY_UNKNOWN_AFTER_RESTART'
               WHERE state='SENDING' AND julianday(lease_until)<=julianday(?)""", (at.isoformat(),))
             c.execute("""UPDATE paper_notification_outbox SET state='DEAD'
               WHERE state='PENDING' AND attempts>=?""", (self.max_attempts,))
-            row = c.execute("""SELECT * FROM paper_notification_outbox
-              WHERE state='PENDING' AND julianday(next_attempt_at)<=julianday(?)
-              ORDER BY priority,id LIMIT 1""", (at.isoformat(),)).fetchone()
+            row = c.execute(NEXT_PENDING_SQL, (at.isoformat(),)).fetchone()
             if not row:
                 return None
             token = uuid.uuid4().hex
@@ -205,7 +243,7 @@ class OutboxWorker:
         if not policy.allow:
             # Terminal suppression: routine weekend/holiday messages must not
             # remain PENDING and replay on the next business day.
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 c.execute("BEGIN IMMEDIATE")
                 updated = c.execute("""UPDATE paper_notification_outbox
                   SET state=?,last_error=?,lease_token=NULL,lease_until=NULL
@@ -214,6 +252,8 @@ class OutboxWorker:
                 if updated.rowcount:
                     c.execute("""UPDATE paper_notification_worker SET heartbeat_at=?,state=?,detail=? WHERE id=1""",
                               (at.isoformat(),'SUPPRESSED_ROUTINE',policy.reason))
+            if updated.rowcount:
+                self._last_heartbeat = at
             return bool(updated.rowcount)
         message_id, error = None, None
         try:
@@ -230,7 +270,7 @@ class OutboxWorker:
                     min(3600, 5 * 2 ** min(row['attempts'] - 1, 10)) if error else 1)
         state = 'SENT' if error is None else (
             'DEAD' if error.permanent or row['attempts'] >= self.max_attempts else 'PENDING')
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             updated = c.execute("""UPDATE paper_notification_outbox SET state=?,next_attempt_at=?,
               sent_at=?,message_id=?,last_error=?,lease_token=NULL,lease_until=NULL
@@ -247,6 +287,8 @@ class OutboxWorker:
                       last_success_at=COALESCE(?,last_success_at),detail=? WHERE job_key=?''',
                       ('VERDE' if not error else 'ROJO',at.isoformat(),at.isoformat() if not error else None,
                        'ACK de Telegram confirmado' if not error else state+': '+error.code,row['event_key']))
+        if updated.rowcount:
+            self._last_heartbeat = at
         return bool(updated.rowcount)
 
 
@@ -261,6 +303,6 @@ def run_worker(store, stop, *, clock_fn):
                 worker.tick()
             except Exception as exc:
                 worker.status('ERROR',type(exc).__name__)
-            stop.wait(1)
+            stop.wait(POLL_SECONDS)
     finally:
         worker.status('STOPPED')

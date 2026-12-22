@@ -19,7 +19,7 @@ from typing import Any
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
 from rc6_counterfactual_close import materialize, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
-from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error
+from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error, deferred_status
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
                                           observe_close_source, postclose_eod_receipt, same_close_source,
                                           verified_current_source)
@@ -88,6 +88,8 @@ def _profile_rows(payload: dict[str, Any], *, include_conservative: bool = False
         if not receipt:
             return []
         return [dict(row, outcome="PENDING") for row in receipt["profiles"].values()]
+    if deferred_status(payload) is not None:
+        return []  # current report must never execute deferred learning
     result = evaluate_profiles(_profile_snapshot(payload), include_conservative=include_conservative)
     rows = []
     for name, profile in result.get("profiles", {}).items():
@@ -133,7 +135,7 @@ def build(*, db_path: Path | str | None = None, limit: int = MAX_ROWS) -> dict[s
                 live, error = inspect_live_decision(row, cutoff)
                 # Historical snapshots may support a retrospective comparison,
                 # but cannot skip the same hash, identity and clock checks.
-                valid = bool(live) or error == "NATIVE_PROFILE_NOT_RECORDED"
+                valid = bool(live) or error in ("NATIVE_PROFILE_NOT_RECORDED", "DEFERRED_UNTIL_POSTCLOSE")
             identity = {key: quote.get(key) for key in ("asset_class", "market", "currency", "settlement")
                         if valid and quote.get("symbol") and quote.get("symbol") == decision.get("symbol")}
             outcome = ("PENDING" if not row["paper_status"] else

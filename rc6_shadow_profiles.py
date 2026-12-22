@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from hashlib import sha256
+from pathlib import Path
 import json
 from typing import Any, Mapping
 
@@ -223,6 +224,11 @@ def evaluate_profiles(frozen_snapshot: Mapping[str, Any], *, include_conservativ
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 ENTRY_RECEIPT = "entry_profiles_v1"
+DEFERRED_RECEIPT = "entry_profiles_deferred_v1"
+DEFERRED_SCHEMA = "rc6.entry-profiles-deferred.v1"
+# The same parameter hashes do not prove identical evaluator semantics.
+# Freeze the exact module identity once, not by rereading the file per decision.
+DEFERRED_EVALUATOR_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
 ENTRY_SCHEMA = "rc6.native-entry-profiles.v1"
 ENTRY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 ENTRY_STRATEGIES = frozenset({"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
@@ -315,7 +321,7 @@ def input_clock_error(payload, quote, captured_at, cutoff, *, same_session=True,
             return "DECISION_NATIVE_CLOCK_MISMATCH"
         if same_session and decision.astimezone(ART).date() != captured.astimezone(ART).date():
             return "DECISION_NATIVE_SESSION_MISMATCH"
-        prospective = specialized or freezing or ENTRY_RECEIPT in inputs
+        prospective = specialized or freezing or ENTRY_RECEIPT in inputs or DEFERRED_RECEIPT in inputs
         if prospective and runtime.get("signal_started_at") is not None and (
                 signal is None or _clock(runtime["signal_started_at"]) > signal):
             return "DECISION_SIGNAL_CLOCK_INVALID"
@@ -377,6 +383,100 @@ def _scalping_inputs(payload, config):
              if reason == "ECONOMICS_BINDING_RANGE_BELOW_COST" or _decimal(observed) <= _decimal(required)
              else "SCALPING_ETF_RANGE_PENDING_SIZE" if pending else "")
     return candidate, safety, fixed
+
+
+def _profile_policy_hashes():
+    return {name: policy_parameters(name)["policy_sha256"] for name in _POLICIES}
+
+
+def defer_at_decision(payload, *, scalping_config=None):
+    """Record policy provenance and the native config, never evaluate a profile.
+
+    The original immutable snapshot already contains the exact signal inputs.
+    This receipt intentionally carries no hypothetical action or result. It is
+    consumed only from the authorized closed-session materializer.
+    """
+    runtime, inputs = payload.get("runtime"), payload.get("inputs_used")
+    if (not isinstance(runtime, dict) or not isinstance(inputs, dict)
+            or ENTRY_RECEIPT in inputs or DEFERRED_RECEIPT in inputs
+            or payload.get("schema") != "rc6.decision-inputs.v1"
+            or payload.get("capture_phase", "NATIVE_DECISION") != "NATIVE_DECISION"
+            or runtime.get("clock_mode") != "NATIVE"
+            or runtime.get("real_money_authorized") is not False
+            or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"
+            or not isinstance(runtime.get("strategy_id"), str)
+            or runtime["strategy_id"] not in ENTRY_STRATEGIES):
+        return
+    if profile_scope_error(payload):
+        return
+    if runtime["strategy_id"] == "SCALPING_BASELINE" and not isinstance(scalping_config, dict):
+        return
+    inputs[DEFERRED_RECEIPT] = {
+        "schema": DEFERRED_SCHEMA, "state": "DEFERRED_UNTIL_POSTCLOSE",
+        "entry_authority": False, "decision_key": payload.get("decision_key"),
+        "decision_at": payload.get("decision_at"), "strategy_id": runtime["strategy_id"],
+        "policy_hashes": _profile_policy_hashes(),
+        "evaluator_sha256": DEFERRED_EVALUATOR_SHA256,
+        "scalping_config": dict(scalping_config) if scalping_config is not None else None,
+    }
+
+
+def deferred_status(payload):
+    """Validate the capture manifest without calculating any hypothetical result."""
+    inputs = payload.get("inputs_used")
+    if not isinstance(inputs, dict) or DEFERRED_RECEIPT not in inputs:
+        return None
+    receipt = inputs[DEFERRED_RECEIPT]
+    runtime = payload.get("runtime")
+    if (not isinstance(receipt, dict) or not isinstance(runtime, dict)
+            or ENTRY_RECEIPT in inputs
+            or receipt.get("schema") != DEFERRED_SCHEMA
+            or receipt.get("state") != "DEFERRED_UNTIL_POSTCLOSE"
+            or receipt.get("entry_authority") is not False
+            or receipt.get("decision_key") != payload.get("decision_key")
+            or receipt.get("decision_at") != payload.get("decision_at")
+            or receipt.get("strategy_id") != runtime.get("strategy_id")
+            or receipt.get("policy_hashes") != _profile_policy_hashes()
+            or receipt.get("evaluator_sha256") != DEFERRED_EVALUATOR_SHA256
+            or not isinstance(runtime.get("strategy_id"), str)
+            or runtime["strategy_id"] not in ENTRY_STRATEGIES
+            or runtime.get("clock_mode") != "NATIVE"
+            or runtime.get("real_money_authorized") is not False
+            or runtime.get("execution_mode") != "PRODUCTION_PAPER_SIMULATED"):
+        return "DEFERRED_PROFILE_MANIFEST_INVALID"
+    config = receipt.get("scalping_config")
+    if runtime["strategy_id"] == "SCALPING_BASELINE":
+        if not isinstance(config, dict) or config.get("version") != runtime.get("strategy_version"):
+            return "DEFERRED_PROFILE_CONFIGURATION_INVALID"
+        fingerprint = sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if fingerprint != runtime.get("configuration_fingerprint"):
+            return "DEFERRED_PROFILE_CONFIGURATION_INVALID"
+    elif config is not None:
+        return "DEFERRED_PROFILE_CONFIGURATION_INVALID"
+    return "DEFERRED_UNTIL_POSTCLOSE"
+
+
+def materialize_deferred(payload, at):
+    """Evaluate a copy only after the existing financial postclose boundary.
+
+    The caller first authenticates the original snapshot hash/identity/clocks.
+    Do not replace that snapshot: admission and ledger links use its hash.
+    """
+    state = deferred_status(payload)
+    if state != "DEFERRED_UNTIL_POSTCLOSE":
+        raise ValueError(state or "DEFERRED_PROFILE_NOT_CAPTURED")
+    from scripts.rc6_source_cycle_dispatch import postclose_window
+    cut = _clock(at)
+    session = _clock(payload["decision_at"]).astimezone(ART).date()
+    if cut < postclose_window(session)[0]:
+        raise ValueError("DEFERRED_PROFILE_OUTSIDE_POSTCLOSE")
+    receipt = payload["inputs_used"][DEFERRED_RECEIPT]
+    copy = dict(payload, inputs_used=dict(payload["inputs_used"]))
+    copy["inputs_used"].pop(DEFERRED_RECEIPT)
+    freeze_at_decision(copy, scalping_config=receipt["scalping_config"])
+    if not frozen_profiles(copy):
+        raise ValueError("DEFERRED_PROFILE_INPUT_INVALID")
+    return copy
 
 
 def freeze_at_decision(payload, *, scalping_config=None):

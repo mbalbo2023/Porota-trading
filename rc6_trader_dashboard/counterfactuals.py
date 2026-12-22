@@ -87,6 +87,8 @@ def current_profiles(p):
               "con evidencia insuficiente.")
     if excluded:
         reason += " Capturas excluidas por causa · " + " · ".join(f"{k} ({v})" for k, v in sorted(excluded.items()))
+    if "DEFERRED_UNTIL_POSTCLOSE" in excluded:
+        reason += " Las capturas PAPER con evaluación diferida se procesan después del cierre; no son comparaciones faltantes por error."
     if not rows:
         reason = "Sin comparaciones nativas verificadas en esta página de la rueda actual. " + reason
     page = Page(source, rows, count[0]["n"], "AVAILABLE" if rows else UNKNOWN, p.offset,

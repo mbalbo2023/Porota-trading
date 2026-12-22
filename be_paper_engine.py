@@ -341,8 +341,8 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
 
 def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     """Insert once in the caller's existing transaction; never overwrite evidence."""
-    from rc6_shadow_profiles import freeze_at_decision
-    freeze_at_decision(evidence)
+    from rc6_shadow_profiles import defer_at_decision
+    defer_at_decision(evidence)
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
