@@ -1,0 +1,107 @@
+name: "RC6 #316 · CLOSED CPU stage evidence READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-314-cadence-readonly-20261222]
+    paths: ['.github/workflows/rc6-316-closed-cpu-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  cadence-census:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-314-cadence-readonly-20261222' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # Exact physical/runtime receipt for new candidate. Independent READ_ONLY audit.
+    env:
+      AUDIT_ART_DATE: '2026-12-22'
+      DEPLOYMENT_SHA: '88a0257ba54cd68fb427bb7da3d4858a258ead1f'
+      SOURCE_SHA: 'd6f064872cc69e975628df8a92fc812475377581'
+      SOURCE_TREE: '2193f3e1dcb179ff1fc72db81d5297629f3c59b5'
+      ARTIFACT_ID: '17606215326'
+      ARTIFACT_DIGEST: 'f790e88d7fb3732ca370aca6a07b11f447a197fcf856e5ba28d9ba61f53de6f3'
+      DEPLOY_ATTEMPT: '51192957463-1'
+      IMAGE_ID: 'sha256:36dd9d2eb731da70393b325ff9ee20fb775986655f21bbb26a8fd608305261e2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged audit base and receipt
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py)" = bf73b26a527a5a0efce8f7cf8fcdeb2fb65c0de4
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          mkdir -p "$RUNNER_TEMP/evidence"
+      - name: Syntax gate before remote observation
+        run: |
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py").read_text())'
+      - name: Bounded CPU, lock and installed SHADOW stage diagnostic
+        timeout-minutes: 5
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import ast
+          p=Path("ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py")
+          s=p.read_text()
+          a,b=s.index("\ndef host():"),s.index("\ndef main():")
+          fragment="def host():\n    \"\"\"Exact physical receipt, bounded resource samples plus native read-only\n    metrics; logs are reduced to fixed state codes and never exported raw.\"\"\"\n    import os,pwd,sys,collections,subprocess\n    u=pwd.getpwuid(os.getuid())\n    if u.pw_name!=\"porotaadmin\" or os.getuid()!=os.geteuid():raise ValueError(\"ROOTLESS_IDENTITY_UNVERIFIED\")\n    source=Path(u.pw_dir)/\".local/state/porota-rc6/releases\"/SOURCE/\"source\"\n    if not source.is_dir() or any(p.is_symlink() for p in (source,*source.parents)):\n        raise ValueError(\"INSTALLED_SOURCE_UNVERIFIED\")\n    sys.path.insert(0,str(source))\n    from scripts.porota_rootless_host import DB_RELATIVE,Identity,database_snapshot,read_release_state\n    from scripts.porota_rootless_jobs import scheduler_lock,verified_host\n    from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics\n    user=Identity.current()\n    with scheduler_lock(user):\n        state,_=read_release_state(user)\n        assert (state[\"deployment_sha\"],state[\"source_sha\"],state[\"source_tree\"],state[\"image_id\"],\n                state[\"attempt\"],state[\"health\"][\"orders_guard\"])==(PRODUCT,SOURCE,TREE,IMAGE,ATTEMPT,\"BLOCKED\")\n        assert (state[\"operating_mode\"],state[\"execution_mode\"],state[\"shadow_isolated\"],state[\"real_orders_sent\"])==(\"PRODUCTION_PAPER\",\"SIMULATION\",True,0)\n        assert receipt_commitment(state)==EXPECTED_RECEIPT_COMMITMENT\n        assert custody_commitment(state)==EXPECTED_CUSTODY_COMMITMENT\n    manager,verified,_=verified_host(ROOT,user)\n    assert state==verified\n    pids={}\n    for role in (\"observer\",\"dashboard\",\"shadow\"):\n        ctr=manager.check_role(state,role)\n        assert ctr[\"State\"][\"Running\"] and ctr[\"Image\"]==IMAGE\n        pids[role]=ctr[\"State\"][\"Pid\"]\n    dbpath=ROOT/DB_RELATIVE\n    assert database_snapshot(dbpath)==state[\"database\"]\n    before=resource_snapshot(dbpath,pids)\n    locks=lock_census(dbpath.with_name(dbpath.name+\"-shm\"),pids[\"observer\"])\n    after_pids={role:manager.check_role(state,role)[\"State\"][\"Pid\"] for role in pids}\n    assert pids==after_pids\n    resources=resource_delta(before,resource_snapshot(dbpath,after_pids))\n    with scheduler_lock(user):\n        final,_=read_release_state(user)\n        assert final==state and database_snapshot(dbpath)==state[\"database\"]\n        metrics=observe_runtime_metrics(manager,state)\n    assert metrics[\"real_orders_sent\"]==0 and metrics[\"read_only\"] is True\n    result=subprocess.run((\"/usr/bin/docker\",\"--host\",f\"unix://{manager.identity.socket}\",\"container\",\"logs\",\"--since\",\"25m\",\"--tail\",\"250\",state[\"roles\"][\"shadow\"]),check=False,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=8,env=manager.identity.environment(),cwd=\"/\")\n    logs={\"state\":\"NO_VERIFICADO\"}\n    if result.returncode==0:\n        raw=result.stdout\n        if isinstance(raw,bytes):raw=raw.decode(\"utf-8\",\"replace\")\n        if isinstance(raw,str) and len(raw)<=524288:\n            allowed=collections.Counter()\n            for line in raw.splitlines():\n                m=re.search(r\"DYNAMIC_SHADOW_RUNTIME status=([A-Z0-9_]{1,80}) phase=(CLOSED|OPEN|PREOPEN)\",line)\n                if m:allowed[\"RUNTIME_\"+m.group(1)+\"_\"+m.group(2)]+=1\n                m=re.search(r\"DYNAMIC_SHADOW_RUNTIME_FAIL_CLOSED:([A-Za-z_]{1,64})\",line)\n                if m:allowed[\"FAIL_CLOSED_\"+m.group(1)]+=1\n                for marker in (\"DYNAMIC_SHADOW_IDLE_MEMORY\",\"SHADOW_NEW_CLOSED_WORK_DEFERRED\",\"SHADOW_DEFERRED_PROGRESS\"):\n                    if marker in line:allowed[marker]+=1\n            logs={\"state\":\"OBSERVED\",\"tail_cap\":250,\"counts\":dict(allowed)}\n    with scheduler_lock(user):\n        final,_=read_release_state(user)\n        assert final==state and database_snapshot(dbpath)==state[\"database\"]\n    return {\"status\":\"OBSERVED\",\"scope\":\"EXACT_CLOSED_DIAGNOSTIC_PASSIVE\",\"source_sha\":SOURCE,\"source_tree\":TREE,\n            \"attempt\":ATTEMPT,\"deployment_sha\":PRODUCT,\"image_id\":IMAGE,\"resource_sample\":resources,\"lock_census\":locks,\n            \"native_metrics\":metrics,\"shadow_log_state_counts\":logs,\"cut_at_utc\":utcnow(),\n            \"read_only\":True,\"host_mutations\":0,\"provider_requests\":0,\"real_orders_sent\":0}\n"
+          s=s[:a]+"\n"+fragment+s[b:]
+          a,b=s.index('    matches=(result.get("status")'),s.index('    args.out.write_text(')
+          s=s[:a]+'    matches=(result.get("status")=="OBSERVED" and result.get("real_orders_sent")==0 and result.get("read_only") is True)\n'+s[b:]
+          s=s.replace("FI_ADMIN_RUNTIME_CERTIFIED","CPU_DIAGNOSTIC_OBSERVED")
+          ast.parse(s)
+          out=Path(__import__("os").environ["RUNNER_TEMP"])/"closed-cpu-probe.py"
+          out.write_text(s)
+          PY
+          args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA"
+                --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
+          python3 -B "$RUNNER_TEMP/closed-cpu-probe.py" "${args[@]}" \
+            --target-sha256 f9427b1f6962b718eec7e4f99ca6d6308c3251ccf549c4d44e0eb5145d43fc47 \
+            --plan-sha256 473cbe2ad827413a8240903cf9283054c600fd3dddf5f1b5bc5f1677fc184f8e \
+            --approval-comment-id 7970118833 \
+            --custody-plan-sha256 0b09886276febd749692748e9e579bb07976cfcfe35af8a31f03a2be685486e2 \
+            --out "$RUNNER_TEMP/evidence/closed-cpu.json"
+      - name: Preserve sanitized observation only
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-316-closed-cpu-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/closed-cpu.json
+          retention-days: 30
+          if-no-files-found: error
+
