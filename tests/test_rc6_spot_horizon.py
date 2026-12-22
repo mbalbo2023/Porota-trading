@@ -367,3 +367,20 @@ def test_capture_gap_never_vetoes_sell_and_never_becomes_replay(broker,monkeypat
     assert report["state"]=="NO_VERIFICADO"
     assert report["reason"]=="SPOT_EXIT_FACT_GAP"
     assert "path" not in report
+
+
+
+def test_operational_non_iol_fallback_never_runs_inline_learning(broker, monkeypatch):
+    import rc6_spot_horizon as horizon
+    import historical_candle_shadow_rc6 as candles
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
+    monkeypatch.setattr(horizon, "entry_horizon", lambda *a, **kw: pytest.fail("runtime horizon"))
+    monkeypatch.setattr(candles, "collect", lambda *a, **kw: pytest.fail("runtime candles"))
+    for n in range(8):
+        q = quote(price=str(100+n), at=at(f"11:{n:02d}"))
+        broker.store.add_quote(q)
+    broker.clock_fn = lambda: q.observed_at
+    action, _, _, features = broker.decide(q)
+    assert action == "BUY"
+    assert features["entry_horizon_shadow"]["state"] == "NO_VERIFICADO"
+    assert features["historical_candle_shadow"]["state"] == "NO_VERIFICADO"
