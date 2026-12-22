@@ -86,3 +86,43 @@ def test_gateway_scope_warm_skips_static_contract_reparse(database, monkeypatch)
         db.execute("UPDATE financial_instrument_catalog SET metadata_json=metadata_json || ' ' WHERE ticker=?", (DEBT[0],))
     assert _iol_gateway_scopes(store, now=NOW + timedelta(seconds=30)) == first
     assert calls == [DEBT[0], DEBT[0]]
+
+
+def test_closed_only_skips_advisory_census_without_retiring_native_scope(tmp_path, monkeypatch):
+    from datetime import datetime
+    from be_paper_engine import PaperStore
+    from rc6_sector_coverage import StreamCandidateHints
+    from tests.test_rc6_sector_coverage_dashboard import seed
+    import es_policy_context_rc6 as policy
+
+    store = PaperStore(str(seed(tmp_path, monkeypatch)))
+    # Preserve an EXIT obligation even when the WS candidate hints are empty.
+    etf = ("MERV", "ETFS", "BYMA", "ARS", "A-24HS")
+    monkeypatch.setattr(store, "exit_positions", lambda: ([dict(zip(FIELDS, etf))], []))
+    hints = StreamCandidateHints()
+    calls = []
+    original = policy._explicit_sector_map
+
+    def count(*args, **kwargs):
+        calls.append(kwargs["at"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(policy, "_explicit_sector_map", count)
+    for raw, active, expected_calls in (
+            ("2026-12-14T10:14:59-03:00", False, 0),
+            ("2026-12-14T10:15:00-03:00", True, 1),
+            ("2026-12-14T10:30:00-03:00", True, 2),
+            ("2026-12-14T17:00:00-03:00", False, 2),
+            ("2026-12-14T17:00:15-03:00", False, 2),
+            ("2026-12-15T10:15:00-03:00", True, 3)):
+        at = datetime.fromisoformat(raw)
+        daily, expected_daily = set(), set()
+        expected = _iol_gateway_scopes(store, now=at, daily_only=expected_daily)
+        actual = _iol_gateway_scopes(store, now=at, daily_only=daily, hints=hints)
+        assert actual == expected and daily == expected_daily
+        assert actual[1] == (etf,) and etf in actual[0]["scanner"]
+        assert len(calls) == expected_calls
+        if active:
+            assert etf in hints.candidates
+        else:
+            assert hints.candidates == frozenset() and hints._as_of is None

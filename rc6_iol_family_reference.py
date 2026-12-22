@@ -673,14 +673,22 @@ def _shadow_debt_case_need(db, at):
         return "JOURNAL_UNVERIFIED"
 
 
-def _collect_debt_references(client, rows, prior, state, now, errors, *, capture_book=True):
+def _collect_debt_references(client, rows, prior, state, now, errors, *, db, clock):
+    """Use the same case guard for every scheduled turn, early or deferred."""
     from rc6_shadow_runtime.debt_execution import collect_debt_book
 
+    need = _shadow_debt_case_need(db, clock)
+    capture = need not in {"NO_EXISTING_CASES", "OUTSIDE_OPEN"}
+    collection = {"checked_at": clock.isoformat(), "entry_authority": False,
+        "state": {"NO_EXISTING_CASES": "DEFERRED_NO_EXISTING_SHADOW_DEBT_CASES",
+                  "OUTSIDE_OPEN": "NOT_DUE_OUTSIDE_OPEN"}.get(need, "CAPTURE_PERMITTED"),
+        "case_need": need, "direct_shadow_book_enabled": capture}
     try:
-        return collect_debt_book(client, rows, prior, state, now, capture_book=capture_book)
+        books = collect_debt_book(client, rows, prior, state, now, capture_book=capture)
     except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
         errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
-        return dict(prior.get("fixed_income_shadow_books") or {})
+        books = dict(prior.get("fixed_income_shadow_books") or {})
+    return books, collection
 
 
 _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
@@ -1319,17 +1327,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         # A dated schedule can be projected in SHADOW against a fresh market
         # observation. Never publish that observation as certified PAPER terms.
         if not defer_debt:
-            need = _shadow_debt_case_need(db, clock)
-            capture = need not in {"NO_EXISTING_CASES", "OUTSIDE_OPEN"}
-            debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors,
-                                                  capture_book=capture)
-            debt_collection = {"checked_at": at, "entry_authority": False,
-                "state": {"NO_EXISTING_CASES": "DEFERRED_NO_EXISTING_SHADOW_DEBT_CASES",
-                          "OUTSIDE_OPEN": "NOT_DUE_OUTSIDE_OPEN"}.get(need, "CAPTURE_PERMITTED"),
-                "case_need": need, "direct_shadow_book_enabled": capture}
-        else:
-            debt_collection = {"checked_at": at, "entry_authority": False,
-                "state": "DEFERRED_NATIVE_REFERENCE_PRIORITY", "direct_shadow_book_enabled": False}
+            debt_books, debt_collection = _collect_debt_references(
+                client, fixed_rows, prior, state, now, errors, db=db, clock=clock)
     elif fixed_symbol:
         identity=fixed_by_identity[fixed_key]
         try:
@@ -1482,7 +1481,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
     if defer_debt:
-        debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors)
+        debt_books, debt_collection = _collect_debt_references(
+            client, fixed_rows, prior, state, now, errors, db=db, clock=clock)
     currencies = ("USD",) if repo_first else ("ARS", "USD")
     for currency in () if funds_only else currencies:
         if _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,

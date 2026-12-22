@@ -221,12 +221,20 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None):
     scan_keys, reference_keys, verified_t1 = iol_reference_inventory(
         store, now=now, daily_only=daily_only, spot_catalog=inventory)
     if hints is not None:
-        try:
-            hints.refresh(store, inventory, scan_keys, now)
-        except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
-            # A scheduling hint cannot invalidate the independent EXIT scope.
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        # The trade pool cannot subscribe outside spot OPEN. PREOPEN still
+        # prepares its next live hints; CLOSED does not need a repeat of the
+        # advisory sector/contract census. Keep native scope refresh intact
+        # for dated references, exact late T1 reads and existing EXIT keys.
+        if byma_paper_spot_phase(now) == "CLOSED":
             hints.clear()
-            LOG.warning("IOL_STREAM_CANDIDATE_HINTS_UNVERIFIED: %s", type(exc).__name__)
+        else:
+            try:
+                hints.refresh(store, inventory, scan_keys, now)
+            except (sqlite3.Error, ValueError, TypeError, KeyError, OSError) as exc:
+                # A scheduling hint cannot invalidate the independent EXIT scope.
+                hints.clear()
+                LOG.warning("IOL_STREAM_CANDIDATE_HINTS_UNVERIFIED: %s", type(exc).__name__)
     opened, _ = store.exit_positions()
     # A repeated exact key still consumes a traversal for each position.
     exit_keys = tuple(key for position in opened for key in iol_gateway_identities((

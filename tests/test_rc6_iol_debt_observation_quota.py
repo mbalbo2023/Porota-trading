@@ -64,9 +64,29 @@ def test_only_bound_current_journal_proves_no_debt_cases(tmp_path, state, expect
 
 
 @pytest.mark.parametrize("state,extra_calls", [("closed", 0), ("pending", 1), ("mismatch", 1)])
+@pytest.mark.parametrize("priority", ["ordinary", "caucion", "fci"])
 def test_real_gateway_preserves_native_asset_but_omits_only_discretionary_book(
-        tmp_path, tmp_path_factory, monkeypatch, state, extra_calls):
+        tmp_path, tmp_path_factory, monkeypatch, state, extra_calls, priority):
     store, _ = make_store(tmp_path, count=0)
+    # Force the existing sweep predicate only; actual gateway calls remain native.
+    monkeypatch.setattr(reference, "_caucion_sweep_window", lambda at: priority == "caucion")
+    fund = "IOLCAMA"
+    if priority == "fci":
+        from rc6_fund_paper_runtime import NATIVE_SCHEMA
+        from rc6_paper_family_lifecycle import init_schema
+        init_schema(store)
+        requested = AT - timedelta(days=2)  # already completed historical session
+        with store.connect() as db:
+            db.execute("""INSERT INTO paper_family_lifecycle
+                (lifecycle_id,family,instrument,currency,state,updated_at)
+                VALUES('test-fund','FCI',?,'ARS','SUBSCRIBE_REQUESTED',?)""",
+                (fund, requested.isoformat()))
+            db.execute("""INSERT INTO paper_family_lifecycle_events
+                (event_id,lifecycle_id,family,to_state,amount,occurred_at,detail_json)
+                VALUES('test-fund-entry','test-fund','FCI','SUBSCRIBE_REQUESTED','-100',?,?)""",
+                (requested.isoformat(), json.dumps({"fci_entry_v1": {"schema": NATIVE_SCHEMA,
+                  "symbol": fund, "currency": "ARS", "market": "BCBA"}})))
+        assert reference._fund_valuation_obligation(store.path, {}, LATER) == (fund, requested.date().isoformat())
     _journal(store, state)
     market = tmp_path / "market"
     market.mkdir()
@@ -79,6 +99,10 @@ def test_real_gateway_preserves_native_asset_but_omits_only_discretionary_book(
             server, client, http, _):
         http.now, http.price = LATER, 89990
         http.responses.update(options=[], terms=[])
+        if priority == "fci":
+            http.responses[fund] = {"symbol": fund, "market": "BCBA", "currency": "ARS",
+                                    "asset_type": "Fondo Común de Inversión", "name": "Native Fund " + fund}
+            http.responses["bars"] = {"symbol": fund, "market": "BCBA", "total_bars": 0, "bars": []}
         http.overrides["depth"] = {"last_updated": None}
         server.refresh_scope({"scanner": [], "exit_reader": []}, reference_allowed=[KEY])
         collector, _ = _scheduled_reference_clients(server, client)
@@ -86,6 +110,12 @@ def test_real_gateway_preserves_native_asset_but_omits_only_discretionary_book(
         # Native identity remains a genuine, signed asset receipt even when
         # the optional quote/depth pair is not required.
         assert http.calls.count("AL30") == 1
+        if priority == "caucion":
+            assert http.calls.index("terms") < http.calls.index("AL30")
+        if priority == "fci":
+            assert http.calls.index(fund) < http.calls.index("AL30")
+            assert result["fci_collection"]["symbol"] == fund
+            assert result["fci_collection"]["required_valuation_date"] == requested.date().isoformat()
         asset = collector.catalog_asset_receipts["AL30"]
         assert asset["received_at"] == LATER.isoformat() and asset["receipt_sha256"]
         assert http.calls.count("quote") == http.calls.count("depth") == extra_calls

@@ -179,6 +179,62 @@ def test_stop_sin_profundidad_no_se_olvida_cuando_recupera_precio(position):
     assert broker.store.recent_closed()[0]["close_reason"] == "STOP_PAPER"
 
 
+
+@pytest.mark.parametrize("source", ["legacy", "iol_quote", "iol_environment"])
+@pytest.mark.parametrize("liquid", [True, False])
+@pytest.mark.parametrize("fault", ["event", "calculation"])
+def test_take_profit_shadow_failure_cannot_veto_exit(position, monkeypatch, source, liquid, fault):
+    import rc6_cost_settlement_takeprofit_shadow as diagnostic
+
+    broker, opened, _ = position
+    at = "2026-08-28T11:01:00-03:00"
+    q = quote(price=str(D(opened["target_price"]) + 1), at=at,
+              bid_size="100000" if liquid else "0")
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
+    if source == "iol_quote":
+        q = replace(q, metadata_source="IOL_REST")
+    elif source == "iol_environment":
+        monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+
+    real_diagnostic = diagnostic.net_take_profit
+    calls = []
+    events = []
+    def counted_diagnostic(*args, **kwargs):
+        calls.append(True)
+        if fault == "calculation":
+            raise RuntimeError("optional diagnostic failed")
+        return real_diagnostic(*args, **kwargs)
+    monkeypatch.setattr(diagnostic, "net_take_profit", counted_diagnostic)
+    original_event = broker.store.event
+    def fail_observational_event(kind, *args, **kwargs):
+        if kind.startswith("TAKE_PROFIT_SHADOW"):
+            events.append(kind)
+            raise sqlite3.OperationalError("database is locked")
+        return original_event(kind, *args, **kwargs)
+    monkeypatch.setattr(broker.store, "event", fail_observational_event)
+
+    supervisor = PositionExitSupervisor(broker, clock_fn=lambda: at)
+    result = supervisor.supervise(opened, q, at)
+    assert (result.state, result.cause) == (
+        "CLOSED" if liquid else "EXIT_PENDING_NO_LIQUIDITY", "TAKE_PROFIT_PAPER")
+    assert calls == ([True] if source == "legacy" else [])
+    assert events == (["TAKE_PROFIT_SHADOW"] if source == "legacy" and fault == "event" else [])
+    with broker.store.connect() as db:
+        trigger = db.execute("SELECT cause,bid,threshold_price FROM paper_exit_triggers WHERE paper_id=?",
+                             (opened["paper_id"],)).fetchone()
+        assert tuple(trigger) == ("TAKE_PROFIT_PAPER", str(q.bid), opened["target_price"])
+        evidence = json.loads(db.execute("""SELECT evidence_json FROM paper_exit_assessments
+            WHERE paper_id=? AND phase='ORIGINAL'""", (opened["paper_id"],)).fetchone()[0])
+        if source != "legacy":
+            assert evidence["take_profit_shadow"] == {"state": "NO_VERIFICADO",
+                "reason": "TAKE_PROFIT_SHADOW_NOT_RUN_INLINE", "entry_authority": False}
+        else:
+            assert evidence["take_profit_shadow"] == {"state": "NO_VERIFICADO",
+                "reason": "TAKE_PROFIT_SHADOW_OBSERVATION_FAILED", "entry_authority": False,
+                "error": "OperationalError" if fault == "event" else "RuntimeError"}
+        assert db.execute("SELECT COUNT(*) FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()[0] == int(liquid)
+        assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
 def test_ronda_antigua_no_sustituye_una_intencion_vigente(position):
     broker, p, _ = position
     pending_at = "2026-08-28T11:02:00-03:00"

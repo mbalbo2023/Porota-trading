@@ -101,6 +101,52 @@ def test_standalone_daily_risk_owns_and_closes_writer(tmp_path):
             gc.enable()
 
 
+@pytest.mark.parametrize('latch', [False, True])
+def test_capacity_preview_closes_writer_persists_latch_and_never_closes_borrowed_cut(tmp_path, latch):
+    from dh_paper_dynamic_risk_gate_hf6 import ConcurrentRiskGateError, portfolio_capacity
+    from test_daily_risk_outbox_v17 import seed_closed
+
+    store = runtime_store(tmp_path/'capacity.db')
+    broker = PaperBroker(store, initial_cash='10000', daily_loss_pct='1')
+    at = '2026-08-28T11:02:00-03:00'
+    if latch:
+        seed_closed(store, net='-500')
+
+    def check(connection=None):
+        if latch:
+            with pytest.raises(ConcurrentRiskGateError, match='DAILY_RISK_LATCHED'):
+                portfolio_capacity(broker, 'ARS', at, connection=connection)
+        else:
+            result = portfolio_capacity(broker, 'ARS', at, connection=connection)
+            assert result.realized_loss_consumed == 0 and result.open_stop_risk == 0
+
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert not _open_db_handles(store.path)
+        for _ in range(4):
+            check()
+            assert not _open_db_handles(store.path)
+        with closing(store.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE caller_uncommitted(id INTEGER)')
+            check(connection=db)
+            assert db.in_transaction
+            assert db.execute('SELECT COUNT(*) FROM caller_uncommitted').fetchone()[0] == 0
+            assert db.execute("SELECT state FROM paper_daily_risk WHERE currency='ARS'").fetchone()[0] == (
+                'LATCHED' if latch else 'READY')
+            db.rollback()
+        assert not _open_db_handles(store.path)
+        with closing(store.connect()) as db:
+            assert db.execute("SELECT COUNT(*) FROM paper_events WHERE event_type='PAPER_DAILY_LOSS'").fetchone()[0] == int(latch)
+            assert db.execute("SELECT COUNT(*) FROM paper_notification_outbox WHERE kind='PAPER_DAILY_LOSS'").fetchone()[0] == int(latch)
+            assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='caller_uncommitted'").fetchone()
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def test_equity_mark_reuses_pinned_snapshot_without_secondary_connection(tmp_path, monkeypatch):
     from tests.test_rc6_final_shared_risk import make_broker, open_ok, spot_quote
     monkeypatch.setenv('PAPER_SECTOR_CONCENTRATION_POLICY', 'OBSERVATION_ONLY')

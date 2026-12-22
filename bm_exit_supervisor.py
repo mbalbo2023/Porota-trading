@@ -526,24 +526,35 @@ class PositionExitSupervisor:
                 except Exception as exc:
                     review.update(decision="EXIT", reason=str(exc) if isinstance(exc, ValueError)
                                   else type(exc).__name__)
-        # Take Profit shadow: evalúa neto/costos/impuesto configurado sin
-        # cambiar el disparador vigente ni cerrar por sí mismo.
+        # Native IOL PAPER must latch the executable TP trigger without a
+        # synchronous SHADOW calculation or event write. The existing ledger
+        # and exit assessment keep the original lot/cost and trigger evidence;
+        # do not claim an offline shadow result was already evaluated.
         if not cause and price_cause == "TAKE_PROFIT_PAPER":
-            try:
-                import rc6_cost_settlement_takeprofit_shadow as shadow_costs
-                features = json.loads(p.get("features_json") or "{}")
-                factor = Decimal(str(features.get("contract_cash_multiplier", "1")))
-                diagnostic = shadow_costs.net_take_profit(
-                    p["entry_price"], bid, p["quantity"], factor,
-                    p["entry_cost"], "0")
-                self.store.event("TAKE_PROFIT_SHADOW",
-                                 json.dumps({"paper_id": p["paper_id"],
-                                             "bid": str(bid),
-                                             "diagnostic": diagnostic},
-                                            ensure_ascii=False)[:1000])
-            except Exception as exc:
-                self.store.event("TAKE_PROFIT_SHADOW_ERROR",
-                                 f"{p['paper_id']}: {type(exc).__name__}")
+            if q.metadata_source == "IOL_REST" or os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                assessment["take_profit_shadow"] = {
+                    "state": "NO_VERIFICADO", "reason": "TAKE_PROFIT_SHADOW_NOT_RUN_INLINE",
+                    "entry_authority": False}
+            else:
+                try:
+                    import rc6_cost_settlement_takeprofit_shadow as shadow_costs
+                    features = json.loads(p.get("features_json") or "{}")
+                    factor = Decimal(str(features.get("contract_cash_multiplier", "1")))
+                    diagnostic = shadow_costs.net_take_profit(
+                        p["entry_price"], bid, p["quantity"], factor,
+                        p["entry_cost"], "0")
+                    self.store.event("TAKE_PROFIT_SHADOW",
+                                     json.dumps({"paper_id": p["paper_id"],
+                                                 "bid": str(bid),
+                                                 "diagnostic": diagnostic},
+                                                ensure_ascii=False)[:1000])
+                except Exception as exc:
+                    # Legacy/offline diagnostics have no veto either. A
+                    # second optional SQLite write here can fail again and
+                    # prevent the actual TP intent; use its existing receipt.
+                    assessment["take_profit_shadow"] = {
+                        "state": "NO_VERIFICADO", "reason": "TAKE_PROFIT_SHADOW_OBSERVATION_FAILED",
+                        "error": type(exc).__name__, "entry_authority": False}
         if cause or price_cause or assessment.get("max_hold_review") or family in {"ACCIONES", "CEDEARS", "ETFS"}:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
