@@ -1035,6 +1035,9 @@ class ShadowRuntime:
         if ((self.paper_selection_owner and not live_selection) or
                 (self.downstream_paper and live_selection)):
             raise ValueError("PAPER_SELECTOR_WRONG_OWNER")
+        if (self.downstream_paper and self.market_provider == "IOL_REST"
+                and session_context(at)["phase"] != "CLOSED"):
+            raise ValueError("SHADOW_NEW_CLOSED_WORK_OUTSIDE_CLOSED")
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
                      if self.spool_audit and not live_selection else None)
@@ -1455,8 +1458,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set,
                     downstream_paper=downstream_paper)
             as_of = clock_fn()
-            live_selection = (getattr(worker, "market_provider", None) == "IOL_REST"
+            iol_owner = getattr(worker, "market_provider", None) == "IOL_REST"
+            downstream_iol = downstream_paper and iol_owner
+            live_selection = (iol_owner
                               and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+
+            def crossed_into_live():
+                if not downstream_iol:
+                    return False
+                phase = session_context(clock_fn())["phase"]
+                if phase == "CLOSED":
+                    return False
+                LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
+                return True
             if live_selection and downstream_paper:
                 # PAPER owns scheduling and the preopen. SHADOW only performs
                 # the old optional learning step after a committed PAPER cut.
@@ -1514,6 +1528,11 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
+                    if crossed_into_live():
+                        # A committed replay remains in its journal. Do not
+                        # redatetime its completion as a current CLOSED cut.
+                        stop.wait(1)
+                        continue
                     # Preserve the successful bridge receipt until a new
                     # downstream cut. Do not refresh an old effective clock.
                     if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
@@ -1533,6 +1552,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
+            if downstream_iol and session_context(as_of)["phase"] != "CLOSED":
+                # The previous sealed audit was drained, not discarded. Its
+                # completion cannot authorize a new full PREOPEN/OPEN cut.
+                LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
+                         session_context(as_of)["phase"])
+                stop.wait(1)
+                continue
             probe = (_closed_probe(worker, as_of, prefer_deep=(
                 idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
@@ -1549,6 +1575,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deep_ok:
                         deep_checked = time.monotonic()
                 due = time.monotonic() - idle_heartbeat >= 60
+                if crossed_into_live():
+                    stop.wait(1)
+                    continue
                 if deep_ok and publish_closed_idle(worker, as_of, idle_pointer, heartbeat_due=due):
                     if due:
                         idle_heartbeat = time.monotonic()
@@ -1565,6 +1594,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             if probe is not None:
                 before_deep = (probe[1] if probe[0] == "deep" else
                                closed_input_signature(worker, as_of, deep_catalog=True))
+            if crossed_into_live():
+                stop.wait(1)
+                continue
             tick_started = time.monotonic()
             report = worker.tick(as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)

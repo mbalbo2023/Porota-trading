@@ -214,7 +214,10 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None):
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
     now = now or datetime.now(timezone.utc)
-    inventory = iol_spot_catalog(store, now=now, include_contracts=True)
+    # Scope/hints consume exact keys and only materialize the current rows they
+    # inspect. Keep all SQL, clock, identity and review guards fresh every
+    # refresh; reuse only the existing verified static row-digest cache.
+    inventory = iol_spot_catalog(store, now=now, include_contracts=True, scanner_plan=True)
     scan_keys, reference_keys, verified_t1 = iol_reference_inventory(
         store, now=now, daily_only=daily_only, spot_catalog=inventory)
     if hints is not None:

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+import sqlite3
+from dataclasses import asdict, dataclass
 from datetime import timezone
 from decimal import Decimal, ROUND_DOWN
 
@@ -241,6 +242,33 @@ def sale_rows_checked(db, paper_id):
     return rows
 
 
+@dataclass(frozen=True)
+class _SameCutNativeSales:
+    """Internal, stack-local proof of already checked native sales.
+
+    This is not a cache: native_partition constructs it for its immediate
+    call to position_at/_seed only. The original rows are immutable SQLite
+    rows. An unpinned caller never receives one. Ledger writes or a changed
+    connection, cutoff, or observed database generation invalidate it.
+    """
+
+    connection: sqlite3.Connection
+    paper_id: str
+    cutoff: object
+    changes: int
+    data_version: int
+    rows: tuple
+
+    def checked_rows(self, db, paper_id, cutoff):
+        if (db is not self.connection or paper_id != self.paper_id or
+                cutoff is None or aware_datetime(cutoff) != self.cutoff or
+                not db.in_transaction or db.total_changes != self.changes or
+                db.execute("PRAGMA data_version").fetchone()[0] != self.data_version or
+                not self.rows or not all(isinstance(row, sqlite3.Row) for row in self.rows)):
+            raise ValueError("FI_NATIVE_SALE_SAME_CUT_CHANGED")
+        return self.rows
+
+
 def sale_cash_effect(db, currency, as_of, *, pending=False):
     """Return the PAPER receivable either before or after modeled settlement."""
     currency = cash_currency(currency)
@@ -287,6 +315,9 @@ def native_partition(db, root, as_of=None):
     from rc6_fixed_income_portfolio_bridge import position_at
     p = dict(root)
     when = aware_datetime(as_of) if as_of is not None else None
+    pinned = isinstance(db, sqlite3.Connection) and db.in_transaction
+    changes = db.total_changes if pinned else None
+    version = db.execute("PRAGMA data_version").fetchone()[0] if pinned else None
     rows = sale_rows_checked(db, p["paper_id"])
     if not rows or p["close_reason"] not in (None,REASON):
         raise ValueError("FI_NATIVE_SALE_POSITION_OR_RECEIPT_INVALID")
@@ -310,7 +341,13 @@ def native_partition(db, root, as_of=None):
     cutoff = when or aware_datetime(latest[0])
     if cutoff < start:
         return None, []
-    view = position_at(db,p["paper_id"],cutoff.isoformat())
+    if pinned and all(isinstance(row, sqlite3.Row) for row in rows):
+        proof = _SameCutNativeSales(db, p["paper_id"], cutoff, changes, version, tuple(rows))
+        # Fast path is only the already-completed sale witness check. Seed,
+        # buys, fills, reducer, cash and cutoff still independently reconcile.
+        view = position_at(db,p["paper_id"],cutoff.isoformat(), _native_sales_proof=proof)
+    else:
+        view = position_at(db,p["paper_id"],cutoff.isoformat())
     if view is None:
         raise ValueError("FI_NATIVE_SALE_IMMUTABLE_VN_MISSING")
     original = Decimal(p["quantity"])

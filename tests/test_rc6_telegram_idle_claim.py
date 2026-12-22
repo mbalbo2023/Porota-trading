@@ -59,6 +59,26 @@ class IdleClaim(unittest.TestCase):
         with closing(self.store.connect()) as c:
             return dict(c.execute('SELECT * FROM paper_notification_outbox WHERE event_key=?', (key,)).fetchone())
 
+    def test_schema_migration_preserves_borrowed_shared_connection(self):
+        # Like the PAPER fund-risk MemoryBook, the migration owner may provide
+        # one connection for a sequence of schema initializers.
+        with closing(sqlite3.connect(':memory:')) as c:
+            c.execute('CREATE TABLE paper_events(id INTEGER PRIMARY KEY,event_type TEXT,detail TEXT,paper_id TEXT,event_at TEXT,source TEXT)')
+
+            class BorrowedStore:
+                def connect(self):
+                    return c
+
+            store = BorrowedStore()
+            init_schema(store)
+            init_schema(store)
+            with c:
+                self.assertTrue(enqueue(c, 'new', 'TEST', 'test', AT))
+                c.execute('CREATE TABLE subsequent_migration(value TEXT)')
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM paper_notification_outbox').fetchone()[0], 1)
+            indexes = {row[1] for row in c.execute('PRAGMA index_list(paper_notification_outbox)')}
+            self.assertTrue({'idx_rc6_notification_pending', 'idx_rc6_notification_sending'} <= indexes)
+
     def assert_no_writer(self):
         calls = []
         read_worker = OutboxWorker(Store(self.store.path, before_begin=lambda: calls.append('BEGIN')),

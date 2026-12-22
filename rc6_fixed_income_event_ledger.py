@@ -91,7 +91,7 @@ def init_schema(store):
         """)
 
 
-def _seed(db, paper_id):
+def _seed(db, paper_id, *, _native_sales_proof=None, _proof_cutoff=None):
     row = db.execute("SELECT * FROM paper_positions WHERE paper_id=?", (paper_id,)).fetchone()
     if not row:
         raise ValueError("FI_LEDGER_POSITION_MISSING")
@@ -113,13 +113,18 @@ def _seed(db, paper_id):
         terminal = (receipt is not None and root["closed_at"] is not None
                     and aware_datetime(receipt[0]) == aware_datetime(root["closed_at"]))
     if sells and family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
-        from rc6_fixed_income_paper_market_sale import REASON, sale_rows_checked
-        allocated = sale_rows_checked(db, paper_id)
+        from rc6_fixed_income_paper_market_sale import REASON, _SameCutNativeSales, sale_rows_checked
+        if _native_sales_proof is None:
+            allocated = sale_rows_checked(db, paper_id)
+        else:
+            if type(_native_sales_proof) is not _SameCutNativeSales:
+                raise ValueError("FI_NATIVE_SALE_SAME_CUT_CHANGED")
+            allocated = _native_sales_proof.checked_rows(db, paper_id, _proof_cutoff)
         if {row["fill_id"] for row in allocated} != {fill["id"] for fill in sells}:
             raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED: NATIVE_SALE_RECEIPT_MISSING")
         terminal = (root["status"] == "CLOSED" and root["close_reason"] == REASON
                     and aware_datetime(root["closed_at"]) == aware_datetime(sells[-1]["filled_at"]))
-    elif sells:
+    elif sells or _native_sales_proof is not None:
         raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED")
     if (len(buys) != 1 or len(fills) != 1 + len(sells)
             or buys[0]["source"] != "PRODUCTION_PAPER"

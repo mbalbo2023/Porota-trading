@@ -37,7 +37,11 @@ NEXT_PENDING_SQL = """SELECT * FROM paper_notification_outbox
 
 
 def init_schema(store):
-    with closing(store.connect()) as c, c:
+    # Schema initialization borrows the parent's connection contract. The
+    # PaperStore migration owner closes its connections after all migrations;
+    # a shared in-memory store may reuse this very connection for the next
+    # initializer. Only worker-owned connections below are explicitly closed.
+    with store.connect() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS paper_notification_outbox(
           id INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
