@@ -79,7 +79,7 @@ def render(p, destination, tab):
             note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.") + reference_catalog_panel(p)
     if tab == "familias":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
-        view = p.filters.get("family_view")
+        view = p.filters.get("family_view") if iol else None
         if iol and view == "motores":
             from .family_execution import render_execution
             return legacy_family_links() + render_execution(p, "/universo/familias")
