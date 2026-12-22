@@ -234,6 +234,8 @@ def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch
         for i, detail in enumerate(('[]', 'invalid', '{"economics":{"passed":"false"}}')):
             conn.execute(insert, (current.isoformat(), f"invalid-{i}", "OPENED_SIMULATED", detail))
         conn.execute(insert, (current.isoformat(), "no-economics", "HOLD", '{}'))
+        conn.execute(insert, (current.isoformat(), "missing-open", "OPENED_SIMULATED", '{}'))
+        conn.execute(insert, (current.isoformat(), "missing-verdict-open", "OPENED_SIMULATED", '{"economics":{}}'))
         plan = conn.execute("""EXPLAIN QUERY PLAN SELECT detail_json
             FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?)
             AND julianday(evaluated_at)<julianday(?)""",
@@ -242,11 +244,11 @@ def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch
     assert observer._economic_shadow_summary(store) == {
         "evaluated": 5003, "passed": 1, "failed": 5002,
         "opened_with_failure": 0, "blocked_with_failure": 5002,
-        "invalid_evidence": 3,
+        "invalid_evidence": 5,
     }
     monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "BINDING")
     observer._publish_economic_shadow_health(store)
     with store.connect() as conn:
         row = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
     assert row["state"] == "AMARILLO"
-    assert "inválida=3" in row["detail"]
+    assert "inválida=5" in row["detail"]

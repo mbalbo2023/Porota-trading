@@ -3324,9 +3324,11 @@ def _economic_shadow_summary(store):
             SELECT final_result,
               CASE WHEN NOT json_valid(detail_json) THEN 'invalid'
                    WHEN json_type(detail_json) != 'object' THEN 'invalid'
-                   WHEN json_type(detail_json,'$.economics') IS NULL THEN 'absent'
+                   WHEN json_type(detail_json,'$.economics') IS NULL
+                     THEN CASE WHEN final_result='OPENED_SIMULATED' THEN 'invalid' ELSE 'absent' END
                    WHEN json_type(detail_json,'$.economics') != 'object' THEN 'invalid'
-                   WHEN json_type(detail_json,'$.economics.passed') IS NULL THEN 'absent'
+                   WHEN json_type(detail_json,'$.economics.passed') IS NULL
+                     THEN CASE WHEN final_result='OPENED_SIMULATED' THEN 'invalid' ELSE 'absent' END
                    WHEN json_type(detail_json,'$.economics.passed') IN ('true','false')
                      THEN json_type(detail_json,'$.economics.passed')
                    ELSE 'invalid' END AS verdict
