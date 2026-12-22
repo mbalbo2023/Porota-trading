@@ -1,6 +1,7 @@
 """Native IOL intraday PAPER model on dated, exact nominal economics.
 
-This reuses the existing debt SHADOW model, with its published assumptions.
+This uses the version-locked PAPER v1 debt model and dated assumptions,
+without an operational dependency on the SHADOW runtime.
 It does not attest issuer terms, account tariffs, OOS edge or actual payments.
 The PAPER broker still owns cash/risk and its independent signed Book2 sale.
 """
@@ -32,7 +33,7 @@ def digest(value):
 
 
 def policy_digest():
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
     proposal = os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
@@ -71,8 +72,8 @@ def reference_snapshot(store=None):
 
 
 def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
-    """Resolve the same dated sources as SHADOW, never ticker-only fallback."""
-    from rc6_shadow_runtime import debt_execution as debt
+    """Resolve the approved dated source contract, never ticker-only fallback."""
+    import rc6_fixed_income_paper_contract as debt
     from rc6_multisource_discovery import (
         FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, dated_family_source_record,
     )
@@ -142,7 +143,7 @@ def market_policy(store, identity, contract, at):
 
 def quantity_proposal(contract, cost, at, *, depth_limit, entry_price, initial_cash, risk_pct):
     """Bound a proposal before review. The live account can only veto it later."""
-    from rc6_shadow_runtime.debt_execution import MAX_CASH_ARS, MAX_QUANTITY
+    from rc6_fixed_income_paper_contract import MAX_CASH_ARS, MAX_QUANTITY
     minimum = contract.quantity(contract.minimum_quantity)
     step, available = contract.quantity_step, contract.quantity(depth_limit)
     price = decimal_value(entry_price, "buy", positive=True)
@@ -175,7 +176,7 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
     from rc6_fixed_income_runtime import quote_sha256
     from rc6_performance.costs import paper_quote_cost_contract
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
     at = aware_datetime(at)
     key = quote.contract.key if quote.contract else ()
     iol_entry_market_evidence(quote, key, at)
@@ -222,6 +223,10 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                                      risk_pct=proposal_broker.risk_pct)
     elif proposal != "LEGACY":
         raise ValueError("FI_MODEL_PROPOSAL_POLICY_UNVERIFIED")
+    # Preserve the legacy nested case's sealed vocabulary for compatibility.
+    # It is an observed, deterministic native v1 model result, not a SHADOW
+    # runtime decision. Authority is established by the exact native receipt,
+    # broker risk/market admission and independent signed EXIT later.
     opened = debt._step(case, key, terms, at, book, propose=propose)
     receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
                "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
@@ -252,7 +257,7 @@ def decide(quote, engine, at, inputs):
     if inputs.get("paper_model") != SCHEMA or case["state"] != "OPEN":
         return _hold("FI_MODEL_INPUTS_INVALID", family)
     at = aware_datetime(at)
-    from rc6_shadow_runtime.debt_execution import HORIZON
+    from rc6_fixed_income_paper_contract import HORIZON
     diagnostic = inputs["cost_contract"]
     plan = {"mode": NATIVE_MARKET_EXIT_MODE, "verified": True,
             "strategy_id": STRATEGY_IDS[family], "identity": list(quote.contract.key),
@@ -292,7 +297,7 @@ def verify_admission(store, quote, plan, evidence, at, *, proposal_broker=None, 
             or plan.get("model_terms_sha256") != evidence.get("terms_sha256")):
         raise ValueError("FI_MODEL_CHANGED_BEFORE_ADMISSION")
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
-    from rc6_shadow_runtime.debt_execution import HORIZON
+    from rc6_fixed_income_paper_contract import HORIZON
     now, decision = aware_datetime(at), aware_datetime(evidence.get("decision_at"))
     review = evidence.get("intraday_review")
     horizon = aware_datetime(review["deadline_at"]) if review else decision + HORIZON

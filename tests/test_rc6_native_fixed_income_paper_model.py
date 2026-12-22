@@ -461,3 +461,130 @@ def test_deploy_manifest_tracks_the_verified_schedule_extension():
 
     assert is_runtime_relevant("rc6_shadow_runtime/" + debt.SUPPLEMENT_FILE.name)
     assert sha256(debt.SUPPLEMENT_FILE.read_bytes()).hexdigest() == debt.SUPPLEMENT_SHA256
+
+
+def test_native_fi_frozen_policy_digest_preserves_physical_release_receipts(monkeypatch):
+    # Actual #299 and #314 physical receipts retain these exact model-pins.
+    monkeypatch.setenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
+    assert policy_digest() == "2a172b952d72456cac304748d7fc514b099e696122ab5b6fb8d3b83a1eb63bdc"
+    monkeypatch.setenv("PAPER_FI_PROPOSAL_POLICY", "PRE_REVIEW_FULL_PRINCIPAL_V1")
+    assert policy_digest() == "8ceb44c0d075dc48250a4fc82485f2e933da2faa5ec1f3a1c4e7c7842732665a"
+
+
+@pytest.mark.parametrize("symbol,family,price", [
+    ("AL30", "BONOS", 84000), ("YMCJO", "OBLIGACIONES", 163000), ("S29E7", "LETRAS", 99),
+])
+def test_native_fi_model_same_receipts_without_legacy_shadow_runtime(
+        tmp_path, tmp_path_factory, model_env, monkeypatch, symbol, family, price):
+    import copy
+    from rc6_shadow_runtime import debt_execution as prior_model
+    from rc6_fixed_income_paper_contract import OBSERVED, _row
+    from rc6_fixed_income_paper_model import nominal_terms, strategy_inputs
+
+    spec = contract(symbol, family)
+    monkeypatch.setenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
+    store = PaperStore(str(tmp_path / "frozen-model.sqlite"))
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory, spec.key) as (server, client, http, _):
+        http.price = price
+        quote = current_quote(server, client, http, spec, AT)
+    terms = nominal_terms(spec.key, spec, AT, store=store)
+    original_case = prior_model._row(spec.key, AT.astimezone(prior_model.TZ).date().isoformat(),
+                                      prior_model.OBSERVED, copy.deepcopy(terms))
+    book = {"symbol": spec.key[0], "asset_type": spec.key[1], "market": "BCBA",
+            "currency": spec.key[3], "term": "T1", "source": "IOL_REST",
+            "units_per_lot": quote.iol_native_rest_book["asset"].get("units_per_lot"),
+            "captured_at": quote.observed_at,
+            "quote": {"bid": quote.bid, "ask": quote.ask, "bid_size": quote.bid_size,
+                      "ask_size": quote.ask_size, "last": quote.last,
+                      "provider_book_at": quote.book_at, "provider_observed_at": quote.trade_at}}
+    original_open = prior_model._step(original_case, spec.key, copy.deepcopy(terms), AT, book)
+
+    # The frozen contract accepts no hypothetical SHADOW replay input.
+    with pytest.raises(ValueError, match="FI_MODEL_OBSERVED_BASIS_REQUIRED"):
+        _row(spec.key, AT.astimezone(prior_model.TZ).date().isoformat(), prior_model.REPLAY, terms)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("native PAPER must never execute an experimental SHADOW debt function")
+
+    for name in ("_market", "_coverage", "_coverage_at", "_schedule", "_receipt_groups",
+                 "_archived_schedule", "_row", "_step", "evaluate", "collect_debt_book"):
+        monkeypatch.setattr(prior_model, name, forbidden)
+    monkeypatch.setattr(prior_model.debt_issuer, "check_terms", forbidden)
+    assert nominal_terms(spec.key, spec, AT, store=store) == terms
+    actual = strategy_inputs(store, quote, AT)
+    assert actual["case"]["basis"] == OBSERVED
+    assert actual["case"] == original_open
+    assert actual["runtime_evidence"]["model_policy_sha256"] == policy_digest()
+    assert actual["runtime_evidence"]["model"] == SCHEMA
+    assert actual["runtime_evidence"]["paper_only"] is True
+    assert actual["runtime_evidence"]["real_routes_used"] == []
+
+
+def test_native_fi_contract_import_runs_with_no_shadow_package():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = """
+import importlib.abc
+import sys
+class RejectShadow(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'rc6_shadow_runtime' or fullname.startswith('rc6_shadow_runtime.'):
+            raise AssertionError('PAPER import depends on SHADOW: ' + fullname)
+sys.meta_path.insert(0, RejectShadow())
+from datetime import datetime, timezone
+from decimal import Decimal
+from bs_instrument_contracts import InstrumentContract
+from rc6_fixed_income_paper_model import nominal_terms, policy_digest
+from rc6_fixed_income_horizon import HORIZON
+at = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
+spec = InstrumentContract('AL30','BONOS','ARS','BYMA','A-24HS',Decimal('.01'),Decimal(1),
+                          'PPI_CATALOG:SYNTHETIC_EXACT_NOMINAL', minimum_quantity=Decimal(1))
+assert nominal_terms(spec.key, spec, at, snapshot={})['lot'] == Decimal(100)
+assert HORIZON.total_seconds() == 1800
+assert len(policy_digest()) == 64
+assert not any(name == 'rc6_shadow_runtime' or name.startswith('rc6_shadow_runtime.') for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+
+def test_native_fi_assets_pinned_and_digest_failure_is_fail_closed(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from scripts.porota_validate_deploy_artifact import is_runtime_relevant
+    import rc6_fixed_income_paper_contract as native
+    import rc6_fixed_income_paper_issuer as native_issuer
+
+    pins = ((native.MARKET_FILE, native.MARKET_SHA256),
+            (native.SCHEDULE_FILE, native.SCHEDULE_SHA256),
+            *native.SUPPLEMENTS,
+            (native_issuer.ISSUER_FILE, native_issuer.ISSUER_SHA256),
+            (native_issuer.DEC15_FILE, native_issuer.DEC15_SHA256))
+    assert len(pins) == 9
+    for path, digest in pins:
+        assert sha256(path.read_bytes()).hexdigest() == digest
+        assert is_runtime_relevant("rc6_shadow_runtime/" + path.name)
+    assert is_runtime_relevant("rc6_fixed_income_paper_contract.py")
+    assert is_runtime_relevant("rc6_fixed_income_paper_issuer.py")
+
+    tampered = tmp_path / "tampered-reference.json"
+    tampered.write_text("{}")
+    native._market.cache_clear()
+    native_issuer._registry.cache_clear()
+    try:
+        monkeypatch.setattr(native, "MARKET_FILE", tampered)
+        with pytest.raises(ValueError, match="FI_SHADOW_MARKET_REFERENCE_DIGEST"):
+            native._market()
+        with pytest.raises(ValueError, match="FI_SHADOW_SCHEDULE_REFERENCE_DIGEST"):
+            native._coverage(tampered, native.SCHEDULE_SHA256)
+        monkeypatch.setattr(native_issuer, "ISSUER_FILE", tampered)
+        with pytest.raises(ValueError, match="FI_SHADOW_ISSUER_REFERENCE_DIGEST"):
+            native_issuer._registry()
+    finally:
+        native._market.cache_clear()
+        native_issuer._registry.cache_clear()

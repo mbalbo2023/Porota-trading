@@ -5,6 +5,7 @@ data available at as_of and never opens, closes, or blocks a paper trade.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -176,6 +177,10 @@ def _history_features(store, q, at):
     }
 
 
+CANDLE_VERSION_ROW_BUDGET = 100000
+CANDLE_BODY_BYTES = 65536
+
+
 def _candle_features(store, q, at):
     try:
         with store.connect() as connection:
@@ -189,10 +194,13 @@ def _candle_features(store, q, at):
                      AND json_extract(s.identity_json,'$.currency')=?
                      AND json_extract(s.identity_json,'$.settlement')=?
                      AND json_extract(s.identity_json,'$.resolution')='5m'
-                   ORDER BY v.series_id,v.bar_start,v.id LIMIT 100001""",
-                (q.symbol, q.asset_class, q.market, q.currency, q.settlement),
+                     AND julianday(v.known_at)<=julianday(?)
+                     AND julianday(v.bar_end)<=julianday(?)
+                   ORDER BY v.series_id,v.bar_start,v.id LIMIT ?""",
+                (q.symbol, q.asset_class, q.market, q.currency, q.settlement,
+                 utc(at), utc(at), CANDLE_VERSION_ROW_BUDGET+1),
             ).fetchall()
-        if len(rows)>100000:
+        if len(rows)>CANDLE_VERSION_ROW_BUDGET:
             return {'state':'CANDLE_READER_ROW_BUDGET_EXHAUSTED','observations':0}
     except Exception:
         return {"state": "CANDLES_UNAVAILABLE", "observations": 0}
@@ -228,14 +236,25 @@ def _candle_features(store, q, at):
                       key=lambda row:_dt(row["bar_start"]))[-60:]
     for row in selected:
         try:
-            body = json.loads(row["body_json"])
+            raw = row["body_json"]
+            # Validate the latest visible revision itself. Never resurrect an
+            # older bar when the newest immutable receipt is corrupted.
+            if not isinstance(raw, str) or len(raw.encode("utf-8")) > CANDLE_BODY_BYTES:
+                return {"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                return {"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
+            canonical = json.dumps(body,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+            if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != row["body_hash"]:
+                return {"state":"CANDLE_VERSION_DIGEST_MISMATCH","observations":0}
             if body.get("quality") not in {"COMPLETE", "SAMPLED"} or body.get("synthetic"):
                 continue
             close, high, low = _d(body.get("close")), _d(body.get("high")), _d(body.get("low"))
-            if close and high and low and low <= close <= high:
-                bars.append((close, high / low - Decimal("1")))
+            if not (close and high and low and low <= close <= high):
+                return {"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
+            bars.append((close, high / low - Decimal("1")))
         except (TypeError, ValueError, json.JSONDecodeError):
-            continue
+            return {"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
     closes = [item[0] for item in bars]
     ranges = [item[1] for item in bars]
     short = _mean(closes[-3:]) if len(closes) >= 3 else None

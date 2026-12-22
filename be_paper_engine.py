@@ -3923,24 +3923,19 @@ class PaperBroker:
             if q.contract.option_right not in {"CALL","PUT"} or not q.contract.underlying:
                 return False, "Opción sin subyacente/derecho confirmado", None
 
-        # RC6: learning policies are evaluated on every candidate. Observation/SHADOW
-        # persists a counterfactual only; explicit BINDING grants veto authority
-        # and fails closed if required evidence is unavailable.
+        # PAPER owns only explicitly BINDING gates. Non-binding policy SQL
+        # and verdicts belong to learning outside the native admission path.
         try:
             import ck_policy_gate_hf6 as policy_gate
             import es_policy_context_rc6 as policy_context_provider
-            policy_context = policy_context_provider.collect(
-                self.store, at=at, candidate={
+            policy_modes = policy_context_provider.admission_modes()
+            policy_context = policy_context_provider.admission_evaluation(
+                self.store, at=at, modes=policy_modes, candidate={
                     "symbol": q.symbol, "family": family, "market": market,
                     "currency": currency, "settlement": q.settlement,
                     "underlying": q.contract.underlying if q.contract else None,
                 })
-            policy_evaluation = policy_gate.evaluate(
-                expectancy_samples=policy_context.get("expectancy_samples"),
-                breadth=policy_context.get("breadth"),
-                sectors=policy_context.get("sectors"),
-                candidate_sector=policy_context.get("candidate_sector"),
-            )
+            policy_evaluation = policy_context["policy_evaluation"]
             features["policy_context_source"] = policy_context.get("source")
             features["sector_mapping"] = policy_context.get("candidate_sector_mapping")
             features["policy_evaluation"] = policy_evaluation
@@ -3949,17 +3944,10 @@ class PaperBroker:
                                  f"{q.symbol}: {policy_evaluation.get('verdict')}")
                 return False, str(policy_evaluation.get("verdict")), None
         except Exception as exc:
-            # A provider/programming error must only stop entries when one of the
-            # a learning policy was explicitly promoted to BINDING_PAPER authority.
-            try:
-                import ck_policy_gate_hf6 as policy_gate
-                modes = policy_gate.active_policies()
-            except Exception:
-                modes = {}
+            # This path evaluates only BINDING inputs. Unknown authority or
+            # unavailable binding evidence cannot grant native admission.
             features["policy_error"] = f"{type(exc).__name__}:{str(exc)[:240]}"
-            if any(str(modes.get(key) or "").upper() == "BINDING"
-                   for key in ("expectancy", "regime", "sector_concentration")):
-                return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
+            return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
 
         capital, capital_source = self._risk_capital(currency)
         factor, step = D(1), D(1)
@@ -4325,7 +4313,12 @@ class PaperBroker:
             # The preview ran before BEGIN IMMEDIATE. Another PAPER worker can
             # insert a same-sector position in between; recheck on this exact
             # transaction before the new row is committed.
-            if policy_gate.active_policies().get("sector_concentration") == "BINDING":
+            try:
+                if policy_context_provider.admission_modes() != policy_modes:
+                    return False, "POLICY_AUTHORITY_CHANGED_BEFORE_ADMISSION", None
+            except Exception:
+                return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
+            if policy_modes["sector_concentration"] == "BINDING":
                 try:
                     locked_context = policy_context_provider.locked_sector_context(c, {
                         "symbol": q.symbol, "family": family, "market": market,
@@ -4333,7 +4326,8 @@ class PaperBroker:
                         "underlying": q.contract.underlying if q.contract else None,
                     }, at=at)
                     locked_sector = policy_gate.sector_verdict(
-                        locked_context["sectors"], locked_context["candidate_sector"])
+                        locked_context["sectors"], locked_context["candidate_sector"],
+                        limit=policy_modes["sector_limit"])
                     features["sector_mapping"] = locked_context["candidate_sector_mapping"]
                     features["sector_locked_reason"] = locked_context.get("sector_reason")
                     features["sector_locked"] = locked_sector

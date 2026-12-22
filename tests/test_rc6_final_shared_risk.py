@@ -401,3 +401,119 @@ def test_closed_losing_future_consumes_budget_even_after_profitable_future_close
     assert D(detail["risk_budget"]) == after_win.remaining_before_candidate
     assert detail["quantity"] == "1"
     assert portfolio_capacity(broker, "ARS", clock[0]).realized_loss_consumed == consumed_loss
+
+
+def test_native_spot_admission_never_runs_observational_policy_sql_or_verdicts(tmp_path, monkeypatch):
+    import es_policy_context_rc6 as context
+    def forbidden(*_, **__):
+        pytest.fail("nonbinding policy ran in native PAPER admission")
+    for name in ("_closed_expectancy", "_breadth", "collect"):
+        monkeypatch.setattr(context, name, forbidden)
+    for name in ("expectancy_verdict", "regime_verdict"):
+        monkeypatch.setattr(policy, name, forbidden)
+    broker = make_broker(tmp_path, [START])
+    paper_id, detail = open_ok(broker, spot_quote())
+    assertion = detail["policy_evaluation"]
+    assert assertion["execute_block"] is False
+    assert assertion["would_block"] is None and assertion["verdict_scope"] == "BINDING_ONLY"
+    assert assertion["gates"]["sector"]["state"] == detail["sector_locked"]["state"] == "PASS"
+    for name in ("expectancy", "regime"):
+        gate = assertion["gates"][name]
+        assert (gate["state"], gate["would_block"], gate["execute_block"]) == ("DEFERRED_POSTCLOSE", None, False)
+    from et_shadow_learning_rc6 import _policy_would_block
+    from rc6_trader_dashboard.counterfactuals import _would_block
+    for consumer in (_policy_would_block, _would_block):
+        assert consumer(detail, "EXPECTANCY") is None
+        assert consumer(detail, "MARKET_REGIME") is None
+        assert consumer(detail, "SECTOR_CONCENTRATION") is False
+    request = assertion["deferred_observations"]
+    assert request["as_of"] == START and request["candidate"]["symbol"] == "GGAL"
+    assert request["source_cut_status"] == "NO_VERIFICADO"
+    assert request["decision_effect"] == "NONE" and request["entry_authority"] is False
+    with broker.store.connect() as conn:
+        persisted = json.loads(conn.execute("SELECT features_json FROM paper_positions WHERE paper_id=?", (paper_id,)).fetchone()[0])
+        assert persisted["policy_evaluation"] == assertion
+        assert conn.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("policy_env,provider,reason", [
+    ("PAPER_EXPECTANCY_POLICY", "_closed_expectancy", "EXPECTANCY_INSUFFICIENT_SAMPLE_BINDING"),
+    ("PAPER_MARKET_REGIME_POLICY", "_breadth", "REGIME_INSUFFICIENT_SAMPLE_BINDING"),
+])
+def test_explicit_binding_policy_still_blocks_on_missing_or_failed_evidence(tmp_path, monkeypatch, policy_env, provider, reason):
+    import es_policy_context_rc6 as context
+    monkeypatch.setenv(policy_env, "BINDING")
+    # Other observation-only provider and verdict must still be untouched.
+    unused = "_breadth" if provider == "_closed_expectancy" else "_closed_expectancy"
+    monkeypatch.setattr(context, unused, lambda *a: pytest.fail("nonbinding provider called"))
+    calls = []
+    def unavailable(*args):
+        calls.append(True)
+        return [] if provider == "_closed_expectancy" else {"state": "INSUFFICIENT_SAMPLE"}
+    monkeypatch.setattr(context, provider, unavailable)
+    broker = make_broker(tmp_path, [START])
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, reason) and calls == [True]
+    assert detail["policy_evaluation"]["execute_block"] is True
+    def broken(*_):
+        raise RuntimeError("binding SQL unavailable")
+    monkeypatch.setattr(context, provider, broken)
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, "POLICY_CONTEXT_UNAVAILABLE_BINDING")
+    assert "binding SQL unavailable" in detail["policy_error"]
+    assert not broker.store.open_position("GGAL")
+
+
+def test_native_binding_sector_failure_still_vetoes_and_invalid_authority_fails_closed(tmp_path, monkeypatch):
+    import es_policy_context_rc6 as context
+    broker = make_broker(tmp_path, [START])
+    def broken(*_, **__):
+        raise RuntimeError("binding sector unavailable")
+    monkeypatch.setattr(context, "_sector_context", broken)
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, "POLICY_CONTEXT_UNAVAILABLE_BINDING")
+    assert "binding sector unavailable" in detail["policy_error"]
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "INVALID")
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, "POLICY_CONTEXT_UNAVAILABLE_BINDING")
+    assert "POLICY_AUTHORITY_CONFIG_INVALID" in detail["policy_error"]
+
+
+def test_all_nonbinding_policies_need_no_sql_and_are_not_pass_votes(monkeypatch):
+    import es_policy_context_rc6 as context
+    from types import SimpleNamespace
+    monkeypatch.setenv("PAPER_EXPECTANCY_POLICY", "SHADOW")
+    monkeypatch.setenv("PAPER_MARKET_REGIME_POLICY", "OFF")
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
+    store = SimpleNamespace(connect=lambda: pytest.fail("nonbinding policies touched SQLite"))
+    result = context.admission_evaluation(store, at=START, candidate={"symbol": "GGAL"},
+                                          modes=context.admission_modes())
+    evaluation = result["policy_evaluation"]
+    assert evaluation["verdict"] == "PASS" and evaluation["execute_block"] is False
+    assert evaluation["would_block"] is None and evaluation["verdict_scope"] == "BINDING_ONLY"
+    assert evaluation["gates"]["regime"]["state"] == "OFF"
+    assert all(gate["would_block"] is None for gate in evaluation["gates"].values())
+    assert evaluation["observation_complete"] is False
+
+
+def test_explicit_binding_healthy_inputs_still_admit_and_binding_verdict_precedence(tmp_path, monkeypatch):
+    import es_policy_context_rc6 as context
+    monkeypatch.setenv("PAPER_EXPECTANCY_POLICY", "BINDING")
+    monkeypatch.setenv("PAPER_MARKET_REGIME_POLICY", "BINDING")
+    monkeypatch.setattr(context, "_closed_expectancy", lambda *_: [
+        {"sample_state": "OBSERVATIONAL", "currency": "ARS", "empirical_expectancy": "-1"}])
+    monkeypatch.setattr(context, "_breadth", lambda *_: {"state": "BEARISH_BREADTH"})
+    broker = make_broker(tmp_path, [START])
+    result, detail = admit(broker, spot_quote())
+    assert result[:2] == (False, "EXPECTANCY_NEGATIVE_ARS")
+    assert detail["policy_evaluation"]["gates"]["regime"]["execute_block"] is True
+    assert detail["policy_evaluation"]["would_block"] is True
+    monkeypatch.setattr(context, "_closed_expectancy", lambda *_: [
+        {"sample_state": "OBSERVATIONAL", "currency": "ARS", "empirical_expectancy": "1"}])
+    result, _ = admit(broker, spot_quote())
+    assert result[:2] == (False, "BEARISH_BREADTH_NO_LONG_ENTRIES")
+    monkeypatch.setattr(context, "_breadth", lambda *_: {"state": "NEUTRAL_BREADTH"})
+    _, detail = open_ok(broker, spot_quote())
+    assert all(g["state"] == "PASS" for g in detail["policy_evaluation"]["gates"].values())
+    assert detail["policy_evaluation"]["would_block"] is False
+    assert detail["policy_evaluation"]["observation_complete"] is True

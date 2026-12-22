@@ -391,7 +391,7 @@ class PositionExitSupervisor:
                     if plan.get("paper_model") == FI_MODEL:
                         # The old 30-minute limit remains binding unless the
                         # native BUY froze a review and it qualifies below.
-                        from rc6_shadow_runtime.debt_execution import HORIZON
+                        from rc6_fixed_income_paper_contract import HORIZON
                         evidence = features.get("fixed_income_runtime_evidence")
                         opened = aware_datetime(p["opened_at"])
                         baseline = opened + HORIZON

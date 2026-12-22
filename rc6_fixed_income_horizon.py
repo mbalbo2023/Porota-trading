@@ -11,7 +11,7 @@ import os
 from bs_instrument_contracts import aware_datetime, decimal_value
 from bq_exit_policy import PaperSessionPolicy, TZ
 from rc6_fixed_income_paper_model import SCHEMA as MODEL, PROPOSAL_POLICY, policy_digest
-from rc6_shadow_runtime.debt_execution import HORIZON
+from rc6_fixed_income_paper_contract import HORIZON
 
 SCHEMA = "rc6.fi-intraday-review.v1"
 
