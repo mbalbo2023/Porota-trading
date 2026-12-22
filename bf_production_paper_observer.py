@@ -4765,7 +4765,8 @@ def run():
                     reader = None
                     next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
                     continue
-                operations.service_tick(store, phase)
+                # The scanner initialized this fixed schema at startup.
+                operations.service_tick(store, phase, False, True)
                 if not iol and phase == "OPEN" and time.time() - last_caucion_live_refresh >= CAUCION_LIVE_REFRESH_SECONDS:
                     try:
                         import dj_caucion_live_ppi_rc6 as caucion_live

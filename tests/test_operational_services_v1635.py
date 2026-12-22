@@ -461,3 +461,29 @@ def test_unrecognized_report_value_error_is_not_swallowed(tmp_path, monkeypatch)
                         (_ for _ in ()).throw(ValueError("UNEXPECTED_BAD_RESULT")))
     with pytest.raises(ValueError, match="UNEXPECTED_BAD_RESULT"):
         services.service_tick(store, "CLOSED")
+
+
+def test_sre_live_health_does_not_read_large_table_counts_or_prune(tmp_path, monkeypatch):
+    store = PaperStore(str(tmp_path / 'sre-live.db'))
+    services.init_schema(store)
+    original = store.connect
+    statements = []
+    def traced():
+        connection = original()
+        connection.set_trace_callback(statements.append)
+        return connection
+    monkeypatch.setattr(store, "connect", traced)
+    live = services.collect_sre(store, False, True)
+    assert live["query_scope"] == "NATIVE_OBSERVER_STATE_READ"
+    assert live["table_count_scope"] == "DEFERRED_POSTCLOSE"
+    assert live["table_count_ms"] is None and live["tables"] == {}
+    assert any("SELECT real_orders_sent FROM observer_state" in q for q in statements)
+    assert not any("COUNT(*)" in q or "DELETE FROM sre_snapshots" in q or
+                   "CREATE TABLE" in q for q in statements)
+    statements.clear()
+    nightly = services.collect_sre(store, True, True)
+    assert nightly["table_count_scope"] == "OBSERVED"
+    assert nightly["table_count_ms"] is not None
+    assert len(nightly["tables"]) == 5
+    assert any("COUNT(*)" in q for q in statements)
+    assert any("DELETE FROM sre_snapshots" in q for q in statements)

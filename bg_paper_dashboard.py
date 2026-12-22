@@ -2291,28 +2291,74 @@ def reports_page():
     return _document("Reportes",body,refresh=300)
 
 
+def _sre_current_probe_state(snap, job, now=None):
+    """Health needs the current attempt AND its matching fresh snapshot."""
+    now = now or datetime.now(TZ)
+    if job.get("state") == "ROJO":
+        return "ROJO"
+    try:
+        measured, attempt = (datetime.fromisoformat(str(value).replace("Z","+00:00"))
+                             for value in (snap.get("measured_at"), job.get("last_run_at")))
+        if (measured.tzinfo is None or attempt.tzinfo is None
+                or not 0 <= (now-measured).total_seconds() <= 300
+                or not 0 <= (now-attempt).total_seconds() <= 300
+                or measured > attempt):
+            return "NO_VERIFICADO"
+    except (ValueError,TypeError):
+        return "NO_VERIFICADO"
+    status=job.get("state")
+    return status if snap.get("state")==status and status in ("VERDE","AMARILLO") else "NO_VERIFICADO"
+
+
 def sre_page(section="overview"):
     nav="<div class='subnav'>"+"".join(f"<a href='/sre?section={k}'>{v}</a>" for k,v in (("overview","Resumen"),("database","Base de datos"),("backups","Backups"),("infrastructure","Infraestructura"),("performance","Performance")))+"</div>"
     snap=(_rows("SELECT * FROM sre_snapshots ORDER BY id DESC LIMIT 1") or [{}])[0] if _table("sre_snapshots") else {}
     backups=_rows("SELECT * FROM backup_runs ORDER BY id DESC LIMIT 30") if _table("backup_runs") else []
+    job=(_rows("SELECT * FROM operational_jobs WHERE job_key='SRE_SNAPSHOT'") or [{}])[0] if _table("operational_jobs") else {}
+    current=_sre_current_probe_state(snap,job)
+    current_color={"VERDE":"green","AMARILLO":"yellow","ROJO":"red","NO_VERIFICADO":"gray"}[current]
+    current_note=("Último intento local falló; mediciones anteriores no acreditan salud actual"
+                  if current=="ROJO" else "Recibo local fresco del SRE" if current in ("VERDE","AMARILLO")
+                  else "Recibo local ausente, vencido o no conciliado")
+    probe_card=_card("SRE actual",current,current_note+" · "+_local_time(job.get("last_run_at")),current_color)
+    sample_label=(" · histórico/no acreditado" if current not in ("VERDE","AMARILLO") else "")
+    def metric_color(good):
+        return ("red" if not good else current_color) if current in ("VERDE","AMARILLO") else current_color
     db_mb=(_num(snap.get('db_bytes'))+_num(snap.get('wal_bytes')))/1048576; free_pct=_num(snap.get('disk_free_bytes'))/_num(snap.get('disk_total_bytes'),1)*100
     if section=="backups":
         # RC4: SRE y Sistema consumen la misma matriz de cobertura. No mantener dos verdades
         # distintas donde una vista sólo expone observer_v17.db.
         content=backups_content().replace("<h1>Cobertura de backups</h1>","<h2>Backups y restauración — cobertura completa</h2>",1)
     elif section=="database":
-        counts=json.loads(snap.get("payload_json") or "{}").get("tables",{}) if snap else {}
+        try:
+            raw_sre=json.loads(snap.get("payload_json") or "{}") if snap else {}
+            sre_payload=raw_sre if isinstance(raw_sre,dict) else {}
+        except (ValueError,TypeError):
+            sre_payload={}
+        counts=sre_payload.get("tables",{})
+        counts=counts if isinstance(counts,dict) else {}
+        count_scope=sre_payload.get("table_count_scope")
+        count_note=("Conteos auxiliares diferidos al cierre; salud SQLite continúa durante rueda."
+                    if count_scope=="DEFERRED_POSTCLOSE" else
+                    "Sólo se muestran conteos efectivamente persistidos en el snapshot.")
+        query_scope=("Lectura del estado nativo; objetivo menor a 250 ms"
+                     if sre_payload.get("query_scope")=="NATIVE_OBSERVER_STATE_READ" else
+                     "Medición histórica; alcance original no certificado")
         schema=_rows("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        rows="".join(f"<tr><td>{_e(r['name'])}</td><td>{_e(counts.get(r['name'],'no contado en snapshot'))}</td><td><code>{_e(r.get('sql'))}</code></td></tr>" for r in schema)
+        rows="".join(f"<tr><td>{_e(r['name'])}</td><td>{_e(counts.get(r['name']) if counts.get(r['name']) is not None else 'no contado en snapshot')}</td><td><code>{_e(r.get('sql'))}</code></td></tr>" for r in schema)
         wal_mb=_num(snap.get("wal_bytes"))/1048576
         query_ms=_num(snap.get("db_query_ms"))
         integrity=snap.get("db_integrity","sin medición")
+        delegated=integrity=="DELEGATED_TO_RC6_FULL_DB_INTEGRITY"
+        integrity_state=metric_color(integrity=="ok") if not delegated else "red" if current=="ROJO" else "yellow"
         cards="".join((
-            _card("SQLite + WAL",f"{_locale_number(db_mb,2)} MB",f"WAL {_locale_number(wal_mb,2)} MB","green" if integrity=="ok" else "red"),
-            _card("Integridad",integrity,"PRAGMA quick_check","green" if integrity=="ok" else "red"),
-            _card("Latencia consulta",f"{_locale_number(query_ms,2)} ms","Objetivo menor a 250 ms","green" if query_ms<250 else "red"),
+            _card("SQLite + WAL",f"{_locale_number(db_mb,2)} MB",f"WAL {_locale_number(wal_mb,2)} MB"+sample_label,"gray"),
+            _card("Integridad","Delegada a control postcierre" if delegated else integrity,
+                  "Este snapshot no prueba integridad completa" if delegated else "Resultado persistido",integrity_state),
+            _card("Latencia consulta",f"{_locale_number(query_ms,2)} ms" if snap else "Sin medición",query_scope+sample_label,
+                  metric_color(query_ms<250) if snap else "gray"),
         ))
-        content=f"<h2>Base de datos</h2><div class='paper-grid'>{cards}</div><div class='paper-card'><p>Se listan todas las tablas. Para evitar bloquear SQLite durante rueda, sólo se muestran conteos ya persistidos por SRE.</p><table class='paper-table'><tr><th>Tabla</th><th>Filas</th><th>Esquema</th></tr>{rows}</table></div>"
+        content=f"<h2>Base de datos</h2><div class='paper-grid'>{cards}</div><div class='paper-card'><p>{_e(count_note)}</p><table class='paper-table'><tr><th>Tabla</th><th>Filas</th><th>Esquema</th></tr>{rows}</table></div>"
     elif section=="performance":
         cycles=_rows("SELECT * FROM universe_cycle_metrics ORDER BY id DESC LIMIT 100") if _table("universe_cycle_metrics") else []
         durations=[_num(r['duration_seconds']) for r in cycles]; failures=sum(int(r['failed_count']) for r in cycles); selected=sum(int(r['selected_count']) for r in cycles)
@@ -2322,15 +2368,15 @@ def sre_page(section="overview"):
         cards="".join((
             _card("Duración p95 del ciclo",f"{_locale_number(p95,2)} s","Presupuesto: 75% del intervalo","green" if p95<REFRESH_SECONDS*.75 else "red"),
             _card("Errores de instrumentos",f"{failures}/{selected}",f"{_locale_number(failure_rate*100,1)}%","green" if failure_rate<.05 else "red"),
-            _card("Memoria observador",f"{_locale_number(memory_bytes/1048576,1)} MB","Máximo residente","green" if memory_bytes<512*1048576 else "red"),
+            _card("Memoria observador",f"{_locale_number(memory_bytes/1048576,1)} MB","Máximo residente"+sample_label,metric_color(memory_bytes<512*1048576)),
         ))
         content=f"<h2>Performance</h2><div class='paper-grid'>{cards}</div>"
     elif section=="infrastructure":
         disk_free_gb=_num(snap.get("disk_free_bytes"))/1073741824
         cards="".join((
-            _card("Disco libre",f"{_locale_number(free_pct,1)}%",f"{_locale_number(disk_free_gb,2)} GB libres","green" if free_pct>=20 else "red"),
-            _card("Dashboard","ACTIVO 24x7","Contenedor independiente y sin credenciales","green"),
-            _card("Observador","AISLADO","Sólo lectura PPI; órdenes bloqueadas","green"),
+            _card("Disco libre",f"{_locale_number(free_pct,1)}%",f"{_locale_number(disk_free_gb,2)} GB libres"+sample_label,metric_color(free_pct>=20)),
+            _card("Dashboard","Página accesible","La vista no certifica disponibilidad 24x7","gray"),
+            _card("Observador","PRODUCTION_PAPER","Modo esperado; consultar el recibo físico de runtime","gray"),
         ))
         content=f"<h2>Infraestructura</h2><div class='paper-grid'>{cards}</div>"
     else:
@@ -2338,13 +2384,13 @@ def sre_page(section="overview"):
         integrity=snap.get("db_integrity","sin medición")
         query_ms=_num(snap.get("db_query_ms"),999)
         cards="".join((
-            _card("Base",integrity,f"{_locale_number(db_mb,2)} MB","green" if integrity=="ok" else "red"),
+            _card("Base","Integridad delegada postcierre" if integrity=="DELEGATED_TO_RC6_FULL_DB_INTEGRITY" else integrity,f"{_locale_number(db_mb,2)} MB"+sample_label,metric_color(integrity=="ok") if integrity!="DELEGATED_TO_RC6_FULL_DB_INTEGRITY" else "red" if current=="ROJO" else "yellow"),
             _card("Último backup",_local_time(last_backup.get("created_at")),last_backup.get("restore_test","sin prueba"),"green" if last_backup.get("state")=="VERDE" else "red"),
-            _card("Disco libre",f"{_locale_number(free_pct,1)}%","Alerta debajo de 20%","green" if free_pct>=20 else "red"),
-            _card("Consulta DB",f"{_locale_number(query_ms,2)} ms","Performance persistida","green" if query_ms<250 else "red"),
+            _card("Disco libre",f"{_locale_number(free_pct,1)}%","Alerta debajo de 20%"+sample_label,metric_color(free_pct>=20)),
+            _card("Consulta DB",f"{_locale_number(query_ms,2)} ms","Performance persistida"+sample_label,metric_color(query_ms<250)),
         ))
         content=f"<h2>Resumen SRE</h2><div class='paper-grid'>{cards}</div>"
-    return _document("SRE",f"<h1>SRE e infraestructura</h1>{nav}{content}",refresh=60)
+    return _document("SRE",f"<h1>SRE e infraestructura</h1>{nav}<div class='paper-grid'>{probe_card}</div>{content}",refresh=60)
 
 
 def telegram_page():

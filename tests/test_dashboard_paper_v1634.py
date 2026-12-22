@@ -633,3 +633,43 @@ def test_historico_parcial_atrasado_exige_atencion_y_no_finge_avance(tmp_path, m
     recent = dashboard.health_page()
     assert "EN_PROGRESO_COBERTURA_PARCIAL" in recent
     assert "0 pendientes/requieren atención" in recent
+
+
+def test_sre_database_describes_deferred_counts_and_integrity(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_OPERATION_MODE","PRODUCTION_PAPER")
+    monkeypatch.setenv("PAPER_V17_DB_PATH",str(tmp_path/"sre.db"))
+    from be_paper_engine import PaperStore
+    import bi_operational_services as services
+    import bg_paper_dashboard
+    store=PaperStore(str(tmp_path/"sre.db"))
+    services.init_schema(store)
+    services.collect_sre(store, False, True)
+    page=importlib.reload(bg_paper_dashboard).sre_page("database")
+    assert "Conteos auxiliares diferidos al cierre" in page
+    assert "Este snapshot no prueba integridad completa" in page
+    assert "Lectura del estado nativo" in page
+
+
+def test_sre_current_failure_and_staleness_never_use_prior_snapshot_as_green(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    monkeypatch.setenv("DASHBOARD_OPERATION_MODE","PRODUCTION_PAPER")
+    monkeypatch.setenv("PAPER_V17_DB_PATH",str(tmp_path/"sre-fail.db"))
+    from be_paper_engine import PaperStore
+    import bi_operational_services as services
+    import bg_paper_dashboard
+    store=PaperStore(str(tmp_path/"sre-fail.db"))
+    services.init_schema(store)
+    services.collect_sre(store,False,True)
+    dashboard=importlib.reload(bg_paper_dashboard)
+    with store.connect() as conn:
+        # Synthetic local fixture only: verify native invariant failure is visible.
+        conn.execute("UPDATE observer_state SET real_orders_sent=1 WHERE id=1")
+    assert services.collect_sre(store,False,True)["state"]=="ROJO"
+    page=dashboard.sre_page("database")
+    assert "Último intento local falló" in page and "histórico/no acreditado" in page
+    assert "card-green'>Latencia consulta" not in page
+    now=datetime.now(dashboard.TZ)
+    stale=(now-timedelta(seconds=601)).isoformat()
+    future=(now+timedelta(seconds=10)).isoformat()
+    assert dashboard._sre_current_probe_state({"state":"VERDE","measured_at":stale},{"state":"VERDE","last_run_at":stale},now)=="NO_VERIFICADO"
+    assert dashboard._sre_current_probe_state({"state":"VERDE","measured_at":future},{"state":"VERDE","last_run_at":future},now)=="NO_VERIFICADO"

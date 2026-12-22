@@ -121,3 +121,22 @@ def test_unknown_postclose_source_floor_does_not_authorize_maintenance(monkeypat
     monkeypatch.setattr(sessions, "byma_eod_publication_floor",
                         lambda *_: (_ for _ in ()).throw(ValueError("UNKNOWN_SOURCE_CLOCK")))
     assert not services.postclose_maintenance_start("CLOSED", datetime(2026, 12, 21, 19, tzinfo=services.TZ))
+
+
+def test_sre_counts_deferred_even_for_forced_open_and_recovered_after_floor(maintenance, monkeypatch):
+    store, _, clock = maintenance
+    modes=[]
+    monkeypatch.setattr(services, "ensure_reports", lambda *_, **__: None)
+    monkeypatch.setattr(services, "send_closing_summary", lambda *_: None)
+    monkeypatch.setattr(services, "collect_sre", lambda store, include_counts, ready:
+                        modes.append((include_counts,ready)))
+    monkeypatch.setattr(services, "backups_suspended", lambda: True)
+    for phase in ("PREOPEN","OPEN","UNKNOWN"):
+        services.service_tick(store, phase, True)
+    clock.point=datetime(2026,12,21,17,10,tzinfo=services.TZ)
+    # Before late source floor even if PAPER spot is already CLOSED.
+    services.service_tick(store,"CLOSED", True)
+    assert modes == [(False,True)]*4
+    clock.point=datetime(2026,12,21,18,30,tzinfo=services.TZ)
+    services.service_tick(store,"CLOSED", True)
+    assert modes[-1] == (True,True)
