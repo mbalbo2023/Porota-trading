@@ -466,15 +466,27 @@ def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None, pai
     global_paid = set()
     tasks = []
     for plan, policy in plans:
-        states = {tuple(r["identity"]): r["state"] for r in plan["telemetry"]}
+        # One same-cut index instead of rescanning the full roster for every
+        # selected task. Legacy duplicate semantics remain explicit: state
+        # comes from the last row, score/pair from the first matching row.
+        states, first_rows = {}, {}
+        opened_keys = set(map(tuple, plan["opened_priority"]))
+        selected_keys = set(map(tuple, plan["selected"]))
+        for row in plan["telemetry"]:
+            key = tuple(row["identity"])
+            state = row["state"]  # retain validation of the whole roster
+            if key in selected_keys:
+                states[key] = state
+                first_rows.setdefault(key, row)
         for k in plan["selected"]:
-            opened = tuple(k) in set(map(tuple, plan["opened_priority"]))
-            state = states.get(tuple(k))
+            key = tuple(k)
+            opened = key in opened_keys
+            state = states.get(key)
             priority = 0 if opened else 1 if state == "HOT" and policy.engine == "SCALPING" else {"HOT": 2, "WARM": 3, "DISCOVERY": 4}.get(state, 5)
-            row = next((r for r in plan["telemetry"] if tuple(r["identity"]) == tuple(k)), {})
+            row = first_rows.get(key, {})
             financial_rank = -float(row.get("tradeability_score") or 0)
             observation_only = (row.get("iol_sampling_pair") or {}).get("observation_only") is True
-            tasks.append((priority, observation_only, financial_rank, policy.engine, tuple(k), policy.endpoints))
+            tasks.append((priority, observation_only, financial_rank, policy.engine, key, policy.endpoints))
     accepted, rejected, shared = [], [], set()
     for priority, _, _, engine, key, endpoints in sorted(tasks):
         consumed = {e: endpoint_for.get(e, e) for e in endpoints}
@@ -510,15 +522,21 @@ def apply_shared_allocation(plans, allocation, previous=None):
     for plan, policy in plans:
         rejected = [tuple(k) for k in plan["selected"] if (policy.engine, tuple(k)) not in accepted]
         old = previous.get(policy.engine, {})
+        rejected_keys = set(rejected)
+        rows_by_key = {}
+        if rejected_keys:
+            for row in plan["telemetry"]:
+                key = tuple(row["identity"])
+                if key in rejected_keys:
+                    rows_by_key.setdefault(key, []).append(row)
         for k in rejected:
             name = digest(k)
             old_state = old.get("instruments", {}).get(name, {}) if plan["checkpoint_reused"] else {}
             plan["instruments"][name]["selected_at"] = old_state.get("selected_at")
-            for row in plan["telemetry"]:
-                if tuple(row["identity"]) == k:
-                    row["selected_at"] = old_state.get("selected_at")
-                    row["capacity_rejection"] = "SHARED_BUDGET_EXHAUSTED"
-                    row["rejection_reason"] = list(dict.fromkeys(row["rejection_reason"]+["SCANNER_CAPACITY"]))
-        plan["selected"] = [k for k in plan["selected"] if tuple(k) not in rejected]
+            for row in rows_by_key.get(k, ()):
+                row["selected_at"] = old_state.get("selected_at")
+                row["capacity_rejection"] = "SHARED_BUDGET_EXHAUSTED"
+                row["rejection_reason"] = list(dict.fromkeys(row["rejection_reason"]+["SCANNER_CAPACITY"]))
+        plan["selected"] = [k for k in plan["selected"] if tuple(k) not in rejected_keys]
         plan["aggregate_rejected"] = rejected
     return plans

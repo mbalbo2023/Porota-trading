@@ -315,6 +315,46 @@ def _parse_time(value: Any) -> datetime | None:
         return None
 
 
+def _primary_sqlite_rows(conn, selected, schema, source_rank):
+    """Project the original newest 20k rows, then filter source without broadening scope.
+
+    In the installed schema almost all rows are ledger-labelled PRODUCTION_PAPER,
+    not explicit PPI provider evidence. Avoid materializing their quote fields
+    and Python dictionaries. Keep the original cap on *all* rows, not on PPI
+    rows, and read the ID/source and payload from one SQLite read transaction.
+    Legacy schemas without the exact integer primary key use the former read.
+    """
+    columns = {str(row[1]) for row in schema}
+    order = "id DESC" if "id" in columns else "rowid DESC"
+    integer_id = any(row[1] == "id" and str(row[2]).upper() == "INTEGER" and row[5] == 1
+                     for row in schema) and sum(bool(row[5]) for row in schema) == 1
+    # INTEGER PRIMARY KEY DESC and legacy WITHOUT ROWID schemas can expose a
+    # separate PK index. Do not assume rowid alias/null semantics for them.
+    rowid_alias = integer_id and not any(row[3] == "pk" for row in
+                                        conn.execute("PRAGMA index_list(market_snapshots)"))
+    if not rowid_alias or "source" not in columns:
+        rows = conn.execute(f"SELECT {', '.join(selected)} FROM market_snapshots ORDER BY {order} LIMIT 20001").fetchall()
+        return rows[:20000], len(rows) > 20000
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    latest = conn.execute("SELECT id,source FROM market_snapshots ORDER BY id DESC LIMIT 20001").fetchall()
+    # SQLite values are immutable primitives. Cache the exact Python rank per
+    # observed value; do not translate it to a weaker SQL LIKE/UPPER filter.
+    allowed_sources = {}
+    ids = []
+    for row_id, source in latest[:20000]:
+        if source not in allowed_sources:
+            allowed_sources[source] = not source or source_rank(source) == 0
+        if allowed_sources[source]:
+            ids.append(row_id)
+    rows = []
+    for offset in range(0, len(ids), 500):
+        chunk = ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows.extend(conn.execute(f"SELECT {', '.join(selected)} FROM market_snapshots "
+                                 f"WHERE id IN ({placeholders}) ORDER BY id DESC", chunk))
+    return rows, len(latest) > 20000
+
 def _primary_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     from rc6_dynamic_universe.sources import _canonical_identity
     from rc6_shadow_runtime.source_authority import native_time, receipt_time, source_rank
@@ -397,16 +437,16 @@ def _primary_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         try:
             conn = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=10)
             conn.execute("PRAGMA query_only=ON")
-            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(market_snapshots)")}
+            schema = conn.execute("PRAGMA table_info(market_snapshots)").fetchall()
+            columns = {str(row[1]) for row in schema}
             if not {"symbol", "last"}.issubset(columns):
                 continue
             selected = [name for name in ("id", "source", "symbol", "asset_class", "settlement", "currency", "market",
                 "observed_at", "trade_at", "book_at", "bid", "ask", "bid_size", "ask_size", "last") if name in columns]
-            order = "id DESC" if "id" in columns else "rowid DESC"
-            rows = conn.execute(f"SELECT {', '.join(selected)} FROM market_snapshots ORDER BY {order} LIMIT 20001").fetchall()
+            rows, read_truncated = _primary_sqlite_rows(conn, selected, schema, source_rank)
             index = {name: position for position, name in enumerate(selected)}
             records = []
-            for raw in rows[:20000]:
+            for raw in rows:
                 row = {name: raw[position] for name, position in index.items() if raw[position] is not None}
                 if row.get("source") and source_rank(row["source"]) != 0:
                     continue
@@ -420,7 +460,7 @@ def _primary_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
             return values, {"state": "READY" if values else "UNAVAILABLE", "source": "PPI_SQLITE_MARKET_SNAPSHOTS", "market": "MULTI_MARKET",
                 "observed_at": latest.isoformat() if latest else None, "provider_clock_basis": "NATIVE_TRADE_AT",
                 "capture_clock_basis": "OBSERVED_AT_IS_RECEIPT_ONLY", "identity_binding": "EXACT_FIVE_PART_IDENTITY",
-                "identity_reviews": reviews, "provider_available": None, "read_truncated": len(rows) > 20000,
+                "identity_reviews": reviews, "provider_available": None, "read_truncated": read_truncated,
                 "reason": "OK" if values else "PRIMARY_SQLITE_NATIVE_CLOCK_OR_IDENTITY_NO_VERIFICADO"}
         except (sqlite3.Error, OSError):
             continue

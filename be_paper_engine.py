@@ -652,7 +652,7 @@ class PaperStore:
         init_causal_schema(self)
 
     def audit_http(self, method, path, result):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("INSERT INTO http_audit VALUES(NULL,?,?,?,?)",
                       (now_iso(), method, path, result))
 
@@ -702,6 +702,12 @@ class PaperStore:
             yield c
 
     @contextmanager
+    def _owned_runtime_connection(self):
+        """Fresh runtime-only handle: transact, then close independent of GC."""
+        with closing(self.connect()) as c, c:
+            yield c
+
+    @contextmanager
     def _exit_quote_connection(self):
         c = self.connect()
         # An outer transaction belongs to its caller. Never count a book
@@ -739,7 +745,7 @@ class PaperStore:
         trace_exit = iol_exit_observation is not None
         if trace_exit:
             connect_start = monotonic_ns()
-        with (self._exit_quote_connection() if trace_exit else self.connect()) as c:
+        with (self._exit_quote_connection() if trace_exit else self._owned_runtime_connection()) as c:
             if trace_exit:
                 connected = monotonic_ns()
             statement = """INSERT INTO market_snapshots
@@ -872,7 +878,7 @@ class PaperStore:
                      if values.get("iol_native_rest_book") else None)
 
     def latest_quote(self, position):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             row = self.latest_quote_row(c, position)
         return self.quote_from_snapshot(row)
 
@@ -1002,7 +1008,7 @@ class PaperStore:
         # even when that revision withdrew a previously valid last trade.
         if not (iol or visor):
             conditions += " AND last_kind='TRADE'"
-        with (self._bounded_signal_read(deadline_ns) if deadline_ns is not None else self.connect()) as c:
+        with (self._bounded_signal_read(deadline_ns) if deadline_ns is not None else self._owned_runtime_connection()) as c:
             if visor:
                 rows = self._visor_trade_rows(c, q, identity, start, end, visor_contract)
             else:
@@ -1087,21 +1093,21 @@ class PaperStore:
             if value is not None:
                 filters.append(column + "=?")
                 params.append(value)
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             rows = c.execute("SELECT last FROM market_snapshots WHERE " +
                              " AND ".join(filters) + " ORDER BY id DESC LIMIT ?",
                              (*params, limit)).fetchall()
         return [D(r[0]) for r in reversed(rows)]
 
     def open_position(self, symbol: str):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             row = c.execute("SELECT * FROM paper_positions WHERE symbol=? AND status='OPEN'",
                             (symbol,)).fetchone()
             return spot_ledger.partition(c,row)[0] if row else None
 
     def open_positions(self):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             return [spot_ledger.partition(c,r)[0] for r in c.execute(
                 "SELECT * FROM paper_positions WHERE status='OPEN' ORDER BY opened_at")]
@@ -1114,7 +1120,7 @@ class PaperStore:
         errores de base/esquema se propagan, nunca producen una cartera vacía.
         """
         opened, invalid = [], []
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             # Un estado desconocido tampoco puede desaparecer de la vigilancia.
             # CANCELLED_ADMIN exige recibo validado por positions_at, pero no
@@ -1140,7 +1146,7 @@ class PaperStore:
         return future_positions(self, active_only=True)
 
     def recent_closed(self, limit=50, *, strategy_version=None, closed_before=None):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             if strategy_version is not None:
                 rows = [dict(r) for r in c.execute("""SELECT * FROM paper_positions
@@ -1184,7 +1190,7 @@ class PaperStore:
                 action_code, reason, None, features,
                 action=action_code, score=score, include_iol=True)
         try:
-            with self.connect() as c:
+            with closing(self.connect()) as c, c:
                 features_json = json.dumps(features, ensure_ascii=False)
                 c.execute("""INSERT INTO paper_decisions VALUES(NULL,?,?,?,?,?,?,?,?,?)""",
                           (SOURCE, STRATEGY_VERSION, key, q.observed_at, q.symbol,
@@ -1212,12 +1218,12 @@ class PaperStore:
                 raise ValueError("FCI_PAPER_TICK_DETAIL_LIMIT")
         else:
             detail = detail[:1000]
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                       (now_iso(), SOURCE, kind, paper_id, detail))
 
     def record_ai(self, q: Quote, result: dict, features: dict):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("""INSERT INTO ai_shadow_evaluations
               (evaluated_at,symbol,decision,score,veto_risk,reason,model,input_json,raw_json)
               VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -1272,7 +1278,7 @@ class PaperStore:
                 detail["reason_code"] = "GATE_REJECTED_UNMAPPED"
         evidence = _decision_evidence_payload(
             q, decision_key, technical, ai, patrimonial, final, reason, paper_id, detail)
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             admission_key = detail.get("financial_admission_snapshot_key") if isinstance(detail, dict) else None
             if final == "OPENED_SIMULATED" and admission_key:
                 frozen = self.financial_admission_snapshot(c, admission_key,
@@ -1594,7 +1600,7 @@ class PaperBroker:
         if not (etf or iol_spot):
             return None
         if connection is None:
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 return self._position_versioned_cost_terms(position, connection=c)
         row = connection.execute("SELECT features_json FROM paper_learning_samples WHERE paper_id=?",
                                  (position["paper_id"],)).fetchone()
@@ -1680,7 +1686,7 @@ class PaperBroker:
         at = aware_datetime(as_of or (self.clock_fn() if self.clock_fn else now_iso()))
         currency = cash_currency(currency)
         if connection is None:
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 c.execute('BEGIN')
                 return self._cash(at, currency, connection=c, for_execution=for_execution)
         if for_execution:
@@ -3145,7 +3151,7 @@ class PaperBroker:
         """Advisory count from one read snapshot; the locked guard remains authoritative."""
         from de_concurrent_risk_capacity_hf6 import emergency_position_guard
         from rc6_paper_family_lifecycle import future_positions
-        with self.store.connect() as connection:
+        with closing(self.store.connect()) as connection, connection:
             connection.execute("BEGIN")
             spot_count = len(spot_ledger.positions_at(connection, aware_datetime(at))[0])
             future_count = len(future_positions(
@@ -4446,7 +4452,7 @@ class PaperBroker:
     def _risk_capital(self, currency):
         """No aumenta riesgo por ganancias; sí reduce tamaño tras drawdown."""
         initial = self.initial_balances[currency]
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             row = c.execute("""SELECT equity FROM paper_equity_by_currency
               WHERE currency=? ORDER BY id DESC LIMIT 1""", (currency,)).fetchone()
         if not row:
@@ -4660,7 +4666,7 @@ class PaperBroker:
     def mark_equity(self, quotes: dict, as_of=None):
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
-        with WriterTiming("EQUITY_MARK") as timing, self.store.connect() as c:
+        with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
             timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
             timing.acquired()

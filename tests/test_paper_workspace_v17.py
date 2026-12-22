@@ -188,6 +188,32 @@ def test_runtime_bad_arguments_do_not_initialize_storage(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+def test_fresh_initializer_closes_all_wal_handles_before_unlock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import gc
+
+    path = tmp_path/'paper.db'
+    original_lock = workspace._safe_initialization_lock
+    @contextmanager
+    def check_before_unlock(target):
+        with original_lock(target):
+            yield
+            # No competing connections exist. The initialization-owned handles
+            # must be closed deterministically, not by a later GC checkpoint.
+            assert not Path(str(target) + '-wal').exists()
+            assert not Path(str(target) + '-shm').exists()
+
+    monkeypatch.setattr(workspace, '_safe_initialization_lock', check_before_unlock)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        store = workspace.runtime_store(path)
+    finally:
+        if was_enabled:
+            gc.enable()
+    assert workspace.read_identity(store.path)['initial_capital_json'] == workspace.capital_profile()
+
+
 def test_two_processes_initialize_exactly_one_dataset(tmp_path):
     path = tmp_path/'paper.db'
     code = '''import sys

@@ -267,6 +267,92 @@ def atomic_text(path, content):
             pass
 
 
+def _ingestion_counts(c):
+    """Exact historical totals, one aggregate per table in the same snapshot."""
+    history = {"last_market_date": None, "last_download": None,
+               "instruments": 0, "rows": 0}
+    if table(c, "production_history"):
+        history = dict(c.execute("""SELECT MAX(date_to) last_market_date,
+          MAX(downloaded_at) last_download,
+          COUNT(*) FILTER (WHERE row_count>0) instruments,
+          COALESCE(SUM(row_count),0) rows FROM production_history""").fetchone())
+    candles = {"candle_versions": 0, "latest_candle_known_at": None}
+    if table(c, "candle_versions"):
+        candles = dict(c.execute("""SELECT COUNT(*) candle_versions,
+          MAX(known_at) latest_candle_known_at FROM candle_versions""").fetchone())
+    return {"sources": rows(c, "SELECT source,status,last_attempt_at,last_success_at,items,detail FROM source_sync ORDER BY source") if table(c,"source_sync") else [],
+            **history,
+            "raw": one(c, "SELECT COUNT(*) FROM historical_raw_archive") if table(c,"historical_raw_archive") else 0,
+            **candles}
+
+
+def _hourly_gate_counts(c, hour):
+    return dict(c.execute("""SELECT COUNT(*) evaluated_1h,
+      COUNT(*) FILTER (WHERE final_result='BLOCKED') blocked_1h,
+      COUNT(*) FILTER (WHERE final_result='OPENED_SIMULATED') opened_1h
+      FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?)
+      """, (hour,)).fetchone())
+
+
+def _hourly_scalping_counts(c, hour):
+    if not table(c, "scalping_candidates"):
+        return {"evaluated_1h": 0, "rejected_1h": 0, "approved_1h": 0}
+    return dict(c.execute("""SELECT COUNT(*) evaluated_1h,
+      COUNT(*) FILTER (WHERE action<>'BUY_CANDIDATE') rejected_1h,
+      COUNT(*) FILTER (WHERE action='BUY_CANDIDATE') approved_1h
+      FROM scalping_candidates WHERE julianday(evaluated_at)>=julianday(?)
+      """, (hour,)).fetchone())
+
+
+def _market_regime_rows(c, day):
+    # A single ordered partition, with an explicit full frame, preserves the
+    # first/last trade (including timestamp ties by id) without sorting the
+    # entire qualifying tape twice and then grouping it a third time.
+    return rows(c, """WITH ranked AS (
+      SELECT symbol,currency,FIRST_VALUE(last) OVER tape first_price,
+        LAST_VALUE(last) OVER tape last_price,ROW_NUMBER() OVER tape first_rank
+      FROM market_snapshots WHERE last_kind='TRADE' AND CAST(last AS REAL)>0
+        AND julianday(COALESCE(trade_at,observed_at))>=julianday(?)
+      WINDOW tape AS (PARTITION BY symbol,currency
+        ORDER BY julianday(COALESCE(trade_at,observed_at)),id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+    ) SELECT symbol,currency,first_price,last_price FROM ranked
+      WHERE first_rank=1 ORDER BY symbol,currency""", (day,))
+
+
+def _sector_positions(c):
+    open_positions = rows(c, """SELECT paper_id,symbol,asset_class,market,currency,settlement
+      FROM paper_positions WHERE status='OPEN' ORDER BY opened_at""")
+    # The catalog's five-column primary key supports these precise lookups.
+    # A semi-join avoids duplicating metadata for multiple positions in the
+    # same identity, and avoids parsing every instrument in the full catalog.
+    catalog = rows(c, """SELECT ticker,instrument_type,market,currency,settlement,metadata_json
+      FROM financial_instrument_catalog WHERE status='AVAILABLE'
+        AND (ticker,instrument_type,market,currency,settlement) IN (
+          SELECT symbol,asset_class,market,currency,settlement
+          FROM paper_positions WHERE status='OPEN')""") if table(c, "financial_instrument_catalog") else []
+    sector_by_identity = {}
+    for item in catalog:
+        try:
+            raw = json.loads(item.get("metadata_json") or "{}")
+        except (TypeError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        values = {str(raw.get(key)).strip() for key in
+                  ("sector", "industry", "sectorName", "industryName")
+                  if raw.get(key) not in (None, "")}
+        key = (item.get("ticker"), item.get("instrument_type"), item.get("market"),
+               item.get("currency"), item.get("settlement"))
+        if len(values) == 1:
+            sector_by_identity[key] = values.pop()
+    positions = []
+    for position in open_positions:
+        key = (position.get("symbol"), position.get("asset_class"), position.get("market"),
+               position.get("currency"), position.get("settlement"))
+        positions.append(dict(position, sector=sector_by_identity.get(key)))
+    return positions
+
 def collect():
     now = datetime.now(TZ)
     market_open = byma_paper_spot_phase(now) == "OPEN"
@@ -372,20 +458,9 @@ def collect():
                 result["workers"][name] = selected
             else:
                 result["workers"][name] = {"state":"NOT_INSTALLED","heartbeat_at":None,"detail":""}
-        result["ingestion"] = {
-            "sources": rows(c, "SELECT source,status,last_attempt_at,last_success_at,items,detail FROM source_sync ORDER BY source") if table(c,"source_sync") else [],
-            "last_market_date": one(c, "SELECT MAX(date_to) FROM production_history", default=None) if table(c,"production_history") else None,
-            "last_download": one(c, "SELECT MAX(downloaded_at) FROM production_history", default=None) if table(c,"production_history") else None,
-            "instruments": one(c, "SELECT COUNT(*) FROM production_history WHERE row_count>0") if table(c,"production_history") else 0,
-            "rows": one(c, "SELECT COALESCE(SUM(row_count),0) FROM production_history") if table(c,"production_history") else 0,
-            "raw": one(c, "SELECT COUNT(*) FROM historical_raw_archive") if table(c,"historical_raw_archive") else 0,
-            "candle_versions": one(c, "SELECT COUNT(*) FROM candle_versions") if table(c,"candle_versions") else 0,
-            "latest_candle_known_at": one(c, "SELECT MAX(known_at) FROM candle_versions", default=None) if table(c,"candle_versions") else None,
-        }
+        result["ingestion"] = _ingestion_counts(c)
         result["economics"] = {
-            "evaluated_1h": one(c, "SELECT COUNT(*) FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?)", (hour,)),
-            "blocked_1h": one(c, "SELECT COUNT(*) FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?) AND final_result='BLOCKED'", (hour,)),
-            "opened_1h": one(c, "SELECT COUNT(*) FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?) AND final_result='OPENED_SIMULATED'", (hour,)),
+            **_hourly_gate_counts(c, hour),
             "health": rows(c, "SELECT component,state,checked_at,last_success_at,detail FROM api_health WHERE component LIKE 'PAPER_ECONOMIC%' ORDER BY checked_at DESC") if table(c,"api_health") else [],
         }
         result["gate_contradictions_1h"] = rows(c, """SELECT decision_key,symbol,final_result,
@@ -408,9 +483,7 @@ def collect():
             result["learning_expectancy"] = []
             result["anomalies"].append("learning_expectancy_unverified")
         result["scalping"] = {
-            "evaluated_1h": one(c,"SELECT COUNT(*) FROM scalping_candidates WHERE julianday(evaluated_at)>=julianday(?)",(hour,)) if table(c,"scalping_candidates") else 0,
-            "rejected_1h": one(c,"SELECT COUNT(*) FROM scalping_candidates WHERE julianday(evaluated_at)>=julianday(?) AND action<>'BUY_CANDIDATE'",(hour,)) if table(c,"scalping_candidates") else 0,
-            "approved_1h": one(c,"SELECT COUNT(*) FROM scalping_candidates WHERE julianday(evaluated_at)>=julianday(?) AND action='BUY_CANDIDATE'",(hour,)) if table(c,"scalping_candidates") else 0,
+            **_hourly_scalping_counts(c, hour),
             "paper_positions_today": one(c,"SELECT COUNT(*) FROM paper_positions WHERE julianday(opened_at)>=julianday(?) AND features_json LIKE '%SCALPING_PAPER%'",(day,)),
         }
         result["currency_funnel"] = rows(c, """SELECT currency,
@@ -418,40 +491,9 @@ def collect():
           MAX(observed_at) last_observed_at
           FROM market_snapshots WHERE julianday(observed_at)>=julianday(?)
           GROUP BY currency ORDER BY currency""", (day,))
-        regime_rows = rows(c, """WITH ranked AS (
-          SELECT symbol,currency,last,
-            ROW_NUMBER() OVER (PARTITION BY symbol,currency ORDER BY julianday(COALESCE(trade_at,observed_at)),id) first_rank,
-            ROW_NUMBER() OVER (PARTITION BY symbol,currency ORDER BY julianday(COALESCE(trade_at,observed_at)) DESC,id DESC) last_rank
-          FROM market_snapshots WHERE last_kind='TRADE' AND CAST(last AS REAL)>0
-            AND julianday(COALESCE(trade_at,observed_at))>=julianday(?)
-        ) SELECT symbol,currency,
-          MAX(CASE WHEN first_rank=1 THEN last END) first_price,
-          MAX(CASE WHEN last_rank=1 THEN last END) last_price
-          FROM ranked GROUP BY symbol,currency ORDER BY symbol,currency""", (day,))
+        regime_rows = _market_regime_rows(c, day)
         result["market_regime_observation"] = breadth_observation(regime_rows, minimum_symbols=4)
-        open_positions = rows(c, """SELECT paper_id,symbol,asset_class,market,currency,settlement
-          FROM paper_positions WHERE status='OPEN' ORDER BY opened_at""")
-        catalog = rows(c, """SELECT ticker,instrument_type,market,currency,settlement,metadata_json
-          FROM financial_instrument_catalog WHERE status='AVAILABLE'""") if table(c, "financial_instrument_catalog") else []
-        sector_by_identity = {}
-        for item in catalog:
-            try:
-                raw = json.loads(item.get("metadata_json") or "{}")
-            except (TypeError, ValueError):
-                raw = {}
-            values = {str(raw.get(key)).strip() for key in
-                      ("sector", "industry", "sectorName", "industryName")
-                      if raw.get(key) not in (None, "")}
-            key = (item.get("ticker"), item.get("instrument_type"), item.get("market"),
-                   item.get("currency"), item.get("settlement"))
-            if len(values) == 1:
-                sector_by_identity[key] = values.pop()
-        sector_positions = []
-        for position in open_positions:
-            key = (position.get("symbol"), position.get("asset_class"), position.get("market"),
-                   position.get("currency"), position.get("settlement"))
-            sector_positions.append(dict(position, sector=sector_by_identity.get(key)))
-        result["sector_concentration"] = sector_observation(sector_positions)
+        result["sector_concentration"] = sector_observation(_sector_positions(c))
         result["ppi_errors_1h"] = [] if iol else rows(c, """SELECT event_type,detail,COUNT(*) count FROM paper_events
           WHERE julianday(event_at)>=julianday(?) AND event_type IN ('DATA_ERROR','EXIT_BOOK_ERROR',
           'EXIT_READER_LOGIN_ERROR','EXIT_READER_SESSION_INVALID','PPI_SESSION_INVALID')
