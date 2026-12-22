@@ -285,6 +285,9 @@ def _tenure(p):
     report = read(p.shadow_root, p.now)
     if not report:
         return start + notice("Sin corte SHADOW de tenencias conciliado con este release.") + "</section>"
+    if report.get("prospective_intraday_replay")=="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT":
+        start += notice("Cierre SHADOW: se conserva el historial de casos; no se observaron ni reconstruyeron "
+                        "libros de rueda omitidos. Nuevas oportunidades intradía: no verificadas.")
     f = p.filters
     duration = int(f["horizonte"])
     labels = {"MARKET_CLOSED": "fuera de rueda", "AMBIGUOUS": "identidad repetida",

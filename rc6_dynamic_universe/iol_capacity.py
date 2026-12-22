@@ -1,16 +1,17 @@
-"""IOL capacity and scanner priority from completed cycles and SHADOW evidence."""
+"""IOL capacity from completed cycles; PAPER priority from its own selection."""
 from collections import Counter
 from contextlib import closing
 from datetime import timedelta
 import json
 import math
-from pathlib import Path
+import os
 from re import fullmatch
 import sqlite3
 
 from co_market_sessions_hf6 import byma_paper_spot_open
 from rc6_iol_intraday import FRESH_SECONDS
 from rc6_operator_family_hold import paper_entry_hold_reason
+from rc6_paper_selection_reader import CAPACITY_STATUS, report_authority
 from .common import digest, stamp
 from .routing import EQUITY_FAMILIES
 
@@ -188,7 +189,7 @@ def _scanner_follows(scan, previous_start, linked):
             or scan.get("previous_scanner_started_at") == previous_start)
 
 
-def read_cycles(connection, *, through=None):
+def read_cycles(connection, *, through=None, release=None):
     if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='universe_cycle_metrics'").fetchone():
         return []
     cutoff = stamp(through).isoformat() if through is not None else None
@@ -215,6 +216,10 @@ def read_cycles(connection, *, through=None):
                     raise ValueError("IOL_CAPACITY_RATE_CONTROL_UNVERIFIED")
                 item = {**item, "rate_control": rate}
             scan = recorded.get("paper_family_scan", {})
+            if release is not None and (
+                    [scan.get("source_sha"), scan.get("source_tree")] != release
+                    or ("funded_dispatch" in item and item["funded_dispatch"].get("release") != release)):
+                raise ValueError("IOL_CAPACITY_RELEASE_MISMATCH")
             if cycles and not _scanner_follows(scan, cycles[-1].get("started_at"), linked):
                 cycles.clear()  # Warm up again after a restart or deferred receipt.
             linked = linked or "previous_scanner_started_at" in scan
@@ -788,7 +793,8 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
         return hold(owner_changed)
     if not funded:
         return hold("IOL_CAPACITY_NO_SCANNER_SLOT")
-    return _limit_capacity(capacity, min(funded, capacity["safe_limit"]))
+    return {**_limit_capacity(capacity, min(funded, capacity["safe_limit"])),
+            "status": CAPACITY_STATUS, "mode": "PRODUCTION_PAPER"}
 
 
 def _limit_capacity(capacity, limit):
@@ -824,8 +830,9 @@ def _owner_budget(cycle, metrics):
 
 def read_paper_selection(store, metrics, *, as_of, budget=None):
     """Recheck the published plan and actual funded capacity at dispatch."""
-    from cg_paper_workspace import artifact_root
-    from rc6_shadow_runtime.persistence import read_live_selection
+    from cg_paper_workspace import artifact_root, checked_path
+    from rc6_paper_selection_reader import (DIRECTORY, STATE, paper_selection_source_identity,
+                                             read_paper_operational_selection)
 
     def hold(reason):
         return {"status": "NO_VERIFICADO", "safe_limit": 0, "source": "IOL_REST", "reason_codes": [reason]}, {}
@@ -834,23 +841,33 @@ def read_paper_selection(store, metrics, *, as_of, budget=None):
             or metrics.get("authenticated") is not True or metrics.get("trade_stream_state") != "SUBSCRIBED"):
         return hold("IOL_CAPACITY_GATEWAY_UNVERIFIED")
     at = stamp(as_of)
-    path = Path(store.path).absolute()
     try:
+        release = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
+        if not all(fullmatch("[0-9a-f]{40}", coordinate) for coordinate in release):
+            return hold("PAPER_SELECTION_RELEASE_MISMATCH")
+        path = checked_path(store.path)
+        before = path.stat()
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as connection:
+            connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
-            cycles = read_cycles(connection, through=at)
+            source_identity = paper_selection_source_identity(path, connection)
+            cycles = read_cycles(connection, through=at, release=release)
             if not cycles:
                 return hold("IOL_CAPACITY_WARMING")
             live_budget = budget if budget is not None else _owner_budget(cycles[-1], metrics)
             current = paper_capacity(cycles, metrics, live_budget, as_of=at)
-            if current["status"] != "SHADOW_RECOMMENDATION":
+            if current["status"] != CAPACITY_STATUS:
                 return current, {}
-            published = read_live_selection(artifact_root(path) / "dynamic-shadow", as_of=at)
-            if published["state"] != "LIVE_SELECTION":
+            published = read_paper_operational_selection(artifact_root(path) / DIRECTORY, as_of=at,
+                                                         expected_source_identity=source_identity)
+            if published["state"] != STATE:
                 return hold(published["reason"])
             report = published["report"]
             plan_at = stamp(report["as_of"])
-            plan_cycles = cycles if stamp(cycles[-1]["finished_at"]) <= plan_at else read_cycles(connection, through=plan_at)
+            plan_cycles = cycles if stamp(cycles[-1]["finished_at"]) <= plan_at else read_cycles(connection, through=plan_at, release=release)
+            after = path.stat()
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                return hold("PAPER_SELECTION_DATASET_REPLACED")
         planned = safe_iol_capacity(plan_cycles, as_of=plan_at)
         if planned["status"] != "SHADOW_RECOMMENDATION":
             return planned, {}
@@ -864,28 +881,51 @@ def read_paper_selection(store, metrics, *, as_of, budget=None):
         if not effective:
             return hold("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         return {**_limit_capacity(planned, effective),
-                "measured_identities": identities, "live_evidence_digest": current["evidence_digest"]}, report
+                "status": CAPACITY_STATUS, "mode": "PRODUCTION_PAPER", "measured_identities": identities, "live_evidence_digest": current["evidence_digest"]}, report
     except (sqlite3.Error, OSError, KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
-        return hold("IOL_PAPER_SHADOW_SELECTION_UNVERIFIED")
+        return hold("IOL_PAPER_SELECTION_UNVERIFIED")
 
 
-def _verified_shadow_engine(report, capacity, name, at):
+def _verified_paper_engine(report, capacity, name, at):
     engine = report["engines"][name]
     evidence = engine["capacity"]
     plan_at = stamp(report["as_of"])
-    if (report.get("mode") != "SHADOW" or report.get("status") != "SHADOW_OBSERVING"
+    if (not report_authority(report) or report.get("status") != "PAPER_SELECTION_OBSERVED"
+            or capacity.get("status") != CAPACITY_STATUS or capacity.get("mode") != "PRODUCTION_PAPER"
             or report.get("phase") != "OPEN" or type(report.get("real_orders_sent")) is not int
             or report["real_orders_sent"] != 0 or report.get("real_routes") != "NOT_CALLED"
             or not 0 <= (at - plan_at).total_seconds() <= CADENCE_SECONDS
             or not stamp(capacity["generated_at"]) <= plan_at <= at < stamp(capacity["expires_at"])
             or engine.get("phase") != "OPEN"
-            or evidence.get("status") != "SHADOW_RECOMMENDATION"
+            or evidence.get("status") != CAPACITY_STATUS or evidence.get("mode") != "PRODUCTION_PAPER"
             or not fullmatch(r"[0-9a-f]{64}", engine.get("preopen_digest") or "")
             or evidence.get("safe_limit") != capacity.get("recommended_limit", capacity["safe_limit"])
             or any(evidence.get(field) != capacity[field] for field in
                    ("evidence_digest", "configuration_fingerprint", "expires_at"))):
-        raise ValueError("IOL_PAPER_SHADOW_CAPACITY_MISMATCH")
+        raise ValueError("IOL_PAPER_CAPACITY_MISMATCH")
     return engine
+
+
+def _engine_keys(engine):
+    """Validate full identity uniqueness before a row can influence ranking."""
+    def key(value):
+        if (not isinstance(value, (list, tuple)) or len(value) != 5
+                or any(type(part) is not str or not part for part in value)):
+            raise ValueError("IOL_PAPER_INVALID_KEY")
+        return tuple(value)
+    telemetry = {}
+    for row in engine["telemetry"]:
+        identity = key(row["identity"])
+        if identity in telemetry:
+            raise ValueError("IOL_PAPER_DUPLICATE_TELEMETRY")
+        telemetry[identity] = row
+    selected = [key(value) for value in engine["selected"]]
+    opened = [key(value) for value in engine.get("opened_priority", ())]
+    if len(set(selected)) != len(selected) or len(set(opened)) != len(opened):
+        raise ValueError("IOL_PAPER_DUPLICATE_KEY")
+    if any(identity not in telemetry for identity in selected):
+        raise ValueError("IOL_PAPER_TELEMETRY_MISSING")
+    return selected, set(opened), telemetry
 
 
 # Missing preopen evidence can justify collecting data. A measured adverse
@@ -919,7 +959,9 @@ def valid_sampling_pair(proof, key, capacity, at):
 
 def _sampling_eligible(row, capacity, at):
     pipeline = row["pipeline"]
-    if pipeline.get("STRATEGY_ELIGIBLE") is not True:
+    if (pipeline.get("STRATEGY_ELIGIBLE") is not True
+            or row.get("entry_authority") is not False or row.get("exit_priority") is not False
+            or row.get("capacity_rejection")):
         return False
     if (row.get("iol_sampling_pair") or {}).get("observation_only") is True:
         if row.get("state") != "WARM" or pipeline.get("TRADEABLE") is not False or pipeline.get("SIGNAL_READY"):
@@ -944,25 +986,24 @@ def _hot_signal_ready(row, at):
 
 def paper_scalping_priority(capacity, report, *, as_of, limit):
     """Choose observation keys from SCALPING; PAPER still evaluates every signal."""
-    if capacity["status"] != "SHADOW_RECOMMENDATION":
-        return None, capacity["reason_codes"][0]
+    if capacity["status"] != CAPACITY_STATUS:
+        return None, (capacity.get("reason_codes") or ["IOL_PAPER_SELECTION_UNVERIFIED"])[0]
     at = stamp(as_of)
     try:
-        engine = _verified_shadow_engine(report, capacity, "SCALPING", at)
-        telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
+        engine = _verified_paper_engine(report, capacity, "SCALPING", at)
+        selected_keys, opened, telemetry = _engine_keys(engine)
         measured = set(map(tuple, capacity["measured_identities"]))
-        opened = set(map(tuple, engine.get("opened_priority", ())))
         selected = []
-        for key in dict.fromkeys(map(tuple, engine["selected"])):
+        for key in selected_keys:
             if key not in measured or key in opened or key[1] not in EQUITY_FAMILIES:
                 continue
             row = telemetry[key]
             if _sampling_eligible(row, capacity, at) and _hot_signal_ready(row, at):
                 selected.append(key)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
-        return None, "IOL_SCALPING_SHADOW_SELECTION_UNVERIFIED"
+        return None, "IOL_SCALPING_PAPER_SELECTION_UNVERIFIED"
     keys = tuple(selected[:min(limit, capacity["safe_limit"])])
-    return keys, "IOL_SCALPING_SHADOW_PRIORITY" if keys else "IOL_SCALPING_SHADOW_NO_HOT_KEYS"
+    return keys, "IOL_SCALPING_PAPER_PRIORITY" if keys else "IOL_SCALPING_PAPER_NO_HOT_KEYS"
 
 
 def prioritize_paper_equities(symbols, plan, identities, opened, capacity, report, *, as_of):
@@ -973,13 +1014,19 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
     dispatch_limit = plan.get("iol_dispatch_limit", plan["iol_rest_budget"]["scanner_batch_limit"])
     decision = {"status": "BASELINE", "reason_codes": capacity["reason_codes"],
                 "funded_dispatch_limit": dispatch_limit, "applied_limit": 0, "promoted_slots": 0}
-    plan["iol_shadow_selection"] = decision
-    if capacity["status"] != "SHADOW_RECOMMENDATION":
+    plan["iol_paper_selection"] = decision
+    # Do not inherit previous informational priority or spare-turn grants.
+    plan.pop("iol_paper_priorities", None)
+    plan.pop("iol_equity_turns", None)
+    plan.pop("iol_equity_exclusions", None)
+    if capacity["status"] != CAPACITY_STATUS:
         return symbols, plan
     try:
-        engine = _verified_shadow_engine(report, capacity, "EQUITY_SPOT", at)
-        telemetry = {tuple(row["identity"]): row for row in engine["telemetry"]}
-        exact = {key: request for request, key in identities.items()}
+        engine = _verified_paper_engine(report, capacity, "EQUITY_SPOT", at)
+        selected_keys, opened_keys, telemetry = _engine_keys(engine)
+        exact = {tuple(key): request for request, key in identities.items()}
+        if len(exact) != len(identities):
+            raise ValueError("IOL_PAPER_CURRENT_UNIVERSE_AMBIGUOUS")
         measured = set(map(tuple, capacity["measured_identities"]))
         cold = set(map(tuple, plan["cold"]))
         pinned = {request for request in symbols if request in opened}
@@ -1003,7 +1050,10 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         def exclude(identity, reason):
             exclusions.append({"identity": identity, "state": telemetry[identity]["state"], "reason": reason})
 
-        for key in dict.fromkeys(map(tuple, engine["selected"])):
+        for key in selected_keys:
+            if key in opened_keys or key[1] not in EQUITY_FAMILIES:
+                exclude(key, "IOL_PAPER_RESERVED_OR_UNSUPPORTED")
+                continue
             if key not in exact:
                 exclude(key, "IOL_PAPER_OUTSIDE_CURRENT_UNIVERSE")
                 continue
@@ -1025,7 +1075,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
             else:
                 exclude(key, "IOL_PAPER_SIGNAL_NOT_READY")
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-        decision["reason_codes"] = ["IOL_PAPER_SHADOW_SELECTION_UNVERIFIED"]
+        decision["reason_codes"] = ["IOL_PAPER_SELECTION_UNVERIFIED"]
         return symbols, plan
 
     priorities = {}
@@ -1061,7 +1111,7 @@ def prioritize_paper_equities(symbols, plan, identities, opened, capacity, repor
         iol_signal_observation=list(dict.fromkeys((
             *(tuple(request) for request in plan.get("iol_signal_observation", ()) if tuple(request) in requests),
             *(request for request in priorities if request not in opening)))),
-        iol_shadow_priorities=list(priorities))
+        iol_paper_priorities=list(priorities))
     # Transfer only unspent WARM service room. A ranking hint or a WARM
     # observation alone cannot create a turn, displace EXIT or take a native slot.
     if plan.get("feasible") is True and plan.get("iol_adaptive_batch"):
@@ -1108,7 +1158,7 @@ def verified_equity_turn(plan, request, pair, at):
     try:
         identity, trade, book, observed, owner = pair
         key, now = tuple(identity), stamp(at)
-        decision = plan["iol_shadow_selection"]
+        decision = plan["iol_paper_selection"]
         if (decision["status"] != "APPLIED" or plan["feasible"] is not True
                 or not fullmatch(r"[0-9a-f]{64}", owner) or owner != plan["iol_equity_owner"]
                 or key[1] not in EQUITY_FAMILIES or paper_entry_hold_reason(key[1])

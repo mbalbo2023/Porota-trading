@@ -124,6 +124,23 @@ def _closed_equity_input(c, at, limit):
             tuple(sorted((currency, value) for currency, (_, value) in latest.items())))
 
 
+def _capacity_protected_inputs(worker):
+    """Use the same exact ownership exception for protection and CLOSED input proof."""
+    capacity_protected = worker.capacity_controller.protected_paths
+    configured_shadow = worker.capacity_controller.environ.get("POROTA_CAPACITY_SHADOW_PATH")
+    owned_latest = (worker.root / "latest.json.gz").absolute()
+    if configured_shadow and Path(configured_shadow).absolute() == owned_latest:
+        # The factual selectors read this worker's own output. Only that
+        # exact output role is writable; a policy/report/approval sharing
+        # the same path remains protected, as do aliases handled by files.
+        other_inputs = {Path(v).absolute() for k, v in worker.capacity_controller.environ.items()
+            if k.startswith("POROTA_CAPACITY_") and k.endswith("_PATH")
+            and k != "POROTA_CAPACITY_SHADOW_PATH" and v}
+        capacity_protected = [p for p in capacity_protected
+            if p.absolute() != owned_latest or p.absolute() in other_inputs]
+    return capacity_protected
+
+
 def closed_input_signature(worker, as_of, *, deep_catalog=False):
     """Bounded read-only equality proof for a CLOSED idle interval.
 
@@ -202,8 +219,17 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
                         break
                     add(tuple(row))
             c.rollback()
-        for source in sorted(set(worker.source_inputs + list(
-                worker.capacity_controller.protected_paths)), key=str):
+        source_paths = worker.source_inputs + list(_capacity_protected_inputs(worker))
+        if getattr(worker, "downstream_paper", False):
+            from rc6_paper_selection_contract import root
+            # A new immutable PAPER freeze is a real downstream input. Track
+            # only the exact current-session immutable revisions; never the
+            # operational output directory, process timing or SHADOW's own file.
+            base = root(worker.database)
+            stem = "preopen-" + context["session"]
+            source_paths += [base/(stem + ".json.gz")]
+            source_paths += [base/f"{stem}-t{minutes}.json.gz" for minutes in preopen_revision.MILESTONES]
+        for source in sorted(set(source_paths), key=str):
             if time.monotonic() > deadline:
                 return None
             if not source.exists():
@@ -216,6 +242,67 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
         return hasher.hexdigest()
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         return None
+
+
+def closed_learning_progress(worker, checkpoint, report):
+    """Proof of no remaining bounded prospective rows/active clocks for IDLE.
+
+    Source equality alone is insufficient: a stable backlog can take many
+    native batches. Compare the exact committed cursor candidates against one
+    bounded read-only snapshot of live tails. A bad/partial proof never idles.
+    """
+    from .lab import TABLES as LAB_TABLES
+    from .funnel import TABLES as FUNNEL_TABLES
+    roles = {"lab": ("economic_exit_lab", LAB_TABLES),
+             "entry_signals": ("entry_signal_lab", ("decision_evidence_snapshots", "market_snapshots")),
+             "funnel": ("operational_funnel", FUNNEL_TABLES)}
+    unknown = {"state": "NO_VERIFICADO", "reason": "LEARNING_PROGRESS_UNAVAILABLE"}
+    try:
+        # Validate exact type, not truthiness. Preserve unmatched immutable
+        # evidence until the corresponding new row arrives; advancing an empty
+        # tail cannot resolve it and is not an excuse to discard it.
+        lab_state = checkpoint["lab"]
+        entry_state = checkpoint["entry_signals"]
+        if not all(isinstance(v, dict) for v in
+                   (lab_state["active"], lab_state["pending_positions"],
+                    lab_state["pending_evidence"], entry_state["active"])):
+            return unknown
+        counts = {"lab_active": len(lab_state["active"]), "entry_active": len(entry_state["active"]),
+                  "pending_positions": len(lab_state["pending_positions"]),
+                  "unmatched_immutable_evidence": len(lab_state["pending_evidence"])}
+        deadline = time.monotonic()+.15
+        connection = sqlite3.connect(worker.database.as_uri()+"?mode=ro", uri=True, timeout=.005)
+        with closing(connection) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.set_progress_handler(lambda: int(time.monotonic()>deadline), 200)
+            db.execute("BEGIN")
+            state = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+            if state is None or tuple(state) != ("PRODUCTION_PAPER",0):
+                return unknown
+            available = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1000")}
+            tables = set().union(*(tables for _, tables in roles.values()))
+            if not tables <= available:
+                return unknown
+            tails = {table: db.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{table}"').fetchone()[0]
+                     for table in sorted(tables)}
+        checks = {}
+        for name,(key,tables) in roles.items():
+            truncated = report[key]["source_read_truncated"]
+            cursors = checkpoint[name]["cursors"]
+            if (type(truncated) is not bool or not isinstance(cursors,dict)
+                    or any(type(cursors.get(t)) is not int or type(tails[t]) is not int
+                           or cursors[t]<0 or cursors[t]>tails[t] for t in tables)):
+                return unknown
+            checks[name] = {"source_read_truncated":truncated,
+                            "pending_tail_tables":sum(cursors[t]<tails[t] for t in tables)}
+        if time.monotonic()>deadline:
+            return unknown
+        ready = (not any(v["source_read_truncated"] or v["pending_tail_tables"] for v in checks.values())
+                 and not any(counts[k] for k in ("lab_active","entry_active","pending_positions")))
+        return {"state": "DRAINED" if ready else "BACKLOG", "consumers":checks, **counts,
+                "unmatched_evidence_waits_for_new_source": True}
+    except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,AttributeError):
+        return unknown
 
 
 def publish_closed_idle(worker, at, pointer_id, *, heartbeat_due=True):
@@ -684,19 +771,30 @@ def _stage_preopen_rows(report, spool):
 class ShadowRuntime:
     def __init__(self, database, *, evidence_root=None, history_database=None,
                  source_roots=None, capacity_path=None, policies=None,
-                 maximum_bytes=128 * 1024**2, row_limit=20000, spool_audit=False, defer_audit=False, shutdown_requested=None):
+                 maximum_bytes=128 * 1024**2, row_limit=20000, spool_audit=False, defer_audit=False, shutdown_requested=None,
+                 paper_selection_owner=False, downstream_paper=False):
         if type(defer_audit) is not bool or (defer_audit and not spool_audit):
             raise ValueError('SHADOW_DEFERRED_AUDIT_MODE_INVALID')
         if shutdown_requested is not None and not callable(shutdown_requested):
             raise ValueError('SHADOW_SHUTDOWN_CALLBACK_INVALID')
+        if (type(paper_selection_owner) is not bool or type(downstream_paper) is not bool
+                or (paper_selection_owner and (downstream_paper or spool_audit or defer_audit))):
+            raise ValueError("PAPER_SELECTOR_OWNER_INVALID")
+        self.paper_selection_owner = paper_selection_owner
+        self.downstream_paper = downstream_paper
         self.shutdown_requested = shutdown_requested
         self.defer_audit = defer_audit
         self.pointer_committed_monotonic = None
+        self._legacy_tenure_no_due = None
         self.publication_history = deque(maxlen=PUBLICATION_HISTORY_LIMIT)
         if type(spool_audit) is not bool:
             raise ValueError('SHADOW_SPOOL_MODE_INVALID')
         self.spool_audit = spool_audit
-        self.database = Path(database).resolve(strict=True)
+        if paper_selection_owner:
+            from cg_paper_workspace import checked_path
+            self.database = checked_path(database).resolve(strict=True)
+        else:
+            self.database = Path(database).resolve(strict=True)
         self.history_database = Path(history_database).resolve() if history_database else None
         self.root = Path(evidence_root or (str(self.database) + ".shadow"))
         data_root = Path(os.getenv("DATA_DIR", str(self.database.parent.parent)))
@@ -709,6 +807,11 @@ class ShadowRuntime:
         from rc6_dynamic_universe.promotion import capacity_controller_from_environment
         self.capacity_controller = capacity_controller_from_environment(self.database)
         self.market_provider = self.capacity_controller.environ.get("POROTA_RC6_MARKET_PROVIDER", "PPI")
+        if paper_selection_owner or downstream_paper:
+            from rc6_paper_selection_contract import root
+            if (self.market_provider != "IOL_REST" or
+                    (self.root.resolve() == root(self.database).resolve()) is not paper_selection_owner):
+                raise ValueError("PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID")
         self.maximum_bytes, self.row_limit = maximum_bytes, row_limit
         self.source_paths = {source: [root / name for root in self.source_roots]
                              for source, name in SOURCE_FILES.items()}
@@ -717,18 +820,12 @@ class ShadowRuntime:
             self.source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
         self.source_inputs = [p for paths in self.source_paths.values() for p in paths]
         self.source_inputs += [root / "rc6_ppi_capacity_latest.json" for root in self.source_roots]
-        capacity_protected = self.capacity_controller.protected_paths
-        configured_shadow = self.capacity_controller.environ.get("POROTA_CAPACITY_SHADOW_PATH")
-        owned_latest = (self.root / "latest.json.gz").absolute()
-        if configured_shadow and Path(configured_shadow).absolute() == owned_latest:
-            # The factual selectors read this worker's own output. Only that
-            # exact output role is writable; a policy/report/approval sharing
-            # the same path remains protected, as do aliases handled by files.
-            other_inputs = {Path(v).absolute() for k, v in self.capacity_controller.environ.items()
-                if k.startswith("POROTA_CAPACITY_") and k.endswith("_PATH")
-                and k != "POROTA_CAPACITY_SHADOW_PATH" and v}
-            capacity_protected = [p for p in capacity_protected
-                if p.absolute() != owned_latest or p.absolute() in other_inputs]
+        if self.paper_selection_owner:
+            from cg_paper_workspace import artifact_root
+            shadow_root = (artifact_root(self.database)/"dynamic-shadow").resolve()
+            if any(p.resolve().is_relative_to(shadow_root) for p in self.source_inputs):
+                raise ValueError("PAPER_SELECTION_SHADOW_ANALYTICS_SOURCE_FORBIDDEN")
+        capacity_protected = _capacity_protected_inputs(self)
         protected = ([self.database, self.history_database, self.capacity_path]
                      + self.source_inputs + capacity_protected)
         self.files = EvidenceFiles(self.root, protected=protected, maximum_bytes=maximum_bytes)
@@ -739,6 +836,9 @@ class ShadowRuntime:
             "capacity": str(self.capacity_path)})
 
     def _metadata(self, at, since):
+        if self.paper_selection_owner:
+            from cg_paper_workspace import checked_path
+            expected = checked_path(self.database).stat()
         c = sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.005)
         c.row_factory = sqlite3.Row
         try:
@@ -747,11 +847,23 @@ class ShadowRuntime:
             c.set_progress_handler(lambda: int(time.monotonic() > end), 1000)
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             dataset = None
-            if "paper_workspace" in tables:
-                row = c.execute("SELECT dataset_id FROM paper_workspace WHERE id=1").fetchone()
-                dataset = row[0] if row else None
+            if self.paper_selection_owner:
+                from cg_paper_workspace import identity_from_connection
+                c.execute("BEGIN")
+                safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+                if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+                    raise ValueError("PAPER_SELECTION_LEDGER_SAFETY_INVALID")
+                dataset = identity_from_connection(c)["dataset_id"]
+                info = self.database.stat()
+                if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino):
+                    raise ValueError("PAPER_SELECTION_LEDGER_REPLACED")
+            else:
+                if "paper_workspace" in tables:
+                    row = c.execute("SELECT dataset_id FROM paper_workspace WHERE id=1").fetchone()
+                    dataset = row[0] if row else None
+                info = self.database.stat()
             source_id = digest({"dataset": dataset, "path": str(self.database),
-                "inode": self.database.stat().st_ino, "device": self.database.stat().st_dev})
+                "inode": info.st_ino, "device": info.st_dev})
             failures = []
             if "paper_events" in tables:
                 for r in c.execute("""SELECT event_at,event_type,detail FROM paper_events
@@ -776,9 +888,11 @@ class ShadowRuntime:
         finally:
             c.close()
 
-    def _sources(self):
+    def _sources(self, *, only=None):
         reports, errors = {}, []
         for source, paths in self.source_paths.items():
+            if only is not None and source not in only:
+                continue
             for path in paths:
                 try:
                     value = _json_input(path)
@@ -788,6 +902,40 @@ class ShadowRuntime:
                 except (OSError, ValueError, TypeError):
                     errors.append({"source": source, "reason": "SOURCE_UNAVAILABLE_OR_INVALID"})
         return reports, errors
+
+    def _continue_legacy_cases(self, at):
+        # Existing SHADOW obligations may finish on a current, real OPEN
+        # observation without reviving full OPEN analytics or PAPER coupling.
+        from . import family_execution, tenure
+        from rc6_paper_selection_contract import ledger_source_identity
+        if (self.paper_selection_owner or not self.downstream_paper or self.market_provider != "IOL_REST"
+                or session_context(at)["phase"] != "OPEN"):
+            return
+        if not any(self.files.path(name).is_file() for name in (family_execution.JOURNAL, tenure.FILE)):
+            return
+        dataset = ledger_source_identity(self.database)
+        with self.files as files:
+            try:
+                family = family_execution.continue_open_cases(
+                    files, lambda: self._sources(only={"IOL_FAMILY_REFERENCE", "IOL_MCP"})[0],
+                    at, dataset=dataset)
+                if family["active"] or family["status"] != "NO_EXISTING_CASES":
+                    LOG.info("SHADOW_LEGACY_FAMILY_CONTINUATION %s provider_requests=0", family)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+                LOG.warning("SHADOW_LEGACY_FAMILY_CONTINUATION_UNAVAILABLE")
+            try:
+                path = files.path(tenure.FILE)
+                if path.is_file():
+                    stat = path.stat()
+                    token = (dataset, stamp(at).astimezone(TZ).date(), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    if token != self._legacy_tenure_no_due:
+                        result = tenure.continue_due(files, self.database, at, dataset)
+                        if result["due"]:
+                            LOG.info("SHADOW_LEGACY_TENURE_CONTINUATION %s provider_requests=0", result)
+                        else:
+                            self._legacy_tenure_no_due = token
+            except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+                LOG.warning("SHADOW_LEGACY_TENURE_CONTINUATION_UNAVAILABLE")
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
@@ -835,7 +983,7 @@ class ShadowRuntime:
             raise ValueError("SHADOW_RADAR_CAPACITY_REACHED")
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
-    def tick(self, as_of, *, live_selection=False):
+    def tick(self, as_of, *, live_selection=False, planned_attempt=None):
         tick_started = time.monotonic()
         measured_at = tick_started
         tick_cpu_started = time.process_time()
@@ -863,6 +1011,11 @@ class ShadowRuntime:
             phase_peak_rss[name] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             measured_at, measured_cpu_at = ended, cpu_ended
         at = stamp(as_of)
+        self.last_closed_learning_progress = None
+        self.last_closed_audit_reference = None
+        if ((self.paper_selection_owner and not live_selection) or
+                (self.downstream_paper and live_selection)):
+            raise ValueError("PAPER_SELECTOR_WRONG_OWNER")
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
                      if self.spool_audit and not live_selection else None)
@@ -885,28 +1038,39 @@ class ShadowRuntime:
             source_id, failures = self._metadata(at, previous.get("as_of", at.isoformat()))
             sources, source_errors = self._sources()
             family_cut = None
-            if self.market_provider == "IOL_REST":
+            # PAPER owns selection, not experimental family cash journals or
+            # buy-and-hold models. The downstream SHADOW owner observes the
+            # real CLOSED cut; an uncaptured OPEN cut is not reconstructed.
+            closed_models = self.downstream_paper and session_context(at)["phase"] == "CLOSED"
+            model_owner = (self.market_provider == "IOL_REST" and not self.paper_selection_owner
+                           and (not self.downstream_paper or closed_models))
+            if model_owner:
                 # Each family owns its window. A missing equity preopen plan
                 # must not suppress a fund NAV, debt mark or matured repo.
                 from . import family_execution
                 try:
-                    family_cut = family_execution.publish(files, sources, at, source_id)
+                    family_cut = family_execution.publish(files, sources, at, source_id,
+                        **({"closed_observation":True} if closed_models else {}))
                 except (OSError, sqlite3.Error):
                     LOG.exception("SHADOW_FAMILY_PUBLICATION_UNAVAILABLE")
-                    family_cut = family_execution.journal_unavailable(at)
+                    family_cut = family_execution.journal_unavailable(at, closed_observation=closed_models)
                 measured("family_execution")
-            tenure_quotes = {}
+            # The optional full-quote read is not a selection input. Avoid
+            # its SQL and quote reconstruction in PAPER and CLOSED SHADOW.
+            tenure_quotes = {} if model_owner and not closed_models else None
             inputs = read_runtime(self.database, as_of=at, tenure_quotes=tenure_quotes, row_limit=self.row_limit, market_provider=self.market_provider,
                                   query_budget_seconds=2.0,
                                   diagnostics=self.last_sqlite_diagnostics,
                                   live_selection=live_selection)
-            if self.market_provider == "IOL_REST":
+            if model_owner:
                 from . import tenure
                 try:
-                    tenure.publish(files, inputs["catalog"], tenure_quotes, at, source_id)
+                    tenure.publish(files, inputs["catalog"], tenure_quotes or {}, at, source_id,
+                                   **({"closed_observation":True} if closed_models else {}))
                 except (OSError, EOFError, KeyError, TypeError, ValueError, ArithmeticError):
                     LOG.exception("SHADOW_TENURE_PUBLICATION_UNAVAILABLE")
-                tenure_quotes.clear()
+                if tenure_quotes is not None:
+                    tenure_quotes.clear()
             reuse = (previous.get("source_identity") == source_id and
                      previous.get("runtime_configuration") == configuration)
             if not reuse:
@@ -941,8 +1105,13 @@ class ShadowRuntime:
                 return {"schema": VERSION, "source_identity": source_id,
                     "frozen": pre_report["frozen"], "quality": pre["quality"],
                     "intraday_history": pre.get("intraday_history", [])}
-            freeze_name, frozen = preopen_revision.resolve(files, source_id=source_id, context=context,
-                at=at, iol=self.market_provider == "IOL_REST", build=build_cut)
+            if self.downstream_paper:
+                from rc6_paper_selection_contract import root
+                freeze_name, frozen = preopen_revision.read_existing(EvidenceFiles(root(self.database)),
+                    source_id=source_id, context=context, at=at, iol=True)
+            else:
+                freeze_name, frozen = preopen_revision.resolve(files, source_id=source_id, context=context,
+                    at=at, iol=self.market_provider == "IOL_REST", build=build_cut)
             del build_cut
             if frozen is not None:
                 _share_equal_frozen_rows(frozen)
@@ -1030,6 +1199,20 @@ class ShadowRuntime:
                 from .selection_measurements import retain_live_receipt, selection_measurements
                 if live.get("status") == "SHADOW_OBSERVING":
                     live["selection_measurements"] = selection_measurements(report)
+                if self.paper_selection_owner:
+                    from rc6_paper_selection_contract import operational_report
+                    live = operational_report(live)
+                    if live["phase"] == "OPEN" and planned_attempt is not None:
+                        # Report digest binds the already durable STARTED marker.
+                        # An unavailable learning ledger never changes observation authority.
+                        from rc6_paper_selector_schedule import report_binding
+                        if (planned_attempt.get("state") == "STARTED" and
+                                planned_attempt.get("source_identity") == live["source_identity"] and
+                                planned_attempt.get("session") == live["session"] and
+                                planned_attempt.get("planned_as_of") == live["as_of"]):
+                            live["planned_attempt"] = report_binding(planned_attempt)
+                        else:
+                            live["planned_attempt"] = {"state":"NO_VERIFICADO"}
                 fingerprint = digest(live)
                 source, tree = os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA")
                 try:
@@ -1038,10 +1221,17 @@ class ShadowRuntime:
                     receipt = {"status": "RETENTION_UNAVAILABLE"}
                     LOG.warning("SHADOW_LIVE_RECEIPT_RETENTION_UNAVAILABLE")
                 files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
-                files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
-                    "report": live, "sha256": fingerprint, "source_sha": source,
-                    "source_tree": tree, "retained_receipt": receipt})
-                if live["phase"] == "OPEN" and live["status"] == "SHADOW_OBSERVING":
+                if self.paper_selection_owner:
+                    from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, envelope
+                    files.write(FILE, envelope(live, receipt, source_sha=source, source_tree=tree),
+                                payload_limit=PAYLOAD_LIMIT)
+                    trace_ready = live["status"] == "PAPER_SELECTION_OBSERVED"
+                else:
+                    files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA,
+                        "report": live, "sha256": fingerprint, "source_sha": source,
+                        "source_tree": tree, "retained_receipt": receipt})
+                    trace_ready = live["status"] == "SHADOW_OBSERVING"
+                if live["phase"] == "OPEN" and trace_ready:
                     try:
                         from .selection_trace import publish
                         publish(files, report, live, fingerprint, started=tick_started, stop=self.shutdown_requested)
@@ -1112,6 +1302,8 @@ class ShadowRuntime:
                 entry_signal_report=report["entry_signal_lab"],
                 exit_lab_report=report["economic_exit_lab"], previous=previous.get("funnel"),
                 private_runtime=True, consume_planner=bool(spool))
+            if self.downstream_paper and context["phase"] == "CLOSED":
+                self.last_closed_learning_progress = closed_learning_progress(self, checkpoint, report)
             measured("operational_funnel")
             # Never call a signal, economics or risk result as an execution
             # callback. These reports cannot reach the factual broker.
@@ -1144,6 +1336,8 @@ class ShadowRuntime:
             if not self.defer_audit:
                 storage_profile['computed'].update(getattr(files,'report_write_profile',{}))
             durable["computed_report"] = audit
+            if self.last_closed_learning_progress is not None:
+                self.last_closed_audit_reference = audit
             stored('latest', lambda: files.write("latest.json.gz", durable))
             stored('checkpoint', lambda: files.write_checkpoint(causal) if spool
                    else files.write("checkpoint.json.gz", causal))
@@ -1158,6 +1352,8 @@ class ShadowRuntime:
                 capacity_policy_status=capacity_policy["status"],
                 entry_signal_lab_status=report["entry_signal_lab"]["status"],
                 operational_funnel_status=report["operational_funnel"]["status"])
+            if self.last_closed_learning_progress is not None:
+                status["closed_learning_progress"] = self.last_closed_learning_progress
             if self.defer_audit:
                 status["computed_audit_contract"] = "rc6.computed-audit-reference.v2"
             status["runtime_sql_diagnostics"] = _runtime_sql_status(self.last_sqlite_diagnostics)
@@ -1210,7 +1406,7 @@ class ShadowRuntime:
             return hot
 
 
-def run_worker(database, stop, *, clock_fn=None):
+def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     """Existing runtime owns the process/restart loop; only evidence is written."""
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
     try:
@@ -1221,6 +1417,8 @@ def run_worker(database, stop, *, clock_fn=None):
     idle_baseline = idle_deep = idle_pointer = None
     idle_heartbeat = 0.0
     deep_checked = 0.0
+    last_paper_publication = None
+    last_legacy_continuation = None
     # The existing deployment contract observes two plus ten native cuts
     # after an image restart. Only then may CLOSED enter steady idle. A
     # restart/configuration transition is material; this is bounded startup
@@ -1235,10 +1433,53 @@ def run_worker(database, stop, *, clock_fn=None):
                 history = Path(os.getenv("HIST_DB_PATH", str(Path(os.getenv("DATA_DIR", "data")) / "market_history.db")))
                 worker = ShadowRuntime(database,
                     evidence_root=artifact_root(database) / "dynamic-shadow",
-                    history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set)
+                    history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set,
+                    downstream_paper=downstream_paper)
             as_of = clock_fn()
             live_selection = (getattr(worker, "market_provider", None) == "IOL_REST"
                               and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+            if live_selection and downstream_paper:
+                # PAPER owns scheduling and the preopen. SHADOW only performs
+                # the old optional learning step after a committed PAPER cut.
+                from rc6_paper_selection_contract import FILE, root
+                from rc6_paper_selection_reader import read_paper_operational_selection
+                from .live_learning import advance_from_paper,_deferred_root_exists,publish_deferred_status
+                if session_context(as_of)["phase"] == "OPEN":
+                    try:
+                        stat = (root(database)/FILE).stat()
+                        token = stat.st_ino, stat.st_size, stat.st_mtime_ns
+                        if token != last_paper_publication:
+                            wants_schedule=(os.getenv("POROTA_SHADOW_DEFERRED_LEARNING","false").lower() in ("true","1")
+                                            or _deferred_root_exists(worker))
+                            if wants_schedule:
+                                published=read_paper_operational_selection(root(database),as_of=as_of,include_schedule=True)
+                            else:
+                                published=read_paper_operational_selection(root(database),as_of=as_of)
+                            # Producer publishes file before finalizing durable
+                            # attempt. Retry the SAME token while STARTED; never
+                            # suppress the later COMMITTED receipt.
+                            if (published.get("schedule") or {}).get("state")!="STARTED":
+                                last_paper_publication=token
+                                downstream=advance_from_paper(worker,published,clock=clock_fn,stop=stop)
+                                if wants_schedule:
+                                    publish_deferred_status(worker,downstream,clock=clock_fn,phase="OPEN",selection=published)
+                                if isinstance(downstream,dict):
+                                    LOG.info("SHADOW_DEFERRED_PROGRESS status=%s backlog=%s real_orders_sent=0",
+                                             downstream.get("status"),downstream.get("backlog"))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
+                    # The regular committed-input capture has priority. This
+                    # separately scheduled compatibility action also works
+                    # when no new PAPER publication exists.
+                    now = time.monotonic()
+                    if last_legacy_continuation is None or now-last_legacy_continuation >= POLL_SECONDS:
+                        last_legacy_continuation = now
+                        try:
+                            worker._continue_legacy_cases(clock_fn())
+                        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                            LOG.warning("SHADOW_LEGACY_CASE_CONTINUATION_UNAVAILABLE")
+                stop.wait(1)
+                continue
             if live_selection:
                 tick_started = time.monotonic()
                 report = worker.tick(as_of, live_selection=True)
@@ -1250,6 +1491,22 @@ def run_worker(database, stop, *, clock_fn=None):
                 advance(worker, selector, clock=clock_fn, started=tick_started, stop=stop)
                 stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
+            if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
+                from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
+                if _deferred_root_exists(worker):
+                    deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
+                    # Preserve the successful bridge receipt until a new
+                    # downstream cut. Do not refresh an old effective clock.
+                    if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
+                        publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
+                    if deferred_close.get("active"):
+                        # Active replay owns the lab cursor. Do not run an
+                        # independent CLOSED lab from the stale incumbent state.
+                        # Other PAPER services remain independent.
+                        LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=CLOSED real_orders_sent=0 provider_requests=0",
+                                 deferred_close["status"])
+                        stop.wait(POLL_SECONDS)
+                        continue
             # Replay the original durable input before observing a new source.
             if getattr(worker, 'defer_audit', False):
                 with worker.files as files:
@@ -1293,12 +1550,20 @@ def run_worker(database, stop, *, clock_fn=None):
                 del report
                 if getattr(worker, 'defer_audit', False):
                     with worker.files as files:
-                        cold_audit.drain(files)
+                        completed_audit = cold_audit.drain(files)
                         cold_audit.prune_completed(files)
                     after = closed_input_signature(worker, clock_fn())
                     after_deep = (closed_input_signature(worker, clock_fn(), deep_catalog=True)
                                   if before_deep is not None and after == probe else None)
-                    if probe is not None and after == probe and after_deep == before_deep:
+                    learning_drained = (not downstream_paper or
+                        (getattr(worker, "last_closed_learning_progress", None) or {}).get("state") == "DRAINED")
+                    reference = getattr(worker, "last_closed_audit_reference", None)
+                    audit_complete = (not downstream_paper or
+                        (isinstance(reference, dict) and reference.get("state") == "PENDING"
+                         and isinstance(completed_audit, dict) and completed_audit.get("state") == "COMPLETE"
+                         and all(reference.get(k) is not None and reference[k] == completed_audit.get(k)
+                                 for k in ("snapshot_id","manifest_sha256","source_as_of","configuration_fingerprint","epoch"))))
+                    if learning_drained and audit_complete and probe is not None and after == probe and after_deep == before_deep:
                         with worker.files as files:
                             pointer = files.read("CURRENT.json")
                             idle_pointer = pointer.get("generation_id") if isinstance(pointer, dict) else None
@@ -1373,7 +1638,7 @@ def run_worker(database, stop, *, clock_fn=None):
                     failure["runtime_sql_diagnostics"] = _runtime_sql_status(
                         getattr(worker, "last_sqlite_diagnostics", None))
                     with worker.files as files:
-                        if live_selection:
+                        if live_selection and not downstream_paper:
                             from .persistence import LAST_SELECTION_FAILURE, LIVE_SELECTION_FILE, read_live_selection
                             prior = read_live_selection(files.root, as_of=failure["as_of"])
                             failure["last_success_at"] = prior.get("last_success_at")

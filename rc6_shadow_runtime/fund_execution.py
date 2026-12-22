@@ -378,11 +378,11 @@ def _entry_read_hold(read):
     return None
 
 
-def _native_rows(terms, history, marks, pending, read, at):
+def _native_rows(terms, history, marks, pending, read, at, *, continuation_only=False):
     symbol, currency = terms["instrument"], terms["currency"]
     known = terms["terms_known_at"]
     rows = []
-    if len(marks) >= 2:
+    if not continuation_only and len(marks) >= 2:
         try:
             replay = _daily_replay(terms, marks, known, "IOL_REST_DAILY_BARS:" + symbol, at, "IOL_DAILY_BARS_CAPTURE")
             rows.append({**replay, "last_iol_read_at": history["last_read_at"], "daily_bars_observed": len(marks)})
@@ -412,7 +412,7 @@ def _native_rows(terms, history, marks, pending, read, at):
     return rows
 
 
-def _monthly(terms, history, marks, pending, read, at):
+def _monthly(terms, history, marks, pending, read, at, *, continuation_only=False):
     """Shadow only. Separate subscriptions, never debit the treasury sleeve."""
     from .tenure import TERMS, anniversary
     terms = _channel_terms(terms, at)
@@ -421,7 +421,7 @@ def _monthly(terms, history, marks, pending, read, at):
     scenarios = []
     for months in TERMS:
         prior = [r for r in pending if r.get("tenure_months") == months]
-        if not prior and _entry_read_hold(read):
+        if not prior and (continuation_only or _entry_read_hold(read)):
             continue
         if prior and any(not same_fund_description(r.get("broker_description"), terms["broker_description"])
                          or r.get("currency") != terms["currency"] for r in prior):
@@ -445,7 +445,7 @@ def _receipt_at(value, field, at):
         return False
 
 
-def evaluate(sources, as_of):
+def evaluate(sources, as_of, *, continuation_only=False):
     """Return replay, funding decision and instrument-level coverage without contacting providers."""
     at = aware_datetime(as_of)
     reports = sources.get("IOL_FAMILY_REFERENCE")
@@ -453,6 +453,10 @@ def evaluate(sources, as_of):
     histories, assets, reads = (reports[k] if isinstance(reports.get(k), dict) else {}
                                for k in ("fci_nav_histories", "fci_asset_references", "fci_nav_reads"))
     active = [row for row in sources.get("OPEN_FAMILY_CASES", ()) if isinstance(row, dict) and row.get("family") == "FCI"]
+    if continuation_only:
+        active = [row for row in active if row.get("basis") in (NATIVE_FORWARD, FORWARD, TENURE)]
+        if not active:
+            return []
     cash_free = not any(row.get("basis") == FORWARD for row in active)
     rows = []
     # Each static enrichment has its own availability. A native daily history is usable without either file.
@@ -467,6 +471,8 @@ def evaluate(sources, as_of):
         archive, archive_assets = {}, {}
     universe = set(items) | set(archive_assets) | set(histories) | set(assets) | set(reads) | {
         r["instrument"] for r in active if r.get("basis") in (NATIVE_FORWARD, FORWARD, TENURE)}
+    if continuation_only:
+        universe = {r["instrument"] for r in active}
     # One treasury allocation per tick, in stable class order among equivalently eligible funds.
     for symbol in sorted(universe, key=lambda key: ((items.get(key) or {}).get("cafci_class_id", 0), key)):
         item, history, asset = items.get(symbol, {}), histories.get(symbol), assets.get(symbol) or {}
@@ -496,10 +502,12 @@ def evaluate(sources, as_of):
         if item.get("status") == "UNIQUE_NAV_MATCH":
             try:
                 terms = _public_terms(symbol, item, comparison, at)
-                if archived:
+                if archived and not continuation_only:
                     rows.append(_retrospective(terms, comparison, at))
             except (OSError, KeyError, TypeError, ValueError):
                 terms = None
+        if continuation_only and not history:
+            continue
         if history is not None and not isinstance(history, dict):
             rows.append(_status(symbol, item.get("currency") or "", "HOLD", "FCI_DAILY_HISTORY_CAPTURE_INVALID", at))
             continue
@@ -517,6 +525,8 @@ def evaluate(sources, as_of):
                     accepted = max(filter(None, (accepted, asset["observed_at"])), key=aware_datetime)
                 if accepted and aware_datetime(accepted) > aware_datetime(read["attempted_at"]):
                     read = {}
+            if continuation_only and _entry_read_hold(read):
+                continue
             # Never apply a former class or its commercial terms to an unlinked native listing.
             if history and terms and (history.get("cafci_class_id") != terms["cafci_class_id"] or
                                       history.get("class_match_sha256") != FCI_COMPARISON_SHA256):
@@ -530,6 +540,9 @@ def evaluate(sources, as_of):
                     terms, archived = None, {}
             native_pending = [case for case in pending if case.get("basis") == NATIVE_FORWARD]
             monthly = [case for case in pending if case.get("basis") == TENURE]
+            if continuation_only:
+                native_pending = [case for case in native_pending if case["currency"] == currency
+                                  and same_fund_description(case.get("broker_description"), history["broker_description"])]
             if not terms or native_pending or monthly:
                 if history:
                     known, description = history["last_read_at"], history["broker_description"]
@@ -556,17 +569,21 @@ def evaluate(sources, as_of):
                     observed = {"last_read_at": ARCHIVE_KNOWN_AT, "last_read_state": "BARS_OBSERVED" if original_marks else "NO_BARS_RETURNED",
                                 "marks": original_marks}
                 native_terms = _native_terms(symbol, currency, description, known)
-                if not terms or native_pending:
-                    rows.extend(_native_rows(native_terms, observed, native_marks, native_pending, read, at))
+                if native_pending or (not continuation_only and not terms):
+                    rows.extend(_native_rows(native_terms, observed, native_marks, native_pending, read, at,
+                                             continuation_only=continuation_only))
                 # A live IOL daily series is required. Archived marks cannot
                 # initiate a new long-horizon subscription.
-                if history and (not terms or monthly) and sources.get("TENURE_OBSERVE") is True:
-                    rows.extend(_monthly(native_terms, history, live_marks, monthly, read, at))
+                if history and (monthly or (not continuation_only and not terms)) and sources.get("TENURE_OBSERVE") is True:
+                    rows.extend(_monthly(native_terms, history, live_marks, monthly, read, at,
+                                         continuation_only=continuation_only))
             if terms:
                 terms = _channel_terms(terms, at)
                 disputed = set((history or {}).get("marks", {})) - set(live_marks)
                 marks = {**{day: mark for day, mark in archived.items() if day not in disputed}, **live_marks}
                 strategy_cases = [case for case in pending if case.get("basis") == FORWARD]
+                if continuation_only and not strategy_cases:
+                    continue
                 blocked = _entry_read_hold(read)
                 if not strategy_cases and blocked:
                     row = _status(symbol, currency, "HOLD", blocked, at, source_at=read["attempted_at"])
@@ -589,6 +606,8 @@ def evaluate(sources, as_of):
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
             reason = str(exc) if str(exc).startswith("FCI_") else "FCI_SHADOW_NAV_SOURCE_OR_OPEN_CASE_INVALID"
             rows.append(_status(symbol, currency, "HOLD", reason, at))
+    if continuation_only:
+        return rows
     try:
         rows.extend(_conditional_classes(at))
     except (OSError, ValueError, KeyError, TypeError, OverflowError):

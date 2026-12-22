@@ -178,6 +178,17 @@ def _instalaciones_pip_fuera_del_lock(dockerfile):
     for instalacion in (l.strip() for l in dockerfile.splitlines() if "pip install" in l):
         # Docker's line continuation is syntax, not another pip argument.
         tokens = shlex.split(instalacion.rstrip('\\').strip())
+        hashed_wheelhouse = [
+            "RUN", "--network=none", "pip", "install", "--no-index", "--no-deps",
+            "--require-hashes", "--no-compile", "--no-cache-dir", "-r",
+            "/tmp/rc6-wheelhouse/hashed.lock", "-c", "requirements.lock.txt",
+        ]
+        # The locked CPython 3.12 build installs the complete wheel set
+        # offline against both the hash lock and version constraints.
+        # Exact argv, not a permissive substring: additional packages,
+        # network access or removed hash checking are rejected.
+        if tokens == hashed_wheelhouse:
+            continue
         if tokens[:3] != ["RUN", "pip", "install"]:
             invalidas.append(instalacion)
             continue
@@ -597,6 +608,16 @@ class TestHigiene:
         assert _instalaciones_pip_fuera_del_lock(
             "RUN pip install -r requirements.lock.txt requests"
         )
+        offline = ("RUN --network=none pip install --no-index --no-deps --require-hashes "
+                   "--no-compile --no-cache-dir -r /tmp/rc6-wheelhouse/hashed.lock "
+                   "-c requirements.lock.txt")
+        assert not _instalaciones_pip_fuera_del_lock(offline)
+        for unsafe in (offline + " requests", offline.replace("--require-hashes ", ""),
+                       offline.replace("--network=none ", ""),
+                       offline.replace("--no-index ", ""),
+                       offline.replace("requirements.lock.txt", "requirements.txt")):
+            assert _instalaciones_pip_fuera_del_lock(unsafe)
+
 
     def test_no_quedan_restos_de_codespaces(self):
         assert not (RAIZ / ".devcontainer").exists()

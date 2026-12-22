@@ -139,8 +139,8 @@ def trace_plan(plan, catalog, priorities, exact, selected, pending, *, generatio
                 except (TypeError, ValueError, OverflowError):
                     # Without comparable evidence this key must be rechecked.
                     continue
-    if not plan.get("iol_shadow_selection"):
-        plan["iol_shadow_selection"] = {
+    if not plan.get("iol_paper_selection"):
+        plan["iol_paper_selection"] = {
             "status": "BASELINE", "reason_codes": ["IOL_PAPER_NO_FUNDED_READ" if not selected
                                                     else "IOL_PAPER_SELECTION_UNVERIFIED"],
             "funded_dispatch_limit": plan.get("iol_dispatch_limit", 0), "applied_limit": 0, "promoted_slots": 0}
@@ -153,7 +153,7 @@ class Dispatch:
     def __init__(self, symbols, scopes, plan, generation):
         self.plan, self.generation, self.scopes = plan, generation, scopes
         self.rows = {}
-        promoted = set(map(tuple, plan.get("iol_shadow_priorities", ())))
+        promoted = set(map(tuple, plan.get("iol_paper_priorities", ())))
         for index, request in enumerate(symbols, 1):
             scope = scopes.get(request, {})
             self.rows[request] = dict(identity=scope.get("identity"), request=request,
@@ -190,7 +190,7 @@ class Dispatch:
                 self.record(request, at, "NOT_DISPATCHED", self.abort_reason or
                             ("SCANNER_STOP_REQUESTED" if stopped else "SCANNER_OUTCOME_UNVERIFIED"))
         promoted = [r for r in self.rows.values() if r["equity_priority"]]
-        decision = self.plan.get("iol_shadow_selection")
+        decision = self.plan.get("iol_paper_selection")
         if decision is not None:
             decision.update(promoted_started=sum(r["read_started"] for r in promoted),
                             promoted_fresh=sum(r.get("fresh_pair", False) for r in promoted),

@@ -46,6 +46,8 @@ RUNTIME_EXACT = {
     "compose.rootless.yml",
     "requirements.txt",
     "requirements.lock.txt",
+    "requirements.lock.cp312-linux-amd64.json",
+    "tests/fixtures/rc6_py312_parity.json",
     "n_instrument_watchlist.json",
     "POROTA_SECTOR_MAP_V1.csv",
     "POROTA_SECTOR_IDENTITIES_V2.json",

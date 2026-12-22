@@ -726,9 +726,17 @@ def _holding_comparison(key, case, terms, at):
     return result
 
 
-def evaluate(sources, as_of):
+def evaluate(sources, as_of, *, continuation_only=False):
     at = _source_date(as_of)
     sources = sources or {}
+    active = {}
+    for row in sources.get("OPEN_FAMILY_CASES", ()):
+        if isinstance(row, dict) and row.get("basis") == OBSERVED and row.get("state") == "OPEN":
+            identity = (row.get("detail") or {}).get("identity")
+            if isinstance(identity, list) and len(identity) == 5 and identity[1] in FAMILIES:
+                active.setdefault(tuple(identity), []).append(row)
+    if continuation_only and not active:
+        return []
     snapshot = sources.get("IOL_FAMILY_REFERENCE")
     if not isinstance(snapshot, dict):
         snapshot = {}
@@ -743,6 +751,8 @@ def evaluate(sources, as_of):
         for family in FAMILIES:
             for variant in prior["families"][family]["variants"]:
                 key = tuple(variant["identity"])
+                if continuation_only and key not in active:
+                    continue
                 if key[2:] == ("BYMA", "ARS", "A-24HS"):
                     dated_candidates[key] = prior_at
                 if (key[2:] != ("BYMA", "ARS", "A-24HS") or
@@ -754,7 +764,7 @@ def evaluate(sources, as_of):
                         "flows": variant["provider_calculated_flows_per_nominal"], "reference": FAMILY_SOURCE_RECORD_SHA256}
                 receipt = market["instruments"].get(key[0]) if at >= market_at else None
                 if receipt and tuple(receipt["identity"]) == key:
-                    if at >= _source_date(market["tariff"]["known_at"]):
+                    if not continuation_only and at >= _source_date(market["tariff"]["known_at"]):
                         replay = _replay(key, base, receipt, market_at)
                         if replay:
                             cases.append(replay)
@@ -763,12 +773,6 @@ def evaluate(sources, as_of):
                             "reference": MARKET_SHA256, "anchor": receipt["last_lot_ars"],
                             "tir": receipt["model_tir"], "tir_at": receipt["simulation_at"]}
                 terms_by_key[key] = base
-    active = {}
-    for row in sources.get("OPEN_FAMILY_CASES", ()):
-        if isinstance(row, dict) and row.get("basis") == OBSERVED and row.get("state") == "OPEN":
-            identity = (row.get("detail") or {}).get("identity")
-            if isinstance(identity, list) and len(identity) == 5 and identity[1] in FAMILIES:
-                active.setdefault(tuple(identity), []).append(row)
     missing = {"lot": None, "known_at": None, "source_at": None, "flows": [], "reference": None}
     coverage = _coverage_at(at)
     # Publish each new review, including rejections without a book. This
@@ -783,7 +787,8 @@ def evaluate(sources, as_of):
             book = books.get(k[0])
             if isinstance(book, dict) and _exact(k, book) and _source_date(receipt["known_at"]) <= at:
                 quoted.add(k)
-    for key in sorted(set(groups) | set(terms_by_key) | set(active) | quoted | set(dated_candidates)):
+    keys = set(active) if continuation_only else set(groups) | set(terms_by_key) | set(active) | quoted | set(dated_candidates)
+    for key in sorted(keys):
         base = terms_by_key.get(key)
         receipt = coverage.get(key)
         opened = active.get(key, [])
@@ -838,6 +843,9 @@ def evaluate(sources, as_of):
                 case = {**opened[0], "detail": {**opened[0]["detail"], "last_hold_reason": reason}}
             else:
                 case["reason"] = reason
+        if continuation_only:
+            cases.append(case)
+            continue
         hold = case["reason"] if case["state"] == "HOLD" else case["detail"].get("last_hold_reason")
         review = debt_issuer.investment_review(key, at, day, terms, receipt, hold, issuer_conflict)
         if case["state"] == "OPEN" and not opened:
@@ -857,6 +865,8 @@ def evaluate(sources, as_of):
             case["detail"].update(projected_payment=None, projected_payments_remaining=0,
                                   model_tir_at_reference=None, tir_source_at=None, tir_currency=None)
         cases.append(case)
+    if continuation_only:
+        return cases
     for family in FAMILIES:
         if not any(row["family"] == family for row in cases):
             cases.append({"family": family, "instrument": family, "currency": "ARS", "state": "HOLD",

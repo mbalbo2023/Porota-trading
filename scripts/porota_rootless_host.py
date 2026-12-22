@@ -57,7 +57,7 @@ PRESERVED_RELEASE_SOURCES = (
 # The managed IOL release has one read-only-source Performance capture child.
 CONTROLLER_CHILDREN = ("ppi_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
                        "candles", "intraday_scalping", "caucion_cash_sweep")
-IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "exit_reader", "notifications",
+IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "paper_operational_selector", "exit_reader", "notifications",
                            "candles", "intraday_scalping", "caucion_cash_sweep", "performance")
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 IOL_CREDENTIALS_FILE = "iol-rest.env"
@@ -1390,6 +1390,103 @@ def observe_shadow_process():
     return {}
 
 
+def observe_paper_selector(database, controller):
+    """Bounded operational receipt from the distinct current PAPER child."""
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from rc6_paper_selection_contract import ledger_source_identity, root
+    from rc6_paper_selection_reader import read_paper_operational_selection
+    now = datetime.now(timezone.utc)
+    phase = byma_paper_spot_phase(now)
+    unavailable = {"state": "NO_VERIFICADO", "phase": phase}
+    source, tree = os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")
+    try:
+        child = controller["children"]["paper_operational_selector"]
+        started = datetime.fromisoformat(child["started_at"])
+        pid = child["pid"]
+        if (not SHA.fullmatch(source) or not SHA.fullmatch(tree)
+                or controller.get("source_sha") != source or controller.get("candidate_tree_sha") != tree
+                or child.get("state") != "RUNNING" or child.get("alive") is not True
+                or type(pid) is not int or pid <= 0 or started.tzinfo is None or started > now):
+            return unavailable
+        def current_process():
+            proc = Path("/proc")/str(pid)
+            with (proc/"cmdline").open("rb") as stream:
+                command = stream.read(1024).rstrip(b"\0").split(b"\0")
+            fields = (proc/"stat").read_text(encoding="ascii").rsplit(") ",1)[1].split()
+            if (len(command)!=3 or Path(os.fsdecode(command[1])).name!="bv_paper_runtime.py"
+                    or command[2]!=b"--paper-operational-selector" or fields[0] not in {"R","S","D","I"}):
+                return None
+            return int(fields[19])
+        identity = current_process()
+        if identity is None:
+            return unavailable
+        base = {"phase": phase, "source_sha": source, "source_tree": tree,
+                "observed_at": now.isoformat(), "worker_started_at": child["started_at"],
+                "current_worker_bound": True}
+        if phase != "OPEN":
+            if current_process()!=identity:
+                return unavailable
+            return {**base, "state": "PAPER_SELECTION_NOT_DUE",
+                    "source_observation_required": False, "at": None, "age_s": None}
+        source_id = ledger_source_identity(database)
+        cut = read_paper_operational_selection(root(database), as_of=now,
+                                               expected_source_identity=source_id)
+        if cut.get("state") != "PAPER_OPERATIONAL_SELECTION":
+            return unavailable
+        report = cut["report"]
+        recorded = datetime.fromisoformat(report["as_of"])
+        age = (now-recorded).total_seconds()
+        if not started <= recorded <= now or age > 120 or current_process()!=identity:
+            return unavailable
+        return {**base, "state": "PAPER_OPERATIONAL_SELECTION",
+                "at": recorded.isoformat(), "age_s": round(age,3),
+                "source_observation_required": True, "after_worker_start": True,
+                "dataset_identity_verified": True, "real_orders_sent": 0,
+                "selection_authority": "OBSERVATION_PRIORITY_ONLY", "entry_authority": False}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, sqlite3.Error):
+        return unavailable
+
+
+def classify_paper_selector(receipt, *, controller, session_state, source_sha, source_tree, now, started):
+    """Gate current child plus receipt in OPEN; explicit non-observation elsewhere."""
+    pending = {"status": "PENDING", "reason": "PAPER_SELECTOR_RECEIPT_UNVERIFIED"}
+    phase = {"MARKET_OPEN": "OPEN", "PREOPEN": "PREOPEN", "MARKET_CLOSED": "CLOSED"}.get(session_state)
+    try:
+        child = controller["children"]["paper_operational_selector"]
+        child_started = datetime.fromisoformat(child["started_at"])
+        observed = datetime.fromisoformat(receipt["observed_at"])
+        if (phase is None or receipt.get("phase") != phase
+                or receipt.get("source_sha") != source_sha or receipt.get("source_tree") != source_tree
+                or receipt.get("current_worker_bound") is not True or child.get("alive") is not True
+                or child.get("state") != "RUNNING" or receipt.get("worker_started_at") != child["started_at"]
+                or any(t.tzinfo is None for t in (child_started, observed))
+                or not started <= child_started <= observed <= now or (now-observed).total_seconds()>120):
+            return pending
+        if phase != "OPEN":
+            if (receipt.get("state") == "PAPER_SELECTION_NOT_DUE"
+                    and receipt.get("source_observation_required") is False
+                    and "at" in receipt and receipt["at"] is None
+                    and "age_s" in receipt and receipt["age_s"] is None):
+                return {"status": "READY", "receipt": receipt}
+            return pending
+        cut = datetime.fromisoformat(receipt["at"])
+        age = receipt.get("age_s")
+        if (receipt.get("state") != "PAPER_OPERATIONAL_SELECTION"
+                or receipt.get("source_observation_required") is not True
+                or receipt.get("after_worker_start") is not True
+                or receipt.get("dataset_identity_verified") is not True
+                or receipt.get("selection_authority") != "OBSERVATION_PRIORITY_ONLY"
+                or receipt.get("entry_authority") is not False
+                or type(receipt.get("real_orders_sent")) is not int or receipt["real_orders_sent"] != 0
+                or cut.tzinfo is None or not child_started <= cut <= observed
+                or (now-cut).total_seconds()>120 or type(age) not in (int,float)
+                or not 0 <= age <= 120 or abs(age-(observed-cut).total_seconds())>.001):
+            return pending
+        return {"status": "READY", "receipt": receipt}
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return pending
+
+
 def validate_resource_evidence(resources):
     require(isinstance(resources, dict) and set(resources) == set(CPU_SHARES), "RUNTIME_RESOURCE_EVIDENCE")
     for row in resources.values():
@@ -1457,7 +1554,7 @@ def read_performance_capture(path):
 
 RUNTIME_PROBE = '''import json,os,sqlite3
 from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
-from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture
+from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture,observe_paper_selector
 provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
 controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
 guard=ReadOnlyTransportGuard()
@@ -1481,6 +1578,7 @@ if provider=='IOL_REST':
     else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
     result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
+    result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])
     sale=deployed_exit_signing_model()
     result['expected_fixed_income_sale']=({'release_sha256':sale['release'],
         'policy_sha256':sale['policy'],'variants':len(sale['rows']) if 'rows' in sale else None,
@@ -1575,12 +1673,67 @@ class Host:
         return paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
                                   predecessor=predecessor, **options)
 
+    def deferred_preflight(self, current):
+        """No normal replacement strands causal SHADOW evidence.
+
+        A previously stopped fix-forward owner may preserve its exact product
+        for isolated offline recovery; this never authorizes runtime rollback.
+        """
+        from scripts.rc6_deferred_deploy_continuity import observe
+        role = "shadow" if "shadow" in current["roles"] else "observer"
+        item = self.check_role(current, role)
+        env = parse_env("\n".join(item.get("Config", {}).get("Env", [])))
+        enabled = {"true":True,"false":False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING","false").lower())
+        proof = observe(self.root / DB_RELATIVE, enabled=enabled, source_sha=current["source_sha"],
+                        source_tree=current["source_tree"])
+        self.receipt["deferred_deploy_continuity"] = proof
+        if proof["state"] in {"LEGACY_LANE_ABSENT","NO_ACTIVE_EPOCH"}:
+            return
+        require(current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True and
+                all(self.check_role(current,r)["State"].get("Running") is False and
+                    self.check_role(current,r)["State"].get("Restarting") is not True for r in current["roles"]),
+                "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
+        # Existing stopped fix-forward lane only. Preserve the exact old
+        # image and private manifest, never execute it with trading mounts.
+        manifest_path=self.identity.state / "releases" / current["source_sha"] / "release.json"
+        raw = read_regular(manifest_path, 2*1024**2)
+        manifest_stat=manifest_path.stat()
+        release = decode(raw)
+        require(manifest_stat.st_uid==self.identity.uid and not manifest_stat.st_mode&0o077 and
+                hashlib.sha256(raw).hexdigest()==current.get("release_manifest_sha256") and
+                release.get("schema")=="porota.release.v1" and
+                release.get("operating_mode")=="PRODUCTION_PAPER" and release.get("execution_mode")=="SIMULATION" and
+                release.get("real_order_capability")=="BLOCKED" and type(release.get("real_orders_sent_required")) is int and
+                release["real_orders_sent_required"]==0 and
+                all(release.get(k)==current[k] for k in ("source_sha","source_tree","image_id")),
+                "DEFERRED_RECOVERY_MANIFEST_UNVERIFIED")
+        images=self.docker.json("image","inspect",current["image_id"])
+        require(len(images)==1 and images[0].get("Id")==current["image_id"],"DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
+        image_env=parse_env("\n".join(images[0].get("Config",{}).get("Env",[])))
+        require(image_env.get("POROTA_BUILD_SHA")==current["source_sha"] and
+                image_env.get("POROTA_CANDIDATE_TREE_SHA")==current["source_tree"],"DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
+        carried=list(current.get("deferred_recovery_custody",[]))
+        custody={k:current[k] for k in ("source_sha","source_tree","image_id","release_manifest_sha256")}
+        custody["scope"]="EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"
+        if custody not in carried:carried.append(custody)
+        require(len(carried)<=64,"DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        self.receipt["deferred_recovery_custody"]=carried
+        proof["recovery_state"]="OFFLINE_RECOVERY_REQUIRED"
+        proof["predecessor_image_custody_verified"]=True
+
     def resume_cleanup(self, current, current_path):
         pending = current.get("cleanup_pending")
         if not pending:
             return
         self.cleanup_runtime(pending)
-        if pending["image_id"] != current["image_id"] and image_present(self.docker, pending["image_id"]):
+        preserve = pending.get("preserve_image_for_deferred_recovery",False)
+        require(type(preserve) is bool,"DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        if preserve:
+            require(any(c.get("image_id")==pending["image_id"] and c.get("source_sha")==pending["source_sha"] and
+                        c.get("source_tree")==pending["source_tree"] for c in current.get("deferred_recovery_custody",[])) and
+                    image_present(self.docker,pending["image_id"]),"DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+            current.setdefault("deferred_deploy_continuity",{})["predecessor_image_retained"]=True
+        elif pending["image_id"] != current["image_id"] and image_present(self.docker, pending["image_id"]):
             remove_unreferenced_image(self.docker, pending["image_id"])
         current.pop("cleanup_pending")
         current["cleanup"] = {"state": "COMPLETE", "recovered_previous_cleanup": True}
@@ -1806,6 +1959,14 @@ class Host:
                         sleep(5)
                         continue
                     validate_iol_rate_receipt(document, owner)
+                    selector = classify_paper_selector(row.get("paper_operational_selection"), controller=row["controller"],
+                        session_state=row.get("session_state"), source_sha=document["source_sha"],
+                        source_tree=document["source_tree"], now=now, started=started)
+                    self.receipt["paper_operational_selection"] = selector
+                    if selector["status"] != "READY":
+                        sleep(5)
+                        continue
+                    evidence["paper_operational_selection"] = selector["receipt"]
                     capture = row.get("performance_capture") or {}
                     try:
                         capture_at = datetime.fromisoformat(capture.get("observed_at", ""))
@@ -1881,6 +2042,8 @@ class Host:
                 self.receipt["migration_pending"] = True
             if current:
                 self.resume_cleanup(current, current_path)
+                if current.get("deferred_recovery_custody"):
+                    self.receipt["deferred_recovery_custody"]=list(current["deferred_recovery_custody"])
             directory = private_attempts_dir(self.identity) / attempt
             require(not directory.exists(), "ATTEMPT_EXISTS_READ_ONLY_RCA_REQUIRED")
             private_dir(directory)
@@ -1914,6 +2077,8 @@ class Host:
                            and current.get("source_tree") != source_tree and current.get("attempt") != attempt else None)
             try:
                 if transition is None:
+                    self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
+                    self.deferred_preflight(current)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
                     with self.exit_handoff(current, before, same_iol=same_iol, read_only=True,
                                            predecessor=predecessor):
@@ -1950,6 +2115,8 @@ class Host:
                 carried_by_state = {}
                 transfer_receipt = {}
                 if transition is None:
+                    self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
+                    self.deferred_preflight(current)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     handoff = self.exit_handoff(current, before, same_iol=same_iol,
                                                 carried_by_state=carried_by_state, predecessor=predecessor,
@@ -1962,6 +2129,13 @@ class Host:
                             "paper_book_flat": carried_funds == 0,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
+                    # Never hold the EXIT reservation while scanning deferred
+                    # files. Recheck only the source clock at the final boundary.
+                    deferred=self.receipt.get("deferred_deploy_continuity",{})
+                    if deferred.get("enabled") is True and deferred.get("recovery_state")!="OFFLINE_RECOVERY_REQUIRED":
+                        from co_market_sessions_hf6 import byma_paper_spot_phase
+                        require(byma_paper_spot_phase(datetime.now(timezone.utc)) not in {"PREOPEN","OPEN"},
+                                "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
                     self.receipt["phase"] = "QUIESCE"
                     transitioned = True  # A partially failed transition is still a mutation attempt.
                     write_json(journal, self.receipt)
@@ -2003,6 +2177,9 @@ class Host:
                 if current:
                     self.receipt["cleanup_pending"] = {key: current[key] for key in
                         ("source_sha", "source_tree", "image_id", "attempt", "roles")}
+                    if any(c.get("image_id")==current["image_id"] and c.get("source_sha")==current["source_sha"] and
+                           c.get("source_tree")==current["source_tree"] for c in self.receipt.get("deferred_recovery_custody",[])):
+                        self.receipt["cleanup_pending"]["preserve_image_for_deferred_recovery"]=True
                     for field in ("market_provider", "shadow_isolated"):
                         if field in current:
                             self.receipt["cleanup_pending"][field] = current[field]
@@ -2116,4 +2293,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Actions invokes this file directly. Replay/jobs import this module by
+    # its package name, and their Hold must be the same class recognized by
+    # failure_evidence. Running main in __main__ (even via python -m) silently
+    # misclassifies otherwise typed failures across that import boundary.
+    from scripts.porota_rootless_host import main as canonical_main
+    raise SystemExit(canonical_main())

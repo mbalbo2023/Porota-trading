@@ -800,8 +800,21 @@ def test_quarantine_flag_cannot_turn_unverified_cutoff_into_complete(tmp_path, m
 def test_external_manifest_refuses_shadowed_rowid_before_payload_read(tmp_path, monkeypatch):
     manifest = _external_attempt(tmp_path, monkeypatch)
     with sqlite3.connect(manifest) as db:
-        db.execute("ALTER TABLE exact_attempts_v1 ADD COLUMN rowid TEXT")
-        db.execute("UPDATE exact_attempts_v1 SET rowid='1'")
+        # SQLite versions differ on ALTER TABLE ADD COLUMN rowid. Build the
+        # adversarial table with the exact original constraints and indexes,
+        # plus the explicit alias, so the reader's guard is actually exercised.
+        schema, = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='exact_attempts_v1'").fetchone()
+        indexes = [sql for sql, in db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='exact_attempts_v1' AND sql IS NOT NULL")]
+        assert "PRIMARY KEY(" in schema
+        db.execute("ALTER TABLE exact_attempts_v1 RENAME TO original_attempts")
+        db.execute(schema.replace("PRIMARY KEY(", "rowid TEXT, PRIMARY KEY(", 1))
+        db.execute("INSERT INTO exact_attempts_v1 SELECT *, '1' FROM original_attempts")
+        db.execute("DROP TABLE original_attempts")
+        for sql in indexes:
+            db.execute(sql)
+        assert "rowid" in {row[1] for row in db.execute("PRAGMA table_info(exact_attempts_v1)")}
+        assert db.execute("SELECT rowid FROM exact_attempts_v1").fetchall() == [("1",)]
     assert repair._archive_payloads({_target()}) == {}
 
 

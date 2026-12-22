@@ -679,7 +679,11 @@ class RootlessContracts(unittest.TestCase):
                "iol_gateway": {"owner_pid": children["iol_gateway"]["pid"], "reads_per_minute": 120,
                                "registered": {role: children[role]["pid"] for role in ("scanner", "exit_reader")}},
                "performance_capture": {"source_sha": SHA, "source_tree": TREE, "observed_at": now.isoformat(),
-                                       "status": "CAPTURED", "report_bytes": 1024}}
+                                       "status": "CAPTURED", "report_bytes": 1024},
+               "paper_operational_selection": {"source_sha": SHA, "source_tree": TREE,
+                       "observed_at": now.isoformat(), "worker_started_at": children["paper_operational_selector"]["started_at"],
+                       "current_worker_bound": True, "phase": "CLOSED", "state": "PAPER_SELECTION_NOT_DUE",
+                       "source_observation_required": False, "at": None, "age_s": None}}
         resources = {role: {"cpu_max": "max 100000", "memory_max": "max", "cpu_weight": weight}
                      for role, weight in (("observer", 40), ("dashboard", 20), ("shadow", 10))}
         resources["shadow"]["worker"] = {"pid": 8, "pid_alive": True, "state": "RUNNING"}

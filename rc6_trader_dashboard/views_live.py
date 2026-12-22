@@ -1,6 +1,6 @@
 """The live wheel: observation, factual decisions, exits and coverage."""
 from .components import metric, funnel, timeline, notice, fields, definition_list, e
-from .datasets import shadow_rows
+from .datasets import selection_rows
 from .capacity import capacity_panel
 from .views_home import preview
 from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSITIONS, POSITION_DETAIL,
@@ -10,26 +10,27 @@ from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSIT
 
 def render(p, destination, tab):
     if tab == "resumen":
-        events = shadow_rows(p, "events")
+        events = selection_rows(p, "events")
         counts = p.counts()
         scope = selection_scope(p)
         signal_denominator = counts.get("SIGNAL_EVALUATED")
-        signal_scope = ((scope + (f" · {signal_denominator} señales nativas evaluadas" if type(signal_denominator) is int
+        signal_scope = ((scope + (f" · {signal_denominator} variantes con señal observada" if type(signal_denominator) is int
                                   else " · faltan los conteos del evaluador de señales")) if scope else
-                        "Cohorte de señales candidatas de CURRENT")
+                        "Cohorte PAPER de señales observadas no acreditada")
         cards = "".join(metric(label, counts.get(key), source, kind="count", reason=reason)
                         for key, label, source, reason in (
             ("open_positions", "Operaciones abiertas", "paper_positions · OPEN", None),
             ("closed_today", "Cerradas hoy", "Cierres factuales en ART", None),
-            ("HOT", "HOT prospectivos", scope or "Cohorte UNIVERSE_SHADOW de CURRENT", "No hay un corte vigente con la cohorte de Universo."),
-            ("EXIT_PRIORITY", "Prioridad de salida por posición", scope or "Selección SHADOW de la rueda", "El formato del corte no publicó este conteo."),
-            ("SIGNAL", "Señales candidatas", signal_scope, "Falta una evaluación de señal nativa vinculada al corte.")))
+            ("HOT", "HOT prospectivos", scope or "Cohorte operativa PAPER sin corte vigente", "No hay un corte vigente con la cohorte de Universo."),
+            ("EXIT_PRIORITY", "Prioridad de salida por posición", scope or "Selección operativa PAPER de la rueda", "El formato del corte no publicó este conteo."),
+            ("SIGNAL", "Señales observadas (sin admisión)", signal_scope, "Falta una evaluación observacional vinculada al corte.")))
         summary = p.performance(today=True)
         cards += "".join(metric("PnL de cierres PAPER hoy · " + r["currency"], r.get("net_pnl"), r["strategy"], kind="money", currency=r["currency"], result=True) for r in summary.rows)
         workers = p.workers()
         # DailyRisk is a risk state, not a heartbeat-bearing worker.
-        watched = [r for r in workers.rows if r.get("source") != "paper_daily_risk"]
-        verified = sum(r.get("freshness") == "FRESH" and r.get("state") in {"RUNNING", "OK", "LIVE_SELECTION"} for r in watched)
+        watched = [r for r in workers.rows if r.get("source") != "paper_daily_risk"
+                   and r.get("worker") != "Selector operativo PAPER"]
+        verified = sum(r.get("freshness") == "FRESH" and r.get("state") in {"RUNNING", "OK"} for r in watched)
         fresh = [r for r in watched if r.get("freshness") == "FRESH"]
         waiting = sum(str(r.get("state", "")).startswith("WAIT") for r in fresh)
         cards += metric("Workers con latido vigente", len(fresh),
@@ -37,7 +38,7 @@ def render(p, destination, tab):
         cards += metric("Workers críticos en RUNNING u OK", verified,
                         f"De {len(watched)} con heartbeat exigido · incluye sólo heartbeats vigentes", kind="count")
         content = "<div class='metric-grid'>" + cards + "</div>" + committed_funnel(p)
-        content += "<div class='split-panels'>" + preview(shadow_rows(p, "opportunities"), "Oportunidades", "/en-vivo/oportunidades") + timeline(events.rows, verified_empty=events.state == "AVAILABLE") + "</div>"
+        content += "<div class='split-panels'>" + preview(selection_rows(p, "opportunities"), "Oportunidades", "/en-vivo/oportunidades") + timeline(events.rows, verified_empty=events.state == "AVAILABLE") + "</div>"
         content += "<div class='split-panels'>" + preview(
             p.positions(limit=5, detailed=False), "Operaciones abiertas", "/en-vivo/posiciones",
             clocks=fields("opened_at|Apertura|datetime")) + preview(
@@ -45,12 +46,12 @@ def render(p, destination, tab):
             clocks=fields("opened_at|Apertura|datetime;closed_at|Cierre|datetime")) + "</div>"
         content += preview(p.decisions(), "Decisiones en vivo", "/en-vivo/decisiones",
                            clocks=fields("decided_at|Decisión|datetime"))
-        content += preview(shadow_rows(p, "capacity"), "Capacidad & Coverage · selección SHADOW", "/en-vivo/capacidad", key="engine")
+        content += preview(selection_rows(p, "capacity"), "Capacidad & Coverage · selección PAPER", "/en-vivo/capacidad", key="engine")
         content += "<a class='text-link' href='/trading/scalping'>Abrir Scalping en Trading</a>"
         return content
     if tab == "oportunidades":
-        events = shadow_rows(p, "events")
-        page = shadow_rows(p, "opportunities")
+        events = selection_rows(p, "events")
+        page = selection_rows(p, "opportunities")
         note = "HOT prioriza observación. Una posición abierta conserva prioridad para supervisar su salida."
         if page.reason.startswith("Detalle retenido"):
             note += " " + page.reason
@@ -83,9 +84,9 @@ def render(p, destination, tab):
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
         return coverage + capacity_panel(p) + render_table(
-            p, destination, tab, shadow_rows(p, "capacity"), "Capacidad & Coverage · selección SHADOW", capacity_columns(p), CAPACITY_DETAIL,
+            p, destination, tab, selection_rows(p, "capacity"), "Capacidad & Coverage · selección PAPER", capacity_columns(p), CAPACITY_DETAIL,
             identity=False, evidence=False,
-            note="Mediciones OPEN por motor de selección SHADOW. El cupo recomendado no equivale a las variantes efectivamente seleccionadas ni al saldo global de posiciones PAPER. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
+            note="Mediciones OPEN por motor de selección PAPER. El cupo de observación no equivale a las variantes efectivamente seleccionadas ni al saldo global de posiciones PAPER. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, worker_detail,
                             identity=False, evidence=False)

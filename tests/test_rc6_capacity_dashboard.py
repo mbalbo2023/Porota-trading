@@ -13,7 +13,7 @@ from rc6_trader_dashboard.capacity import capacity_by_family
 from rc6_trader_dashboard.navigation import BY_KEY
 from rc6_trader_dashboard.paper_evidence import decision_terms
 from rc6_trader_dashboard.projection import Projection, Store
-from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish, workspace
+from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish, publish_paper, workspace
 
 
 def _cycle(database, **overrides):
@@ -61,11 +61,15 @@ def test_all_family_disclosures_separate_native_measurements_from_shadow(workspa
     _dedicated(database)
     publish(root, make_live(iol_capacity()))
     with Store(database, now=OPEN) as store:
+        unqualified = BeautifulSoup(view.render(Projection(store), BY_KEY[route], tab), "html.parser")
+    assert "PAPER_SELECTION_NOT_PUBLISHED" in unqualified.select_one("#main-table-panel").text
+    publish_paper(database, make_live(iol_capacity()))
+    with Store(database, now=OPEN) as store:
         page = BeautifulSoup(view.render(Projection(store), BY_KEY[route], tab), "html.parser")
     panel = page.select_one("#paper-capacity")
     assert {row["id"] for row in panel.select("details")} == {"capacity-" + f for f in FAMILIES}
     assert len(page.select("table")) == 1 and page.select_one("#main-table")
-    assert "selección SHADOW" in page.select_one("#main-table-panel").text
+    assert "selección PAPER" in page.select_one("#main-table-panel").text
     assert page.select("#main-table tr[data-row] button[data-detail-dialog]")
     assert "Admisión PAPER de rueda" in panel.text
     assert "Tres límites distintos" in panel.text

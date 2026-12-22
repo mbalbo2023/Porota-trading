@@ -1,0 +1,193 @@
+from datetime import timedelta
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from rc6_dynamic_universe.common import digest
+from rc6_paper_selection_contract import root, ledger_source_identity, FILE
+from rc6_paper_selection_reader import read_paper_operational_selection
+from rc6_paper_selector_schedule import Ledger, planned_attempt_status, planned_session_seal, report_binding, _path
+from rc6_shadow_runtime.worker import ShadowRuntime
+from tests.test_rc6_shadow_runtime_wiring import make_store, OPEN, PRE
+
+SESSION=OPEN.date().isoformat()
+CLOSE=OPEN+timedelta(hours=6,minutes=30)
+
+@pytest.fixture
+def paper(tmp_path,monkeypatch):
+    monkeypatch.setenv('POROTA_RC6_MARKET_PROVIDER','IOL_REST')
+    monkeypatch.setenv('POROTA_BUILD_SHA','a'*40)
+    monkeypatch.setenv('POROTA_CANDIDATE_TREE_SHA','b'*40)
+    store,_=make_store(tmp_path,count=1)
+    namespace=root(store.path); source=ledger_source_identity(store.path)
+    worker=ShadowRuntime(store.path,evidence_root=namespace,source_roots=[],paper_selection_owner=True)
+    worker.tick(PRE,live_selection=True)
+    return store,namespace,source,worker
+
+
+def actual(paper,offset):
+    store,namespace,source,worker=paper
+    at=OPEN+timedelta(seconds=offset)
+    with Ledger(namespace,SESSION,source) as ledger:
+        assert ledger.reconcile_latest(namespace)
+        attempt=ledger.begin(at)
+        assert planned_attempt_status(namespace,SESSION,attempt['sequence'])==attempt
+        report=worker.tick(at,live_selection=True,planned_attempt=attempt)
+        pending=read_paper_operational_selection(namespace,as_of=at,expected_source_identity=source,include_schedule=True)
+        assert pending['state']=='PAPER_OPERATIONAL_SELECTION'
+        assert pending['schedule']['state']=='STARTED'
+        assert 'schedule' not in read_paper_operational_selection(namespace,as_of=at)
+        ending=ledger.commit(attempt,report)
+        assert ending['selector_digest']==digest(report)
+    return at,report,ending
+
+
+def test_exact_due_sequence_restart_overwrite_and_terminal_seal(paper):
+    store,namespace,source,_=paper
+    db=Path(store.path).read_bytes()
+    at1,report1,one=actual(paper,1)
+    at2,report2,two=actual(paper,31)
+    assert two['sequence']==one['sequence']+1==2
+    assert one['epoch']==two['epoch']
+    assert two['prev_terminal_sha']==one['terminal_sha']
+    assert planned_attempt_status(namespace,SESSION,1)==one
+    result=read_paper_operational_selection(namespace,as_of=at2,include_schedule=True,expected_source_identity=source)
+    assert result['schedule']==two and result['report']==report2
+    assert result['report']!=report1
+    assert planned_session_seal(namespace,SESSION)['state']=='NO_VERIFICADO'
+    with Ledger(namespace,SESSION,source) as ledger:
+        with pytest.raises(ValueError,match='CLOSE_NOT_DUE'):ledger.seal(at2,continuity_verified=True)
+        ledger.seal(CLOSE,continuity_verified=ledger.reconcile_latest(namespace))
+        with pytest.raises(ValueError,match='ALREADY_SEALED'):ledger.begin(at2+timedelta(seconds=30))
+    seal=planned_session_seal(namespace,SESSION,expected_source_identity=source)
+    assert seal['state']=='SEALED' and seal['complete'] is True and seal['final_sequence']==2
+    assert seal['final_terminal_sha']==two['terminal_sha']
+    assert Path(store.path).read_bytes()==db
+    assert not (namespace.parent/'dynamic-shadow').exists()
+
+
+def test_started_crash_is_retained_and_never_reconstructed(paper):
+    _,namespace,source,_=paper
+    with Ledger(namespace,SESSION,source) as ledger:
+        first=ledger.begin(OPEN)
+    assert first['state']=='STARTED'
+    with Ledger(namespace,SESSION,source) as ledger:
+        second=ledger.begin(OPEN+timedelta(seconds=30))
+        assert second['sequence']==2
+        previous=planned_attempt_status(namespace,SESSION,1)
+        assert previous['state']=='FAILED' and previous['reason']=='PAPER_PLANNED_PREVIOUS_UNRESOLVED'
+        ledger.fail(second)
+        ledger.seal(CLOSE,continuity_verified=True)
+    seal=planned_session_seal(namespace,SESSION)
+    assert seal['state']=='SEALED' and seal['complete'] is False and seal['final_sequence']==2
+
+
+def test_tamper_and_release_identity_are_fail_closed_learning_only(paper,monkeypatch):
+    _,namespace,source,_=paper
+    at,report,one=actual(paper,1)
+    assert planned_attempt_status(namespace,SESSION,1,expected_source_identity='c'*64)['state']=='NO_VERIFICADO'
+    with Ledger(namespace,SESSION,source) as ledger:
+        ledger.seal(CLOSE,continuity_verified=True)
+    with sqlite3.connect(_path(namespace,SESSION)) as db:
+        db.execute("UPDATE attempts SET terminal_sha='broken' WHERE seq=1")
+    assert planned_session_seal(namespace,SESSION)['state']=='NO_VERIFICADO'
+    result=read_paper_operational_selection(namespace,as_of=at,include_schedule=True)
+    assert result['state']=='PAPER_OPERATIONAL_SELECTION' and result['schedule']['state']=='NO_VERIFICADO'
+    monkeypatch.setenv('POROTA_BUILD_SHA','d'*40)
+    assert planned_attempt_status(namespace,SESSION,1)['state']=='NO_VERIFICADO'
+
+
+def test_unlogged_current_receipt_is_not_silently_reconciled(paper):
+    _,namespace,source,worker=paper
+    actual(paper,1)
+    worker.tick(OPEN+timedelta(seconds=31),live_selection=True,planned_attempt={'state':'NO_VERIFICADO'})
+    with Ledger(namespace,SESSION,source) as ledger:
+        assert not ledger.reconcile_latest(namespace)
+        ledger.seal(CLOSE,continuity_verified=False)
+    seal=planned_session_seal(namespace,SESSION)
+    assert seal['state']=='SEALED' and seal['complete'] is False
+
+
+def test_commit_wrong_report_does_not_become_terminal(paper):
+    _,namespace,source,worker=paper
+    at=OPEN+timedelta(seconds=1)
+    with Ledger(namespace,SESSION,source) as ledger:
+        attempt=ledger.begin(at)
+        report=worker.tick(at,live_selection=True,planned_attempt=attempt)
+        report['planned_attempt']={**report['planned_attempt'],'sequence':2}
+        with pytest.raises(ValueError,match='REPORT_MISMATCH'):ledger.commit(attempt,report)
+        assert planned_attempt_status(namespace,SESSION,1)['state']=='STARTED'
+
+
+def test_non_owner_cannot_take_writer_lock(paper):
+    _,namespace,source,_=paper
+    with Ledger(namespace,SESSION,source):
+        with pytest.raises(BlockingIOError):
+            with Ledger(namespace,SESSION,source):pass
+
+
+def test_production_loop_publishes_and_seals_before_closed_overwrite(paper,monkeypatch):
+    import rc6_paper_operational_selector as producer
+    store,namespace,source,_=paper
+    monkeypatch.setattr(producer.os,'nice',lambda value:None)
+    cuts=[OPEN+timedelta(seconds=1),OPEN+timedelta(seconds=31),CLOSE+timedelta(seconds=1)]
+    class Stop:
+        i=0
+        def is_set(self):return self.i>=len(cuts)
+        def wait(self,_):self.i+=1
+    stop=Stop()
+    producer.run_worker(store.path,stop,clock_fn=lambda:cuts[stop.i])
+    terminal=planned_attempt_status(namespace,SESSION,2,expected_source_identity=source)
+    seal=planned_session_seal(namespace,SESSION,expected_source_identity=source)
+    assert terminal['state']=='COMMITTED' and seal['complete'] is True
+    assert seal['final_sequence']==2 and seal['final_terminal_sha']==terminal['terminal_sha']
+    assert not (namespace.parent/'dynamic-shadow').exists()
+
+
+def test_schedule_unavailable_does_not_revoke_paper_observation(paper,monkeypatch):
+    import rc6_paper_operational_selector as producer
+    store,namespace,source,_=paper
+    at=OPEN+timedelta(seconds=1)
+    monkeypatch.setattr(producer.os,'nice',lambda value:None)
+    monkeypatch.setattr(producer,'ledger_source_identity',lambda db:(_ for _ in ()).throw(OSError('fixture lease unavailable')))
+    class Stop:
+        done=False
+        def is_set(self):return self.done
+        def wait(self,_):self.done=True
+    producer.run_worker(store.path,Stop(),clock_fn=lambda:at)
+    read=read_paper_operational_selection(namespace,as_of=at,expected_source_identity=source,include_schedule=True)
+    assert read['state']=='PAPER_OPERATIONAL_SELECTION'
+    assert read['report']['real_orders_sent']==0 and read['report']['entry_authority'] is False
+    assert read['schedule']['state']=='NO_VERIFICADO'
+
+
+def test_planned_storage_bounded_inventory_and_private_files(paper):
+    from rc6_paper_selector_schedule import planned_storage_status
+    _,namespace,source,_=paper
+    assert planned_storage_status(namespace)['state']=='NOT_CREATED'
+    actual(paper,1)
+    inventory=planned_storage_status(namespace)
+    assert inventory['state']=='WITHIN_RESERVE' and inventory['epoch_count']==1
+    assert inventory['file_count']==2 and inventory['bytes_total']==_path(namespace,SESSION).stat().st_size
+    assert inventory['archive_policy']=='NO_UNVERIFIED_DISPOSAL'
+    with _path(namespace,SESSION).open('rb') as _:
+        _path(namespace,SESSION).chmod(0o644)
+    assert planned_attempt_status(namespace,SESSION,1)['state']=='NO_VERIFICADO'
+    assert planned_storage_status(namespace)['state']=='NO_VERIFICADO'
+
+
+def test_foreign_schema_and_alias_rejected_without_change(paper):
+    _,namespace,source,_=paper
+    actual(paper,1)
+    path=_path(namespace,SESSION)
+    with sqlite3.connect(path) as db:db.execute('ALTER TABLE attempts ADD COLUMN extra TEXT')
+    saved=path.read_bytes()
+    assert planned_attempt_status(namespace,SESSION,1)['state']=='NO_VERIFICADO'
+    with pytest.raises(ValueError,match='SCHEMA_INVALID'):
+        with Ledger(namespace,SESSION,source):pass
+    assert path.read_bytes()==saved
+    alias=path.with_name('unexpected')
+    alias.symlink_to(path)
+    from rc6_paper_selector_schedule import planned_storage_status
+    assert planned_storage_status(namespace)['state']=='NO_VERIFICADO'

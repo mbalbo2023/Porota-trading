@@ -146,7 +146,7 @@ class TestPITReadinessCadence(unittest.TestCase):
 
 class TestEquityDispatchDrawer(unittest.TestCase):
     def drawer(self, dispatch, *, age=0, blocked=False):
-        from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish
+        from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish_paper
         from rc6_trader_dashboard.datasets import shadow_rows
         from rc6_trader_dashboard.navigation import BY_KEY
         from rc6_trader_dashboard.projection import Projection, Store
@@ -164,7 +164,7 @@ class TestEquityDispatchDrawer(unittest.TestCase):
                                     reason_codes=["IOL_CAPACITY_CYCLE_UNVERIFIED"], observation={})
                 capacity["observation"].update(observed_at=(OPEN - timedelta(seconds=age)).isoformat(),
                                                equity_dispatch=dispatch)
-                publish(root, make_live(capacity))
+                publish_paper(database, make_live(capacity))
                 with Store(database, now=OPEN) as store:
                     projection = Projection(store)
                     rows = {row["engine"]: row for row in shadow_rows(projection, "capacity").rows}
@@ -178,11 +178,11 @@ class TestEquityDispatchDrawer(unittest.TestCase):
                 promoted_fresh=0, excluded_by_reason={"IOL_PAPER_RESERVED_TURN": 1},
                 reason_codes=["IOL_PAPER_NO_VERIFIED_DYNAMIC_SLOT"]), blocked=True)
         self.assertIsNone(row["safe_capacity"])
-        self.assertIn("Cupo SHADOW medido para ese lote</dt><dd>1</dd>", html)
+        self.assertIn("Cupo PAPER medido para ese lote</dt><dd>1</dd>", html)
         self.assertIn("Turnos financiados del lote compartido</dt><dd>22</dd>", html)
         self.assertIn("Turnos reservados, incluidas las posiciones</dt><dd>4</dd>", html)
         self.assertIn("Posiciones que descuentan cupo de Equity</dt><dd>1</dd>", html)
-        self.assertIn("Límite de prioridades SHADOW en ese lote</dt><dd>0</dd>", html)
+        self.assertIn("Límite de prioridades PAPER en ese lote</dt><dd>0</dd>", html)
         self.assertIn("Saldo de turnos de prioridad sin asignar</dt><dd>0</dd>", html)
 
     def test_promoted_turn_is_distinct_from_a_spare_slot_and_a_started_read(self):
@@ -191,7 +191,7 @@ class TestEquityDispatchDrawer(unittest.TestCase):
                 priority_room=2, eligible_candidates=1, promoted_slots=1, promoted_started=0,
                 promoted_fresh=0, funded_hot_turns=1))
         self.assertEqual(row["safe_capacity"], 3)
-        self.assertIn("Prioridades SHADOW aplicadas por Equity</dt><dd>1</dd>", html)
+        self.assertIn("Prioridades PAPER aplicadas por Equity</dt><dd>1</dd>", html)
         self.assertIn("Prioridades HOT con turno de señal financiado</dt><dd>1</dd>", html)
         self.assertIn("Prioridades asignadas sin iniciar en ese lote</dt><dd>1</dd>", html)
         self.assertIn("Saldo de turnos de prioridad sin asignar</dt><dd>1</dd>", html)
@@ -202,13 +202,13 @@ class TestEquityDispatchDrawer(unittest.TestCase):
                         priority_room=1, promoted_slots=2, promoted_started=3)):
             row, html = self.drawer(native)
             self.assertEqual(row["safe_capacity"], 3)
-            for label in ("Cupo SHADOW medido para ese lote", "Saldo de turnos de prioridad sin asignar",
+            for label in ("Cupo PAPER medido para ese lote", "Saldo de turnos de prioridad sin asignar",
                           "Prioridades asignadas sin iniciar en ese lote"):
                 self.assertIn("data-status='NO_VERIFICADO'", html.split(label + "</dt><dd>")[1].split("</dd>")[0])
         for native, age in ((None, 0), (dict(status="APPLIED", measured_limit=23), 121)):
             row, html = self.drawer(native, age=age)
             self.assertEqual(row["equity_dispatch"]["status"], "NO_VERIFICADO")
-            self.assertNotIn("Cupo SHADOW medido para ese lote</dt><dd>23</dd>", html)
+            self.assertNotIn("Cupo PAPER medido para ese lote</dt><dd>23</dd>", html)
             self.assertIn("Falta un registro vigente de la asignación de Equity.", html)
 
 

@@ -22,13 +22,13 @@ def test_worker_shadow_uses_measured_generation_budget():
             "report": {"as_of": stamp}}
         projection.__dict__["shadow_fresh"] = expected == "FRESH"
         row = next(row for row in projection.workers().rows
-                   if row["worker"] == "Selector dinámico SHADOW")
+                   if row["worker"] == "Aprendizaje SHADOW")
         assert row["freshness"] == expected
         assert row["heartbeat_budget_seconds"] == 113.222
     projection.__dict__["shadow"]["state"] = "NO_VERIFICADO"
     projection.__dict__["shadow_fresh"] = False
     row = next(row for row in projection.workers().rows
-               if row["worker"] == "Selector dinámico SHADOW")
+               if row["worker"] == "Aprendizaje SHADOW")
     assert row["freshness"] == "NO_VERIFICADO"
 
 
@@ -58,3 +58,27 @@ def test_factual_paper_heartbeat_matches_bounded_observer_idle(monkeypatch):
         runtime = Projection(store).runtime
         assert runtime["heartbeat_budget_seconds"] == 30
         assert runtime["heartbeat_freshness"] == "STALE"
+
+
+def test_health_summary_does_not_attribute_shadow_liveness_to_paper(monkeypatch):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard import views_system
+    from rc6_trader_dashboard.navigation import BY_KEY
+
+    calls = []
+    rows = [{"worker": "Selector operativo PAPER", "state": "PAPER_OPERATIONAL_SELECTION"},
+            {"worker": "Aprendizaje SHADOW", "state": "SHADOW_IDLE_MARKET_CLOSED"}]
+
+    def workers():
+        calls.append(True)
+        return Page("worker states", rows, len(rows), "AVAILABLE")
+
+    p = SimpleNamespace(runtime={"heartbeat_freshness": "FRESH", "real_orders_sent": 0}, workers=workers)
+    monkeypatch.setattr(views_system, "render_table", lambda *_a, **_k: "")
+    page = BeautifulSoup(views_system.render(p, BY_KEY["sistema"], "salud"), "html.parser")
+    cards = {card.h2.text: card.select_one(".metric-value").text
+             for card in page.select(".metric-card")}
+    assert cards["Selector operativo PAPER"] != cards["Aprendizaje SHADOW"]
+    assert "Selector dinámico SHADOW" not in cards
+    assert "Prioridad de observación" in page.text
+    assert len(calls) == 1

@@ -492,7 +492,23 @@ def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout
         return {'status': 'NO_VERIFICADO', 'reason': 'INSTALLED_POSTFLIGHT_TRANSPORT_UNAVAILABLE'}
     if proc.returncode == 0 and all(proof.get(key) == release[key] for key in ('source_sha', 'source_tree', 'image_id')):
         return proof
-    return {'status': 'NO_VERIFICADO', 'reason': proof.get('failure_signature', 'INSTALLED_POSTFLIGHT_RECEIPT_UNVERIFIED')}
+    reason = proof.get('failure_signature')
+    failure = {'status': 'NO_VERIFICADO',
+               'reason': reason if isinstance(reason, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', reason)
+                         else 'INSTALLED_POSTFLIGHT_RECEIPT_UNVERIFIED'}
+    # The host exports a typed Docker error, never CLI text. Preserve it at
+    # the integral postflight boundary instead of erasing the causal stage.
+    from scripts.porota_rootless_host import DOCKER_OPERATIONS
+    docker = proof.get('docker_failure')
+    if (isinstance(docker, dict) and isinstance(docker.get('operation'), str)
+            and docker['operation'] in {*DOCKER_OPERATIONS.values(), 'INFO', 'COMPOSE', 'OTHER'}
+            and isinstance(docker.get('result'), str)
+            and docker['result'] in {'EXIT_NONZERO', 'TIMEOUT', 'UNAVAILABLE'}):
+        code = docker.get('returncode')
+        if code is None or (type(code) is int and -255 <= code <= 255):
+            failure['docker_failure'] = {'operation': docker['operation'],
+                                         'result': docker['result'], 'returncode': code}
+    return failure
 
 
 def execute(operation, repository, release_dir=None, *, env=None):

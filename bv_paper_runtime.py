@@ -529,7 +529,7 @@ class ChildProcesses:
         # read-only shadow workload to avoid simultaneous startup SQLite IO.
         self.next_start = {
             name: (started if name == first else started + startup_grace_seconds * (
-                2 if name == "dynamic_shadow" and self.gateway_role else 1))
+                2 if name in {"dynamic_shadow", "paper_operational_selector"} and self.gateway_role else 1))
             for name in commands
         }
 
@@ -1193,7 +1193,7 @@ def main(argv=None):
 
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ['--ppi-gateway-worker'], ['--iol-gateway-worker'], ['--exit-reader'], ['--notification-worker'], ['--candle-worker'], ['--dynamic-shadow-worker'],
-                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--performance-worker']):
+                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--performance-worker'], ['--paper-operational-selector']):
         raise ValueError("Argumentos desconocidos del runtime paper")
     iol = iol_primary_enabled()
     performance = iol and os.getenv(CAPTURE_ENV) == "1"
@@ -1207,6 +1207,14 @@ def main(argv=None):
         # Local-only reader: no runtime_store/PaperBroker/schema/provider in
         # this worker. The rootless service owns its restart when isolated.
         from rc6_shadow_runtime.worker import run_worker
+        run_worker(database_path(), stop, clock_fn=now_iso, downstream_paper=iol)
+        return 0
+    if argv == ['--paper-operational-selector']:
+        if not iol:
+            raise ValueError("PAPER_SELECTOR_MARKET_PROVIDER")
+        # Local scheduler only. No runtime_store, broker, provider or gateway
+        # registration; direct SQLite mode=ro and isolated PAPER evidence.
+        from rc6_paper_operational_selector import run_worker
         run_worker(database_path(), stop, clock_fn=now_iso)
         return 0
     if argv == ['--performance-worker']:
@@ -1268,6 +1276,8 @@ def main(argv=None):
         children = ChildProcesses({
             gateway: [sys.executable, str(Path(__file__).resolve()), gateway_flag],
             "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
+            **({"paper_operational_selector": [sys.executable, str(Path(__file__).resolve()), "--paper-operational-selector"]}
+               if iol else {}),
             **({"dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"]}
                if os.getenv("POROTA_RC6_SHADOW_ISOLATED") != "1" else {}),
             **({"performance": [sys.executable, str(Path(__file__).resolve()), "--performance-worker"]}

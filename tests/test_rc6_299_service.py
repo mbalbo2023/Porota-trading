@@ -93,19 +93,22 @@ def _rotate(plan, request, *, fresh=True, owner=GEN):
     return scanner_rotation(json.loads(json.dumps(receipt)), owner)
 
 
-def test_funded_parent_then_series_stay_ahead_of_shared_shadow_ranking(monkeypatch):
+def test_funded_parent_then_series_stay_ahead_of_shared_paper_ranking(monkeypatch):
     selected, plan = _batch([LOCAL, PARENT, SERIES], free=2)
     assert selected == (HELD, COLD, PARENT, SERIES)
     assert plan["iol_specialized_turn"]["then"] == SERIES
     assert scanner._iol_activity_order(selected, plan, [dict(identity=KEYS[LOCAL])])[0][:3] == (
         HELD, PARENT, SERIES)
     engine = {"telemetry": [dict(identity=KEYS[LOCAL], state="WARM",
+              entry_authority=False, exit_priority=False,
               pipeline=dict(TRADEABLE=True, STRATEGY_ELIGIBLE=True))], "selected": [KEYS[LOCAL]]}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *args: engine)
-    cap = dict(reason_codes=[], status="SHADOW_RECOMMENDATION", safe_limit=2,
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *args: engine)
+    cap = dict(reason_codes=[], status=iol_capacity.CAPACITY_STATUS, mode="PRODUCTION_PAPER", safe_limit=2,
                measured_identities=[KEYS[LOCAL]], evidence_digest=GEN)
     after, p = iol_capacity.prioritize_paper_equities(selected, plan, KEYS, [HELD], cap, {}, as_of=AT)
-    assert set(after) == set(selected) and p["iol_shadow_selection"]["promoted_slots"] == 0
+    assert set(after) == set(selected) and p["iol_paper_selection"]["promoted_slots"] == 0
+    assert p["iol_paper_selection"]["eligible_candidates"] == 1
+    assert p["iol_specialized_turn"]["then"] == SERIES
     result = scanner._scanner_quote_entry_options(SERIES, focus={"matched": []},
         feasibility={"active_plan": plan, "feasible": True}, confirmed_pair=False, cedear_window=(True, ""))
     assert not result["allow_new_openings"]

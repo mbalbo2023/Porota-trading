@@ -1551,8 +1551,8 @@ def _iol_scalping_priority(rows, *, at, limit):
     return tuple(key for key, priority in states.items() if priority == "HOT" or key in mature)[:limit]
 
 
-def _iol_unseen_first(priority, clocks, evaluated, shadow):
-    """Keep the verified SHADOW priority and move known WS repeats to the tail.
+def _iol_unseen_first(priority, clocks, evaluated, paper_priority):
+    """Keep the verified PAPER priority and move known WS repeats to the tail.
 
     A local receipt or book can be newer while the underlying trade is the
     same. Only the source clock of the exact variant can identify a repeat.
@@ -1560,7 +1560,7 @@ def _iol_unseen_first(priority, clocks, evaluated, shadow):
     """
     repeated = set()
     for key in priority:
-        if key not in evaluated or key in shadow:
+        if key not in evaluated or key in paper_priority:
             continue
         try:
             if aware_datetime(clocks[key]) <= evaluated[key]:
@@ -1744,7 +1744,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
             try:
                 priority, priority_source = None, "BASELINE"
                 priority_reason = "IOL_SCALPING_GATEWAY_STATUS_UNAVAILABLE"
-                shadow_priority = ()
+                paper_priority = ()
                 deferred = {}
                 try:
                     if reader is None:
@@ -1773,11 +1773,11 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                     owner if isinstance(owner, str) and re.fullmatch("[0-9a-f]{64}", owner) else None)
                             capacity, report = iol_capacity.read_paper_selection(store, metrics, as_of=at)
                             at = aware_datetime(clock_fn())
-                            shadow, reason = iol_capacity.paper_scalping_priority(
+                            paper_ranked, reason = iol_capacity.paper_scalping_priority(
                                 capacity, report, as_of=at, limit=ceiling)
                             cycle_capacity["capacity_reason"] = reason
-                            if shadow is not None:
-                                shadow_priority = shadow
+                            if paper_ranked is not None:
+                                paper_priority = paper_ranked
                                 cycle_capacity.update(batch_limit=min(ceiling, capacity["safe_limit"]),
                                                       measured_safe_limit=capacity["safe_limit"],
                                                       limit_source=("CAPACITY" if capacity["safe_limit"] <= ceiling
@@ -1786,7 +1786,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                                       live_capacity_evidence_digest=capacity["live_evidence_digest"])
                         limit = cycle_capacity["batch_limit"]
                         rows = ()
-                        if len(shadow_priority) < limit or ranking:
+                        if len(paper_priority) < limit or ranking:
                             if callable(getattr(reader, "scalping_trades", None)):
                                 rows = reader.recent_trades(limit=ranking or limit)
                             else:
@@ -1797,9 +1797,9 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                                 priority_source = "IOL_WEBSOCKET"
                             priority_reason = ("IOL_WS_PRIORITY" if priority else "IOL_WS_NO_HOT_CANDIDATES"
                                                if priority is not None else "IOL_WS_NO_FRESH_CANDIDATES")
-                        if shadow_priority:
-                            priority = tuple(dict.fromkeys((*shadow_priority, *(priority or ()))))
-                            priority_source = "SHADOW_SCALPING"
+                        if paper_priority:
+                            priority = tuple(dict.fromkeys((*paper_priority, *(priority or ()))))
+                            priority_source = "PAPER_OPERATIONAL_SELECTION"
                             priority_reason = cycle_capacity["capacity_reason"]
                         if priority is not None and len(priority) > limit:
                             # Account for exactly the eligible keys in this ranking.
@@ -1807,7 +1807,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                             stamps = {tuple(row["identity"]): row.get("trade_at") for row in rows
                                       if isinstance(row, dict) and isinstance(row.get("identity"), (tuple, list))
                                       and all(isinstance(value, str) for value in row["identity"])}
-                            priority = _iol_unseen_first(priority, stamps, evaluated_trades, shadow_priority)
+                            priority = _iol_unseen_first(priority, stamps, evaluated_trades, paper_priority)
                             deferred = {key: stamps.get(key) for key in priority[limit:]}
                             priority = priority[:limit]
                 except (IOLRestError, SharedFeedUnavailable) as exc:
@@ -1815,7 +1815,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                         reader.close()
                         reader = None
                     if not confirmations:
-                        shadow_priority = ()
+                        paper_priority = ()
                         # A lost ranking must not raise a previously verified
                         # dispatch bound. Fall back only to local, fresh receipts.
                         if "measured_safe_limit" not in cycle_capacity:
@@ -1918,7 +1918,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
                          "priority_reason": priority_reason, "attempted_at": _stamp(attempted),
                          "evaluated_at": _stamp(at), "incomplete": False,
                          "cycle_trigger": "REST_CONFIRMATION" if confirmations else "FULL_SELECTION",
-                         **cycle_capacity, "shadow_prioritized_count": len(shadow_priority),
+                         **cycle_capacity, "paper_prioritized_count": len(paper_priority),
                          "prioritized_count": len(assessed) if priority is not None or deferred else None,
                          "dispatched_count": dispatched_count, "deferred_count": len(deferred),
                          "with_window_count": sum(key in windows for key in assessed),

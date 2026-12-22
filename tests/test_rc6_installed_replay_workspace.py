@@ -21,7 +21,7 @@ IMAGE, SHA, TREE, ATTEMPT = "sha256:" + "c" * 64, "d" * 40, "e" * 40, "42-1"
 def container():
     return {"Name": "/porota-rc6-iol-replay-" + ATTEMPT, "Image": IMAGE,
             "Config": {"User": "0:0", "Labels": {"io.porota.scope": "rc6-iol-replay"}},
-            "State": {"Running": False, "OOMKilled": False},
+            "State": {"Running": False, "OOMKilled": False, "ExitCode": 0},
             "HostConfig": {"NetworkMode": "none", "CapDrop": ["ALL"],
                            "SecurityOpt": ["no-new-privileges:true"],
                            "Mounts": [{"Type": "volume", "Target": "/tmp"}]},
@@ -76,7 +76,9 @@ def test_replay_refuses_an_operational_or_unattributed_mount(case):
         replay.workspace_volume(item)
 
 
-@pytest.mark.parametrize("condition", ["success", "test_failure", "invalid_receipt", "foreign_mount", "retained",
+@pytest.mark.parametrize("condition", ["success", "test_failure", "typed_timeout", "invalid_receipt",
+                                       "missing_execution", "partial_execution", "forged_timeout_pass",
+                                       "foreign_mount", "retained",
                                        "native_skipped", "native_missing", "native_zero"])
 def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monkeypatch, condition):
     item = container()
@@ -88,10 +90,36 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
         if args[:2] == ("container", "create"):
             return CID
         return VOLUME if condition == "retained" and args[:2] == ("volume", "ls") else ""
-    receipt = {"schema": "porota.iol.focus.v1", "status": "FAIL" if condition == "test_failure" else "PASS"}
-    receipt["native_fund_paper"] = {"status": "PASS", "collected": 14, "executed": 14, "skipped": 0, "failed": 0}
+    # The isolated process must attest its real exit and complete selection;
+    # test doubles use the same public receipt grammar without bypassing guards.
+    modules = {selector.split("::")[0]: {"collected": 1, "completed": 1, "seconds": 0.1}
+               for selector in rc6_iol_offhost._fixture_selection()}
+    native_count = rc6_iol_offhost.FCI_NATIVE_MIN_CASES
+    modules[rc6_iol_offhost.FCI_NATIVE].update(collected=native_count, completed=native_count)
+    count = sum(row["collected"] for row in modules.values())
+    progress = {"schema": rc6_iol_offhost._PROGRESS_SCHEMA, "collected": count, "completed": count,
+                "last_module": sorted(modules)[-1], "modules": modules}
+    receipt = {"schema": "porota.iol.focus.v1", "status": "FAIL" if condition in {"test_failure", "typed_timeout"} else "PASS",
+               "count": count,
+               "fixture_execution": {"state": "PYTEST_EXIT_NONZERO" if condition == "test_failure" else "COMPLETED",
+                                     "timeout_seconds": rc6_iol_offhost.FIXTURE_TIMEOUT_SECONDS,
+                                     "elapsed_seconds": 5.0, "pytest_exit_code": 1 if condition == "test_failure" else 0,
+                                     "progress": progress}}
+    receipt["native_fund_paper"] = {"status": "PASS", "collected": native_count, "executed": native_count,
+                                   "skipped": 0, "failed": 0}
+    if condition == "missing_execution":
+        del receipt["fixture_execution"]
+    elif condition == "partial_execution":
+        module = progress["last_module"]
+        modules[module]["completed"] -= 1
+        progress["completed"] -= 1
+    elif condition in {"typed_timeout", "forged_timeout_pass"}:
+        receipt["fixture_execution"].update(state="TIMEOUT", pytest_exit_code=None,
+                                            elapsed_seconds=rc6_iol_offhost.FIXTURE_TIMEOUT_SECONDS)
+        if condition == "typed_timeout":
+            receipt["native_fund_paper"].update(status="FAIL", collected=0, executed=0)
     if condition == "native_skipped":
-        receipt["native_fund_paper"].update(executed=13, skipped=1)
+        receipt["native_fund_paper"].update(executed=native_count-1, skipped=1)
     elif condition == "native_zero":
         receipt["native_fund_paper"].update(collected=0, executed=0)
     elif condition == "native_missing":
@@ -103,13 +131,25 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
     monkeypatch.setattr(porota_rootless_jobs, "scheduler_lock", lambda _identity: nullcontext())
     monkeypatch.setattr(porota_rootless_jobs, "verified_host", lambda *_: (manager, current, {"source_sha": SHA, "source_tree": TREE}))
     monkeypatch.setattr(replay, "database_snapshot", lambda _: {"inode": 5})
-    if condition in {"success", "test_failure"}:
+    if condition in {"success", "test_failure", "typed_timeout"}:
         result = replay.run_host(manager, SHA, TREE, ATTEMPT)
         assert result["operational_mounts"] == 0 and result["network"] == "NONE"
         assert result["fixture_storage"]["mounted"] == 1 and result["fixture_storage"]["remaining"] == 0
         assert "docker_free_bytes_after" in result["fixture_storage"] and result["status"] == receipt["status"]
+        assert result["fixture_execution"]["state"] == receipt["fixture_execution"]["state"]
     else:
-        with pytest.raises(Hold):
+        expected = {
+            "invalid_receipt": "REPLAY_FIXTURE_RECEIPT_UNVERIFIED",
+            "foreign_mount": "REPLAY_WORKSPACE_IDENTITY_UNVERIFIED",
+            "retained": "REPLAY_WORKSPACE_NOT_REMOVED",
+            "missing_execution": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
+            "partial_execution": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
+            "forged_timeout_pass": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
+            "native_skipped": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
+            "native_missing": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
+            "native_zero": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
+        }[condition]
+        with pytest.raises(Hold, match=expected):
             replay.run_host(manager, SHA, TREE, ATTEMPT)
     assert "type=volume,dst=/tmp" in calls[0] and "TMPDIR=/tmp" in calls[0]
     assert calls[0][calls[0].index("--user") + 1] == "0:0"

@@ -415,10 +415,10 @@ def test_shadow_reordering_cannot_displace_fair_equity_observation(monkeypatch):
     a, c = key(0, "ACCIONES"), key(1, "CEDEARS")
     ar, cr = ((k[0], k[1], k[4]) for k in (a, c))
     exact = {ar: a, cr: c}
-    engine = {"selected": [a], "telemetry": [dict(identity=a, state="WARM",
+    engine = {"selected": [a], "telemetry": [dict(identity=a, state="WARM", entry_authority=False, exit_priority=False,
               pipeline={"TRADEABLE": True, "STRATEGY_ELIGIBLE": True})]}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *_args: engine)
-    capacity = {"status": "SHADOW_RECOMMENDATION", "safe_limit": 1, "reason_codes": [],
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *_args: engine)
+    capacity = {"status": iol_capacity.CAPACITY_STATUS, "safe_limit": 1, "reason_codes": [],
                 "evidence_digest": "a"*64, "measured_identities": [a]}
     plan = {"iol_rest_budget": {"scanner_batch_limit": 1},
             "opening_identities": [], "cold": [], "read_scopes": [
@@ -426,7 +426,7 @@ def test_shadow_reordering_cannot_displace_fair_equity_observation(monkeypatch):
             "feasible": True, "iol_equity_fair_turn": cr}
     result, plan = iol_capacity.prioritize_paper_equities((cr,), plan, exact, [], capacity, {}, as_of=at)
     assert result == (cr,)
-    assert plan["iol_shadow_selection"]["reserved_slots"] == 1
+    assert plan["iol_paper_selection"]["reserved_slots"] == 1
     assert plan["opening_identities"] == []
 
 

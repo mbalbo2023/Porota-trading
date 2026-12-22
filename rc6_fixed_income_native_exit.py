@@ -18,7 +18,7 @@ from bs_instrument_contracts import aware_datetime, decimal_value
 from rc6_fixed_income_event_ledger import (
     NATIVE_MATURITY_MODE, _canonical, _hash, _seed, complete_native_exit_intent,
 )
-from rc6_fixed_income_portfolio_bridge import position_at, valuation_at
+from rc6_fixed_income_portfolio_bridge import _valuation_from_view, position_at, valuation_at
 from rc6_fixed_income_runtime import _digest
 
 PAPER_ONLY = True
@@ -181,6 +181,11 @@ def terminal_at(connection, paper_id, as_of=None):
     This is a reader of the *same* transaction as paper_positions. A corrupt
     sidecar must fail even for a historical cutoff instead of disappearing.
     """
+    # If the caller owns a transaction, the root and verified position view
+    # below share its SQLite cut. Observe all local mutation, including
+    # trigger effects; fall back to the independent valuation otherwise.
+    pinned = connection.in_transaction
+    changes = connection.total_changes
     row = terminal_row(connection, paper_id)
     if row is None:
         return None
@@ -235,7 +240,10 @@ def terminal_at(connection, paper_id, as_of=None):
             aware_datetime(e["booked_at"]) > aware_datetime(row["closed_at"])
             for e in events):
         raise ValueError("FI_TERMINAL_EVENT_LEDGER_CHANGED")
-    valuation = valuation_at(connection, paper_id, row["closed_at"], root["entry_price"])
+    if pinned and connection.in_transaction and connection.total_changes == changes:
+        valuation = _valuation_from_view(root, view, root["entry_price"])
+    else:
+        valuation = valuation_at(connection, paper_id, row["closed_at"], root["entry_price"])
     pnl = valuation.realized_pnl
     gross = (pnl + decimal_value(root["entry_cost"], "FI entry cost", nonnegative=True)
              * view.redeemed_nominal / view.initial_nominal

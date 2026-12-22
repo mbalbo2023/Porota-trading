@@ -95,7 +95,10 @@ def test_latest_verified_cut_wins_without_renewing_a_historical_market_clock(des
     older = sample(OPEN - timedelta(seconds=15))
     cut(root, older, "family")
     cut(root, sample(OPEN), "live")
-    assert page(OPEN).select_one("#family-execution")["data-scope"] == "LIVE_SELECTION"
+    panel = page(OPEN).select_one("#family-execution")
+    # A legacy live selector cannot replace the independent family simulation receipt.
+    assert panel["data-scope"] == "FAMILY_MODEL_CUT"
+    assert panel["data-generation"] == digest(older)
     later = OPEN + timedelta(seconds=10)
     cut(root, sample(later), "family")
     assert page(later).select_one("#family-execution")["data-generation"] == digest(sample(later))

@@ -37,10 +37,11 @@ def decision(db, n, key, reason, *, observed=AT, damaged=False):
                (docket,"invalid" if damaged else hashlib.sha256(raw.encode()).hexdigest(),raw))
 
 
-def detail(path, keys, *, live=None):
+def detail(path, keys, *, paper=None, shadow=None):
     rows = [dict(zip(FIELDS,k)) for k in keys]
     with Store(path,now=NOW) as st:
-        p = SimpleNamespace(store=st,now=NOW,live_selection=live or {"state":"UNAVAILABLE"})
+        p = SimpleNamespace(store=st,now=NOW,paper_selection=paper or {"state":"UNAVAILABLE"},
+                            live_selection=shadow or {"state":"UNAVAILABLE"})
         add_variant_evidence(p, Page("catalog",rows), "equity-spot")
         assert not st.errors
     return rows
@@ -61,9 +62,9 @@ def test_exact_variant_spot_decision_book_and_ledger(tmp_path):
                    ("p",*KEY,"PRODUCTION_PAPER","IOL_REST","OPEN",AT,None))
         db.execute("INSERT INTO paper_positions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    ("q",*other,"PRODUCTION_PAPER","LEGACY_ASSUMED_ARS","OPEN",AT,None))
-    live = {"state":"LIVE_SELECTION","report":{"as_of":AT,"engines":{"EQUITY_SPOT":{
+    paper = {"state":"PAPER_OPERATIONAL_SELECTION","report":{"as_of":AT,"engines":{"EQUITY_SPOT":{
         "telemetry":[{"identity":list(KEY),"state":"HOT","rejection_reason":["CAPACITY"]}]}}}}
-    ars, usd, duplicate = detail(path, [KEY, other, KEY], live=live)
+    ars, usd, duplicate = detail(path, [KEY, other, KEY], paper=paper)
     assert duplicate == ars
     assert "vigente" in ars["market_evidence"] and "EXIT" in ars["market_evidence"]
     assert "HOLD_TEST" in ars["admission_evidence"] and "OPEN" in ars["admission_evidence"]
@@ -71,6 +72,13 @@ def test_exact_variant_spot_decision_book_and_ledger(tmp_path):
     assert "HOT" in ars["routing_evidence"] and "CAPACITY" in ars["routing_evidence"]
     assert "OTRA_MONEDA" in usd["admission_evidence"] and "Sin registro de posición" in usd["admission_evidence"]
     assert "Sin cotización" in usd["market_evidence"] and "no retuvo" in usd["routing_evidence"]
+    # An equally fresh experimental SHADOW cut cannot supply PAPER routing.
+    shadow = {**paper, "state":"LIVE_SELECTION"}
+    rejected, = detail(path, [KEY], shadow=shadow)
+    assert "Falta una publicación vigente" in rejected["routing_evidence"]
+    assert "HOT" not in rejected["routing_evidence"] and "CAPACITY" not in rejected["routing_evidence"]
+    assert rejected["admission_evidence"] == ars["admission_evidence"]
+    assert rejected["market_evidence"] == ars["market_evidence"]
 
 
 def test_native_ledgers_and_incomplete_keys(tmp_path):

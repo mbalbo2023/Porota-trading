@@ -9,7 +9,8 @@ from rc6_dynamic_universe import iol_capacity as cap
 from rc6_dynamic_universe.common import digest
 from rc6_dynamic_universe.orchestrator import EnginePolicy, UniverseOrchestrator
 from scripts import rc6_dashboard_playwright_postdeploy as dashboard
-from tests.test_rc6_live_selection_dashboard import OPEN, KEYS, iol_capacity
+from rc6_paper_selection_contract import AUTHORITY, REPORT_SCHEMA, READY
+from tests.test_rc6_live_selection_dashboard import OPEN, KEYS, iol_capacity, paper_capacity
 from tests.test_rc6_shadow_preopen_runtime import _books, _make_database, _read
 
 
@@ -63,8 +64,22 @@ def selection(*, reasons=("SOURCE_UNAVAILABLE", "SPREAD_NO_VERIFICADO"), changes
     assert frozen["digest"] == digest(payload)
     row = selection["telemetry"][0]
     assert row["pipeline"]["TRADEABLE"] is False and row["entry_authority"] is False
-    return capacity, dict(as_of=OPEN.isoformat(), mode="SHADOW", status="SHADOW_OBSERVING", phase="OPEN",
-                          real_orders_sent=0, real_routes="NOT_CALLED", engines={engine: selection}), row
+    capacity, report = paper_observation_report(capacity, engine, selection)
+    return capacity, report, row
+
+
+def paper_observation_report(capacity, engine, plan):
+    """Bind the planner's synthetic calculation to the current PAPER consumer contract."""
+    # The neutral mathematical planner uses SHADOW_RECOMMENDATION internally;
+    # only the PAPER publication adapter relabels its measured capacity.
+    plan["capacity"] = paper_capacity(plan["capacity"])
+    return paper_capacity(capacity), dict(
+        schema=REPORT_SCHEMA, as_of=OPEN.isoformat(), mode="PRODUCTION_PAPER",
+        status=READY, phase="OPEN", selection_authority=AUTHORITY,
+        source_identity="f"*64, entry_authority=False,
+        source_database_effect="READ_ONLY", factual_execution="NOT_CALLED",
+        production_limits_modified=False, provider_requests=0,
+        real_orders_sent=0, real_routes="NOT_CALLED", engines={engine: plan})
 
 
 def dispatch(capacity, report, at=OPEN):
@@ -81,12 +96,12 @@ def test_live_read_is_distinct_from_frozen_rank_and_entry(hot):
     capacity, report, row = selection(hot=hot)
     assert row["state"] == ("HOT" if hot else "WARM")
     plan = dispatch(capacity, report)
-    assert plan["iol_shadow_selection"]["status"] == "APPLIED"
-    assert plan["iol_shadow_selection"]["live_sampling_slots"] == 1
+    assert plan["iol_paper_selection"]["status"] == "APPLIED"
+    assert plan["iol_paper_selection"]["live_sampling_slots"] == 1
     assert plan["opening_identities"] == []
     if hot:
         t, b, r = row["iol_sampling_pair"]["clocks"]
-        request = plan["iol_shadow_priorities"][0]
+        request = plan["iol_paper_priorities"][0]
         assert not cap.verified_equity_turn(plan, request, [KEYS[1], t, b, r, "a"*64], OPEN)
         later = OPEN + timedelta(seconds=1)
         assert cap.verified_equity_turn(plan, request, [KEYS[1], later, later, later, "a"*64], later)
@@ -94,7 +109,18 @@ def test_live_read_is_distinct_from_frozen_rank_and_entry(hot):
     else:
         assert plan["iol_equity_turns"] == []
     row["iol_sampling_pair"]["clocks"][0] = OPEN.isoformat()
-    assert dispatch(capacity, report)["iol_shadow_selection"]["status"] == "BASELINE"
+    assert dispatch(capacity, report)["iol_paper_selection"]["status"] == "BASELINE"
+
+
+def test_same_observation_from_shadow_cannot_grant_paper_priority():
+    capacity, report, _ = selection(hot=True)
+    assert dispatch(capacity, report)["iol_paper_selection"]["status"] == "APPLIED"
+    shadow = {**report, "mode": "SHADOW", "status": "SHADOW_OBSERVING"}
+    rejected = dispatch(capacity, shadow)
+    assert rejected["iol_paper_selection"]["status"] == "BASELINE"
+    assert rejected["iol_paper_selection"]["reason_codes"] == ["IOL_PAPER_SELECTION_UNVERIFIED"]
+    assert not rejected.get("iol_paper_priorities")
+    assert not rejected.get("iol_equity_turns") and not rejected["opening_identities"]
 
 
 @pytest.mark.parametrize("kw", [
@@ -106,7 +132,7 @@ def test_live_read_is_distinct_from_frozen_rank_and_entry(hot):
 def test_no_read_promotion_for_adverse_or_mismatched_evidence(kw):
     capacity, report, row = selection(**kw)
     assert not row.get("iol_sampling_pair")
-    assert dispatch(capacity, report)["iol_shadow_selection"]["status"] == "BASELINE"
+    assert dispatch(capacity, report)["iol_paper_selection"]["status"] == "BASELINE"
 
 
 def test_scalping_needs_hot_and_rechecked_clock():

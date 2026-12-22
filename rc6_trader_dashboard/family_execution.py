@@ -17,7 +17,7 @@ STATES = {"CLOSED": "Simulación cerrada", "OPEN": "Simulación abierta",
 PHASES = {"OPEN": "abierta", "PREOPEN": "en preapertura", "CLOSED": "cerrada"}
 CUTS = {"FAMILY_MODEL_CUT": "Publicación de los motores de familia",
         "FAMILY_MODEL_ARCHIVE": "Recibo archivado de los motores de familia",
-        "LIVE_SELECTION": "Selección de rueda", "COMMITTED": "Publicación integral del worker",
+        "COMMITTED": "Publicación integral del worker SHADOW",
         "HISTORICAL": "Última publicación integral archivada"}
 BASIS = {"IOL_NAV_HOLD_MONTHS": "Tenencia mensual por VCP IOL · capital independiente y costos supuestos",
          "HISTORICAL_REPLAY": "Reproducción histórica", "FORWARD_SHADOW": "Simulación en seguimiento",
@@ -164,13 +164,13 @@ def _receipt(p, phase):
     from rc6_shadow_runtime.timing import SOURCE_MAX_AGE_SECONDS
 
     candidates = []
+    # Only SHADOW owns these experimental family receipts. A PAPER
+    # operational selection is neither a source nor a historical fallback.
     separate = read_cut(p.shadow_root, as_of=p.now)
     if separate["state"] == "FAMILY_MODEL_CUT":
         seconds = age(separate["report"]["as_of"], p.now)
         scope = "FAMILY_MODEL_CUT" if seconds is not None and seconds <= SOURCE_MAX_AGE_SECONDS else "FAMILY_MODEL_ARCHIVE"
         candidates.append((separate, scope))
-    if phase == "OPEN" and p.live_selection["state"] == "LIVE_SELECTION":
-        candidates.append((p.live_selection, "LIVE_SELECTION"))
     if p.shadow.get("report"):
         candidates.append((p.shadow, "COMMITTED" if p.shadow_fresh else "HISTORICAL"))
     else:
@@ -342,6 +342,9 @@ def render_execution(p, path):
         header += (f"<p>{CUTS[scope]} · <time datetime='{e(as_of)}'>{e(clock(as_of, include_year=True))}</time>. "
                    "Los importes corresponden a la caja simulada de cada caso SHADOW. "
                    "<a href='/en-vivo/cierres'>Ver operaciones cerradas del ledger PAPER</a>.</p>")
+        if payload.get("prospective_intraday_replay")=="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT":
+            header += notice("Observación SHADOW al cierre con fuentes disponibles al reloj del corte. "
+                             "Oportunidades intradía no capturadas: no verificadas; no se reconstruye la rueda.")
         if attrs.get("generation"):
             header += (f"<details class='source-line'><summary>Identificar el recibo</summary>"
                        f"<p>Identificador del corte · <code>{attrs['generation']}</code></p>"

@@ -146,9 +146,17 @@ def _validated_events(connection, paper_id, seed, as_of):
     if used_cash != set(cash_rows):
         raise ValueError("FI_PORTFOLIO_ORPHAN_CASH_ENTRY")
     # The reducer validates contractual order, nominal and economic clocks.
+    validated = None
     if events:
-        reduce_events(seed, events, as_of=max(as_of, last_booked).isoformat(), entitlement_records=record_dates)
-    return visible, record_dates
+        complete = reduce_events(seed, events, as_of=max(as_of, last_booked).isoformat(),
+                                 entitlement_records=record_dates)
+        # A complete reducer result at exactly the requested cutoff already
+        # validates every visible event. When any booking is later than the
+        # cutoff, the full fold is only an integrity proof: do not use it as
+        # the PIT view. No state is retained outside this single function call.
+        if last_booked <= as_of:
+            validated = complete
+    return visible, record_dates, validated
 
 
 def position_at(connection, paper_id, as_of):
@@ -176,8 +184,9 @@ def position_at(connection, paper_id, as_of):
     cutoff = _instant(as_of)
     if cutoff < _instant(seed.opened_at):
         return None
-    events, record_dates = _validated_events(connection, paper_id, seed, cutoff)
-    snapshot = reduce_events(seed, events, as_of=cutoff.isoformat(), entitlement_records=record_dates)
+    events, record_dates, snapshot = _validated_events(connection, paper_id, seed, cutoff)
+    if snapshot is None:
+        snapshot = reduce_events(seed, events, as_of=cutoff.isoformat(), entitlement_records=record_dates)
     coupons, principal = {}, {}
     for entry in snapshot.cash_entries:
         target = coupons if entry.kind == "COUPON" else principal
@@ -238,6 +247,14 @@ def valuation_at(connection, paper_id, as_of, mark_price):
         return None
     row = connection.execute("SELECT entry_price,entry_cost,features_json FROM paper_positions WHERE paper_id=?",
                              (paper_id,)).fetchone()
+    return _valuation_from_view(row, view, mark_price)
+
+
+def _valuation_from_view(row, view, mark_price):
+    """Arithmetic only. Internal callers must supply the same-cut verified view.
+
+    Never an independent ledger validation or execution/admission authority.
+    """
     features = json.loads(row["features_json"])
     multiplier = decimal_value(features["contract_cash_multiplier"], "FI multiplier", positive=True)
     entry = decimal_value(row["entry_price"], "FI entry", positive=True)

@@ -232,6 +232,7 @@ def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypa
     monkeypatch.setenv("POROTA_PPI_DIRECT_REST_RECOVERY", "1")
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
     monkeypatch.setenv("PAPER_CAUCION_SWEEP_MODE", "ACTIVE_PAPER")
+    monkeypatch.setenv("POROTA_RC6_SHADOW_ISOLATED", "0")
     monkeypatch.setattr(runtime.signal, "signal", lambda *_: None)
     controller = {}
 
@@ -242,10 +243,21 @@ def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypa
 
     monkeypatch.setattr(runtime, "run_clock", inspect_clock)
     assert runtime.main([]) == 0
-    assert set(controller) == {"iol_gateway", "scanner", "exit_reader", "dynamic_shadow",
-                               "candles", "notifications", "intraday_scalping", "caucion_cash_sweep", "performance"}
+    operative = {"iol_gateway", "scanner", "exit_reader", "paper_operational_selector",
+                 "candles", "notifications", "intraday_scalping", "caucion_cash_sweep", "performance"}
+    assert set(controller) == operative | {"dynamic_shadow"}
     assert controller["iol_gateway"][-1] == "--iol-gateway-worker"
+    assert controller["paper_operational_selector"][-1] == "--paper-operational-selector"
+    assert controller["exit_reader"][-1] == "--exit-reader"
     assert controller["performance"][-1] == "--performance-worker"
+    # Actual isolated composition: PAPER selection and EXIT remain present
+    # without any embedded SHADOW learner participating in the observer.
+    monkeypatch.setenv("POROTA_RC6_SHADOW_ISOLATED", "1")
+    controller.clear()
+    assert runtime.main([]) == 0
+    assert set(controller) == operative
+    assert controller["paper_operational_selector"][-1] == "--paper-operational-selector"
+    assert controller["exit_reader"][-1] == "--exit-reader"
     with pytest.raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
         runtime.main(["--ppi-gateway-worker"])
     with PaperStore(str(database)).connect() as connection:

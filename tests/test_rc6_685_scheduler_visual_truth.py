@@ -76,30 +76,41 @@ def test_scheduler_explains_absent_run_and_identifies_own_live_publication():
     assert published.rows[0]["last_result"] == "unknown"
 
 
-def capacity_page(now, *, phase="OPEN", capacity_changes=None, capacity_policy=None, fresh=True):
-    capacity = {"status": "SHADOW_RECOMMENDATION", "mode": "SHADOW", "safe_limit": 7,
+def capacity_projection(now, *, phase="OPEN", capacity_changes=None, capacity_policy=None, fresh=True,
+                        iol=False, both_engines=False):
+    capacity = {"status": "PAPER_OPERATIONAL_CAPACITY", "mode": "PRODUCTION_PAPER", "safe_limit": 7,
                 "evidence_digest": "a" * 64, "configuration_fingerprint": "b" * 64,
                 "validated_as_of": "2026-10-21T14:00:00+00:00",
                 "expires_at": "2026-10-21T14:02:00+00:00",
                 "slots_by_endpoint": {"current": 7}, "real_orders_sent": 0,
                 "real_routes": "NOT_CALLED", "production_limit_modified": False}
+    if iol:
+        capacity.update(source="IOL_REST", generated_at=capacity["validated_as_of"])
     capacity.update(capacity_changes or {})
     report = {"as_of": "2026-10-21T14:00:00+00:00", "capacity_open_status": "OPEN_OBSERVATIONS_RECORDED",
               "capacity_policy": {"baseline": "OFF_BASELINE", "status": "OFF"} if capacity_policy is None else capacity_policy,
               "engines": {"SCALPING": {"phase": phase, "capacity": capacity, "discovery": {}}}}
-    projection = SimpleNamespace(now=now, offset=0, shadow_fresh=fresh,
-                                 shadow={"report": report, "state": "COMMITTED_COHERENT_SHADOW",
-                                         "reason": None})
-    return shadow_rows(projection, "capacity")
+    if both_engines:
+        report["engines"]["EQUITY_SPOT"] = dict(report["engines"]["SCALPING"])
+    return SimpleNamespace(now=now, offset=0, market_provider="IOL_REST" if iol else "PPI",
+                           paper_selection={"report": report if fresh else {},
+                                            "state": "PAPER_OPERATIONAL_SELECTION" if fresh else "NO_VERIFICADO",
+                                            "reason": None},
+                           # A legacy SHADOW report can't substitute for missing PAPER evidence.
+                           shadow_fresh=True, shadow={"report": report, "state": "COMMITTED_COHERENT_SHADOW"})
+
+
+def capacity_page(now, **kwargs):
+    return shadow_rows(capacity_projection(now, **kwargs), "capacity")
 
 
 def test_open_capacity_uses_validated_engine_recommendation_not_worker_status():
     result = capacity_page(datetime(2026, 10, 21, 14, 0, 30, tzinfo=timezone.utc))
     row = result.rows[0]
-    assert row["state"] == "SHADOW_RECOMMENDATION"
+    assert row["state"] == "PAPER_OPERATIONAL_CAPACITY"
     assert row["safe_capacity"] == 7
     assert row["endpoint_budgets"] == {"current": 7}
-    assert "política de admisión independiente" in row["reason"]
+    assert "política de admisión es independiente" in row["reason"]
     assert row["baseline"] == "OFF_BASELINE"  # recommendation != admission approval
     assert row["baseline_mode"] == "OFF_BASELINE" and row["baseline_limit"] is None
     columns = {field.key: field for field in CAPACITY}
@@ -145,26 +156,35 @@ def test_capacity_remains_unverified_outside_open_or_without_current_evidence():
     assert capacity_page(open_at, fresh=False).rows == []
 
 
-def test_header_preserves_factual_off_baseline_for_measured_live_cut():
+def test_header_uses_verified_paper_capacity_not_shadow_or_baseline_status():
     destination = next(item for item in DESTINATIONS if item.key == "en-vivo")
-    runtime = {"mode": "PRODUCTION_PAPER", "session_state": "MARKET_CLOSED",
-               "ppi_auth": "OK", "real_orders_sent": 0,
-               "heartbeat_freshness": "FRESH", "market_freshness": "STALE"}
-    cut = {"report": {"as_of": (NOW - timedelta(seconds=65)).isoformat(),
-                      "capacity_policy": {"status": "OFF_BASELINE"}}}
-    p = SimpleNamespace(now=NOW, runtime=runtime, filters={}, shadow=cut, shadow_fresh=True,
-                        release_evidence=({}, "El fixture no publicó un marcador de Deploy."))
+    at = datetime(2026, 10, 21, 14, 0, 30, tzinfo=timezone.utc)
+    p = capacity_projection(at, iol=True, both_engines=True)
+    p.runtime = {"mode": "PRODUCTION_PAPER", "session_state": "MARKET_OPEN",
+                 "real_orders_sent": 0, "heartbeat_freshness": "FRESH", "market_freshness": "FRESH"}
+    p.filters = {}
+    p.store = SimpleNamespace(one=lambda *_: {})
+    p.iol_authentication = {"state": "VERDE"}
+    p.release_evidence = ({}, "El fixture no publicó un marcador de Deploy.")
     tab = destination.tabs[0][0]
     fresh = render_shell(destination, tab, p, "")
-    assert "Selector / capacidad</b><span>OFF_BASELINE</span>" in fresh
-    p.shadow_fresh = False
+    assert "Selector / capacidad" in fresh
+    assert "data-status='PAPER_OPERATIONAL_CAPACITY'" in fresh
+    valid = p.paper_selection
+    p.paper_selection = {"state": "NO_VERIFICADO"}
     stale = render_shell(destination, tab, p, "")
-    assert "El corte SHADOW no publica una política de capacidad vigente." in stale
-    assert "Selector / capacidad</b><span>NO_VERIFICADO</span>" not in stale
-    p.shadow_fresh = True
-    cut["report"]["capacity_policy"]["status"] = "BASELINE_FAIL_CLOSED"
-    fail_closed = render_shell(destination, tab, p, "")
-    assert "data-status='BASELINE_FAIL_CLOSED'>Cupo base · ampliación dinámica bloqueada" in fail_closed
+    assert "Falta una selección operativa PAPER vigente." in stale
+    assert "data-status='PAPER_OPERATIONAL_CAPACITY'" not in stale
+    # A current selector's expired measurement cannot be rescued by a base policy.
+    p.paper_selection = valid
+    valid["report"]["engines"]["SCALPING"]["capacity"]["expires_at"] = at.isoformat()
+    blocked = render_shell(destination, tab, p, "")
+    assert "Venció el plazo de la recomendación OPEN." in blocked
+    assert "data-status='PAPER_OPERATIONAL_CAPACITY'" not in blocked
+    p.market_provider = "PPI"
+    p.runtime["ppi_auth"] = "OK"
+    unrelated = render_shell(destination, tab, p, "")
+    assert "No existe selección operativa PAPER acreditada para este perfil." in unrelated
 
 
 def test_home_attention_highlights_blocking_ars_daily_risk():

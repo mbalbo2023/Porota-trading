@@ -120,15 +120,15 @@ def test_each_new_scoped_confirmation_wakes_a_mature_window_before_next_batch(tm
         assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
 
 
-def test_worker_applies_iol_shadow_cap_to_whole_selection_and_recovers_baseline(tmp_path, monkeypatch):
-    from cg_paper_workspace import artifact_root
+def test_worker_applies_iol_paper_cap_to_whole_selection_and_recovers_baseline(tmp_path, monkeypatch):
     from rc6_dynamic_universe import iol_capacity
-    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_paper_selection_contract import FILE, root, ledger_source_identity, operational_report, envelope
 
     store = PaperStore(tmp_path / "live-selection.sqlite")
     scalping.init_schema(store)
-    shadow_key, ws_key, next_ws, other = ((ticker, *KEY[1:]) for ticker in ("GGAL", "YPFD", "PAMP", "BMA"))
-    all_keys = (shadow_key, ws_key, next_ws, other)
+    paper_key, ws_key, next_ws, other = ((ticker, *KEY[1:]) for ticker in ("GGAL", "YPFD", "PAMP", "BMA"))
+    all_keys = (paper_key, ws_key, next_ws, other)
     elapsed = 0
     stop = Event()
     ws_limits, checked, evaluated = [], [], []
@@ -165,7 +165,7 @@ def test_worker_applies_iol_shadow_cap_to_whole_selection_and_recovers_baseline(
             ws_limits.append(limit)
             return [{"identity": key, "state": "TRADE_OBSERVED", "trade_at": clock().isoformat(),
                      "received_at": clock().isoformat(), "scalping_span": True}
-                    for key in (ws_key, next_ws, shadow_key, other)[:limit]]
+                    for key in (ws_key, next_ws, paper_key, other)[:limit]]
 
         def scalping_trades(self, key):
             return [], GENERATION
@@ -186,19 +186,25 @@ def test_worker_applies_iol_shadow_cap_to_whole_selection_and_recovers_baseline(
                 pairs = [[list(key), end, end, end, GENERATION] for key in all_keys]
                 receipt = iol_capacity.cycle_evidence(metrics, pairs, budget, complete=True)
                 db.execute("INSERT INTO universe_cycle_metrics(started_at,finished_at,detail) VALUES(?,?,?)",
-                           (start, end, json.dumps({"iol_capacity_cycle": receipt})))
+                           (start, end, json.dumps({"iol_capacity_cycle": receipt, "paper_family_scan": {
+                               "source_sha": source_sha, "source_tree": source_tree}})))
             capacity = iol_capacity.safe_iol_capacity(iol_capacity.read_cycles(db, through=as_of), as_of=as_of)
-        hot = {"identity": shadow_key, "state": "HOT", "signal_result": "SAMPLES_READY",
+        hot = {"identity": paper_key, "state": "HOT", "signal_result": "SAMPLES_READY",
+               "entry_authority": False, "exit_priority": False,
                "strategy_source_at": as_of.isoformat(), "book_at": as_of.isoformat(),
                "pipeline": {"SIGNAL_READY": True, "STRATEGY_ELIGIBLE": True, "TRADEABLE": True}}
         engine = {"capacity": capacity, "phase": "OPEN", "preopen_digest": "a" * 64,
-                  "selected": [shadow_key] if elapsed != 60 else [], "telemetry": [hot]}
+                  "selected": [paper_key] if elapsed != 60 else [], "opened_priority": [],
+                  "telemetry": [hot] if elapsed != 60 else []}
         report = {"mode": "SHADOW", "status": "SHADOW_OBSERVING", "phase": "OPEN", "as_of": as_of.isoformat(),
+                  "session": as_of.date().isoformat(), "production_limits_modified": False,
+                  "source_identity": ledger_source_identity(store.path), "runtime_configuration": "c"*64,
                   "real_orders_sent": 0, "real_routes": "NOT_CALLED", "source_database_effect": "READ_ONLY",
-                  "factual_execution": "NOT_CALLED", "provider_requests": 0, "engines": {"SCALPING": engine}}
-        with EvidenceFiles(artifact_root(store.path) / "dynamic-shadow") as files:
-            files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report,
-                        "sha256": digest(report), "source_sha": source_sha, "source_tree": source_tree})
+                  "factual_execution": "NOT_CALLED", "provider_requests": 0, "engines": {
+                      "SCALPING": engine, "EQUITY_SPOT": {**engine, "selected": [], "telemetry": []}}}
+        with EvidenceFiles(root(store.path)) as files:
+            files.write(FILE, envelope(operational_report(report), {"status": "RETENTION_UNAVAILABLE"},
+                                       source_sha=source_sha, source_tree=source_tree))
 
     def window_rows(_connection, at, *, identities, rejections):
         return {key: {"fresh_trade_at": at, "points": [None]} for key in identities}
@@ -234,14 +240,14 @@ def test_worker_applies_iol_shadow_cap_to_whole_selection_and_recovers_baseline(
     assert [row["batch_limit"] for row in cycles] == [2, 1, 3, 2]
     assert [row["base_batch_limit"] for row in cycles] == [3, 3, 3, 3]
     assert [row["priority_source"] for row in cycles] == [
-        "SHADOW_SCALPING", "IOL_WEBSOCKET", "IOL_WEBSOCKET", "SHADOW_SCALPING"]
+        "PAPER_OPERATIONAL_SELECTION", "IOL_WEBSOCKET", "IOL_WEBSOCKET", "PAPER_OPERATIONAL_SELECTION"]
     assert [row["capacity_reason"] for row in cycles] == [
-        "IOL_SCALPING_SHADOW_PRIORITY", "IOL_SCALPING_SHADOW_NO_HOT_KEYS",
-        "IOL_CAPACITY_RATE_LIMITED", "IOL_SCALPING_SHADOW_PRIORITY"]
+        "IOL_SCALPING_PAPER_PRIORITY", "IOL_SCALPING_PAPER_NO_HOT_KEYS",
+        "IOL_CAPACITY_RATE_LIMITED", "IOL_SCALPING_PAPER_PRIORITY"]
     assert [bool(row.get("live_capacity_evidence_digest")) for row in cycles] == [True, True, False, True]
     assert [tuple(key for at, key in evaluated if at == when) for when in checked] == [
-        (shadow_key, ws_key), (ws_key,), (ws_key, next_ws, shadow_key), (shadow_key, ws_key)]
-    assert [row["shadow_prioritized_count"] for row in cycles] == [1, 0, 0, 1]
+        (paper_key, ws_key), (ws_key,), (ws_key, next_ws, paper_key), (paper_key, ws_key)]
+    assert [row["paper_prioritized_count"] for row in cycles] == [1, 0, 0, 1]
 
 
 def test_whole_art_wheel_survives_fast_cycles_and_dashboard_counts_rows(tmp_path, monkeypatch):

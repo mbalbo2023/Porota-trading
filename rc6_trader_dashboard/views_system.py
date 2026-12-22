@@ -39,15 +39,18 @@ def render(p, destination, tab):
             p, destination, tab, p.workers(), "Salud crítica", WORKERS, worker_detail, identity=False, evidence=False)
     if tab == "salud":
         state = p.runtime
+        worker_page = p.workers()
+        worker_states = {row.get("worker"): row.get("state") for row in worker_page.rows}
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
                                 "observer_state · reloj de proceso", kind="status"),
                          metric("Seguridad de órdenes reales", state.get("real_orders_sent"),
                                 "Contador factual; desconocido no equivale a cero", kind="number"),
-                         metric("Selector dinámico SHADOW", next((r["state"] for r in p.workers().rows
-                                if r["worker"] == "Selector dinámico SHADOW"), None),
-                                "Estado del selector en el corte", kind="status")))
+                         metric("Selector operativo PAPER", worker_states.get("Selector operativo PAPER"),
+                                "Prioridad de observación; sin autoridad BUY", kind="status"),
+                         metric("Aprendizaje SHADOW", worker_states.get("Aprendizaje SHADOW"),
+                                "Laboratorio; sin efecto sobre admisión PAPER", kind="status")))
         return "<div class='metric-grid'>" + cards + "</div>" + render_table(
-            p, destination, tab, p.workers(), "Salud de runtime y workers", WORKERS, worker_detail,
+            p, destination, tab, worker_page, "Salud de runtime y workers", WORKERS, worker_detail,
             identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
@@ -75,7 +78,7 @@ def render(p, destination, tab):
         cut = live if p.shadow_fresh else p.shadow_history
         pointer, manifest = cut.get("pointer", {}), cut.get("manifest", {})
         report, status = cut.get("report", {}), cut.get("status", {})
-        selector = p.shadow_worker()
+        selector = p.paper_selection_worker()
         selector_evidence = definition_list(selector, fields(
             "state|Estado del selector|status;source|Fuente del selector;as_of|Reloj del selector|datetime;"
             "age_seconds|Edad del recibo del selector (s)|number;freshness|Vigencia del selector|status"))
@@ -84,7 +87,17 @@ def render(p, destination, tab):
                 "last_success_at|Última publicación de selección|datetime;"
                 "detail.recibo_selección.sha256|Huella del recibo de selección;"
                 "detail.recibo_selección.file|Archivo del recibo de selección"),
-                "sistema-selector-shadow", 1, label="Recibo del selector SHADOW")
+                "sistema-selector-paper", 1, label="Recibo del selector PAPER")
+        timing = p.paper_selector_timing
+        scope = ("Recibo histórico PAPER · no constituye timing vigente de rueda."
+                 if timing.get("state") == "HISTORICAL_RECEIPT" else
+                 "Tiempo de cálculo del selector PAPER · recibo vinculado al corte; PID físico no acreditado desde el dashboard.")
+        selector_evidence += "<h3>Timing del selector PAPER</h3><p>" + e(scope) + "</p>"
+        selector_evidence += definition_list(timing, fields(
+            "state|Estado del timing|status;reason|Motivo;phase|Fase observada;"
+            "source_as_of|Reloj del corte|datetime;completed_at|Fin del cálculo|datetime;"
+            "selector_wall_seconds|Tiempo total (s)|number;selector_cpu_seconds|CPU total (s)|number;"
+            "poll_seconds|Cadencia configurada (s)|number"))
         if pointer and manifest and age(report.get("as_of"), p.now) is not None:
             quality = report.get("input_quality")
             truncated = quality.get("observation_read_truncated") if isinstance(quality, dict) else None
@@ -112,7 +125,7 @@ def render(p, destination, tab):
                 "<p>Los hitos separan implementación, revisión actual y campaña de poscierre. "
                 "M10 y M11 mantienen el bloqueo de órdenes reales.</p>"
                 "<a class='text-link' href='/sistema/validacion'>Ver hitos M0–M11</a></section>"
-                "<section class='panel' id='evidencia-selector-shadow'><h2>Selector SHADOW</h2>"
+                "<section class='panel' id='evidencia-selector-paper'><h2>Selector operativo PAPER</h2>"
                 + selector_evidence + "</section>"
                 "<section class='panel' id='evidencia-archivo-shadow'><h2>Archivo integral SHADOW</h2>"
                 + integrity + "</section>")

@@ -498,55 +498,44 @@ class Projection:
         return read_shadow(self.shadow_root, self.generation_reader)
 
     @cached_property
-    def live_selection(self):
+    def paper_selection_root(self):
+        from cg_paper_workspace import artifact_root
+        return artifact_root(self.store.path) / "paper-operational-selection"
+
+    @cached_property
+    def paper_selection_source_identity(self):
         if self.market_provider != "IOL_REST":
-            return {"state": "UNAVAILABLE", "reason": "LIVE_SELECTION_NOT_APPLICABLE", "report": {}}
-        from rc6_shadow_runtime.persistence import read_live_selection
-        return read_live_selection(self.shadow_root, as_of=self.now)
+            return None
+        from rc6_paper_selection_reader import paper_selection_source_identity
+        try:
+            return paper_selection_source_identity(self.store.path, self.store.connection)
+        except (OSError, ValueError, sqlite3.Error, AttributeError, KeyError, TypeError):
+            return None
+
+    @cached_property
+    def paper_selection(self):
+        """Sole operational selector evidence. Never read a SHADOW fallback."""
+        if self.market_provider != "IOL_REST":
+            return {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_NOT_APPLICABLE", "report": {}}
+        identity = self.paper_selection_source_identity
+        if identity is None:
+            return {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_DATASET_UNVERIFIED", "report": {}}
+        from rc6_paper_selection_reader import read_paper_operational_selection
+        return read_paper_operational_selection(self.paper_selection_root, as_of=self.now,
+                                                expected_source_identity=identity)
+
+    @cached_property
+    def paper_selector_timing(self):
+        from rc6_paper_selector_timing import read_paper_selector_timing
+        return read_paper_selector_timing(self.paper_selection_root, as_of=self.now,
+            selection=self.paper_selection, expected_source_identity=self.paper_selection_source_identity)
 
     @cached_property
     def live_learning(self):
+        # Explicit one-way learning consumer: PAPER observation -> SHADOW lab.
+        # This property is never used by operational cards or dispatch.
         from rc6_shadow_runtime.live_learning import read
-        return read(self.shadow_root, now=self.now, selection=self.live_selection)
-
-    @cached_property
-    def historical_selection(self):
-        """Read aggregate history only. Never reuse a past plan for live counts or admission."""
-        if self.live_selection.get("reason") != "LIVE_SELECTION_RELEASE_MISMATCH":
-            return {}
-        from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
-        from rc6_shadow_runtime.selection_measurements import FIELDS
-        try:
-            envelope = EvidenceFiles(self.shadow_root, payload_limit=4 * 1024**2).read(LIVE_SELECTION_FILE)
-            if not isinstance(envelope, dict) or envelope.get("schema") != LIVE_SELECTION_SCHEMA:
-                return {}
-            report = envelope["report"]
-            source, tree = envelope["source_sha"], envelope["source_tree"]
-            if (any(not isinstance(k, str) or not re.fullmatch("[0-9a-f]{40}", k) for k in (source, tree))
-                    or (source, tree) == (os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"))
-                    or envelope.get("status") == "FAIL_CLOSED" or digest(report) != envelope.get("sha256")
-                    or report.get("mode") != "SHADOW" or report.get("phase") != "OPEN"
-                    or report.get("status") != "SHADOW_OBSERVING" or report.get("source_database_effect") != "READ_ONLY"
-                    or report.get("factual_execution") != "NOT_CALLED" or report.get("real_routes") != "NOT_CALLED"
-                    or any(type(report.get(k)) is not int or report[k] != 0 for k in ("real_orders_sent", "provider_requests"))
-                    or age(report.get("as_of"), self.now) is None):
-                return {}
-            data = report["selection_measurements"]
-            currency = self.filters.get("currency") or "ARS"
-            cohort = data["by_currency"][currency]
-            if (data.get("schema") != "rc6.live-selection-measurements.v1" or data["as_of"] != report["as_of"]
-                    or data["entry_authority"] is not False or data["missing_plans"] != []
-                    or any(type(cohort.get(k)) is not int or not 0 <= cohort[k] <= cohort["evaluated"] for k in FIELDS)):
-                return {}
-            return {"as_of": report["as_of"], "source_sha": source, "source_tree": tree,
-                    "currency": currency, **{k: cohort[k] for k in FIELDS}}
-        except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            return {}
-
-    @cached_property
-    def last_selection_failure(self):
-        from rc6_shadow_runtime.persistence import read_last_selection_failure
-        return read_last_selection_failure(self.shadow_root, as_of=self.now)
+        return read(self.shadow_root, now=self.now, selection=self.paper_selection)
 
     @cached_property
     def selection_due(self):
@@ -555,45 +544,51 @@ class Projection:
 
     @property
     def selection_measurements(self):
-        return self.live_selection.get("report", {}).get("selection_measurements") or {}
+        cut = self.paper_selection
+        if cut.get("state") != "PAPER_OPERATIONAL_SELECTION":
+            return {}
+        data = cut.get("report", {}).get("selection_measurements")
+        return data if isinstance(data, dict) else {}
 
     @property
     def live_cohort(self):
         data = self.selection_measurements
-        if data.get("missing_plans"):
+        if data.get("missing_plans") != []:
             return {}
-        return data.get("by_currency", {}).get(self.filters.get("currency") or "ARS", {})
+        groups = data.get("by_currency")
+        cohort = groups.get(self.filters.get("currency") or "ARS") if isinstance(groups, dict) else None
+        if not isinstance(cohort, dict):
+            return {}
+        from rc6_shadow_runtime.selection_measurements import FIELDS
+        return (cohort if all(type(cohort.get(k)) is int and cohort[k] >= 0 for k in FIELDS)
+                and all(cohort[k] <= cohort["evaluated"] for k in FIELDS) else {})
+
+    def paper_selection_worker(self):
+        cut = self.paper_selection
+        report = cut.get("report", {})
+        verified = cut.get("state") == "PAPER_OPERATIONAL_SELECTION"
+        clock = report.get("as_of") if verified else None
+        return {"worker": "Selector operativo PAPER", "source": "operational-selection.json.gz · observación",
+                "state": "PAPER_OPERATIONAL_SELECTION" if verified else cut.get("reason") or UNKNOWN,
+                "code": cut.get("reason"), "as_of": clock, "last_attempt_at": cut.get("last_attempt_at"),
+                "last_success_at": cut.get("last_success_at"),
+                "age_seconds": age(clock, self.now), "heartbeat_budget_seconds": 120,
+                "freshness": freshness(clock, self.now, 120) if verified else UNKNOWN,
+                "real_orders_sent": report.get("real_orders_sent") if verified else None,
+                "detail": {"autoridad": "OBSERVATION_PRIORITY_ONLY" if verified else UNKNOWN,
+                           "autoridad_entrada": False,
+                           "recibo_selección": cut.get("retained_receipt") if verified else None}}
 
     def shadow_worker(self):
+        # Retain independent SHADOW learning liveness, not operational freshness.
         archived = self.shadow
-        if self.selection_due:
-            live = self.live_selection
-            fresh = live["state"] == "LIVE_SELECTION"
-            history = archived if archived.get("report") else self.shadow_history
-            success = live.get("last_success_at")
-            attempt = live.get("last_attempt_at")
-            failure = self.last_selection_failure if fresh else live
-            return {"worker": "Selector dinámico SHADOW", "source": "live-selection.json.gz · selector de rueda",
-                    "as_of": attempt, "last_success_at": success, "last_attempt_at": attempt,
-                    "age_seconds": age(attempt, self.now), "heartbeat_budget_seconds": 120,
-                    "freshness": "FRESH" if fresh else "STALE" if live["reason"] == "LIVE_SELECTION_STALE" else UNKNOWN,
-                    "state": "LIVE_SELECTION" if fresh else live["reason"], "code": live.get("reason") or "SHADOW_OBSERVING",
-                    "last_error": failure.get("last_error"), "real_orders_sent": 0 if fresh else None,
-                    "detail": {"selección": live.get("pointer", {}).get("generation_id"),
-                               "último_fallo": failure.get("last_attempt_at") if failure.get("last_error") else None,
-                               "causa_del_último_fallo": failure.get("error_details"),
-                               "archivo_integral": history.get("state"),
-                               "estado_publicación_integral": archived.get("state"),
-                               "generación_integral": history.get("pointer", {}).get("generation_id"),
-                               "hora_archivo": history.get("report", {}).get("as_of"),
-                               "recibo_selección": live.get("retained_receipt")}}
         idle = archived.get("idle")
         if archived["state"] == "SHADOW_IDLE_MARKET_CLOSED" and idle:
             from rc6_shadow_runtime.timing import POLL_SECONDS
             heartbeat = idle.get("heartbeat_at")
             budget = 60 + POLL_SECONDS
             grade = freshness(heartbeat, self.now, budget)
-            return {"worker": "Selector dinámico SHADOW", "source": "idle.json · referencia a CURRENT",
+            return {"worker": "Aprendizaje SHADOW", "source": "idle.json · referencia a CURRENT",
                     "state": archived["state"] if grade != UNKNOWN else UNKNOWN, "as_of": heartbeat,
                     "last_attempt_at": heartbeat, "last_success_at": idle.get("last_source_as_of"),
                     "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": budget, "freshness": grade,
@@ -603,7 +598,7 @@ class Projection:
         status = archived.get("status") or {}
         budget = self.shadow_liveness["budget_seconds"]
         as_of = status.get("as_of")
-        return {"worker": "Selector dinámico SHADOW", "source": "CURRENT.json · committed generation",
+        return {"worker": "Aprendizaje SHADOW", "source": "CURRENT.json · committed generation",
                 "state": archived["state"], "as_of": as_of, "age_seconds": age(as_of, self.now),
                 "heartbeat_budget_seconds": budget, "freshness": ("FRESH" if self.shadow_fresh else
                     freshness(archived.get("report", {}).get("as_of"), self.now, budget)
@@ -626,40 +621,6 @@ class Projection:
         budget, basis = generation_budget(self.shadow.get('status'))
         return {'budget_seconds':budget,'basis':basis,
                 'age_seconds':age(self.shadow.get('report',{}).get('as_of'),self.now)}
-
-    @property
-    def funnel_group(self):
-        """Use the same exact currency/channel cohort as the visible funnel."""
-        if not self.shadow_fresh:
-            return {}
-        funnel = self.shadow["report"].get("operational_funnel") or {}
-        groups = funnel.get("by_currency_channel") or []
-        groups = [row for row in groups if isinstance(row, dict) and isinstance(row.get("stages"), dict)]
-        currency, channel = self.filters.get("currency"), self.filters.get("channel")
-        if currency and channel:
-            return next((row for row in groups if row.get("currency") == currency
-                         and row.get("channel") == channel), {})
-        if channel:
-            return next((row for row in groups if row.get("channel") == channel), {})
-        if currency:
-            return (next((row for row in groups if row.get("currency") == currency and
-                          row.get("channel") == "NATIVE_FACTUAL"), None)
-                    or next((row for row in groups if row.get("currency") == currency), {}))
-        return (next((row for row in groups if row.get("channel") == "NATIVE_FACTUAL"), None)
-                or next(iter(groups), {}))
-
-    def funnel_stage(self, stage, channel):
-        """One measured stage within one channel/currency; never a cross-currency sum."""
-        if not self.shadow_fresh:
-            return None
-        groups = (self.shadow["report"].get("operational_funnel") or {}).get("by_currency_channel") or []
-        currency = self.filters.get("currency") or "ARS"
-        group = next((r for r in groups if isinstance(r, dict) and r.get("currency") == currency
-                      and r.get("channel") == channel and isinstance(r.get("stages"), dict)), None)
-        if group is None:
-            return None
-        value = group["stages"].get(stage, 0)
-        return value if type(value) is int and value >= 0 else None
 
     def daily_where(self, column, session=None):
         start = datetime.combine(session or self.now.astimezone(TZ).date(), datetime.min.time(), TZ)
@@ -873,42 +834,16 @@ class Projection:
                 row = s.query("SELECT COUNT(*) n FROM paper_positions WHERE source='PRODUCTION_PAPER' AND status='CLOSED' AND " + condition, params)
                 if row:
                     result["closed_today"] = row[0]["n"]
-        # A coherent but stale generation is historical evidence, not live HOT/SIGNAL.
-        funnel = self.shadow["report"].get("operational_funnel", {}) if self.shadow_fresh else {}
-        if isinstance(funnel, dict):
-            # The factual funnel producer publishes by_currency_channel/stages;
-            # the legacy top-level counts shape was only a test fixture. Never
-            # add distinct currencies or channels into a misleading total.
-            group = self.funnel_group
-            stages = group["stages"] if group else funnel.get("counts", funnel)
-            stages = stages if isinstance(stages, dict) else {}
-            mapping = {"ELIGIBLE": "STRATEGY_ELIGIBLE", "TRADEABLE": "TRADEABLE",
-                       "DISCOVERY": "DISCOVERY_TOUCHED", "WARM": "WARM", "HOT": "HOT",
-                       "SIGNAL": "SIGNAL_CANDIDATE", "ECONOMICS": "ECONOMICS_PASS",
-                       "RISK": "RISK_PASS", "PAPER": "PAPER_OPENED"}
-            for stage, native in mapping.items():
-                value = stages.get(native, 0) if group else stages.get(stage)
-                if isinstance(value, int) and value >= 0:
-                    result[stage] = value
-            if group and not self.filters.get("channel"):
-                # The candidate-signal producer owns this channel, separate
-                # from the native and universe cohorts of the visible funnel.
-                signal = self.funnel_stage("SIGNAL_CANDIDATE", "SHADOW_ENTRY_EXPERIMENT")
-                if signal is not None:
-                    result["SIGNAL"] = signal
-        # Live selection counts contractual identities once across the two plans.
+        # Observation counts must come from the exact PAPER cohort. Native
+        # ledger counts above are independent. No archives or SHADOW counts
+        # may manufacture an OPEN selection or a native BUY/fill stage.
         live = self.live_cohort
-        observation_channel = self.filters.get("channel") in {None, "UNIVERSE_SHADOW"}
-        mismatch = self.market_provider == "IOL_REST" and self.live_selection.get("reason") == "LIVE_SELECTION_RELEASE_MISMATCH"
-        if (self.selection_due or mismatch) and observation_channel:
+        if self.filters.get("channel") in {None, "PAPER_OPERATIONAL_SELECTION"}:
             for key, source in (("ELIGIBLE", "eligible"), ("TRADEABLE", "tradeable"), ("HOT", "hot"),
                                 ("WARM", "warm"), ("EXIT_PRIORITY", "exit_priority"),
                                 ("EVALUATED", "evaluated"), ("SIGNAL_EVALUATED", "signal_evaluated")):
                 result[key] = live.get(source)
             result["SIGNAL"] = live.get("signals") if live.get("signal_evaluated", 0) > 0 else None
-        elif self.shadow_fresh and not self.filters.get("channel") and group:
-            measured_hot = self.funnel_stage("HOT", "UNIVERSE_SHADOW")
-            result["HOT"] = measured_hot if measured_hot is not None else group["stages"].get("HOT")
         return result
 
     def position_scope(self, columns, *, closed, period=None, today=False):
@@ -1346,6 +1281,7 @@ class Projection:
                      "real_orders_sent_reason": "observer_state no acredita el contador de órdenes reales.",
                      "detail": runtime.get("detail")})
         rows.append(self.daily_risk_observation())
+        rows.append(self.paper_selection_worker())
         rows.append(self.shadow_worker())
         if not critical:
             scalp = next(r for r in rows if r.get("worker") == "Scalping")

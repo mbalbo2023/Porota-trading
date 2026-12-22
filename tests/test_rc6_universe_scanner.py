@@ -68,10 +68,10 @@ def test_bounded_sqlite_rotation_serves_all_scanner_families_and_terms(tmp_path,
 def test_equity_safe_limit_rotates_exact_measured_keys_only(monkeypatch):
     keys = _keys(("ACCIONES", "CEDEARS", "ETFS"))
     exact = {(k[0], k[1], k[4]): k for k in keys}
-    engine = {"selected": keys, "telemetry": [dict(identity=k, state="WARM",
+    engine = {"selected": keys, "telemetry": [dict(identity=k, state="WARM", entry_authority=False, exit_priority=False,
               pipeline={"TRADEABLE": True, "STRATEGY_ELIGIBLE": True}) for k in keys]}
-    monkeypatch.setattr(iol_capacity, "_verified_shadow_engine", lambda *_args: engine)
-    capacity = {"status": "SHADOW_RECOMMENDATION", "safe_limit": 1, "reason_codes": [],
+    monkeypatch.setattr(iol_capacity, "_verified_paper_engine", lambda *_args: engine)
+    capacity = {"status": "PAPER_OPERATIONAL_CAPACITY", "mode": "PRODUCTION_PAPER", "safe_limit": 1, "reason_codes": [],
                 "evidence_digest": GEN, "measured_identities": keys}
     previous, served = {}, []
     for _ in range(len(keys)):
@@ -80,7 +80,7 @@ def test_equity_safe_limit_rotates_exact_measured_keys_only(monkeypatch):
                 "feasible": True, "iol_adaptive_batch": {"dispatch_limit": 1}}
         selected, plan = iol_capacity.prioritize_paper_equities(
             tuple(exact)[:1], plan, exact, [], capacity, {}, as_of=AT)
-        assert len(selected) == plan["iol_shadow_selection"]["promoted_slots"] == 1
+        assert len(selected) == plan["iol_paper_selection"]["promoted_slots"] == 1
         assert plan["iol_equity_turns"] == [] and plan["opening_identities"] == []
         served.append(selected[0])
         previous = _started(plan, selected)
