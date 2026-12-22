@@ -140,6 +140,26 @@ def _fold_source(records):
     return merged, conflicts, rows[:16]
 
 
+def _attach_bound_references(groups, references):
+    """Attach compatible evidence in original order, without identity inference.
+
+    The old join examined every bound identity for each unbound reference.
+    Index only bases actually requested; preserve group, source and record
+    insertion order and all duplicates for the downstream conflict resolver.
+    """
+    if not references:
+        return
+    by_base = {}
+    for key, bound in groups.items():
+        base = (key[0], key[1], key[2], key[4])
+        if base in references:
+            by_base.setdefault(base, []).append(bound)
+    for base, sources in references.items():
+        for bound in by_base.get(base, ()):
+            for source, records in bound.items():
+                sources.setdefault(source, []).extend(records)
+
+
 def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
                 official_rows: list[dict[str, Any]] | None = None, *, as_of=None) -> dict[str, Any]:
     """Five-part identity joins; unbound legacy comparisons stay references.
@@ -166,13 +186,7 @@ def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
                     identity_reviews.append({"source": source, "source_path": row.get("source_path") or source,
                         "identity": list(key), "reason": "EXACT_IDENTITY_REQUIRED_OR_CONFLICTING",
                         "canonical_identity": None, "identity_assigned": False})
-    # Legacy missing-currency comparisons may show compatible reference values,
-    # without borrowing the complementary currency or inventing a PPI identity.
-    for base, sources in references.items():
-        for key, bound in groups.items():
-            if (key[0], key[1], key[2], key[4]) == base:
-                for source, records in bound.items():
-                    sources.setdefault(source, []).extend(records)
+    _attach_bound_references(groups, references)
     rows = []
     work = [(key, values, True) for key, values in sorted(groups.items())]
     work += [((base[0], base[1], base[2], "", base[3]), values, False) for base, values in sorted(references.items())]
