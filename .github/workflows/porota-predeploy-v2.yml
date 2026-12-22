@@ -221,8 +221,10 @@ jobs:
             cat "$STAGE/isolated-replay.json"
             jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED" and .native_fund_paper.status == "PASS" and .native_fund_paper.collected >= 14 and .native_fund_paper.executed == .native_fund_paper.collected and .native_fund_paper.skipped == 0' "$STAGE/isolated-replay.json" >/dev/null
           fi
-          # Fixed synthetic CPU/RSS and semantic parity guard from the qualified
-          # Python 3.12 V3 receipts, against this exact combined release image.
+          # Require exact semantic/ABI parity from the candidate image. CPU/RSS
+          # against the historical offhost runner is diagnostic only; physical
+          # performance is measured manually on the real wheel, not inferred
+          # from a different runner's timing. Nonzero process/OOM still blocks.
           pyparity="$(docker create "${common[@]}" --read-only --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,size=128m \
             -e PYTHONHASHSEED=0 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e TZ=UTC \
             -e POROTA_MODE=PRODUCTION_PAPER -e POROTA_EXECUTION_MODE=SIMULATION \
@@ -233,7 +235,7 @@ jobs:
           timeout 90 docker start -a "$pyparity" > "$STAGE/python-runtime-parity.json"
           cat "$STAGE/python-runtime-parity.json"
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$pyparity")" = '0|false'
-          jq -e '.status == "PASS" and .python == "3.12.16"' "$STAGE/python-runtime-parity.json" >/dev/null
+          jq -e '.schema == "porota.python.semantic-parity.v2" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .performance_scope == "OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY" and .runtime_performance == "NO_VERIFICADO"' "$STAGE/python-runtime-parity.json" >/dev/null
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
           code="$(docker create "${common[@]}" \
