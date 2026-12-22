@@ -281,3 +281,34 @@ def test_verified_terminal_failed_marks_only_proven_next_gap(tmp_path,monkeypatc
             blocked=ll.advance_from_paper(consumer,failed,clock=lambda:at,stop=Event())
         assert blocked["captured"]==1 and blocked["unresolved_sequence"]==2
         assert blocked["unresolved_reason"]=="DEFERRED_PRODUCER_ATTEMPT_UNVERIFIED"
+
+
+def test_production_iol_downstream_does_not_fall_back_to_open_evaluator(tmp_path, monkeypatch):
+    _env(monkeypatch)
+    # Even a disabled/invalid legacy feature flag cannot grant online learning
+    # authority to the isolated IOL follower.
+    monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING", "false")
+    cut=operational_report(core())
+    worker=SimpleNamespace(database="fixture", downstream_paper=True, market_provider="IOL_REST")
+    selection={"state":"PAPER_OPERATIONAL_SELECTION","report":cut}
+    with patch("rc6_paper_selection_contract.ledger_source_identity",return_value=cut["source_identity"]), \
+            patch.object(ll,"advance",side_effect=AssertionError("no in-market learning")), \
+            patch.object(ll,"block_unverified_active_epoch",return_value=None):
+        result=ll.advance_from_paper(worker,selection,clock=lambda:OPEN+timedelta(seconds=1),stop=Event())
+    assert result["status"]=="DEFERRED_CAPTURE_UNRESOLVED"
+    assert result["unresolved_reason"]=="DEFERRED_ACTIVATION_NO_DURABLE_PLANNED_SEQUENCE"
+    with patch.object(ll.entry_signals,"evaluate_runtime_entry_signals",side_effect=AssertionError("no learning")):
+        assert ll.advance(worker,cut,clock=lambda:OPEN,started=0,stop=Event(),paper_owned=True)["unresolved_reason"]=="DEFERRED_CLOSED_ONLY_LEARNING_REQUIRED"
+
+
+def test_production_iol_missing_handoff_does_not_run_incumbent(tmp_path,monkeypatch):
+    _env(monkeypatch)
+    db=source(tmp_path);root=tmp_path/"private"/"dynamic-shadow"
+    worker=SimpleNamespace(database=db,root=root,files=EvidenceFiles(root,protected=(db,)),
+                           downstream_paper=True,market_provider="IOL_REST")
+    selection=_scheduled_selection(1,10,"b"*64)
+    with patch("rc6_paper_selection_contract.ledger_source_identity",return_value=selection["report"]["source_identity"]), \
+            patch.object(ll,"advance",side_effect=AssertionError("no in-market learning")):
+        result=ll.advance_from_paper(worker,selection,clock=lambda:clock(1),stop=Event())
+    assert result["status"]=="DEFERRED_CAPTURE_UNRESOLVED"
+    assert result["unresolved_reason"]=="DEFERRED_INCUMBENT_HANDOFF_REQUIRED"
