@@ -26,7 +26,7 @@ MAX_BYTES = 8*1024**2
 MAX_STORAGE_ENTRIES = 4096
 RESERVE = 2*1024**3
 ZERO = "0"*64
-ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError)
+ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError)
 
 
 def _hex(value, n=64):
@@ -261,17 +261,35 @@ class Ledger:
         if self.db is not None:self.db.close();self.db=None
         if self.lock is not None:os.close(self.lock);self.lock=None
 
-    def _terminal(self,attempt,state,reason,report=None):
+    def _verify_report(self,attempt,report):
+        from rc6_paper_selection_reader import report_authority
+        if (not report_authority(report) or report.get("status")!="PAPER_SELECTION_OBSERVED" or report.get("phase")!="OPEN" or
+                report.get("session")!=self.session or report.get("source_identity")!=self.source_identity or
+                report.get("as_of")!=attempt["planned_as_of"] or report.get("planned_attempt")!=report_binding(attempt)):
+            raise ValueError("PAPER_PLANNED_REPORT_MISMATCH")
+
+    def _publication(self,attempt):
+        # The atomic JSON publication is the authority, not Python's
+        # in-memory container types (e.g. selected identity tuples).
+        from rc6_paper_selection_reader import _read, _retention, SCHEMA as PUBLICATION_SCHEMA, PUBLISHER
+        payload=_read(self.path.parent.parent)
+        report=payload.get("report")
+        if (set(payload)!={"schema","publisher","source_sha","source_tree","report","sha256","retained_receipt"}
+                or payload["schema"]!=PUBLICATION_SCHEMA or payload["publisher"]!=PUBLISHER
+                or payload["source_sha"]!=self.meta["source_sha"] or payload["source_tree"]!=self.meta["source_tree"]
+                or not isinstance(report,dict) or payload["sha256"]!=digest(report)):
+            raise ValueError("PAPER_PLANNED_REPORT_MISMATCH")
+        self._verify_report(attempt,report)
+        _retention(payload["retained_receipt"],report["as_of"])
+        return report,payload["sha256"]
+
+    def _terminal(self,attempt,state,reason,report=None,*,report_sha=None):
         if attempt["state"]!="STARTED":raise ValueError("PAPER_PLANNED_NOT_STARTED")
         value={k:v for k,v in attempt.items() if k not in {"state","terminal_sha","reason","selector_as_of","selector_digest"}}
         if report is not None:
-            from rc6_paper_selection_reader import report_authority
-            if (not report_authority(report) or report.get("status")!="PAPER_SELECTION_OBSERVED" or report.get("phase")!="OPEN" or
-                    report.get("session")!=self.session or report.get("source_identity")!=self.source_identity or
-                    report.get("as_of")!=attempt["planned_as_of"] or report.get("planned_attempt")!=report_binding(attempt)):
-                raise ValueError("PAPER_PLANNED_REPORT_MISMATCH")
+            self._verify_report(attempt,report)
         value.update(state=state,reason=reason,selector_as_of=report["as_of"] if report else None,
-                     selector_digest=digest(report) if report else None)
+                     selector_digest=(report_sha if report_sha is not None else digest(report)) if report else None)
         with self.db:
             changed=self.db.execute("UPDATE attempts SET terminal=?,terminal_sha=? WHERE seq=? AND terminal IS NULL AND terminal_sha IS NULL AND start_sha=?",
                                   (*_encode(value),attempt["sequence"],attempt["attempt_start_sha"]))
@@ -281,8 +299,18 @@ class Ledger:
     def _last(self):
         row=self.db.execute("SELECT seq,start,start_sha,terminal,terminal_sha FROM attempts ORDER BY seq DESC LIMIT 1").fetchone()
         if row is None:return None
-        item=_attempt(row,self.meta)
-        if item["state"]=="STARTED":return self.fail(item,"PAPER_PLANNED_PREVIOUS_UNRESOLVED")
+        item=_lookup(self.db,self.meta,row[0])
+        if item["state"]=="STARTED":
+            # An interrupted terminal write does not erase the original
+            # published observation. Recover only its exact current receipt;
+            # no source requery, inferred payload or retained quarter file.
+            try:
+                report,report_sha=self._publication(item)
+            except (FileNotFoundError,ValueError,TypeError,KeyError,AttributeError,OverflowError,EOFError):
+                return self.fail(item,"PAPER_PLANNED_PREVIOUS_UNRESOLVED")
+            # Transient I/O/SQLite failures propagate without minting a
+            # terminal result. The caller preserves PAPER observation authority.
+            return self._terminal(item,"COMMITTED","PAPER_PLANNED_COMMITTED",report,report_sha=report_sha)
         return item
 
     def reconcile_latest(self,root):
@@ -328,12 +356,13 @@ class Ledger:
     def commit(self,attempt,report):
         # A STARTED marker alone cannot bind an in-memory hypothetical report.
         # Re-read only the bounded exact atomic publication, never source DB.
-        from rc6_paper_selection_reader import _read
-        payload=_read(self.path.parent.parent)
-        if (payload.get("source_sha")!=self.meta["source_sha"] or payload.get("source_tree")!=self.meta["source_tree"] or
-                payload.get("sha256")!=digest(report) or payload.get("report")!=report):
+        published,report_sha=self._publication(attempt)
+        # Canonical JSON digest binds all values including nested arrays.
+        # A tuple and its wire-format list have the same canonical digest;
+        # object equality would falsely reject populated native plans.
+        if report_sha!=digest(report):
             raise ValueError("PAPER_PLANNED_REPORT_MISMATCH")
-        return self._terminal(attempt,"COMMITTED","PAPER_PLANNED_COMMITTED",report)
+        return self._terminal(attempt,"COMMITTED","PAPER_PLANNED_COMMITTED",published,report_sha=report_sha)
     def fail(self,attempt,reason="PAPER_PLANNED_ATTEMPT_FAILED"):return self._terminal(attempt,"FAILED",reason)
 
     def seal(self,at,*,continuity_verified):

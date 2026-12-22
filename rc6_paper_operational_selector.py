@@ -133,9 +133,15 @@ def run_worker(database, stop, *, clock_fn=None):
                             try:
                                 if report.get("status") == "PAPER_SELECTION_OBSERVED":journal.commit(attempt,report)
                                 else:journal.fail(attempt)
-                            except SCHEDULE_ERRORS:
+                            except SCHEDULE_ERRORS as error:
                                 schedule_reconciled=False
-                                LOG.warning("PAPER_PLANNED_TERMINAL_UNAVAILABLE")
+                                # No raw SQL/paths/report data; retain typed
+                                # diagnostics for recurring commit failures.
+                                reason=str(error)
+                                LOG.warning("PAPER_PLANNED_TERMINAL_UNAVAILABLE:%s",
+                                            reason if reason in {"PAPER_PLANNED_REPORT_MISMATCH","PAPER_PLANNED_TERMINAL_CONFLICT",
+                                                                 "PAPER_PLANNED_CHAIN_GAP","PAPER_PLANNED_ROW_BOUND"}
+                                            else type(error).__name__)
                     else:
                         report=worker.tick(at,live_selection=True)
                 try:

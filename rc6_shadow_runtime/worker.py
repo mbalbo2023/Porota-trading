@@ -1528,6 +1528,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     idle_heartbeat = 0.0
     deep_checked = 0.0
     last_paper_publication = None
+    pending_paper_publication = None
+    pending_paper_since = None
     last_legacy_continuation = None
     # The existing deployment contract observes two plus ten native cuts
     # after an image restart. Only then may CLOSED enter steady idle. A
@@ -1576,17 +1578,34 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                 published=read_paper_operational_selection(root(database),as_of=as_of,include_schedule=True)
                             else:
                                 published=read_paper_operational_selection(root(database),as_of=as_of)
-                            # Producer publishes file before finalizing durable
-                            # attempt. Retry the SAME token while STARTED; never
-                            # suppress the later COMMITTED receipt.
-                            if (published.get("schedule") or {}).get("state")!="STARTED":
-                                last_paper_publication=token
+                            # A producer publication and the small diagnostic
+                            # SQLite terminal commit are independently atomic.
+                            # A transient read/lock may appear as NO_VERIFICADO
+                            # rather than STARTED; neither proves a missing cut.
+                            # Retry the SAME token within one native budget;
+                            # never poll an unchanged broken receipt indefinitely.
+                            if pending_paper_publication!=token:
+                                pending_paper_publication=token
+                                pending_paper_since=time.monotonic()
+                            schedule=published.get("schedule") or {}
+                            retry_window=time.monotonic()-pending_paper_since<POLL_SECONDS
+                            retryable=wants_schedule and (
+                                schedule.get("state")=="STARTED" or
+                                (schedule.get("state")=="NO_VERIFICADO" and schedule.get("reason") in
+                                    {"PAPER_PLANNED_UNVERIFIED","PAPER_PLANNED_ATTEMPT_NOT_FOUND"}) or
+                                (published.get("state")=="NO_VERIFICADO" and published.get("reason") in
+                                    {"PAPER_SELECTION_UNVERIFIED","PAPER_SELECTION_NOT_PUBLISHED"}))
+                            if not (retryable and retry_window):
                                 downstream=advance_from_paper(worker,published,clock=clock_fn,stop=stop)
-                                if wants_schedule:
-                                    publish_deferred_status(worker,downstream,clock=clock_fn,phase="OPEN",selection=published)
-                                if isinstance(downstream,dict):
-                                    LOG.info("SHADOW_DEFERRED_PROGRESS status=%s backlog=%s real_orders_sent=0",
-                                             downstream.get("status"),downstream.get("backlog"))
+                                retry_downstream=(wants_schedule and isinstance(downstream,dict) and
+                                                  downstream.get("status")=="DEFERRED_STATUS_UNAVAILABLE")
+                                if not (retry_downstream and retry_window):
+                                    last_paper_publication=token
+                                    if wants_schedule:
+                                        publish_deferred_status(worker,downstream,clock=clock_fn,phase="OPEN",selection=published)
+                                    if isinstance(downstream,dict):
+                                        LOG.info("SHADOW_DEFERRED_PROGRESS status=%s backlog=%s real_orders_sent=0",
+                                                 downstream.get("status"),downstream.get("backlog"))
                     except (OSError, ValueError, KeyError, TypeError):
                         LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
                     # The regular committed-input capture has priority. This

@@ -186,6 +186,15 @@ def test_actual_producer_ledger_reader_consumer_and_sealed_bridge(tmp_path,monke
             at=OPEN+timedelta(seconds=offset)
             planned=ledger.begin(at)
             current=producer.tick(at,live_selection=True,planned_attempt=planned)
+            pending=read_paper_operational_selection(namespace,as_of=at,include_schedule=True)
+            assert pending["schedule"]["state"]=="STARTED"
+            with patch.object(entry,"evaluate_runtime_entry_signals",side_effect=AssertionError("live forbidden")), \
+                    patch.object(lab,"evaluate_runtime_lab",side_effect=AssertionError("live forbidden")):
+                for unavailable in (pending,{**pending,"schedule":{"state":"NO_VERIFICADO","reason":"PAPER_PLANNED_UNVERIFIED"}}):
+                    waiting=ll.advance_from_paper(consumer,unavailable,clock=lambda:at,stop=stop)
+                    assert waiting["status"]=="DEFERRED_STATUS_UNAVAILABLE"
+                    assert waiting["last_planned_sequence"]==planned["sequence"]-1
+                    assert waiting["unresolved_sequence"] is None
             ledger.commit(planned,current)
             received=read_paper_operational_selection(namespace,as_of=at,include_schedule=True)
             with patch.object(entry,"evaluate_runtime_entry_signals",side_effect=AssertionError("live forbidden")), \
@@ -232,3 +241,43 @@ def test_bounded_analytics_receipt_identity_counters_and_private_raw_excluded(tm
     assert actual["unresolved_reason"] is None and "raw_payload" not in actual
     assert actual["retained_epoch_limit"]==deferred.MAX_EPOCHS and actual["archive_custody_required"] is False
     assert actual["decision_effect"]=="NONE" and actual["real_orders_sent"]==0
+
+
+def test_verified_terminal_failed_marks_only_proven_next_gap(tmp_path,monkeypatch):
+    from rc6_paper_selector_schedule import Ledger
+    from rc6_paper_selection_contract import root,ledger_source_identity
+    from rc6_shadow_runtime.worker import ShadowRuntime
+    from tests.test_rc6_shadow_runtime_wiring import make_store,PRE
+    _env(monkeypatch)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
+    store,_=make_store(tmp_path,count=1)
+    namespace=root(store.path);identity=ledger_source_identity(store.path)
+    producer=ShadowRuntime(store.path,evidence_root=namespace,source_roots=[],paper_selection_owner=True)
+    producer.tick(PRE,live_selection=True)
+    consumer=ShadowRuntime(store.path,evidence_root=namespace.parent/"dynamic-shadow",
+                           source_roots=[],downstream_paper=True)
+    with Ledger(namespace,OPEN.date().isoformat(),identity) as ledger:
+        first=ledger.begin(OPEN+timedelta(seconds=1))
+        report=producer.tick(OPEN+timedelta(seconds=1),live_selection=True,planned_attempt=first)
+        ledger.commit(first,report)
+        cut=read_paper_operational_selection(namespace,as_of=OPEN+timedelta(seconds=1),include_schedule=True)
+        result=ll.advance_from_paper(consumer,cut,clock=lambda:OPEN+timedelta(seconds=1),stop=Event())
+        assert result["captured"]==1
+        # Merely reading the old publication after its window cannot prove a
+        # new sequence was missed.
+        stale=ll.advance_from_paper(consumer,cut,clock=lambda:OPEN+timedelta(seconds=32),stop=Event())
+        assert stale["unresolved_sequence"] is None
+        at=OPEN+timedelta(seconds=31)
+        attempt=ledger.begin(at)
+        producer.tick(at,live_selection=True,planned_attempt=attempt)
+        ledger.fail(attempt)
+        failed=read_paper_operational_selection(namespace,as_of=at,include_schedule=True)
+        assert failed["schedule"]["state"]=="FAILED"
+        with patch.object(entry,"evaluate_runtime_entry_signals",side_effect=AssertionError("live forbidden")), \
+             patch.object(lab,"evaluate_runtime_lab",side_effect=AssertionError("live forbidden")):
+            false_proof={**failed,"schedule":{**failed["schedule"],"epoch":"c"*64}}
+            waiting=ll.advance_from_paper(consumer,false_proof,clock=lambda:at,stop=Event())
+            assert waiting["unresolved_sequence"] is None
+            blocked=ll.advance_from_paper(consumer,failed,clock=lambda:at,stop=Event())
+        assert blocked["captured"]==1 and blocked["unresolved_sequence"]==2
+        assert blocked["unresolved_reason"]=="DEFERRED_PRODUCER_ATTEMPT_UNVERIFIED"

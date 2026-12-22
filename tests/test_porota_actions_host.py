@@ -78,6 +78,67 @@ class HostTransportTests(unittest.TestCase):
                 **receipt['paper_exit_continuity'], 'native_prefixes_verified_after_start': False}},
                 self.release, 0, fi_admin=request)
 
+    def test_incomplete_learning_custody_is_exact_and_never_completed(self):
+        plan = {'schema': 'rc6.shadow-deferred-incomplete-custody.v1', 'state': 'INCOMPLETE_CUSTODY_READY',
+                'source_sha': 'd'*40, 'source_tree': 'e'*40, 'session': '2026-12-22',
+                'producer_epoch': '1'*64, 'source_identity': '2'*64, 'seal_sha': '3'*64,
+                'final_terminal_sha': '4'*64, 'journal_head': '5'*64, 'raw_sha256': '6'*64,
+                'selector_sha256': '7'*64, 'final_sequence': 627, 'committed_attempts': 326,
+                'failed_attempts': 301, 'planned_base': 3, 'captured': 2, 'processed': 0,
+                'backlog': 2, 'unresolved_sequence': 6, 'raw_bytes': 589824, 'selector_bytes': 1048576,
+                'unresolved_reason': 'DEFERRED_PRODUCER_ATTEMPT_UNVERIFIED',
+                'real_orders_sent': 0, 'provider_requests': 0, 'seal_complete': False,
+                'continuity_verified': True, 'bridge_present': False, 'learning_complete': False,
+                'decision_effect': 'NONE', 'source_database_effect': 'READ_ONLY',
+                'external_custody': 'NOT_CLAIMED', 'disposal': 'NOT_AUTHORIZED'}
+
+        def build(changes=None):
+            value = {**plan, **(changes or {})}
+            value['plan_sha256'] = host._custody_digest(value)
+            proof = {**value, 'state': 'INCOMPLETE_CUSTODY_VERIFIED', 'custody': 'LOCAL_TERMINAL_INCOMPLETE'}
+            proof['receipt_sha256'] = host._custody_digest(proof)
+            image = {'source_sha': value['source_sha'], 'source_tree': value['source_tree'],
+                     'image_id': 'sha256:'+'8'*64, 'scope': 'EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY',
+                     'release_manifest_sha256': '9'*64}
+            coordinates = {k: value[k] for k in ('source_sha', 'source_tree', 'session', 'producer_epoch')}
+            entry = {'state': 'INCOMPLETE_CUSTODY_VERIFIED', 'candidate_sha': self.release['source_sha'],
+                     'candidate_tree': self.release['source_tree'], 'predecessor_sha': value['source_sha'],
+                     'predecessor_tree': value['source_tree'], 'predecessor_attempt': '99-1',
+                     'predecessor_image_id': image['image_id'], 'plan': value, 'receipt': proof}
+            return {**self.receipt, 'deferred_incomplete_custody': [entry],
+                    'deferred_recovery_custody': [image],
+                    'deferred_deploy_continuity': {'state': 'UNBRIDGED_EVIDENCE', 'phase': 'CLOSED',
+                    'recovery_state': 'INCOMPLETE_CUSTODY_VERIFIED', 'unbridged': [coordinates],
+                    'incomplete_plan_sha256': value['plan_sha256'], 'predecessor_image_custody_verified': True,
+                    'predecessor_image_retained': True}}
+
+        valid = build()
+        host.validate_runtime_receipt(valid, self.release, 0)
+        for key, value in (('learning_complete', True), ('bridge_present', True), ('seal_complete', True),
+                           ('continuity_verified', False), ('failed_attempts', 0), ('unresolved_sequence', 7),
+                           ('real_orders_sent', False), ('provider_requests', 1), ('decision_effect', 'PAPER'),
+                           ('disposal', 'AUTHORIZED')):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt(build({key: value}), self.release, 0)
+        for key in ('deferred_incomplete_pending', 'fi_admin_pending_custody'):
+            with self.assertRaisesRegex(ValueError, 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt({**valid, key: {}}, self.release, 0)
+        for key in ('deferred_incomplete_custody', 'deferred_recovery_custody'):
+            with self.assertRaisesRegex(ValueError, 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt({**valid, key: []}, self.release, 0)
+        tampered = copy.deepcopy(valid)
+        tampered['deferred_incomplete_custody'][0]['receipt']['raw_bytes'] += 1
+        with self.assertRaisesRegex(ValueError, 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt(tampered, self.release, 0)
+        tampered = copy.deepcopy(valid)
+        tampered['deferred_deploy_continuity']['predecessor_image_retained'] = False
+        with self.assertRaisesRegex(ValueError, 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt(tampered, self.release, 0)
+        # Historical valid custody is carried forward, not tied to a new promotion.
+        next_release = {**self.release, 'source_sha': 'f'*40, 'source_tree': '0'*40}
+        host.validate_runtime_receipt({**valid, **next_release,
+            'deferred_deploy_continuity': {'state': 'NO_ACTIVE_EPOCH'}}, next_release, 0)
+
     def test_green_exit_does_not_substitute_runtime_evidence(self):
         for key, value in [('state', 'DESPLEGADO'), ('phase', 'POSTFLIGHT'), ('source_sha', 'f'*40),
                            ('image_id', 'sha256:'+'f'*64), ('real_orders_sent', None),
