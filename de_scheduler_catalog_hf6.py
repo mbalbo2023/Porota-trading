@@ -133,9 +133,9 @@ def active_internal_jobs(worker_keys=()) -> tuple[InternalJob, ...]:
 
 
 SYSTEMD_DESCRIPTIONS = {
-    "porota-introspection-rc6.timer": "Genera la introspección funcional RC6 cada hora, al minuto 15.",
-    "porota-introspection-publish-rc6.timer": "Publica la copia sanitizada RC6 al minuto 20; GitHub nunca controla el runtime.",
-    "porota-scheduler-export-rc6.timer": "Actualiza cada minuto el inventario systemd sanitizado del dashboard.",
+    "porota-introspection-rc6.timer": "Genera la introspección funcional RC6 cada hora, al minuto 35.",
+    "porota-introspection-publish-rc6.timer": "Publica la copia sanitizada RC6 al minuto 42 (demora aleatoria hasta 30 s); GitHub nunca controla el runtime.",
+    "porota-scheduler-export-rc6.timer": "Actualiza cada cinco minutos el inventario systemd sanitizado del dashboard.",
     "porota-contract-evidence-hf6.timer": "Actualiza Contract Evidence HF6 read-only y conserva historial/versiones de cambios.",
     "porota-log-export-hf6.timer": "Exporta snapshots sanitizados y acotados de logs del observer/dashboard para la UI.",
     "porota-preopen.timer": "LEGACY: pre-open monolítico fuera del flujo operativo RC6.",

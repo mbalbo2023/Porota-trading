@@ -3312,32 +3312,39 @@ def _iol_sampling_feasibility(plan, selected_focus):
 
 
 def _economic_shadow_summary(store):
-    """Resume la jornada local sin reinterpretar decisiones historicas."""
+    """SQL projection for the whole ART day, including invalid evidence."""
     today = datetime.now(TZ).date()
-    result = {"evaluated": 0, "passed": 0, "failed": 0,
-              "opened_with_failure": 0, "blocked_with_failure": 0}
+    start = datetime.combine(today, datetime.min.time(), tzinfo=TZ)
+    end = start + timedelta(days=1)
+    # Native receipts use JSON booleans. Never coerce malformed strings or
+    # parse/transport complete decision payloads through the scanner.
     with store.connect() as c:
-        rows = c.execute("""SELECT evaluated_at,final_result,detail_json
-          FROM trade_gate_evaluations ORDER BY id DESC LIMIT 5000""").fetchall()
-    for evaluated_at, final_result, detail_json in rows:
-        try:
-            evaluated = datetime.fromisoformat(str(evaluated_at).replace("Z", "+00:00"))
-            if evaluated.astimezone(TZ).date() != today:
-                continue
-            economics = json.loads(detail_json or "{}").get("economics")
-            if not isinstance(economics, dict) or "passed" not in economics:
-                continue
-        except (ValueError, TypeError, json.JSONDecodeError):
-            continue
-        result["evaluated"] += 1
-        if bool(economics["passed"]):
-            result["passed"] += 1
-        else:
-            result["failed"] += 1
-            if final_result == "OPENED_SIMULATED":
-                result["opened_with_failure"] += 1
-            elif final_result == "BLOCKED":
-                result["blocked_with_failure"] += 1
+        row = c.execute("""
+          WITH receipt AS MATERIALIZED (
+            SELECT final_result,
+              CASE WHEN NOT json_valid(detail_json) THEN 'invalid'
+                   WHEN json_type(detail_json) != 'object' THEN 'invalid'
+                   WHEN json_type(detail_json,'$.economics') IS NULL THEN 'absent'
+                   WHEN json_type(detail_json,'$.economics') != 'object' THEN 'invalid'
+                   WHEN json_type(detail_json,'$.economics.passed') IS NULL THEN 'absent'
+                   WHEN json_type(detail_json,'$.economics.passed') IN ('true','false')
+                     THEN json_type(detail_json,'$.economics.passed')
+                   ELSE 'invalid' END AS verdict
+              FROM trade_gate_evaluations
+              WHERE julianday(evaluated_at)>=julianday(?)
+                AND julianday(evaluated_at)<julianday(?)
+          )
+          SELECT count(*) FILTER (WHERE verdict IN ('true','false')),
+                 count(*) FILTER (WHERE verdict='true'),
+                 count(*) FILTER (WHERE verdict='false'),
+                 count(*) FILTER (WHERE verdict='false' AND final_result='OPENED_SIMULATED'),
+                 count(*) FILTER (WHERE verdict='false' AND final_result='BLOCKED'),
+                 count(*) FILTER (WHERE verdict='invalid')
+          FROM receipt""", (start.isoformat(), end.isoformat())).fetchone()
+    result = dict(zip(("evaluated", "passed", "failed",
+                       "opened_with_failure", "blocked_with_failure"), row[:5]))
+    if row[5]:
+        result["invalid_evidence"] = row[5]
     return result
 
 
@@ -3358,6 +3365,12 @@ def _publish_economic_shadow_health(store):
     else:
         state = "VERDE"
         detail = f"Evaluadas={summary['evaluated']}; todas superaron el umbral económico."
+    if summary.get("invalid_evidence"):
+        # An unknown receipt must not make the health projection green;
+        # preserve RED if a known binding violation was found.
+        if state != "ROJO":
+            state = "AMARILLO"
+        detail += f" Evidencia económica inválida={summary['invalid_evidence']}."
     detail += (" BINDING bloquea toda señal que no cubra costos y reward/risk neto; "
                "no habilita dinero real." if binding else
                " SHADOW valida el pipeline; no demuestra rentabilidad ni habilita dinero real.")

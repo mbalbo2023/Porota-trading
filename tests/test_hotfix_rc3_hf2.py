@@ -211,3 +211,42 @@ def test_dashboard_expone_binding_y_guardas_hf3(tmp_path, monkeypatch):
     else:
         assert "PORTÓN ECONÓMICO OBLIGATORIO" in page
         assert "Economía matemática SHADOW" in page
+
+
+def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch):
+    store = engine.PaperStore(str(tmp_path / "economic.db"))
+    observer._support_schema(store)
+    current = datetime.now(observer.TZ)
+    previous = current - timedelta(days=1)
+    insert = """INSERT INTO trade_gate_evaluations
+        (evaluated_at,decision_key,symbol,technical_gate,ai_gate,
+         patrimonial_gate,final_result,reason,paper_id,detail_json)
+        VALUES(?,?,'GGAL','APPROVE','NOT_USED','APPROVE',?,'test',NULL,?)"""
+    with store.connect() as conn:
+        conn.executemany(insert, [
+            (current.astimezone(timezone.utc).isoformat(), f"day-{i}", "BLOCKED",
+             '{"economics":{"passed":false}}') for i in range(5002)
+        ])
+        conn.execute(insert, (current.isoformat(), "good", "OPENED_SIMULATED",
+                             '{"economics":{"passed":true}}'))
+        conn.execute(insert, (previous.isoformat(), "previous", "OPENED_SIMULATED",
+                             '{"economics":{"passed":false}}'))
+        for i, detail in enumerate(('[]', 'invalid', '{"economics":{"passed":"false"}}')):
+            conn.execute(insert, (current.isoformat(), f"invalid-{i}", "OPENED_SIMULATED", detail))
+        conn.execute(insert, (current.isoformat(), "no-economics", "HOLD", '{}'))
+        plan = conn.execute("""EXPLAIN QUERY PLAN SELECT detail_json
+            FROM trade_gate_evaluations WHERE julianday(evaluated_at)>=julianday(?)
+            AND julianday(evaluated_at)<julianday(?)""",
+            (previous.isoformat(), (current+timedelta(days=1)).isoformat())).fetchall()
+        assert any("idx_gate_economic_session" in str(tuple(row)) for row in plan)
+    assert observer._economic_shadow_summary(store) == {
+        "evaluated": 5003, "passed": 1, "failed": 5002,
+        "opened_with_failure": 0, "blocked_with_failure": 5002,
+        "invalid_evidence": 3,
+    }
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "BINDING")
+    observer._publish_economic_shadow_health(store)
+    with store.connect() as conn:
+        row = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
+    assert row["state"] == "AMARILLO"
+    assert "inválida=3" in row["detail"]

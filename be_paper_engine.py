@@ -576,6 +576,8 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_gate_hold_session
               ON trade_gate_evaluations(julianday(evaluated_at))
               WHERE final_result IN ('HOLD','BLOCKED');
+            CREATE INDEX IF NOT EXISTS idx_gate_economic_session
+              ON trade_gate_evaluations(julianday(evaluated_at));
             CREATE TABLE IF NOT EXISTS decision_evidence_snapshots(
               decision_key TEXT PRIMARY KEY, captured_at TEXT NOT NULL,
               schema_version TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
