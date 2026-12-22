@@ -1701,10 +1701,10 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
-                if downstream_iol:
+                if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
                     try:
-                        run_closed(worker.database, as_of, clock=clock_fn)
+                        run_closed(database, as_of, clock=clock_fn)
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
