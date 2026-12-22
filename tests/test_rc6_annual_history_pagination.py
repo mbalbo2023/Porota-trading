@@ -181,3 +181,30 @@ def test_full_source_reported_adjustment_survives_http_and_pager(tmp_path):
     assert filters["adjustment_basis"] == key
     detail, _ = build_page("/analitica/anual", filters, file)
     assert "ANNUAL_REFERENCE_ONLY" in detail and key in detail and "1 barra consultada" in detail
+
+
+def test_historical_table_and_dialog_distinguish_same_symbol_market_and_settlement(tmp_path):
+    path = tmp_path / "history.db"
+    stamp = "2026-12-18T20:01:00+00:00"
+    identities = {("BYMA", "A-24HS"), ("BYMA", "INMEDIATA"), ("BCBA", "A-24HS")}
+    with sqlite3.connect(path) as db:
+        db.executescript(DDL)
+        db.executemany("INSERT INTO history_canonical_v2 VALUES(" + ",".join("?" * 24) + ")",
+                       (("GGAL", "ACCIONES", market, "ARS", settlement, "2026-12-18",
+                         "RAW", "RAW_NO_ADJUSTMENT", 100, 102, 99, 101, 10, "QUANTITY", "FIXTURE",
+                         0, 1, stamp, None, stamp, stamp, stamp, 1, "{}")
+                        for market, settlement in identities))
+    html, _ = build_page("/analitica/historico", {}, path)
+    view = BeautifulSoup(html, "html.parser")
+    seen = set()
+    for row in view.select("tr[data-row]"):
+        identity = tuple(row.select_one(f"td[data-label='{label}']").get_text(strip=True)
+                         for label in ("Mercado", "Plazo de liquidación"))
+        assert identity in identities
+        detail = {part.dt.get_text(strip=True): part.dd.get_text(strip=True)
+                  for part in row.select("dialog dl > div")}
+        assert (detail["Mercado"], detail["Plazo de liquidación"]) == identity
+        seen.add(identity)
+    assert seen == identities
+    assert {(ident[2], ident[4]) for _, params in series_links(html)
+            for ident in [json.loads(params["identity"])]} == identities

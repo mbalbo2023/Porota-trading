@@ -361,15 +361,18 @@ def value_html(row, field):
         if not value:
             return "El archivo no publicó secciones de referencia."
         parts = []
+        def reported_clock(raw, missing):
+            shown = clock(raw, include_year=True)
+            return e(missing) if shown == UNKNOWN else f"<time datetime='{e(raw)}'>{e(shown)}</time>"
         for key, section in value.items():
-            observed = clock_text(section.get("as_of"), missing="sin observación válida publicada")
-            attempted = clock_text(section.get("last_attempt_at"), missing="sin reloj de intento")
+            observed = reported_clock(section.get("as_of"), "sin observación válida publicada")
+            attempted = reported_clock(section.get("last_attempt_at"), "sin reloj de intento")
             state = section.get("state") or "Sin clasificación"
             raw = section.get("raw_source_state")
             source = f" · origen {e(raw)}" if raw and raw != state else ""
             parts.append(f"<li><b>{e(key)}</b> · {e(state)}{source}"
                          f" · {e(section.get('transport') or 'transporte no publicado')} · sólo referencia"
-                         f" · intento {e(attempted)} · última observación {e(observed)}"
+                         f" · intento {attempted} · última observación {observed}"
                          " · la sección no publica un reloj nativo de libro</li>")
         return "<ul>" + "".join(parts) + "</ul>"
     if field.kind == "status":
@@ -557,7 +560,7 @@ def table(page, title, columns, extra=(), *, path="", filters=None, table_id="ma
         if not identity and row.get("grain") == "IOL_MARKETDATA":
             drawer_fields = tuple(f for f in drawer_fields
                                   if f.key not in {"entry_authority", "conflicts", "next_check", "last_success_at"})
-            drawer_fields += fields("book_clock|Reloj del libro del mismo recibo|time")
+            drawer_fields += fields("book_clock|Reloj del libro del mismo recibo|datetime")
         if not identity and row.get("grain") == "SERVICE_CHECK":
             # The internal PAPER checker publishes a check and a receipt, not
             # provider/event clocks or market-data quality for an instrument.

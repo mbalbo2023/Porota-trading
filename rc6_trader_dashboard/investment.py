@@ -183,20 +183,24 @@ def _families(p):
         if row.get("as_of") and row.get("eligible") is not None:
             scan = (f"<p>Elegibles · {e(row['eligible'])}. Seleccionadas · {e(row['selected'])}. "
                     f"Pares frescos · {e(row['fresh_pairs'])}. {e(clock_text(row['as_of']))}.</p>")
-        route = {"ACCIONES": "/trading/equity-spot", "CEDEARS": "/trading/equity-spot",
-                 "ETFS": "/trading/equity-spot", "FUTUROS": "/trading/derivados",
-                 "OPCIONES": "/trading/derivados"}.get(
-                     family, "/trading?" + urlencode({"family_view": "motores", "family": family}))
+        if family in {"ACCIONES", "CEDEARS", "ETFS"}:
+            route, motor_label = "/trading/equity-spot", "Mesa Equity Spot · acciones, CEDEARs y ETF"
+        elif family in {"FUTUROS", "OPCIONES"}:
+            route, motor_label = "/trading/derivados", "Mesa de derivados · futuros y opciones"
+        else:
+            route = "/trading?" + urlencode({"family_view": "motores", "family": family})
+            motor_label = "Motor de " + FAMILIES[family]
         series = (f"<a class='button' href='{_url(family=family)}'>Histórico de {e(FAMILIES[family])}</a>"
                   if family in {"ACCIONES", "CEDEARS", "ETFS", "FCI"} else "")
         items.append(f"<details class='metric-card' id='invest-{family}'><summary>{e(FAMILIES[family])} · "
                      f"{e(row.get('state') or 'Sin corte')}</summary><p>{e(note)}</p>"
                      f"<p>{e(row.get('reason') or 'Sin control de mercado para la familia.')}</p>{scan}"
-                     f"<nav class='pager'><a class='button' href='{e(route)}'>Motor de {e(FAMILIES[family])}</a>"
+                     f"<nav class='pager'><a class='button' href='{e(route)}'>{e(motor_label)}</a>"
                      f"{series}</nav></details>")
     return ("<section class='panel' id='investment-families'><h2>Qué evaluar en cada familia</h2>"
             "<p>El escáner mide actividad. La aptitud contractual, la liquidez, el plazo y el riesgo se comprueban "
-            "por separado. Abrí una familia para consultar el motor y su evidencia.</p>"
+            "por separado. Las mesas Equity Spot y Derivados agrupan varias familias, sin un filtro oculto. "
+            "Los demás enlaces abren el motor de su familia y su evidencia.</p>"
             "<div class='metric-grid'>" + "".join(items) + "</div></section>")
 
 

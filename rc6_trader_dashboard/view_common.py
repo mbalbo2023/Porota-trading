@@ -237,7 +237,7 @@ def worker_detail(row):
         columns = fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;"
                          "last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
         return tuple(field for field in columns if row.get(field.key) is not None)
-    columns = WORKER_EVIDENCE + fields("observed_state|Último estado publicado|status;detail|Detalle del productor")
+    columns = WORKER_EVIDENCE + fields("observed_state|Último estado publicado;detail|Detalle del productor")
     columns = tuple(field for field in columns if field.key == "source" or row.get(field.key))
     if row.get("source") == "observer_state":
         return columns + fields("real_orders_sent|Órdenes reales|count")
@@ -251,8 +251,8 @@ def worker_detail(row):
     return columns
 
 
-SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;check_freshness|Frescura del chequeo|status;as_of|Chequeo|time")
-SOURCE_DETAIL = fields("observed_state|Último estado registrado|status;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|time;receipt_clock|Receipt / capture clock|time;lkg|Last Known Good|time;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico de la fuente")
+SOURCES = fields("component|Fuente / scope;state|Estado|status;role|Autoridad;check_freshness|Frescura del chequeo|status;as_of|Chequeo|datetime")
+SOURCE_DETAIL = fields("observed_state|Último estado registrado;check_freshness|Frescura del chequeo|status;data_freshness|Frescura del dato|status;data_quality|Calidad de datos;decision_effect|Efecto en decisiones;checked_age_seconds|Edad del chequeo (s)|number;cadence|Cadencia / autoridad;provider_clock|Provider / event clock|datetime;receipt_clock|Receipt / capture clock|datetime;lkg|Last Known Good|datetime;scope|Campos/familias afectados;conflicts|Conflictos;detail|Diagnóstico de la fuente")
 
 
 def source_detail(row):

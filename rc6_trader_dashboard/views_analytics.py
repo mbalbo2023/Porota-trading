@@ -514,7 +514,8 @@ def render(p, destination, tab):
             navigation += ("<details class='panel'><summary>Series anuales de esta página</summary><ul>"
                            + "".join(series_links) + "</ul></details>")
         return navigation + local_panel + render_table(p, destination, tab, page, "Cobertura de series históricas",
-                            fields("symbol|Ticker;family|Familia;currency|Moneda;row_count|Filas históricas|number;series_last_session|Última sesión ART;freshness|Sesiones históricas|status"),
+                            fields("symbol|Ticker;family|Familia;currency|Moneda;market|Mercado;settlement|Plazo de liquidación;"
+                                   "row_count|Filas históricas|number;series_last_session|Última sesión ART;freshness|Sesiones históricas|status"),
                             fields("date_from|Desde;date_to|Hasta;expected_last_session|Última sesión esperada ART;"
                                    "last_ingest_at|Última ingesta|datetime;ingest_freshness|Frescura de ingesta|status;"
                                    "price_basis|Base de precio;adjustment_basis|Ajuste;series_limit|Alcance de la evidencia;"

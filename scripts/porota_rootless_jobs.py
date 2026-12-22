@@ -38,6 +38,71 @@ from scripts.porota_rootless_host import (
 from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
 
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
+# Keep one cumulative deadline bounded by the existing seven-minute
+# postclose window, plus an outer ten-second receipt/termination reserve.
+POSTCLOSE_BUDGET_SECONDS = 7 * 60
+POSTCLOSE_RESERVE_SECONDS = 10
+# Absolute host monotonic deadline follows the established IOL collector
+# dispatch contract; a late Docker exec cannot start fresh work after cutoff.
+# GNU timeout owns the process group inside the container (not Docker CLI).
+POSTCLOSE_CHILD_BUDGET = """import os,sys,time
+remaining=(int(sys.argv[1])-time.monotonic_ns())//1_000_000_000-2
+if remaining<1: raise SystemExit(124)
+os.execv('/usr/bin/timeout',['timeout','--signal=TERM','--kill-after=2s',str(remaining)+'s',*sys.argv[2:]])
+"""
+
+
+def postclose_deadline(started_at, at, *, clock=monotonic):
+    from scripts.rc6_source_cycle_dispatch import phase_status, postclose_window
+    if not phase_status(at, "postclose_snapshot")[0]:
+        return None
+    _, end = postclose_window(at.astimezone(TZ).date())
+    return min(started_at + POSTCLOSE_BUDGET_SECONDS,
+               clock() + (end-at).total_seconds()) - POSTCLOSE_RESERVE_SECONDS
+
+
+def postclose_call(manager, current, role, command, deadline, *, maximum=None):
+    require(deadline-monotonic() >= 3, "POSTCLOSE_TIME_BUDGET_EXHAUSTED")
+    require(manager.check_role(current, role)["State"].get("Running") is True, "SCHEDULER_RUNTIME_STOPPED")
+    now = monotonic()
+    stage_deadline = min(deadline, now + maximum) if maximum is not None else deadline
+    require(stage_deadline - now >= 3, "POSTCLOSE_TIME_BUDGET_EXHAUSTED")
+    # Host-side timeout includes the in-container termination reserve; never
+    # rely on a Docker CLI timeout to cancel daemon-side execution.
+    child = manager.docker.command_result("container", "exec", current["roles"][role],
+        "python", "-B", "-c", POSTCLOSE_CHILD_BUDGET, str(int(stage_deadline*1_000_000_000)),
+        *command, timeout=stage_deadline - now)
+    require(child.returncode == 0, "POSTCLOSE_CHILD_TIMEOUT" if child.returncode in {124, 137, 143} else "POSTCLOSE_CHILD_FAILED")
+    require(monotonic() < stage_deadline, "POSTCLOSE_TIME_BUDGET_EXHAUSTED")
+    return child.stdout.strip()
+
+
+def execute_postclose(manager, current, root, identity, deadline):
+    results = []
+    role, commands = DOCKER_JOBS[POSTCLOSE]
+    stages = ("SNAPSHOT", "REVIEW", "DECISION_EVIDENCE")
+    stage = "SNAPSHOT"
+    try:
+        for stage, command in zip(stages, commands):
+            started = monotonic()
+            postclose_call(manager, current, role, command, deadline)
+            results.append({"role": role, "command": stage, "exit_code": 0,
+                            "elapsed_seconds": round(monotonic()-started, 3), "result": "EXIT_ZERO"})
+        stage = "VALIDATION"
+        started = monotonic()
+        result = publish_validation(manager, current, root, identity, postclose_deadline=deadline)
+        require(result.get("result") in {"PUBLISHED", "UNCHANGED"}, "POSTCLOSE_VALIDATION_NOT_DUE")
+        results.append({**result, "elapsed_seconds": round(monotonic()-started, 3)})
+        return results, None
+    except (Hold, OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Never claim a partial sequence as successful. Retain only controlled
+        # stage/reason names, without child stdout or exception contents.
+        safe_reasons = {"POSTCLOSE_TIME_BUDGET_EXHAUSTED", "POSTCLOSE_CHILD_TIMEOUT",
+                        "POSTCLOSE_CHILD_FAILED", "SCHEDULER_RUNTIME_STOPPED",
+                        "VALIDATION_PUBLICATION_UNVERIFIED", "POSTCLOSE_VALIDATION_NOT_DUE"}
+        reason = str(exc) if str(exc) in safe_reasons else "POSTCLOSE_STAGE_UNVERIFIED"
+        return results, {"stage": stage, "reason": reason}
+
 LEARNING_COMPONENTS = ("counterfactual", "monthly", "paper_retrospective", "scalping", "fci")
 LEARNING_FAILURE_SCHEMA = "rc6.learning-release-failure.v1"
 LEARNING_CHILD_MAX_BYTES = 65536
@@ -472,7 +537,7 @@ def recover_failed_close(expected, *, root=Path("/opt/porota-trading"), identity
                 "failed_sha256": expected, "source_sha": current["source_sha"], "on_time": False}
 
 
-def publish_validation(manager, current, root, identity, *, recovery=None):
+def publish_validation(manager, current, root, identity, *, recovery=None, postclose_deadline=None):
     """Pass the already verified rootless identity to the fixed container command."""
     health = current.get("health") or {}
     controller = current.get("controller") or {}
@@ -491,8 +556,12 @@ def publish_validation(manager, current, root, identity, *, recovery=None):
     }
     cid = current["roles"]["dashboard"]
     extra = ("--recover-failed-close", recovery) if recovery is not None else ()
-    raw = manager.docker.call("container", "exec", cid, "python", "-B", "/app/rc6_validation_publish.py",
-                              "--runtime-proof", json.dumps(proof, separators=(",", ":")), *extra, timeout=60)
+    command = ("python", "-B", "/app/rc6_validation_publish.py",
+               "--runtime-proof", json.dumps(proof, separators=(",", ":")), *extra)
+    if postclose_deadline is not None:
+        raw = postclose_call(manager, current, "dashboard", command, postclose_deadline, maximum=60)
+    else:
+        raw = manager.docker.call("container", "exec", cid, *command, timeout=60)
     receipt = json.loads(raw)
     state = receipt.get("state")
     require(state in {"PUBLISHED", "UNCHANGED", "NOT_DUE"}, "VALIDATION_PUBLICATION_UNVERIFIED")
@@ -1049,13 +1118,20 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         paper_recovery = None
         if revalidate_paper_gate:
             commands_result = [run_paper_revalidation(root, identity, current, run, timeout=120)]
+        elif unit == POSTCLOSE:
+            deadline = postclose_deadline(started_at, datetime.now(timezone.utc))
+            if deadline is None:
+                return {**job_receipt, "state": "NOT_DUE", "reason": "POSTCLOSE_WINDOW_REQUIRED",
+                        "real_orders_sent": 0, "exit_code": 0, "commands": []}
+            commands_result, failure = execute_postclose(manager, current, root, identity, deadline)
+            if failure is not None:
+                return {**job_receipt, "state": "BLOQUEADO", "real_orders_sent": 0,
+                        "exit_code": 1, "commands": commands_result, "postclose_failure": failure}
         elif unit in DOCKER_JOBS:
             role, commands = DOCKER_JOBS[unit]
             commands_result = execute_commands(manager, current, role, commands,
                 timeout=900 if unit == "porota-full-db-integrity-rc6.service" else 600,
                 classified_critical=unit == INTROSPECTION)
-            if unit == POSTCLOSE:
-                commands_result.append(publish_validation(manager, current, root, identity))
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]

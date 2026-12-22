@@ -732,7 +732,7 @@ def render(p, destination, tab):
             lead += fund_paper_status(p)
         if tab in {"tesoreria", "renta-fija"}:
             from .family_execution import execution_link
-            families = ("FCI",) if tab == "tesoreria" else ("BONOS", "OBLIGACIONES")
+            families = ("FCI",) if tab == "tesoreria" else ("BONOS", "LETRAS", "OBLIGACIONES")
             lead += ("<nav class='pager' aria-label='Motores SHADOW'>" +
                      "".join(execution_link("/trading", family) for family in families) + "</nav>")
         from .variant_evidence import add_variant_evidence

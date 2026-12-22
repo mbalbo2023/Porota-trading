@@ -39,7 +39,7 @@ DESTINATIONS = (
     Destination("riesgo", "Riesgo", "/riesgo", "△", "¿Cuánto puedo perder y qué puede quedar sin salida?", (
         ("resumen", "Resumen"), ("exposicion", "Exposición"), ("limites", "Límites"),
         ("posiciones", "Posiciones"), ("liquidez", "Liquidez & Salidas"),
-        ("pnl", "P&L / Drawdown"), ("event-risk", "Event Risk"))),
+        ("pnl", "P&L realizado"), ("event-risk", "Event Risk"))),
     Destination("analitica", "Analítica", "/analitica", "▥", "¿El sistema tiene edge y qué está aprendiendo?", (
         ("performance", "Performance"), ("senales", "Señales"), ("salidas", "Salidas"),
         ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Aprendizaje"),

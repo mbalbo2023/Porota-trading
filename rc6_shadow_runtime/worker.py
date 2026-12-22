@@ -244,6 +244,25 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
         return None
 
 
+def _closed_probe(worker, as_of, *, prefer_deep=False):
+    """Return a mode-bound native proof, never a weaker proof on failure.
+
+    The shallow scan can exhaust its .75s budget on a busy/large database
+    while the existing exact, bounded catalog reconciliation still succeeds.
+    Once the exact mode is established, reuse it rather than spending the
+    shallow budget on every poll. Both modes have the native CLOSED/settled
+    gate; neither changes the financial cut or lends it freshness.
+    """
+    if not prefer_deep:
+        shallow = closed_input_signature(worker, as_of)
+        if shallow is not None:
+            return "shallow", shallow
+    if session_context(as_of)["phase"] != "CLOSED":
+        return None
+    deep = closed_input_signature(worker, as_of, deep_catalog=True)
+    return ("deep", deep) if deep is not None else None
+
+
 def closed_learning_progress(worker, checkpoint, report):
     """Proof of no remaining bounded prospective rows/active clocks for IDLE.
 
@@ -1514,12 +1533,18 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
-            probe = (closed_input_signature(worker, as_of) if
+            probe = (_closed_probe(worker, as_of, prefer_deep=(
+                idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
             if (bootstrap_cuts_remaining == 0 and probe is not None
                     and probe == idle_baseline and idle_pointer and idle_deep):
                 deep_ok = True
-                if time.monotonic() - deep_checked >= 300:
+                if probe[0] == "deep":
+                    # This poll already reconciled the full bounded catalog.
+                    deep_ok = probe[1] == idle_deep
+                    if deep_ok:
+                        deep_checked = time.monotonic()
+                elif time.monotonic() - deep_checked >= 300:
                     deep_ok = closed_input_signature(worker, as_of, deep_catalog=True) == idle_deep
                     if deep_ok:
                         deep_checked = time.monotonic()
@@ -1536,8 +1561,10 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             # full sleep after publication makes the previous immutable cut
             # expire before the next one can be published on the one-vCPU
             # host. COLD is still drained before each new source read.
-            before_deep = (closed_input_signature(worker, as_of, deep_catalog=True)
-                           if probe is not None else None)
+            before_deep = None
+            if probe is not None:
+                before_deep = (probe[1] if probe[0] == "deep" else
+                               closed_input_signature(worker, as_of, deep_catalog=True))
             tick_started = time.monotonic()
             report = worker.tick(as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)
@@ -1552,9 +1579,20 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     with worker.files as files:
                         completed_audit = cold_audit.drain(files)
                         cold_audit.prune_completed(files)
-                    after = closed_input_signature(worker, clock_fn())
-                    after_deep = (closed_input_signature(worker, clock_fn(), deep_catalog=True)
-                                  if before_deep is not None and after == probe else None)
+                    after = after_deep = None
+                    if probe is not None and before_deep is not None:
+                        # Do not switch proof modes across the HOT/COLD cut.
+                        # If either proof now fails, another full tick is
+                        # necessary; unrelated shallow/deep digests must
+                        # never satisfy the equality guard.
+                        after_at = clock_fn()
+                        after_digest = closed_input_signature(
+                            worker, after_at, deep_catalog=probe[0] == "deep")
+                        if after_digest is not None:
+                            after = probe[0], after_digest
+                        if after == probe:
+                            after_deep = (after_digest if probe[0] == "deep" else
+                                closed_input_signature(worker, after_at, deep_catalog=True))
                     learning_drained = (not downstream_paper or
                         (getattr(worker, "last_closed_learning_progress", None) or {}).get("state") == "DRAINED")
                     reference = getattr(worker, "last_closed_audit_reference", None)
@@ -1563,7 +1601,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                          and isinstance(completed_audit, dict) and completed_audit.get("state") == "COMPLETE"
                          and all(reference.get(k) is not None and reference[k] == completed_audit.get(k)
                                  for k in ("snapshot_id","manifest_sha256","source_as_of","configuration_fingerprint","epoch"))))
-                    if learning_drained and audit_complete and probe is not None and after == probe and after_deep == before_deep:
+                    if (learning_drained and audit_complete and probe is not None and after == probe
+                            and before_deep is not None and after_deep == before_deep):
                         with worker.files as files:
                             pointer = files.read("CURRENT.json")
                             idle_pointer = pointer.get("generation_id") if isinstance(pointer, dict) else None

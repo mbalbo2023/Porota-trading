@@ -2,10 +2,56 @@
 from .components import fields, metric, number
 from .capacity import capacity_panel
 from .catalog_controls import CATALOG_CLOCK_NOTE
-from .datasets import shadow_rows, selection_rows, family_summary
+from .datasets import shadow_rows, selection_rows, family_summary, paper_family_activity
 from .view_common import render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, capacity_columns, CAPACITY_DETAIL, committed_funnel
 from .views_trading import (FAMILY_CATALOG, FAMILY_CATALOG_DETAIL, routing_options,
-                            family_catalog_note, family_view_link, render_paper_family_status, reference_catalog_panel)
+                            family_catalog_note, reference_catalog_panel)
+
+
+
+FAMILY_COVERAGE = fields("family|Familia;catalog_variants|Variantes en catálogo|count;"
+                         "ledger_rows|Variantes en el registro de aptitud|count;"
+                         "ready|Aptas en el registro de catálogo|count;"
+                         "eligible|Variantes elegibles IOL|count;selected|Seleccionadas en el ciclo|count;"
+                         "fresh_pairs|Pares frescos|count")
+FAMILY_COVERAGE_DETAIL = tuple(field for field in FAMILY_CATALOG_DETAIL if field.key != "ledger_rows") + fields(
+    "catalog_check|Control de identidad;as_of|Corte del escáner|datetime")
+
+FAMILY_TRADING_LINKS = (
+    "<nav class='pager' aria-label='Vistas de actividad y fuentes por familia'>"
+    "<a class='button' href='/trading'>Ver seguimiento PAPER por familia</a>"
+    "<a class='button' href='/trading?family_view=shadow'>Ver observación SHADOW</a>"
+    "<a class='button' href='/trading?family_view=motores'>Resultados SHADOW por familia</a>"
+    "<a class='button' href='/trading?family_view=fuentes'>Fuentes por familia</a></nav>")
+
+
+def paper_family_coverage(p, destination, tab):
+    # Same validated published counts as Trading, presented here by coverage
+    # denominator rather than motor state or a sampled decision motive.
+    page = paper_family_activity(p)
+    # Eligible IOL universe is not a bound on selections: the selector can pin
+    # exits outside eligibility. However fresh pairs of this same finished
+    # cycle can never outnumber selections. Do not publish contradictory
+    # counts as measured just because both are nonnegative integers.
+    for row in page.rows:
+        selected, fresh = row.get("selected"), row.get("fresh_pairs")
+        if type(selected) is int and type(fresh) is int and fresh > selected:
+            reason = "Los pares frescos superan las selecciones registradas del mismo ciclo; los contadores no concilian."
+            row.update(selected=None, fresh_pairs=None, selected_reason=reason, fresh_pairs_reason=reason)
+    return FAMILY_TRADING_LINKS + render_table(
+        p, destination, tab, page, "Cobertura PAPER por familia · catálogo y escáner", FAMILY_COVERAGE,
+        FAMILY_COVERAGE_DETAIL, aggregate=True, identity=False, evidence=False,
+        note=(f"{page.reason or ''} {CATALOG_CLOCK_NOTE} "
+              "El inventario físico, el registro de aptitud de catálogo y el ciclo IOL son universos con relojes propios. "
+              "Los pares frescos acreditan negocio y libro de la misma variante del corte, no admisión ni ejecución PAPER. "
+              "Las familias de circuito especializado conservan sus propias mediciones; un campo sin recibo no vale cero.")) + reference_catalog_panel(p)
+
+
+def legacy_family_links():
+    # Old query bookmarks continue to work; the visible navigation owns only
+    # one destination for each function, with an accurately named return link.
+    return ("<p class='source-line'><a class='button' href='/universo/familias'>Volver a cobertura PAPER</a> "
+            "<a class='button' href='/trading'>Volver a seguimiento PAPER</a></p>")
 
 
 def render(p, destination, tab):
@@ -33,9 +79,16 @@ def render(p, destination, tab):
             note=CATALOG_CLOCK_NOTE + " El detalle distingue los controles de cada familia. El total de una fecha sólo cubre sus variantes.") + reference_catalog_panel(p)
     if tab == "familias":
         iol = getattr(p, "market_provider", None) == "IOL_REST"
-        if iol and p.filters.get("family_view") != "shadow":
-            return render_paper_family_status(p, destination, tab)
-        switch = family_view_link(destination, tab, shadow=False) if iol else ""
+        view = p.filters.get("family_view")
+        if iol and view == "motores":
+            from .family_execution import render_execution
+            return legacy_family_links() + render_execution(p, "/universo/familias")
+        if iol and view == "fuentes":
+            from .family_sources import render_references
+            return legacy_family_links() + render_references(p, "/universo/familias")
+        if iol and view != "shadow":
+            return paper_family_coverage(p, destination, tab)
+        switch = legacy_family_links() if iol else ""
         page = shadow_rows(p, "families")
         if page.state not in {"AVAILABLE", "PARTIAL"} or page.total == 0:
             return switch + render_table(p, destination, tab, family_summary(p), "Aptitud del catálogo por familia",

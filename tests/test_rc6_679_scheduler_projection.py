@@ -41,6 +41,6 @@ def test_scheduler_explains_the_infinite_monotonic_sentinel():
     assert "<dd>Sin plazo monotónico programado (systemd informa infinity)</dd>" in html
     assert "<dd>infinity</dd>" not in html
     assert "<dd>1h 30min</dd>" in html
-    assert "21/10 11:40:00 ART" in html
-    assert "21/10 11:45:00 ART" in html
+    assert "<time datetime='2026-10-21T14:40:00+00:00'>21/10/2026 11:40:00 ART</time>" in html
+    assert "<time datetime='2026-10-21T14:45:00+00:00'>21/10/2026 11:45:00 ART</time>" in html
     assert artifact(projection, "scheduler").rows[0]["next_elapse_monotonic"] == "infinity"

@@ -22,13 +22,18 @@ OVERRIDE = "95-porota-iol-rest.conf"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 POSTCLOSE_TIMER = POSTCLOSE.removesuffix(".service") + ".timer"
+# Existing calendar window floor+8..+15 is seven minutes. Only this managed
+# drop-in changes; preserve every existing configuration coordinate.
+POSTCLOSE_BUDGET_SECONDS = 7 * 60
+POSTCLOSE_BUDGET_OVERRIDE = "95-porota-postclose-budget.conf"
+POSTCLOSE_BUDGET_CONTENT = b"[Service]\nTimeoutStartSec=7min\n"
 POSTCLOSE_CALENDARS = frozenset(f"Mon..Fri *-*-* {hour}:23:00 America/Argentina/Buenos_Aires" for hour in (17, 18))
 POSTCLOSE_TIMER_CONTENT = ("[Timer]\nOnCalendar=\n" + "".join("OnCalendar=" + value + "\n" for value in sorted(POSTCLOSE_CALENDARS))).encode()
 LEGACY = {
     "porota-iol-shadow-collector-rc6.service": ("/scripts/rc6_source_cycle_dispatch.py", frozenset()),
     IOL_HEALTH: ("/scripts/rc6_iol_oauth_health.py", frozenset({"90-porota-iol-release.conf"})),
 }
-SERVICE_KEYS = "ActiveState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart,User,Group,Conditions,WorkingDirectory"
+SERVICE_KEYS = "ActiveState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart,User,Group,Conditions,WorkingDirectory,TimeoutStartUSec"
 TIMER_KEYS = "LoadState,ActiveState,UnitFileState,Triggers,TimersCalendar,TimersMonotonic,AccuracyUSec,Persistent,FragmentPath,DropInPaths,NeedDaemonReload"
 
 
@@ -143,7 +148,16 @@ def verified_postclose_service(account, *, configuration=False):
                       for line in lines if "=" in line)}
         if not all(checks.values()):
             raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_DROPIN_UNREVIEWED", checks)
-        dropin_hashes.append((str(dropin), sha256(raw).hexdigest()))
+        if dropin.name == POSTCLOSE_BUDGET_OVERRIDE:
+            require(raw == POSTCLOSE_BUDGET_CONTENT, "IOL_POSTCLOSE_BUDGET_OVERRIDE_DRIFT")
+        else:
+            # Preserve the *legacy* service seal across the sole reviewed
+            # budget override. Do not permit any later overriding timeout.
+            require(dropin.name < POSTCLOSE_BUDGET_OVERRIDE or
+                    not any(line.strip().split("=", 1)[0].strip() in {"TimeoutStartSec", "TimeoutSec"}
+                            for line in lines if "=" in line),
+                    "IOL_POSTCLOSE_BUDGET_CONFLICT")
+            dropin_hashes.append((str(dropin), sha256(raw).hexdigest()))
     if configuration:
         require(fragment.stat().st_size <= 65536, "IOL_POSTCLOSE_SERVICE_FRAGMENT_READ_BUDGET")
         raw = fragment.read_bytes()
@@ -157,6 +171,23 @@ def verified_postclose_service(account, *, configuration=False):
         fingerprint = sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return {"execution_profile": profile, "sha256": fingerprint}
     return service
+
+
+def postclose_budget_plan(service):
+    directory = UNIT_ROOT / (POSTCLOSE + ".d")
+    path = directory / POSTCLOSE_BUDGET_OVERRIDE
+    if directory.exists() or directory.is_symlink():
+        checked_path(directory, 0, directory=True)
+    present = path.exists() or path.is_symlink()
+    if present:
+        checked_path(path, 0)
+        require(path.read_bytes() == POSTCLOSE_BUDGET_CONTENT, "IOL_POSTCLOSE_BUDGET_OVERRIDE_DRIFT")
+    effective = (present and str(path) in service.get("DropInPaths", "").split()
+                 and service.get("NeedDaemonReload") == "no"
+                 and service.get("TimeoutStartUSec") in {"7min", "420s", "7min 0s"})
+    if not effective:
+        require(service.get("ActiveState") in {"inactive", "failed"}, "IOL_POSTCLOSE_SERVICE_BUSY")
+    return path, not effective
 
 
 def postclose_calendar_effective(state):
@@ -287,6 +318,7 @@ def reconcile(account, *, install):
         if change:
             plans[unit] = (path, content)
     postclose_service = verified_postclose_service(account, configuration=True)
+    budget_path, budget_changed = postclose_budget_plan(verified_postclose_service(account))
     timer_state = properties(POSTCLOSE_TIMER, TIMER_KEYS)
     require(timer_state.get("LoadState") == "loaded" and timer_state.get("Triggers") == POSTCLOSE,
             "IOL_TIMER_IDENTITY_UNVERIFIED")
@@ -294,7 +326,7 @@ def reconcile(account, *, install):
     timer_path, timer_changed = postclose_timer_plan(timer_state)
     if timer_changed:
         timer_plan = timer_path
-    if install and (plans or timer_plan):
+    if install and (plans or timer_plan or budget_changed):
         if plans:
             systemctl("stop", *plans)
         for path, content in plans.values():
@@ -305,6 +337,13 @@ def reconcile(account, *, install):
             timer_plan.parent.mkdir(mode=0o755, exist_ok=True)
             checked_path(timer_plan.parent, 0, directory=True)
             publish(timer_plan, POSTCLOSE_TIMER_CONTENT)
+        if budget_changed:
+            budget_path.parent.mkdir(mode=0o755, exist_ok=True)
+            checked_path(budget_path.parent, 0, directory=True)
+            checked_path(UNIT_ROOT / POSTCLOSE, 0)
+            require(properties(POSTCLOSE, SERVICE_KEYS).get("ActiveState") in {"inactive", "failed"},
+                    "IOL_POSTCLOSE_SERVICE_BUSY")
+            publish(budget_path, POSTCLOSE_BUDGET_CONTENT)
         systemctl("daemon-reload")
         if timer_plan and timers[POSTCLOSE_TIMER].get("ActiveState") == "active":
             systemctl("restart", POSTCLOSE_TIMER)
@@ -327,6 +366,9 @@ def reconcile(account, *, install):
             raise UnitVerificationError("IOL_TIMER_STATE_CHANGED", {"same_timer_config": False})
     if verified_postclose_service(account, configuration=True) != postclose_service:
         raise UnitVerificationError("IOL_POSTCLOSE_SERVICE_CHANGED", {"same_service_config": False})
+    if install:
+        _, still_pending = postclose_budget_plan(verified_postclose_service(account))
+        require(not still_pending, "IOL_POSTCLOSE_BUDGET_NOT_EFFECTIVE")
     return {"state": "EFFECTIVE" if install else "PREFLIGHT_OK", "source": "IOL_REST",
             "services": {unit: {"configured": install, "uid": account.pw_uid} for unit in LEGACY},
             "timers": {unit: state.get("ActiveState") for unit, state in timers.items()},
@@ -335,8 +377,12 @@ def reconcile(account, *, install):
             "postclose_timer": {"unit": POSTCLOSE_TIMER, "configured": install,
                 "calendar": sorted(POSTCLOSE_CALENDARS), "effective": install,
                 "active_state": timers[POSTCLOSE_TIMER].get("ActiveState"),
-                "execution_profile": postclose_service["execution_profile"], "same_service_config": True,
-                "service_changed": False}}
+                "execution_profile": postclose_service["execution_profile"],
+                "same_service_config": not (install and budget_changed),
+                "same_legacy_service_config": True,
+                "service_changed": bool(install and budget_changed),
+                "postclose_budget_seconds": POSTCLOSE_BUDGET_SECONDS,
+                "postclose_budget_effective": bool(install or not budget_changed)}}
 
 
 def main():
