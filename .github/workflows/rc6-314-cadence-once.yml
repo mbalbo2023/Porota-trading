@@ -49,7 +49,7 @@ jobs:
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
-          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = f2d906839384289ad13e3e71542c677c3df18765
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 4be8515cf60c93e79602a049805f927bb9633d67
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
@@ -134,3 +134,5 @@ jobs:
 # Explicit one-shot READ_ONLY operator-requested cut 2026-12-22 14:51 ART.
 
 # One-shot operator-requested current-wheel family census 2026-12-22T18:01Z.
+
+# One-shot operator-requested FI reference footprint and ongoing wheel observation 2026-12-22T18:10Z.
