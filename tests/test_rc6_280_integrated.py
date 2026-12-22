@@ -87,7 +87,9 @@ def test_full_lot_path_through_real_supervisor_and_read_only_view(tmp_path, monk
         q = book(time, price)
         broker.store.add_quote(q)
         sup.supervise(p, q, q.observed_at)
-    with Store(broker.store.path, now=datetime.fromisoformat(at("11:07"))) as store:
+    from tests.test_rc6_spot_horizon import shadow_replay
+    shadow_replay(broker,p["paper_id"])
+    with Store(broker.store.path, now=datetime.fromisoformat(at("18:01"))) as store:
         row, = Projection(store).positions(closed=True).rows
     assert row["close_reason"] == "STOP_PAPER" and Decimal(row["net_pnl"]) < 0
     analysis = row["close_analysis"]
@@ -104,7 +106,7 @@ def test_full_lot_path_through_real_supervisor_and_read_only_view(tmp_path, monk
     with broker.store.connect() as db:
         fills = [dict(f) for f in db.execute("SELECT * FROM paper_fills")]
     assert len(fills) == 2
-    path = row["exit_latest_assessment"]["shadow_path"]
+    path = row["shadow_exit_replay"]["path"]
     path["protect_on_first_net_decline"]["evaluated_at"] = at("11:07")
     _close_analysis(row, fills)
     assert "neto SHADOW al retroceso" not in row["close_analysis"]
