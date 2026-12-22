@@ -14,7 +14,7 @@ import time
 
 from bs_instrument_contracts import InstrumentContract, aware_datetime, utc_microseconds
 from rc6_spot_exit_facts import SCHEMA, MAX_BYTES, encode
-from co_market_sessions_hf6 import byma_paper_spot_phase
+from .learning_clock import downstream_learning_closed
 from cg_paper_workspace import artifact_root
 
 ALGORITHM="rc6.spot-exit-replay.v1"
@@ -210,7 +210,7 @@ def _apply(row, prior):
 
 def run_closed(database,as_of,*,clock=None):
     """Bounded batch under the existing CLOSED worker; no new scheduler or native request."""
-    if byma_paper_spot_phase(aware_datetime(as_of))!="CLOSED":
+    if not downstream_learning_closed(as_of):
         return {"state":"NOT_DUE","processed":0}
     started=time.monotonic()
     count=0
@@ -234,7 +234,7 @@ def run_closed(database,as_of,*,clock=None):
         for row in source.execute("SELECT * FROM paper_spot_exit_facts WHERE id>? ORDER BY id LIMIT ?",(cursor,MAX_BATCH)):
             if time.monotonic()-started>=MAX_SECONDS:
                 break
-            if clock is not None and byma_paper_spot_phase(aware_datetime(clock()))!="CLOSED":
+            if clock is not None and not downstream_learning_closed(clock()):
                 break
             if utc_microseconds(row["at"])>utc_microseconds(as_of):
                 break
