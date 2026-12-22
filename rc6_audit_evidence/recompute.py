@@ -10,7 +10,8 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 from .package import (ART, ADMIN_VOID_AUTHORITIES, ADMIN_VOID_REASON, A207_ADMIN_AUTHORITY,
-                      CALCULATION, EXIT_CODES, FAMILIES,
+                      CALCULATION, EXIT_CODES, FAMILIES, FI_ADMIN_VOID_AUTHORITY,
+                      FI_ADMIN_VOID_SOURCE_PROOF,
                       FILES, FILES_V2, METHOD, METHOD_V2, SCHEMA, SCHEMA_V2, Budget, EvidenceError, Limits,
                       _safe_file, bounds, canonical, cohort_sessions, decimal,
                       money, sha256, stamp, token)
@@ -291,15 +292,17 @@ def _verify_admin_voids(voids, positions, sessions, budget):
             raise EvidenceError("ADMIN_VOID_DUPLICATE_POSITION")
         seen.add(ident)
         a207 = void["authority"] == A207_ADMIN_AUTHORITY
+        fi_admin = void["authority"] == FI_ADMIN_VOID_AUTHORITY
         if (token(void["family"]) not in FAMILIES
+                or (fi_admin and void["family"] != "OBLIGACIONES")
                 or token(void["currency"]) not in {"ARS", "USD", "USD_MEP", "USD_CCL"}
                 or void["lifecycle"] != "CANCELLED_ADMIN_NO_EXECUTION"
                 or not isinstance(void["authority"], str)
-                or void["authority"] not in ADMIN_VOID_AUTHORITIES
+                or (not fi_admin and void["authority"] not in ADMIN_VOID_AUTHORITIES)
                 or void["close_reason"] != ADMIN_VOID_REASON
                 or void["source_proof"] != (
                     "A207_SEALED_BATCH_SPOT_MEMBERSHIP_ONLY_FULL_BATCH_UNVERIFIED" if a207
-                    else "BOUNDED_READ_ONLY_SOURCE_RECEIPT_VERIFIED")
+                    else FI_ADMIN_VOID_SOURCE_PROOF if fi_admin else "BOUNDED_READ_ONLY_SOURCE_RECEIPT_VERIFIED")
                 or void["a207_full_batch_complete"] != (
                     "NO_VERIFICADO" if a207 else "NOT_APPLICABLE")
                 or type(void["sell_simulated_fills"]) is not int

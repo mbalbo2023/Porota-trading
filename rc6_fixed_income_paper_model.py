@@ -1,14 +1,18 @@
 """Native IOL intraday PAPER model on dated, exact nominal economics.
 
-This reuses the existing debt SHADOW model, with its published assumptions.
+This uses the version-locked PAPER v1 debt model and dated assumptions,
+without an operational dependency on the SHADOW runtime.
 It does not attest issuer terms, account tariffs, OOS edge or actual payments.
 The PAPER broker still owns cash/risk and its independent signed Book2 sale.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
+import stat
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +25,7 @@ AUTHORITY = "VERSIONED_PAPER_INTRADAY_MODEL_IOL_DATED_NOMINAL_ECONOMICS"
 FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
 STRATEGY_IDS = {family: "FI_NATIVE_INTRADAY_" + family + "_PAPER_V1" for family in FAMILIES}
 PROPOSAL_POLICY = "PRE_REVIEW_FULL_PRINCIPAL_V1"
+_MAX_REFERENCE_BYTES = 8 * 1024 * 1024
 
 
 def _canonical(value):
@@ -32,7 +37,7 @@ def digest(value):
 
 
 def policy_digest():
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
     proposal = os.getenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
     return digest({"schema": SCHEMA, "schedule": debt.SCHEDULE_SHA256,
                    "schedule_supplement": debt.SUPPLEMENT_SHA256,
@@ -49,16 +54,20 @@ def policy_digest():
                    "depth_unit": "PAPER_ASSUMED_VN", "payments": "NO_PROJECTED_CASH_BOOKING"})
 
 
-def reference_snapshot(store=None):
-    """Read the existing bounded collector output; no query or new freshness."""
+def _reference_path(store):
     from rc6_iol_family_reference import DEFAULT_ROOT
     fallback = Path(store.path).parent.parent / "market" if store is not None else DEFAULT_ROOT
     root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(fallback)))
-    path = root / "iol_family_reference_latest.json"
+    return root / "iol_family_reference_latest.json"
+
+
+def reference_snapshot(store=None):
+    """Read the existing bounded collector output; no query or new freshness."""
+    path = _reference_path(store)
     try:
         with path.open("rb") as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
-        if len(raw) > 8 * 1024 * 1024:
+            raw = stream.read(_MAX_REFERENCE_BYTES + 1)
+        if len(raw) > _MAX_REFERENCE_BYTES:
             raise ValueError("FI_MODEL_REFERENCE_OVERSIZE")
         result = json.loads(raw)
         if not isinstance(result, dict):
@@ -70,9 +79,64 @@ def reference_snapshot(store=None):
         raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
 
 
+def _reference_version(meta):
+    if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= _MAX_REFERENCE_BYTES:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _reference_route_index(path, version):
+    """One bounded index per collector publication, never a cached decision."""
+    import rc6_fixed_income_paper_contract as debt
+    with path.open("rb") as stream:
+        if _reference_version(os.fstat(stream.fileno())) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+        # The verified stat size bounds this read as well as the 8 MiB cap.
+        # Read one extra byte to detect growth without preallocating 8 MiB.
+        raw = stream.read(version[2] + 1)
+        if len(raw) != version[2] or _reference_version(os.fstat(stream.fileno())) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+    routes = {}
+    # Match the exact prefilter in debt._receipt_groups. Preserve *all* valid
+    # FI families/currencies sharing the route (including future and invalid
+    # clocks); the existing PIT selector will decide them at each call.
+    for row in payload.get("records", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        key = debt._key(row)
+        if key[1] not in debt.FAMILIES or not isinstance(key[0], str) or not debt.SYMBOL.fullmatch(key[0]):
+            continue
+        routes.setdefault((key[0], key[2], key[4]), []).append(row)
+    return payload.get("source"), routes
+
+
+def _nominal_reference_snapshot(store, key):
+    path = _reference_path(store)
+    try:
+        version = _reference_version(path.stat())
+    except FileNotFoundError:
+        return {}  # Preserve the dated-source fallback when no collector exists.
+    except (OSError, ValueError) as exc:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
+    try:
+        source, routes = _reference_route_index(path, version)
+        # Only copy this route, not the entire publication. No mutable cache
+        # objects escape into the economics model or its returned terms.
+        snapshot = {"source": deepcopy(source), "records": deepcopy(routes.get((key[0], key[2], key[4]), []))}
+        if _reference_version(path.stat()) != version:
+            raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE")
+        return snapshot
+    except (OSError, ValueError) as exc:
+        raise ValueError("FI_MODEL_REFERENCE_UNAVAILABLE") from exc
+
+
 def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
-    """Resolve the same dated sources as SHADOW, never ticker-only fallback."""
-    from rc6_shadow_runtime import debt_execution as debt
+    """Resolve the approved dated source contract, never ticker-only fallback."""
+    import rc6_fixed_income_paper_contract as debt
     from rc6_multisource_discovery import (
         FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, dated_family_source_record,
     )
@@ -81,7 +145,7 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
     if (len(key) != 5 or key[1] not in FAMILIES or key[2:] != ("BYMA", "ARS", "A-24HS")
             or contract is None or contract.key != key):
         raise ValueError("FI_MODEL_EXACT_NOMINAL_VARIANT_REQUIRED")
-    snapshot = reference_snapshot(store) if snapshot is None else snapshot
+    snapshot = _nominal_reference_snapshot(store, key) if snapshot is None else snapshot
     prior = dated_family_source_record(FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256)
     prior_at = aware_datetime(prior["source_collection_through_utc"])
     base = None
@@ -142,7 +206,7 @@ def market_policy(store, identity, contract, at):
 
 def quantity_proposal(contract, cost, at, *, depth_limit, entry_price, initial_cash, risk_pct):
     """Bound a proposal before review. The live account can only veto it later."""
-    from rc6_shadow_runtime.debt_execution import MAX_CASH_ARS, MAX_QUANTITY
+    from rc6_fixed_income_paper_contract import MAX_CASH_ARS, MAX_QUANTITY
     minimum = contract.quantity(contract.minimum_quantity)
     step, available = contract.quantity_step, contract.quantity(depth_limit)
     price = decimal_value(entry_price, "buy", positive=True)
@@ -175,7 +239,7 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
     from rc6_fixed_income_runtime import quote_sha256
     from rc6_performance.costs import paper_quote_cost_contract
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_paper_contract as debt
     at = aware_datetime(at)
     key = quote.contract.key if quote.contract else ()
     iol_entry_market_evidence(quote, key, at)
@@ -222,6 +286,10 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                                      risk_pct=proposal_broker.risk_pct)
     elif proposal != "LEGACY":
         raise ValueError("FI_MODEL_PROPOSAL_POLICY_UNVERIFIED")
+    # Preserve the legacy nested case's sealed vocabulary for compatibility.
+    # It is an observed, deterministic native v1 model result, not a SHADOW
+    # runtime decision. Authority is established by the exact native receipt,
+    # broker risk/market admission and independent signed EXIT later.
     opened = debt._step(case, key, terms, at, book, propose=propose)
     receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
                "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
@@ -252,7 +320,7 @@ def decide(quote, engine, at, inputs):
     if inputs.get("paper_model") != SCHEMA or case["state"] != "OPEN":
         return _hold("FI_MODEL_INPUTS_INVALID", family)
     at = aware_datetime(at)
-    from rc6_shadow_runtime.debt_execution import HORIZON
+    from rc6_fixed_income_paper_contract import HORIZON
     diagnostic = inputs["cost_contract"]
     plan = {"mode": NATIVE_MARKET_EXIT_MODE, "verified": True,
             "strategy_id": STRATEGY_IDS[family], "identity": list(quote.contract.key),
@@ -292,7 +360,7 @@ def verify_admission(store, quote, plan, evidence, at, *, proposal_broker=None, 
             or plan.get("model_terms_sha256") != evidence.get("terms_sha256")):
         raise ValueError("FI_MODEL_CHANGED_BEFORE_ADMISSION")
     from rc6_fixed_income_iol_evidence import iol_entry_market_evidence
-    from rc6_shadow_runtime.debt_execution import HORIZON
+    from rc6_fixed_income_paper_contract import HORIZON
     now, decision = aware_datetime(at), aware_datetime(evidence.get("decision_at"))
     review = evidence.get("intraday_review")
     horizon = aware_datetime(review["deadline_at"]) if review else decision + HORIZON

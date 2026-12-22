@@ -14,6 +14,18 @@ def probe():
     return namespace
 
 
+def test_scalping_observation_pulse_preserves_literal_without_granting_readiness(probe):
+    # A native IOL cycle can be alive with zero confirmed windows. Its exact
+    # persisted state is evidence of observation, never RUNNING/GO authority.
+    stamp = datetime.now(timezone.utc).isoformat()
+    pulse = probe['worker_pulse']('OBSERVING_IOL', stamp)
+    assert pulse['state'] == 'OBSERVING_IOL'
+    assert pulse['heartbeat_at'] == stamp
+    assert pulse['heartbeat_age_s'] >= 0
+    assert probe['worker_pulse']('OBSERVING_IOL_UNREVIEWED', stamp)['state'] is None
+    assert probe['worker_pulse'](None, stamp)['state'] is None
+
+
 def test_cgroup_interval_is_based_on_deltas_and_excludes_inactive_cache(probe):
     first = {'cpu_stat': {'usage_usec': 50_000_000, 'nr_periods': 100, 'nr_throttled': 56},
              'memory_events': {'oom_kill': 0}, 'memory_current': 980}

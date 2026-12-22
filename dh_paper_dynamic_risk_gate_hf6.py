@@ -6,6 +6,7 @@ fills cannot hide losing fills when calculating consumed daily risk.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import asdict
 import json
 from datetime import datetime, time
@@ -179,7 +180,10 @@ def portfolio_capacity(broker, currency, at, *, candidate_risk=ZERO,
     if broker.daily_risk is None:
         raise ConcurrentRiskGateError("CONCURRENT_RISK_NOT_CONFIGURED")
     if connection is None:
-        with WriterTiming("PORTFOLIO_CAPACITY_PREVIEW") as timing, broker.store.connect() as c:
+        # The preview owns this connection. SQLite's transaction context does
+        # not close it; release its WAL/SHM resources independently of GC.
+        # A caller-supplied connection below remains entirely caller-owned.
+        with WriterTiming("PORTFOLIO_CAPACITY_PREVIEW") as timing, closing(broker.store.connect()) as c, c:
             timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
             timing.acquired()

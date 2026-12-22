@@ -1299,8 +1299,8 @@ def _record_native_entry_snapshot(connection, record, points, quote, contract, *
         score=str(score), reason=reason, strategy_id="SCALPING_BASELINE", strategy_version=config["version"],
         signal_at=evaluated, decision_at=evaluated, configuration_fingerprint=digest(config),
         entry_signal_inputs=inputs, economics=economics, git_sha=os.getenv("POROTA_BUILD_SHA"))
-    from rc6_shadow_profiles import freeze_at_decision
-    freeze_at_decision(snapshot, scalping_config=config)
+    from rc6_shadow_profiles import defer_at_decision
+    defer_at_decision(snapshot, scalping_config=config)
     encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
         (decision_key,captured_at,schema_version,payload_sha256,payload_json) VALUES(?,?,?,?,?)""",

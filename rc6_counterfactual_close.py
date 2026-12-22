@@ -18,7 +18,8 @@ from cg_paper_workspace import artifact_root, checked_path, database_path, ident
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
 from rc6_shadow_profiles import (PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, comparison_outcome,
-                                 frozen_profiles, policy_parameters, profile_scope_error)
+                                 frozen_profiles, policy_parameters, profile_scope_error,
+                                 deferred_status, materialize_deferred)
 from scripts.rc6_source_cycle_dispatch import postclose_window
 
 DB_NAME = "counterfactual_learning.sqlite"
@@ -291,6 +292,9 @@ def inspect_live_decision(raw, cutoff):
         return None, error
     if issue := profile_scope_error(payload):
         return None, issue
+    deferred = deferred_status(payload)
+    if deferred is not None:
+        return None, deferred
     live = frozen_profiles(payload)
     if not live:
         return None, "NATIVE_PROFILE_RECEIPT_INVALID" if live == {} else "NATIVE_PROFILE_NOT_RECORDED"
@@ -478,11 +482,22 @@ def _insert_result(out, cid, raw, at):
     factual = str(decision.get("final_result") or "").strip().upper()
     runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else {}
     strategy = runtime.get("strategy_id")
+    profile_payload = payload
+    deferred = None
     live = frozen_profiles(payload)
     if kind == "DECISION" and not error:
         symbol, error = _validate_decision(payload, raw, at)
         if not error:
             error = profile_scope_error(payload)
+        if not error and (deferred := deferred_status(payload)) is not None:
+            if deferred != "DEFERRED_UNTIL_POSTCLOSE":
+                error = deferred
+            else:
+                try:
+                    profile_payload = materialize_deferred(payload, at)
+                    live = frozen_profiles(profile_payload)
+                except (ValueError, TypeError, KeyError) as exc:
+                    error = str(exc) if str(exc).startswith("DEFERRED_PROFILE_") else "DEFERRED_PROFILE_INPUT_INVALID"
         if not error and live == {}:
             error = "NATIVE_PROFILE_RECEIPT_INVALID"
         if not error and not live and strategy == "SCALPING_BASELINE":
@@ -507,7 +522,7 @@ def _insert_result(out, cid, raw, at):
     if kind == "AUXILIARY":
         return
     independent = RULES == CONSERVATIVE_RULES
-    profiles = {row["name"]: row for row in _profile_rows(payload, include_conservative=independent)} if not error else {}
+    profiles = {row["name"]: row for row in _profile_rows(profile_payload, include_conservative=independent)} if not error else {}
     if independent:
         decision_at = _clock(raw["captured_at"])
         clock_source = "FROZEN_CAPTURE"
@@ -527,7 +542,7 @@ def _insert_result(out, cid, raw, at):
                     (SELECT revision+1 FROM closures WHERE id=?),?,?)""", (
                     cid, key, decision_at.isoformat(timespec="microseconds"), clock_source, cid,
                     str(decision.get("reason") or "")[:240] if trusted else None,
-                    json.dumps(_frozen_inputs(payload, profiles, trusted=bool(profiles)))))
+                    json.dumps(_frozen_inputs(profile_payload, profiles, trusted=bool(profiles)))))
     names = (*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1) if independent else PROFILE_ORDER[1:]
     for name in names:
         p = profiles.get(name, {})
@@ -536,7 +551,7 @@ def _insert_result(out, cid, raw, at):
         out.execute("INSERT INTO comparisons VALUES(?,?,?,?,?,?,?,?)", (
             cid, key, name, action, p.get("state", "INSUFFICIENT_EVIDENCE"), outcome,
             error or p.get("reason") or "PROFILE_EVIDENCE_MISSING",
-            _clock(live["decision_at"]).isoformat() if live and not error else at))
+            _clock(live["decision_at"]).isoformat() if live and not error and deferred is None else at))
     if independent and live and not error and (factual == "OPENED_SIMULATED"
             or strategy == "SCALPING_BASELINE" and decision.get("action") == "BUY_CANDIDATE"):
         return payload

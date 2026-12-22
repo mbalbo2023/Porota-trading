@@ -845,3 +845,34 @@ def test_AUD07_A3_quote_currency_is_not_underlying_currency_and_old_targets_fail
         c.execute('CREATE TABLE candidate_universe(ticker,instrument_type,market,settlement,status)')
         c.execute("INSERT INTO candidate_universe VALUES('AUDIT','ACCIONES','BYMA','A-24HS','AVAILABLE')")
         assert reconcile.load_targets(c)==[]
+
+
+def test_candle_pit_sql_excludes_future_revisions_before_budget(tmp_path,monkeypatch):
+    s=Store(tmp_path/'pit-candles.sqlite');candles.init_schema(s)
+    archive=candles.CandleArchive(s)
+    ser=series()
+    archive.put(ser,bar(100),known_at=history.utc(NOW-timedelta(minutes=2)))
+    # All these revisions become available later. They must not consume the
+    # as-of row budget, nor replace the single witnessed valid revision.
+    for i in range(8):
+        archive.put(ser,bar(101+i),known_at=history.utc(NOW+timedelta(minutes=i+1)))
+    monkeypatch.setattr(shadow,"CANDLE_VERSION_ROW_BUDGET",4)
+    result=shadow._candle_features(s,Q,NOW)
+    assert result["observations"]==1
+    assert result["last_bar_close"]=="100"
+    later=shadow._candle_features(s,Q,NOW+timedelta(minutes=15))
+    assert later=={"state":"CANDLE_READER_ROW_BUDGET_EXHAUSTED","observations":0}
+
+
+def test_candle_latest_digest_failure_does_not_revive_previous_revision(tmp_path):
+    s=Store(tmp_path/'pit-digest.sqlite');candles.init_schema(s)
+    archive=candles.CandleArchive(s);ser=series()
+    archive.put(ser,bar(100),known_at=history.utc(NOW-timedelta(minutes=5)))
+    archive.put(ser,bar(101),known_at=history.utc(NOW-timedelta(minutes=1)))
+    with s.connect() as c:
+        c.execute("UPDATE candle_versions SET body_hash='corrupt' WHERE id=(SELECT max(id) FROM candle_versions)")
+    assert shadow._candle_features(s,Q,NOW)=={"state":"CANDLE_VERSION_DIGEST_MISMATCH","observations":0}
+    assert shadow._candle_features(s,Q,NOW-timedelta(minutes=2))["last_bar_close"]=="100"
+    with s.connect() as c:
+        c.execute("UPDATE candle_versions SET body_json='malformed' WHERE id=(SELECT max(id) FROM candle_versions)")
+    assert shadow._candle_features(s,Q,NOW)=={"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}

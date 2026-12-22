@@ -1,16 +1,16 @@
 """Native PAPER redemptions must use the same opening value as daily equity."""
 from decimal import Decimal
 import json
-import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from be_paper_engine import PaperBroker, PaperStore
-from cg_paper_workspace import identity_from_connection, mark_new_database
+from cg_paper_workspace import identity_from_connection
 from dh_paper_dynamic_risk_gate_hf6 import portfolio_capacity
 from rc6_fund_nav_history import observed_iol_redemption_terms
 import rc6_fund_paper_runtime as funds
 from rc6_paper_family_lifecycle import PaperFundTerms, fund_risk_snapshot, fund_subscription_detail
-from rc6_signal_contracts import register_exact_time
 
 
 OPEN = "2026-12-09T13:00:00-03:00"
@@ -21,19 +21,16 @@ PAID = "2026-12-14T19:20:00-03:00"
 NEXT_OPEN = "2026-12-15T10:00:00-03:00"
 
 
-class MemoryBook(PaperStore):
-    """Use the real schema and projections with one disposable connection."""
-    def __init__(self):
-        self.path = ":memory:"
-        self.db = sqlite3.connect(self.path)
-        self.db.row_factory = sqlite3.Row
-        register_exact_time(self.db)
-        self.init_db()
-        with self.db:
-            mark_new_database(self.db)
+class FundFixtureBook(PaperStore):
+    """Real WAL ledger; the fixture retains only its own seed/read connection.
 
-    def connect(self):
-        return self.db
+    Production ``connect()`` returns a fresh owned handle. Reusing a single
+    in-memory handle would let a correctly closed risk preview destroy the
+    entire fixture, concealing the production ownership contract.
+    """
+    def __init__(self, path):
+        super().__init__(str(path))
+        self.db = self.connect()
 
 
 def seed(book, symbol, prior, payout, *, intraday="9.91", mark_at=REQUESTED):
@@ -85,7 +82,9 @@ def seed(book, symbol, prior, payout, *, intraday="9.91", mark_at=REQUESTED):
 
 class TestFundDailyRisk(unittest.TestCase):
     def setUp(self):
-        self.book = MemoryBook()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.book = FundFixtureBook(Path(directory.name) / "funds.db")
         self.addCleanup(self.book.db.close)
         self.broker = PaperBroker(self.book, daily_loss_pct="2.5", daily_soft_stop_pct="2")
 

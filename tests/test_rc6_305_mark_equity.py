@@ -133,15 +133,14 @@ def test_repeated_mark_cannot_reuse_a_corrupt_settlement(partial_spot, monkeypat
 @pytest.mark.parametrize("stage", ["before_cash", "last_settlement"])
 def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monkeypatch, stage):
     broker, position, quote, _ = partial_spot()
-    original = broker.cauciones.valuation
+    original = broker.cauciones.cash_and_valuation_by_currency
 
     def mutate(db):
         db.execute("UPDATE paper_positions SET entry_price='555' WHERE paper_id=?", (position["paper_id"],))
 
-    def changed_valuation(at, currency, *, connection):
-        result = original(at, currency, connection=connection)
-        if currency == "ARS":
-            mutate(connection)
+    def changed_valuation(currencies, at, *, connection):
+        result = original(currencies, at, connection=connection)
+        mutate(connection)
         return result
 
     def changed_pending(connection, at, currency, native_pending):
@@ -151,7 +150,7 @@ def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monke
         return result
 
     if stage == "before_cash":
-        monkeypatch.setattr(broker.cauciones, "valuation", changed_valuation)
+        monkeypatch.setattr(broker.cauciones, "cash_and_valuation_by_currency", changed_valuation)
     else:
         monkeypatch.setattr(settlement_ledger, "_pending_from_sales", changed_pending)
     with pytest.raises(ValueError, match="PAPER_EQUITY_LEDGER_CHANGED"):

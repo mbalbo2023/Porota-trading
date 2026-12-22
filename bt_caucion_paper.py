@@ -791,8 +791,12 @@ class CaucionBook:
 
     def cash_effect(self, currency, as_of, *, connection=None):
         at = aware_datetime(as_of)
+        rows = self.positions(currency=currency, connection=connection, as_of=as_of)
+        return self._cash_effect_from_positions(rows, at)
+
+    def _cash_effect_from_positions(self, rows, at):
         result = ZERO
-        for p in self.positions(currency=currency, connection=connection, as_of=as_of):
+        for p in rows:
             state = self.state_at(p, at)
             if state in {'FUTURE','CANCELLED_ADMIN'}:
                 continue
@@ -806,8 +810,12 @@ class CaucionBook:
 
     def valuation(self, as_of, currency="ARS", *, connection=None):
         at = aware_datetime(as_of).astimezone(TZ)
+        rows = self.positions(currency=currency, connection=connection, as_of=as_of)
+        return self._valuation_from_positions(rows, at)
+
+    def _valuation_from_positions(self, rows, at):
         principal = accrued = unrealized = realized = ZERO
-        for p in self.positions(currency=currency, connection=connection, as_of=as_of):
+        for p in rows:
             state = self.state_at(p, at)
             if state in {'FUTURE','CANCELLED_ADMIN'}:
                 continue
@@ -826,6 +834,25 @@ class CaucionBook:
             # vez en el PnL no realizado duplicaba el gasto en el reporte.
             unrealized += earned - (fees if p["fee_payment"] == "MATURITY" else ZERO)
         return {"principal": principal, "accrued": accrued, "unrealized": unrealized, "realized": realized}
+
+    def cash_and_valuation_by_currency(self, currencies, as_of, *, connection):
+        """One fully validated caucion ledger for one pinned equity cut.
+
+        All historical rows/receipts are checked before any currency filter,
+        exactly as for the standalone cash and valuation projections. Never
+        retain these rows beyond the caller's transaction or use them for a
+        later execution/admission check.
+        """
+        if not connection.in_transaction:
+            raise ValueError("CAUCION_PROJECTION_TRANSACTION_REQUIRED")
+        at = aware_datetime(as_of)
+        buckets = {cash_currency(currency): [] for currency in currencies}
+        for row in self.positions(connection=connection, as_of=as_of):
+            if row['currency'] in buckets:
+                buckets[row['currency']].append(row)
+        return {currency: (self._cash_effect_from_positions(rows, at),
+                           self._valuation_from_positions(rows, at.astimezone(TZ)))
+                for currency, rows in buckets.items()}
 
     def place(self, offer, principal, request_id, as_of, available_cash, *, reserve=ZERO,
               participation=Decimal("0.10"), max_quote_age_seconds=60, admission=None, connection=None):

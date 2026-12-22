@@ -247,9 +247,10 @@ def _report_eod_source_status(store, period_type, period_key, start, end, at):
         return PPI_EOD_SOURCE_PROVISIONAL
 
 
-def collect_sre(store):
-    """Mide la persistencia y el contenedor; no necesita Docker socket."""
-    init_schema(store)
+def collect_sre(store, include_table_counts=True, schema_ready=False):
+    """Fast native read and disk health; table census is auxiliary."""
+    if not schema_ready:
+        init_schema(store)
     started = time.perf_counter()
     db_path = Path(store.path)
     try:
@@ -259,23 +260,38 @@ def collect_sre(store):
         # rc6_full_db_integrity post-close service is the single recurring owner.
         integrity = "DELEGATED_TO_RC6_FULL_DB_INTEGRITY"
         with store.connect() as c:
-            c.execute("SELECT 1").fetchone()
-            counts = {}
-            for table in ("market_snapshots", "paper_decisions", "paper_positions",
-                          "paper_learning_samples", "financial_news"):
-                try:
-                    counts[table] = int(c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-                except sqlite3.Error:
-                    counts[table] = 0
+            # Read an actual native row, not the constant SELECT 1. Keep the
+            # urgent health evidence in every 5-minute tick.
+            native = c.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()
+            if not native or type(native[0]) is not int or native[0] != 0:
+                raise ValueError("SRE_NATIVE_STATE_OR_REAL_ORDER_GUARD_INVALID")
         query_ms = round((time.perf_counter() - started) * 1000, 3)
+        counts = {}
+        census_ms = None
+        census_scope = "DEFERRED_POSTCLOSE"
+        if include_table_counts:
+            census_started = time.perf_counter()
+            with store.connect() as c:
+                for table in ("market_snapshots", "paper_decisions", "paper_positions",
+                              "paper_learning_samples", "financial_news"):
+                    try:
+                        counts[table] = int(c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                    except sqlite3.Error:
+                        counts[table] = None
+            census_ms = round((time.perf_counter() - census_started) * 1000, 3)
+            census_scope = "PARTIAL" if any(v is None for v in counts.values()) else "OBSERVED"
         usage = shutil.disk_usage(db_path.parent)
         db_bytes = db_path.stat().st_size if db_path.exists() else 0
         wal_path = Path(str(db_path) + "-wal")
         wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
         rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
         free_pct = usage.free / usage.total * 100 if usage.total else 0
-        state = "VERDE" if free_pct >= 20 and query_ms < 250 else "AMARILLO"
-        payload = {"tables": counts, "disk_free_pct": round(free_pct, 2),
+        state = ("VERDE" if free_pct >= 20 and query_ms < 250
+                 and census_scope != "PARTIAL" and (census_ms is None or census_ms < 250)
+                 else "AMARILLO")
+        payload = {"tables": counts, "table_count_scope": census_scope,
+                   "table_count_ms": census_ms, "query_scope": "NATIVE_OBSERVER_STATE_READ",
+                   "disk_free_pct": round(free_pct, 2),
                    "python": os.sys.version.split()[0], "pid": os.getpid(),
                    "full_integrity_check_performed": False,
                    "integrity_owner": "RC6_FULL_DB_INTEGRITY_POSTCLOSE"}
@@ -283,9 +299,11 @@ def collect_sre(store):
             c.execute("""INSERT INTO sre_snapshots VALUES(NULL,?,?,?,?,?,?,?,?,?,?)""",
                       (now_iso(), state, db_bytes, wal_bytes, usage.total, usage.free,
                        rss, query_ms, integrity, json.dumps(payload, ensure_ascii=False)))
-            c.execute("DELETE FROM sre_snapshots WHERE id NOT IN (SELECT id FROM sre_snapshots ORDER BY id DESC LIMIT 2016)")
+            if include_table_counts:
+                c.execute("DELETE FROM sre_snapshots WHERE id NOT IN (SELECT id FROM sre_snapshots ORDER BY id DESC LIMIT 2016)")
         _job(store, "SRE_SNAPSHOT", state,
-             f"quick_check=DELEGATED_TO_RC6_FULL_DB_INTEGRITY; libre={free_pct:.1f}%",
+             f"integridad=DELEGATED_TO_RC6_FULL_DB_INTEGRITY; libre={free_pct:.1f}%; "
+             f"lectura nativa={query_ms}ms; conteo={census_scope}",
              success=state == "VERDE")
         return payload | {"state": state, "db_bytes": db_bytes, "wal_bytes": wal_bytes,
                           "query_ms": query_ms, "integrity": integrity}
@@ -968,17 +986,19 @@ def postclose_maintenance_start(phase, at):
         return False
 
 
-def service_tick(store, phase, force=False):
+def service_tick(store, phase, force=False, schema_ready=False):
     """Trabajos no críticos; cada familia conserva su propio TTL."""
-    init_schema(store)
+    if not schema_ready:
+        init_schema(store)
+    postclose = postclose_maintenance_start(phase, datetime.now(TZ))
     if force or _job_due(store, "SRE_SNAPSHOT", 300):
-        collect_sre(store)
+        collect_sre(store, postclose, True)
     # These synchronous maintenance jobs have no PAPER admission/EXIT
     # consumer. An expired TTL is only eligibility, not authority to reserve
     # the scanner during PREOPEN/OPEN. Do not stamp an attempt until actually
     # run; CLOSED will pick up overdue work. A force request must also respect
     # that phase and the operator's backup suspension.
-    if postclose_maintenance_start(phase, datetime.now(TZ)):
+    if postclose:
         if not backups_suspended():
             if force or _job_due(store, "DAILY_BACKUP", 20 * 3600):
                 create_backup(store, force=force)

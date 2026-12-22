@@ -154,9 +154,10 @@ def test_writer_recovers_cycle_exactly_once_without_a_false_fresh_heartbeat(tmp_
                      ) == (scalping._stamp(recovery), "STOPPED", 0)
 
 
-def test_native_snapshot_hash_covers_contemporaneous_profiles_and_fixed_cost_veto(tmp_path):
+def test_native_snapshot_hash_covers_deferred_config_and_fixed_cost_veto(tmp_path, monkeypatch):
     import hashlib
-    from rc6_shadow_profiles import ENTRY_RECEIPT, SHADOW_CONSERVATIVE_V1
+    from rc6_shadow_profiles import (ENTRY_RECEIPT, DEFERRED_RECEIPT, SHADOW_CONSERVATIVE_V1,
+                                     materialize_deferred, frozen_profiles)
     store = PaperStore(tmp_path / "paper.db")
     scalping.init_schema(store)
     points = [dict(_trade(AT - timedelta(minutes=i)), source="PPI") for i in range(14, -1, -1)]
@@ -167,14 +168,19 @@ def test_native_snapshot_hash_covers_contemporaneous_profiles_and_fixed_cost_vet
     economics = {"temporal_contract": scalping.event_window_contract(points, AT), "binding": True,
                  "observed_event_window_range_fraction": "0.01", "required_move_fraction": "0.02",
                  "spread_fraction": "0.0005"}
-    with store.connect() as db:
+    def no_replay(*args, **kwargs):
+        raise AssertionError("SCALPING attempted synchronous SHADOW computation")
+    with monkeypatch.context() as m, store.connect() as db:
+        m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
         scalping._record_native_entry_snapshot(db, record, points, quote, {}, action="HOLD",
             score=Decimal("0.80"), reason="ECONOMICS_BINDING_RANGE_BELOW_COST", economics=economics,
             evaluated=scalping._stamp(AT))
         digest, payload = db.execute("SELECT payload_sha256,payload_json FROM decision_evidence_snapshots").fetchone()
     assert hashlib.sha256(payload.encode()).hexdigest() == digest
     saved = json.loads(payload)
-    receipt = saved["inputs_used"][ENTRY_RECEIPT]
+    assert ENTRY_RECEIPT not in saved["inputs_used"]
+    assert saved["inputs_used"][DEFERRED_RECEIPT]["entry_authority"] is False
+    receipt = frozen_profiles(materialize_deferred(saved, AT + timedelta(days=1)))
     assert receipt["decision_at"] == saved["decision_at"] == scalping._stamp(AT)
     assert receipt["entry_authority"] is False and saved["decision"]["action"] == "HOLD"
     assert SHADOW_CONSERVATIVE_V1 in receipt["profiles"] and len(receipt["profiles"]) >= 2

@@ -17,10 +17,23 @@ on:
         options: [deploy, migrate]
         default: deploy
         required: true
+      admin_fi_target_sha256:
+        description: Optional explicit PAPER FI cancellation target digest (no raw identity)
+        type: string
+        required: false
+      admin_fi_approval_comment:
+        description: Exact repository-owner comment authorizing the target and candidate
+        type: string
+        required: false
+      admin_fi_plan_sha256:
+        description: Exact independently observed read-only FI cancellation plan digest
+        type: string
+        required: false
 
 permissions:
   contents: read
   actions: read
+  issues: read
 
 concurrency:
   group: rc6-unified-paper-deploy
@@ -65,13 +78,20 @@ jobs:
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
           OPERATION: ${{ inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+          ADMIN_FI_TARGET: ${{ inputs.admin_fi_target_sha256 }}
+          ADMIN_FI_APPROVAL: ${{ inputs.admin_fi_approval_comment }}
+          ADMIN_FI_PLAN: ${{ inputs.admin_fi_plan_sha256 }}
         shell: bash
         run: |
           set -Eeuo pipefail
           [[ "$OPERATION" == deploy || "$OPERATION" == migrate ]]
           python3 -B -m scripts.porota_actions_host "$OPERATION" \
             --release-dir "$RUNNER_TEMP/porota/release" \
-            --receipt "$RUNNER_TEMP/porota/runtime.json"
+            --receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --admin-fi-target-sha256 "$ADMIN_FI_TARGET" \
+            --admin-fi-approval-comment "$ADMIN_FI_APPROVAL" \
+            --admin-fi-plan-sha256 "$ADMIN_FI_PLAN"
 
       - name: Identify the installed IOL release
         id: iol

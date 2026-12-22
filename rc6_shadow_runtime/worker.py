@@ -413,6 +413,31 @@ def _json_input(path, *, limit=8 * 1024**2):
     return json.loads(raw)
 
 
+def _paper_public_source_input(path, *, limit=8 * 1024**2):
+    """Read the public-capture envelope, not a renamed SHADOW cache."""
+    import stat
+    from rc6_source_consolidation import SCHEMA as PUBLIC_SCHEMA
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > limit
+                or path.resolve() != path.absolute()):
+            raise ValueError("PAPER_PUBLIC_SOURCE_FILE_UNVERIFIED")
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("PAPER_PUBLIC_SOURCE_FILE_UNVERIFIED")
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("schema") != PUBLIC_SCHEMA
+            or value.get("decision_effect") != "OBSERVE_ONLY"
+            or value.get("real_money_authorized") is not False
+            or not isinstance(value.get("sources"), list)):
+        raise ValueError("PAPER_PUBLIC_SOURCE_ENVELOPE_UNVERIFIED")
+    return value
+
 def _fits_hot_report(value, limit_bytes=1024**2):
     size = 0
     encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"),
@@ -832,12 +857,20 @@ class ShadowRuntime:
                     (self.root.resolve() == root(self.database).resolve()) is not paper_selection_owner):
                 raise ValueError("PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID")
         self.maximum_bytes, self.row_limit = maximum_bytes, row_limit
-        self.source_paths = {source: [root / name for root in self.source_roots]
-                             for source, name in SOURCE_FILES.items()}
+        all_source_paths = {source: [root / name for root in self.source_roots]
+                            for source, name in SOURCE_FILES.items()}
         configured_iol = os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "").strip()
         if configured_iol:
-            self.source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
-        self.source_inputs = [p for paths in self.source_paths.values() for p in paths]
+            all_source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
+        # PAPER samples native IOL from the ledger/runtime. The rotating audit
+        # cache is not a native strategy sample but previously could generate
+        # promotion events via the radar. Keep only independent public BYMA
+        # capture as an external observation source for the owning selector.
+        self.source_paths = ({"BYMA": all_source_paths["BYMA"]}
+                             if self.paper_selection_owner else all_source_paths)
+        # Excluding a read MUST NOT remove the no-write protection or the
+        # existing shadow-directory alias check for any source input.
+        self.source_inputs = [p for paths in all_source_paths.values() for p in paths]
         self.source_inputs += [root / "rc6_ppi_capacity_latest.json" for root in self.source_roots]
         if self.paper_selection_owner:
             from cg_paper_workspace import artifact_root
@@ -848,11 +881,19 @@ class ShadowRuntime:
         protected = ([self.database, self.history_database, self.capacity_path]
                      + self.source_inputs + capacity_protected)
         self.files = EvidenceFiles(self.root, protected=protected, maximum_bytes=maximum_bytes)
-        self.configuration = digest({"version": VERSION, "row_limit": row_limit,
+        configuration_inputs = {"version": VERSION, "row_limit": row_limit,
             "provider_additional_requests": 0, "tick_seconds": 30,
             "policies": self.policies, "history": str(self.history_database),
             "sources": {k: list(map(str, v)) for k, v in self.source_paths.items()},
-            "capacity": str(self.capacity_path)})
+            **({"source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1"}
+               if self.paper_selection_owner else {}),
+            "capacity": str(self.capacity_path)}
+        self.configuration = digest(configuration_inputs)
+        # Reconstruct the independent PAPER owner's actual configuration for
+        # the CLOSED consumer's continuity check, not as a selection input.
+        self.paper_owner_configuration = digest({**configuration_inputs,
+            "sources": {"BYMA": list(map(str, all_source_paths["BYMA"]))},
+            "source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1"})
 
     def _metadata(self, at, since):
         if self.paper_selection_owner:
@@ -912,9 +953,14 @@ class ShadowRuntime:
         for source, paths in self.source_paths.items():
             if only is not None and source not in only:
                 continue
+            # Defence in depth if a future caller extends source_paths. Only
+            # the official source capture envelope is a permitted PAPER read.
+            if self.paper_selection_owner and source != "BYMA":
+                continue
             for path in paths:
                 try:
-                    value = _json_input(path)
+                    value = (_paper_public_source_input(path) if self.paper_selection_owner
+                             else _json_input(path))
                     if value is not None:
                         reports[source] = value
                         break
@@ -1003,6 +1049,9 @@ class ShadowRuntime:
         return {"points": list(points.values()), "counters": counters, "last_trade": last}
 
     def tick(self, as_of, *, live_selection=False, planned_attempt=None):
+        # In-memory diagnostic only. A failed/new cut cannot reuse a prior
+        # live profile; its digest is bound later by the PAPER timing writer.
+        self.last_live_selector_profile = None
         tick_started = time.monotonic()
         measured_at = tick_started
         tick_cpu_started = time.process_time()
@@ -1029,12 +1078,26 @@ class ShadowRuntime:
             phase_cpu_seconds[name] = round(max(0, cpu_ended-measured_cpu_at), 3)
             phase_peak_rss[name] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             measured_at, measured_cpu_at = ended, cpu_ended
+        def measured_live(name):
+            # No additional SQL, files, allocator work or authority. Missing
+            # measurements invalidate the profile, never the live selection.
+            nonlocal measured_at, measured_cpu_at
+            try:
+                ended, cpu_ended = time.monotonic(), time.process_time()
+                phase_seconds[name] = round(max(0, ended-measured_at), 3)
+                phase_cpu_seconds[name] = round(max(0, cpu_ended-measured_cpu_at), 3)
+                measured_at, measured_cpu_at = ended, cpu_ended
+            except Exception:
+                pass
         at = stamp(as_of)
         self.last_closed_learning_progress = None
         self.last_closed_audit_reference = None
         if ((self.paper_selection_owner and not live_selection) or
                 (self.downstream_paper and live_selection)):
             raise ValueError("PAPER_SELECTOR_WRONG_OWNER")
+        if (self.downstream_paper and self.market_provider == "IOL_REST"
+                and session_context(at)["phase"] != "CLOSED"):
+            raise ValueError("SHADOW_NEW_CLOSED_WORK_OUTSIDE_CLOSED")
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
                      if self.spool_audit and not live_selection else None)
@@ -1043,10 +1106,11 @@ class ShadowRuntime:
                 spool.external_bytes = parts.temporary_bytes
             engine_views = family_view = None
             capacity_policy = self.capacity_controller.state(at)
-            configuration = digest({"runtime": self.configuration,
+            configuration_inputs = {"runtime": self.configuration,
                 "capacity_policy": capacity_policy["fingerprint"],
                 "entry_signal_lab": "rc6.runtime-entry-signals.v1",
-                "operational_funnel": "rc6.prospective-operational-funnel.v1"})
+                "operational_funnel": "rc6.prospective-operational-funnel.v1"}
+            configuration = digest(configuration_inputs)
             checkpoint_name = "live-selection-checkpoint.json.gz" if live_selection else "checkpoint.json.gz"
             previous = dict(parts.head) if parts else (files.read(checkpoint_name) or {})
             if parts:
@@ -1241,6 +1305,8 @@ class ShadowRuntime:
                     LOG.warning("SHADOW_LIVE_RECEIPT_RETENTION_UNAVAILABLE")
                 files.write(checkpoint_name, durable_checkpoint_view(checkpoint))
                 if self.paper_selection_owner:
+                    measured_live("receipt_and_checkpoint")
+                if self.paper_selection_owner:
                     from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, envelope
                     files.write(FILE, envelope(live, receipt, source_sha=source, source_tree=tree),
                                 payload_limit=PAYLOAD_LIMIT)
@@ -1250,13 +1316,35 @@ class ShadowRuntime:
                         "report": live, "sha256": fingerprint, "source_sha": source,
                         "source_tree": tree, "retained_receipt": receipt})
                     trace_ready = live["status"] == "SHADOW_OBSERVING"
+                if self.paper_selection_owner:
+                    measured_live("selection_publication")
+                trace_state = "NOT_ATTEMPTED"
                 if live["phase"] == "OPEN" and trace_ready:
                     try:
                         from .selection_trace import publish
                         publish(files, report, live, fingerprint, started=tick_started, stop=self.shutdown_requested)
+                        trace_state = "RETURNED"
                     except Exception as error:
                         # A diagnostic cannot revoke an already committed selection.
+                        trace_state = "FAILED"
                         LOG.warning("SHADOW_SELECTION_TRACE_UNAVAILABLE:%s", type(error).__name__)
+                if self.paper_selection_owner:
+                    measured_live("selection_trace")
+                    try:
+                        # No SQL plans, identities, or exception text enter the
+                        # receipt. Keep the report and its fingerprint untouched.
+                        sql = self.last_sqlite_diagnostics
+                        self.last_live_selector_profile = {"selector_digest": fingerprint,
+                            "profile": {"stages": {name: {"wall_seconds": seconds,
+                                "cpu_seconds": phase_cpu_seconds[name]}
+                                for name, seconds in phase_seconds.items()},
+                                "sql": {"elapsed_ms": sql["sql_elapsed_ms"],
+                                        "transform_ms": sql["transform_elapsed_ms"],
+                                        "stage_count": len(sql["stages"])}
+                                    if {"sql_elapsed_ms", "transform_elapsed_ms", "stages"} <= sql.keys() else None,
+                                "trace_state": trace_state}}
+                    except Exception:
+                        self.last_live_selector_profile = None
                 return live
             hot = report
             if spool:
@@ -1295,7 +1383,10 @@ class ShadowRuntime:
                 allocator_phases['family_staged'] = release_idle_heap()
             if self.market_provider == "IOL_REST" and context["phase"] == "CLOSED":
                 from .live_learning import resume_at_close
-                recovered = resume_at_close(files, previous, checkpoint)
+                expected_paper_configuration = (digest({**configuration_inputs,
+                    "runtime": self.paper_owner_configuration}) if self.downstream_paper else None)
+                recovered = resume_at_close(files, previous, checkpoint,
+                    expected_paper_configuration=expected_paper_configuration)
             else:
                 recovered = {}
             if recovered:
@@ -1455,8 +1546,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set,
                     downstream_paper=downstream_paper)
             as_of = clock_fn()
-            live_selection = (getattr(worker, "market_provider", None) == "IOL_REST"
+            iol_owner = getattr(worker, "market_provider", None) == "IOL_REST"
+            downstream_iol = downstream_paper and iol_owner
+            live_selection = (iol_owner
                               and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+
+            def crossed_into_live():
+                if not downstream_iol:
+                    return False
+                phase = session_context(clock_fn())["phase"]
+                if phase == "CLOSED":
+                    return False
+                LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
+                return True
             if live_selection and downstream_paper:
                 # PAPER owns scheduling and the preopen. SHADOW only performs
                 # the old optional learning step after a committed PAPER cut.
@@ -1514,6 +1616,11 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
+                    if crossed_into_live():
+                        # A committed replay remains in its journal. Do not
+                        # redatetime its completion as a current CLOSED cut.
+                        stop.wait(1)
+                        continue
                     # Preserve the successful bridge receipt until a new
                     # downstream cut. Do not refresh an old effective clock.
                     if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
@@ -1533,6 +1640,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
+            if downstream_iol and session_context(as_of)["phase"] != "CLOSED":
+                # The previous sealed audit was drained, not discarded. Its
+                # completion cannot authorize a new full PREOPEN/OPEN cut.
+                LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
+                         session_context(as_of)["phase"])
+                stop.wait(1)
+                continue
             probe = (_closed_probe(worker, as_of, prefer_deep=(
                 idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
@@ -1549,6 +1663,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deep_ok:
                         deep_checked = time.monotonic()
                 due = time.monotonic() - idle_heartbeat >= 60
+                if crossed_into_live():
+                    stop.wait(1)
+                    continue
                 if deep_ok and publish_closed_idle(worker, as_of, idle_pointer, heartbeat_due=due):
                     if due:
                         idle_heartbeat = time.monotonic()
@@ -1565,6 +1682,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             if probe is not None:
                 before_deep = (probe[1] if probe[0] == "deep" else
                                closed_input_signature(worker, as_of, deep_catalog=True))
+            if crossed_into_live():
+                stop.wait(1)
+                continue
             tick_started = time.monotonic()
             report = worker.tick(as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)

@@ -25,3 +25,14 @@ def test_introspection_chain_remains_ordered():
     assert "*:35:00" in collect
     assert "*:42:00" in publish
     assert "*:50:00" in runtime
+
+
+def test_dashboard_describes_installed_cadence_without_changing_timers():
+    from de_scheduler_catalog_hf6 import SYSTEMD_DESCRIPTIONS
+    for unit, clock, description in (
+        ("porota-introspection-rc6.timer", "*:35:00", "minuto 35"),
+        ("porota-introspection-publish-rc6.timer", "*:42:00", "minuto 42"),
+        ("porota-scheduler-export-rc6.timer", "OnUnitActiveSec=5min", "cada cinco minutos"),
+    ):
+        assert clock in _timer(unit)
+        assert description in SYSTEMD_DESCRIPTIONS[unit]

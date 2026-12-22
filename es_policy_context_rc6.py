@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -273,6 +274,88 @@ def collect(store, *, at=None, candidate=None) -> dict:
         **context,
         "source": "RC6_POLICY_CONTEXT_READONLY",
     }
+
+
+def admission_modes():
+    """Freeze the explicit PAPER authority before reading any policy inputs."""
+    import ck_policy_gate_hf6 as policy
+
+    modes = policy.active_policies()
+    allowed = {"BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "SHADOW", "OFF"}
+    if (any(modes.get(key) not in allowed for key in
+            ("expectancy", "regime", "sector_concentration"))
+            or type(modes.get("sector_limit")) is not int
+            or modes["sector_limit"] < 1):
+        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID")
+    return modes
+
+
+def admission_evaluation(store, *, at, candidate, modes):
+    """Only BINDING policies may execute SQL or affect a native admission.
+
+    Observations are typed requests, not PASS votes. No retrospective caller
+    may claim exact PIT parity until its independent source cut is frozen.
+    The original full ``collect`` remains available to off-wheel consumers.
+    """
+    import ck_policy_gate_hf6 as policy
+
+    when = sector_clock(at)
+    authorities = {"expectancy": modes["expectancy"], "regime": modes["regime"],
+                   "sector": modes["sector_concentration"]}
+    context = {"candidate_sector_mapping": None}
+    gates = {}
+    deferred = {}
+    for key, authority in authorities.items():
+        if authority == "BINDING":
+            continue
+        state = "OFF" if authority == "OFF" else "DEFERRED_POSTCLOSE"
+        gates[key] = {"state": state, "authority": authority,
+                      "reason": "POLICY_DISABLED" if state == "OFF" else "POLICY_OBSERVATION_NOT_EVALUATED_ONLINE",
+                      "would_block": None, "execute_block": False,
+                      "evidence_block": False, "execute_reason": ""}
+        if state == "DEFERRED_POSTCLOSE":
+            deferred[key] = authority
+    if any(mode == "BINDING" for mode in authorities.values()):
+        with closing(store.connect()) as c:
+            tables = _tables(c)
+            if authorities["expectancy"] == "BINDING" or authorities["regime"] == "BINDING":
+                c.create_function("rc6_observation_us", 1, _observation_us, deterministic=True)
+                cutoff_us = utc_microseconds(when)
+            if authorities["expectancy"] == "BINDING":
+                samples = _closed_expectancy(c, cutoff_us) if "paper_positions" in tables else []
+                gates["expectancy"] = policy._authorized_gate(policy.expectancy_verdict(samples), "BINDING")
+            if authorities["regime"] == "BINDING":
+                breadth = (_breadth(c, _local_day_start(when), when, cutoff_us)
+                           if "market_snapshots" in tables else None)
+                gates["regime"] = policy._authorized_gate(policy.regime_verdict(breadth), "BINDING")
+            if authorities["sector"] == "BINDING":
+                context = _sector_context(c, candidate, at=when, have_positions="paper_positions" in tables)
+                gates["sector"] = policy._authorized_gate(policy.sector_verdict(
+                    context["sectors"], context["candidate_sector"], limit=modes["sector_limit"]), "BINDING")
+    # Preserve the canonical precedence of native vetoes.
+    gates = {key: gates[key] for key in ("expectancy", "regime", "sector")}
+    reason = next((g["execute_reason"] for g in gates.values() if g["execute_block"]), "")
+    # A known rejecting vote establishes a counterfactual disjunction. An
+    # unevaluated observation cannot establish the opposite. OFF is not a vote.
+    votes = [g["would_block"] for g in gates.values() if g["state"] != "OFF"]
+    aggregate = (True if any(v is True for v in votes) else
+                 None if not votes or any(v is None for v in votes) else False)
+    evaluation = {"gates": gates,
+                  "would_block": aggregate,
+                  "evidence_block": any(g["evidence_block"] for g in gates.values()),
+                  "execute_block": bool(reason), "verdict": reason or "PASS",
+                  "verdict_scope": "BINDING_ONLY",
+                  "observation_complete": not deferred}
+    if deferred:
+        evaluation["deferred_observations"] = {
+            "schema": "rc6.policy-observation-request.v1", "as_of": when.isoformat(),
+            "candidate": dict(candidate), "modes": deferred, "sector_limit": modes["sector_limit"],
+            "source_cut_status": "NO_VERIFICADO", "source_cut_reason": "NATIVE_OBSERVATION_INPUTS_NOT_FROZEN",
+            "entry_authority": False, "decision_effect": "NONE",
+        }
+    return {"policy_evaluation": evaluation,
+            "candidate_sector_mapping": context.get("candidate_sector_mapping"),
+            "source": "RC6_POLICY_CONTEXT_BINDING_ONLY"}
 
 
 def locked_sector_context(connection, candidate: dict, *, at=None) -> dict:

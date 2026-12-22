@@ -59,6 +59,66 @@ def test_native_signal_freezes_clock_and_unchanged_rejection(broker):
         assert not db.execute("SELECT * FROM paper_fills").fetchall()
 
 
+@pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS", "ETFS"])
+@pytest.mark.parametrize("trend", [1, -1])
+def test_iol_native_signal_keeps_causal_inputs_and_never_runs_inline_learning(broker,monkeypatch,family,trend):
+    import be_paper_engine as engine
+    import rc6_spot_horizon as horizon
+    import historical_candle_shadow_rc6 as candles
+    import cv_history_store_adapter_hf6 as history
+
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER",raising=False)
+    monkeypatch.setenv("PAPER_HISTORICAL_CANDLE_SHADOW","ON")
+    for n in range(8):
+        q=replace(quote(price=str(100+trend*n),at=at(f"11:{n:02d}")),asset_class=family)
+        broker.store.add_quote(q)
+    # Test the math/enrichment boundary on one already frozen causal vector.
+    # Provider admission/receipt tests elsewhere own the exact IOL source
+    # assertions; changing provider cannot turn these fixture rows into IOL.
+    vector=broker.store.signal_prices(q,q.observed_at,limit=20,window_minutes=broker.signal_window_minutes)
+    monkeypatch.setattr(broker.store,"signal_prices",lambda *a,**kw:vector)
+    calls=[]
+    monkeypatch.setattr(horizon,"entry_horizon",lambda *a,**kw: calls.append("horizon") or {"mode":"SHADOW","state":"READY"})
+    monkeypatch.setattr(history,"default_history_store",lambda: calls.append("history") or object())
+    monkeypatch.setattr(candles,"collect",lambda *a,**kw: calls.append("candles") or {"mode":"SHADOW","shadow_score_delta":"0.15"})
+    def signal():
+        return broker._signal_at(q,q.observed_at,family,"ARS",{},
+            lambda gate,passed,**kw:passed,
+            lambda stage,veto,reason,features=None,**kw:("HOLD",kw.get("score",D(0)),reason,features or {}))
+    # The same IOL mode on both sides: isolate only the formerly unconditional
+    # enrichment switch, not source routing, economic or receipt semantics.
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
+    with monkeypatch.context() as former:
+        former.setattr(engine,"_inline_entry_shadow_enabled",lambda q: True)
+        baseline=signal()
+    assert calls==(["horizon"] if family!="ETFS" else [])+["history","candles"]
+    calls.clear()
+    actual=signal()
+    assert not calls
+    assert actual[:3]==baseline[:3]
+    assert actual[0]==("BUY" if trend>0 else "HOLD")
+    optional={"entry_horizon_shadow","historical_candle_shadow","decision_shadow"}
+    assert {k:v for k,v in actual[3].items() if k not in optional}=={
+        k:v for k,v in baseline[3].items() if k not in optional}
+    assert actual[3]["entry_signal_inputs"]==baseline[3]["entry_signal_inputs"]
+    assert "decision_shadow" not in actual[3]
+    for key in optional-{"decision_shadow"}:
+        if key=="entry_horizon_shadow" and family=="ETFS":
+            assert key not in actual[3]
+        else:
+            marker=actual[3][key]
+            assert marker["state"]=="NO_VERIFICADO" and marker["decision_effect"]=="OBSERVE_ONLY"
+            assert marker["evaluation_policy"]=="CLOSED_LEARNING_ONLY"
+
+
+def test_iol_source_cannot_enable_inline_entry_learning_if_provider_config_is_missing(monkeypatch):
+    from be_paper_engine import _inline_entry_shadow_enabled
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER",raising=False)
+    q=quote(at=at("11:00"))
+    assert _inline_entry_shadow_enabled(q) is True
+    assert _inline_entry_shadow_enabled(replace(q,metadata_source="IOL_REST")) is False
+
+
 @pytest.mark.parametrize("family", ["ACCIONES", "CEDEARS"])
 def test_prior_includes_fees_temporal_and_stop_excludes_future_currency_and_reentry(broker, family):
     q = replace(quote(at=at("12:40")), asset_class=family)

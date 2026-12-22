@@ -4,6 +4,7 @@ Base de medianoche reconstruida del ledger, nunca la riqueza al reiniciar.
 Sin marca de cierre anterior conciliada para un carry spot: bloquea el día.
 La caución se devenga por contrato; su principal no es ganancia ni caja libre.
 """
+from contextlib import closing
 from datetime import datetime, time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -185,7 +186,7 @@ class DailyRisk:
     def evaluate(self, at, *, connection=None, quotes=None, projection_only=False):
         at = aware_datetime(at)
         if connection is None:
-            with WriterTiming("DAILY_RISK") as timing, self.store.connect() as c:
+            with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
                 timing.before_begin()
                 c.execute('BEGIN IMMEDIATE')
                 timing.acquired()
@@ -199,6 +200,7 @@ class DailyRisk:
         # and native FI receipts. Share that one projection only in this call,
         # at this cutoff and inside the caller's pinned SQLite transaction.
         positions = None
+        caucion_positions = None
         expected_changes = None
 
         def risk_write(sql, params):
@@ -269,6 +271,9 @@ class DailyRisk:
                     raise ValueError('Ledger parcial con fechas futuras')
                 if positions is None or not c.in_transaction or expected_changes != c.total_changes:
                     expected_changes = None
+                    # The same fence also invalidates the caucion proof: risk
+                    # writes may fire triggers on either ledger.
+                    caucion_positions = None
                     before_walk = c.total_changes
                     opened_rows, closed_rows = self.broker._positions_at(at, c)
                     if before_walk != c.total_changes:
@@ -279,7 +284,24 @@ class DailyRisk:
                     if c.in_transaction:
                         expected_changes = before_walk
                 rows = [p.copy() for p in positions if p['currency'] == currency]
-                cauciones = self.broker.cauciones.positions(currency=currency,connection=c)
+                if c.in_transaction and expected_changes == c.total_changes:
+                    if caucion_positions is None:
+                        # positions() validates the complete receipt-bound
+                        # caucion ledger before filtering a currency. Reuse
+                        # only that detached proof within this unchanged cut.
+                        # Preserve DailyRisk's existing current-fee semantics
+                        # (no as_of override), not historical mark valuation.
+                        projected = self.broker.cauciones.positions(connection=c)
+                        if not c.in_transaction or expected_changes != c.total_changes:
+                            expected_changes = None
+                            raise ValueError('Ledger de cauciones modificado durante la proyección')
+                        caucion_positions = tuple(dict(p) for p in projected)
+                    cauciones = [p.copy() for p in caucion_positions if p['currency'] == currency]
+                else:
+                    # A non-pinned caller retains the independent validation
+                    # performed by each original per-currency read.
+                    caucion_positions = None
+                    cauciones = self.broker.cauciones.positions(currency=currency,connection=c)
                 from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot
                 future_before = future_risk_snapshot(
                     self.store, currency, start, connection=c,

@@ -91,7 +91,7 @@ def init_schema(store):
         """)
 
 
-def _seed(db, paper_id):
+def _seed(db, paper_id, *, _native_sales_proof=None, _proof_cutoff=None, _admin_cancelled_read=False):
     row = db.execute("SELECT * FROM paper_positions WHERE paper_id=?", (paper_id,)).fetchone()
     if not row:
         raise ValueError("FI_LEDGER_POSITION_MISSING")
@@ -113,14 +113,24 @@ def _seed(db, paper_id):
         terminal = (receipt is not None and root["closed_at"] is not None
                     and aware_datetime(receipt[0]) == aware_datetime(root["closed_at"]))
     if sells and family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
-        from rc6_fixed_income_paper_market_sale import REASON, sale_rows_checked
-        allocated = sale_rows_checked(db, paper_id)
+        from rc6_fixed_income_paper_market_sale import REASON, _SameCutNativeSales, sale_rows_checked
+        if _native_sales_proof is None:
+            allocated = sale_rows_checked(db, paper_id)
+        else:
+            if type(_native_sales_proof) is not _SameCutNativeSales:
+                raise ValueError("FI_NATIVE_SALE_SAME_CUT_CHANGED")
+            allocated = _native_sales_proof.checked_rows(db, paper_id, _proof_cutoff)
         if {row["fill_id"] for row in allocated} != {fill["id"] for fill in sells}:
             raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED: NATIVE_SALE_RECEIPT_MISSING")
         terminal = (root["status"] == "CLOSED" and root["close_reason"] == REASON
                     and aware_datetime(root["closed_at"]) == aware_datetime(sells[-1]["filled_at"]))
-    elif sells:
+    elif sells or _native_sales_proof is not None:
         raise ValueError("FI_LEDGER_INTACT_BUY_LOT_REQUIRED")
+    if (_admin_cancelled_read and family == "OBLIGACIONES" and root["status"] == "CANCELLED_ADMIN"
+            and not sells and _native_sales_proof is None):
+        # Only the dedicated admin receipt validator may reconstruct this seed.
+        # Event writers never set this internal read-only flag.
+        terminal = True
     if (len(buys) != 1 or len(fills) != 1 + len(sells)
             or buys[0]["source"] != "PRODUCTION_PAPER"
             or (root["status"] != "OPEN" and not terminal)):
@@ -368,19 +378,30 @@ def cash_effect(connection, currency, as_of, *, income_only=False):
     nominal for exposure. The original spot ledger is intentionally unchanged.
     """
     at, currency = aware_datetime(as_of), cash_currency(currency)
-    rows = connection.execute("SELECT amount,kind,booked_at FROM paper_fi_cash_entries WHERE currency=?",
-                              (currency,))
-    return sum((decimal_value(row[0], "FI cash", nonnegative=True) for row in rows
-                if aware_datetime(row[2]) <= at and (not income_only or row[1] == "COUPON")), Decimal(0))
+    rows = connection.execute("""SELECT c.amount,c.kind,c.booked_at,p.status FROM paper_fi_cash_entries c
+        LEFT JOIN paper_positions p USING(paper_id) WHERE c.currency=?""", (currency,))
+    total = Decimal(0)
+    for row in rows:
+        if row[3] == "CANCELLED_ADMIN":
+            raise ValueError("FI_ADMIN_CANCEL_ECONOMIC_HISTORY")
+        if aware_datetime(row[2]) <= at and (not income_only or row[1] == "COUPON"):
+            total += decimal_value(row[0], "FI cash", nonnegative=True)
+    return total
 
 
 def snapshot_at(connection, paper_id, as_of):
     """PIT nominal/cash view; late imports never rewrite the known past."""
-    row = connection.execute("SELECT seed_json FROM paper_fi_lots WHERE paper_id=?", (paper_id,)).fetchone()
+    row = connection.execute("""SELECT l.seed_json,p.status FROM paper_fi_lots l
+        LEFT JOIN paper_positions p USING(paper_id) WHERE l.paper_id=?""", (paper_id,)).fetchone()
     if not row:
         return None
     seed = PositionSeed(**json.loads(row[0]))
     at = aware_datetime(as_of)
+    if row[1] == "CANCELLED_ADMIN":
+        from rc6_fixed_income_admin_cancel import validate_cancellation
+        receipt = validate_cancellation(connection, paper_id)
+        if at >= aware_datetime(receipt["cancelled_at"]) or at < aware_datetime(seed.opened_at):
+            return None
     rows = [row for row in connection.execute("""SELECT event_id,event_json,booked_at,entitlement_record_at
          FROM paper_fi_economic_events WHERE paper_id=? ORDER BY id""", (paper_id,)) if aware_datetime(row[2]) <= at]
     events = [EconomicEvent(**json.loads(row[1])) for row in rows]

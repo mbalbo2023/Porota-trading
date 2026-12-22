@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import rc6_fixed_income_paper_contract as native_debt
 from rc6_fixed_income_paper_model import nominal_terms, policy_digest
 from rc6_iol_debt_receipts import supplement
 from rc6_sector_coverage import _scan_row
@@ -35,10 +36,15 @@ def test_quote_supplement_reproduces_from_public_reads_and_is_release_pinned(mon
     assert evidence["simulated_nominals"] == 10000
     assert evidence["iol_lot_price"] == 103.149 and evidence["iol_unit_price"] == 1.03149
     pin = policy_digest()
+    assert native_debt.QUOTE_RECOVERY_SHA256 == debt.QUOTE_RECOVERY_SHA256
     monkeypatch.setattr(debt, "QUOTE_RECOVERY_SHA256", "a" * 64)
-    assert policy_digest() != pin
+    assert policy_digest() == pin
     with pytest.raises(ValueError, match="SCHEDULE_REFERENCE_DIGEST"):
         debt._coverage(debt.QUOTE_RECOVERY_FILE, debt.QUOTE_RECOVERY_SHA256)
+    monkeypatch.setattr(native_debt, "QUOTE_RECOVERY_SHA256", "a" * 64)
+    assert policy_digest() != pin
+    with pytest.raises(ValueError, match="SCHEDULE_REFERENCE_DIGEST"):
+        native_debt._coverage(native_debt.QUOTE_RECOVERY_FILE, native_debt.QUOTE_RECOVERY_SHA256)
 
 
 def test_only_exact_letter_changes_at_receipt_time_without_authorizing_a_trade():

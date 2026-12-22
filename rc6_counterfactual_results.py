@@ -18,7 +18,8 @@ import sqlite3
 
 from cg_paper_workspace import checked_path, database_path, identity_from_connection
 from rc6_shadow_profiles import (ENTRY_RECEIPT, SIGNAL_BASIS, freeze_at_decision,
-                                 frozen_profiles, policy_parameters, profile_scope_error)
+                                 frozen_profiles, policy_parameters, profile_scope_error,
+                                 deferred_status, materialize_deferred)
 
 RULES = "rc6.entry-profile-results.v1"
 SCHEMA = """
@@ -74,7 +75,17 @@ def _signal(raw, at, config):
     if not engine:
         return None, "NATIVE_STRATEGY_UNVERIFIED"
     original = payload["inputs_used"]
-    if ENTRY_RECEIPT in original:
+    deferred = deferred_status(payload)
+    if deferred is not None:
+        if deferred != "DEFERRED_UNTIL_POSTCLOSE":
+            return None, deferred
+        try:
+            receipt = frozen_profiles(materialize_deferred(payload, at))
+        except (ValueError, TypeError, KeyError):
+            return None, "DEFERRED_PROFILE_INPUT_INVALID"
+        # This is a closed-session reconstruction from an exact frozen manifest.
+        origin = "RECONSTRUCTED"
+    elif ENTRY_RECEIPT in original:
         origin = "NATIVE"
         receipt = frozen_profiles(payload)
         if not receipt:

@@ -84,6 +84,44 @@ def test_selector_then_incremental_experiments_restart_and_close(source, monkeyp
     assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
 
 
+def test_close_bridge_requires_exact_paper_owner_binding(source):
+    import copy
+    store, root = source
+    tick(store, PRE)
+    tick(store, OPEN)
+    at = OPEN + timedelta(hours=8)
+    paper = paper_root(store.path)
+    before = (paper / "operational-selection.json.gz").read_bytes()
+    with EvidenceFiles(root) as files:
+        original = files.read(learning.STATE)
+        report = files.read(learning.REPORT)
+        expected = original["runtime_configuration"]
+        base = {"source_identity":original["source_identity"],
+                "runtime_configuration":"unrelated-downstream-config", "session":"2026-10-06",
+                "as_of":at.isoformat()}
+        assert learning.resume_at_close(files,{},base,expected_paper_configuration=expected)==original
+        assert not learning.resume_at_close(files,{},base,expected_paper_configuration="wrong-paper-config")
+        assert not learning.resume_at_close(files,{},dict(base,source_identity="wrong-source"),
+                                            expected_paper_configuration=expected)
+        assert not learning.resume_at_close(files,{},dict(base,session="2026-10-05"),
+                                            expected_paper_configuration=expected)
+        tomorrow=dict(base,session="2026-10-07",as_of=(at+timedelta(days=1)).isoformat())
+        assert not learning.resume_at_close(files,{},tomorrow,expected_paper_configuration=expected)
+        for key,value in (("source_sha","f"*40),("source_tree","f"*40),
+                          ("selector_digest_at_capture","f"*64),("selector_owner","SHADOW"),
+                          ("selector_as_of",(OPEN-timedelta(seconds=1)).isoformat())):
+            changed=copy.deepcopy(original)
+            changed["paper_capture"][key]=value
+            files.write(learning.STATE,changed)
+            assert not learning.resume_at_close(files,{},base,expected_paper_configuration=expected)
+        files.write(learning.STATE,original)
+        files.write(learning.REPORT,{**report,"entry_authority":True})
+        assert not learning.resume_at_close(files,{},base,expected_paper_configuration=expected)
+        files.write(learning.REPORT,report)
+        assert learning.resume_at_close(files,{},base,expected_paper_configuration=expected)==original
+    assert (paper / "operational-selection.json.gz").read_bytes()==before
+
+
 def test_hold_for_learning_error_does_not_revoke_fresh_selector(source):
     store, root = source
     tick(store, PRE)

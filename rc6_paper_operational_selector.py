@@ -9,6 +9,7 @@ import time
 from rc6_dynamic_universe.common import digest, stamp
 from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, failure, root, ledger_source_identity
 from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDULE_ERRORS
+from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
 from co_market_sessions_hf6 import TZ
 from rc6_shadow_runtime.worker import ShadowRuntime, session_context
 from rc6_shadow_runtime.timing import POLL_SECONDS
@@ -42,6 +43,17 @@ def publish_timing(worker, report, *, started, wall, cpu):
              "phase":report["phase"],"observed_at":completed,"worker_pid":os.getpid(),
              "worker_started_at":started,"selector_wall_seconds":round(wall,6),
              "selector_cpu_seconds":round(cpu,6),"poll_seconds":POLL_SECONDS}
+    # Upgrade only a complete profile bound to this very report. Older,
+    # missing or invalid diagnostic data does not discard the v1 totals.
+    try:
+        candidate = getattr(worker, "last_live_selector_profile", None)
+        if (isinstance(candidate, dict) and set(candidate) == {"selector_digest", "profile"}
+                and candidate["selector_digest"] == receipt["selector_digest"]):
+            profile = validated_phase_profile(candidate["profile"], receipt["selector_wall_seconds"],
+                                              receipt["selector_cpu_seconds"])
+            receipt.update(schema=PROFILE_TIMING_SCHEMA, phase_profile=profile)
+    except Exception:
+        LOG.warning("PAPER_SELECTOR_TIMING_PROFILE_UNAVAILABLE")
     with worker.files as files:
         files.write(TIMING_FILE,receipt,payload_limit=16384)
 
@@ -129,7 +141,9 @@ def run_worker(database, stop, *, clock_fn=None):
                 try:
                     publish_timing(worker, report, started=actual_started,
                                    wall=time.monotonic()-tick_wall, cpu=time.process_time()-tick_cpu)
-                except (OSError, ValueError, TypeError, AttributeError):
+                except Exception:
+                    # This diagnostic follows the committed operational cut;
+                    # even an unexpected telemetry error cannot revoke it.
                     LOG.warning("PAPER_SELECTOR_TIMING_UNAVAILABLE")
                 if report["status"] == "PAPER_SELECTION_OBSERVED":
                     previous_success = report["as_of"]

@@ -148,8 +148,10 @@ def _receipt_groups(snapshot, at):
     return {key: routes[route] for key, route in keys.items()}
 
 
-def collect_debt_book(client, catalog, prior, rotation, now=None):
-    """At most one exact asset and quote/depth lookup through the existing gateway per cycle."""
+def collect_debt_book(client, catalog, prior, rotation, now=None, *, capture_book=True):
+    """Keep the native asset witness; capture a SHADOW book only when required."""
+    if type(capture_book) is not bool:
+        raise ValueError("FI_SHADOW_BOOK_CAPTURE_MODE_INVALID")
     at = now or datetime.now(timezone.utc)
     existing = dict(prior.get("fixed_income_shadow_books") or {})
     if not byma_paper_spot_open(at) or at < _source_date(_market()["known_at"]):
@@ -184,6 +186,11 @@ def collect_debt_book(client, catalog, prior, rotation, now=None):
             "source": "IOL_REST"}
     if not _exact(next(iter(keys[symbol])), book):
         raise ValueError("FI_SHADOW_ASSET_IDENTITY_MISMATCH")
+    # Even without a legacy SHADOW case, this original asset read contributes
+    # native catalog evidence. Do not change its identity, rotation or clock.
+    # The extra quote/depth is a distinct, observational SHADOW work class.
+    if not capture_book:
+        return existing
     started = now or datetime.now(timezone.utc)
     quote = client.call("get_asset_quote", {"symbol": symbol, "market": "BCBA", "term": "T1"})
     if quote.get("currency") != book["currency"]:

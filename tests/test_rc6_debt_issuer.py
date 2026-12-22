@@ -9,6 +9,7 @@ from hashlib import sha256
 import pytest
 
 from rc6_fixed_income_paper_model import decide, nominal_terms, strategy_inputs
+import rc6_fixed_income_paper_issuer as native_issuer
 from rc6_shadow_runtime import debt_execution as debt, debt_issuer as issuer
 from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway
 from tests.test_rc6_native_fixed_income_paper_model import AT, contract, current_quote, model_env
@@ -75,8 +76,9 @@ def test_each_reviewed_identity_and_the_aggregate_reconcile_without_cash():
 def test_two_matching_provider_receipts_cannot_override_a_contradiction(symbol, reason):
     key = _identity(symbol)
     known = debt._source_date(issuer._registry()[key]["known_at"])
+    assert native_issuer.IssuerConflict is not issuer.IssuerConflict
     assert _native(symbol, known - timedelta(microseconds=1))["flows"]
-    with pytest.raises(issuer.IssuerConflict, match="FI_SHADOW_ISSUER_" + reason):
+    with pytest.raises(native_issuer.IssuerConflict, match="FI_SHADOW_ISSUER_" + reason):
         _native(symbol, known)
     assert _cases(CHECK)[symbol]["reason"] == "FI_SHADOW_ISSUER_" + reason
 
@@ -174,7 +176,7 @@ def test_new_complete_correction_replaces_wrong_maturity_only_after_receipt():
                for day, amount in issuer._expected(issuer._registry()[key])])
     snapshot = {"records": [row]}
     spec = contract(*key[:2])
-    with pytest.raises(issuer.IssuerConflict, match="MATURITY_CONFLICT"):
+    with pytest.raises(native_issuer.IssuerConflict, match="MATURITY_CONFLICT"):
         nominal_terms(key, spec, CHECK - timedelta(microseconds=1), snapshot=snapshot)
     resolved = nominal_terms(key, spec, CHECK, snapshot=snapshot)
     assert resolved["maturity"] == "2029-03-02" and resolved["issuer_check"]["status"] == "PARTIAL_CHECK"

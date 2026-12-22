@@ -131,6 +131,11 @@ def _iol_spot_signal(q):
     )
 
 
+def _inline_entry_shadow_enabled(q):
+    """Legacy/offline evaluation only; the native IOL PAPER path never learns."""
+    return not _iol_spot_signal(q)
+
+
 def D(value, default="0") -> Decimal:
     try:
         result = Decimal(str(value))
@@ -341,8 +346,8 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
 
 def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     """Insert once in the caller's existing transaction; never overwrite evidence."""
-    from rc6_shadow_profiles import freeze_at_decision
-    freeze_at_decision(evidence)
+    from rc6_shadow_profiles import defer_at_decision
+    defer_at_decision(evidence)
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
@@ -576,6 +581,8 @@ class PaperStore:
             CREATE INDEX IF NOT EXISTS idx_gate_hold_session
               ON trade_gate_evaluations(julianday(evaluated_at))
               WHERE final_result IN ('HOLD','BLOCKED');
+            CREATE INDEX IF NOT EXISTS idx_gate_economic_session
+              ON trade_gate_evaluations(julianday(evaluated_at));
             CREATE TABLE IF NOT EXISTS decision_evidence_snapshots(
               decision_key TEXT PRIMARY KEY, captured_at TEXT NOT NULL,
               schema_version TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
@@ -650,7 +657,7 @@ class PaperStore:
         init_causal_schema(self)
 
     def audit_http(self, method, path, result):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("INSERT INTO http_audit VALUES(NULL,?,?,?,?)",
                       (now_iso(), method, path, result))
 
@@ -700,6 +707,12 @@ class PaperStore:
             yield c
 
     @contextmanager
+    def _owned_runtime_connection(self):
+        """Fresh runtime-only handle: transact, then close independent of GC."""
+        with closing(self.connect()) as c, c:
+            yield c
+
+    @contextmanager
     def _exit_quote_connection(self):
         c = self.connect()
         # An outer transaction belongs to its caller. Never count a book
@@ -737,7 +750,7 @@ class PaperStore:
         trace_exit = iol_exit_observation is not None
         if trace_exit:
             connect_start = monotonic_ns()
-        with (self._exit_quote_connection() if trace_exit else self.connect()) as c:
+        with (self._exit_quote_connection() if trace_exit else self._owned_runtime_connection()) as c:
             if trace_exit:
                 connected = monotonic_ns()
             statement = """INSERT INTO market_snapshots
@@ -870,7 +883,7 @@ class PaperStore:
                      if values.get("iol_native_rest_book") else None)
 
     def latest_quote(self, position):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             row = self.latest_quote_row(c, position)
         return self.quote_from_snapshot(row)
 
@@ -1000,7 +1013,7 @@ class PaperStore:
         # even when that revision withdrew a previously valid last trade.
         if not (iol or visor):
             conditions += " AND last_kind='TRADE'"
-        with (self._bounded_signal_read(deadline_ns) if deadline_ns is not None else self.connect()) as c:
+        with (self._bounded_signal_read(deadline_ns) if deadline_ns is not None else self._owned_runtime_connection()) as c:
             if visor:
                 rows = self._visor_trade_rows(c, q, identity, start, end, visor_contract)
             else:
@@ -1085,21 +1098,21 @@ class PaperStore:
             if value is not None:
                 filters.append(column + "=?")
                 params.append(value)
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             rows = c.execute("SELECT last FROM market_snapshots WHERE " +
                              " AND ".join(filters) + " ORDER BY id DESC LIMIT ?",
                              (*params, limit)).fetchall()
         return [D(r[0]) for r in reversed(rows)]
 
     def open_position(self, symbol: str):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             row = c.execute("SELECT * FROM paper_positions WHERE symbol=? AND status='OPEN'",
                             (symbol,)).fetchone()
             return spot_ledger.partition(c,row)[0] if row else None
 
     def open_positions(self):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             return [spot_ledger.partition(c,r)[0] for r in c.execute(
                 "SELECT * FROM paper_positions WHERE status='OPEN' ORDER BY opened_at")]
@@ -1112,7 +1125,7 @@ class PaperStore:
         errores de base/esquema se propagan, nunca producen una cartera vacía.
         """
         opened, invalid = [], []
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             # Un estado desconocido tampoco puede desaparecer de la vigilancia.
             # CANCELLED_ADMIN exige recibo validado por positions_at, pero no
@@ -1138,7 +1151,7 @@ class PaperStore:
         return future_positions(self, active_only=True)
 
     def recent_closed(self, limit=50, *, strategy_version=None, closed_before=None):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('BEGIN')
             if strategy_version is not None:
                 rows = [dict(r) for r in c.execute("""SELECT * FROM paper_positions
@@ -1182,7 +1195,7 @@ class PaperStore:
                 action_code, reason, None, features,
                 action=action_code, score=score, include_iol=True)
         try:
-            with self.connect() as c:
+            with closing(self.connect()) as c, c:
                 features_json = json.dumps(features, ensure_ascii=False)
                 c.execute("""INSERT INTO paper_decisions VALUES(NULL,?,?,?,?,?,?,?,?,?)""",
                           (SOURCE, STRATEGY_VERSION, key, q.observed_at, q.symbol,
@@ -1210,12 +1223,12 @@ class PaperStore:
                 raise ValueError("FCI_PAPER_TICK_DETAIL_LIMIT")
         else:
             detail = detail[:1000]
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                       (now_iso(), SOURCE, kind, paper_id, detail))
 
     def record_ai(self, q: Quote, result: dict, features: dict):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("""INSERT INTO ai_shadow_evaluations
               (evaluated_at,symbol,decision,score,veto_risk,reason,model,input_json,raw_json)
               VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -1270,7 +1283,7 @@ class PaperStore:
                 detail["reason_code"] = "GATE_REJECTED_UNMAPPED"
         evidence = _decision_evidence_payload(
             q, decision_key, technical, ai, patrimonial, final, reason, paper_id, detail)
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             admission_key = detail.get("financial_admission_snapshot_key") if isinstance(detail, dict) else None
             if final == "OPENED_SIMULATED" and admission_key:
                 frozen = self.financial_admission_snapshot(c, admission_key,
@@ -1592,7 +1605,7 @@ class PaperBroker:
         if not (etf or iol_spot):
             return None
         if connection is None:
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 return self._position_versioned_cost_terms(position, connection=c)
         row = connection.execute("SELECT features_json FROM paper_learning_samples WHERE paper_id=?",
                                  (position["paper_id"],)).fetchone()
@@ -1678,7 +1691,7 @@ class PaperBroker:
         at = aware_datetime(as_of or (self.clock_fn() if self.clock_fn else now_iso()))
         currency = cash_currency(currency)
         if connection is None:
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 c.execute('BEGIN')
                 return self._cash(at, currency, connection=c, for_execution=for_execution)
         if for_execution:
@@ -1722,18 +1735,20 @@ class PaperBroker:
         cash, _ = self._cash_and_pending_from_positions(connection, at, (currency,), opened, closed)[currency]
         return cash
 
-    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed):
+    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed,
+                                         *, caucion_cash=None):
         """Project immutable sales and FI payouts once within this ledger cut."""
         from rc6_fixed_income_portfolio_bridge import cash_effects_checked
         units = tuple(cash_currency(unit) for unit in currencies)
         payouts = cash_effects_checked(connection, units, at)
         sales = sale_balances(connection, at, units)
         return {unit: self._reconciled_balance(connection, at, unit, opened, closed,
-                                               payouts[unit], *sales[unit])
+                                               payouts[unit], *sales[unit],
+                                               caucion_cash=None if caucion_cash is None else caucion_cash[unit])
                 for unit in units}
 
     def _reconciled_balance(self, connection, at, currency, opened, closed,
-                            fixed_income, native_proceeds, receivable):
+                            fixed_income, native_proceeds, receivable, *, caucion_cash=None):
         from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason
         native_sale_roots = connection.execute("""SELECT * FROM paper_positions
             WHERE currency=? AND paper_id IN (SELECT paper_id FROM paper_fi_native_sales)""", (currency,)).fetchall()
@@ -1755,11 +1770,13 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import future_cash_effect, fund_cash_effect
         futures = future_cash_effect(self.store, currency, at, connection=connection)
         funds = fund_cash_effect(self.store, currency, at, connection=connection)
+        if caucion_cash is None:
+            caucion_cash = self.cauciones.cash_effect(currency, at, connection=connection)
         # Preserve the original full spot BUY commitment above. FI principal
         # repayments and coupons are credited exactly once in payout currency,
         # after immutable receipt/lot reconciliation, never via implicit FX.
         gross = (self.initial_balances[currency] + realized - committed
-                 + self.cauciones.cash_effect(currency,at,connection=connection)
+                 + caucion_cash
                  + futures + funds + fixed_income + native_proceeds)
         return gross - receivable, receivable
 
@@ -2556,34 +2573,50 @@ class PaperBroker:
                         "market_admission": True,
                         "real_orders_blocked": True,
                     }}
+        # The canonical IOL PAPER signal path owns only the frozen native
+        # inputs above. Calling observational SQL/history here increases the
+        # time before a fresh quote can reach its locked admission gates.
+        # CLOSED learning already consumes the causal native decision inputs,
+        # but these two exact historical enrichments have no proven CLOSED
+        # replay contract. Do not claim their calculation was completed.
+        inline_shadow = _inline_entry_shadow_enabled(q)
+        deferred_shadow = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+            "state": "NO_VERIFICADO", "reason": "SHADOW_NATIVE_ENTRY_DIAGNOSTIC_NOT_COMPUTED",
+            "evaluation_policy": "CLOSED_LEARNING_ONLY"}
         if not shadow and family in {"ACCIONES", "CEDEARS"}:
-            try:
-                from rc6_spot_horizon import entry_horizon
-                features["entry_horizon_shadow"] = entry_horizon(
-                    self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
-            except Exception as exc:
-                features["entry_horizon_shadow"] = {
-                    "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-                    "state": "NO_VERIFICADO", "error": type(exc).__name__}
+            if not inline_shadow:
+                features["entry_horizon_shadow"] = dict(deferred_shadow)
+            else:
+                try:
+                    from rc6_spot_horizon import entry_horizon
+                    features["entry_horizon_shadow"] = entry_horizon(
+                        self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
+                except Exception as exc:
+                    features["entry_horizon_shadow"] = {
+                        "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+                        "state": "NO_VERIFICADO", "error": type(exc).__name__}
         # Historical/candle features are intentionally SHADOW-only. They are
         # persisted beside the baseline decision and cannot alter BUY/HOLD.
         if not shadow and os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
-            try:
-                import historical_candle_shadow_rc6
-                from cv_history_store_adapter_hf6 import default_history_store
-                shadow = historical_candle_shadow_rc6.collect(self.store, q, at,
-                    history_store=default_history_store())
-                features["historical_candle_shadow"] = shadow
-                features["decision_shadow"] = (
-                    "BUY" if D(score) + D(shadow.get("shadow_score_delta", "0")) >= threshold
-                    else "HOLD"
-                )
-            except Exception as exc:
-                features["historical_candle_shadow"] = {
-                    "mode": "SHADOW", "state": "ERROR",
-                    "decision_effect": "OBSERVE_ONLY",
-                    "error": f"{type(exc).__name__}:{str(exc)[:180]}",
-                }
+            if not inline_shadow:
+                features["historical_candle_shadow"] = dict(deferred_shadow)
+            else:
+                try:
+                    import historical_candle_shadow_rc6
+                    from cv_history_store_adapter_hf6 import default_history_store
+                    candle_shadow = historical_candle_shadow_rc6.collect(self.store, q, at,
+                        history_store=default_history_store())
+                    features["historical_candle_shadow"] = candle_shadow
+                    features["decision_shadow"] = (
+                        "BUY" if D(score) + D(candle_shadow.get("shadow_score_delta", "0")) >= threshold
+                        else "HOLD"
+                    )
+                except Exception as exc:
+                    features["historical_candle_shadow"] = {
+                        "mode": "SHADOW", "state": "ERROR",
+                        "decision_effect": "OBSERVE_ONLY",
+                        "error": f"{type(exc).__name__}:{str(exc)[:180]}",
+                    }
         if not check("BOOK_DEPTH_BEFORE_ENTRY", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
                      bid=q.bid, ask=q.ask, ask_size=q.ask_size):
             return hold("ENTRY_CRITERIA", "BOOK_DEPTH_INVALID", "Puntas o profundidad insuficientes", features, score=score)
@@ -3143,7 +3176,7 @@ class PaperBroker:
         """Advisory count from one read snapshot; the locked guard remains authoritative."""
         from de_concurrent_risk_capacity_hf6 import emergency_position_guard
         from rc6_paper_family_lifecycle import future_positions
-        with self.store.connect() as connection:
+        with closing(self.store.connect()) as connection, connection:
             connection.execute("BEGIN")
             spot_count = len(spot_ledger.positions_at(connection, aware_datetime(at))[0])
             future_count = len(future_positions(
@@ -3921,24 +3954,19 @@ class PaperBroker:
             if q.contract.option_right not in {"CALL","PUT"} or not q.contract.underlying:
                 return False, "Opción sin subyacente/derecho confirmado", None
 
-        # RC6: learning policies are evaluated on every candidate. Observation/SHADOW
-        # persists a counterfactual only; explicit BINDING grants veto authority
-        # and fails closed if required evidence is unavailable.
+        # PAPER owns only explicitly BINDING gates. Non-binding policy SQL
+        # and verdicts belong to learning outside the native admission path.
         try:
             import ck_policy_gate_hf6 as policy_gate
             import es_policy_context_rc6 as policy_context_provider
-            policy_context = policy_context_provider.collect(
-                self.store, at=at, candidate={
+            policy_modes = policy_context_provider.admission_modes()
+            policy_context = policy_context_provider.admission_evaluation(
+                self.store, at=at, modes=policy_modes, candidate={
                     "symbol": q.symbol, "family": family, "market": market,
                     "currency": currency, "settlement": q.settlement,
                     "underlying": q.contract.underlying if q.contract else None,
                 })
-            policy_evaluation = policy_gate.evaluate(
-                expectancy_samples=policy_context.get("expectancy_samples"),
-                breadth=policy_context.get("breadth"),
-                sectors=policy_context.get("sectors"),
-                candidate_sector=policy_context.get("candidate_sector"),
-            )
+            policy_evaluation = policy_context["policy_evaluation"]
             features["policy_context_source"] = policy_context.get("source")
             features["sector_mapping"] = policy_context.get("candidate_sector_mapping")
             features["policy_evaluation"] = policy_evaluation
@@ -3947,17 +3975,10 @@ class PaperBroker:
                                  f"{q.symbol}: {policy_evaluation.get('verdict')}")
                 return False, str(policy_evaluation.get("verdict")), None
         except Exception as exc:
-            # A provider/programming error must only stop entries when one of the
-            # a learning policy was explicitly promoted to BINDING_PAPER authority.
-            try:
-                import ck_policy_gate_hf6 as policy_gate
-                modes = policy_gate.active_policies()
-            except Exception:
-                modes = {}
+            # This path evaluates only BINDING inputs. Unknown authority or
+            # unavailable binding evidence cannot grant native admission.
             features["policy_error"] = f"{type(exc).__name__}:{str(exc)[:240]}"
-            if any(str(modes.get(key) or "").upper() == "BINDING"
-                   for key in ("expectancy", "regime", "sector_concentration")):
-                return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
+            return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
 
         capital, capital_source = self._risk_capital(currency)
         factor, step = D(1), D(1)
@@ -4323,7 +4344,12 @@ class PaperBroker:
             # The preview ran before BEGIN IMMEDIATE. Another PAPER worker can
             # insert a same-sector position in between; recheck on this exact
             # transaction before the new row is committed.
-            if policy_gate.active_policies().get("sector_concentration") == "BINDING":
+            try:
+                if policy_context_provider.admission_modes() != policy_modes:
+                    return False, "POLICY_AUTHORITY_CHANGED_BEFORE_ADMISSION", None
+            except Exception:
+                return False, "POLICY_CONTEXT_UNAVAILABLE_BINDING", None
+            if policy_modes["sector_concentration"] == "BINDING":
                 try:
                     locked_context = policy_context_provider.locked_sector_context(c, {
                         "symbol": q.symbol, "family": family, "market": market,
@@ -4331,7 +4357,8 @@ class PaperBroker:
                         "underlying": q.contract.underlying if q.contract else None,
                     }, at=at)
                     locked_sector = policy_gate.sector_verdict(
-                        locked_context["sectors"], locked_context["candidate_sector"])
+                        locked_context["sectors"], locked_context["candidate_sector"],
+                        limit=policy_modes["sector_limit"])
                     features["sector_mapping"] = locked_context["candidate_sector_mapping"]
                     features["sector_locked_reason"] = locked_context.get("sector_reason")
                     features["sector_locked"] = locked_sector
@@ -4450,7 +4477,7 @@ class PaperBroker:
     def _risk_capital(self, currency):
         """No aumenta riesgo por ganancias; sí reduce tamaño tras drawdown."""
         initial = self.initial_balances[currency]
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             row = c.execute("""SELECT equity FROM paper_equity_by_currency
               WHERE currency=? ORDER BY id DESC LIMIT 1""", (currency,)).fetchone()
         if not row:
@@ -4664,7 +4691,7 @@ class PaperBroker:
     def mark_equity(self, quotes: dict, as_of=None):
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
-        with WriterTiming("EQUITY_MARK") as timing, self.store.connect() as c:
+        with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
             timing.before_begin()
             c.execute("BEGIN IMMEDIATE")
             timing.acquired()
@@ -4683,11 +4710,15 @@ class PaperBroker:
 
         opened, closed = self._positions_at(at, c)
         require_same_cut()
-        by_currency = self._cash_and_pending_from_positions(c, at, sorted(CASH_CURRENCIES), opened, closed)
+        currencies = sorted(CASH_CURRENCIES)
+        caucion_cut = self.cauciones.cash_and_valuation_by_currency(currencies, measured_at, connection=c)
+        require_same_cut()
+        by_currency = self._cash_and_pending_from_positions(c, at, currencies, opened, closed,
+            caucion_cash={currency: result[0] for currency, result in caucion_cut.items()})
         require_same_cut()
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
-        for currency in sorted(CASH_CURRENCIES):
+        for currency in currencies:
             exposure = unrealized = ZERO
             fi_realized = ZERO
             stale = 0
@@ -4695,7 +4726,9 @@ class PaperBroker:
                 q = (quotes.get((p["symbol"], p["asset_class"], p["settlement"], currency, p["market"]))
                      or quotes.get((p["symbol"], p["asset_class"], p["settlement"])) or quotes.get(p["symbol"]))
                 try:
-                    stored = self.store.latest_quote(p)
+                    # Use the same pinned writer cut as every other input to
+                    # this valuation, not a second independently opened handle.
+                    stored = self.store.quote_from_snapshot(self.store.latest_quote_row(c, p))
                     if (stored is not None and aware_datetime(stored.observed_at) <= aware_datetime(measured_at)
                             and (q is None or aware_datetime(stored.observed_at) >= aware_datetime(q.observed_at))):
                         q = stored
@@ -4749,7 +4782,7 @@ class PaperBroker:
                         fi_realized += accrued.realized_pnl
             realized = (fi_realized + sum((D(p.get("net_pnl")) for p in closed
                 if p["currency"] == currency and p not in terminal_fx_unknown), ZERO))
-            caucion = self.cauciones.valuation(measured_at, currency, connection=c)
+            caucion = caucion_cut[currency][1]
             unrealized += caucion["unrealized"]
             realized += caucion["realized"]
             from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot

@@ -195,11 +195,11 @@ class PositionExitSupervisor:
                 logging.getLogger(__name__).warning("EXIT_TELEMETRY_DROPPED:stage=%s", stage)
 
     def heartbeat(self, at, state="RUNNING", detail=""):
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             c.execute("INSERT OR REPLACE INTO paper_supervisor_state VALUES(1,?,?,?)", (at,state,detail))
 
     def _persist(self, p, verdict, at, attempted=False, trigger=None, assessment=None, quote=None):
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             actual = c.execute("SELECT status FROM paper_positions WHERE paper_id=?", (p["paper_id"],)).fetchone()
             if not actual:
@@ -282,7 +282,7 @@ class PositionExitSupervisor:
     def _supervise_fixed_income(self, p, at):
         """Only an already paid/reviewed LETRA may close without a SELL."""
         try:
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db, db:
                 root = db.execute("SELECT * FROM paper_positions WHERE paper_id=?",
                                   (p["paper_id"],)).fetchone()
                 if root is None:
@@ -347,7 +347,7 @@ class PositionExitSupervisor:
                 plan = {}
             if plan.get("paper_model") != MODEL:
                 return self._supervise_fixed_income(p, at)
-        with self.store.connect() as c:
+        with closing(self.store.connect()) as c, c:
             previous = c.execute("SELECT * FROM paper_exit_intents WHERE paper_id=?", (p["paper_id"],)).fetchone()
         cause = previous["cause"] if previous else None
         trigger = None
@@ -391,7 +391,7 @@ class PositionExitSupervisor:
                     if plan.get("paper_model") == FI_MODEL:
                         # The old 30-minute limit remains binding unless the
                         # native BUY froze a review and it qualifies below.
-                        from rc6_shadow_runtime.debt_execution import HORIZON
+                        from rc6_fixed_income_paper_contract import HORIZON
                         evidence = features.get("fixed_income_runtime_evidence")
                         opened = aware_datetime(p["opened_at"])
                         baseline = opened + HORIZON
@@ -526,24 +526,35 @@ class PositionExitSupervisor:
                 except Exception as exc:
                     review.update(decision="EXIT", reason=str(exc) if isinstance(exc, ValueError)
                                   else type(exc).__name__)
-        # Take Profit shadow: evalúa neto/costos/impuesto configurado sin
-        # cambiar el disparador vigente ni cerrar por sí mismo.
+        # Native IOL PAPER must latch the executable TP trigger without a
+        # synchronous SHADOW calculation or event write. The existing ledger
+        # and exit assessment keep the original lot/cost and trigger evidence;
+        # do not claim an offline shadow result was already evaluated.
         if not cause and price_cause == "TAKE_PROFIT_PAPER":
-            try:
-                import rc6_cost_settlement_takeprofit_shadow as shadow_costs
-                features = json.loads(p.get("features_json") or "{}")
-                factor = Decimal(str(features.get("contract_cash_multiplier", "1")))
-                diagnostic = shadow_costs.net_take_profit(
-                    p["entry_price"], bid, p["quantity"], factor,
-                    p["entry_cost"], "0")
-                self.store.event("TAKE_PROFIT_SHADOW",
-                                 json.dumps({"paper_id": p["paper_id"],
-                                             "bid": str(bid),
-                                             "diagnostic": diagnostic},
-                                            ensure_ascii=False)[:1000])
-            except Exception as exc:
-                self.store.event("TAKE_PROFIT_SHADOW_ERROR",
-                                 f"{p['paper_id']}: {type(exc).__name__}")
+            if q.metadata_source == "IOL_REST" or os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                assessment["take_profit_shadow"] = {
+                    "state": "NO_VERIFICADO", "reason": "TAKE_PROFIT_SHADOW_NOT_RUN_INLINE",
+                    "entry_authority": False}
+            else:
+                try:
+                    import rc6_cost_settlement_takeprofit_shadow as shadow_costs
+                    features = json.loads(p.get("features_json") or "{}")
+                    factor = Decimal(str(features.get("contract_cash_multiplier", "1")))
+                    diagnostic = shadow_costs.net_take_profit(
+                        p["entry_price"], bid, p["quantity"], factor,
+                        p["entry_cost"], "0")
+                    self.store.event("TAKE_PROFIT_SHADOW",
+                                     json.dumps({"paper_id": p["paper_id"],
+                                                 "bid": str(bid),
+                                                 "diagnostic": diagnostic},
+                                                ensure_ascii=False)[:1000])
+                except Exception as exc:
+                    # Legacy/offline diagnostics have no veto either. A
+                    # second optional SQLite write here can fail again and
+                    # prevent the actual TP intent; use its existing receipt.
+                    assessment["take_profit_shadow"] = {
+                        "state": "NO_VERIFICADO", "reason": "TAKE_PROFIT_SHADOW_OBSERVATION_FAILED",
+                        "error": type(exc).__name__, "entry_authority": False}
         if cause or price_cause or assessment.get("max_hold_review") or family in {"ACCIONES", "CEDEARS", "ETFS"}:
             # IOL's depth normalizer marks its own Quote IOL_REST. A metadata
             # catalog or a TEST_FIXTURE tag does not identify a market feed.
@@ -614,12 +625,12 @@ class PositionExitSupervisor:
         try:
             self.close_fn(p, q, cause, as_of=at)
             # La devolución del callback no sustituye la evidencia del ledger.
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 actual = c.execute("SELECT status,closed_at FROM paper_positions WHERE paper_id=?", (p["paper_id"],)).fetchone()
             if actual and actual[0] == "CLOSED":
                 self._probe(p["paper_id"], "FINAL_FILL", actual[1], cause)
                 return Verdict(p["paper_id"],"CLOSED",cause,"Venta simulada registrada")
-            with self.store.connect() as c:
+            with closing(self.store.connect()) as c, c:
                 from cd_spot_ledger import partition
                 row = c.execute('SELECT * FROM paper_positions WHERE paper_id=?',(p['paper_id'],)).fetchone()
                 remaining = partition(c,row)[0] if row else None
@@ -636,12 +647,23 @@ class PositionExitSupervisor:
         settlement_error = ''
         try:
             self.broker.settle_cauciones(at)
-        except ValueError:
+        except Exception:
             # Caución no conciliada: no acreditar ni admitir entradas, pero
             # conservar la supervisión/venta de tenencias spot válidas.
             settlement_error = 'CAUCION_SETTLEMENT_BLOCKED; requiere conciliación. '
+            self.heartbeat(at, state='DEGRADED', detail=settlement_error)
         if self.broker.daily_risk:
-            self.broker.daily_risk.evaluate(at)
+            try:
+                self.broker.daily_risk.evaluate(at)
+            except Exception as exc:
+                # A failed account-wide risk projection must not blind valid
+                # held-lot supervision. Publish a durable block on new entries
+                # *before* examining any exits, even with a prior READY risk
+                # receipt. If the health write itself fails, propagate it to
+                # the controller as before. Every actual fill retains its own
+                # ledger, clock, book and transaction-level risk validation.
+                settlement_error += 'DAILY_RISK_EVALUATION_BLOCKED:' + type(exc).__name__ + '; '
+                self.heartbeat(at, state='DEGRADED', detail=settlement_error)
         verdicts = []
         positions, invalid = self.store.exit_positions()
         if invalid:
