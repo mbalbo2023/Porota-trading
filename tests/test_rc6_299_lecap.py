@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import rc6_fixed_income_paper_contract as native_debt
+import rc6_fixed_income_paper_issuer as native_issuer
 from rc6_fixed_income_paper_model import nominal_terms, policy_digest
 from rc6_iol_debt_receipts import dated_reference
 from rc6_shadow_runtime import debt_execution as debt, debt_issuer as issuer
@@ -83,8 +85,12 @@ def test_distinct_explanations_without_entry_or_cash():
             assert "CER" in evidence["risk"]
 
 
-@pytest.mark.parametrize("module,attr", [(issuer, "DEC15_SHA256"), (debt, "LECAP_SHA256")])
-def test_policy_binds_issuer_and_schedule(monkeypatch, module, attr):
+@pytest.mark.parametrize("native,shadow,attr", [
+    (native_issuer, issuer, "DEC15_SHA256"), (native_debt, debt, "LECAP_SHA256")])
+def test_policy_binds_issuer_and_schedule(monkeypatch, native, shadow, attr):
     original = policy_digest()
-    monkeypatch.setattr(module, attr, "a" * 64)
-    assert policy_digest() != original
+    assert getattr(native, attr) == getattr(shadow, attr)
+    monkeypatch.setattr(shadow, attr, "a" * 64)
+    assert policy_digest() == original  # observational policy has no PAPER authority
+    monkeypatch.setattr(native, attr, "a" * 64)
+    assert policy_digest() != original  # native policy still binds the exact digest
