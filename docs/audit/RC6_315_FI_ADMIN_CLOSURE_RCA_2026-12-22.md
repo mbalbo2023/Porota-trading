@@ -28,5 +28,9 @@
 ## Local evidence before exact-artifact CI
 
 - Integrated FI cash, risk, portfolio, history, evidence and generic administrative regression: 121/121 PASS (local Python 3.12, not a production image certificate).
-- Rootless/Actions promotion, exact approved plan, actual synthetic ledger and rejection/recovery regressions: 109 PASS plus 128 subtests.
+- Rootless/Actions promotion, exact approved plan, actual synthetic ledger and rejection/recovery regressions: 111 PASS plus 128 subtests.
 - Exact frozen release CI, physical promotion and postdeployment verification remain separate gates.
+
+### Independent pre-promotion timing RCA
+
+The SQL progress deadline previously included time spent by external Docker role inspection, risking SQLITE_INTERRUPT immediately after predecessor retirement even if the actual SQL was fast. The final candidate pauses the same 3-second SQL deadline only for bounded, non-SQL Docker inspection; the writer reservation and per-command/absolute host timeout remain intact. It rechecks CLOSED before actual cancellation. A deterministic regression adds 4 seconds per role inspection and verifies success; a separate 3.01-second SQL timeout still produces SQLITE_INTERRUPT and atomic rollback. This is a preemptive code-review risk, not a claim that it occurred physically. The independently observed physical eligibility digest remains valid because the planner source did not change.

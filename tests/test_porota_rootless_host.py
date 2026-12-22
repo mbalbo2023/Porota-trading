@@ -105,7 +105,14 @@ class RootlessContracts(unittest.TestCase):
     def test_fi_admin_rejects_changed_plan_before_retiring(self):
         self._fi_admin_handoff_case(plan_change=True)
 
-    def _fi_admin_handoff_case(self, *, retire=True, fund_change=False, plan_change=False):
+    def test_fi_admin_slow_docker_observations_do_not_consume_sql_budget(self):
+        self._fi_admin_handoff_case(slow_roles=True)
+
+    def test_fi_admin_actual_sql_deadline_still_interrupts_and_rolls_back(self):
+        self._fi_admin_handoff_case(slow_roles=True, sql_over_budget=True)
+
+    def _fi_admin_handoff_case(self, *, retire=True, fund_change=False, plan_change=False,
+                               slow_roles=False, sql_over_budget=False):
         database = self.base/'paper.db'
         paper_id = 'PAPER-private'
         with sqlite3.connect(database) as db:
@@ -125,17 +132,31 @@ class RootlessContracts(unittest.TestCase):
         successor = {'source_sha': 'f'*40, 'source_tree': 'e'*40, 'attempt': 'next'}
         predecessor = host.NativeFundTransfer(None, current, successor)
         state = {'Running': True, 'Restarting': False}
-        manager = types.SimpleNamespace(check_role=lambda *_: {'State': state})
+        monotonic = [100.0]
+
+        def role_check(*_):
+            if slow_roles:
+                monotonic[0] += 4.0  # individually bounded Docker work, not SQL
+            return {'State': state}
+
+        manager = types.SimpleNamespace(check_role=role_check)
         request = host.fi_admin_request(hashlib.sha256(paper_id.encode()).hexdigest(), '123', 'd'*64)
         admin = host.FiAdminCancellation(manager, predecessor, request)
         proof = {'receipt_sha256': 'c'*64, 'state': 'CANCELLED_ADMIN',
                  'sell_simulated_created': False, 'real_orders_sent': 0}
         count = [0]
 
+        def actual_sql(db):
+            # Force real SQLite VM progress callbacks, not a mocked timeout.
+            return db.execute('WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL '
+                              'SELECT i+1 FROM n WHERE i<4096) SELECT SUM(i) FROM n').fetchone()[0]
+
         def plan(db, target, _at):
             self.assertEqual(target, paper_id)
             self.assertTrue(db.in_transaction)
             count[0] += 1
+            if slow_roles:
+                self.assertEqual(actual_sql(db), 8390656)
             return {'plan_sha256': 'e'*64 if plan_change and count[0] > 1 else 'd'*64}
 
         def cancel(db, target, _at, authority, *, expected_plan_sha256):
@@ -148,6 +169,10 @@ class RootlessContracts(unittest.TestCase):
                     concurrent.execute('BEGIN IMMEDIATE')
             db.execute("UPDATE paper_positions SET status='CANCELLED_ADMIN' WHERE paper_id=?", (target,))
             db.execute('INSERT INTO mock_admin_receipt VALUES(?)', (target,))
+            if sql_over_budget:
+                monotonic[0] += 3.01  # actual SQL stage exceeded, independent of role inspections
+            if slow_roles:
+                self.assertEqual(actual_sql(db), 8390656)
             if fund_change:
                 db.execute("UPDATE paper_family_lifecycle SET state='REDEEMED'")
             proof.update(authority=authority, plan_sha256=expected_plan_sha256)
@@ -169,7 +194,8 @@ class RootlessContracts(unittest.TestCase):
         with patch.dict(sys.modules, {'rc6_fixed_income_admin_cancel': module}), \
                 patch.object(host, 'fi_admin_window'), patch.object(predecessor, 'verify_owner'), \
                 patch.object(host, 'pending_native_fund_handoff', side_effect=fund_handoff), \
-                patch.object(host, '_fund_chain', return_value=(None, None, journal)):
+                patch.object(host, '_fund_chain', return_value=(None, None, journal)), \
+                patch.object(host.time, 'monotonic', side_effect=lambda: monotonic[0]):
             with host.paper_exit_handoff(database, before, allow_native_fund_handoff=True,
                     predecessor=predecessor, fi_admin=admin, read_only=True):
                 pass
@@ -184,11 +210,16 @@ class RootlessContracts(unittest.TestCase):
                     if retire:
                         state['Running'] = False
 
-            if not retire or fund_change or plan_change:
+            if not retire or fund_change or plan_change or sql_over_budget:
                 error = ('FI_ADMIN_RETIREMENT_UNVERIFIED' if not retire else
-                         host._FUND_LEDGER if fund_change else 'FI_ADMIN_PLAN_CHANGED')
-                with self.assertRaisesRegex(host.Hold, error):
+                         host._FUND_LEDGER if fund_change else
+                         'PAPER_EXIT_CONTINUITY_LEDGER_UNVERIFIED' if sql_over_budget else 'FI_ADMIN_PLAN_CHANGED')
+                with self.assertRaisesRegex(host.Hold, error) as stopped:
                     complete()
+                if sql_over_budget:
+                    diagnostics = host.failure_evidence(stopped.exception)['paper_exit_sqlite_failure']
+                    self.assertEqual(diagnostics['stage'], 'FI_ADMIN_COMMIT')
+                    self.assertEqual(diagnostics['sqlite_errorname'], 'SQLITE_INTERRUPT')
                 with sqlite3.connect(database) as db:
                     self.assertEqual(db.execute('SELECT status FROM paper_positions').fetchone()[0], 'OPEN')
                     self.assertEqual(db.execute('SELECT state FROM paper_family_lifecycle').fetchone()[0], 'NAV_MARKED')

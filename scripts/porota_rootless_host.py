@@ -1002,16 +1002,22 @@ class FiAdminCancellation:
     authority: dict = field(default=None, init=False, repr=False)
     receipt: dict = field(default_factory=dict, init=False)
 
-    def preflight(self, connection):
+    def preflight(self, connection, *, pause_sql):
         from rc6_fixed_income_admin_cancel import plan_open_fi_admin_cancel
 
         now = datetime.now(timezone.utc)
         fi_admin_window(now)
         require(self.predecessor.stopped_host is None, "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
-        for role in runtime_roles(self.predecessor.current):
-            state = self.host.check_role(self.predecessor.current, role)["State"]
-            require(state.get("Running") is True and state.get("Restarting") is False,
-                    "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+        # Role inspections are individually bounded host commands, not SQL.
+        # Keep the writer reservation, but don't spend the SQL deadline on
+        # Docker daemon latency. No SQLite access is allowed in this block.
+        with pause_sql():
+            for role in runtime_roles(self.predecessor.current):
+                state = self.host.check_role(self.predecessor.current, role)["State"]
+                require(state.get("Running") is True and state.get("Restarting") is False,
+                        "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+        now = datetime.now(timezone.utc)
+        fi_admin_window(now)
         self.predecessor.verify_owner(connection)
         connection.row_factory = sqlite3.Row
         rows = connection.execute("SELECT paper_id FROM paper_positions WHERE status='OPEN' LIMIT 2").fetchall()
@@ -1038,17 +1044,20 @@ class FiAdminCancellation:
             predecessor_source_sha=self.predecessor.current["source_sha"],
             predecessor_source_tree=self.predecessor.current["source_tree"])
 
-    def apply(self, connection, *, fund_prefixes):
+    def apply(self, connection, *, fund_prefixes, pause_sql):
         from scripts.rc6_paper_deploy_preflight import EXPOSURES
         from rc6_fixed_income_admin_cancel import cancel_open_fi_position, validate_cancellation
 
         now = datetime.now(timezone.utc)
         fi_admin_window(now)
         require(connection.in_transaction and self.authority is not None, "FI_ADMIN_WRITER_REQUIRED")
-        for role in runtime_roles(self.predecessor.current):
-            state = self.host.check_role(self.predecessor.current, role)["State"]
-            require(state.get("Running") is False and state.get("Restarting") is False,
-                    "FI_ADMIN_RETIREMENT_UNVERIFIED")
+        with pause_sql():
+            for role in runtime_roles(self.predecessor.current):
+                state = self.host.check_role(self.predecessor.current, role)["State"]
+                require(state.get("Running") is False and state.get("Restarting") is False,
+                        "FI_ADMIN_RETIREMENT_UNVERIFIED")
+        now = datetime.now(timezone.utc)
+        fi_admin_window(now)
         try:
             result = cancel_open_fi_position(connection, self.paper_id, now.isoformat(), self.authority,
                 expected_plan_sha256=self.request["plan_sha256"])
@@ -1131,6 +1140,17 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
             stage = "SET_PROGRESS_HANDLER"
             deadline = time.monotonic() + 3
             connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            @contextmanager
+            def pause_sql():
+                # Only bounded, strictly non-SQL Docker role inspections use
+                # this. Advance by elapsed host work, not a fresh 3s per query.
+                # The outer host-command timeout remains unchanged.
+                nonlocal deadline
+                started = time.monotonic()
+                try:
+                    yield
+                finally:
+                    deadline += time.monotonic() - started
             # A stopped observer already had a separate fix-forward path for
             # spot, repos and futures. Keep that path, but never skip verification
             # of outstanding native debits or release the writer before retire.
@@ -1141,7 +1161,7 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
                 require(not recovering and isinstance(fi_admin, FiAdminCancellation)
                         and fi_admin.predecessor is predecessor and allow_native_fund_handoff,
                         "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
-                fi_admin.preflight(connection)
+                fi_admin.preflight(connection, pause_sql=pause_sql)
             if not recovering:
                 stage = "NON_FCI_EXPOSURE"
                 for family, table, active in EXPOSURES:
@@ -1174,7 +1194,7 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
         if fi_admin is not None and not read_only:
             try:
                 deadline = time.monotonic() + 3
-                fi_admin.apply(connection, fund_prefixes=predecessor.prefixes)
+                fi_admin.apply(connection, fund_prefixes=predecessor.prefixes, pause_sql=pause_sql)
             except sqlite3.Error as exc:
                 raise paper_exit_sqlite_hold(exc, "FI_ADMIN_COMMIT") from exc
 
