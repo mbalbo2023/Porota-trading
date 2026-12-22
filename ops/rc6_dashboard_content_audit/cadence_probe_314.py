@@ -7,7 +7,7 @@ BASELINE_ZIP_SHA256="791db26dd438beecf593ad52692eb09699148b1ef976f4dd0f9c053f47f
 BASELINE_RUN=50706805711
 BASELINE_ARTIFACT=17398543403
 BASELINE={'2026-12-16': {'closed': 39, 'fees': '1430.74', 'fills': 78, 'fills_digest': '8ca0efb309900b8e6d9e2ebc5ed634db9424b16e6f14f0323ef03dd9573563a7', 'net': '-2380.602940', 'positions': 39, 'positions_digest': '1a1c1e667417eb6b04c03ca4339b8e27d713158e1a7e8a7fd711346c702cc79f', 'summary_digest': 'e6a9a16005f09ae0a8a6cccbd756e7575e9c8aa50429e8dd4981793c834fe0ee', 'wins': 1}, '2026-12-17': {'closed': 44, 'fees': '1488.81', 'fills': 91, 'fills_digest': '4e4c8f4f00f7e12900ab22aa40b8c9d0af470c07b6ccc4b6f9247e6529704c7c', 'net': '-1144.487060', 'positions': 44, 'positions_digest': '8b3fa56c523831d77ca6d61ea59b64ce6489c42f134926b357100d83cf93bdbc', 'summary_digest': '05f590673543542b5f3365262bfe3f4e5f1d550856557fe91a4b0c341e090760', 'wins': 1}, '2026-12-18': {'closed': 46, 'fees': '1418.09', 'fills': 95, 'fills_digest': '83e04fa8835b6ecbbf62478d6ff8654c215f50b8670e9ad304f323d85f704239', 'net': '-394.669010', 'positions': 46, 'positions_digest': '04238345fc852771f1a5092750f7806f9e0beaa20410c9e4254e914c0b8aa34e', 'summary_digest': '9dadb8b43145eede2b20e422978c9cf9248171c03da6894e1b371465a8aa5fb4', 'wins': 1}}
-OBSERVER = '# Query-only exact identity/safety check and bounded outbox projection.\nimport os,sys,json,sqlite3,time,re\nfrom datetime import datetime,timezone\nfrom cg_paper_workspace import database_path\nassert os.getenv("EXECUTION_MODE")=="SIMULATION" and os.getenv("REAL_ORDER_CAPABILITY")=="BLOCKED"\nassert (os.getenv("POROTA_BUILD_SHA"),os.getenv("POROTA_CANDIDATE_TREE_SHA"))==tuple(sys.argv[1:3])\nnow=datetime.now(timezone.utc)\nout={"source_sha":sys.argv[1],"source_tree":sys.argv[2],"phase":sys.argv[4],"query_only":True,\n     "cut_at_utc":now.isoformat(),"real_orders_sent":0,"sqlite_version":sqlite3.sqlite_version}\ndef safe(db,q,args=()):\n    started=time.monotonic()\n    db.set_progress_handler(lambda:int(time.monotonic()-started>.25),500)\n    try:\n        rows=db.execute(q,args).fetchall()\n        return {"state":"OBSERVED","elapsed_ms":round((time.monotonic()-started)*1000,3),"rows":rows}\n    except sqlite3.Error as e:\n        return {"state":"NO_VERIFICADO","sqlite":getattr(e,"sqlite_errorname",None)}\n    finally: db.set_progress_handler(None,0)\nwith sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.15) as db:\n    db.execute("PRAGMA query_only=ON");db.execute("BEGIN")\n    assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)\n    out["telegram"]={}\n    for state in ("PENDING","SENDING","SENT","DEAD"):\n        out["telegram"][state]=safe(db,"SELECT count(*), min(created_at), max(attempts) FROM (SELECT created_at,attempts FROM paper_notification_outbox WHERE state=? LIMIT 1001)",(state,))\n    out["telegram"]["worker"]=safe(db,"SELECT heartbeat_at,CASE WHEN state IN (\'RUNNING\',\'NOT_CONFIGURED\',\'SUPPRESSED_ROUTINE\',\'RETRY\',\'SENT\',\'DEAD\',\'ERROR\') THEN state ELSE \'OTHER\' END,cooldown_until FROM paper_notification_worker WHERE id=1")\n    out["telegram"]["ack_delay_recent"]=safe(db,"SELECT count(*),round(avg((julianday(sent_at)-julianday(created_at))*86400),3),round(max((julianday(sent_at)-julianday(created_at))*86400),3) FROM (SELECT created_at,sent_at FROM paper_notification_outbox WHERE state=\'SENT\' ORDER BY id DESC LIMIT 128)")\n    out["telegram"]["claim_plan"]=safe(db,"EXPLAIN QUERY PLAN SELECT id FROM paper_notification_outbox WHERE state=\'PENDING\' AND julianday(next_attempt_at)<=julianday(?) ORDER BY priority,id LIMIT 1",(now.isoformat(),))\n    out["telegram"]["scope"]="COUNTS_CAPPED_1001_UNORDERED_SUBSET_MIN_MAX_NOT_FULL_HISTORY;_ACK_LAST_128_SENT"\n    out["economic_plan"]=safe(db,"EXPLAIN QUERY PLAN SELECT evaluated_at,final_result,detail_json FROM trade_gate_evaluations ORDER BY id DESC LIMIT 5000")\n    assert db.total_changes==0 and db.in_transaction and db.execute("PRAGMA query_only").fetchone()==(1,)\n    assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)\nprint(json.dumps(out,allow_nan=False))\n'
+OBSERVER = '# Query-only exact identity/safety check and bounded outbox projection.\nimport os,sys,json,sqlite3,time,re\nfrom datetime import datetime,timezone\nfrom cg_paper_workspace import database_path\nassert os.getenv("EXECUTION_MODE")=="SIMULATION" and os.getenv("REAL_ORDER_CAPABILITY")=="BLOCKED"\nassert (os.getenv("POROTA_BUILD_SHA"),os.getenv("POROTA_CANDIDATE_TREE_SHA"))==tuple(sys.argv[1:3])\nnow=datetime.now(timezone.utc)\nout={"source_sha":sys.argv[1],"source_tree":sys.argv[2],"phase":sys.argv[4],"query_only":True,\n     "cut_at_utc":now.isoformat(),"real_orders_sent":0,"sqlite_version":sqlite3.sqlite_version}\ndef safe(db,q,args=()):\n    started=time.monotonic()\n    db.set_progress_handler(lambda:int(time.monotonic()-started>.25),500)\n    try:\n        rows=db.execute(q,args).fetchall()\n        return {"state":"OBSERVED","elapsed_ms":round((time.monotonic()-started)*1000,3),"rows":rows}\n    except sqlite3.Error as e:\n        return {"state":"NO_VERIFICADO","sqlite":getattr(e,"sqlite_errorname",None)}\n    finally: db.set_progress_handler(None,0)\nwith sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.15) as db:\n    db.execute("PRAGMA query_only=ON");db.execute("BEGIN")\n    assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)\n    out["telegram"]={}\n    for state in ("PENDING","SENDING","SENT","DEAD"):\n        out["telegram"][state]=safe(db,"SELECT count(*), min(created_at), max(attempts) FROM (SELECT created_at,attempts FROM paper_notification_outbox WHERE state=? LIMIT 1001)",(state,))\n    out["telegram"]["worker"]=safe(db,"SELECT heartbeat_at,CASE WHEN state IN (\'RUNNING\',\'NOT_CONFIGURED\',\'SUPPRESSED_ROUTINE\',\'RETRY\',\'SENT\',\'DEAD\',\'ERROR\') THEN state ELSE \'OTHER\' END,cooldown_until FROM paper_notification_worker WHERE id=1")\n    out["telegram"]["ack_delay_recent"]=safe(db,"SELECT count(*),round(avg((julianday(sent_at)-julianday(created_at))*86400),3),round(max((julianday(sent_at)-julianday(created_at))*86400),3) FROM (SELECT created_at,sent_at FROM paper_notification_outbox WHERE state=\'SENT\' ORDER BY id DESC LIMIT 128)")\n    out["telegram"]["claim_plan"]=safe(db,"EXPLAIN QUERY PLAN SELECT id FROM paper_notification_outbox WHERE state=\'PENDING\' AND julianday(next_attempt_at)<=julianday(?) ORDER BY priority,id LIMIT 1",(now.isoformat(),))\n    out["telegram"]["scope"]="COUNTS_CAPPED_1001_UNORDERED_SUBSET_MIN_MAX_NOT_FULL_HISTORY;_ACK_LAST_128_SENT"\n    out["economic_plan"]=safe(db,"EXPLAIN QUERY PLAN SELECT evaluated_at,final_result,detail_json FROM trade_gate_evaluations ORDER BY id DESC LIMIT 5000")\n    assert db.total_changes==0 and db.in_transaction and db.execute("PRAGMA query_only").fetchone()==(1,)\n    assert tuple(db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0)\n\n# Exact installed native check; output codes/timestamps only, no receipt contents.\nfrom rc6_paper_admission_gate import (paper_admission_check, _iol_t10_state, _read_gate, RUNTIME_V2_RECEIPT, TZ)\nfrom co_market_sessions_hf6 import byma_paper_spot_phase\nat=datetime.now(TZ)\nc=paper_admission_check(now=at)\nout[\'admission\']={\'phase\':byma_paper_spot_phase(at),\'allowed\':c.allowed,\'reason\':c.reason,\n                  \'source\':c.source,\'receipt_at\':c.receipt_at.isoformat() if c.receipt_at else None,\n                  \'t10_state\':c.t10_state,\'checked_at\':at.isoformat()}\ntry:\n    state,_,issued=_iol_t10_state(RUNTIME_V2_RECEIPT,lambda p:_read_gate(p,root_owned=True),\n                                 now=at,candidate=os.environ[\'POROTA_BUILD_SHA\'])\n    out[\'t10\']={\'state\':state,\'receipt_at\':issued.isoformat() if issued else None}\nexcept (OSError,ValueError,TypeError,KeyError) as e:\n    reason=str(e)\n    out[\'t10\']={\'state\':\'NO_VERIFICADO\',\'reason\':reason if re.fullmatch(r\'[A-Z0-9_]{1,100}\',reason) else type(e).__name__}\n# Reuse functions from the physical installed image; never execute the probe\'s\n# main() or issue any IOL request. Existing SQL budgets and query_only apply.\ntry:\n    from scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE\n    ns={\'__name__\':\'rc6_passive_reused_metrics\'}\n    exec(compile(CONTAINER_PROBE,\'<installed-passive-metrics>\',\'exec\'),ns)\n    out[\'hot_metrics\']=ns[\'hot_metrics\']()\n    sha,tree=os.environ[\'POROTA_BUILD_SHA\'],os.environ[\'POROTA_CANDIDATE_TREE_SHA\']\n    controller=ns[\'controller_metrics\'](sha,tree)\n    sel=controller.get(\'workers\',{}).get(\'paper_operational_selector\',{}) if controller.get(\'fresh_within_120s\') else {}\n    selection=ns[\'paper_selection_metrics\'](ns[\'artifact_root\'](ns[\'HOT\'])/\'paper-operational-selection\',sel,sha,tree,database=ns[\'HOT\'])\n    out[\'paper_selection\']=selection\n    out[\'controller\']={k:controller.get(k) for k in (\'state\',\'roles_match\',\'controller_age_s\',\'fresh_within_120s\',\'recorded_at\')}\n    out[\'controller\'][\'workers\']={name:{k:v.get(k) for k in (\'state\',\'pid_alive\',\'started_at\')} for name,v in controller.get(\'workers\',{}).items()}\nexcept (OSError,ValueError,KeyError,TypeError,sqlite3.Error,ImportError) as e:\n    out[\'additional_metrics\']={\'state\':\'NO_VERIFICADO\',\'reason\':type(e).__name__}\n\nprint(json.dumps(out,allow_nan=False))\n'
 import os,stat,time,math
 from datetime import datetime,timezone
 from collections import Counter
@@ -49,14 +49,34 @@ def parse_shm_locks(raw,key):
    if pid>0 and start>=0 and (end is None or end>=start):found.append((pid,p[3],start,end))
   except (ValueError,IndexError):continue
  return found
-def allowed_role(argv):
- # Exact expected application entrypoint and flag, never emit argv or names.
+def allowed_role(argv, cwd=None, container="observer"):
+ # A relative entrypoint is only trusted inside exact app cwd of the
+ # already-verified container. Never infer from a basename in any other cwd.
  if len(argv)<2 or not PYTHON_BASENAME.fullmatch(Path(argv[0]).name):return "UNKNOWN"
- if argv[1]=="/app/bf_production_paper_observer.py" and len(argv)==2:return "SCANNER"
- if argv[1]=="/app/bv_paper_runtime.py":
-  if len(argv)==2:return "EXIT_SUPERVISOR"
+ script=argv[1]
+ if not script.startswith("/"):
+  if cwd!="/app" or script not in {"bf_production_paper_observer.py","bv_paper_runtime.py","o_dashboard.py"}:
+   return "UNKNOWN"
+  script="/app/"+script
+ if container=="dashboard":
+  return "DASHBOARD" if script=="/app/o_dashboard.py" and len(argv)==2 else "UNKNOWN"
+ if container=="shadow":
+  return "SHADOW" if script=="/app/bv_paper_runtime.py" and argv[2:]==["--dynamic-shadow-worker"] else "UNKNOWN"
+ if container!="observer":return "UNKNOWN"
+ if script=="/app/bf_production_paper_observer.py" and len(argv)==2:return "SCANNER"
+ if script=="/app/bv_paper_runtime.py":
+  if len(argv)==2:return "CONTROLLER_SUPERVISOR"
   if len(argv)==3:return KNOWN_RUNTIME_FLAGS.get(argv[2],"UNKNOWN")
  return "UNKNOWN"
+
+def verified_app_cwd(proc):
+ try:
+  cwd=os.stat(proc/"cwd")
+  app=os.stat(proc/"root"/"app")
+  return "/app" if (cwd.st_dev,cwd.st_ino)==(app.st_dev,app.st_ino) else None
+ except OSError:
+  return None
+
 def role_for_pid(pid,observer_cgroup):
  try:
   # Rootless host might not see a container PID/cgroup. No guessing then.
@@ -66,7 +86,8 @@ def role_for_pid(pid,observer_cgroup):
   exe=Path(os.readlink(proc/"exe")).name
   if not PYTHON_BASENAME.fullmatch(exe):return "UNKNOWN"
   raw=safe_read(proc/"cmdline",MAX_CMDLINE_BYTES)
-  return allowed_role([x.decode("utf8") for x in raw.rstrip(b"\0").split(b"\0")])
+  cwd=verified_app_cwd(proc)
+  return allowed_role([x.decode("utf8") for x in raw.rstrip(b"\0").split(b"\0")],cwd,"observer")
  except (OSError,ValueError,UnicodeError):return "UNKNOWN"
 def lock_census(shm,observer_pid):
  start_wall=utcnow()
@@ -315,7 +336,7 @@ def resource_delta(before,after):
 
 
 # Narrow, bounded role snapshots; no PID, argv, credential or raw log exported.
-def _proc_sample(pid, cgroup):
+def _proc_sample(pid, cgroup, container):
     proc=Path('/proc')/str(pid)
     if parse_cgroup(_bounded_file(proc/'cgroup',8192)) != cgroup:
         raise ValueError('CGROUP_MISMATCH')
@@ -324,7 +345,10 @@ def _proc_sample(pid, cgroup):
     birth=int(data[19])
     rss_kib=int(data[21])*os.sysconf('SC_PAGE_SIZE')//1024
     argv=safe_read(proc/'cmdline',MAX_CMDLINE_BYTES).rstrip(b'\0').split(b'\0')
-    role=_read_best(lambda:allowed_role([x.decode('utf-8') for x in argv])) or 'UNKNOWN'
+    cwd=verified_app_cwd(proc)
+    exe=_read_best(lambda:Path(os.readlink(proc/'exe')).name)
+    role=(_read_best(lambda:allowed_role([x.decode('utf-8') for x in argv],cwd,container))
+          if isinstance(exe,str) and PYTHON_BASENAME.fullmatch(exe) else 'UNKNOWN') or 'UNKNOWN'
     pss=_read_best(lambda:parse_flat(_bounded_file(proc/'smaps_rollup'),('Pss',)).get('Pss'))
     io=_read_best(lambda:parse_flat(_bounded_file(proc/'io',8192),('rchar','wchar','read_bytes','write_bytes')))
     later=_bounded_file(proc/'stat',16384).rsplit(')',1)[1].split()
@@ -345,7 +369,7 @@ def resource_snapshot(db,pids):
             continue
         known=0
         for member in members:
-            sample=_read_best(lambda:_proc_sample(member,cg))
+            sample=_read_best(lambda:_proc_sample(member,cg,name))
             if sample is not None:
                 key,row=sample
                 row['container']=name
