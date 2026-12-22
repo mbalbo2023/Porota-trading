@@ -130,3 +130,5 @@ jobs:
 # Second bounded OPEN measurement to discriminate startup vs persistent load; no schedule.
 
 # One-shot OPEN timer overlap observation 10:35 ART; no ongoing scheduler.
+
+# Explicit one-shot READ_ONLY operator-requested cut 2026-12-22 14:51 ART.
