@@ -1,0 +1,84 @@
+name: 'RC6 #313 · targeted owner provenance RCA verification READ_ONLY'
+on:
+  push:
+    branches: [audit/rc6-311-causal-followup-20261221]
+    paths: ['.github/workflows/rc6-postdeploy-313-paper-owner-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  targeted-owner:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-311-causal-followup-20261221' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      SOURCE_SHA: '6c263a3120b958101cebf12ae6925ed6e1adbe08'
+      SOURCE_TREE: 'a41a1b5d0b354a46dec015420d567a0014755863'
+      DEPLOYMENT_SHA: '18a86961b29a9918a012789b88f42b8c7dd13545'
+      IMAGE_ID: 'sha256:9b1a09079dd323f7cc93c831e69f5d883cafe3b74d6eb76673d3f5b8781c3a1b'
+      ATTEMPT: '50937859294-1'
+      ARTIFACT_ID: '17498740612'
+      ARTIFACT_DIGEST: 'ca283db7aca72e0727e8fafa698fc11175f3a16c4c4c90c2a2bd421758ce231d'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify immutable physical receipt and local audit regression without provider access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/paper_owner_runtime313_followup.py)" = 6e3c8e16f7269a5ed4198b7be7f1e0b2d58605d1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_paper_owner_runtime313_followup.py)" = 9fd77c6fc7a9d7009f457b28234113b558b064d7
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import os,sys
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt,validate_runtime_receipt
+          r=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for k,e in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("image_id","IMAGE_ID"),("attempt","ATTEMPT")):
+              assert r[k]==os.environ[e]
+          validate_runtime_receipt(r,r,0)
+          PY
+          cd ops/rc6_dashboard_content_audit
+          python3 -B -m unittest -v test_paper_owner_runtime313_followup.py
+      - name: Targeted live PAPER worker binding and Python dependency verification
+        timeout-minutes: 3
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B ops/rc6_dashboard_content_audit/paper_owner_runtime313_followup.py --phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA" --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$ATTEMPT" --out "$RUNNER_TEMP/evidence/paper-owner-followup.json"
+      - name: Preserve only the targeted observation
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-313-paper-owner-followup-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/paper-owner-followup.json
+          retention-days: 30
+          if-no-files-found: error
