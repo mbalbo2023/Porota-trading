@@ -24,6 +24,60 @@ class HostTransportTests(unittest.TestCase):
     def test_only_complete_exact_paper_runtime_is_accepted(self):
         host.validate_runtime_receipt(self.receipt, self.release, 0)
 
+    def test_admin_approval_is_exact_owner_candidate_target_and_plan(self):
+        request = {'target_sha256': 'a'*64, 'approval_comment_id': '123', 'plan_sha256': 'b'*64}
+        env = {'GITHUB_REPOSITORY': 'mbalbo2023/Porota-trading', 'GITHUB_ACTOR': 'mbalbo2023',
+               'GITHUB_TRIGGERING_ACTOR': 'mbalbo2023', 'GH_TOKEN': 'fake'}
+        text = ('POROTA_FI_ADMIN_CANCEL_V1 candidate_sha=' + self.release['source_sha'] +
+                ' target_sha256=' + request['target_sha256'] + ' plan_sha256=' + request['plan_sha256'])
+        comment = {'id': 123, 'user': {'login': 'mbalbo2023'}, 'author_association': 'OWNER',
+                   'issue_url': 'https://api.github.com/repos/mbalbo2023/Porota-trading/issues/980',
+                   'body': 'Explicit PAPER authorization only.\n' + text}
+        with patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0,
+                json.dumps(comment).encode(), b'')):
+            host.verify_fi_admin_approval(request, self.release, env)
+            with self.assertRaisesRegex(ValueError, 'FI_ADMIN_APPROVAL_OWNER_UNVERIFIED'):
+                host.verify_fi_admin_approval(request, self.release, {**env, 'GITHUB_TRIGGERING_ACTOR': 'other'})
+        for key, value in (('id', 124), ('user', {'login': 'other'}), ('author_association', 'MEMBER'),
+                           ('issue_url', 'https://api.github.com/repos/other/project/issues/980'),
+                           ('body', text.replace(request['target_sha256'], 'e'*64)),
+                           ('body', 'not an exact approval line ' + text)):
+            with self.subTest(key=key), patch.object(host.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps({**comment, key: value}).encode(), b'')):
+                with self.assertRaisesRegex(ValueError, 'FI_ADMIN_APPROVAL_UNVERIFIED'):
+                    host.verify_fi_admin_approval(request, self.release, env)
+
+    def test_admin_request_requires_matching_poststartup_physical_receipt(self):
+        request = {'target_sha256': 'a'*64, 'approval_comment_id': '123', 'plan_sha256': 'b'*64}
+        proof = {**request, 'policy': 'POROTA_FI_ADMIN_CANCEL_V1', 'state': 'CANCELLED_ADMIN',
+                 'count': 1, 'real_orders_sent': 0, 'market_sale_created': False, 'real_routes_used': [],
+                 'writer_reserved_through_retire': True, 'fund_prefixes_unchanged_at_commit': True,
+                 'verified_after_start': True, 'receipt_sha256': 'c'*64,
+                 'predecessor_source_sha': 'e'*40, 'predecessor_source_tree': 'f'*40,
+                 'predecessor_attempt': '99-1'}
+        receipt = {**self.receipt, 'fi_admin_cancellation': proof, 'paper_exit_continuity': {
+            'writer_reserved_through_retire': True, 'native_ledger_sha256': 'f'*64,
+            'native_prefixes_verified_after_start': True}}
+        host.validate_runtime_receipt(receipt, self.release, 0, fi_admin=request)
+        host.validate_runtime_receipt(receipt, self.release, 0)  # persisted audit receipt
+        with self.assertRaisesRegex(ValueError, 'FI_ADMIN_UNREQUESTED_RECEIPT'):
+            host.validate_runtime_receipt(receipt, self.release, 0, fi_admin=None)
+        with self.assertRaisesRegex(ValueError, 'FI_ADMIN_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt(self.receipt, self.release, 0, fi_admin=request)
+        for key, value in (('state', 'PLAN_VALIDATED'), ('target_sha256', 'd'*64), ('real_orders_sent', False),
+                           ('market_sale_created', True), ('verified_after_start', False),
+                           ('fund_prefixes_unchanged_at_commit', False), ('predecessor_source_sha', self.release['source_sha'])):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'FI_ADMIN_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt({**receipt, 'fi_admin_cancellation': {**proof, key: value}},
+                                              self.release, 0, fi_admin=request)
+        with self.assertRaisesRegex(ValueError, 'FI_ADMIN_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt({**receipt, 'fi_admin_cancellation': {**proof, 'target_sha256': 'raw'}},
+                                          self.release, 0)
+        with self.assertRaisesRegex(ValueError, 'FI_ADMIN_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt({**receipt, 'paper_exit_continuity': {
+                **receipt['paper_exit_continuity'], 'native_prefixes_verified_after_start': False}},
+                self.release, 0, fi_admin=request)
+
     def test_green_exit_does_not_substitute_runtime_evidence(self):
         for key, value in [('state', 'DESPLEGADO'), ('phase', 'POSTFLIGHT'), ('source_sha', 'f'*40),
                            ('image_id', 'sha256:'+'f'*64), ('real_orders_sent', None),

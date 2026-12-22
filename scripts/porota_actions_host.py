@@ -134,8 +134,11 @@ def validate_stage(path):
         and '..' not in Path(path).parts, 'REMOTE_STAGE_INVALID')
 
 
-def validate_runtime_receipt(receipt, release, returncode, *, download=None):
-    from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence
+_FI_ADMIN_HISTORICAL = object()
+
+
+def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL):
+    from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence, fi_admin_request, Hold
 
     require(returncode == 0, 'HOST_COMMAND_FAILED')
     require(receipt.get('schema') == 'porota.rootless.deploy.v1'
@@ -163,6 +166,66 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None):
     if receipt.get('shadow_isolated'):
         validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
+    proof = receipt.get('fi_admin_cancellation')
+    if fi_admin is _FI_ADMIN_HISTORICAL:
+        # Read-only postdeploy consumers inspect the already validated receipt.
+        # The live transport always supplies an explicit request (or None).
+        if proof is None:
+            fi_admin = None
+        else:
+            require(type(proof) is dict, 'FI_ADMIN_RECEIPT_UNVERIFIED')
+            try:
+                fi_admin = fi_admin_request(proof.get('target_sha256'), proof.get('approval_comment_id'),
+                                            proof.get('plan_sha256'))
+            except Hold as error:
+                raise ValueError('FI_ADMIN_RECEIPT_UNVERIFIED') from error
+            require(fi_admin is not None, 'FI_ADMIN_RECEIPT_UNVERIFIED')
+    if fi_admin is None:
+        require(proof is None, 'FI_ADMIN_UNREQUESTED_RECEIPT')
+    else:
+        require(type(proof) is dict and all(proof.get(key) == value for key, value in fi_admin.items())
+                and proof.get('policy') == 'POROTA_FI_ADMIN_CANCEL_V1'
+                and proof.get('state') == 'CANCELLED_ADMIN'
+                and type(proof.get('count')) is int and proof['count'] == 1
+                and type(proof.get('real_orders_sent')) is int and proof['real_orders_sent'] == 0
+                and proof.get('market_sale_created') is False
+                and proof.get('real_routes_used') == []
+                and proof.get('writer_reserved_through_retire') is True
+                and proof.get('fund_prefixes_unchanged_at_commit') is True
+                and proof.get('verified_after_start') is True
+                and all(type(proof.get(key)) is str and re.fullmatch(pattern, proof[key]) for key, pattern in (
+                    ('receipt_sha256', r'[0-9a-f]{64}'), ('predecessor_source_sha', r'[0-9a-f]{40}'),
+                    ('predecessor_source_tree', r'[0-9a-f]{40}'), ('predecessor_attempt', r'[1-9][0-9]*-[1-9][0-9]*')))
+                and proof['predecessor_source_sha'] != release['source_sha']
+                and proof['predecessor_source_tree'] != release['source_tree'],
+                'FI_ADMIN_RECEIPT_UNVERIFIED')
+        continuity = receipt.get('paper_exit_continuity', {})
+        require(continuity.get('writer_reserved_through_retire') is True and
+                ('native_ledger_sha256' not in continuity or
+                 continuity.get('native_prefixes_verified_after_start') is True), 'FI_ADMIN_RECEIPT_UNVERIFIED')
+
+
+def verify_fi_admin_approval(request, release, env):
+    """An owner-only dispatch still needs a separately bound exact comment."""
+    require(env.get('GITHUB_REPOSITORY') == 'mbalbo2023/Porota-trading'
+            and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'mbalbo2023'
+            and bool(env.get('GH_TOKEN')), 'FI_ADMIN_APPROVAL_OWNER_UNVERIFIED')
+    try:
+        proc = subprocess.run(['gh', 'api', 'repos/mbalbo2023/Porota-trading/issues/comments/' +
+                               request['approval_comment_id']], check=False, capture_output=True, timeout=20)
+        require(proc.returncode == 0, 'FI_ADMIN_APPROVAL_UNVERIFIED')
+        comment = decode_receipt(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise ValueError('FI_ADMIN_APPROVAL_UNVERIFIED') from error
+    line = ('POROTA_FI_ADMIN_CANCEL_V1 candidate_sha=' + release['source_sha'] +
+            ' target_sha256=' + request['target_sha256'] + ' plan_sha256=' + request['plan_sha256'])
+    require(str(comment.get('id')) == request['approval_comment_id'] and
+            _evidence_row(comment.get('user')).get('login') == 'mbalbo2023' and
+            comment.get('author_association') == 'OWNER' and
+            re.fullmatch(r'https://api.github.com/repos/mbalbo2023/Porota-trading/issues/[1-9][0-9]*',
+                         comment.get('issue_url', '')) and
+            type(comment.get('body')) is str and line in comment['body'].splitlines(),
+            'FI_ADMIN_APPROVAL_UNVERIFIED')
 
 
 def deployment_phases(receipt, *, host_verified=False):
@@ -511,11 +574,20 @@ def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout
     return failure
 
 
-def execute(operation, repository, release_dir=None, *, env=None):
+def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None):
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
 
     env = env or os.environ
     require(operation in {'inspect', 'prepare', 'deploy', 'migrate'}, 'HOST_OPERATION_INVALID')
+    if fi_admin is not None:
+        from scripts.porota_rootless_host import fi_admin_request, Hold
+        require(operation == 'deploy' and type(fi_admin) is dict and
+                set(fi_admin) == {'target_sha256', 'approval_comment_id', 'plan_sha256'}, 'FI_ADMIN_REQUEST_INVALID')
+        try:
+            require(fi_admin_request(fi_admin['target_sha256'], fi_admin['approval_comment_id'],
+                                     fi_admin['plan_sha256']) == fi_admin, 'FI_ADMIN_REQUEST_INVALID')
+        except Hold as error:
+            raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
     repository = Path(repository)
     with connection(env) as (ssh, scp, target):
         if operation == 'inspect':
@@ -541,6 +613,8 @@ def execute(operation, repository, release_dir=None, *, env=None):
                 from scripts.porota_release import verify_release
                 from scripts.porota_rootless_host import Hold, download_evidence, read_regular
                 verify_release(release_dir, expected_sha=release['source_sha'], expected_tree=release['source_tree'])
+                if fi_admin is not None:
+                    verify_fi_admin_approval(fi_admin, release, env)
                 try:
                     raw_download = read_regular(release_dir.parent/'download.json', 4096)
                     download = download_evidence(raw_download, release)
@@ -601,6 +675,10 @@ def execute(operation, repository, release_dir=None, *, env=None):
                     require(bool(re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', attempt)), 'ACTIONS_ATTEMPT_INVALID')
                     command += ['--release-dir', stage+'/release', '--source-sha', release['source_sha'],
                                 '--source-tree', release['source_tree'], '--attempt', attempt]
+                    if fi_admin is not None:
+                        command += ['--admin-fi-target-sha256', fi_admin['target_sha256'],
+                                    '--admin-fi-approval-comment', fi_admin['approval_comment_id'],
+                                    '--admin-fi-plan-sha256', fi_admin['plan_sha256']]
                 host_started = True
                 try:
                     # The host permits 10 minutes for image loading and 20 for
@@ -617,7 +695,7 @@ def execute(operation, repository, release_dir=None, *, env=None):
                 result = decode_receipt(proc.stdout)
                 if operation in {'deploy', 'migrate'}:
                     try:
-                        validate_runtime_receipt(result, release, proc.returncode, download=download)
+                        validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin)
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                     deployment_phases(result, host_verified=True)
@@ -704,8 +782,13 @@ def main():
     parser.add_argument('--promotion-operation', choices=('deploy', 'migrate'))
     parser.add_argument('--host-outcome')
     parser.add_argument('--dashboard-outcome')
+    parser.add_argument('--admin-fi-target-sha256')
+    parser.add_argument('--admin-fi-approval-comment')
+    parser.add_argument('--admin-fi-plan-sha256')
     args = parser.parse_args()
     if args.operation == 'audit-promotion':
+        if any((args.admin_fi_target_sha256, args.admin_fi_approval_comment, args.admin_fi_plan_sha256)):
+            parser.error('FI admin is deploy-only')
         if args.dashboard_receipt is None or args.promotion_operation is None:
             parser.error('audit-promotion requires --dashboard-receipt and --promotion-operation')
         result = read_local_receipt(args.receipt) or {'state': 'NO_VERIFICADO', 'real_orders_sent': None}
@@ -720,7 +803,13 @@ def main():
         print(json.dumps(result['deployment_phases'], sort_keys=True))
         raise SystemExit(0 if ok else 1)
     try:
-        result = execute(args.operation, args.repository, args.release_dir)
+        from scripts.porota_rootless_host import fi_admin_request, Hold
+        try:
+            fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
+                                        args.admin_fi_plan_sha256)
+        except Hold as error:
+            raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
+        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin)
         code = 0
     except (ValueError, OSError, KeyError) as exc:
         # No raw command, connection value, credential or stderr is published.

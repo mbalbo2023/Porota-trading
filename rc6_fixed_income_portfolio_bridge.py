@@ -167,7 +167,8 @@ def position_at(connection, paper_id, as_of, *, _native_sales_proof=None):
     """
     _required_schema(connection)
     lot = connection.execute(
-        "SELECT seed_json,seed_sha256 FROM paper_fi_lots WHERE paper_id=?", (paper_id,)
+        """SELECT l.seed_json,l.seed_sha256,p.status FROM paper_fi_lots l
+            LEFT JOIN paper_positions p USING(paper_id) WHERE l.paper_id=?""", (paper_id,)
     ).fetchone()
     if lot is None:
         if connection.execute("SELECT 1 FROM paper_fi_economic_events WHERE paper_id=? LIMIT 1",
@@ -175,7 +176,13 @@ def position_at(connection, paper_id, as_of, *, _native_sales_proof=None):
             "SELECT 1 FROM paper_fi_cash_entries WHERE paper_id=? LIMIT 1", (paper_id,)).fetchone():
             raise ValueError("FI_PORTFOLIO_ORPHAN_EVENT_OR_CASH")
         return None
-    if _native_sales_proof is None:
+    if lot["status"] == "CANCELLED_ADMIN":
+        from rc6_fixed_income_admin_cancel import validate_cancellation
+        receipt = validate_cancellation(connection, paper_id)
+        if _instant(as_of) >= _instant(receipt["cancelled_at"]):
+            return None
+        seed = _seed(connection, paper_id, _admin_cancelled_read=True)
+    elif _native_sales_proof is None:
         seed = _seed(connection, paper_id)
     else:
         seed = _seed(connection, paper_id, _native_sales_proof=_native_sales_proof,

@@ -105,7 +105,7 @@ def docker_failure(args, result, returncode=None):
 PAPER_EXIT_SQLITE_STAGES = frozenset((
     "CONNECT", "BEGIN_READ", "BEGIN_WRITE", "DATABASE_IDENTITY",
     "SET_PROGRESS_HANDLER", "STOPPED_OWNER", "NON_FCI_EXPOSURE",
-    "FUND_DISCOVERY", "FUND_NATIVE_HANDOFF", "FUND_STATE_COUNTS",
+    "FUND_DISCOVERY", "FUND_NATIVE_HANDOFF", "FUND_STATE_COUNTS", "FI_ADMIN_PLAN", "FI_ADMIN_COMMIT",
 ))
 # Public diagnostics use fixed primary result codes, NOT sqlite_errorname or
 # error text supplied by an exception (which can contain database details).
@@ -957,9 +957,157 @@ def _fund_handoff_counts(total, states):
             "nav_marked_holdings_subset": marked}
 
 
+def fi_admin_request(target=None, approval=None, plan=None):
+    """An explicit, exact authorization; absence always uses ordinary deploy."""
+    values = (target, approval, plan)
+    if all(value in (None, "") for value in values):
+        return None
+    require(all(type(value) is str for value in values)
+            and re.fullmatch(r"[0-9a-f]{64}", target)
+            and re.fullmatch(r"[1-9][0-9]{0,19}", approval)
+            and re.fullmatch(r"[0-9a-f]{64}", plan), "FI_ADMIN_REQUEST_INVALID")
+    return {"target_sha256": target, "approval_comment_id": approval, "plan_sha256": plan}
+
+
+def fi_admin_window(at):
+    # CLOSED can also mean an unknown calendar or premarket. Neither is proof
+    # of a completed session. Preserve a full command's time before preopen.
+    from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
+    from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ, byma_paper_spot_phase
+    from rc6_fund_nav_history import business_date
+    from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
+
+    local = at.astimezone(TZ)
+    day = local.date()
+    require(day.year in ANIOS_AUDITADOS and es_dia_habil_operativo(day)
+            and local.time() >= BYMA_PAPER_SPOT.regular_close
+            and byma_paper_spot_phase(at) == "CLOSED", "FI_ADMIN_CLOSED_WINDOW_REQUIRED")
+    try:
+        next_day = business_date(day, 1)
+    except ValueError as error:
+        raise Hold("FI_ADMIN_CLOSED_WINDOW_REQUIRED") from error
+    deadline = datetime.combine(next_day, BYMA_PAPER_SPOT.regular_open, TZ) - timedelta(minutes=45)
+    require(next_day.year in ANIOS_AUDITADOS and
+            local + timedelta(seconds=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS) < deadline,
+            "FI_ADMIN_CLOSED_WINDOW_REQUIRED")
+
+
+@dataclass
+class FiAdminCancellation:
+    """Private exact-target plan, then commit only after actual retirement."""
+    host: object
+    predecessor: NativeFundTransfer
+    request: dict
+    paper_id: str = field(default=None, init=False, repr=False)
+    authority: dict = field(default=None, init=False, repr=False)
+    receipt: dict = field(default_factory=dict, init=False)
+
+    def preflight(self, connection):
+        from rc6_fixed_income_admin_cancel import plan_open_fi_admin_cancel
+
+        now = datetime.now(timezone.utc)
+        fi_admin_window(now)
+        require(self.predecessor.stopped_host is None, "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+        for role in runtime_roles(self.predecessor.current):
+            state = self.host.check_role(self.predecessor.current, role)["State"]
+            require(state.get("Running") is True and state.get("Restarting") is False,
+                    "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+        self.predecessor.verify_owner(connection)
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT paper_id FROM paper_positions WHERE status='OPEN' LIMIT 2").fetchall()
+        require(len(rows) == 1 and type(rows[0][0]) is str, "FI_ADMIN_EXACT_TARGET_REQUIRED")
+        paper_id = rows[0][0]
+        require(hashlib.sha256(paper_id.encode()).hexdigest() == self.request["target_sha256"]
+                and (self.paper_id is None or self.paper_id == paper_id), "FI_ADMIN_EXACT_TARGET_REQUIRED")
+        try:
+            plan = plan_open_fi_admin_cancel(connection, paper_id, now.isoformat())
+        except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+            raise Hold("FI_ADMIN_PLAN_REJECTED") from error
+        require(plan.get("plan_sha256") == self.request["plan_sha256"], "FI_ADMIN_PLAN_CHANGED")
+        self.paper_id = paper_id
+        self.authority = {"candidate_sha": self.predecessor.successor["source_sha"],
+            "candidate_tree": self.predecessor.successor["source_tree"],
+            "predecessor_sha": self.predecessor.current["source_sha"],
+            "predecessor_tree": self.predecessor.current["source_tree"],
+            "predecessor_attempt": self.predecessor.current["attempt"],
+            "approval_comment_id": self.request["approval_comment_id"], "paper_id": paper_id,
+            "plan_sha256": self.request["plan_sha256"]}
+        self.receipt.update(self.request, state="PLAN_VALIDATED", real_orders_sent=0,
+            policy="POROTA_FI_ADMIN_CANCEL_V1", count=1, market_sale_created=False, real_routes_used=[],
+            predecessor_attempt=self.predecessor.current["attempt"],
+            predecessor_source_sha=self.predecessor.current["source_sha"],
+            predecessor_source_tree=self.predecessor.current["source_tree"])
+
+    def apply(self, connection, *, fund_prefixes):
+        from scripts.rc6_paper_deploy_preflight import EXPOSURES
+        from rc6_fixed_income_admin_cancel import cancel_open_fi_position, validate_cancellation
+
+        now = datetime.now(timezone.utc)
+        fi_admin_window(now)
+        require(connection.in_transaction and self.authority is not None, "FI_ADMIN_WRITER_REQUIRED")
+        for role in runtime_roles(self.predecessor.current):
+            state = self.host.check_role(self.predecessor.current, role)["State"]
+            require(state.get("Running") is False and state.get("Restarting") is False,
+                    "FI_ADMIN_RETIREMENT_UNVERIFIED")
+        try:
+            result = cancel_open_fi_position(connection, self.paper_id, now.isoformat(), self.authority,
+                expected_plan_sha256=self.request["plan_sha256"])
+            verified = validate_cancellation(connection, self.paper_id)
+        except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+            raise Hold("FI_ADMIN_COMMIT_REJECTED") from error
+        require(connection.in_transaction and result == verified and
+                result.get("state") == "CANCELLED_ADMIN" and result.get("sell_simulated_created") is False and
+                type(result.get("real_orders_sent")) is int and result["real_orders_sent"] == 0 and
+                result.get("authority") == self.authority and result.get("plan_sha256") == self.request["plan_sha256"] and
+                re.fullmatch(r"[0-9a-f]{64}", result.get("receipt_sha256", "")), "FI_ADMIN_RECEIPT_UNVERIFIED")
+        for family, table, active in EXPOSURES:
+            require(connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone() is None,
+                    f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+        # The ON cancellation is not a fund reversal. The FCI owner checks
+        # above provide complete prefixes; matching them here proves no
+        # mutation before commit (successor startup can append its own events).
+        observed = []
+        for key, count, digest in fund_prefixes:
+            fund = connection.execute("SELECT * FROM paper_family_lifecycle WHERE lifecycle_id=?", (key,)).fetchone()
+            require(fund is not None, _FUND_LEDGER)
+            _, _, events = _fund_chain(connection, fund, now)
+            require(len(events) == count and _fund_digest(events) == digest, _FUND_LEDGER)
+            observed.append(key)
+        active_funds = connection.execute("SELECT COUNT(*) FROM paper_family_lifecycle "
+                                          "WHERE family='FCI' AND state<>'REDEEMED'").fetchone()[0]
+        require(active_funds == len(observed), _FUND_LEDGER)
+        connection.commit()
+        self.receipt.update(state="CANCELLED_ADMIN", receipt_sha256=result["receipt_sha256"],
+            writer_reserved_through_retire=True, fund_prefixes_unchanged_at_commit=True,
+            cancelled_at=now.isoformat(), market_sale_created=False, real_orders_sent=0)
+
+    def confirm(self, path):
+        from rc6_fixed_income_admin_cancel import validate_cancellation
+
+        with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as connection:
+            connection.row_factory = sqlite3.Row
+            deadline = time.monotonic() + 3
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            connection.execute("BEGIN")
+            try:
+                verified = validate_cancellation(connection, self.paper_id)
+            except (ValueError, TypeError, KeyError, ArithmeticError) as error:
+                raise Hold("FI_ADMIN_RECEIPT_UNVERIFIED") from error
+            require(verified.get("receipt_sha256") == self.receipt.get("receipt_sha256"), "FI_ADMIN_RECEIPT_UNVERIFIED")
+        self.receipt["verified_after_start"] = True
+
+
+def guard_fi_admin_recovery(failed, admin):
+    """Do not turn our own incomplete administrative stop into a recovery bypass."""
+    if admin is not None and admin.receipt.get("state") != "CANCELLED_ADMIN":
+        failed["fix_forward_ready"] = False
+        failed["fi_admin_recovery"] = {**admin.request, "state": "ADMIN_COMMIT_UNVERIFIED",
+            "requires": "READ_ONLY_RCA_AND_EXACT_FIX_FORWARD"}
+
+
 @contextmanager
 def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carried_by_state=None,
-                       read_only=False, predecessor=None, transfer_receipt=None):
+                       read_only=False, predecessor=None, transfer_receipt=None, fi_admin=None):
     """Check exit liabilities, reserving the writer for the actual handoff."""
     from scripts.rc6_paper_deploy_preflight import EXPOSURES
 
@@ -975,6 +1123,8 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
             # At cutover, reserve the writer so a late entry cannot commit
             # between the exposure check and retiring its owner.
             stage = "BEGIN_READ" if read_only else "BEGIN_WRITE"
+            if fi_admin is not None:
+                connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             stage = "DATABASE_IDENTITY"
             require(database_snapshot(path) == database, "DATABASE_CHANGED_IDENTITY")
@@ -986,9 +1136,19 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
             # of outstanding native debits or release the writer before retire.
             stage = "STOPPED_OWNER"
             recovering = isinstance(predecessor, NativeFundTransfer) and predecessor.confirm_stopped()
+            if fi_admin is not None:
+                stage = "FI_ADMIN_PLAN"
+                require(not recovering and isinstance(fi_admin, FiAdminCancellation)
+                        and fi_admin.predecessor is predecessor and allow_native_fund_handoff,
+                        "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+                fi_admin.preflight(connection)
             if not recovering:
                 stage = "NON_FCI_EXPOSURE"
                 for family, table, active in EXPOSURES:
+                    # The exact one verified target is not ignored: it is
+                    # committed atomically only after the predecessor retires.
+                    if fi_admin is not None and family == "spot":
+                        continue
                     row = connection.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone()
                     require(row is None, f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
             stage = "FUND_DISCOVERY"
@@ -1011,6 +1171,12 @@ def paper_exit_handoff(path, database, *, allow_native_fund_handoff=False, carri
         except sqlite3.Error as exc:
             raise paper_exit_sqlite_hold(exc, stage) from exc
         yield pending_funds
+        if fi_admin is not None and not read_only:
+            try:
+                deadline = time.monotonic() + 3
+                fi_admin.apply(connection, fund_prefixes=predecessor.prefixes)
+            except sqlite3.Error as exc:
+                raise paper_exit_sqlite_hold(exc, "FI_ADMIN_COMMIT") from exc
 
 
 def required_free_bytes(release):
@@ -1996,10 +2162,16 @@ class Host:
             sleep(5)
         raise Hold("RUNTIME_STARTUP_TIMEOUT")
 
-    def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None):
+    def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None,
+               fi_admin=None):
         from scripts.porota_release import verify_release
         require(SHA.fullmatch(source_sha) and SHA.fullmatch(source_tree) and ATTEMPT.fullmatch(attempt),
                 "RELEASE_COORDINATES_INVALID")
+        if fi_admin is not None:
+            require(transition is None and type(fi_admin) is dict and
+                    set(fi_admin) == {"target_sha256", "approval_comment_id", "plan_sha256"} and
+                    fi_admin_request(fi_admin["target_sha256"], fi_admin["approval_comment_id"],
+                                     fi_admin["plan_sha256"]) == fi_admin, "FI_ADMIN_REQUEST_INVALID")
         release_dir = no_alias(release_dir)
         release = verify_release(release_dir, expected_sha=source_sha, expected_tree=source_tree)
         download_path = release_dir.parent / "download.json"
@@ -2029,6 +2201,7 @@ class Host:
             current = decode(read_regular(current_path)) if current_path.exists() else None
             require(current is not None or transition is not None, "INITIAL_MIGRATION_REQUIRED")
             if current:
+                require(current.get("fi_admin_recovery") is None, "FI_ADMIN_RECOVERY_REQUIRED")
                 require(transition is not None or current.get("migration_pending") is not True,
                         "INITIAL_MIGRATION_INCOMPLETE_USE_MIGRATE")
                 require(current.get("daemon_id") == daemon_id and
@@ -2069,19 +2242,26 @@ class Host:
             write_json(journal, self.receipt)
             image_was_present = image_present(self.docker, release["image_id"])
             transitioned = False
+            retire_started = False
             committed = False
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
             predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
                            if transition is None and same_iol and current.get("source_sha") != source_sha
                            and current.get("source_tree") != source_tree and current.get("attempt") != attempt else None)
+            admin = None
             try:
                 if transition is None:
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
                     self.deferred_preflight(current)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
+                    if fi_admin is not None:
+                        require(predecessor is not None and self.observer_owns_exit(current),
+                                "FI_ADMIN_ACTIVE_OWNER_REQUIRED")
+                        admin = FiAdminCancellation(self, predecessor, fi_admin)
+                        self.receipt["fi_admin_cancellation"] = admin.receipt
                     with self.exit_handoff(current, before, same_iol=same_iol, read_only=True,
-                                           predecessor=predecessor):
+                                           predecessor=predecessor, **({"fi_admin": admin} if admin else {})):
                         pass
                 self.receipt["phase"] = "LOAD"
                 self.docker.call("image", "load", "--input", release_dir / "porota-predeploy-image.tar.gz", timeout=600)
@@ -2120,13 +2300,14 @@ class Host:
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     handoff = self.exit_handoff(current, before, same_iol=same_iol,
                                                 carried_by_state=carried_by_state, predecessor=predecessor,
-                                                transfer_receipt=transfer_receipt)
+                                                transfer_receipt=transfer_receipt,
+                                                **({"fi_admin": admin} if admin else {}))
                 with handoff as carried_funds:
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"] = {
                             **transfer_receipt,
                             **_fund_handoff_counts(carried_funds, carried_by_state),
-                            "paper_book_flat": carried_funds == 0,
+                            "paper_book_flat": carried_funds == 0 and admin is None,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
                     # Never hold the EXIT reservation while scanning deferred
@@ -2146,9 +2327,13 @@ class Host:
                         # the bootstrap's root-owned global lock. No supplied flag.
                         self.receipt["legacy_quiescence"] = transition()
                     if current:
+                        retire_started = True
                         self.retire(current)
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"]["writer_reserved_through_retire"] = True
+                if admin is not None:
+                    require(admin.receipt.get("state") == "CANCELLED_ADMIN", "FI_ADMIN_RECEIPT_UNVERIFIED")
+                    self.receipt["paper_exit_continuity"]["paper_book_flat"] = carried_funds == 0
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
@@ -2168,6 +2353,8 @@ class Host:
                     preserved = predecessor.confirm(self.root / DB_RELATIVE)
                     require(preserved == transfer_receipt["native_ledger_sha256"], _FUND_LEDGER)
                     self.receipt["paper_exit_continuity"]["native_prefixes_verified_after_start"] = True
+                if admin is not None:
+                    admin.confirm(self.root / DB_RELATIVE)
                 phases["initial_health"].update(state="VALIDADO_RUNTIME", observed_at=datetime.now(timezone.utc).isoformat())
                 if host_sources:
                     self.receipt["phase"] = "PRESERVED_HOST_SOURCES"
@@ -2242,6 +2429,8 @@ class Host:
                         failed.update({"state": "NO_VERIFICADO", "failure_signature": self.receipt["failure_signature"],
                             "fix_forward_ready": self.receipt["cleanup"]["state"] == "COMPLETE" and
                                 bool(current or self.receipt.get("legacy_quiescence", {}).get("state") == "QUIESCENT")})
+                        if retire_started:
+                            guard_fi_admin_recovery(failed, admin)
                         write_json(current_path, failed)
                 write_json(journal, self.receipt)
                 if isinstance(exc, Hold):
@@ -2257,9 +2446,15 @@ def main(argv=None):
     parser.add_argument("--source-sha")
     parser.add_argument("--source-tree")
     parser.add_argument("--attempt")
+    parser.add_argument("--admin-fi-target-sha256")
+    parser.add_argument("--admin-fi-approval-comment")
+    parser.add_argument("--admin-fi-plan-sha256")
     args = parser.parse_args(argv)
     manager = None
     try:
+        fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
+                                    args.admin_fi_plan_sha256)
+        require(fi_admin is None or args.operation == "deploy", "FI_ADMIN_REQUEST_INVALID")
         manager = Host(args.root)
         if args.operation == "inspect":
             result = {"schema": "porota.rootless.runtime-inspect.v1", "state": "NO_VERIFICADO",
@@ -2282,7 +2477,8 @@ def main(argv=None):
                 result["runtime_metrics"] = observe_runtime_metrics(manager, current)
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
-            result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt)
+            result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt,
+                                    **({"fi_admin": fi_admin} if fi_admin else {}))
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as exc:

@@ -63,6 +63,145 @@ class RootlessContracts(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
 
+    def test_fi_admin_requires_all_explicit_digest_inputs(self):
+        self.assertIsNone(host.fi_admin_request('', '', ''))
+        request = host.fi_admin_request('a'*64, '123', 'b'*64)
+        self.assertEqual(request['target_sha256'], 'a'*64)
+        for values in ((None, '123', 'b'*64), ('PAPER-raw', '123', 'b'*64),
+                       ('a'*64, '0', 'b'*64), ('a'*64, '123', 'x'*64)):
+            with self.subTest(values=values), self.assertRaisesRegex(host.Hold, 'FI_ADMIN_REQUEST_INVALID'):
+                host.fi_admin_request(*values)
+
+    def test_fi_admin_window_requires_a_real_completed_session(self):
+        # 22-Dec-2026 was a Tuesday; the actual PAPER close is 17:00 ART.
+        host.fi_admin_window(datetime.fromisoformat('2026-12-22T20:01:00+00:00'))
+        for at in ('2026-12-22T13:00:00+00:00', '2026-12-22T13:29:00+00:00',
+                   '2026-12-22T19:59:59+00:00', '2026-12-20T20:01:00+00:00',
+                   '2035-12-22T20:01:00+00:00'):
+            with self.subTest(at=at), self.assertRaisesRegex(host.Hold, 'FI_ADMIN_CLOSED_WINDOW_REQUIRED'):
+                host.fi_admin_window(datetime.fromisoformat(at))
+
+    def test_incomplete_admin_retirement_cannot_use_ordinary_stopped_recovery(self):
+        request = host.fi_admin_request('a'*64, '123', 'b'*64)
+        admin = types.SimpleNamespace(request=request, receipt={'state': 'PLAN_VALIDATED'})
+        failure = {'fix_forward_ready': True}
+        host.guard_fi_admin_recovery(failure, admin)
+        self.assertFalse(failure['fix_forward_ready'])
+        self.assertEqual(failure['fi_admin_recovery']['state'], 'ADMIN_COMMIT_UNVERIFIED')
+        for completed in (None, types.SimpleNamespace(request=request, receipt={'state': 'CANCELLED_ADMIN'})):
+            failure = {'fix_forward_ready': True}
+            host.guard_fi_admin_recovery(failure, completed)
+            self.assertEqual(failure, {'fix_forward_ready': True})
+
+    def test_fi_admin_retirement_and_commit_are_one_writer_reservation(self):
+        self._fi_admin_handoff_case()
+
+    def test_fi_admin_rollback_if_old_owner_not_retired(self):
+        self._fi_admin_handoff_case(retire=False)
+
+    def test_fi_admin_rollback_if_fund_changed(self):
+        self._fi_admin_handoff_case(fund_change=True)
+
+    def test_fi_admin_rejects_changed_plan_before_retiring(self):
+        self._fi_admin_handoff_case(plan_change=True)
+
+    def _fi_admin_handoff_case(self, *, retire=True, fund_change=False, plan_change=False):
+        database = self.base/'paper.db'
+        paper_id = 'PAPER-private'
+        with sqlite3.connect(database) as db:
+            db.executescript("""CREATE TABLE paper_positions(paper_id TEXT, status TEXT);
+                CREATE TABLE observer_state(id INTEGER, mode TEXT, real_orders_sent INTEGER);
+                INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);
+                CREATE TABLE paper_workspace(id INTEGER, dataset_id TEXT);
+                INSERT INTO paper_workspace VALUES(1,'test-dataset');
+                CREATE TABLE paper_cauciones(status TEXT);
+                CREATE TABLE paper_future_positions(status TEXT);
+                CREATE TABLE paper_family_lifecycle(lifecycle_id TEXT, family TEXT, state TEXT);
+                CREATE TABLE mock_admin_receipt(paper_id TEXT);
+                INSERT INTO paper_positions VALUES('PAPER-private', 'OPEN');
+                INSERT INTO paper_family_lifecycle VALUES('fund', 'FCI', 'NAV_MARKED');""")
+        before = host.database_snapshot(database)
+        current = {'source_sha': SHA, 'source_tree': TREE, 'attempt': 'old', 'roles': {'observer': 'dummy'}}
+        successor = {'source_sha': 'f'*40, 'source_tree': 'e'*40, 'attempt': 'next'}
+        predecessor = host.NativeFundTransfer(None, current, successor)
+        state = {'Running': True, 'Restarting': False}
+        manager = types.SimpleNamespace(check_role=lambda *_: {'State': state})
+        request = host.fi_admin_request(hashlib.sha256(paper_id.encode()).hexdigest(), '123', 'd'*64)
+        admin = host.FiAdminCancellation(manager, predecessor, request)
+        proof = {'receipt_sha256': 'c'*64, 'state': 'CANCELLED_ADMIN',
+                 'sell_simulated_created': False, 'real_orders_sent': 0}
+        count = [0]
+
+        def plan(db, target, _at):
+            self.assertEqual(target, paper_id)
+            self.assertTrue(db.in_transaction)
+            count[0] += 1
+            return {'plan_sha256': 'e'*64 if plan_change and count[0] > 1 else 'd'*64}
+
+        def cancel(db, target, _at, authority, *, expected_plan_sha256):
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(expected_plan_sha256, 'd'*64)
+            self.assertEqual(authority['paper_id'], target)
+            self.assertFalse(state['Running'])
+            with sqlite3.connect(database, timeout=0) as concurrent:
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    concurrent.execute('BEGIN IMMEDIATE')
+            db.execute("UPDATE paper_positions SET status='CANCELLED_ADMIN' WHERE paper_id=?", (target,))
+            db.execute('INSERT INTO mock_admin_receipt VALUES(?)', (target,))
+            if fund_change:
+                db.execute("UPDATE paper_family_lifecycle SET state='REDEEMED'")
+            proof.update(authority=authority, plan_sha256=expected_plan_sha256)
+            return proof
+
+        def validate(db, target):
+            self.assertIsNotNone(db.execute('SELECT 1 FROM mock_admin_receipt WHERE paper_id=?', (target,)).fetchone())
+            return proof
+
+        module = types.SimpleNamespace(plan_open_fi_admin_cancel=plan,
+            cancel_open_fi_position=cancel, validate_cancellation=validate)
+        journal = [{'event': 'fund-prefix'}]
+        prefix = host._fund_digest(journal)
+
+        def fund_handoff(_db, _at, *, predecessor, transfer_receipt=None):
+            predecessor.prefixes = (('fund', len(journal), prefix),)
+            return 1
+
+        with patch.dict(sys.modules, {'rc6_fixed_income_admin_cancel': module}), \
+                patch.object(host, 'fi_admin_window'), patch.object(predecessor, 'verify_owner'), \
+                patch.object(host, 'pending_native_fund_handoff', side_effect=fund_handoff), \
+                patch.object(host, '_fund_chain', return_value=(None, None, journal)):
+            with host.paper_exit_handoff(database, before, allow_native_fund_handoff=True,
+                    predecessor=predecessor, fi_admin=admin, read_only=True):
+                pass
+            self.assertEqual(admin.receipt['state'], 'PLAN_VALIDATED')
+
+            def complete():
+                with host.paper_exit_handoff(database, before, allow_native_fund_handoff=True,
+                        predecessor=predecessor, fi_admin=admin):
+                    with sqlite3.connect(database, timeout=0) as concurrent:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                            concurrent.execute('BEGIN IMMEDIATE')
+                    if retire:
+                        state['Running'] = False
+
+            if not retire or fund_change or plan_change:
+                error = ('FI_ADMIN_RETIREMENT_UNVERIFIED' if not retire else
+                         host._FUND_LEDGER if fund_change else 'FI_ADMIN_PLAN_CHANGED')
+                with self.assertRaisesRegex(host.Hold, error):
+                    complete()
+                with sqlite3.connect(database) as db:
+                    self.assertEqual(db.execute('SELECT status FROM paper_positions').fetchone()[0], 'OPEN')
+                    self.assertEqual(db.execute('SELECT state FROM paper_family_lifecycle').fetchone()[0], 'NAV_MARKED')
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM mock_admin_receipt').fetchone()[0], 0)
+                self.assertEqual(admin.receipt['state'], 'PLAN_VALIDATED')
+            else:
+                complete()
+                admin.confirm(database)
+                self.assertEqual(admin.receipt['state'], 'CANCELLED_ADMIN')
+                self.assertTrue(admin.receipt['verified_after_start'])
+                self.assertNotIn(paper_id, json.dumps(admin.receipt))
+                self.assertTrue(admin.receipt['fund_prefixes_unchanged_at_commit'])
+
     def test_performance_ingestion_is_not_an_expected_running_child(self):
         """Exact eight include singleton Gateway, never re-arm Performance."""
         self.assertNotIn("performance", host.CONTROLLER_CHILDREN)
@@ -1394,6 +1533,18 @@ class DeploymentFailureTests(unittest.TestCase):
         receipt = manager.deploy(self.root, SHA, TREE, "next")
         self.assertEqual(receipt["state"], "VALIDADO_RUNTIME")
         self.assertEqual(receipt["real_orders_sent"], 0)
+
+    def test_fix_forward_requires_rca_after_incomplete_admin_retirement(self):
+        manager = self.manager(previous=True)
+        manager.docker.containers["3" * 64]["State"]["Running"] = False
+        current_path = self.identity.state / "current.json"
+        current = json.loads(current_path.read_text())
+        current.update(state="NO_VERIFICADO", fix_forward_ready=True,
+                       fi_admin_recovery={"state": "ADMIN_COMMIT_UNVERIFIED"})
+        host.write_json(current_path, current)
+        with self.assertRaisesRegex(host.Hold, "FI_ADMIN_RECOVERY_REQUIRED"):
+            manager.deploy(self.root, SHA, TREE, "next")
+        self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
 
     def test_failed_postflight_invalidates_previous_marker_and_does_not_rollback(self):
         manager = self.manager(failure="postflight", previous=True)

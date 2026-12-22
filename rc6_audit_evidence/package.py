@@ -37,6 +37,10 @@ ADMIN_VOID_AUTHORITIES = frozenset({
     "ISSUE773_PAPER_ADMIN_CLOSE_OPERATOR_20261030",
     A207_ADMIN_AUTHORITY,
 })
+# Sanitized category only: the actual FI owner authority binds raw target
+# identity/release/approval/plan and must never be emitted into this package.
+FI_ADMIN_VOID_AUTHORITY = "FI_ADMIN_BOUND_OWNER_APPROVAL"
+FI_ADMIN_VOID_SOURCE_PROOF = "FI_PRISTINE_SEED_ADMIN_RECEIPT_VERIFIED"
 FAMILIES = {"ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}
 EXIT_CODES = {"EOD_PAPER", "STOP_PAPER", "TAKE_PROFIT_PAPER", "MAX_HOLD_PAPER",
               "SCALPING_MAX_HOLD_PAPER", "OVERNIGHT_CARRY_EXIT", "DAILY_RISK_HARD_STOP",
@@ -193,7 +197,9 @@ def readonly_snapshot(path, budget):
                 'paper_events', 'paper_spot_sales', 'paper_sale_receivables',
                 'paper_learning_samples', 'paper_fi_lots',
                 'paper_fi_economic_events', 'paper_fi_cash_entries',
-                'paper_admin_reversal_batches',
+                'paper_admin_reversal_batches', 'paper_fi_admin_cancellations',
+                'paper_fi_native_sales', 'paper_fi_native_maturities',
+                'paper_exit_triggers', 'paper_fi_sale_witness_handoff',
             }
             allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
                        sqlite3.SQLITE_TRANSACTION}
@@ -456,7 +462,14 @@ def _verified_admin_void(connection, row, key):
       original_quantity,original_entry_price,original_entry_cost,reason
       FROM paper_admin_cancellations WHERE paper_id=?''',
       (raw["paper_id"],), "ADMIN_VOID_RECEIPT_REQUIRED")
-    if (receipt["authority"] not in ADMIN_VOID_AUTHORITIES
+    # A distinct, bound FI reversal authority is validated below; the old
+    # generic receipts keep their historical authority allowlist unchanged.
+    fi_admin = receipt["authority"] not in ADMIN_VOID_AUTHORITIES
+    if (not isinstance(receipt["authority"], str) or len(receipt["authority"].encode()) > 2048
+            or (fi_admin and (family != "OBLIGACIONES"
+                              or not receipt["authority"].startswith("{")
+                              or not connection.execute(
+                                  "SELECT 1 FROM sqlite_master WHERE name='paper_fi_admin_cancellations' AND type='table'").fetchone()))
             or receipt["reason"] != ADMIN_VOID_REASON
             or stamp(receipt["cancelled_at"]) != cancelled
             or decimal(receipt["original_quantity"], positive=True) != quantity
@@ -475,7 +488,7 @@ def _verified_admin_void(connection, row, key):
         raise EvidenceError("ADMIN_VOID_ORIGINAL_BUY_INVALID")
     intent = _one_source_row(connection, '''SELECT state,cause FROM paper_exit_intents
       WHERE paper_id=?''', (raw["paper_id"],), "ADMIN_VOID_EXIT_INTENT_REQUIRED")
-    if intent != {"state": "CANCELLED_ADMIN", "cause": "EOD_PAPER"}:
+    if intent["state"] != "CANCELLED_ADMIN" or (not fi_admin and intent["cause"] != "EOD_PAPER"):
         raise EvidenceError("ADMIN_VOID_EXIT_INTENT_INVALID")
     event = _one_source_row(connection, '''SELECT event_at,source,event_type,
       CASE WHEN length(CAST(detail AS BLOB))<=1024 THEN detail ELSE NULL END detail
@@ -486,8 +499,8 @@ def _verified_admin_void(connection, row, key):
             or event["event_type"] != "PAPER_ADMIN_CANCELLED_NO_MARKET"
             or stamp(event["event_at"]) != cancelled
             or not isinstance(event["detail"], str)
-            or receipt["authority"] not in event["detail"]
-            or "no SELL_SIMULATED" not in event["detail"]):
+            or (not fi_admin and (receipt["authority"] not in event["detail"]
+                                  or "no SELL_SIMULATED" not in event["detail"]))):
         raise EvidenceError("ADMIN_VOID_EVENT_INVALID")
     if (connection.execute('SELECT 1 FROM paper_spot_sales WHERE paper_id=? LIMIT 1',
                            (raw["paper_id"],)).fetchone()
@@ -497,19 +510,42 @@ def _verified_admin_void(connection, row, key):
                 WHERE paper_id=? AND label_timestamp IS NOT NULL LIMIT 1''',
                 (raw["paper_id"],)).fetchone()):
         raise EvidenceError("ADMIN_VOID_SETTLEMENT_OR_LABEL_PRESENT")
-    # Fixed-income entitlements outlive the spot row. Voiding the BUY while a
-    # lot/event/cash sidecar remains would invalidate the FI cash reducer or
-    # credit a payout on top of refunded PAPER principal. Fail closed.
-    for sidecar in ("paper_fi_lots", "paper_fi_economic_events", "paper_fi_cash_entries"):
-        if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
-            if not connection.execute('SELECT 1 FROM sqlite_master WHERE name=? AND type=\'table\'',
-                                      (sidecar,)).fetchone():
-                raise EvidenceError("ADMIN_VOID_FI_SCHEMA_UNVERIFIED")
-        if connection.execute('SELECT 1 FROM sqlite_master WHERE name=? AND type=\'table\'',
-                              (sidecar,)).fetchone() and connection.execute(
-                'SELECT 1 FROM ' + sidecar + ' WHERE paper_id=? LIMIT 1',
-                (raw["paper_id"],)).fetchone():
-            raise EvidenceError("ADMIN_VOID_FI_ECONOMIC_ENTITLEMENT_PRESENT")
+    # Generic historical voids still forbid ANY FI sidecar. Only a separate
+    # exact FI receipt can attest a pristine, retained seed without ever
+    # calling it a sale, coupon, amortization or realized trade.
+    fi_receipt = None
+    if fi_admin:
+        if family != "OBLIGACIONES" or not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='paper_fi_admin_cancellations' AND type='table'").fetchone():
+            raise EvidenceError("ADMIN_VOID_FI_AUTHORITY_UNVERIFIED")
+        try:
+            from rc6_fixed_income_admin_cancel import validate_cancellation
+            fi_receipt = validate_cancellation(connection, raw["paper_id"])
+            if (not isinstance(fi_receipt, dict) or fi_receipt.get("paper_id") != raw["paper_id"]
+                    or stamp(fi_receipt["cancelled_at"]) != cancelled
+                    or fi_receipt["plan"]["intent"]["cause"] != intent["cause"]
+                    or canonical(fi_receipt["authority"]) != receipt["authority"]):
+                raise ValueError("FI_RECEIPT_MISMATCH")
+            # Independent negative evidence; never downgrade a real event/cash
+            # posting, applied native sale, or maturity to a void.
+            for sidecar in ("paper_fi_economic_events", "paper_fi_cash_entries", "paper_fi_native_sales"):
+                if (not connection.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (sidecar,)).fetchone()
+                        or connection.execute('SELECT 1 FROM ' + sidecar + ' WHERE paper_id=? LIMIT 1',
+                                              (raw["paper_id"],)).fetchone()):
+                    raise ValueError("FI_ECONOMIC_MOVEMENT_PRESENT_OR_UNVERIFIED")
+        except (ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, ImportError) as exc:
+            raise EvidenceError("ADMIN_VOID_FI_RECEIPT_UNVERIFIED") from None
+    else:
+        for sidecar in ("paper_fi_lots", "paper_fi_economic_events", "paper_fi_cash_entries"):
+            if family in {"BONOS", "LETRAS", "OBLIGACIONES"}:
+                if not connection.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",
+                                          (sidecar,)).fetchone():
+                    raise EvidenceError("ADMIN_VOID_FI_SCHEMA_UNVERIFIED")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'",
+                                  (sidecar,)).fetchone() and connection.execute(
+                    'SELECT 1 FROM ' + sidecar + ' WHERE paper_id=? LIMIT 1',
+                    (raw["paper_id"],)).fetchone():
+                raise EvidenceError("ADMIN_VOID_FI_ECONOMIC_ENTITLEMENT_PRESENT")
     a207 = receipt['authority'] == A207_ADMIN_AUTHORITY
     batch_commitment = (_sealed_a207_membership(connection, raw['paper_id'], cancelled, key)
                         if a207 else None)
@@ -521,14 +557,17 @@ def _verified_admin_void(connection, row, key):
         "entry_session": opened.astimezone(ART).date().isoformat(),
         "admin_cancel_day": cancelled.astimezone(ART).date().isoformat(),
         "lifecycle": "CANCELLED_ADMIN_NO_EXECUTION",
-        "authority": receipt["authority"], "close_reason": ADMIN_VOID_REASON,
+        "authority": FI_ADMIN_VOID_AUTHORITY if fi_admin else receipt["authority"],
+        "close_reason": ADMIN_VOID_REASON,
         "source_proof": ("A207_SEALED_BATCH_SPOT_MEMBERSHIP_ONLY_FULL_BATCH_UNVERIFIED"
-                         if a207 else "BOUNDED_READ_ONLY_SOURCE_RECEIPT_VERIFIED"),
+                         if a207 else FI_ADMIN_VOID_SOURCE_PROOF if fi_admin
+                         else "BOUNDED_READ_ONLY_SOURCE_RECEIPT_VERIFIED"),
         "a207_batch_commitment": batch_commitment,
         "a207_full_batch_complete": "NO_VERIFICADO" if a207 else "NOT_APPLICABLE",
         "sell_simulated_fills": 0, "realized_pnl": None,
         "source_row_commitment": pseudonym(key, "srcvoid", raw),
-        "source_receipt_commitment": pseudonym(key, "srcadmin", receipt),
+        "source_receipt_commitment": pseudonym(key, "srcadmin",
+                                               {"spot": receipt, "fi": fi_receipt} if fi_admin else receipt),
         "source_buy_commitment": pseudonym(key, "srcbuy", original_buy),
         "source_event_commitment": pseudonym(key, "srcevent", event),
     }

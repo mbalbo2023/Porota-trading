@@ -123,7 +123,16 @@ def single_close_proceeds(p, fills):
 def _admin_cancel_partition(c, p, at):
     """An administrative PAPER void has no sale, settlement or trade label."""
     if has_fi_sidecar(c, p['paper_id']):
-        raise ValueError('Anulación PAPER con exposición FI persistente')
+        # No generic FI bypass: only the dedicated untouched-native-ON
+        # receipt reconciles the retained seed, original BUY and zero economics.
+        if p['asset_class'] != 'OBLIGACIONES' or not c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_fi_admin_cancellations'").fetchone():
+            raise ValueError('Anulación PAPER con exposición FI persistente')
+        from rc6_fixed_income_admin_cancel import validate_cancellation
+        checked = validate_cancellation(c, p['paper_id'])
+        if at is None or at >= aware_datetime(checked['cancelled_at']) or at < aware_datetime(p['opened_at']):
+            return None, []
+        return dict(p, status='OPEN', closed_at=None, close_reason=None), []
     receipt = c.execute('SELECT * FROM paper_admin_cancellations WHERE paper_id=?',
                         (p['paper_id'],)).fetchone()
     if (not receipt or receipt['reason'] != ADMIN_CANCEL_REASON
