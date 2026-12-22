@@ -783,7 +783,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                                                    type(exc).__name__)
                 broker.supervise_futures(clock_fn())
                 if time.monotonic() - last_valuation >= 30:
-                    broker.mark_equity({}, as_of=clock_fn())
+                    broker.mark_equity({}, as_of=clock_fn(), periodic=True)
                     last_valuation = time.monotonic()
             except Exception as exc:
                 _best_effort_supervisor_heartbeat(
