@@ -5,6 +5,7 @@ reference already covers this observation. It never supplies a second price,
 an executable key, or new fields for the source row.
 """
 from collections import defaultdict
+from functools import lru_cache
 import json
 import re
 
@@ -19,11 +20,7 @@ MISSING = {"", "UNKNOWN", "NO_VERIFICADO", None}
 DOLLAR_VENUES = {"USD_MEP", "USD_CCL"}
 
 
-def _daily_key(row):
-    key = tuple(row[:5])
-    symbol, family, market, currency, term = key
-    if (family in FAMILIES and market in MARKETS and currency in CURRENCIES and term in TERMS):
-        return key
+def _daily_coordinates(family, market, currency, term):
     if currency not in CURRENCIES and currency not in MISSING:
         try:
             currency = cash_currency(currency)
@@ -31,9 +28,26 @@ def _daily_key(row):
             pass
     # canonical_settlement can supply family defaults for discovery. A
     # missing field is not a provider term and must not use that fallback.
-    return (symbol, canonical_family(family), canonical_market(market), currency,
+    return (canonical_family(family), canonical_market(market), currency,
             canonical_settlement(term) if term not in MISSING else term)
 
+
+# Only the immutable alias *coordinates* are cached, not the symbol, metadata,
+# catalog status, source clocks or permission. Existing SQL/review/expiry and
+# venue ambiguity rules run on every scope refresh. This is bounded even when
+# a catalog contains thousands of repeated unresolved labels.
+_cached_daily_coordinates = lru_cache(maxsize=1024)(_daily_coordinates)
+
+
+def _daily_key(row):
+    key = tuple(row[:5])
+    symbol, family, market, currency, term = key
+    if (family in FAMILIES and market in MARKETS and currency in CURRENCIES and term in TERMS):
+        return key
+    coordinates = key[1:]
+    normalize = (_cached_daily_coordinates if all(v is None or (type(v) is str and len(v) <= 128)
+                                                   for v in coordinates) else _daily_coordinates)
+    return (symbol, *normalize(*coordinates))
 
 def _same_series(primary, secondary):
     from rc6_ppi_option_contract_policy import parse_ppi_option_description
