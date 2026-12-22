@@ -6,15 +6,15 @@
     "missing_offer_requirements": [],
     "missing_policy_requirements": [],
     "observed_contracts": 10,
-    "offer_checked_at": "2026-12-22T13:35:09.771151-03:00",
+    "offer_checked_at": "2026-12-22T14:35:07.208390-03:00",
     "placed_today": 0,
     "queries": 0,
     "state": "NO_CURRENT_VALID_OFFER"
   },
   "changes": [
-    "trading.open: 0 -> 2",
-    "trading.closed_today: 0 -> 13",
-    "trading.net_pnl_today: 0 -> -211.44912",
+    "trading.open: 0 -> 3",
+    "trading.closed_today: 0 -> 18",
+    "trading.net_pnl_today: 0 -> -271.3904",
     "ingestion.rows: 15624 -> 242636"
   ],
   "coherence": {
@@ -27,14 +27,14 @@
   "currency_funnel": [
     {
       "currency": "ARS",
-      "last_observed_at": "2026-12-22T16:35:04.106039+00:00",
-      "observed_symbols": 239
+      "last_observed_at": "2026-12-22T17:35:03.370983+00:00",
+      "observed_symbols": 260
     }
   ],
   "economics": {
-    "blocked_1h": 19,
-    "evaluated_1h": 22,
-    "opened_1h": 3
+    "blocked_1h": 20,
+    "evaluated_1h": 26,
+    "opened_1h": 6
   },
   "family_readiness": [
     {
@@ -335,30 +335,30 @@
     "branch": "runtime-observability",
     "day": "2026-12-22",
     "detail": null,
-    "recorded_at": "2026-12-22T15:42:39.999951+00:00",
+    "recorded_at": "2026-12-22T16:42:23.947957+00:00",
     "retention_days": 90,
     "status": "PUBLISHED"
   },
   "ingestion": {
-    "candle_versions": 291201,
+    "candle_versions": 292111,
     "instruments": 1151,
     "last_download": "2026-09-25T20:02:13.939573+00:00",
     "last_market_date": "2026-09-25",
-    "latest_candle_known_at": "2026-12-22T16:35:02.184953+00:00",
-    "raw": 73441,
+    "latest_candle_known_at": "2026-12-22T17:35:00.565663+00:00",
+    "raw": 74053,
     "rows": 242636
   },
   "learning_expectancy": [
     {
-      "average_loss": "29.5445",
+      "average_loss": "29.0774",
       "average_win": "595.5860",
       "binding": false,
       "currency": "ARS",
-      "empirical_expectancy": "-17.0419",
+      "empirical_expectancy": "-16.5842",
       "losses": 98,
       "minimum_sample": 30,
-      "net_total": "-1704.1934",
-      "profit_factor": "0.4114",
+      "net_total": "-1658.4157",
+      "profit_factor": "0.4180",
       "sample_state": "OBSERVATIONAL",
       "samples": 100,
       "win_rate_pct": "2.0000",
@@ -384,20 +384,20 @@
   ],
   "market_regime_observation": {
     "binding": false,
-    "falling": 83,
+    "falling": 112,
     "method": "FIRST_LAST_TRADE_SAMPLE_BREADTH_NOT_AN_INDEX",
     "minimum_symbols": 4,
     "policy": "ALERT_ONLY",
-    "rising": 65,
+    "rising": 63,
     "state": "MIXED_OR_POSITIVE",
-    "symbols": 239,
-    "unchanged": 91
+    "symbols": 260,
+    "unchanged": 85
   },
   "observer": {
-    "heartbeat_at": "2026-12-22T16:34:58.769165+00:00",
+    "heartbeat_at": "2026-12-22T17:35:00.125306+00:00",
     "http_allowed": 66,
     "http_blocked": 0,
-    "last_market_data_at": "2026-12-22T16:34:54.604318+00:00",
+    "last_market_data_at": "2026-12-22T17:35:01.215561+00:00",
     "market_provider": "IOL_REST",
     "mode": "PRODUCTION_PAPER",
     "ppi_auth": "NOT_ATTEMPTED",
@@ -409,9 +409,9 @@
   "quick_check": "DELEGATED_TO_RC6_FULL_DB_INTEGRITY",
   "scalping": {
     "approved_1h": 0,
-    "evaluated_1h": 321,
+    "evaluated_1h": 73,
     "paper_positions_today": 0,
-    "rejected_1h": 321
+    "rejected_1h": 73
   },
   "schema": "porota-introspection-public-v1",
   "sector_concentration": {
@@ -422,28 +422,28 @@
     "maximum_observed_concentration": 0,
     "policy": "OBSERVATION_ONLY",
     "state": "MAP_UNAVAILABLE",
-    "unmapped_positions": 2
+    "unmapped_positions": 3
   },
   "storage": {
-    "database_bytes": 5616734208,
-    "filesystem_free": 18493255680,
+    "database_bytes": 5642592256,
+    "filesystem_free": 18490101760,
     "filesystem_total": 61285326848,
-    "filesystem_used": 42775293952,
+    "filesystem_used": 42778447872,
     "filesystem_used_pct": 69.8,
     "wal_bytes": 9364792
   },
   "telegram": {
     "DEAD": 1,
-    "SENT": 1732,
+    "SENT": 1750,
     "SUPPRESSED_WEEKEND": 6
   },
-  "timestamp": "2026-12-22T13:35:09-03:00",
+  "timestamp": "2026-12-22T14:35:07-03:00",
   "trading": {
-    "buys_1h": 3,
-    "closed_today": 13,
-    "decisions_1h": 1357,
-    "net_pnl_today": -211.44912,
-    "open": 2,
+    "buys_1h": 6,
+    "closed_today": 18,
+    "decisions_1h": 530,
+    "net_pnl_today": -271.3904,
+    "open": 3,
     "sells_1h": 0
   },
   "verdict": "WARN",
@@ -453,33 +453,33 @@
   ],
   "workers": {
     "candles": {
-      "heartbeat_age_seconds": 0.231534,
-      "heartbeat_at": "2026-12-22T16:35:09.539617+00:00",
+      "heartbeat_age_seconds": 4.359195,
+      "heartbeat_at": "2026-12-22T17:35:02.849195+00:00",
       "state": "RUNNING"
     },
     "caucion_cash_sweep": {
-      "heartbeat_age_seconds": 43.336138,
-      "heartbeat_at": "2026-12-22T16:34:26.435013+00:00",
+      "heartbeat_age_seconds": 29.148312,
+      "heartbeat_at": "2026-12-22T17:34:38.060078+00:00",
       "state": "WAITING_WINDOW"
     },
     "exit_reader": {
-      "heartbeat_age_seconds": 0.037412,
-      "heartbeat_at": "2026-12-22T16:35:09.733739+00:00",
-      "state": "DEGRADED"
+      "heartbeat_age_seconds": 9.282504,
+      "heartbeat_at": "2026-12-22T17:34:57.925886+00:00",
+      "state": "READY"
     },
     "scalping": {
-      "heartbeat_age_seconds": 21.806528,
-      "heartbeat_at": "2026-12-22T16:34:47.964623+00:00",
+      "heartbeat_age_seconds": 17.920372,
+      "heartbeat_at": "2026-12-22T17:34:49.288018+00:00",
       "state": "RUNNING"
     },
     "supervisor": {
-      "heartbeat_age_seconds": 14.981348,
-      "heartbeat_at": "2026-12-22T16:34:54.789803+00:00",
+      "heartbeat_age_seconds": 8.7062,
+      "heartbeat_at": "2026-12-22T17:34:58.502190+00:00",
       "state": "RUNNING"
     },
     "telegram": {
-      "heartbeat_age_seconds": 5.576925,
-      "heartbeat_at": "2026-12-22T16:35:04.194226+00:00",
+      "heartbeat_age_seconds": 4.591981,
+      "heartbeat_at": "2026-12-22T17:35:02.616409+00:00",
       "state": "RUNNING"
     }
   }
