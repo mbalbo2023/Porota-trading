@@ -49,7 +49,7 @@ jobs:
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
-          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 91de77140668bd4f9750b5c601ddf81d5c0758ee
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 44a0fe5b084786d9e8dcefac77f1c2093753e571
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
@@ -142,3 +142,5 @@ jobs:
 # One-shot operator-requested end-of-wheel phase, resources and safety check 2026-12-22T20:12Z; unchanged bounded probe.
 
 # Single explicit operator admin-closure authorization: preflight read-only eligibility only, 2026-12-22T20:24Z. No apply.
+
+# One-shot FI native support census only, explicit 2026-12-22T20:35Z authorization. No apply.
