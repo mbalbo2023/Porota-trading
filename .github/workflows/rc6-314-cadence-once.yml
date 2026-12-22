@@ -120,3 +120,5 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+
+# One-shot operator-requested PREOPEN observation at 2026-12-22T13:15Z; unchanged read-only probe.
