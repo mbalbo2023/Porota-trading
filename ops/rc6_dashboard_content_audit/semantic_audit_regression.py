@@ -195,6 +195,8 @@ def main():
         detail["fields"][-1][-1]="Ganancia prevista"
         assert not fi_detail_scope({"dialogs":[{"content":detail}]})["matched"]
         assert fi_detail_scope({"dialogs":[]})["sample_state"]=="NO_VISIBLE_SAMPLE"
+    from test_semantic_conceptual import run as conceptual_regression
+    conceptual_regression()
     print("SEMANTIC_AUDIT_LOCAL_FIXTURES PASS")
 
 if __name__=="__main__":

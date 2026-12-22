@@ -5,6 +5,7 @@ and market/provider-specific receipts, each with its own provenance. This
 table is an audit denominator, not a claim that every source has been reread.
 """
 from urllib.parse import parse_qs, urlsplit
+from semantic_conceptual import CONCEPTUAL_COMPARISONS
 
 PAPER_SELECTION_ROUTES = frozenset(("/en-vivo/oportunidades", "/universo/discovery", "/universo/tradeability", "/universo/excluidos"))
 TRADER_NAV_SCOPE_ROUTES = PAPER_SELECTION_ROUTES | {"/universo/familias", "/riesgo/liquidez", "/riesgo/pnl"}
@@ -99,7 +100,12 @@ def classify(path):
             src=("FAMILY_SOURCE_RECEIPTS","PROVIDER_RECEIPTS")
         elif view==["shadow"]:
             src=("SHADOW_GENERATION","candidate_identity_v2","financial_instrument_catalog")
-    mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
+    if path in CONCEPTUAL_COMPARISONS:
+        if path.startswith("/trading?inversion=cartera"):
+            src=("paper_equity_by_currency", "paper_positions", "HISTORY_STORE", "FCI_NAV_RECEIPTS", "SHADOW_TENURE_RECEIPTS")
+        mode,fields="VISIBLE_TEXT_STRUCTURE",CONCEPTUAL_COMPARISONS[path]
+    else:
+        mode,fields=COMPARISONS.get(path,("VISIBLE_TEXT_PARITY_ONLY",()))
     wording={"/trading":("SAMPLED_MOTIVE_SCOPE_TEXT",),"/universo/familias":("FAMILY_COVERAGE_SCOPE_TEXT", "DISTINCT_ACTIVITY_LINKS", "SEPARATE_CATALOG_AND_SCANNER_CLOCKS"),
              "/analitica":("LIQUIDITY_NOT_DIRECTIONAL_EDGE_TEXT",),
              "/en-vivo/decisiones":("RECORD_ORIGIN_DISTINCT_FROM_DECLARED_QUOTE_PROVENANCE_TEXT",),

@@ -17,6 +17,7 @@ import traceback
 from semantic_compare import (capacity, extract_cards, fund_ledger, home, interpret, performance, row_expectations, signals, rendered_signal_generation, family_scope, performance_scope_text, fi_detail_scope, dialog_fields, table_detail_expectations, detail_title_and_table_coverage, ledger_row_witness, trader_navigation_scope)
 from semantic_sql import sql_cut
 from semantic_scope import classify, TRADER_NAV_SCOPE_ROUTES
+from semantic_conceptual import CONCEPTUAL_COMPARISONS, conceptual_navigation_scope
 from semantic_shadow_transport import shadow_cut
 
 STATUSES=frozenset("""PASS HOLD FAIL BLOCKED OK OPEN CLOSED CURRENT RUNNING READY DEGRADED SKIPPED
@@ -84,6 +85,10 @@ def routes_for(mode,release,ui):
     if mode=="menus":
         routes=[(p,v,True) for p,v in release.CANONICAL_PATHS.items()]
         routes.extend((p,v,False) for p,v in release.SECONDARY_ROUTES.items())
+        # Product releases may already enumerate these two read-only surfaces.
+        present={p for p,_,_ in routes}
+        routes.extend((p,"trading/resumen",False) for p in CONCEPTUAL_COMPARISONS
+                      if p.startswith("/trading?inversion=cartera") and p not in present)
         routes.extend((p,v,False) for p,v in ui.RELATED.items()
             if p.startswith("/analitica/contrafactuales?channel=") and p not in release.SECONDARY_ROUTES and "&" not in p)
         return routes
@@ -193,6 +198,8 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_befor
                     summary["sql"]=fund_ledger(root,page,base,snapshot,deadline)
                 if path in TRADER_NAV_SCOPE_ROUTES:
                     summary["trader_navigation_scope"]=trader_navigation_scope(root,evidence,path)
+                if path in CONCEPTUAL_COMPARISONS:
+                    summary["conceptual_navigation_scope"]=conceptual_navigation_scope(root,evidence,path)
                 if path in ("/en-vivo/cierres","/en-vivo/posiciones","/analitica/salidas"):
                     summary["fi_scope"]=fi_detail_scope(evidence)
                 if path=="/analitica/experimentos":
@@ -209,6 +216,7 @@ def inspect(page,base,deadline,output,snapshot,mode,release,ui,runtime,sql_befor
                     and summary.get("performance_scope",{"matched":True})["matched"]
                     and summary.get("fi_scope",{"matched":True})["matched"]
                     and summary.get("trader_navigation_scope",{"matched":True})["matched"]
+                    and summary.get("conceptual_navigation_scope",{"matched":True})["matched"]
                     and summary.get("experiments",{"state":"RECONCILED"})["state"]=="RECONCILED"
                     and (path!="/sistema/validacion" or len(summary["milestones"])==12))
                 row[device]=summary
@@ -272,7 +280,7 @@ def main():
                 and (args.mode!="signals" or (output["sql_source_comparisons"]==0 and output["shadow_source_comparisons"]==2))):
             output["state"]="VALIDADO_RUNTIME"
         # Text/DOM/field parity is NOT an independent SQL binding for every page.
-        output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity (historical receipt plus independent current PAPER inventory/sector facts)/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts. Trader navigation checks cover source labels, distinct activity/coverage/exit views, scope disclaimers, and exact owner links; they do not certify scanner or exit book values independently. Other business fields require their own source contracts."
+        output["scope_limit"]="Visible text, controls, first ten detail buttons per visible table or all if fewer, actual dialog title/identity and row fields; exact numeric/clock/row parity and twenty-two SQL home/capacity (historical receipt plus independent current PAPER inventory/sector facts)/performance/fund/family-catalog/visible ledger and decision row comparisons and two SHADOW COLD signal comparisons for menus. FI receipt text checks cover only visible samples, not independent proof of atomic receipts. Trader navigation checks cover source labels, distinct activity/coverage/exit views, scope disclaimers, and exact owner links; they do not certify scanner or exit book values independently. Contract/evidence selection, historical series link/detail keys and portfolio/fixed-income CTA checks certify rendered scope only; an absent selected identity or missing comparable series remains unverified. Other business fields require their own source contracts."
         if args.mode=="signals":
             output["scope_limit"]="One actual menu route /analitica/senales, desktop/tablet, up to first ten visible rows. Exact immutable SHADOW generation and independent COLD recomputation; no other route or SQL comparison; no economic edge or entry authority."
     except Exception as error:
