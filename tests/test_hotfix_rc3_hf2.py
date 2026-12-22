@@ -1,6 +1,7 @@
 """Contratos defensivos del hotfix RC3-HF2."""
 
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -252,3 +253,47 @@ def test_economic_health_full_art_day_and_invalid_receipts(tmp_path, monkeypatch
         row = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
     assert row["state"] == "AMARILLO"
     assert "inválida=5" in row["detail"]
+
+
+def test_economic_health_does_not_block_scanner_and_uses_existing_cadence(monkeypatch):
+    tick, calls, degraded = [100.0], [], []
+    fake = object()
+    def publish(store):
+        assert store is fake
+        calls.append(tick[0])
+        if tick[0] == 400:
+            raise sqlite3.OperationalError('fixture lock')
+    monkeypatch.setattr(observer, '_publish_economic_shadow_health', publish)
+    monkeypatch.setattr(observer, '_health', lambda *a, **k: degraded.append((a, k)))
+    monkeypatch.setattr(observer, 'READINESS_CHECK_SECONDS', 300)
+    last = observer._economic_health_tick(fake, None, clock=lambda: tick[0])
+    for t in (101, 110, 399):
+        tick[0] = t
+        assert observer._economic_health_tick(fake, last, clock=lambda: tick[0]) == last
+    tick[0] = 400
+    last = observer._economic_health_tick(fake, last, clock=lambda: tick[0])
+    assert calls == [100.0, 400]
+    assert degraded[0][0][2] == 'AMARILLO' and degraded[0][1]['success'] is False
+    tick[0] = 401
+    assert observer._economic_health_tick(fake, last, clock=lambda: tick[0]) == last
+    # Force a phase transition without waiting a second interval.
+    last = observer._economic_health_tick(fake, last, force=True, clock=lambda: tick[0])
+    assert calls == [100.0, 400, 401] and last == 401
+
+
+def test_economic_health_distinguishes_fi_experiment_not_profit(tmp_path, monkeypatch):
+    from rc6_fixed_income_paper_model import SCHEMA as model
+    store = engine.PaperStore(str(tmp_path / 'fi-econ.db'))
+    observer._support_schema(store)
+    with store.connect() as conn:
+        conn.execute("""INSERT INTO trade_gate_evaluations
+            (evaluated_at,decision_key,symbol,technical_gate,ai_gate,patrimonial_gate,final_result,reason,paper_id,detail_json)
+            VALUES(?, 'fi', 'AL30','APPROVE','NOT_USED','APPROVE','OPENED_SIMULATED','fixture',NULL,?)""",
+            (datetime.now(observer.TZ).isoformat(), json.dumps({'economics': {'passed': True, 'paper_model': model}})))
+    monkeypatch.setenv('PAPER_ECONOMIC_GATE_MODE', 'BINDING')
+    summary = observer._publish_economic_shadow_health(store)
+    assert summary['fi_experiment_passed'] == 1 and summary['passed'] == 1
+    with store.connect() as conn:
+        state, detail = conn.execute("SELECT state,detail FROM api_health WHERE component='PAPER_ECONOMIC_GATE_SHADOW'").fetchone()
+    assert state == 'VERDE' and 'no certifican edge ni pronóstico de ganancia' in detail
+    assert 'todas superaron el umbral económico' not in detail

@@ -3313,6 +3313,7 @@ def _iol_sampling_feasibility(plan, selected_focus):
 
 def _economic_shadow_summary(store):
     """SQL projection for the whole ART day, including invalid evidence."""
+    from rc6_fixed_income_paper_model import SCHEMA as native_fi_model
     today = datetime.now(TZ).date()
     start = datetime.combine(today, datetime.min.time(), tzinfo=TZ)
     end = start + timedelta(days=1)
@@ -3331,7 +3332,10 @@ def _economic_shadow_summary(store):
                      THEN CASE WHEN final_result='OPENED_SIMULATED' THEN 'invalid' ELSE 'absent' END
                    WHEN json_type(detail_json,'$.economics.passed') IN ('true','false')
                      THEN json_type(detail_json,'$.economics.passed')
-                   ELSE 'invalid' END AS verdict
+                   ELSE 'invalid' END AS verdict,
+              CASE WHEN json_valid(detail_json) THEN
+                       CASE WHEN json_extract(detail_json,'$.economics.paper_model')=? THEN 1 ELSE 0 END
+                   ELSE 0 END AS fi_experiment
               FROM trade_gate_evaluations
               WHERE julianday(evaluated_at)>=julianday(?)
                 AND julianday(evaluated_at)<julianday(?)
@@ -3341,12 +3345,15 @@ def _economic_shadow_summary(store):
                  count(*) FILTER (WHERE verdict='false'),
                  count(*) FILTER (WHERE verdict='false' AND final_result='OPENED_SIMULATED'),
                  count(*) FILTER (WHERE verdict='false' AND final_result='BLOCKED'),
-                 count(*) FILTER (WHERE verdict='invalid')
-          FROM receipt""", (start.isoformat(), end.isoformat())).fetchone()
+                 count(*) FILTER (WHERE verdict='invalid'),
+                 count(*) FILTER (WHERE verdict='true' AND fi_experiment=1)
+          FROM receipt""", (native_fi_model, start.isoformat(), end.isoformat())).fetchone()
     result = dict(zip(("evaluated", "passed", "failed",
                        "opened_with_failure", "blocked_with_failure"), row[:5]))
     if row[5]:
         result["invalid_evidence"] = row[5]
+    if row[6]:
+        result["fi_experiment_passed"] = row[6]
     return result
 
 
@@ -3366,19 +3373,43 @@ def _publish_economic_shadow_health(store):
         )
     else:
         state = "VERDE"
-        detail = f"Evaluadas={summary['evaluated']}; todas superaron el umbral económico."
+        detail = f"Evaluadas={summary['evaluated']}; todas registraron aprobación del chequeo."
+    if summary.get("fi_experiment_passed"):
+        detail += (f" FI: {summary['fi_experiment_passed']} aprobaciones de experimento de liquidez; "
+                   "no certifican edge ni pronóstico de ganancia.")
     if summary.get("invalid_evidence"):
         # An unknown receipt must not make the health projection green;
         # preserve RED if a known binding violation was found.
         if state != "ROJO":
             state = "AMARILLO"
         detail += f" Evidencia económica inválida={summary['invalid_evidence']}."
-    detail += (" BINDING bloquea toda señal que no cubra costos y reward/risk neto; "
-               "no habilita dinero real." if binding else
+    detail += (" BINDING bloquea entradas que no cumplen la economía nativa del contrato PAPER; "
+               "una autorización experimental no equivale a rentabilidad ni habilita dinero real." if binding else
                " SHADOW valida el pipeline; no demuestra rentabilidad ni habilita dinero real.")
     _health(store, "PAPER_ECONOMIC_GATE_SHADOW", state, detail,
             "Motor matemático Python", success=state == "VERDE")
     return summary
+
+
+def _economic_health_tick(store, last_attempt, *, force=False, clock=time.monotonic):
+    """The aggregate is a service check, never an admission or EXIT gate."""
+    started = clock()
+    if not force and last_attempt is not None and started - last_attempt < READINESS_CHECK_SECONDS:
+        return last_attempt
+    try:
+        _publish_economic_shadow_health(store)
+    except Exception as exc:
+        # A transient SQL/diagnostic failure cannot interrupt the scanner or
+        # generate a repeated busy-loop. An old success must not be redated.
+        print("PAPER_ECONOMIC_HEALTH_DEFERRED", type(exc).__name__, file=sys.stderr, flush=True)
+        try:
+            _health(store, "PAPER_ECONOMIC_GATE_SHADOW", "AMARILLO",
+                    "Resumen económico no verificado; próximo chequeo en cadencia normal.",
+                    "Motor matemático Python", success=False)
+        except Exception as health_exc:
+            print("PAPER_ECONOMIC_HEALTH_STATUS_DEFERRED", type(health_exc).__name__,
+                  file=sys.stderr, flush=True)
+    return started
 
 
 def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trades=(), iol_confirmed=None):
@@ -4613,6 +4644,7 @@ def run():
     direct_probe_after = {}
     last_structured_capture = 0.0
     last_readiness_check = 0.0
+    last_economic_health_attempt = None
     last_complementary_reconcile = 0.0
     last_iol_contract_checks = 0.0
     last_caucion_live_refresh = 0.0
@@ -4798,8 +4830,9 @@ def run():
                     _background_ingest(reader, store)
                 if time.time() - last_readiness_check >= READINESS_CHECK_SECONDS:
                     _runtime_readiness(store)
-                    _publish_economic_shadow_health(store)
                     last_readiness_check = time.time()
+                last_economic_health_attempt = _economic_health_tick(
+                    store, last_economic_health_attempt, force=previous_phase == "OPEN")
                 store.state(process_state="WAITING_MARKET", session_state="MARKET_CLOSED",
                             heartbeat_at=now_iso(), real_orders_sent=0,
                             detail=f"Gateway {source_label} conectado. Estrategia y market data vivo detenidos por mercado cerrado.")
@@ -5317,7 +5350,8 @@ def run():
                 except Exception as error:
                     # Loss of optional notification evidence never changes admission or stops EXIT.
                     print("PAPER_ADMISSION_NOTICE_DEFERRED", type(error).__name__, file=sys.stderr, flush=True)
-            _publish_economic_shadow_health(store)
+            last_economic_health_attempt = _economic_health_tick(
+                store, last_economic_health_attempt, force=previous_phase != "OPEN")
             if renewal_due:
                 # Keep only the pinned local channel. Discard all activity
                 # hints on the next iteration and wait the normal cadence.
