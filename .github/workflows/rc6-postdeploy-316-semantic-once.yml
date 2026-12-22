@@ -1,0 +1,162 @@
+name: "RC6 · #316 · exact postdeploy dashboard semantic READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-314-cadence-readonly-20261222]
+    paths: ['.github/workflows/rc6-postdeploy-316-semantic-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  semantic-content:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-314-cadence-readonly-20261222' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Exact physical/runtime receipt for candidate #316. Independent READ_ONLY audit.
+    env:
+      AUDIT_ART_DATE: '2026-12-22'
+      DEPLOYMENT_SHA: '88a0257ba54cd68fb427bb7da3d4858a258ead1f'
+      SOURCE_SHA: 'd6f064872cc69e975628df8a92fc812475377581'
+      SOURCE_TREE: '2193f3e1dcb179ff1fc72db81d5297629f3c59b5'
+      ARTIFACT_ID: '17606215326'
+      ARTIFACT_DIGEST: 'f790e88d7fb3732ca370aca6a07b11f447a197fcf856e5ba28d9ba61f53de6f3'
+      DEPLOY_ATTEMPT: '51192957463-1'
+      IMAGE_ID: 'sha256:36dd9d2eb731da70393b325ff9ee20fb775986655f21bbb26a8fd608305261e2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged text reader
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_visual_audit.py)" = 637b39f82fcd1486cad8db82e92e6d32fdcd3d09
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_sql.py)" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_conceptual.py)" = 74629bcf70a5ef87b5d906111864124209c6e2a3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_transport.py)" = bfb1f7b0e395f390680664b2d4248c80fee43364
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_shadow_witness.py)" = aab2cc8e0a3dc6d44079a63e53d7139576fcf735
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_audit_regression.py)" = 4492c901cc8f7be1cfa433381aaf9fbfb9061624
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_disclosure_clock_fixture.py)" = 6dea7d74a1a4941c91955a5ea5b36de94cc8f7c8
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py)" = cfb5f3ba6a98c5de05b69c5354d952e267fbf42f
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_detail_table_contract_fixture.py)" = c44aa095a88232cedd34c4b98adc5e6e346dd29d
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_disclosure_table_fixture.py)" = 831c78ecc099973f741d2f9641b6bec3e6a51496
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_ledger_row_witness_fixture.py)" = 85381c62259c1cc58c4327f224fddac6675b67ab
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py)" = f69b974d1f640832340ba78f7f85ba15fa2d67d0
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_current_capacity_witness_fixture.py)" = 98a982226e9d6a5b2ebb9a97be6e9d9cac4acf56
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_conceptual.py)" = 89076d2738c267e5a5c2bf9f9e0622717c83b691
+          [[ "$AUDIT_ART_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          [[ "$DEPLOYMENT_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ && "$DEPLOY_ATTEMPT" =~ ^[0-9]+-[0-9]+$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -BP - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          PY
+      - name: Local fixture, text semantics and read-only SQL syntax
+        id: fixture_gate
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/semantic"
+          "$RUNNER_TEMP/semantic/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          command -v node >/dev/null
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_disclosure_clock_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_audit_regression.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_signal_semantic_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_detail_table_contract_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_disclosure_table_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_ledger_row_witness_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_semantic_shadow_witness_fixture.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/test_current_capacity_witness_fixture.py
+          python3 -B ops/rc6_dashboard_content_audit/semantic_sql.py
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code:$GITHUB_WORKSPACE/ops/rc6_dashboard_content_audit" "$RUNNER_TEMP/semantic/bin/python" -BP - <<'PY'
+          from collections import Counter
+          import semantic_visual_audit as audit
+          import semantic_scope as scope
+          import read_dashboard as ui
+          from scripts import rc6_dashboard_playwright_postdeploy as release
+          menus=audit.routes_for("menus",release,ui)
+          families=audit.routes_for("families",release,ui)
+          assert len(menus)==66 and sum(m for p,v,m in menus)==53
+          assert len(families)==15 and not any(m for p,v,m in families)
+          assert len({p for p,v,m in menus+families})==81
+          counts=Counter(scope.classify(p)["comparison_type"] for p,v,m in menus)
+          assert counts["SQL_BRACKET"]==11 and counts["COLD_WITNESS"]==1
+          print("ROUTE_SCOPE 53 canonical menus; 66 menu surfaces; 15 family surfaces, two viewports; 22 independent SQL + 2 COLD comparisons")
+          PY
+      - name: Sequential bounded menu, detail and family text receipts
+        if: ${{ !cancelled() && steps.release_pin.outcome == 'success' && steps.fixture_gate.outcome == 'success' }}
+        timeout-minutes: 18
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          result=0
+          for mode in menus families; do
+            "$RUNNER_TEMP/semantic/bin/python" -B ops/rc6_dashboard_content_audit/semantic_visual_audit.py --mode "$mode" --runtime "$RUNNER_TEMP/runtime.json" --receipt "$RUNNER_TEMP/evidence/$mode.json" || result=1
+          done
+          # Reconcile route counts without publishing source/row contents.
+          python3 -B - "$RUNNER_TEMP/evidence" <<'PY' || result=1
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          for mode,n,nav,sql,cold in (("menus",66,53,22,2),("families",15,0,0,0)):
+              r=json.loads((root/(mode+".json")).read_text())
+              assert r["state"]=="VALIDADO_RUNTIME" and r["scope"]==mode
+              assert r["read_only"] is True and r["real_orders_sent"]==0 and r["js_errors"]==0
+              assert r["sql_values_stable"] is True
+              assert len(r["surface"])==r["expected"]==n
+              assert len({s["path"] for s in r["surface"]})==n
+              assert sum(s.get("via_menu") is True for s in r["surface"])==nav
+              assert r["sql_source_comparisons"]==sql and r["shadow_source_comparisons"]==cold
+              assert all(s["verified"] and s["desktop"]["verified"] and s["tablet"]["verified"] for s in r["surface"])
+          print("EXACT_SEMANTIC_SCOPE_VERIFIED")
+          PY
+          exit "$result"
+      - name: Preserve sanitized observation only
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-postdeploy-316-semantic-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/menus.json
+            ${{ runner.temp }}/evidence/families.json
+          retention-days: 30
+          if-no-files-found: error
