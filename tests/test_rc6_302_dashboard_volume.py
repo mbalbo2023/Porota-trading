@@ -43,6 +43,12 @@ def test_daily_plan_uses_the_installed_reader_and_detects_missing_index(tmp_path
         assert sum(len(parts) == 2 for parts in sales) == 50
         assert sum(int(sale["net_pnl"]) for parts in sales for sale in parts) == 348
         db.execute("DROP INDEX idx_gate_hold_session")
+    # The full-session economic index is an independent valid access path.
+    # Losing the partial index alone must not be misreported as a SQL scan.
+    observed = visual.daily_hold_plan(path, now=AT)
+    visual.check_daily_hold_plan(observed)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX idx_gate_economic_session")
         db.execute("DROP INDEX idx_decision_hold_session")
     observed = visual.daily_hold_plan(path, now=AT)
     assert observed["access"] == {"paper_decisions": "SCAN", "trade_gate_evaluations": "SCAN"}
