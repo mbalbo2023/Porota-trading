@@ -270,10 +270,25 @@ def verified_handoff(files, *, selector,schedule=None):
     return seed,anchors
 
 
+def strict_downstream(worker):
+    """IOL's production PAPER follower has no OPEN evaluation authority."""
+    return (getattr(worker, "downstream_paper", False) is True
+            and getattr(worker, "market_provider", None) == "IOL_REST")
+
+
+def _closed_only_unverified(reason):
+    return {"status": "DEFERRED_CAPTURE_UNRESOLVED", "unresolved_reason": reason,
+            "enabled": False, "decision_effect": "NONE"}
+
+
 def advance(worker, selector, *, clock, started, stop, paper_owned=False,deferred_schedule=None):
     """Publish after the selector, inside its remaining sleep, on the same writer."""
     from .worker import durable_report_view, session_context
 
+    # Defence in depth: the isolated downstream runtime may capture exact
+    # facts, but cannot silently fall back to the old online evaluator.
+    if strict_downstream(worker):
+        return _closed_only_unverified("DEFERRED_CLOSED_ONLY_LEARNING_REQUIRED")
     deadline = started + POLL_SECONDS
 
     def available(seconds):
@@ -373,7 +388,8 @@ def advance_from_paper(worker, selection, *, clock, stop):
     if not 0 <= age < POLL_SECONDS:
         return block_unverified_active_epoch(worker,clock=clock)
     failed_schedule=_bound_schedule(selection,"FAILED")
-    verdict=deferred_activation_status(selection)
+    strict = strict_downstream(worker)
+    verdict=deferred_activation_status(selection, requested=True if strict else None)
     if verdict["status"]=="DISABLED" and _deferred_root_exists(worker):
         # A requested mode change is not permission to abandon an existing
         # epoch. The original owner completes its externally sequenced prefix.
@@ -394,7 +410,11 @@ def advance_from_paper(worker, selection, *, clock, stop):
         blocked=block_unverified_active_epoch(worker,clock=clock,failed_schedule=failed_schedule)
         if blocked is not None:
             return blocked
-    # Never suppress incumbent learning on an unproven deferral request.
+    if strict:
+        # No invented missing capture, no learning from an unproven cut
+        # during OPEN, and never modify the PAPER producer or its clocks.
+        return _closed_only_unverified(verdict["reason"])
+    # Legacy non-production owners retain their historical behaviour.
     return advance(worker, selector, clock=clock, started=time.monotonic()-age,
                    stop=stop, paper_owned=True)
 
@@ -641,10 +661,13 @@ def advance_or_capture(worker, selection, *, schedule, clock, started, stop):
             # as canonical owner. Do not fabricate anchors or skip work.
             if path.exists():
                 raise ValueError("DEFERRED_ACTIVATION_JOURNAL_UNVERIFIED")
+            reason = ("DEFERRED_EPOCH_RETENTION_LIMIT" if str(error)=="DEFERRED_EPOCH_RETENTION_LIMIT"
+                               else "DEFERRED_INCUMBENT_HANDOFF_REQUIRED")
+            if strict_downstream(worker):
+                return _closed_only_unverified(reason)
             advance(worker,selector,clock=clock,started=started,stop=stop,paper_owned=True,
                     deferred_schedule=schedule)
-            return {"status":("DEFERRED_EPOCH_RETENTION_LIMIT" if str(error)=="DEFERRED_EPOCH_RETENTION_LIMIT"
-                               else "DEFERRED_INCUMBENT_HANDOFF_REQUIRED"),"enabled":False}
+            return {"status":reason,"enabled":False}
     else:
         journal=Journal(path,binding=binding,protected=protected,resume=True)
     try:
