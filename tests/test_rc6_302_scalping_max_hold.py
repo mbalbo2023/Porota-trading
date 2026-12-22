@@ -61,10 +61,12 @@ def test_review_losing_bid_and_hard_deadline_survive_restart(broker):
     assert D(proof["continuation_net"]) > 0
     assert proof["deadline_at"] == (AT + timedelta(minutes=7)).isoformat()
     assert len(proof["snapshots"]) == 8
-    original_path = assessment(broker)["shadow_path"]
+    from tests.test_rc6_spot_horizon import shadow_replay
+    closed_as_of = AT.replace(hour=18,minute=0,second=0).isoformat()
+    original_path = shadow_replay(broker,p["paper_id"],closed_as_of)["path"]
     restarted = PaperBroker(PaperStore(broker.store.path), session_policy=broker.session_policy)
     assert run(restarted, p, q).state == "OPEN"
-    assert assessment(restarted)["shadow_path"] == original_path
+    assert shadow_replay(restarted,p["paper_id"],closed_as_of)["path"] == original_path
     later = add(restarted, AT + timedelta(minutes=1), "101.4")
     assert run(restarted, p, later).state == "OPEN"
     last = add(restarted, AT + timedelta(minutes=7), "101.8")
@@ -77,8 +79,8 @@ def test_review_losing_bid_and_hard_deadline_survive_restart(broker):
         assert db.execute("SELECT count(*) FROM paper_events WHERE event_type='PAPER_MAX_HOLD_REVIEW'").fetchone()[0] == 1
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
         assert [row[0] for row in db.execute("SELECT side FROM paper_fills ORDER BY id")] == ["BUY_SIMULATED", "SELL_SIMULATED"]
-        comparison = json.loads(db.execute("""SELECT detail FROM paper_events WHERE
-            event_type='PAPER_SPOT_SHADOW_COMPARISON'""").fetchone()[0])
+        assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
+    comparison = shadow_replay(restarted,p["paper_id"],closed_as_of)["comparison"]
     assert D(comparison["actual_minus_max_hold_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
 
 
