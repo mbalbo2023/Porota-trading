@@ -191,3 +191,93 @@ def test_foreign_schema_and_alias_rejected_without_change(paper):
     alias.symlink_to(path)
     from rc6_paper_selector_schedule import planned_storage_status
     assert planned_storage_status(namespace)['state']=='NO_VERIFICADO'
+
+
+def test_commit_native_selected_tuple_wire_identity_not_python_equality(paper):
+    from rc6_paper_selection_contract import envelope
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    from rc6_paper_selection_reader import _read
+    _,namespace,source,worker=paper
+    at=OPEN+timedelta(seconds=1)
+    with Ledger(namespace,SESSION,source) as ledger:
+        attempt=ledger.begin(at)
+        report=worker.tick(at,live_selection=True,planned_attempt=attempt)
+        # Native planner's selected/opened identity arrays are lists of
+        # tuples. Atomic JSON publication decodes those identities as lists.
+        key=("AL30","BONO","BYMA","ARS","CI")
+        plan=report["engines"]["EQUITY_SPOT"]
+        plan["selected"]=[key]
+        plan["telemetry"]=[{"identity":key,"entry_authority":False}]
+        with EvidenceFiles(namespace) as files:
+            files.write(FILE,envelope(report,{"status":"RETENTION_UNAVAILABLE"},
+                                    source_sha="a"*40,source_tree="b"*40))
+        persisted=_read(namespace)["report"]
+        assert persisted!=report and digest(persisted)==digest(report)
+        committed=ledger.commit(attempt,report)
+        assert committed["state"]=="COMMITTED" and committed["selector_digest"]==digest(report)
+        assert ledger.reconcile_latest(namespace)
+
+
+def test_recover_exact_already_published_terminal_after_restart(paper):
+    store,namespace,source,worker=paper
+    at=OPEN+timedelta(seconds=1)
+    before=Path(store.path).read_bytes()
+    with Ledger(namespace,SESSION,source) as ledger:
+        attempt=ledger.begin(at)
+        report=worker.tick(at,live_selection=True,planned_attempt=attempt)
+        # Crash after atomic publication before terminal SQLite write.
+    assert planned_attempt_status(namespace,SESSION,1)["state"]=="STARTED"
+    with Ledger(namespace,SESSION,source) as ledger:
+        assert ledger.reconcile_latest(namespace)
+        recovered=planned_attempt_status(namespace,SESSION,1)
+        assert recovered["state"]=="COMMITTED" and recovered["selector_digest"]==digest(report)
+        ledger.seal(CLOSE,continuity_verified=True)
+    assert planned_session_seal(namespace,SESSION)["complete"] is True
+    assert Path(store.path).read_bytes()==before
+
+
+def test_transient_publication_read_does_not_terminalize_unproven_attempt(paper,monkeypatch):
+    import rc6_paper_selection_reader as reader
+    _,namespace,source,worker=paper
+    at=OPEN+timedelta(seconds=1)
+    with Ledger(namespace,SESSION,source) as ledger:
+        attempt=ledger.begin(at)
+        report=worker.tick(at,live_selection=True,planned_attempt=attempt)
+    with Ledger(namespace,SESSION,source) as ledger:
+        with monkeypatch.context() as m:
+            m.setattr(reader,"_read",lambda root:(_ for _ in ()).throw(OSError("transient")))
+            with pytest.raises(OSError,match="transient"):
+                ledger.reconcile_latest(namespace)
+            assert planned_attempt_status(namespace,SESSION,1)["state"]=="STARTED"
+        assert ledger.reconcile_latest(namespace)
+        assert planned_attempt_status(namespace,SESSION,1)["selector_digest"]==digest(report)
+
+
+def test_same_token_retries_unknown_and_started_then_consumes_once(paper,monkeypatch):
+    from unittest.mock import Mock
+    from rc6_shadow_runtime import worker as mod,live_learning as ll
+    import rc6_paper_selection_reader as reader
+    store,namespace,source,_=paper
+    at,report,terminal=actual(paper,1)
+    valid=reader.read_paper_operational_selection(namespace,as_of=at,include_schedule=True)
+    transient={**valid,"schedule":{"state":"NO_VERIFICADO","reason":"PAPER_PLANNED_UNVERIFIED"}}
+    started={**valid,"schedule":{**terminal,"state":"STARTED","terminal_sha":None}}
+    read=Mock(side_effect=[transient,started,valid])
+    advance=Mock(return_value={"status":"DEFERRED_BACKLOG"})
+    receipt=Mock()
+    fake=Mock(market_provider="IOL_REST")
+    monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING","true")
+    monkeypatch.setattr(mod.os,"nice",lambda *_:None)
+    monkeypatch.setattr(mod,"ShadowRuntime",lambda *a,**k:fake)
+    monkeypatch.setattr(reader,"read_paper_operational_selection",read)
+    monkeypatch.setattr(ll,"advance_from_paper",advance)
+    monkeypatch.setattr(ll,"publish_deferred_status",receipt)
+    class Stop:
+        i=0
+        def is_set(self):return self.i>=4
+        def wait(self,_):self.i+=1
+    stop=Stop()
+    mod.run_worker(store.path,stop,clock_fn=lambda:at+timedelta(seconds=stop.i),downstream_paper=True)
+    assert read.call_count==3
+    assert advance.call_count==receipt.call_count==1
+    assert advance.call_args.args[1]==valid

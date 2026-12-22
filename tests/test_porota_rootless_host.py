@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import tempfile
 import types
 import tarfile
 import unittest
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
@@ -62,6 +63,91 @@ class RootlessContracts(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+
+    def test_terminal_incomplete_custody_requires_exact_plan_and_all_retired_roles(self):
+        # Resolve the very module that the host imports lazily. Package
+        # attributes can outlive a sys.modules patch from another test.
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        custody = importlib.import_module("scripts.rc6_deferred_incomplete_custody")
+        manager = host.Host.__new__(host.Host)
+        manager.root = self.base
+        manager.receipt = {"source_sha": "e"*40, "source_tree": "f"*40}
+        old = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE, "attempt": "old",
+               "state": "VALIDADO_RUNTIME", "shadow_isolated": True,
+               "roles": {"shadow": "1"*64, "observer": "2"*64, "dashboard": "3"*64}}
+        states = {r: {"Running": True, "Restarting": False} for r in old["roles"]}
+        manager.check_role = lambda _, role: {"Config": {"Env": ["POROTA_SHADOW_DEFERRED_LEARNING=true"]},
+                                              "State": states[role]}
+        plan = {"state": "INCOMPLETE_CUSTODY_READY", "source_sha": SHA, "source_tree": TREE,
+                "session": "2026-12-22", "producer_epoch": "a"*64, "plan_sha256": "b"*64}
+        proof = {"state": "UNBRIDGED_EVIDENCE", "enabled": True, "phase": "CLOSED",
+                 "unbridged": [{k: plan[k] for k in ("source_sha", "source_tree", "session", "producer_epoch")}]}
+        image = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE,
+                 "release_manifest_sha256": "c"*64, "scope": "EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"}
+        verified = {**plan, "state": "INCOMPLETE_CUSTODY_VERIFIED", "receipt_sha256": "d"*64}
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: copy.deepcopy(proof)), \
+             patch.object(custody, "plan_incomplete_custody", return_value=plan) as planner, \
+             patch.object(custody, "commit_incomplete_custody", return_value=verified) as commit, \
+             patch.object(custody, "verify_incomplete_custody", return_value=verified), \
+             patch.object(host.Host, "deferred_image_custody", return_value=image), \
+             patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="CLOSED"):
+            entry = manager.deferred_preflight(old)
+            self.assertEqual(entry["candidate_sha"], manager.receipt["source_sha"])
+            self.assertEqual(entry["plan"], plan)
+            self.assertEqual(manager.receipt["deferred_recovery_custody"], [image])
+            manager.confirm_incomplete_preflight(old, entry)
+            planner.return_value = {**plan, "plan_sha256": "c"*64}
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_INCOMPLETE_PLAN_CHANGED"):
+                manager.confirm_incomplete_preflight(old, entry)
+            planner.return_value = plan
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED"):
+                manager.commit_incomplete_handoff(old, entry)
+            commit.assert_not_called()
+            for state in states.values():
+                state["Running"] = False
+            states["shadow"]["Restarting"] = True
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED"):
+                manager.commit_incomplete_handoff(old, entry)
+            commit.assert_not_called()
+            states["shadow"]["Restarting"] = False
+            old["deferred_incomplete_pending"] = entry
+            manager.confirm_incomplete_preflight(old, entry)
+            completed = manager.commit_incomplete_handoff(old, entry)
+            commit.assert_called_once_with(self.base / host.DB_RELATIVE, plan=plan)
+            self.assertEqual(completed["receipt"], verified)
+            self.assertEqual(manager.receipt["deferred_deploy_continuity"]["recovery_state"],
+                             "INCOMPLETE_CUSTODY_VERIFIED")
+            old["deferred_incomplete_custody"] = [completed]
+            old["deferred_recovery_custody"] = [image]
+            manager.verify_incomplete_history(old)
+
+    def test_deferred_incomplete_recoverable_or_foreign_epoch_still_blocks(self):
+        # Resolve the very module that the host imports lazily. Package
+        # attributes can outlive a sys.modules patch from another test.
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        custody = importlib.import_module("scripts.rc6_deferred_incomplete_custody")
+        manager = host.Host.__new__(host.Host)
+        manager.root = self.base
+        manager.receipt = {"source_sha": "e"*40, "source_tree": "f"*40}
+        old = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE, "attempt": "old",
+               "state": "VALIDADO_RUNTIME", "shadow_isolated": True,
+               "roles": {"shadow": "1"*64, "observer": "2"*64, "dashboard": "3"*64}}
+        manager.check_role = lambda _, role: {"Config": {"Env": ["POROTA_SHADOW_DEFERRED_LEARNING=true"]},
+                                              "State": {"Running": True, "Restarting": False}}
+        proof = {"state": "UNBRIDGED_EVIDENCE", "enabled": True, "phase": "CLOSED",
+                 "unbridged": [{"source_sha": SHA, "source_tree": TREE}]}
+        with patch.object(continuity, "observe", return_value=proof), \
+             patch.object(custody, "plan_incomplete_custody", side_effect=ValueError("recoverable")) as plan, \
+             patch.object(host.Host, "deferred_image_custody") as image:
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
+                manager.deferred_preflight(old)
+            plan.assert_called_once()
+            image.assert_not_called()
+            proof["unbridged"][0]["source_sha"] = "9"*40
+            plan.reset_mock()
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
+                manager.deferred_preflight(old)
+            plan.assert_not_called()
 
     def test_fi_admin_requires_all_explicit_digest_inputs(self):
         self.assertIsNone(host.fi_admin_request('', '', ''))
@@ -182,8 +268,7 @@ class RootlessContracts(unittest.TestCase):
             self.assertIsNotNone(db.execute('SELECT 1 FROM mock_admin_receipt WHERE paper_id=?', (target,)).fetchone())
             return proof
 
-        module = types.SimpleNamespace(plan_open_fi_admin_cancel=plan,
-            cancel_open_fi_position=cancel, validate_cancellation=validate)
+        module = importlib.import_module('rc6_fixed_income_admin_cancel')
         journal = [{'event': 'fund-prefix'}]
         prefix = host._fund_digest(journal)
 
@@ -191,7 +276,9 @@ class RootlessContracts(unittest.TestCase):
             predecessor.prefixes = (('fund', len(journal), prefix),)
             return 1
 
-        with patch.dict(sys.modules, {'rc6_fixed_income_admin_cancel': module}), \
+        with patch.object(module, 'plan_open_fi_admin_cancel', plan), \
+                patch.object(module, 'cancel_open_fi_position', cancel), \
+                patch.object(module, 'validate_cancellation', validate), \
                 patch.object(host, 'fi_admin_window'), patch.object(predecessor, 'verify_owner'), \
                 patch.object(host, 'pending_native_fund_handoff', side_effect=fund_handoff), \
                 patch.object(host, '_fund_chain', return_value=(None, None, journal)), \
@@ -1181,7 +1268,7 @@ class AttemptsDirectoryTests(unittest.TestCase):
 class DeploymentFailureTests(unittest.TestCase):
     """Explicit fake Docker commands exercise host journaling, not real runtime."""
     def setUp(self):
-        from scripts.porota_release import _json
+        release_module = importlib.import_module('scripts.porota_release')
 
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -1207,8 +1294,11 @@ class DeploymentFailureTests(unittest.TestCase):
             "members": {"porota-predeploy-image.tar.gz": {"bytes": 1, "sha256": "e" * 64},
                         "porota-deploy-bundle-v2.tgz": {"bytes": 1},
                         "porota-deploy-bundle-v2-manifest.json": {"sha256": hashlib.sha256(manifest).hexdigest()}}}
-        self.verifier = patch.dict(sys.modules, {"scripts.porota_release": types.SimpleNamespace(
-            verify_release=lambda *args, **kwargs: copy.deepcopy(self.release), _json=_json)})
+        # Patch only the one dependency; patch.dict(sys.modules) restores
+        # the entire registry, evicting unrelated lazy imports and leaving
+        # stale package attributes that invalidate later host-contract mocks.
+        self.verifier = patch.object(release_module, "verify_release",
+            side_effect=lambda *args, **kwargs: copy.deepcopy(self.release))
         self.verifier.start()
         self.addCleanup(self.verifier.stop)
         self.disk = patch.object(host.shutil, "disk_usage", return_value=types.SimpleNamespace(free=20 * 1024**3))
@@ -1295,6 +1385,19 @@ class DeploymentFailureTests(unittest.TestCase):
             host.write_json(self.identity.state / "current.json", old)
         return manager
 
+    def test_deploy_fixture_does_not_evict_unrelated_lazy_imports(self):
+        # Regression for full-image CI #1654: a whole-sys.modules snapshot
+        # in the release mock deleted modules loaded while a fixture ran.
+        name = "_rc6_fixture_late_import_sentinel"
+        self.assertNotIn(name, sys.modules)
+        late = types.ModuleType(name)
+        sys.modules[name] = late
+        try:
+            self.verifier.stop()
+            self.assertIs(sys.modules.get(name), late)
+        finally:
+            sys.modules.pop(name, None)
+
     def test_validated_host_projects_distinct_deployment_sha_from_download_receipt(self):
         self.release.update(build_run_id=91, build_run_attempt=1)
         download = {"schema": "porota.release.download.v1", "source_sha": SHA, "source_tree": TREE,
@@ -1328,6 +1431,36 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertFalse(continuity["paper_book_flat"])
         self.assertTrue(continuity["writer_reserved_through_retire"])
         self.assertIsNotNone(datetime.fromisoformat(continuity["checked_at"]).utcoffset())
+
+    def test_incomplete_custody_failure_preserves_plan_and_never_starts_candidate(self):
+        manager = self.manager(previous=True)
+        pending = {"state": "INCOMPLETE_CUSTODY_PREPARED", "plan": {"plan_sha256": "b"*64}}
+        inside = False
+        @contextmanager
+        def handoff(*args, **kwargs):
+            nonlocal inside
+            inside = True
+            try:
+                yield 0
+            finally:
+                inside = False
+        def commit(old, entry):
+            self.assertFalse(inside, "custody hashing must follow EXIT reservation")
+            self.assertEqual(entry, pending)
+            self.assertEqual(json.loads((self.identity.state / "current.json").read_text())["deferred_incomplete_pending"], pending)
+            self.assertTrue(all(not manager.docker.containers[cid]["State"]["Running"] for cid in old["roles"].values()))
+            raise host.Hold("DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED")
+        with patch.object(manager, "deferred_preflight", return_value=pending), \
+             patch.object(manager, "confirm_incomplete_preflight"), \
+             patch.object(manager, "commit_incomplete_handoff", side_effect=commit), \
+             patch.object(host, "paper_exit_handoff", side_effect=handoff):
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED"):
+                manager.deploy(self.root, SHA, TREE, "next")
+        failed = json.loads((self.identity.state / "current.json").read_text())
+        self.assertEqual(failed["deferred_incomplete_pending"], pending)
+        self.assertEqual(failed["state"], "NO_VERIFICADO")
+        self.assertTrue(failed["fix_forward_ready"])
+        self.assertFalse(any(args[:2] == ("container", "start") for args in manager.docker.calls))
 
     def test_partial_creation_is_cleaned_without_touching_legacy_runtime(self):
         manager = self.manager(failure="partial_create")

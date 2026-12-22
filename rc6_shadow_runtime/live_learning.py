@@ -133,30 +133,58 @@ def _activation_warning(reason, source_sha):
     LOG.warning("SHADOW_DEFERRED_LEARNING_DISABLED:%s",reason)
 
 
-def _verified_schedule(selection):
-    """Consume only a COMMITTED schedule proof issued by the verified reader."""
+def _bound_schedule(selection, state):
+    """Verify exact receipt binding; STARTED/FAILED never authorize capture."""
     if not isinstance(selection,dict) or selection.get("state")!="PAPER_OPERATIONAL_SELECTION":
         return None
     report=selection.get("report") or {}
     attempt=selection.get("schedule") or {}
+    if not isinstance(report,dict) or not isinstance(attempt,dict):
+        return None
     planned=report.get("planned_attempt") or {}
+    pointer=selection.get("pointer") or {}
+    if not isinstance(planned,dict) or not isinstance(pointer,dict):
+        return None
     sequence=planned.get("sequence")
     start_digest=planned.get("attempt_start_sha")
     if (type(sequence) is not int or sequence<1 or not isinstance(start_digest,str)
-            or not re.fullmatch("[a-f0-9]{64}",start_digest) or attempt.get("state")!="COMMITTED"
+            or not re.fullmatch("[a-f0-9]{64}",start_digest) or attempt.get("state")!=state
             or attempt.get("schema")!="rc6.paper-selector-planned-attempt.v1"
-            or any(not isinstance(attempt.get(k),str) or not re.fullmatch("[a-f0-9]{64}",attempt[k]) for k in ("terminal_sha","prev_terminal_sha"))
-            or attempt.get("selector_as_of")!=report.get("as_of")
+            or not isinstance(attempt.get("prev_terminal_sha"),str)
+            or not re.fullmatch("[a-f0-9]{64}",attempt["prev_terminal_sha"])
+            or attempt.get("planned_as_of")!=report.get("as_of")
             or attempt.get("sequence")!=sequence or attempt.get("attempt_start_sha")!=start_digest
             or any(attempt.get(k)!=planned.get(k) for k in ("epoch","prev_terminal_sha","planned_as_of"))
             or not isinstance(attempt.get("epoch"),str) or not re.fullmatch("[a-f0-9]{64}",attempt["epoch"])
-            or attempt.get("session")!=report.get("session") or attempt.get("selector_digest")!=digest(report)
+            or attempt.get("session")!=report.get("session")
             or attempt.get("source_identity")!=report.get("source_identity")
             or attempt.get("source_sha")!=os.getenv("POROTA_BUILD_SHA")
-            or attempt.get("source_tree")!=os.getenv("POROTA_CANDIDATE_TREE_SHA")
-            or (selection.get("pointer") or {}).get("generation_id")!=attempt["selector_digest"]):
+            or attempt.get("source_tree")!=os.getenv("POROTA_CANDIDATE_TREE_SHA")):
+        return None
+    report_sha=digest(report)
+    if pointer.get("generation_id")!=report_sha:
+        return None
+    if state=="COMMITTED":
+        if (not isinstance(attempt.get("terminal_sha"),str) or not re.fullmatch("[a-f0-9]{64}",attempt["terminal_sha"])
+                or attempt.get("selector_as_of")!=report.get("as_of") or attempt.get("selector_digest")!=report_sha):
+            return None
+    elif state=="FAILED":
+        if (not isinstance(attempt.get("terminal_sha"),str) or not re.fullmatch("[a-f0-9]{64}",attempt["terminal_sha"])
+                or attempt.get("reason") not in {"PAPER_PLANNED_ATTEMPT_FAILED","PAPER_PLANNED_PREVIOUS_UNRESOLVED","PAPER_PLANNED_UNAVAILABLE"}
+                or attempt.get("selector_as_of") is not None or attempt.get("selector_digest") is not None):
+            return None
+    elif state=="STARTED":
+        if (attempt.get("terminal_sha") is not None or attempt.get("reason")!="PAPER_PLANNED_NOT_TERMINAL"
+                or attempt.get("selector_as_of") is not None or attempt.get("selector_digest") is not None):
+            return None
+    else:
         return None
     return attempt
+
+
+def _verified_schedule(selection):
+    """Consume only a COMMITTED schedule proof issued by the verified reader."""
+    return _bound_schedule(selection,"COMMITTED")
 
 
 def deferred_activation_status(selection=None, *, requested=None):
@@ -344,6 +372,7 @@ def advance_from_paper(worker, selection, *, clock, stop):
     age = (stamp(clock())-stamp(selector["as_of"])).total_seconds()
     if not 0 <= age < POLL_SECONDS:
         return block_unverified_active_epoch(worker,clock=clock)
+    failed_schedule=_bound_schedule(selection,"FAILED")
     verdict=deferred_activation_status(selection)
     if verdict["status"]=="DISABLED" and _deferred_root_exists(worker):
         # A requested mode change is not permission to abandon an existing
@@ -354,7 +383,7 @@ def advance_from_paper(worker, selection, *, clock, stop):
                 return advance_or_capture(worker,selection,schedule=_verified_schedule(selection),
                     clock=clock,started=time.monotonic()-age,stop=stop)
         else:
-            blocked=block_unverified_active_epoch(worker,clock=clock)
+            blocked=block_unverified_active_epoch(worker,clock=clock,failed_schedule=failed_schedule)
             if blocked is not None:
                 return blocked
     if verdict["status"]=="PREPARING":
@@ -362,7 +391,7 @@ def advance_from_paper(worker, selection, *, clock, stop):
                                   clock=clock,started=time.monotonic()-age,stop=stop)
     if verdict["status"]=="BLOCKED":
         _activation_warning(verdict["reason"],os.getenv("POROTA_BUILD_SHA"))
-        blocked=block_unverified_active_epoch(worker,clock=clock)
+        blocked=block_unverified_active_epoch(worker,clock=clock,failed_schedule=failed_schedule)
         if blocked is not None:
             return blocked
     # Never suppress incumbent learning on an unproven deferral request.
@@ -791,8 +820,13 @@ def active_deferred_epoch(worker):
     return active[0] if active else None
 
 
-def block_unverified_active_epoch(worker,*,clock):
-    """Invalid producer cut cannot revert an active cursor to incumbent."""
+def block_unverified_active_epoch(worker,*,clock,failed_schedule=None):
+    """Unknown is pending, not a proven miss; never revert an active cursor.
+
+    A terminal FAILED proof or later COMMITTED sequence/close seal will
+    establish a true gap. A transient reader lock, STARTED receipt or stale
+    duplicate alone cannot prove that the next sequence was missed.
+    """
     from .deferred_learning import Journal
     if not _deferred_root_exists(worker):
         return None
@@ -812,9 +846,15 @@ def block_unverified_active_epoch(worker,*,clock):
         journal=Journal(path,binding=binding,protected=protected,resume=True)
         try:
             status=journal.status()
-            if status["unresolved_sequence"] is None:
-                journal.mark_missed(status["last_planned_sequence"]+1,clock(),"DEFERRED_PRODUCER_ATTEMPT_UNVERIFIED")
-            return journal.status()
+            if status["unresolved_sequence"] is not None:
+                return status
+            if (failed_schedule is not None
+                    and failed_schedule.get("epoch")==state["producer_epoch"]
+                    and all(failed_schedule.get(key)==state[key] for key in ("session","source_sha","source_tree","source_identity"))
+                    and failed_schedule["sequence"]>status["last_planned_sequence"]):
+                journal.mark_missed(failed_schedule["sequence"],clock(),"DEFERRED_PRODUCER_ATTEMPT_UNVERIFIED")
+                return journal.status()
+            return {**status,"active":True,"status":"DEFERRED_STATUS_UNAVAILABLE"}
         finally:
             journal.close()
     except (ValueError,OSError,sqlite3.Error,AttributeError,KeyError,TypeError):

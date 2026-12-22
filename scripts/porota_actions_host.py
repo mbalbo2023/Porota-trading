@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -137,6 +138,98 @@ def validate_stage(path):
 _FI_ADMIN_HISTORICAL = object()
 
 
+def _custody_digest(value):
+    # Independently reproduce the manifest's canonical JSON wire digest.
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False, default=str).encode()).hexdigest()
+
+
+def validate_deferred_incomplete_receipt(receipt, release):
+    """An incomplete epoch can permit promotion, never claim learning success."""
+    reason = 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'
+    history = receipt.get('deferred_incomplete_custody', [])
+    continuity = receipt.get('deferred_deploy_continuity', {})
+    images = receipt.get('deferred_recovery_custody', [])
+    require(type(history) is list and len(history) <= 64 and type(continuity) is dict
+            and type(images) is list and len(images) <= 64
+            and 'deferred_incomplete_pending' not in receipt
+            and 'fi_admin_pending_custody' not in receipt, reason)
+
+    def hex_field(value, key, pattern=r'[0-9a-f]{64}'):
+        return type(value.get(key)) is str and re.fullmatch(pattern, value[key]) is not None
+
+    seen, current = set(), []
+    for entry in history:
+        require(type(entry) is dict and entry.get('state') == 'INCOMPLETE_CUSTODY_VERIFIED'
+                and all(hex_field(entry, k, r'[0-9a-f]{40}') for k in
+                        ('candidate_sha', 'candidate_tree', 'predecessor_sha', 'predecessor_tree'))
+                and hex_field(entry, 'predecessor_attempt', r'[1-9][0-9]*-[1-9][0-9]*')
+                and hex_field(entry, 'predecessor_image_id', r'sha256:[0-9a-f]{64}')
+                and entry['candidate_sha'] != entry['predecessor_sha']
+                and entry['candidate_tree'] != entry['predecessor_tree'], reason)
+        plan, proof = entry.get('plan'), entry.get('receipt')
+        require(type(plan) is dict and type(proof) is dict
+                and plan.get('schema') == 'rc6.shadow-deferred-incomplete-custody.v1'
+                and plan.get('state') == 'INCOMPLETE_CUSTODY_READY'
+                and plan.get('source_sha') == entry['predecessor_sha']
+                and plan.get('source_tree') == entry['predecessor_tree']
+                and hex_field(plan, 'session', r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
+                and all(hex_field(plan, k) for k in ('producer_epoch', 'source_identity', 'seal_sha',
+                    'final_terminal_sha', 'journal_head', 'raw_sha256', 'selector_sha256', 'plan_sha256'))
+                and plan['producer_epoch'] not in seen, reason)
+        require(all(type(plan.get(k)) is int and plan[k] >= 0 for k in ('final_sequence',
+                    'committed_attempts', 'failed_attempts', 'planned_base', 'captured',
+                    'processed', 'backlog', 'unresolved_sequence', 'raw_bytes', 'selector_bytes',
+                    'real_orders_sent', 'provider_requests'))
+                and plan['committed_attempts'] + plan['failed_attempts'] == plan['final_sequence']
+                and plan['failed_attempts'] > 0 and plan['processed'] <= plan['captured']
+                and plan['backlog'] == plan['captured'] - plan['processed']
+                and plan['planned_base'] + plan['captured'] + 1 == plan['unresolved_sequence']
+                and plan['unresolved_sequence'] <= plan['final_sequence']
+                and plan['raw_bytes'] > 0 and plan['selector_bytes'] > 0
+                and type(plan.get('unresolved_reason')) is str and plan['unresolved_reason'].startswith('DEFERRED_')
+                and plan['real_orders_sent'] == plan['provider_requests'] == 0
+                and plan.get('seal_complete') is False and plan.get('continuity_verified') is True
+                and plan.get('bridge_present') is False and plan.get('learning_complete') is False
+                and plan.get('decision_effect') == 'NONE' and plan.get('source_database_effect') == 'READ_ONLY'
+                and plan.get('external_custody') == 'NOT_CLAIMED' and plan.get('disposal') == 'NOT_AUTHORIZED', reason)
+        require(plan['plan_sha256'] == _custody_digest({k: v for k, v in plan.items() if k != 'plan_sha256'}), reason)
+        expected = {**plan, 'state': 'INCOMPLETE_CUSTODY_VERIFIED', 'custody': 'LOCAL_TERMINAL_INCOMPLETE'}
+        require(proof == {**expected, 'receipt_sha256': _custody_digest(expected)}, reason)
+        matching = [image for image in images if type(image) is dict
+                    and image.get('source_sha') == entry['predecessor_sha']
+                    and image.get('source_tree') == entry['predecessor_tree']
+                    and image.get('image_id') == entry['predecessor_image_id']
+                    and image.get('scope') == 'EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY'
+                    and hex_field(image, 'release_manifest_sha256')]
+        require(len(matching) == 1, reason)
+        seen.add(plan['producer_epoch'])
+        if entry['candidate_sha'] == release['source_sha'] and entry['candidate_tree'] == release['source_tree']:
+            current.append(entry)
+
+    recovery = continuity.get('recovery_state')
+    if recovery == 'INCOMPLETE_CUSTODY_VERIFIED':
+        require(len(current) == 1 and continuity.get('predecessor_image_custody_verified') is True
+                and continuity.get('predecessor_image_retained') is True, reason)
+        plan = current[0]['plan']
+        require(continuity.get('phase') == 'CLOSED'
+                and continuity.get('incomplete_plan_sha256') == plan['plan_sha256'], reason)
+        if continuity.get('state') == 'UNBRIDGED_EVIDENCE':
+            coordinates = {k: plan[k] for k in ('source_sha', 'source_tree', 'session', 'producer_epoch')}
+            require(continuity.get('unbridged') == [coordinates], reason)
+        else:
+            # Exact stopped recovery after the atomic move may observe no
+            # active epoch. Its durable plan and verified receipt remain required.
+            require(continuity.get('state') == 'NO_ACTIVE_EPOCH'
+                    and continuity.get('unbridged') == [], reason)
+    else:
+        require(not current and recovery != 'INCOMPLETE_CUSTODY_PREPARED', reason)
+        if continuity.get('state') == 'UNBRIDGED_EVIDENCE':
+            require(recovery == 'OFFLINE_RECOVERY_REQUIRED'
+                    and continuity.get('predecessor_image_custody_verified') is True
+                    and continuity.get('predecessor_image_retained') is True, reason)
+
+
 def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL):
     from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence, fi_admin_request, Hold
 
@@ -166,6 +259,7 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_
     if receipt.get('shadow_isolated'):
         validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
+    validate_deferred_incomplete_receipt(receipt, release)
     proof = receipt.get('fi_admin_cancellation')
     if fi_admin is _FI_ADMIN_HISTORICAL:
         # Read-only postdeploy consumers inspect the already validated receipt.

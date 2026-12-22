@@ -1106,6 +1106,40 @@ class FiAdminCancellation:
         self.receipt["verified_after_start"] = True
 
 
+def verify_committed_fi_admin(path, receipt):
+    """Reconcile a historical admin receipt without reapplying cancellation."""
+    from rc6_fixed_income_admin_cancel import validate_cancellation
+
+    require(isinstance(receipt, dict) and receipt.get("state") == "CANCELLED_ADMIN" and
+            receipt.get("writer_reserved_through_retire") is True and
+            receipt.get("market_sale_created") is False and
+            type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0 and
+            CID.fullmatch(str(receipt.get("receipt_sha256", ""))), "FI_ADMIN_RECEIPT_UNVERIFIED")
+    try:
+        with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+            db.row_factory = sqlite3.Row
+            deadline = time.monotonic() + 3
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            rows = db.execute("SELECT paper_id FROM paper_fi_admin_cancellations WHERE receipt_sha256=? LIMIT 2",
+                              (receipt["receipt_sha256"],)).fetchall()
+            require(len(rows) == 1 and hashlib.sha256(rows[0][0].encode()).hexdigest() == receipt.get("target_sha256"),
+                    "FI_ADMIN_RECEIPT_UNVERIFIED")
+            verified = validate_cancellation(db, rows[0][0])
+            authority = verified.get("authority", {})
+            require(verified.get("receipt_sha256") == receipt["receipt_sha256"] and
+                    verified.get("plan_sha256") == receipt.get("plan_sha256") and
+                    authority.get("approval_comment_id") == receipt.get("approval_comment_id") and
+                    authority.get("predecessor_attempt") == receipt.get("predecessor_attempt") and
+                    authority.get("predecessor_sha") == receipt.get("predecessor_source_sha") and
+                    authority.get("predecessor_tree") == receipt.get("predecessor_source_tree"),
+                    "FI_ADMIN_RECEIPT_UNVERIFIED")
+    except (ValueError, OSError, sqlite3.Error, TypeError, KeyError, ArithmeticError) as exc:
+        raise Hold("FI_ADMIN_RECEIPT_UNVERIFIED") from exc
+    return dict(receipt)
+
+
 def guard_fi_admin_recovery(failed, admin):
     """Do not turn our own incomplete administrative stop into a recovery bypass."""
     if admin is not None and admin.receipt.get("state") != "CANCELLED_ADMIN":
@@ -1859,53 +1893,218 @@ class Host:
         return paper_exit_handoff(self.root / DB_RELATIVE, before, allow_native_fund_handoff=same_iol,
                                   predecessor=predecessor, **options)
 
+    def deferred_image_custody(self, current):
+        # Preserve the exact private predecessor image/manifest. This never
+        # authorizes execution of that image against live trading mounts.
+        manifest_path = self.identity.state / "releases" / current["source_sha"] / "release.json"
+        raw = read_regular(manifest_path, 2*1024**2)
+        manifest_stat = manifest_path.stat()
+        release = decode(raw)
+        require(manifest_stat.st_uid == self.identity.uid and not manifest_stat.st_mode & 0o077 and
+                hashlib.sha256(raw).hexdigest() == current.get("release_manifest_sha256") and
+                release.get("schema") == "porota.release.v1" and
+                release.get("operating_mode") == "PRODUCTION_PAPER" and
+                release.get("execution_mode") == "SIMULATION" and
+                release.get("real_order_capability") == "BLOCKED" and
+                type(release.get("real_orders_sent_required")) is int and
+                release["real_orders_sent_required"] == 0 and
+                all(release.get(k) == current[k] for k in ("source_sha", "source_tree", "image_id")),
+                "DEFERRED_RECOVERY_MANIFEST_UNVERIFIED")
+        images = self.docker.json("image", "inspect", current["image_id"])
+        require(len(images) == 1 and images[0].get("Id") == current["image_id"],
+                "DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
+        image_env = parse_env("\n".join(images[0].get("Config", {}).get("Env", [])))
+        require(image_env.get("POROTA_BUILD_SHA") == current["source_sha"] and
+                image_env.get("POROTA_CANDIDATE_TREE_SHA") == current["source_tree"],
+                "DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
+        return {**{k: current[k] for k in ("source_sha", "source_tree", "image_id", "release_manifest_sha256")},
+                "scope": "EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"}
+
+    def retain_deferred_image(self, current):
+        custody = Host.deferred_image_custody(self, current)
+        carried = list(current.get("deferred_recovery_custody", []))
+        if custody not in carried:
+            carried.append(custody)
+        require(len(carried) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        self.receipt["deferred_recovery_custody"] = carried
+        self.receipt["deferred_deploy_continuity"]["predecessor_image_custody_verified"] = True
+        return custody
+
+    def incomplete_entry(self, current, plan):
+        require(isinstance(plan, dict) and plan.get("state") == "INCOMPLETE_CUSTODY_READY" and
+                all(plan.get(k) == current[k] for k in ("source_sha", "source_tree")) and
+                CID.fullmatch(str(plan.get("plan_sha256", ""))) and
+                CID.fullmatch(str(plan.get("producer_epoch", ""))),
+                "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
+        return {"state": "INCOMPLETE_CUSTODY_PREPARED", "candidate_sha": self.receipt["source_sha"],
+                "candidate_tree": self.receipt["source_tree"], "predecessor_attempt": current["attempt"],
+                "predecessor_sha": current["source_sha"], "predecessor_tree": current["source_tree"],
+                "predecessor_image_id": current["image_id"], "plan": plan}
+
     def deferred_preflight(self, current):
         """No normal replacement strands causal SHADOW evidence.
 
-        A previously stopped fix-forward owner may preserve its exact product
-        for isolated offline recovery; this never authorizes runtime rollback.
+        Only a verified terminally incomplete epoch of the exact predecessor
+        can enter the explicit incomplete-custody lane. Recoverable backlog,
+        unknown seals and mixed/foreign owners retain the original hold.
         """
         from scripts.rc6_deferred_deploy_continuity import observe
+        from scripts.rc6_deferred_incomplete_custody import plan_incomplete_custody, verify_incomplete_custody
         role = "shadow" if "shadow" in current["roles"] else "observer"
         item = self.check_role(current, role)
         env = parse_env("\n".join(item.get("Config", {}).get("Env", [])))
-        enabled = {"true":True,"false":False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING","false").lower())
-        proof = observe(self.root / DB_RELATIVE, enabled=enabled, source_sha=current["source_sha"],
-                        source_tree=current["source_tree"])
+        enabled = {"true": True, "false": False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING", "false").lower())
+        database = self.root / DB_RELATIVE
+        proof = observe(database, enabled=enabled, source_sha=current["source_sha"], source_tree=current["source_tree"])
         self.receipt["deferred_deploy_continuity"] = proof
-        if proof["state"] in {"LEGACY_LANE_ABSENT","NO_ACTIVE_EPOCH"}:
-            return
+        pending = current.get("deferred_incomplete_pending")
+        plan = None
+        if pending is not None:
+            # A durable exact plan survives interruption between retirement,
+            # custody rename and current.json publication. Never replan a
+            # moved epoch or substitute a different candidate on blind retry.
+            require(isinstance(pending, dict) and pending == self.incomplete_entry(current, pending.get("plan")),
+                    "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
+            states = [self.check_role(current, r)["State"] for r in runtime_roles(current)]
+            require(all(type(x.get("Running")) is bool and x.get("Restarting") is False for x in states),
+                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
+            require(all(x["Running"] for x in states) or all(not x["Running"] for x in states),
+                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
+            require(enabled is True and proof.get("phase") == "CLOSED", "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
+            try:
+                if proof["state"] == "UNBRIDGED_EVIDENCE":
+                    observed = plan_incomplete_custody(database, enabled=True, source_sha=current["source_sha"],
+                                                       source_tree=current["source_tree"])
+                    require(observed == pending["plan"], "DEFERRED_INCOMPLETE_PLAN_CHANGED")
+                else:
+                    require(all(not x["Running"] for x in states) and proof["state"] == "NO_ACTIVE_EPOCH",
+                            "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
+                    # An earlier attempt may have moved the directory but
+                    # failed before writing current.json. Read-only verify it
+                    # now, before paying for another candidate load.
+                    verify_incomplete_custody(database, plan=pending["plan"])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise Hold("DEFERRED_INCOMPLETE_PLAN_UNVERIFIED") from exc
+            plan = pending["plan"]
+        elif proof["state"] in {"LEGACY_LANE_ABSENT", "NO_ACTIVE_EPOCH"}:
+            return None
+        elif (proof["state"] == "UNBRIDGED_EVIDENCE" and enabled is True and proof.get("phase") == "CLOSED" and
+              current.get("state") == "VALIDADO_RUNTIME" and current.get("shadow_isolated") is True and
+              len(proof.get("unbridged", [])) == 1 and
+              all(proof["unbridged"][0].get(k) == current[k] for k in ("source_sha", "source_tree"))):
+            # Planner verifies a real noncommitted producer attempt, an
+            # immutable incomplete seal, and a durable native capture gap.
+            # No fallback on a recoverable or otherwise unverified prefix.
+            try:
+                plan = plan_incomplete_custody(database, enabled=True, source_sha=current["source_sha"],
+                                               source_tree=current["source_tree"])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise Hold("DEFERRED_LEARNING_CONTINUITY_BLOCKED") from exc
+            require(all(plan.get(k) == proof["unbridged"][0].get(k) for k in ("session", "producer_epoch")),
+                    "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
+            require(all((state := self.check_role(current, r)["State"]).get("Running") is True and
+                        state.get("Restarting") is False for r in runtime_roles(current)),
+                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
+        if plan is not None:
+            entry = self.incomplete_entry(current, plan)
+            Host.retain_deferred_image(self, current)
+            proof["recovery_state"] = "INCOMPLETE_CUSTODY_PREPARED"
+            proof["incomplete_plan_sha256"] = plan["plan_sha256"]
+            return entry
         require(current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True and
-                all(self.check_role(current,r)["State"].get("Running") is False and
-                    self.check_role(current,r)["State"].get("Restarting") is not True for r in current["roles"]),
+                all(self.check_role(current, r)["State"].get("Running") is False and
+                    self.check_role(current, r)["State"].get("Restarting") is not True for r in current["roles"]),
                 "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
-        # Existing stopped fix-forward lane only. Preserve the exact old
-        # image and private manifest, never execute it with trading mounts.
-        manifest_path=self.identity.state / "releases" / current["source_sha"] / "release.json"
-        raw = read_regular(manifest_path, 2*1024**2)
-        manifest_stat=manifest_path.stat()
-        release = decode(raw)
-        require(manifest_stat.st_uid==self.identity.uid and not manifest_stat.st_mode&0o077 and
-                hashlib.sha256(raw).hexdigest()==current.get("release_manifest_sha256") and
-                release.get("schema")=="porota.release.v1" and
-                release.get("operating_mode")=="PRODUCTION_PAPER" and release.get("execution_mode")=="SIMULATION" and
-                release.get("real_order_capability")=="BLOCKED" and type(release.get("real_orders_sent_required")) is int and
-                release["real_orders_sent_required"]==0 and
-                all(release.get(k)==current[k] for k in ("source_sha","source_tree","image_id")),
-                "DEFERRED_RECOVERY_MANIFEST_UNVERIFIED")
-        images=self.docker.json("image","inspect",current["image_id"])
-        require(len(images)==1 and images[0].get("Id")==current["image_id"],"DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
-        image_env=parse_env("\n".join(images[0].get("Config",{}).get("Env",[])))
-        require(image_env.get("POROTA_BUILD_SHA")==current["source_sha"] and
-                image_env.get("POROTA_CANDIDATE_TREE_SHA")==current["source_tree"],"DEFERRED_RECOVERY_IMAGE_UNVERIFIED")
-        carried=list(current.get("deferred_recovery_custody",[]))
-        custody={k:current[k] for k in ("source_sha","source_tree","image_id","release_manifest_sha256")}
-        custody["scope"]="EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"
-        if custody not in carried:carried.append(custody)
-        require(len(carried)<=64,"DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        self.receipt["deferred_recovery_custody"]=carried
-        proof["recovery_state"]="OFFLINE_RECOVERY_REQUIRED"
-        proof["predecessor_image_custody_verified"]=True
+        # Original stopped fix-forward lane, unchanged. It does not create a
+        # synthetic bridge and it cannot admit an active owner.
+        Host.retain_deferred_image(self, current)
+        proof["recovery_state"] = "OFFLINE_RECOVERY_REQUIRED"
+        return None
+
+    def confirm_incomplete_preflight(self, current, entry):
+        from scripts.rc6_deferred_incomplete_custody import plan_incomplete_custody
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        require(entry == self.incomplete_entry(current, entry.get("plan")) and
+                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
+        # Recheck immediately before the EXIT reservation; no file scan or
+        # hashing while the trading DB writer reservation is held.
+        states = [self.check_role(current, r)["State"] for r in runtime_roles(current)]
+        if all(x.get("Running") is False and x.get("Restarting") is False for x in states):
+            require(current.get("deferred_incomplete_pending") == entry, "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
+        else:
+            require(all(x.get("Running") is True and x.get("Restarting") is False for x in states),
+                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
+            try:
+                observed = plan_incomplete_custody(self.root / DB_RELATIVE, enabled=True,
+                    source_sha=current["source_sha"], source_tree=current["source_tree"])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise Hold("DEFERRED_INCOMPLETE_PLAN_UNVERIFIED") from exc
+            require(observed == entry["plan"], "DEFERRED_INCOMPLETE_PLAN_CHANGED")
+
+    def commit_incomplete_handoff(self, current, entry):
+        from scripts.rc6_deferred_incomplete_custody import commit_incomplete_custody
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        require(entry == self.incomplete_entry(current, entry.get("plan")) and
+                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED" and
+                all((state := self.check_role(current,r)["State"]).get("Running") is False and
+                    state.get("Restarting") is False for r in runtime_roles(current)),
+                "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
+        # Canonical retirement has already completed. Never hash the large
+        # journal while holding the separate PAPER EXIT/FCI/FI writer lock.
+        try:
+            verified = commit_incomplete_custody(self.root / DB_RELATIVE, plan=entry["plan"])
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise Hold("DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED") from exc
+        require(isinstance(verified, dict) and verified.get("state") == "INCOMPLETE_CUSTODY_VERIFIED" and
+                CID.fullmatch(str(verified.get("receipt_sha256", ""))) and
+                all(verified.get(k) == entry["plan"].get(k) for k in
+                    ("source_sha", "source_tree", "producer_epoch", "session", "plan_sha256")),
+                "DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED")
+        require(self.deferred_image_custody(current) in self.receipt.get("deferred_recovery_custody", []),
+                "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        completed = {**entry, "state": "INCOMPLETE_CUSTODY_VERIFIED", "receipt": verified}
+        history = list(current.get("deferred_incomplete_custody", []))
+        if completed not in history:
+            history.append(completed)
+        require(len(history) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        self.receipt["deferred_incomplete_custody"] = history
+        proof = self.receipt["deferred_deploy_continuity"]
+        proof["recovery_state"] = "INCOMPLETE_CUSTODY_VERIFIED"
+        return completed
+
+    def verify_incomplete_history(self, current):
+        from scripts.rc6_deferred_incomplete_custody import verify_incomplete_custody
+        history = current.get("deferred_incomplete_custody", [])
+        require(isinstance(history, list) and len(history) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        seen = set()
+        for entry in history:
+            require(isinstance(entry, dict) and entry.get("state") == "INCOMPLETE_CUSTODY_VERIFIED" and
+                    all(SHA.fullmatch(str(entry.get(k, ""))) for k in
+                        ("candidate_sha", "candidate_tree", "predecessor_sha", "predecessor_tree")) and
+                    ATTEMPT.fullmatch(str(entry.get("predecessor_attempt", ""))) and
+                    IMAGE_ID.fullmatch(str(entry.get("predecessor_image_id", ""))),
+                    "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+            plan, receipt = entry.get("plan"), entry.get("receipt")
+            require(isinstance(plan, dict) and isinstance(receipt, dict) and
+                    plan.get("source_sha") == entry["predecessor_sha"] and
+                    plan.get("source_tree") == entry["predecessor_tree"] and
+                    CID.fullmatch(str(plan.get("producer_epoch", ""))) and
+                    plan["producer_epoch"] not in seen, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+            seen.add(plan["producer_epoch"])
+            images = [c for c in current.get("deferred_recovery_custody", []) if
+                      c.get("source_sha") == entry["predecessor_sha"] and
+                      c.get("source_tree") == entry["predecessor_tree"] and
+                      c.get("image_id") == entry["predecessor_image_id"]]
+            require(len(images) == 1 and self.deferred_image_custody(images[0]) == images[0],
+                    "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+            try:
+                observed = verify_incomplete_custody(self.root / DB_RELATIVE, plan=plan, receipt=receipt)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                raise Hold("DEFERRED_RECOVERY_CUSTODY_UNVERIFIED") from exc
+            require(observed == receipt, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
+        if history:
+            self.receipt["deferred_incomplete_custody"] = list(history)
 
     def resume_cleanup(self, current, current_path):
         pending = current.get("cleanup_pending")
@@ -2221,7 +2420,10 @@ class Host:
             current = decode(read_regular(current_path)) if current_path.exists() else None
             require(current is not None or transition is not None, "INITIAL_MIGRATION_REQUIRED")
             if current:
-                require(current.get("fi_admin_recovery") is None, "FI_ADMIN_RECOVERY_REQUIRED")
+                require(current.get("fi_admin_recovery") is None and
+                        current.get("fi_admin_pending_custody") is None, "FI_ADMIN_RECOVERY_REQUIRED")
+                if current.get("state") == "NO_VERIFICADO" and current.get("fi_admin_committed") is not None:
+                    require(fi_admin is None, "FI_ADMIN_ALREADY_COMMITTED_RECONCILE")
                 require(transition is not None or current.get("migration_pending") is not True,
                         "INITIAL_MIGRATION_INCOMPLETE_USE_MIGRATE")
                 require(current.get("daemon_id") == daemon_id and
@@ -2237,6 +2439,10 @@ class Host:
                 self.resume_cleanup(current, current_path)
                 if current.get("deferred_recovery_custody"):
                     self.receipt["deferred_recovery_custody"]=list(current["deferred_recovery_custody"])
+                self.verify_incomplete_history(current)
+                if current.get("fi_admin_committed"):
+                    self.receipt["fi_admin_committed"] = verify_committed_fi_admin(
+                        self.root / DB_RELATIVE, current["fi_admin_committed"])
             directory = private_attempts_dir(self.identity) / attempt
             require(not directory.exists(), "ATTEMPT_EXISTS_READ_ONLY_RCA_REQUIRED")
             private_dir(directory)
@@ -2264,6 +2470,7 @@ class Host:
             transitioned = False
             retire_started = False
             committed = False
+            incomplete = initial_incomplete = None
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
             predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
@@ -2273,7 +2480,7 @@ class Host:
             try:
                 if transition is None:
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    self.deferred_preflight(current)
+                    initial_incomplete = self.deferred_preflight(current)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
                     if fi_admin is not None:
                         require(predecessor is not None and self.observer_owns_exit(current),
@@ -2316,7 +2523,11 @@ class Host:
                 transfer_receipt = {}
                 if transition is None:
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    self.deferred_preflight(current)
+                    incomplete = self.deferred_preflight(current)
+                    require(incomplete == initial_incomplete, "DEFERRED_INCOMPLETE_PLAN_CHANGED")
+                    if incomplete is not None:
+                        self.confirm_incomplete_preflight(current, incomplete)
+                        self.receipt["deferred_incomplete_pending"] = incomplete
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     handoff = self.exit_handoff(current, before, same_iol=same_iol,
                                                 carried_by_state=carried_by_state, predecessor=predecessor,
@@ -2339,6 +2550,16 @@ class Host:
                                 "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
                     self.receipt["phase"] = "QUIESCE"
                     transitioned = True  # A partially failed transition is still a mutation attempt.
+                    if incomplete is not None:
+                        # Durable before any retirement. Even a crash before
+                        # the custody move preserves the exact recovery plan.
+                        current["deferred_incomplete_pending"] = incomplete
+                        if admin is not None:
+                            # On hard interruption before the durable admin
+                            # receipt, require exact accounting RCA; never
+                            # silently repeat or skip an unverified commit.
+                            current["fi_admin_pending_custody"] = dict(admin.request)
+                        write_json(current_path, current)
                     write_json(journal, self.receipt)
                     provider = self.receipt.get("market_provider", "PPI")
                     publish_release_marker(self.root, release, validated=False, manifest=manifest, provider=provider)
@@ -2354,6 +2575,23 @@ class Host:
                 if admin is not None:
                     require(admin.receipt.get("state") == "CANCELLED_ADMIN", "FI_ADMIN_RECEIPT_UNVERIFIED")
                     self.receipt["paper_exit_continuity"]["paper_book_flat"] = carried_funds == 0
+                    if incomplete is not None:
+                        # FI transaction already committed under its writer
+                        # reservation. Persist proof before an independent
+                        # filesystem transfer can fail; no repeated admin sale.
+                        current["fi_admin_committed"] = dict(admin.receipt)
+                        current.pop("fi_admin_pending_custody", None)
+                        self.receipt["fi_admin_committed"] = dict(admin.receipt)
+                        write_json(current_path, current)
+                if incomplete is not None:
+                    self.receipt["phase"] = "DEFERRED_INCOMPLETE_CUSTODY"
+                    write_json(journal, self.receipt)
+                    self.commit_incomplete_handoff(current, incomplete)
+                    self.receipt.pop("deferred_incomplete_pending", None)
+                    current.pop("deferred_incomplete_pending", None)
+                    current["deferred_incomplete_custody"] = list(self.receipt["deferred_incomplete_custody"])
+                    current["deferred_recovery_custody"] = list(self.receipt["deferred_recovery_custody"])
+                    write_json(current_path, current)
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
