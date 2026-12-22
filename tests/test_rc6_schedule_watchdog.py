@@ -538,6 +538,97 @@ class ScheduleWatchdogTest(unittest.TestCase):
                               "mock", get=lambda *_: (_ for _ in ()).throw(failed_get),
                               post=lambda *_: self.fail("must not post"))
 
+    def _run_cli_at(self, now, rows, *, workflow_state="active", payload=None,
+                    notification=False):
+        """Exercise the real CLI/classifier with a bounded synthetic REST response."""
+        if payload is None:
+            payload = {"total_count": len(rows), "workflow_runs": rows}
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(now.timestamp(), tz)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = str(Path(tmp) / "receipt.json")
+            with patch.dict(os.environ, {"GH_TOKEN": "mock_token_123456"}):
+                with patch.object(a358, "datetime", FixedClock):
+                    with patch.object(a358, "_get", side_effect=[
+                        {"state": workflow_state}, payload]):
+                        with patch.object(a358, "dedupe_issue", return_value="ALREADY_REPORTED") as notify:
+                            args = ["--output", output] + (["--notify"] if notification else [])
+                            code = a358.main(args)
+            receipt = json.loads(Path(output).read_text(encoding="utf-8"))
+            if notification:
+                notify.assert_called_once_with(receipt["status"], receipt, "mock_token_123456")
+            else:
+                notify.assert_not_called()
+        return code, receipt
+
+    def test_cli_api_day_incomplete_is_unverified_nonzero_not_p1(self):
+        code, result = self._run_cli_at(at(11, 4), [],
+                                        payload={"total_count": 12, "workflow_runs": []})
+        self.assertEqual(3, code)
+        self.assertEqual("NO_VERIFICADO", result["status"])
+        self.assertEqual("SCHEDULE_API_DAY_INCOMPLETE", result["reason"])
+
+    def test_cli_unknown_calendar_is_unverified_nonzero_not_p1(self):
+        self.calendar_day.return_value = "NO_VERIFICADO"
+        code, result = self._run_cli_at(at(11, 4), [])
+        self.assertEqual(3, code)
+        self.assertEqual("NO_VERIFICADO", result["status"])
+        self.assertEqual("OBSERVATION_CALENDAR_UNVERIFIED", result["reason"])
+
+    def test_cli_unknown_workflow_state_cannot_claim_verified_cadence(self):
+        code, result = self._run_cli_at(at(11, 4), [run(10, 37), run(10, 47)],
+                                        workflow_state="NO_VERIFICADO")
+        self.assertEqual(3, code)
+        self.assertEqual("NO_VERIFICADO", result["status"])
+        self.assertEqual("WORKFLOW_STATE_UNVERIFIED", result["reason"])
+
+    def test_cli_before_two_mature_slots_is_legitimate_waiting(self):
+        for now, rows in ((at(10, 40), []), (at(10, 52), []),
+                          (at(10, 55), [run(10, 38), run(10, 39)])):
+            with self.subTest(now=now):
+                code, result = self._run_cli_at(now, rows)
+                self.assertEqual(0, code)
+                self.assertEqual("NO_VERIFICADO", result["status"])
+                self.assertLess(result["mature_expected_slots"], 2)
+
+    def test_cli_two_mature_but_one_genuine_slot_unverified_nonzero_not_p1(self):
+        code, result = self._run_cli_at(at(11, 4), [run(10, 37)])
+        self.assertEqual(3, code)
+        self.assertEqual("NO_VERIFICADO", result["status"])
+        self.assertEqual("INSUFFICIENT_IN_SESSION_SCHEDULE_EVIDENCE", result["reason"])
+        self.assertEqual(1, result["missing_mature_run_lower_bound"])
+
+    def test_cli_proven_p1_stays_nonzero_even_when_workflow_metadata_unknown(self):
+        for state in ("active", "NO_VERIFICADO"):
+            with self.subTest(state=state):
+                code, result = self._run_cli_at(at(11, 4), [], workflow_state=state,
+                                                notification=True)
+                self.assertEqual(2, code)
+                self.assertEqual("P1_SCHEDULE_SILENT", result["status"])
+                self.assertEqual("TWO_MATURE_SLOTS_WITHOUT_RUN", result["reason"])
+
+    def test_receipt_exit_code_cannot_accept_a_claim_without_evidence(self):
+        result = {"status": "RECENT_SCHEDULE_OBSERVED", "workflow_state": "active",
+                  "api_day_covered": True, "latest_two_mature_slots_compatible": True}
+        self.assertEqual(0, a358.receipt_exit_code(result))
+        for key, value in (("workflow_state", None), ("api_day_covered", False),
+                           ("latest_two_mature_slots_compatible", False)):
+            with self.subTest(key=key):
+                self.assertEqual(3, a358.receipt_exit_code({**result, key: value}))
+
+    def test_cli_two_genuine_compatible_slots_or_closed_day_are_success(self):
+        code, result = self._run_cli_at(at(11, 4), [run(10, 37), run(10, 47)])
+        self.assertEqual(0, code)
+        self.assertEqual("RECENT_SCHEDULE_OBSERVED", result["status"])
+        self.assertEqual("NO_VERIFICADO", result["market_watch_runtime_recovered"])
+        self.calendar_day.return_value = "CLOSED"
+        code, result = self._run_cli_at(at(11, 4), [])
+        self.assertEqual(0, code)
+        self.assertEqual("NOT_APPLICABLE_CLOSED", result["status"])
+
     def test_unknown_exception_text_is_never_emitted(self):
         self.assertEqual("A358_VALUE_ERROR",
                          a358.safe_error_class(ValueError("private body/token/url")))

@@ -235,6 +235,10 @@ def classify(runs, now, *, workflow_state=None, grace_minutes=GRACE_MINUTES,
     elif len(late) >= 2:
         result.update(status="P1_SCHEDULE_SILENT", reason="TWO_MATURE_SLOTS_WITHOUT_RUN",
                       detection_basis="OVERDUE_SINCE_LAST_RUN")
+    elif workflow_state is not None and workflow_state != "active":
+        # Complete run inventory can prove silence even if workflow metadata
+        # is unavailable (P1 above); it cannot certify a healthy schedule.
+        result.update(status="NO_VERIFICADO", reason="WORKFLOW_STATE_UNVERIFIED")
     elif len(in_session) >= 2:
         gaps = [(a - b).total_seconds() for a, b in zip(in_session[1:], in_session[:-1])]
         result["max_observed_gap_seconds"] = int(max(gaps)) if gaps else 0
@@ -392,6 +396,36 @@ def dedupe_issue(status, receipt, token, *, get=_get, post=_post):
     return "ISSUE_COMMENT_CREATED"
 
 
+def receipt_exit_code(result):
+    """Distinguish genuine P1, verified/not-applicable, waiting and unknown evidence.
+
+    A pre-grace wait is expected, not proof of recovery. Once two slots are
+    mature, an unverified result must not silently pass the Actions job.
+    Only the classifier's actual P1 statuses produce exit 2 and notifications.
+    """
+    status = result["status"]
+    if status.startswith("P1_"):
+        return 2
+    if status == "NOT_APPLICABLE_CLOSED":
+        return 0
+    if status == "RECENT_SCHEDULE_OBSERVED":
+        # Never accept a healthy status without the evidence it names.
+        return 0 if (result.get("workflow_state") == "active"
+                     and result.get("api_day_covered") is True
+                     and result.get("latest_two_mature_slots_compatible") is True) else 3
+    mature = result.get("mature_expected_slots")
+    if (status == "NO_VERIFICADO"
+            and result.get("reason") in {
+                "INSUFFICIENT_IN_SESSION_SCHEDULE_EVIDENCE",
+                "DISTINCT_MATURE_SLOT_EVIDENCE_INSUFFICIENT",
+            }
+            and result.get("workflow_state") == "active"
+            and result.get("api_day_covered") is True
+            and type(mature) is int and 0 <= mature < 2):
+        return 0
+    return 3
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--output", required=True)
@@ -416,7 +450,7 @@ def main(argv=None):
                           api_day_covered=day_complete)
         if args.notify:
             result["notification"] = dedupe_issue(result["status"], result, token)
-        exit_code = 2 if result["status"].startswith("P1_") else 0
+        exit_code = receipt_exit_code(result)
     except (HTTPError, URLError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         exit_code = 3
         result["notification"] = "NO_VERIFICADO"
