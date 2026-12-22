@@ -41,7 +41,7 @@ SOURCE_FILES = {"BYMA": "rc6_public_sources_latest.json",
 
 # These are the bounded native inputs of the planner, family, lab, signal and
 # funnel readers. Tables without an append-only native contract are scanned in
-# full; an oversized/slow or unknown read simply retains the existing tick.
+# full inside a time-bounded, streaming read; a slow/unknown read is not equality.
 _CLOSED_INPUT_TABLES = (
     ("financial_instrument_catalog", 20000),
     ("paper_positions", 4096),
@@ -176,6 +176,9 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
         path = worker.database
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
             c.execute("PRAGMA query_only=ON")
+            # Prevent an arbitrarily large SQLite scalar from being loaded
+            # before add() enforces its smaller canonical row bound.
+            c.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
             c.set_progress_handler(lambda: int(time.monotonic() > deadline), 200)
             c.execute("BEGIN")
             safety = c.execute(
@@ -217,15 +220,17 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
                     add(c.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{name}"').fetchone()[0])
                 projection = ('rowid,captured_at,payload_sha256'
                               if name == 'decision_evidence_snapshots' else '*')
-                for row in c.execute(
-                        f'SELECT {projection} FROM "{name}" ORDER BY {order} DESC LIMIT ?', (limit + 1,)):
-                    limit -= 1
-                    if limit < 0 and name not in _CLOSED_PROSPECTIVE_TAILS:
-                        # A large table cannot be proven equal by a tail
-                        # sample: updates to older rows would be invisible.
-                        return None
-                    if limit < 0:
-                        break
+                # A fixed row count (e.g. 4096 positions) used to make
+                # *every* future proof impossible even on a settled database.
+                # Mutable rows are streamed to completion or the existing
+                # hard wall deadline interrupts the proof. No old rows are
+                # skipped and no larger in-memory list is materialized.
+                if name in _CLOSED_PROSPECTIVE_TAILS:
+                    rows = c.execute(
+                        f'SELECT {projection} FROM "{name}" ORDER BY {order} DESC LIMIT ?', (limit,))
+                else:
+                    rows = c.execute(f'SELECT {projection} FROM "{name}" ORDER BY {order} DESC')
+                for row in rows:
                     add(tuple(row))
             c.rollback()
         source_paths = worker.source_inputs + list(_capacity_protected_inputs(worker))
@@ -314,6 +319,7 @@ def closed_learning_progress(worker, checkpoint, report):
             tails = {table: db.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{table}"').fetchone()[0]
                      for table in sorted(tables)}
         checks = {}
+        coordinates = []
         for name,(key,tables) in roles.items():
             truncated = report[key]["source_read_truncated"]
             cursors = checkpoint[name]["cursors"]
@@ -323,11 +329,19 @@ def closed_learning_progress(worker, checkpoint, report):
                 return unknown
             checks[name] = {"source_read_truncated":truncated,
                             "pending_tail_tables":sum(cursors[t]<tails[t] for t in tables)}
+            coordinates.extend((name, t, cursors[t], tails[t]) for t in sorted(tables))
         if time.monotonic()>deadline:
             return unknown
         ready = (not any(v["source_read_truncated"] or v["pending_tail_tables"] for v in checks.values())
                  and not any(counts[k] for k in ("lab_active","entry_active","pending_positions")))
+        # The exact cursor/tail tuple makes a stagnant consecutive cut
+        # distinguishable from a real large advancing backlog. No payload or
+        # identity is exported. Active cases have economic clocks and never
+        # qualify for the no-progress backoff.
         return {"state": "DRAINED" if ready else "BACKLOG", "consumers":checks, **counts,
+                "cursor_progress_sha256": digest(coordinates),
+                "no_active_clock_work": not any(counts[k] for k in
+                    ("lab_active", "entry_active", "pending_positions")),
                 "unmatched_evidence_waits_for_new_source": True}
     except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,AttributeError):
         return unknown
@@ -353,13 +367,15 @@ def publish_closed_idle(worker, at, pointer_id, *, heartbeat_due=True):
         return True
 
 
-def publish_closed_uncertainty(worker, at):
+def publish_closed_uncertainty(worker, at, *, reason="SHADOW_CLOSED_INPUT_PROOF_RETRY"):
     """Explicitly revoke current freshness while retaining the immutable cut.
 
     Only the downstream analytics owner uses this bounded retry status. The
     original pointer, checkpoints, COLD bytes and source clocks are untouched.
     """
     at = stamp(at)
+    if reason not in ("SHADOW_CLOSED_INPUT_PROOF_RETRY", "SHADOW_CLOSED_BACKLOG_STALLED"):
+        raise ValueError("SHADOW_CLOSED_RETRY_REASON")
     if not _settled_closed(at, session_context(at)):
         raise ValueError("SHADOW_CLOSED_RETRY_WRONG_PHASE")
     with worker.files as files:
@@ -378,12 +394,12 @@ def publish_closed_uncertainty(worker, at):
         # Preserve every previous negative incident receipt. Repeated
         # uncertainty is not a new source observation or a new failure.
         if status.get("status") == "FAIL_CLOSED":
-            return status.get("reason") == "SHADOW_CLOSED_INPUT_PROOF_RETRY"
+            return status.get("reason") == reason
         if status.get("status") not in ("SHADOW_OBSERVING", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"):
             return False
         files.write("status.json", {"schema": VERSION, "as_of": at.isoformat(),
             "phase": "CLOSED", "mode": "SHADOW", "status": "FAIL_CLOSED",
-            "reason": "SHADOW_CLOSED_INPUT_PROOF_RETRY", "source_state": "NO_VERIFICADO",
+            "reason": reason, "source_state": "NO_VERIFICADO",
             "source_freshness_renewed": False, "decision_effect": "NONE",
             "provider_requests": 0, "real_orders_sent": 0, "real_routes": "NOT_CALLED"})
         return True
@@ -1581,6 +1597,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     # does not require manufacturing twelve CLOSED analytics cuts.
     bootstrap_cuts_remaining = 12
     closed_uncertainty = None
+    # In-memory only: a stalled consumer still owns its original cursor and
+    # immutable report. Restart always attempts real work again.
+    stalled_witness = stalled_until = None
     while not stop.is_set():
         tick_failed = False
         live_selection = False
@@ -1610,17 +1629,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 return True
             if live_selection and downstream_paper:
                 closed_uncertainty = None
+                stalled_witness = stalled_until = None
                 # PAPER owns scheduling and the preopen. SHADOW only performs
                 # the old optional learning step after a committed PAPER cut.
                 from rc6_paper_selection_contract import FILE, root
                 from rc6_paper_selection_reader import read_paper_operational_selection
-                from .live_learning import advance_from_paper,_deferred_root_exists,publish_deferred_status
+                from .live_learning import advance_from_paper,_deferred_root_exists,publish_deferred_status,strict_downstream
                 if session_context(as_of)["phase"] == "OPEN":
                     try:
                         stat = (root(database)/FILE).stat()
                         token = stat.st_ino, stat.st_size, stat.st_mtime_ns
                         if token != last_paper_publication:
-                            wants_schedule=(os.getenv("POROTA_SHADOW_DEFERRED_LEARNING","false").lower() in ("true","1")
+                            wants_schedule=(strict_downstream(worker)
+                                            or os.getenv("POROTA_SHADOW_DEFERRED_LEARNING","false").lower() in ("true","1")
                                             or _deferred_root_exists(worker))
                             if wants_schedule:
                                 published=read_paper_operational_selection(root(database),as_of=as_of,include_schedule=True)
@@ -1680,6 +1701,15 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
+                if downstream_iol:
+                    from .spot_exit_replay import run_closed
+                    try:
+                        run_closed(worker.database, as_of, clock=clock_fn)
+                    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                        LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
+                    if crossed_into_live():
+                        stop.wait(1)
+                        continue
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
@@ -1693,6 +1723,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
                         publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
                     if deferred_close.get("active"):
+                        stalled_witness = stalled_until = None
                         # Active replay owns the lab cursor. Do not run an
                         # independent CLOSED lab from the stale incumbent state.
                         # Other PAPER services remain independent.
@@ -1772,6 +1803,20 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             settled_downstream = downstream_iol and _settled_closed(stamp(as_of), session_context(as_of))
             progress = (getattr(worker, "last_closed_learning_progress", None) or {}).get("state")
             proof = (probe, before_deep)
+            if (settled_downstream and stalled_witness is not None and stalled_until is not None
+                    and proof == stalled_witness[0] and time.monotonic() < stalled_until):
+                # Same full independent source proof after two real matching
+                # committed stalled cuts; any changed proof immediately wins.
+                if crossed_into_live():
+                    stop.wait(1)
+                    continue
+                if not publish_closed_uncertainty(worker, as_of, reason="SHADOW_CLOSED_BACKLOG_STALLED"):
+                    LOG.warning("SHADOW_CLOSED_BACKLOG_STALLED_STATUS_UNVERIFIED")
+                stop.wait(POLL_SECONDS)
+                continue
+            stalled_until = None
+            if stalled_witness is not None and proof != stalled_witness[0]:
+                stalled_witness = None
             if (settled_downstream and closed_uncertainty is not None
                     and progress != "BACKLOG"
                     and (proof == closed_uncertainty[0] or probe is None)
@@ -1823,6 +1868,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                          and isinstance(completed_audit, dict) and completed_audit.get("state") == "COMPLETE"
                          and all(reference.get(k) is not None and reference[k] == completed_audit.get(k)
                                  for k in ("snapshot_id","manifest_sha256","source_as_of","configuration_fingerprint","epoch"))))
+                    progress_witness = getattr(worker, "last_closed_learning_progress", None) or {}
+                    token = progress_witness.get("cursor_progress_sha256")
+                    if (settled_downstream and audit_complete and probe is not None and after == probe
+                            and before_deep is not None and after_deep == before_deep
+                            and progress_witness.get("state") == "BACKLOG"
+                            and progress_witness.get("no_active_clock_work") is True
+                            and type(token) is str and len(token) == 64):
+                        candidate = (proof, token)
+                        if stalled_witness == candidate:
+                            stalled_until = time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
+                        stalled_witness = candidate
+                    else:
+                        stalled_witness = stalled_until = None
                     if (learning_drained and audit_complete and probe is not None and after == probe
                             and before_deep is not None and after_deep == before_deep):
                         with worker.files as files:
@@ -1863,6 +1921,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     LOG.warning("DYNAMIC_SHADOW_IDLE_MEMORY_UNAVAILABLE:%s", type(memory_error).__name__)
         except Exception as exc:
             tick_failed = True
+            stalled_witness = stalled_until = None
             idle_baseline = idle_deep = idle_pointer = None
             # A bounded failed SHADOW read/write cannot stop the exit clock or
             # turn a stale prior report into current success. No source event.
