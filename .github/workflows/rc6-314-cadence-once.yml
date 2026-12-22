@@ -49,7 +49,7 @@ jobs:
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
-          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = bae6f023643e7b32052206807c0aebc74dc749ff
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 74b55c58b2e050811f2ab76767e7c3972733dba1
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
