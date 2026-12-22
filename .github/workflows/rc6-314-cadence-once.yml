@@ -1,4 +1,4 @@
-name: "RC6 #315 preinstall continuity diagnostic READ_ONLY"
+name: "RC6 #316 exact terminal custody and FI plan READ_ONLY"
 on:
   push:
     branches: [audit/rc6-314-cadence-readonly-20261222]
@@ -37,15 +37,15 @@ jobs:
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 7a58eec63f81a52c748cf313f1c3de69bfa18028
           test "$(git -C installed-code rev-parse HEAD)" = 9140671332ee4199d6aa773f6b9924c7ab8b2ad8
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 04ee296f90b8462c69c26b823b82b8b6f306b96e
-          test "$(git hash-object ops/rc6_dashboard_content_audit/deferred_block_wrapper.py)" = e5b134beb86f28cb3b279de6039fdb3f5750bfdb
+          test "$(git hash-object ops/rc6_dashboard_content_audit/deferred_custody_plan_wrapper.py)" = 3d41b6fca71283878f59688b08c0aa8cf2a44bc1
           test "$(git hash-object ops/rc6_dashboard_content_audit/probe_deferred_block_fragment.py)" = 14c62c7ca87be7236699e08e4fbc5bd325295121
           test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17506820356 --jq .digest)" = sha256:acd33bc6b459f29c17317fa32090cb37cb0f19c9ebdbac62e0d50c2be62dda20
           gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17506820356/zip > "$RUNNER_TEMP/runtime.zip"
           echo "acd33bc6b459f29c17317fa32090cb37cb0f19c9ebdbac62e0d50c2be62dda20  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
           mkdir -p "$RUNNER_TEMP/evidence"
-      - name: Observe exact predecessor SHADOW continuity metadata query-only
-        timeout-minutes: 3
+      - name: Verify exact candidate custody and FI plan query-only
+        timeout-minutes: 4
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -54,14 +54,15 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          python3 -B ops/rc6_dashboard_content_audit/deferred_block_wrapper.py --receipt "$RUNNER_TEMP/runtime.json" --fragment ops/rc6_dashboard_content_audit/probe_deferred_block_fragment.py --out "$RUNNER_TEMP/evidence/deferred-continuity.json"
+          python3 -B ops/rc6_dashboard_content_audit/deferred_custody_plan_wrapper.py --receipt "$RUNNER_TEMP/runtime.json" --fragment ops/rc6_dashboard_content_audit/probe_deferred_block_fragment.py --out "$RUNNER_TEMP/evidence/deferred-continuity.json"
       - name: Preserve sanitized read-only evidence
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-315-deferred-readonly-${{ github.run_id }}
+          name: rc6-316-custody-plan-readonly-${{ github.run_id }}
           path: ${{ runner.temp }}/evidence/deferred-continuity.json
           retention-days: 30
           if-no-files-found: error
 
-# Explicit one-shot after #315 preinstall block, no scheduling, no writer or provider call.
+# Explicit one-shot exact candidate terminal custody PLAN ONLY and FI eligibility via predecessor, no scheduling, writers, or provider calls.
+
