@@ -131,6 +131,11 @@ def _iol_spot_signal(q):
     )
 
 
+def _inline_entry_shadow_enabled(q):
+    """Legacy/offline evaluation only; the native IOL PAPER path never learns."""
+    return not _iol_spot_signal(q)
+
+
 def D(value, default="0") -> Decimal:
     try:
         result = Decimal(str(value))
@@ -1730,18 +1735,20 @@ class PaperBroker:
         cash, _ = self._cash_and_pending_from_positions(connection, at, (currency,), opened, closed)[currency]
         return cash
 
-    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed):
+    def _cash_and_pending_from_positions(self, connection, at, currencies, opened, closed,
+                                         *, caucion_cash=None):
         """Project immutable sales and FI payouts once within this ledger cut."""
         from rc6_fixed_income_portfolio_bridge import cash_effects_checked
         units = tuple(cash_currency(unit) for unit in currencies)
         payouts = cash_effects_checked(connection, units, at)
         sales = sale_balances(connection, at, units)
         return {unit: self._reconciled_balance(connection, at, unit, opened, closed,
-                                               payouts[unit], *sales[unit])
+                                               payouts[unit], *sales[unit],
+                                               caucion_cash=None if caucion_cash is None else caucion_cash[unit])
                 for unit in units}
 
     def _reconciled_balance(self, connection, at, currency, opened, closed,
-                            fixed_income, native_proceeds, receivable):
+                            fixed_income, native_proceeds, receivable, *, caucion_cash=None):
         from rc6_fixed_income_paper_market_sale import REASON as fi_sale_reason
         native_sale_roots = connection.execute("""SELECT * FROM paper_positions
             WHERE currency=? AND paper_id IN (SELECT paper_id FROM paper_fi_native_sales)""", (currency,)).fetchall()
@@ -1763,11 +1770,13 @@ class PaperBroker:
         from rc6_paper_family_lifecycle import future_cash_effect, fund_cash_effect
         futures = future_cash_effect(self.store, currency, at, connection=connection)
         funds = fund_cash_effect(self.store, currency, at, connection=connection)
+        if caucion_cash is None:
+            caucion_cash = self.cauciones.cash_effect(currency, at, connection=connection)
         # Preserve the original full spot BUY commitment above. FI principal
         # repayments and coupons are credited exactly once in payout currency,
         # after immutable receipt/lot reconciliation, never via implicit FX.
         gross = (self.initial_balances[currency] + realized - committed
-                 + self.cauciones.cash_effect(currency,at,connection=connection)
+                 + caucion_cash
                  + futures + funds + fixed_income + native_proceeds)
         return gross - receivable, receivable
 
@@ -2564,34 +2573,50 @@ class PaperBroker:
                         "market_admission": True,
                         "real_orders_blocked": True,
                     }}
+        # The canonical IOL PAPER signal path owns only the frozen native
+        # inputs above. Calling observational SQL/history here increases the
+        # time before a fresh quote can reach its locked admission gates.
+        # CLOSED learning already consumes the causal native decision inputs,
+        # but these two exact historical enrichments have no proven CLOSED
+        # replay contract. Do not claim their calculation was completed.
+        inline_shadow = _inline_entry_shadow_enabled(q)
+        deferred_shadow = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+            "state": "NO_VERIFICADO", "reason": "SHADOW_NATIVE_ENTRY_DIAGNOSTIC_NOT_COMPUTED",
+            "evaluation_policy": "CLOSED_LEARNING_ONLY"}
         if not shadow and family in {"ACCIONES", "CEDEARS"}:
-            try:
-                from rc6_spot_horizon import entry_horizon
-                features["entry_horizon_shadow"] = entry_horizon(
-                    self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
-            except Exception as exc:
-                features["entry_horizon_shadow"] = {
-                    "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-                    "state": "NO_VERIFICADO", "error": type(exc).__name__}
+            if not inline_shadow:
+                features["entry_horizon_shadow"] = dict(deferred_shadow)
+            else:
+                try:
+                    from rc6_spot_horizon import entry_horizon
+                    features["entry_horizon_shadow"] = entry_horizon(
+                        self, q, at, features["entry_signal_inputs"], STRATEGY_VERSION)
+                except Exception as exc:
+                    features["entry_horizon_shadow"] = {
+                        "mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
+                        "state": "NO_VERIFICADO", "error": type(exc).__name__}
         # Historical/candle features are intentionally SHADOW-only. They are
         # persisted beside the baseline decision and cannot alter BUY/HOLD.
         if not shadow and os.getenv("PAPER_HISTORICAL_CANDLE_SHADOW", "ON").upper() in {"ON", "SHADOW", "TRUE", "1"}:
-            try:
-                import historical_candle_shadow_rc6
-                from cv_history_store_adapter_hf6 import default_history_store
-                shadow = historical_candle_shadow_rc6.collect(self.store, q, at,
-                    history_store=default_history_store())
-                features["historical_candle_shadow"] = shadow
-                features["decision_shadow"] = (
-                    "BUY" if D(score) + D(shadow.get("shadow_score_delta", "0")) >= threshold
-                    else "HOLD"
-                )
-            except Exception as exc:
-                features["historical_candle_shadow"] = {
-                    "mode": "SHADOW", "state": "ERROR",
-                    "decision_effect": "OBSERVE_ONLY",
-                    "error": f"{type(exc).__name__}:{str(exc)[:180]}",
-                }
+            if not inline_shadow:
+                features["historical_candle_shadow"] = dict(deferred_shadow)
+            else:
+                try:
+                    import historical_candle_shadow_rc6
+                    from cv_history_store_adapter_hf6 import default_history_store
+                    candle_shadow = historical_candle_shadow_rc6.collect(self.store, q, at,
+                        history_store=default_history_store())
+                    features["historical_candle_shadow"] = candle_shadow
+                    features["decision_shadow"] = (
+                        "BUY" if D(score) + D(candle_shadow.get("shadow_score_delta", "0")) >= threshold
+                        else "HOLD"
+                    )
+                except Exception as exc:
+                    features["historical_candle_shadow"] = {
+                        "mode": "SHADOW", "state": "ERROR",
+                        "decision_effect": "OBSERVE_ONLY",
+                        "error": f"{type(exc).__name__}:{str(exc)[:180]}",
+                    }
         if not check("BOOK_DEPTH_BEFORE_ENTRY", D(q.bid) > 0 and D(q.ask) >= D(q.bid) and D(q.ask_size) > 0,
                      bid=q.bid, ask=q.ask, ask_size=q.ask_size):
             return hold("ENTRY_CRITERIA", "BOOK_DEPTH_INVALID", "Puntas o profundidad insuficientes", features, score=score)
@@ -4685,11 +4710,15 @@ class PaperBroker:
 
         opened, closed = self._positions_at(at, c)
         require_same_cut()
-        by_currency = self._cash_and_pending_from_positions(c, at, sorted(CASH_CURRENCIES), opened, closed)
+        currencies = sorted(CASH_CURRENCIES)
+        caucion_cut = self.cauciones.cash_and_valuation_by_currency(currencies, measured_at, connection=c)
+        require_same_cut()
+        by_currency = self._cash_and_pending_from_positions(c, at, currencies, opened, closed,
+            caucion_cash={currency: result[0] for currency, result in caucion_cut.items()})
         require_same_cut()
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
         last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
-        for currency in sorted(CASH_CURRENCIES):
+        for currency in currencies:
             exposure = unrealized = ZERO
             fi_realized = ZERO
             stale = 0
@@ -4753,7 +4782,7 @@ class PaperBroker:
                         fi_realized += accrued.realized_pnl
             realized = (fi_realized + sum((D(p.get("net_pnl")) for p in closed
                 if p["currency"] == currency and p not in terminal_fx_unknown), ZERO))
-            caucion = self.cauciones.valuation(measured_at, currency, connection=c)
+            caucion = caucion_cut[currency][1]
             unrealized += caucion["unrealized"]
             realized += caucion["realized"]
             from rc6_paper_family_lifecycle import fund_risk_snapshot, future_risk_snapshot

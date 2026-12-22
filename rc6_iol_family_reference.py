@@ -623,11 +623,61 @@ def _collect_caucion_reference(client, collection, states, clocks, errors, *, cu
     return False
 
 
-def _collect_debt_references(client, rows, prior, state, now, errors):
+def _shadow_debt_case_need(db, at):
+    """Read the same live debt obligation keys as the downstream SHADOW owner.
+
+    Only a bound, current journal with zero unresolved cases proves that a
+    direct SHADOW book is unnecessary. Unknown/missing evidence preserves the
+    previous acquisition. The OPEN worker may finish existing cases, but
+    cannot seed new ones; there is no need to inspect historical payloads.
+    """
+    from co_market_sessions_hf6 import byma_paper_spot_open
+    from cg_paper_workspace import artifact_root, checked_path
+    from rc6_paper_selection_contract import ledger_source_identity
+    from rc6_shadow_runtime.family_execution import JOURNAL
+
+    if not byma_paper_spot_open(at):
+        return "OUTSIDE_OPEN"
+    try:
+        dataset = ledger_source_identity(db)
+        path = checked_path(artifact_root(db) / "dynamic-shadow" / JOURNAL)
+        before = path.stat()
+        deadline = time.monotonic() + .1
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            connection.execute("BEGIN")
+            fields = [(r[1], r[2], r[3], r[5]) for r in connection.execute("PRAGMA table_info(family_cases)")]
+            if fields != [(name, "TEXT", 1, i) for i, name in enumerate(
+                    ("dataset", "family", "instrument", "currency", "reference", "state"), 1)
+                    ] + [("payload", "TEXT", 1, 0)]:
+                return "JOURNAL_UNVERIFIED"
+            # Absence of the current dataset cannot prove that the journal is
+            # bound to this release's ledger (also protects replaced journals).
+            if not connection.execute("SELECT 1 FROM family_cases WHERE dataset=? LIMIT 1",
+                                      (dataset,)).fetchone():
+                return "JOURNAL_UNVERIFIED"
+            outstanding = connection.execute("""
+                SELECT 1 FROM family_cases AS o
+                WHERE o.dataset=? AND o.state='OPEN' AND o.family IN ('BONOS','LETRAS','OBLIGACIONES')
+                  AND NOT EXISTS (SELECT 1 FROM family_cases AS c
+                    WHERE (c.dataset,c.family,c.instrument,c.currency,c.reference,c.state)=
+                      (o.dataset,o.family,o.instrument,o.currency,o.reference,'CLOSED'))
+                LIMIT 1""", (dataset,)).fetchone()
+        after = checked_path(path).stat()
+        if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                or time.monotonic() >= deadline or ledger_source_identity(db) != dataset):
+            return "JOURNAL_UNVERIFIED"
+        return "LEGACY_CASES_EXIST" if outstanding else "NO_EXISTING_CASES"
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return "JOURNAL_UNVERIFIED"
+
+
+def _collect_debt_references(client, rows, prior, state, now, errors, *, capture_book=True):
     from rc6_shadow_runtime.debt_execution import collect_debt_book
 
     try:
-        return collect_debt_book(client, rows, prior, state, now)
+        return collect_debt_book(client, rows, prior, state, now, capture_book=capture_book)
     except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
         errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
         return dict(prior.get("fixed_income_shadow_books") or {})
@@ -1261,6 +1311,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
                                    currency="ARS", at=clock, rest=True, observations=repo_observations)
     debt_books = dict(prior.get("fixed_income_shadow_books") or {})
+    debt_collection = prior.get("fixed_income_shadow_book_collection")
     if funds_only:
         section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
     elif rest:
@@ -1268,7 +1319,17 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         # A dated schedule can be projected in SHADOW against a fresh market
         # observation. Never publish that observation as certified PAPER terms.
         if not defer_debt:
-            debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors)
+            need = _shadow_debt_case_need(db, clock)
+            capture = need not in {"NO_EXISTING_CASES", "OUTSIDE_OPEN"}
+            debt_books = _collect_debt_references(client, fixed_rows, prior, state, now, errors,
+                                                  capture_book=capture)
+            debt_collection = {"checked_at": at, "entry_authority": False,
+                "state": {"NO_EXISTING_CASES": "DEFERRED_NO_EXISTING_SHADOW_DEBT_CASES",
+                          "OUTSIDE_OPEN": "NOT_DUE_OUTSIDE_OPEN"}.get(need, "CAPTURE_PERMITTED"),
+                "case_need": need, "direct_shadow_book_enabled": capture}
+        else:
+            debt_collection = {"checked_at": at, "entry_authority": False,
+                "state": "DEFERRED_NATIVE_REFERENCE_PRIORITY", "direct_shadow_book_enabled": False}
     elif fixed_symbol:
         identity=fixed_by_identity[fixed_key]
         try:
@@ -1524,6 +1585,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
              "errors":errors}
     if debt_books:
         payload["fixed_income_shadow_books"] = debt_books
+    if isinstance(debt_collection, dict):
+        payload["fixed_income_shadow_book_collection"] = debt_collection
     if repo_observations:
         payload["caucion_observations"] = repo_observations
     _atomic(path,payload)

@@ -170,6 +170,9 @@ def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
     identity and cannot become discovery/selection/entry authority.
     """
     collected = stamp(as_of).isoformat() if as_of is not None else _now()
+    # A supplied PIT cutoff must also govern the diagnostic freshness label.
+    # Replay cannot classify an old, originally current receipt by wall time.
+    freshness_cut = stamp(collected) if as_of is not None else None
     groups, references, identity_reviews = {}, {}, []
     for source, records in (("PPI", ppi_rows), ("IOL", iol_rows), ("BYMA", official_rows or [])):
         for raw in records:
@@ -253,7 +256,8 @@ def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
             "duplicate_conflicts": duplicates, "source_candidates": candidates,
             "source_authority_reviews": source_reviews,
             "review_status": "CONFLICT_REVIEW_REQUIRED" if review else "NO_CURRENT_CONFLICT",
-            "freshness": {source: _age_status(native_time(value)) for source, value in folded.items()},
+            "freshness": {source: _age_status(native_time(value), now=freshness_cut)
+                          for source, value in folded.items()},
             "decision_effect": "OBSERVE_ONLY", "shadow_promotion": not review,
             "selection_eligible": bool(primary_authoritative and not review and validated["last"]["value"] is not None
                                        and validated["last"]["value"] > 0),

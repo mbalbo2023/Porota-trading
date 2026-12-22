@@ -18,6 +18,18 @@ def _quote(**changes):
 AS_OF = "2026-10-29T15:00:02+00:00"
 
 
+@pytest.mark.parametrize("clock,expected", [
+    ("2026-10-29T14:58:02+00:00", "FRESH"),
+    ("2026-10-29T14:58:01+00:00", "STALE"),
+    ("2026-10-29T15:00:03+00:00", "STALE"),
+    (None, "UNKNOWN"),
+])
+def test_consolidate_explicit_pit_freshness_uses_original_cut(clock, expected):
+    row = m.consolidate([_quote(source_at=clock)], [], as_of=AS_OF)["rows"][0]
+    assert row["freshness"]["PPI"] == expected
+    assert row["entry_authority"] is False
+
+
 @pytest.mark.parametrize("invalid", [
     {"source_at": "2026-10-28T15:00:00+00:00",
      "received_at": "2026-10-28T15:00:01+00:00"},

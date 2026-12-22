@@ -87,6 +87,38 @@ def _verified_option_expired(key, record, contract, expiry, now):
         return False
 
 
+class _SameCutDebtReferences:
+    """Reuse exactly the native receipt grouping within one catalogue cut.
+
+    Only mapped FI candidates need it; delay the work until the first one.
+    The original grouped route includes *all* matching currencies/families.
+    Never reduce it to the first matching ticker or cache it across cuts.
+    """
+    def __init__(self, snapshot, at):
+        self.snapshot = snapshot
+        self.at = at
+        self.groups = None
+        self.attempted = False
+
+    def for_key(self, key, at):
+        if at != self.at:
+            # Defensive: this optimization has no authority at another cut.
+            return self.snapshot
+        if not self.attempted:
+            self.attempted = True
+            from rc6_fixed_income_paper_contract import _receipt_groups
+            try:
+                self.groups = _receipt_groups(self.snapshot, self.at)
+            except (AttributeError, ValueError, TypeError, KeyError):
+                # Preserve the original per-instrument failure and reason
+                # classification; never turn malformed global data into READY.
+                return self.snapshot
+        if self.groups is None:
+            return self.snapshot
+        return {"source": self.snapshot.get("source"),
+                "records": self.groups.get(tuple(key), ())}
+
+
 def _contract_block(key, record, now, parents, underlying, debt_input, *, option_contract=None, option_expiry=None):
     """Structural prerequisites only. No substitution between books or currencies."""
     from bu_instrument_catalog import contract_for
@@ -110,7 +142,8 @@ def _contract_block(key, record, now, parents, underlying, debt_input, *, option
         except (AttributeError, ValueError, TypeError, KeyError):
             return "FI_MODEL_CONTRACT_UNVERIFIED", "NOMINAL_CONTRACT"
         try:
-            nominal_terms(key, contract, now, snapshot=debt_input)
+            nominal_terms(key, contract, now, snapshot=(debt_input.for_key(key, now)
+                          if isinstance(debt_input, _SameCutDebtReferences) else debt_input))
         except (AttributeError, ValueError, TypeError, KeyError) as exc:
             code = str(exc)
             return (code if re.fullmatch("FI_[A-Z0-9_]{1,90}", code) else "FI_TERMS_UNVERIFIED",
@@ -197,6 +230,8 @@ def _census(now, inventory, scanner, references, mapping, physical, routes, caus
         wires[symbol, MARKETS[market]].add((family, currency))
     ambiguous = {wire for wire, identities in wires.items() if len(identities) > 1}
     stream_holds = _stream_holds(scanner)
+    if debt_input is not None:
+        debt_input = _SameCutDebtReferences(debt_input, now)
     stats = defaultdict(lambda: dict.fromkeys(COUNTS, 0))
     rows, resolutions, holds, gaps = [], Counter(), Counter(), Counter()
     parents = defaultdict(list)
@@ -325,6 +360,8 @@ class StreamCandidateHints:
             debt_input = reference_snapshot(store)
         except ValueError:
             debt_input = None
+        if debt_input is not None:
+            debt_input = _SameCutDebtReferences(debt_input, now)
         parents = defaultdict(list)
         for key in scanner:
             if key[1] in {"ACCIONES", "CEDEARS"}:

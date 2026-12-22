@@ -39,7 +39,50 @@ def _live_state(files):
     return state
 
 
-def resume_at_close(files, previous, base):
+def _paper_close_binding(files, prior, base, expected_configuration):
+    """Verify an incumbent PAPER-owned capture without equating the two owners."""
+    if not expected_configuration or prior.get("runtime_configuration") != expected_configuration:
+        return False
+    capture = prior.get("paper_capture")
+    fields = {"selector_owner", "selector_as_of", "selector_digest_at_capture", "source_sha", "source_tree"}
+    if (not isinstance(capture, dict) or set(capture) != fields
+            or capture["selector_owner"] != "PAPER_OPERATIONAL_SELECTOR"
+            or any(not isinstance(capture[k],str) or not re.fullmatch(r"[0-9a-f]{40}",capture[k])
+                   or capture[k] != os.getenv(env) for k,env in
+                   (("source_sha","POROTA_BUILD_SHA"),("source_tree","POROTA_CANDIDATE_TREE_SHA")))
+            or not isinstance(capture["selector_digest_at_capture"],str)
+            or not re.fullmatch(r"[0-9a-f]{64}",capture["selector_digest_at_capture"])):
+        return False
+    from .worker import session_context
+    from co_market_sessions_hf6 import TZ
+    closed = session_context(base["as_of"])
+    # CLOSED prepares the next trading session; its cutoff identifies the
+    # actual most recently closed session (including weekends/holidays).
+    if (closed["phase"] != "CLOSED" or closed["session"] != base.get("session")
+            or closed["cutoff"].astimezone(TZ).date().isoformat() != prior.get("session")):
+        return False
+    captured_at, selector_at = stamp(prior["as_of"]), stamp(capture["selector_as_of"])
+    if not 0 <= (captured_at-selector_at).total_seconds() < POLL_SECONDS:
+        return False
+    for at in (captured_at, selector_at):
+        context = session_context(at)
+        if context["phase"] != "OPEN" or context["session"] != prior["session"]:
+            return False
+    report = EvidenceFiles(files.root, protected=files.protected,
+                           payload_limit=REPORT_LIMIT).read(REPORT)
+    return (isinstance(report,dict) and _compatible(report,prior)
+            and all(report.get(k)==capture[k] for k in fields)
+            and report.get("schema")==SCHEMA and report.get("phase")=="OPEN"
+            and report.get("as_of")==prior["as_of"] and report.get("mode")=="SHADOW"
+            and report.get("source_database_effect")=="READ_ONLY"
+            and report.get("entry_authority") is False and report.get("decision_effect")=="NONE"
+            and report.get("real_routes")=="NOT_CALLED"
+            and all(type(report.get(k)) is int and report[k]==0 for k in ("provider_requests","real_orders_sent"))
+            and prior["entry_signals"]["checkpoint_sha256"]==entry_signals._fingerprint(prior["entry_signals"])
+            and prior["lab"]["checkpoint_sha256"]==lab._checkpoint_hash(prior["lab"]))
+
+
+def resume_at_close(files, previous, base, *, expected_paper_configuration=None):
     """Only bridge the first post-close tick, never replay an older OPEN cursor."""
     try:
         # After the bridge the normal checkpoint already owns subsequent reads.
@@ -59,10 +102,13 @@ def resume_at_close(files, previous, base):
             # enforce their exact own configuration on continuation.
             return prior
         if (prior and prior["source_identity"] == base["source_identity"]
-                and prior["runtime_configuration"] == base["runtime_configuration"]
                 and (not previous or stamp(prior["as_of"]) > stamp(previous["as_of"]))
                 and stamp(prior["as_of"]) <= stamp(base["as_of"])):
-            return prior
+            if "paper_capture" in prior:
+                if _paper_close_binding(files,prior,base,expected_paper_configuration):
+                    return prior
+            elif prior["runtime_configuration"] == base["runtime_configuration"]:
+                return prior
     except (ValueError, KeyError, OSError, EOFError, TypeError, AttributeError):
         LOG.warning("SHADOW_LEARNING_HANDOFF_UNAVAILABLE")
     return {}
@@ -258,6 +304,9 @@ def advance(worker, selector, *, clock, started, stop, paper_owned=False,deferre
             if not available(0):
                 return
             state=dict(common, entry_signals=entry_state, lab=exit_state)
+            if paper_owned:
+                state["paper_capture"] = {k:report[k] for k in
+                    ("selector_owner","selector_as_of","selector_digest_at_capture","source_sha","source_tree")}
             handoff=False
             if deferred_schedule is not None:
                 try:

@@ -1,5 +1,4 @@
 """Exact legacy consolidation output parity, including unbound identity conflicts."""
-from datetime import datetime
 import json
 import random
 
@@ -55,8 +54,6 @@ def test_indexed_join_preserves_entire_report_and_digest(seed, monkeypatch):
         for records in (ppi, iol, official):
             rng.shuffle(records)
 
-    original_age = consolidation._age_status
-    monkeypatch.setattr(consolidation, "_age_status", lambda value, **kw: original_age(value, now=datetime.fromisoformat(AT), **kw))
     with monkeypatch.context() as baseline:
         baseline.setattr(consolidation, "_attach_bound_references", original_join)
         expected = consolidation.consolidate(ppi,iol,official,as_of=AT)

@@ -881,13 +881,19 @@ class ShadowRuntime:
         protected = ([self.database, self.history_database, self.capacity_path]
                      + self.source_inputs + capacity_protected)
         self.files = EvidenceFiles(self.root, protected=protected, maximum_bytes=maximum_bytes)
-        self.configuration = digest({"version": VERSION, "row_limit": row_limit,
+        configuration_inputs = {"version": VERSION, "row_limit": row_limit,
             "provider_additional_requests": 0, "tick_seconds": 30,
             "policies": self.policies, "history": str(self.history_database),
             "sources": {k: list(map(str, v)) for k, v in self.source_paths.items()},
             **({"source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1"}
                if self.paper_selection_owner else {}),
-            "capacity": str(self.capacity_path)})
+            "capacity": str(self.capacity_path)}
+        self.configuration = digest(configuration_inputs)
+        # Reconstruct the independent PAPER owner's actual configuration for
+        # the CLOSED consumer's continuity check, not as a selection input.
+        self.paper_owner_configuration = digest({**configuration_inputs,
+            "sources": {"BYMA": list(map(str, all_source_paths["BYMA"]))},
+            "source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1"})
 
     def _metadata(self, at, since):
         if self.paper_selection_owner:
@@ -1100,10 +1106,11 @@ class ShadowRuntime:
                 spool.external_bytes = parts.temporary_bytes
             engine_views = family_view = None
             capacity_policy = self.capacity_controller.state(at)
-            configuration = digest({"runtime": self.configuration,
+            configuration_inputs = {"runtime": self.configuration,
                 "capacity_policy": capacity_policy["fingerprint"],
                 "entry_signal_lab": "rc6.runtime-entry-signals.v1",
-                "operational_funnel": "rc6.prospective-operational-funnel.v1"})
+                "operational_funnel": "rc6.prospective-operational-funnel.v1"}
+            configuration = digest(configuration_inputs)
             checkpoint_name = "live-selection-checkpoint.json.gz" if live_selection else "checkpoint.json.gz"
             previous = dict(parts.head) if parts else (files.read(checkpoint_name) or {})
             if parts:
@@ -1376,7 +1383,10 @@ class ShadowRuntime:
                 allocator_phases['family_staged'] = release_idle_heap()
             if self.market_provider == "IOL_REST" and context["phase"] == "CLOSED":
                 from .live_learning import resume_at_close
-                recovered = resume_at_close(files, previous, checkpoint)
+                expected_paper_configuration = (digest({**configuration_inputs,
+                    "runtime": self.paper_owner_configuration}) if self.downstream_paper else None)
+                recovered = resume_at_close(files, previous, checkpoint,
+                    expected_paper_configuration=expected_paper_configuration)
             else:
                 recovered = {}
             if recovered:
