@@ -141,6 +141,18 @@ def _capacity_protected_inputs(worker):
     return capacity_protected
 
 
+# Bound only fallback work for uncertain settled CLOSED evidence. Genuine
+# changed native proof or known learning backlog retains the original cadence.
+CLOSED_UNCERTAIN_RETRY_SECONDS = 120
+
+
+def _settled_closed(at, context):
+    local = at.astimezone(TZ)
+    close_day = local.date() if local.time() >= BYMA_PAPER_SPOT_CLOSE else local.date() - timedelta(days=1)
+    settled = datetime.combine(close_day, BYMA_PAPER_SPOT_CLOSE, TZ) + timedelta(hours=1)
+    return context["phase"] == "CLOSED" and local >= settled
+
+
 def closed_input_signature(worker, as_of, *, deep_catalog=False):
     """Bounded read-only equality proof for a CLOSED idle interval.
 
@@ -150,10 +162,7 @@ def closed_input_signature(worker, as_of, *, deep_catalog=False):
     """
     at = stamp(as_of)
     context = session_context(at)
-    local = at.astimezone(TZ)
-    close_day = local.date() if local.time() >= BYMA_PAPER_SPOT_CLOSE else local.date() - timedelta(days=1)
-    settled = datetime.combine(close_day, BYMA_PAPER_SPOT_CLOSE, TZ) + timedelta(hours=1)
-    if context["phase"] != "CLOSED" or local < settled:
+    if not _settled_closed(at, context):
         return None
     deadline = time.monotonic() + (2.0 if deep_catalog else .75)
     hasher = hashlib.sha256()
@@ -341,6 +350,42 @@ def publish_closed_idle(worker, at, pointer_id, *, heartbeat_due=True):
                 "last_generation_id": pointer_id, "last_source_as_of": status["as_of"],
                 "source_freshness_renewed": False, "real_orders_sent": 0,
                 "real_routes": "NOT_CALLED"})
+        return True
+
+
+def publish_closed_uncertainty(worker, at):
+    """Explicitly revoke current freshness while retaining the immutable cut.
+
+    Only the downstream analytics owner uses this bounded retry status. The
+    original pointer, checkpoints, COLD bytes and source clocks are untouched.
+    """
+    at = stamp(at)
+    if not _settled_closed(at, session_context(at)):
+        raise ValueError("SHADOW_CLOSED_RETRY_WRONG_PHASE")
+    with worker.files as files:
+        try:
+            status = files.read("status.json")
+        except (OSError, ValueError, TypeError):
+            # An existing corrupt/missing safety receipt is already
+            # fail-closed; never synthesize a replacement safety statement.
+            return False
+        if (not isinstance(status, dict) or status.get("phase") != "CLOSED"
+                or status.get("mode") != "SHADOW"
+                or type(status.get("real_orders_sent")) is not int or status["real_orders_sent"] != 0
+                or type(status.get("provider_requests")) is not int or status["provider_requests"] != 0
+                or status.get("real_routes") != "NOT_CALLED"):
+            return False
+        # Preserve every previous negative incident receipt. Repeated
+        # uncertainty is not a new source observation or a new failure.
+        if status.get("status") == "FAIL_CLOSED":
+            return status.get("reason") == "SHADOW_CLOSED_INPUT_PROOF_RETRY"
+        if status.get("status") not in ("SHADOW_OBSERVING", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"):
+            return False
+        files.write("status.json", {"schema": VERSION, "as_of": at.isoformat(),
+            "phase": "CLOSED", "mode": "SHADOW", "status": "FAIL_CLOSED",
+            "reason": "SHADOW_CLOSED_INPUT_PROOF_RETRY", "source_state": "NO_VERIFICADO",
+            "source_freshness_renewed": False, "decision_effect": "NONE",
+            "provider_requests": 0, "real_orders_sent": 0, "real_routes": "NOT_CALLED"})
         return True
 
 
@@ -1531,11 +1576,11 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     pending_paper_publication = None
     pending_paper_since = None
     last_legacy_continuation = None
-    # The existing deployment contract observes two plus ten native cuts
-    # after an image restart. Only then may CLOSED enter steady idle. A
-    # restart/configuration transition is material; this is bounded startup
-    # admission, not a nightly timer refreshing the old source.
+    # Legacy non-isolated workloads keep their startup cadence. The
+    # downstream IOL worker is not the PAPER selector; rootless Deploy V2
+    # does not require manufacturing twelve CLOSED analytics cuts.
     bootstrap_cuts_remaining = 12
+    closed_uncertainty = None
     while not stop.is_set():
         tick_failed = False
         live_selection = False
@@ -1547,6 +1592,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     evidence_root=artifact_root(database) / "dynamic-shadow",
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set,
                     downstream_paper=downstream_paper)
+                if downstream_paper and getattr(worker, "market_provider", None) == "IOL_REST":
+                    bootstrap_cuts_remaining = 1
             as_of = clock_fn()
             iol_owner = getattr(worker, "market_provider", None) == "IOL_REST"
             downstream_iol = downstream_paper and iol_owner
@@ -1562,6 +1609,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
                 return True
             if live_selection and downstream_paper:
+                closed_uncertainty = None
                 # PAPER owns scheduling and the preopen. SHADOW only performs
                 # the old optional learning step after a committed PAPER cut.
                 from rc6_paper_selection_contract import FILE, root
@@ -1685,13 +1733,27 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 if crossed_into_live():
                     stop.wait(1)
                     continue
-                if deep_ok and publish_closed_idle(worker, as_of, idle_pointer, heartbeat_due=due):
-                    if due:
-                        idle_heartbeat = time.monotonic()
-                        LOG.info("DYNAMIC_SHADOW_RUNTIME status=SHADOW_IDLE_MARKET_CLOSED phase=CLOSED "
-                                 "real_orders_sent=0 provider_requests=0")
-                    stop.wait(POLL_SECONDS)
-                    continue
+                if deep_ok:
+                    try:
+                        idle_published = publish_closed_idle(worker, as_of, idle_pointer, heartbeat_due=due)
+                    except (OSError, ValueError, TypeError):
+                        if not downstream_iol:
+                            raise
+                        idle_published = False
+                    if idle_published:
+                        if due:
+                            idle_heartbeat = time.monotonic()
+                            LOG.info("DYNAMIC_SHADOW_RUNTIME status=SHADOW_IDLE_MARKET_CLOSED phase=CLOSED "
+                                     "real_orders_sent=0 provider_requests=0")
+                        stop.wait(POLL_SECONDS)
+                        continue
+                    # An unavailable successor PAPER freeze or bad current
+                    # status/pointer cannot create a positive idle. The
+                    # exact unchanged source & complete learning/audit proof
+                    # already rejects indiscriminate new full ticks.
+                    if downstream_iol:
+                        closed_uncertainty = (probe, idle_deep), time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
+                        idle_baseline = idle_deep = idle_pointer = None
             # POLL_SECONDS is a minimum start-to-start period. A slow HOT
             # computation has already consumed that period; adding another
             # full sleep after publication makes the previous immutable cut
@@ -1704,6 +1766,27 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             if crossed_into_live():
                 stop.wait(1)
                 continue
+            # PREOPEN/OPEN and the unsettled post-close interval never take
+            # this retry path. A new proof always overrides it; known native
+            # backlog must continue at the existing cadence.
+            settled_downstream = downstream_iol and _settled_closed(stamp(as_of), session_context(as_of))
+            progress = (getattr(worker, "last_closed_learning_progress", None) or {}).get("state")
+            proof = (probe, before_deep)
+            if (settled_downstream and closed_uncertainty is not None
+                    and progress != "BACKLOG"
+                    and (proof == closed_uncertainty[0] or probe is None)
+                    and time.monotonic() < closed_uncertainty[1]):
+                # Recheck the phase immediately before publishing a negative
+                # CLOSED-only status. No positive idle or source watermark.
+                if crossed_into_live():
+                    stop.wait(1)
+                    continue
+                if not publish_closed_uncertainty(worker, as_of):
+                    LOG.warning("SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED")
+                idle_baseline = idle_deep = idle_pointer = None
+                stop.wait(POLL_SECONDS)
+                continue
+            closed_uncertainty = None
             tick_started = time.monotonic()
             report = worker.tick(as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)
@@ -1743,14 +1826,35 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if (learning_drained and audit_complete and probe is not None and after == probe
                             and before_deep is not None and after_deep == before_deep):
                         with worker.files as files:
-                            pointer = files.read("CURRENT.json")
+                            try:
+                                pointer = files.read("CURRENT.json")
+                            except (OSError, ValueError, TypeError):
+                                if not downstream_iol:
+                                    raise
+                                pointer = None
                             idle_pointer = pointer.get("generation_id") if isinstance(pointer, dict) else None
+                        if downstream_iol and not (type(idle_pointer) is str and len(idle_pointer) == 64
+                                and all(ch in "0123456789abcdef" for ch in idle_pointer)):
+                            idle_pointer = None
+                            if settled_downstream:
+                                closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
                         idle_baseline = after if idle_pointer else None
                         idle_deep = after_deep if idle_pointer else None
                         idle_heartbeat = 0.0
                         deep_checked = time.monotonic()
                     else:
                         idle_baseline = idle_deep = idle_pointer = None
+                        # Proof unavailable is not a material source change.
+                        # Back off only repeated uncertain work after a real
+                        # committed attempt. Never delay observed backlog or
+                        # an independently observed new input.
+                        if (settled_downstream
+                                and (getattr(worker, "last_closed_learning_progress", None) or {}).get("state") != "BACKLOG"
+                                and (probe is None or before_deep is None or after is None
+                                     or (after == probe and after_deep is None)
+                                     or (after == probe and after_deep == before_deep
+                                         and (not learning_drained or not audit_complete)))):
+                            closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
                 try:
                     LOG.info("DYNAMIC_SHADOW_IDLE_MEMORY %s", json.dumps(release_idle_heap(), sort_keys=True))
                 except Exception as memory_error:
