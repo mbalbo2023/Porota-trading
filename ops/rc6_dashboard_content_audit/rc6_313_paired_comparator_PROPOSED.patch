@@ -1,0 +1,460 @@
+diff --git a/.github/workflows/porota-predeploy-v2.yml b/.github/workflows/porota-predeploy-v2.yml
+index dbd74b5..719687c 100644
+--- a/.github/workflows/porota-predeploy-v2.yml
++++ b/.github/workflows/porota-predeploy-v2.yml
+@@ -15,6 +15,9 @@ concurrency:
+ jobs:
+   artifact-gate:
+     name: Exact artifact predeploy gate
++    permissions:
++      contents: read
++      actions: read
+     if: >-
+       ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+@@ -141,6 +144,15 @@ jobs:
+           cache-from: type=gha,scope=porota-rc6-predeploy-v2
+           cache-to: type=gha,scope=porota-rc6-predeploy-v2,mode=max,timeout=2m,ignore-error=true
+ 
++      - name: Acquire immutable Python 3.11 migration comparator (offhost)
++        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -Eeuo pipefail
++          python3 -B -m scripts.porota_py312_paired_guard acquire \
++            --output "$RUNNER_TEMP/py312-control.json" --repo .
++
+       - name: Test code and actual PAPER HTTP behavior on the same image
+         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+         shell: bash
+@@ -221,19 +233,17 @@ jobs:
+             cat "$STAGE/isolated-replay.json"
+             jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED" and .native_fund_paper.status == "PASS" and .native_fund_paper.collected >= 14 and .native_fund_paper.executed == .native_fund_paper.collected and .native_fund_paper.skipped == 0' "$STAGE/isolated-replay.json" >/dev/null
+           fi
+-          # Fixed synthetic CPU/RSS and semantic parity guard from the qualified
+-          # Python 3.12 V3 receipts, against this exact combined release image.
+-          pyparity="$(docker create "${common[@]}" --read-only --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+-            -e PYTHONHASHSEED=0 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e TZ=UTC \
+-            -e POROTA_MODE=PRODUCTION_PAPER -e POROTA_EXECUTION_MODE=SIMULATION \
+-            --entrypoint python "$IMAGE_ID" -B -m scripts.porota_py312_runtime_benchmark)"
+-          OWNED_CIDS+=("$pyparity")
+-          owned "$pyparity"
++          # Compare the exact candidate and immutable installed #312 on the
++          # same runner/affinity in fixed ABBA order. No historical denominator
++          # may authorize a release; all original semantic and resource limits stay.
+           echo "PYTHON_PARITY_RECEIPT=$STAGE/python-runtime-parity.json" >> "$GITHUB_ENV"
+-          timeout 90 docker start -a "$pyparity" > "$STAGE/python-runtime-parity.json"
+-          cat "$STAGE/python-runtime-parity.json"
+-          test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$pyparity")" = '0|false'
+-          jq -e '.status == "PASS" and .python == "3.12.16"' "$STAGE/python-runtime-parity.json" >/dev/null
++          python3 -B -m scripts.porota_py312_paired_guard pair \
++            --control "$RUNNER_TEMP/py312-control.json" \
++            --script "$STAGE/application/scripts/porota_py312_runtime_benchmark.py" \
++            --reference "$STAGE/application/tests/fixtures/rc6_py312_parity.json" \
++            --image-id "$IMAGE_ID" --source-sha "$CANDIDATE_SHA" --source-tree "$CANDIDATE_TREE_SHA" \
++            --output "$STAGE/python-runtime-parity.json"
++          jq -e '.schema == "porota.python.paired-runtime.v1" and .status == "PASS" and .python == "3.12.16"' "$STAGE/python-runtime-parity.json" >/dev/null
+           # Metadata omitted from the image is mounted read-only. Runtime source,
+           # dependencies and the native backend are always the immutable image.
+           code="$(docker create "${common[@]}" \
+diff --git a/scripts/porota_py312_runtime_benchmark.py b/scripts/porota_py312_runtime_benchmark.py
+index 24a3ff8..90b83dd 100644
+--- a/scripts/porota_py312_runtime_benchmark.py
++++ b/scripts/porota_py312_runtime_benchmark.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ """Isolated repeat of the qualified V3 parity vector on the exact release image."""
+ from __future__ import annotations
+-import hashlib, json, math, resource, statistics, sys, time
++import argparse, hashlib, json, math, os, resource, statistics, sys, time
+ from pathlib import Path
+ import importlib.metadata
+ 
+@@ -101,17 +101,19 @@ def exercise():
+       "native_sha256":hashlib.sha256(encoded(first["native"])).hexdigest(),
+       "synthetic_numerical_sha256":hashlib.sha256(encoded(first["numeric_values"])).hexdigest(),
+       "wall_median_20_iterations_seconds":statistics.median(wall),"cpu_median_20_iterations_seconds":statistics.median(cpu),
++      "wall_samples_seconds":wall,"cpu_samples_seconds":cpu,
+       "peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,"msgpack_backend":msgpack_backend,
+       "sqlite":sqlite3.sqlite_version,"python":sys.version.split()[0],"numpy":np.__version__,"pandas":pd.__version__,
+       "scipy":scipy.__version__,"sklearn":sklearn.__version__})
+ 
+-def main():
+-    reference=json.loads((Path(__file__).resolve().parents[1]/"tests/fixtures/rc6_py312_parity.json").read_text())
++def measurement(role, reference):
+     actual=exercise()
+     expected=reference["modern"]
+-    base=reference["baseline_resources"]
+-    assert actual["python"]=="3.12.16" and actual["msgpack_backend"]=="msgpack.fallback"
+-    for name,v in {"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
++    profiles={"baseline":("3.11.16", "2.4.6", "1.17.1", "1.9.1"),
++              "candidate":("3.12.16", "2.5.5", "1.18.1", "1.10.0")}
++    python,numpy,scipy,sklearn=profiles[role]
++    assert actual["python"]==python and actual["msgpack_backend"]=="msgpack.fallback"
++    for name,v in {"numpy":numpy,"scipy":scipy,"scikit-learn":sklearn,"pandas":"2.3.3",
+                    "ppi-client":"1.3.0","websocket-client":"1.0.0","signalrcoreppi":"0.9.2","msgpack":"1.0.2"}.items():
+         assert importlib.metadata.version(name)==v
+     av,ev=actual["vector"],expected["vector"]
+@@ -120,19 +122,22 @@ def main():
+     numbers=av["numeric_values"]; frozen=ev["numeric_values"]
+     assert len(numbers)==len(frozen)
+     assert all(math.isclose(x,y,abs_tol=1e-10,rel_tol=1e-12) for x,y in zip(numbers,frozen))
+-    # Performance is only a guardrail on a fixed reproducible synthetic
+-    # workload, not a droplet CPU/memory or market-latency prediction.
+-    ratios={k:actual[k]/base[k] for k in base}
+-    receipt={"status":"PASS","python":actual["python"],
++    # A single measurement is NOT a performance acceptance. A separate runner
++    # compares both exact images in a predeclared, same-host paired design.
++    return {"status":"MEASUREMENT_VALIDATED", "role":role, "python":actual["python"],
+              "numpy":actual["numpy"],"scipy":actual["scipy"],"sklearn":actual["sklearn"],
+              "msgpack_backend":actual["msgpack_backend"],
+              "numeric_max_abs_delta":max(abs(x-y) for x,y in zip(numbers,frozen)),
+-             "resources":{k:actual[k] for k in base},"ratios_to_offhost_311":ratios}
+-    if not (ratios["cpu_median_20_iterations_seconds"]<=1.25
+-            and ratios["wall_median_20_iterations_seconds"]<=1.5
+-            and ratios["peak_rss_kib"]<=1.15):
+-        receipt["status"]="PERFORMANCE_GUARD_BLOCKED"
+-    print(json.dumps(receipt,sort_keys=True,allow_nan=False))
+-    if receipt["status"]!="PASS": raise SystemExit(2)
++             "source_sha":os.environ["POROTA_BUILD_SHA"], "source_tree":os.environ["POROTA_CANDIDATE_TREE_SHA"],
++             "resources":{k:actual[k] for k in reference["baseline_resources"]},
++             "wall_samples_seconds":actual["wall_samples_seconds"], "cpu_samples_seconds":actual["cpu_samples_seconds"]}
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--measure", choices=("baseline","candidate"), required=True)
++    parser.add_argument("--reference", type=Path, required=True)
++    args=parser.parse_args()
++    reference=json.loads(args.reference.read_text())
++    print(json.dumps(measurement(args.measure,reference),sort_keys=True,allow_nan=False))
+ 
+ if __name__=="__main__": main()
+diff --git a/scripts/porota_py312_paired_guard.py b/scripts/porota_py312_paired_guard.py
+new file mode 100644
+index 0000000..83773ba
+--- /dev/null
++++ b/scripts/porota_py312_paired_guard.py
+@@ -0,0 +1,225 @@
++#!/usr/bin/env python3
++"""Same-run, isolated performance comparison for the qualified Python migration.
++
++Only the immutable, physically witnessed #312 artifact is the control. Its
++retention is an explicit requalification boundary: expiry is a HOLD, not a
++permission to use a mutable image, a historical timing or a weaker threshold.
++Neither image is deployed by this module.
++"""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import re
++import statistics
++import subprocess
++import tempfile
++
++from scripts import porota_actions_release as release_api
++from scripts.porota_release import verify_release
++
++BASE = {"source_sha": "130c0466bf11fbbcb1eb281c1dc8a144b5f89646",
++        "source_tree": "48cdd90ef2b0688b22ae21eb9580ea2dbd683743",
++        "image_id": "sha256:79109454385daa516aa73cf73fa0b0c7700b029ba74574e4cb1082e06401cf08",
++        "artifact_id": 17478773946, "run_id": 50894522834, "run_attempt": 1,
++        "artifact_digest": "sha256:82aaa22543c1ca63ceea473e0e5cc284486fc615b043589a8c488b4010c8ad44"}
++CPU = "cpu_median_20_iterations_seconds"
++WALL = "wall_median_20_iterations_seconds"
++RSS = "peak_rss_kib"
++LIMITS = {CPU: 1.25, WALL: 1.5, RSS: 1.15}
++ORDER = ("baseline", "candidate", "candidate", "baseline")
++PROFILES = {"baseline": ("3.11.16", "2.4.6", "1.17.1", "1.9.1"),
++            "candidate": ("3.12.16", "2.5.5", "1.18.1", "1.10.0")}
++
++
++def require(value, reason):
++    if not value:
++        raise ValueError(reason)
++
++
++def docker(*args, timeout=120):
++    return subprocess.run(["docker", *args], capture_output=True, text=True,
++                          timeout=timeout, check=True).stdout.strip()
++
++
++def image_identity(image, source, tree):
++    fields = json.loads(docker("image", "inspect", image))
++    require(len(fields) == 1 and fields[0]["Id"] == image, "BENCHMARK_IMAGE_ID")
++    env = dict(item.split("=", 1) for item in fields[0]["Config"]["Env"])
++    require(env.get("POROTA_BUILD_SHA") == source and env.get("POROTA_CANDIDATE_TREE_SHA") == tree,
++            "BENCHMARK_IMAGE_SOURCE")
++
++
++def acquire(output, repo):
++    """Reuse exact verified #312 bytes; no candidate or control rebuild."""
++    run = release_api.api(f"/actions/runs/{BASE['run_id']}")
++    release_api.validate_run(run, BASE["source_sha"])
++    require(run["run_attempt"] == BASE["run_attempt"], "BASELINE_RUN_ATTEMPT")
++    artifact = release_api.api(f"/actions/artifacts/{BASE['artifact_id']}")
++    release_api.validate_artifact(artifact, run, BASE["source_sha"])
++    require(artifact["id"] == BASE["artifact_id"] and artifact["digest"] == BASE["artifact_digest"],
++            "BASELINE_ARTIFACT_IDENTITY")
++    with tempfile.TemporaryDirectory(prefix="py312-control-", dir=output.parent) as temp:
++        root = Path(temp)
++        archive = root / "artifact.zip"
++        with archive.open("xb") as stream:
++            subprocess.run(["gh", "api", f"repos/{release_api.REPOSITORY}/actions/artifacts/{BASE['artifact_id']}/zip"],
++                           stdout=stream, stderr=subprocess.PIPE, check=True, timeout=600)
++        require(archive.stat().st_size == artifact["size_in_bytes"], "BASELINE_ARTIFACT_SIZE")
++        directory = root / "release"
++        release_api.extract_artifact(archive, directory, BASE["artifact_digest"])
++        release = verify_release(directory, expected_sha=BASE["source_sha"], expected_tree=BASE["source_tree"],
++                                 expected_image_id=BASE["image_id"], repository=repo)
++        release_api.validate_release_run(release, run)
++        docker("load", "--input", str(directory / "porota-predeploy-image.tar.gz"), timeout=600)
++        image_identity(BASE["image_id"], BASE["source_sha"], BASE["source_tree"])
++    output.write_text(json.dumps({**BASE, "comparison_run": os.environ["GITHUB_RUN_ID"],
++                                  "comparison_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}, sort_keys=True)+"\n")
++
++
++def number(value):
++    return type(value) in (int, float) and math.isfinite(value) and value > 0
++
++
++def validate_sample(sample, role, identity):
++    require(sample["status"] == "MEASUREMENT_VALIDATED" and sample["role"] == role, "BENCHMARK_SAMPLE_ROLE")
++    require((sample["python"], sample["numpy"], sample["scipy"], sample["sklearn"]) == PROFILES[role]
++            and sample["msgpack_backend"] == "msgpack.fallback", "BENCHMARK_SAMPLE_PROFILE")
++    require(all(sample[key] == identity[key] for key in ("source_sha", "source_tree")), "BENCHMARK_SAMPLE_SOURCE")
++    require(type(sample["numeric_max_abs_delta"]) in (int, float) and
++            math.isfinite(sample["numeric_max_abs_delta"]) and sample["numeric_max_abs_delta"] >= 0,
++            "BENCHMARK_NUMERIC_DELTA")
++    resources = sample["resources"]
++    require(set(resources) == set(LIMITS) and all(number(v) for v in resources.values()), "BENCHMARK_RESOURCES")
++    for key, field in ((CPU, "cpu_samples_seconds"), (WALL, "wall_samples_seconds")):
++        values = sample[field]
++        require(isinstance(values, list) and len(values) == 5 and all(number(v) for v in values)
++                and math.isclose(statistics.median(values), resources[key], rel_tol=1e-12), "BENCHMARK_SAMPLE_MEDIAN")
++
++
++def compare(samples, identities, historical):
++    require(len(samples) == len(ORDER), "BENCHMARK_PAIRED_SAMPLE_COUNT")
++    for role, sample in zip(ORDER, samples):
++        validate_sample(sample, role, identities[role])
++    profile_resources = {}
++    for role in PROFILES:
++        group = [x for x in samples if x["role"] == role]
++        profile_resources[role] = {
++            CPU: statistics.median([v for x in group for v in x["cpu_samples_seconds"]]),
++            WALL: statistics.median([v for x in group for v in x["wall_samples_seconds"]]),
++            RSS: max(x["resources"][RSS] for x in group)}
++    actual, baseline = profile_resources["candidate"], profile_resources["baseline"]
++    ratios = {key: actual[key] / baseline[key] for key in LIMITS}
++    require(set(historical) == set(LIMITS) and all(number(v) for v in historical.values()), "BENCHMARK_HISTORICAL_REFERENCE")
++    return {"status": "PASS" if all(ratios[key] <= LIMITS[key] for key in LIMITS) else "PERFORMANCE_GUARD_BLOCKED",
++            "python": PROFILES["candidate"][0], "numpy": PROFILES["candidate"][1],
++            "scipy": PROFILES["candidate"][2], "sklearn": PROFILES["candidate"][3],
++            "msgpack_backend": "msgpack.fallback", "numeric_max_abs_delta": max(x["numeric_max_abs_delta"] for x in samples),
++            "resources": actual, "baseline_resources_same_runner": baseline, "ratios_to_same_runner_311": ratios,
++            "historical_ratios_diagnostic_only": {key: actual[key] / historical[key] for key in LIMITS},
++            "thresholds_unchanged": LIMITS, "samples": samples, "order": list(ORDER)}
++
++
++def same_runner_receipt(control, run, attempt):
++    require(control == {**BASE, "comparison_run": run, "comparison_attempt": attempt}, "BENCHMARK_STALE_BASELINE_RECEIPT")
++
++
++def measure(role, identity, script, reference, affinity, label):
++    image = identity["image_id"]
++    image_identity(image, identity["source_sha"], identity["source_tree"])
++    cid = docker("create", "--pull", "never", "--network", "none", "--cap-drop", "ALL",
++                 "--security-opt", "no-new-privileges:true", "--pids-limit", "512", "--memory", "2g",
++                 "--memory-swap", "2g", "--cpus", "2", "--cpuset-cpus", affinity,
++                 "--read-only", "--no-healthcheck", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
++                 "--label", "porota.py312_benchmark="+label, "--workdir", "/app", "-e", "PYTHONPATH=/app",
++                 "-e", "PYTHONHASHSEED=0", "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
++                 "-e", "MKL_NUM_THREADS=1", "-e", "TZ=UTC", "-e", "POROTA_MODE=PRODUCTION_PAPER",
++                 "-e", "POROTA_EXECUTION_MODE=SIMULATION",
++                 "--mount", f"type=bind,src={script},dst=/benchmark/measure.py,readonly",
++                 "--mount", f"type=bind,src={reference},dst=/benchmark/reference.json,readonly",
++                 "--entrypoint", "python", image, "-B", "/benchmark/measure.py", "--measure", role,
++                 "--reference", "/benchmark/reference.json")
++    require(re.fullmatch(r"[0-9a-f]{64}", cid), "BENCHMARK_CONTAINER_ID")
++
++    def owned():
++        observed = json.loads(docker("inspect", cid))[0]
++        require(observed["Id"] == cid and observed["Image"] == image and
++                observed["Config"]["Labels"].get("porota.py312_benchmark") == label, "BENCHMARK_CONTAINER_OWNERSHIP")
++        return observed["State"]
++
++    try:
++        owned()
++        output = docker("start", "--attach", cid, timeout=90)
++        state = owned()
++        require(state["ExitCode"] == 0 and not state["OOMKilled"] and not state["Running"], "BENCHMARK_CONTAINER_EXIT")
++        sample = json.loads(output.splitlines()[-1])
++        validate_sample(sample, role, identity)
++        return sample
++    finally:
++        if owned()["Running"]:
++            docker("stop", "--time", "10", cid)
++        require(not owned()["Running"], "BENCHMARK_CONTAINER_STILL_RUNNING")
++        docker("rm", cid)
++
++
++def run_paired(args):
++    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
++    require(re.fullmatch(r"[1-9][0-9]*", run) and re.fullmatch(r"[1-9][0-9]*", attempt), "BENCHMARK_RUN_ID")
++    same_runner_receipt(json.loads(args.control.read_text()), run, attempt)
++    identity = {"source_sha": args.source_sha, "source_tree": args.source_tree, "image_id": args.image_id}
++    require(all(re.fullmatch(r"[0-9a-f]{40}", identity[key]) for key in ("source_sha", "source_tree")), "BENCHMARK_CANDIDATE_SOURCE")
++    require(re.fullmatch(r"sha256:[0-9a-f]{64}", identity["image_id"]), "BENCHMARK_CANDIDATE_IMAGE")
++    identities = {"baseline": BASE, "candidate": identity}
++    cpus = sorted(os.sched_getaffinity(0))
++    require(len(cpus) >= 2, "BENCHMARK_RUNNER_AFFINITY")
++    affinity = ",".join(map(str, cpus[:2]))
++    script, reference = args.script.resolve(strict=True), args.reference.resolve(strict=True)
++    historical = json.loads(reference.read_text())["baseline_resources"]
++    samples = [measure(role, identities[role], script, reference, affinity, f"{run}-{attempt}-{index}")
++               for index, role in enumerate(ORDER)]
++    receipt = compare(samples, identities, historical)
++    receipt.update(schema="porota.python.paired-runtime.v1", comparison_run=run, comparison_attempt=attempt,
++                   baseline=BASE, candidate=identity, cpuset=affinity, cpu_quota=2, memory_bytes=2*1024**3,
++                   benchmark_sha256=hashlib.sha256(script.read_bytes()).hexdigest(),
++                   reference_sha256=hashlib.sha256(reference.read_bytes()).hexdigest())
++    args.output.write_text(json.dumps(receipt, sort_keys=True, allow_nan=False)+"\n")
++    print(json.dumps(receipt, sort_keys=True, allow_nan=False))
++    return receipt["status"] == "PASS"
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    sub = parser.add_subparsers(dest="operation", required=True)
++    acquire_args = sub.add_parser("acquire")
++    acquire_args.add_argument("--output", type=Path, required=True)
++    acquire_args.add_argument("--repo", type=Path, default=Path.cwd())
++    pair = sub.add_parser("pair")
++    for name in ("control", "script", "reference", "output"):
++        pair.add_argument("--"+name, type=Path, required=True)
++    for name in ("image-id", "source-sha", "source-tree"):
++        pair.add_argument("--"+name, required=True)
++    args = parser.parse_args()
++    if args.operation == "acquire":
++        acquire(args.output, args.repo)
++    else:
++        try:
++            passed = run_paired(args)
++        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
++            # Preserve an honest typed failure receipt; never print raw Docker
++            # diagnostics or a PASS on missing samples or a stale control.
++            reason = str(error) if isinstance(error, ValueError) and re.fullmatch(r"BENCHMARK_[A-Z_]+", str(error)) else type(error).__name__
++            receipt = {"schema": "porota.python.paired-runtime.v1", "status": "BLOQUEADO", "reason": reason,
++                       "comparison_run": os.environ.get("GITHUB_RUN_ID"), "comparison_attempt": os.environ.get("GITHUB_RUN_ATTEMPT")}
++            args.output.write_text(json.dumps(receipt, sort_keys=True)+"\n")
++            print(json.dumps(receipt, sort_keys=True))
++            raise SystemExit(2)
++        if not passed:
++            raise SystemExit(2)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_porota_py312_paired_guard.py b/tests/test_porota_py312_paired_guard.py
+new file mode 100644
+index 0000000..c33e70d
+--- /dev/null
++++ b/tests/test_porota_py312_paired_guard.py
+@@ -0,0 +1,91 @@
++"""Regression contract for the same-run migration comparator; no Docker or provider."""
++from copy import deepcopy
++from pathlib import Path
++import math
++
++import pytest
++import yaml
++
++from scripts import porota_py312_paired_guard as guard
++
++
++IDS = {"baseline": guard.BASE, "candidate": {"source_sha": "a"*40, "source_tree": "b"*40,
++                                            "image_id": "sha256:"+"c"*64}}
++HISTORICAL = {guard.CPU: .1, guard.WALL: .1, guard.RSS: 100.0}
++
++
++def sample(role, cpu=1.0, wall=1.0, rss=100.0):
++    p, n, s, k = guard.PROFILES[role]
++    return {"status": "MEASUREMENT_VALIDATED", "role": role, "python": p, "numpy": n,
++            "scipy": s, "sklearn": k, "msgpack_backend": "msgpack.fallback", "numeric_max_abs_delta": 0.0,
++            "source_sha": IDS[role]["source_sha"], "source_tree": IDS[role]["source_tree"],
++            "resources": {guard.CPU: cpu, guard.WALL: wall, guard.RSS: rss},
++            "cpu_samples_seconds": [cpu]*5, "wall_samples_seconds": [wall]*5}
++
++
++def paired(cpu=1., wall=1., rss=100.):
++    return [sample(role, cpu, wall, rss) if role == "candidate" else sample(role) for role in guard.ORDER]
++
++
++def test_historical_slow_runner_is_diagnostic_not_an_authority():
++    result = guard.compare(paired(1.25, 1.5, 115.0), IDS, HISTORICAL)
++    assert result["status"] == "PASS"
++    assert result["ratios_to_same_runner_311"] == guard.LIMITS
++    assert result["historical_ratios_diagnostic_only"][guard.CPU] == 12.5
++
++
++@pytest.mark.parametrize("values", [(1.25001, 1., 100.), (1., 1.50001, 100.), (1., 1., 115.001)])
++def test_one_real_regression_blocks_even_if_historical_reference_looks_good(values):
++    result = guard.compare(paired(*values), IDS, {guard.CPU: 100., guard.WALL: 100., guard.RSS: 10000.})
++    assert result["status"] == "PERFORMANCE_GUARD_BLOCKED"
++
++
++@pytest.mark.parametrize("field,value", [("source_sha", "z"*40), ("source_tree", "z"*40),
++    ("role", "candidate"), ("python", "3.12.16"), ("numpy", "2.5.5"),
++    ("msgpack_backend", "msgpack._cmsgpack"), ("status", "PASS"),
++    ("numeric_max_abs_delta", math.nan), ("cpu_samples_seconds", [1.]*4),
++    ("wall_samples_seconds", [1., 1., 1., 1., 0.])])
++def test_invalid_baseline_sample_fails_closed(field, value):
++    samples = paired()
++    samples[0][field] = value
++    with pytest.raises(ValueError, match="BENCHMARK_"):
++        guard.compare(samples, IDS, HISTORICAL)
++
++
++def test_sample_median_and_abba_required():
++    samples = paired()
++    samples[1]["cpu_samples_seconds"] = [2.]*5
++    with pytest.raises(ValueError, match="BENCHMARK_SAMPLE_MEDIAN"):
++        guard.compare(samples, IDS, HISTORICAL)
++    samples = paired()
++    with pytest.raises(ValueError, match="BENCHMARK_PAIRED_SAMPLE_COUNT"):
++        guard.compare(samples[:3], IDS, HISTORICAL)
++    with pytest.raises(ValueError, match="BENCHMARK_SAMPLE_ROLE"):
++        guard.compare([samples[1], samples[0], samples[2], samples[3]], IDS, HISTORICAL)
++
++
++def test_receipt_is_bound_to_exact_artifact_and_same_run():
++    receipt = {**guard.BASE, "comparison_run": "123", "comparison_attempt": "1"}
++    guard.same_runner_receipt(receipt, "123", "1")
++    for key in ("artifact_digest", "image_id", "source_tree", "comparison_run", "comparison_attempt"):
++        bad = deepcopy(receipt)
++        bad[key] = "wrong"
++        with pytest.raises(ValueError, match="BENCHMARK_STALE_BASELINE_RECEIPT"):
++            guard.same_runner_receipt(bad, "123", "1")
++
++
++def test_workflow_pairs_exact_candidate_and_opaque_baseline_before_code_tests():
++    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/porota-predeploy-v2.yml").read_text())
++    job = workflow["jobs"]["artifact-gate"]
++    assert job["permissions"] == {"contents": "read", "actions": "read"}
++    steps = job["steps"]
++    names = [step["name"] for step in steps]
++    acquire = steps[names.index("Acquire immutable Python 3.11 migration comparator (offhost)")]
++    gate = steps[names.index("Test code and actual PAPER HTTP behavior on the same image")]
++    assert acquire["env"] == {"GH_TOKEN": "${{ github.token }}"}
++    assert "GH_TOKEN" not in gate.get("env", {})
++    assert "porota_py312_paired_guard pair" in gate["run"]
++    assert "--script \"$STAGE/application/scripts/porota_py312_runtime_benchmark.py\"" in gate["run"]
++    assert gate["run"].index("porota_py312_paired_guard pair") < gate["run"].index("scripts/porota_ci.py")
++    assert "porota.python.paired-runtime.v1" in gate["run"]
++    assert names.count("Build candidate exactly once") == 1
