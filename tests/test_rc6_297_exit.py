@@ -1,7 +1,13 @@
-"""Exercise recovery at the real scanner/broker boundary, with a simulated strategy."""
+"""Historical offline recovery algorithm and current native scanner isolation.
+
+The legacy observer is deliberately called by this fixture only, after native
+PAPER has completed. Live PAPER no longer evaluates retrospective diagnostics.
+"""
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+
+import json
 
 import pytest
 
@@ -24,6 +30,7 @@ def scanner(tmp_path, monkeypatch):
     broker = PaperBroker(store, clock_fn=lambda: clock[0], require_supervisor=True,
                          daily_loss_pct=None)
     calls = []
+    pending, latest_admitted = {}, [{}]
     policy = dict(state="PASS", open_positions=1, limit=2)
 
     def buy(q, at):
@@ -37,6 +44,7 @@ def scanner(tmp_path, monkeypatch):
             _, error = broker._timed_admission(q, connection=db, features=features)
             assert not error
             features["sector_locked"] = policy.copy()
+        latest_admitted[0] = features
         return False, "SYNTHETIC_LATER_VETO", None
 
     monkeypatch.setattr(broker, "_decide_fixed_income", buy)
@@ -46,7 +54,7 @@ def scanner(tmp_path, monkeypatch):
                         positions=policy["open_positions"], limit=policy["limit"]))
 
     def tick(second, *, ready=True, generation="a", event=None, reader=None,
-             funded=True, fresh=True, settlement="A-24HS"):
+             funded=True, fresh=True, settlement="A-24HS", legacy_observer=True):
         clock[0] = at = stamp(second)
         event_at = stamp(second if event is None else event)
         with store.connect() as db:
@@ -63,6 +71,27 @@ def scanner(tmp_path, monkeypatch):
                    trade_at=event_at, book_at=event_at, quote_at=at)
         broker.on_quote(q, scanner_receipt=row, allow_new_openings=funded,
                         opening_block_reason="" if funded else "NO_BUDGET", observation_only=not funded)
+        if not legacy_observer:
+            return row
+        # The historical algorithm is retained only as an isolated offline
+        # diagnostic. The native scanner now leaves an honest unknown marker.
+        features = {}
+        with store.connect() as db:
+            if row.get("decision_key"):
+                raw = db.execute("SELECT features_json FROM paper_decisions WHERE decision_key=?",
+                                 (row["decision_key"],)).fetchone()
+                if raw:
+                    features = json.loads(raw[0])
+        if not ready:
+            if not features:
+                features = broker.decide(q)[3]
+            if features.get("exit_signal_shadow"):
+                features["exit_signal_shadow"] = shadow.observe(store, q, at, lambda: buy(q, at))
+                if row.get("decision_state") == "RECORDED":
+                    row["exit_signal_shadow"] = features["exit_signal_shadow"]
+        elif row.get("action") == "BUY":
+            features = latest_admitted[0]
+        shadow.follow(pending, q, row, features, funded=funded)
         return row
     return tick, store, policy, calls
 
@@ -184,3 +213,23 @@ def test_signal_requires_independent_second_exit_recheck(scanner, monkeypatch):
 
     monkeypatch.setattr(PaperBroker, "_timed_admission", lose_lock)
     assert tick(10)["exit_shadow_recovery"]["state"] == "EXIT_UNVERIFIED"
+
+
+
+def test_native_veto_and_fresh_recheck_do_not_run_legacy_observer(scanner, monkeypatch):
+    tick, store, _, calls = scanner
+    monkeypatch.setattr(shadow, "observe", lambda *a, **kw: pytest.fail("inline learning"))
+    monkeypatch.setattr(shadow, "follow", lambda *a, **kw: pytest.fail("inline correlation"))
+    blocked = tick(0, ready=False, legacy_observer=False)
+    assert blocked["action"] == "HOLD"
+    assert blocked["exit_signal_shadow"]["state"] == "NO_VERIFICADO"
+    assert "exit_shadow_recovery" not in blocked
+    assert calls == []
+    recovered = tick(10, legacy_observer=False)
+    assert recovered["action"] == "BUY"
+    assert "exit_shadow_recovery" not in recovered
+    assert calls == [stamp(10)]
+    with store.connect() as db:
+        assert [r[0] for r in db.execute("SELECT action FROM paper_decisions ORDER BY id")] == ["HOLD", "BUY"]
+        assert db.execute("SELECT reason FROM trade_gate_evaluations").fetchone()[0] == "SYNTHETIC_LATER_VETO"
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
