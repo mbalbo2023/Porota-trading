@@ -998,6 +998,12 @@ class Projection:
             paper_evidence.decision_terms(row, features, {**detail, "reason":row["reason"]}, payload,
                                           frozen_quote=frozen_quotes.get(row.get("decision_key")))
             row["previous_state"] = features.get("previous_state")
+            shadow_marker = (payload.get("inputs_used", {}).get("size_diagnostics") or {}).get("preselection_shadow") if payload else None
+            from rc6_debt_capacity_facts import SCHEMA as FI_CAPACITY_SCHEMA
+            if isinstance(shadow_marker, dict) and shadow_marker.get("schema") == FI_CAPACITY_SCHEMA:
+                from rc6_shadow_runtime.debt_capacity_replay import read_result
+                row["debt_capacity_shadow"] = read_result(s.path, row["decision_key"],
+                                                        source_connection=s.connection, now=self.now)
         return page
 
     def balances(self):
