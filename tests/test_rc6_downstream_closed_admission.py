@@ -223,3 +223,62 @@ def test_downstream_learning_closed_uses_all_native_market_clocks():
     assert runtime.downstream_learning_closed(at(18, 0))
     assert not runtime.downstream_learning_closed(at(15, 0, day=8))  # AR holiday, US OPEN
     assert runtime.downstream_learning_closed(at(15, 0, day=25))  # both CLOSED
+
+
+def test_native_legacy_lane_calls_capture_not_model(tmp_path, monkeypatch):
+    from rc6_shadow_runtime import family_execution, legacy_family, tenure
+    from rc6_paper_selection_contract import ledger_source_identity
+    files = EvidenceFiles(tmp_path/"dynamic-shadow")
+    with files as owner:
+        owner.path(family_execution.JOURNAL).touch()
+        owner.path(tenure.FILE).touch()
+    worker = SimpleNamespace(paper_selection_owner=False, downstream_paper=True,
+        market_provider="IOL_REST", files=files, database=tmp_path/"paper.db",
+        source_paths={}, _legacy_tenure_no_due=None)
+    called = []
+    monkeypatch.setattr("rc6_paper_selection_contract.ledger_source_identity", lambda path: "dataset")
+    monkeypatch.setattr(family_execution, "continue_open_cases", lambda *a, **kw: pytest.fail("family model in OPEN"))
+    monkeypatch.setattr(tenure, "advance", lambda *a, **kw: pytest.fail("tenure model in OPEN"))
+    def capture(*a, **kw):
+        called.append("family")
+        return {"active": True, "status": "BACKLOG", "backlog": 1}
+    def capture_due(*a, **kw):
+        called.append("tenure")
+        return {"due": 1, "status": "CAPTURED_RAW_ONLY", "captured": 1}
+    monkeypatch.setattr(legacy_family, "capture", capture)
+    monkeypatch.setattr(tenure, "continue_due", capture_due)
+    runtime.ShadowRuntime._continue_legacy_cases(worker, OPEN)
+    assert called == ["family", "tenure"]
+
+
+def test_closed_legacy_replay_precedes_new_full_shadow_cut(tmp_path, monkeypatch):
+    from rc6_shadow_runtime import family_execution, legacy_family, tenure, spot_exit_replay
+    database = tmp_path/"paper.db"
+    database.touch()
+    files = EvidenceFiles(tmp_path/"dynamic-shadow")
+    with files as owner:
+        owner.path(family_execution.JOURNAL).touch()
+        owner.path(tenure.FILE).touch()
+    called = []
+    worker = SimpleNamespace(market_provider="IOL_REST", files=files, defer_audit=False,
+        tick=lambda *a, **kw: pytest.fail("new model must not outrun captured inputs"))
+    class Stop:
+        done = False
+        def is_set(self):
+            return self.done
+        def wait(self, sec):
+            self.done = True
+    monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **kw: worker)
+    monkeypatch.setattr(runtime.os, "nice", lambda _: None)
+    monkeypatch.setattr(spot_exit_replay, "run_closed", lambda *a, **kw: called.append("exit"))
+    monkeypatch.setattr("rc6_paper_selection_contract.ledger_source_identity", lambda path: "dataset")
+    def drain(*a, **kw):
+        called.append("family")
+        return {"active": True, "status": "BACKLOG", "backlog": 1}
+    def replay(*a, **kw):
+        called.append("tenure")
+        return {"pending": 0, "status": "DRAINED", "replayed": 1}
+    monkeypatch.setattr(legacy_family, "drain", drain)
+    monkeypatch.setattr(tenure, "replay_due", replay)
+    runtime.run_worker(database, Stop(), clock_fn=lambda: CLOSED, downstream_paper=True)
+    assert called == ["exit", "family", "tenure"]
