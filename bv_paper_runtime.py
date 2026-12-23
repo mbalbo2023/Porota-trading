@@ -237,8 +237,13 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
             connection.row_factory = None
         if not connection.in_transaction:
             connection.execute("BEGIN")
-        inventory = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
-            FROM financial_instrument_catalog""").fetchall()
+        # This inventory and all downstream consumers use positional fields.
+        # Restrict tuple materialization to this cursor; the shared catalogue
+        # cut and any independently reviewed rows retain their original factory.
+        with closing(connection.cursor()) as cursor:
+            cursor.row_factory = None
+            inventory = cursor.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,settlement_source
+                FROM financial_instrument_catalog""").fetchall()
         reference_keys = reference_plan(connection, inventory, scan_keys, now, routes=routes,
                                         identity_counts=identity_counts, daily_only=daily_only,
                                         row_causes=row_causes)

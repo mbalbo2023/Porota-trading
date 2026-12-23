@@ -745,19 +745,32 @@ def _sealed_bridge(worker,journal,seal,*,clock,stop):
     return {**result,"active":False,"status":"DEFERRED_CLOSE_BRIDGED","receipt":completed}
 
 
+# Failed custody scans can be expensive. Retrying uses the ordinary CLOSED
+# poll only, never a timer or a new worker; a different source gets its turn.
+_ARCHIVE_RETRY_SECONDS = 300
+
+
 def _archive_completed(worker,path,*,clock,stop):
     from pathlib import Path
     from .deferred_archive import archive_epoch,archive_inventory
     from rc6_paper_selection_contract import root
+    retry = getattr(worker,"_deferred_archive_retry",None)
+    if retry is not None and retry[0]==path and time.monotonic()<retry[1]:
+        return {"archive_state":"NO_VERIFICADO"}
+    # A move can leave a new PREPARED destination even after a previous
+    # empty restart scan, so invalidate that proof before every move attempt.
+    worker._deferred_archive_recovery_checked=False
     try:
         outcome=archive_epoch(path,root(worker.database),clock=clock,stop=stop)
-        inventory=archive_inventory(Path(worker.root).parent)
+        worker._deferred_archive_retry=None
+        inventory=archive_inventory(Path(worker.root).parent,clock=clock,stop=stop)
         return {"archive_state":outcome["state"],"archived_epochs":inventory.get("archived_epochs"),
                 "archive_physical_bytes":inventory.get("archive_physical_bytes"),
                 "archive_inventory_state":inventory.get("state")}
     except (ValueError,OSError,sqlite3.Error,TypeError,KeyError,AttributeError):
         # Already bridged learning remains authoritative. Raw evidence was
         # not deleted; a prepared but moved archive stays in private custody.
+        worker._deferred_archive_retry=(path,time.monotonic()+_ARCHIVE_RETRY_SECONDS)
         return {"archive_state":"NO_VERIFICADO"}
 
 
@@ -779,19 +792,29 @@ def progress_deferred_close(worker, *, clock, stop):
             if paths:
                 archive=_archive_completed(worker,paths[0],clock=clock,stop=stop)
                 return {"active":False,"status":"DEFERRED_ARCHIVE_COMPLETED" if archive["archive_state"]=="LOCAL_ARCHIVE_VERIFIED" else "DEFERRED_ARCHIVE_UNVERIFIED",**archive}
-            # On restart verify any prepared archive left by a process
-            # stopped after its atomic rename. One bounded scan, never live.
+            # Verify prepared moves left by any interruption, including a
+            # native-window crossing in this same process. Only a terminal
+            # complete scan marks recovery checked; NOT_DUE and faults retry.
             if not getattr(worker,"_deferred_archive_recovery_checked",False):
                 from .deferred_archive import recover_one_prepared,archive_inventory
-                worker._deferred_archive_recovery_checked=True
+                if time.monotonic()<getattr(worker,"_deferred_archive_recovery_retry_after",0):
+                    return {"active":False,"status":"DEFERRED_ARCHIVE_UNVERIFIED","archive_state":"NO_VERIFICADO"}
                 try:
                     recovered=recover_one_prepared(Path(worker.root).parent,root(worker.database),clock=clock,stop=stop)
                     if recovered["state"]=="LOCAL_ARCHIVE_VERIFIED":
-                        inventory=archive_inventory(Path(worker.root).parent)
+                        worker._deferred_archive_recovery_retry_after=0
+                        inventory=archive_inventory(Path(worker.root).parent,clock=clock,stop=stop)
                         return {"active":False,"status":"DEFERRED_ARCHIVE_COMPLETED","archive_state":recovered["state"],
                                 "archived_epochs":inventory.get("archived_epochs"),"archive_physical_bytes":inventory.get("archive_physical_bytes"),
                                 "archive_inventory_state":inventory.get("state")}
+                    if recovered["state"] in {"NO_PREPARED_ARCHIVE","NOT_CREATED"}:
+                        worker._deferred_archive_recovery_checked=True
+                        worker._deferred_archive_recovery_retry_after=0
+                    else:
+                        worker._deferred_archive_recovery_retry_after=time.monotonic()+_ARCHIVE_RETRY_SECONDS
+                        return {"active":False,"status":"DEFERRED_ARCHIVE_UNVERIFIED","archive_state":"NO_VERIFICADO"}
                 except (ValueError,OSError,sqlite3.Error,TypeError,KeyError,AttributeError):
+                    worker._deferred_archive_recovery_retry_after=time.monotonic()+_ARCHIVE_RETRY_SECONDS
                     return {"active":False,"status":"DEFERRED_ARCHIVE_UNVERIFIED","archive_state":"NO_VERIFICADO"}
             return {"active":False,"status":"DEFERRED_NOT_ACTIVE"}
         if len(active)!=1:

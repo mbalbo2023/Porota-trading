@@ -231,6 +231,77 @@ def test_closed_idle_avoids_empty_sqlite_writer_but_keeps_due_heartbeat_and_new_
         worker.tick('2026-08-28T18:01:04-03:00')
 
 
+@pytest.mark.parametrize('at', ['2026-12-23T10:20:00-03:00', '2026-12-23T11:00:00-03:00'])
+def test_live_empty_ticks_keep_two_second_poll_but_do_not_take_writer(store, monkeypatch, at):
+    from bl_candle_engine import _live_candle_wait
+    start=datetime.fromisoformat(at)
+    worker=SampleMaterializer(store)
+    worker.tick(start,clock_fn=lambda:start)
+    initial=rows(store,'candle_worker_state')[0]
+    connect=store.connect
+    monkeypatch.setattr(store,'connect',lambda:pytest.fail('EMPTY_LIVE_WRITER'))
+    now=start+timedelta(seconds=2)
+    idle=worker.tick(now,clock_fn=lambda:now)
+    assert idle['cursor']==0 and idle['versions']==0 and idle['state']=='RUNNING'
+    assert _live_candle_wait(idle,now,False)==2
+    # Live idle is not authorization for the closed-only EOD follower.
+    assert 'next_poll_seconds' not in idle
+    monkeypatch.setattr(store,'connect',connect)
+    assert rows(store,'candle_worker_state')[0]==initial
+    # A real new sample must be processed on its next ordinary poll, even
+    # before the next idle heartbeat would be owed.
+    store.add_quote(quote(at=(start-timedelta(minutes=1)).isoformat()))
+    consumed=worker.tick(now,clock_fn=lambda:now)
+    assert consumed['cursor']==1 and consumed['versions']>=1
+    assert rows(store,'candle_worker_state')[0]['heartbeat_at']==stamp(now)
+    due=now+timedelta(seconds=10)
+    worker.tick(due,clock_fn=lambda:due)
+    assert rows(store,'candle_worker_state')[0]['heartbeat_at']==stamp(due)
+
+
+def test_live_idle_wait_observes_native_pending_bar_boundary(store, monkeypatch):
+    from contextlib import closing
+    from bl_candle_engine import _insert_sampled_trade, _live_candle_wait
+    close=datetime.fromisoformat('2026-12-23T10:21:00-03:00')
+    event=close-timedelta(seconds=5)
+    early=close-timedelta(milliseconds=350)
+    store.state(mode='PRODUCTION_PAPER',real_orders_sent=0)
+    worker=SampleMaterializer(store)
+    worker.tick(event,clock_fn=lambda:event)
+    with closing(store.connect()) as c, c:
+        assert _insert_sampled_trade(c,('GGAL','ACCIONES','BYMA','ARS','A-24HS'),
+            source='IOL_REST_TRADE_SAMPLE',event=stamp(event),received=stamp(event),
+            price='100',receipt_id='a'*64,wire_sha256='a'*64,cash_multiplier='1')
+    connect=store.connect
+    monkeypatch.setattr(store,'connect',lambda:pytest.fail('OPEN_BAR_WRITER'))
+    pending=worker.tick(early,clock_fn=lambda:early)
+    assert pending['next_bar_end']==stamp(close) and pending['versions']==0
+    assert _live_candle_wait(pending,early,False)==pytest.approx(.35)
+    monkeypatch.setattr(store,'connect',connect)
+    consumed=worker.tick(close,clock_fn=lambda:close)
+    assert consumed['versions']==1
+    assert len(rows(store,'candle_versions'))==1
+
+
+def test_candle_worker_closes_owned_sqlite_connections_on_success_and_error(store, monkeypatch):
+    worker=SampleMaterializer(store)
+    original_connect=store.connect
+    connections=[]
+    def tracked():
+        connection=original_connect()
+        connections.append(connection)
+        return connection
+    monkeypatch.setattr(store,'connect',tracked)
+    worker.tick(END)
+    worker.status(END,'STOPPED')
+    with pytest.raises(ValueError,match='retrocedió'):
+        worker.tick(AT)
+    assert len(connections)==3
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError,match='closed'):
+            connection.execute('SELECT 1')
+
+
 def test_misma_marca_temporal_distinto_precio_es_conflicto(store):
     store.add_quote(quote(price='100',at=AT))
     store.add_quote(quote(price='101',at=AT))

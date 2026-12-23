@@ -239,3 +239,24 @@ def test_future_lifecycle_rejects_short_or_nonfull_notional_policy(tmp_path):
         assert str(exc) == "FUTURES_FULL_NOTIONAL_RESERVE_REQUIRED"
     else:
         raise AssertionError("partial notional reserve must fail closed")
+
+
+def test_future_cash_checks_only_the_two_required_schema_tables(tmp_path):
+    from contextlib import closing
+    store = Store(tmp_path / 'scope.sqlite')
+    FamilyPaperExecutor(store)
+    at = '2026-10-05T12:00:00-03:00'
+    with closing(store.connect()) as db:
+        db.execute('CREATE TABLE unrelated_history(id INTEGER)')
+        reads = []
+        db.set_trace_callback(lambda sql: reads.append(sql) if 'FROM sqlite_master' in sql else None)
+        assert future_cash_effect(store, 'ARS', at, connection=db) == 0
+        assert len(reads) == 1
+        assert 'name IN' in reads[0]
+        assert 'paper_family_lifecycle_events' in reads[0] and 'paper_family_lifecycle' in reads[0]
+    # A view is not the required table, and missing schema still fails closed.
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE paper_family_lifecycle(id INTEGER)')
+        db.execute('CREATE VIEW paper_family_lifecycle_events AS SELECT 1')
+        with pytest.raises(RuntimeError, match='FUTURES_PARENT_SCHEMA_REQUIRED'):
+            future_cash_effect(store, 'ARS', at, connection=db)

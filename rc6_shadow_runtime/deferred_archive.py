@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import tempfile
 
-from co_market_sessions_hf6 import byma_paper_spot_phase
+from .learning_clock import downstream_learning_closed
 from rc6_dynamic_universe.common import digest,stamp
 from rc6_paper_selector_schedule import planned_session_seal
 from .deferred_learning import Journal,PHYSICAL_BYTES,FREE_FLOOR_BYTES
@@ -44,13 +44,25 @@ def _fd_private(fd,maximum):
     return s
 
 
-def _file_digest(path,*,stop=None):
+def _require_closed(clock,stop):
+    # The PAPER spot clock is not the end of A3 or US observation. Keep this
+    # guard SHADOW-only and independent from PAPER admission.
+    if stop is not None and stop.is_set():
+        raise ValueError("DEFERRED_ARCHIVE_NOT_DUE")
+    at=stamp(clock()) if clock is not None else None
+    if at is not None and not downstream_learning_closed(at):
+        raise ValueError("DEFERRED_ARCHIVE_NOT_DUE")
+    return at
+
+
+def _file_digest(path,*,stop=None,clock=None):
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,"rb") as stream:
         before=_fd_private(stream.fileno(),PHYSICAL_BYTES)
         sha=hashlib.sha256();size=0
         while True:
             if stop is not None and stop.is_set():raise ValueError("DEFERRED_ARCHIVE_INTERRUPTED")
+            _require_closed(clock,None)
             chunk=stream.read(1024**2)
             if not chunk:break
             size+=len(chunk)
@@ -68,7 +80,7 @@ def _sync_dir(path):
     finally:os.close(fd)
 
 
-def _write_manifest(path,value):
+def _write_manifest(path,value,*,guard=None):
     payload={"payload":value,"digest":digest(value)}
     data=json.dumps(payload,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
     if len(data)>MAX_MANIFEST:raise ValueError("DEFERRED_ARCHIVE_MANIFEST_BOUND")
@@ -80,6 +92,7 @@ def _write_manifest(path,value):
         temp=Path(f.name)
         try:
             f.write(data);f.flush();os.fsync(f.fileno())
+            if guard is not None:guard()
             os.replace(temp,path);_sync_dir(path.parent)
         finally:temp.unlink(missing_ok=True)
 
@@ -117,8 +130,10 @@ def archive_epoch(path,paper_root,*,clock,stop):
     """
     path=Path(path).absolute(); src=path.parent; live=src.parent
     if (path.name!="shadow-cuts.sqlite" or live.name!="dynamic-shadow-deferred" or
-            not NAME.fullmatch(src.name) or stop.is_set() or byma_paper_spot_phase(stamp(clock()))!="CLOSED"):
+            not NAME.fullmatch(src.name)):
         raise ValueError("DEFERRED_ARCHIVE_NOT_DUE")
+    def guard():return _require_closed(clock,stop)
+    guard()
     _dir(live);_dir(src)
     if shutil.disk_usage(live).free<FREE_FLOOR_BYTES:raise ValueError("DEFERRED_ARCHIVE_RESERVE")
     lock=os.open(src/"deferred-writer.lock",os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -127,38 +142,46 @@ def archive_epoch(path,paper_root,*,clock,stop):
         for suffix in ("-journal","-wal","-shm"):
             p=path.with_name(path.name+suffix)
             if p.exists() or p.is_symlink():raise ValueError("DEFERRED_ARCHIVE_SIDECAR_PRESENT")
+        guard()
         coords=_bridge(path,paper_root)
         if src.name!=coords["session"]+"-"+coords["producer_epoch"]:raise ValueError("DEFERRED_ARCHIVE_EPOCH_MISMATCH")
-        raw=_file_digest(path,stop=stop)
+        raw=_file_digest(path,stop=stop,clock=clock)
         parent=live.parent/"dynamic-shadow-deferred-archive"
         parent.mkdir(mode=0o700,exist_ok=True)
         if _dir(parent).st_dev!=_dir(live).st_dev or _dir(src).st_dev!=_dir(parent).st_dev:
             raise ValueError("DEFERRED_ARCHIVE_DEVICE_MISMATCH")
         dest=parent/src.name
         if dest.exists() or dest.is_symlink():raise ValueError("DEFERRED_ARCHIVE_DESTINATION_EXISTS")
-        if stop.is_set() or byma_paper_spot_phase(stamp(clock()))!="CLOSED":raise ValueError("DEFERRED_ARCHIVE_NOT_DUE")
         prepared={"schema":SCHEMA,"state":"ARCHIVE_PREPARED",**coords,**raw,
-                  "prepared_at":stamp(clock()).isoformat(),"external_custody":"NOT_CLAIMED","disposal":"NOT_AUTHORIZED"}
-        _write_manifest(src/MANIFEST,prepared)
+                  "prepared_at":guard().isoformat(),"external_custody":"NOT_CLAIMED","disposal":"NOT_AUTHORIZED"}
+        _write_manifest(src/MANIFEST,prepared,guard=guard)
+        # A phase crossing during manifest fsync must not authorize the move.
+        # The intact PREPARED source can be retried in the next global CLOSED.
+        guard()
         os.rename(src,dest)
         _sync_dir(live);_sync_dir(parent);_sync_dir(live.parent)
-        if _file_digest(dest/path.name)!=raw:raise ValueError("DEFERRED_ARCHIVE_READBACK_MISMATCH")
-        verified={**prepared,"state":"LOCAL_ARCHIVE_VERIFIED","verified_at":stamp(clock()).isoformat()}
-        _write_manifest(dest/MANIFEST,verified)
+        # Once moved, finish directory fsync regardless of phase. If the
+        # native window opened, retain PREPARED in destination for recovery.
+        guard()
+        if _file_digest(dest/path.name,stop=stop,clock=clock)!=raw:raise ValueError("DEFERRED_ARCHIVE_READBACK_MISMATCH")
+        verified={**prepared,"state":"LOCAL_ARCHIVE_VERIFIED","verified_at":guard().isoformat()}
+        _write_manifest(dest/MANIFEST,verified,guard=guard)
         if _read_manifest(dest/MANIFEST)!=verified:raise ValueError("DEFERRED_ARCHIVE_MANIFEST_INVALID")
         return {"state":"LOCAL_ARCHIVE_VERIFIED","raw_bytes":raw["raw_bytes"],"session":coords["session"]}
     finally:os.close(lock)
 
 
-def archive_inventory(artifacts):
+def archive_inventory(artifacts,*,clock=None,stop=None):
     """Bounded small-manifest inventory; does not rehash full DBs each poll."""
     parent=Path(artifacts).absolute()/"dynamic-shadow-deferred-archive"
     count=0;raw_bytes=0;unverified=0
     try:
+        _require_closed(clock,stop)
         if not parent.exists() and not parent.is_symlink():return {"state":"NOT_CREATED","archived_epochs":0,"archive_physical_bytes":0}
         _dir(parent)
         with os.scandir(parent) as entries:
             for item in entries:
+                _require_closed(clock,stop)
                 count+=1
                 if count>MAX_ARCHIVE_EPOCHS:raise ValueError("DEFERRED_ARCHIVE_INVENTORY_BOUND")
                 directory=Path(item.path);_dir(directory)
@@ -181,10 +204,13 @@ def recover_one_prepared(artifacts,paper_root,*,clock,stop):
     """Restart recovery for a rename completed before final manifest fsync."""
     parent=Path(artifacts).absolute()/"dynamic-shadow-deferred-archive"
     if not parent.exists() and not parent.is_symlink():return {"state":"NOT_CREATED"}
-    if stop.is_set() or byma_paper_spot_phase(stamp(clock()))!="CLOSED":return {"state":"NOT_DUE"}
+    def guard():return _require_closed(clock,stop)
+    try:guard()
+    except ValueError:return {"state":"NOT_DUE"}
     _dir(parent)
     with os.scandir(parent) as entries:
         for idx,item in enumerate(entries):
+            guard()
             if idx>=MAX_ARCHIVE_EPOCHS:raise ValueError("DEFERRED_ARCHIVE_INVENTORY_BOUND")
             directory=Path(item.path);_dir(directory)
             if not NAME.fullmatch(item.name):raise ValueError("DEFERRED_ARCHIVE_EPOCH_MISMATCH")
@@ -195,12 +221,14 @@ def recover_one_prepared(artifacts,paper_root,*,clock,stop):
             fd=os.open(directory/"deferred-writer.lock",os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
             try:
                 _fd_private(fd,4096);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                guard()
                 proof=_bridge(path,paper_root)
-                raw=_file_digest(path,stop=stop)
+                raw=_file_digest(path,stop=stop,clock=clock)
                 if any(manifest.get(k)!=v for k,v in {**proof,**raw}.items()):raise ValueError("DEFERRED_ARCHIVE_READBACK_MISMATCH")
-                verified={**manifest,"state":"LOCAL_ARCHIVE_VERIFIED","verified_at":stamp(clock()).isoformat()}
-                _write_manifest(directory/MANIFEST,verified)
+                verified={**manifest,"state":"LOCAL_ARCHIVE_VERIFIED","verified_at":guard().isoformat()}
+                _write_manifest(directory/MANIFEST,verified,guard=guard)
                 if _read_manifest(directory/MANIFEST)!=verified:raise ValueError("DEFERRED_ARCHIVE_MANIFEST_INVALID")
                 return {"state":"LOCAL_ARCHIVE_VERIFIED","raw_bytes":raw["raw_bytes"],"session":proof["session"]}
             finally:os.close(fd)
+    guard()
     return {"state":"NO_PREPARED_ARCHIVE"}

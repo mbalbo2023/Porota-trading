@@ -165,3 +165,42 @@ def test_hold_records_only_the_checks_that_ran_and_the_first_veto(tmp_path, monk
     assert trace["checks"][-1]["inputs"] == {
         "minimum": broker.signal_min_samples, "samples": 0, "window_minutes": broker.signal_window_minutes}
     assert "hard_safety" not in warmup and "candidate" not in warmup
+
+
+def test_native_a3_future_retains_exact_book_evidence_without_reading_iol_cache(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from contextlib import closing
+    from rc6_futures_visor import VisorFuturesFeed
+    from tests.test_rc6_visor_futures import frame, instant
+
+    feed = VisorFuturesFeed(book_seconds=120, trade_seconds=900)
+    feed.start_session(instant('17:11:00'))
+    feed.record(frame(281258, '17:11:01'), instant('17:11:02'))
+    q = feed.active_quotes(instant('17:11:03'))['DLR/ENE27']
+    seen = []
+    def cached(symbol):
+        seen.append(symbol)
+        return {'source': 'IOL_MCP', 'state': 'READY', 'symbol': symbol}
+    monkeypatch.setattr(iol_adapter, 'read_for_decision', cached)
+    store = PaperStore(str(tmp_path / 'paper.db'))
+    assert store.record_decision('a3-native', q, 'HOLD', Decimal('0.12'), 'fixture', {})
+    assert seen == []  # Native A3 has no equivalent IOL symbol/venue cache row.
+    # Keep the ordinary IOL nonbinding evidence path exactly as before.
+    assert store.record_decision('spot', quote(), 'HOLD', Decimal('0.12'), 'fixture', {})
+    assert seen == [quote().symbol]
+    with closing(store.connect()) as db:
+        row = db.execute("SELECT payload_json,payload_sha256 FROM decision_evidence_snapshots WHERE decision_key='a3-native'").fetchone()
+        evidence = json.loads(row['payload_json'])
+        assert sha256(row['payload_json'].encode()).hexdigest() == row['payload_sha256']
+        assert evidence['schema'] == 'rc6.decision-inputs.v1'
+        assert evidence['quote_used']['a3_book_evidence'] == q.a3_book_evidence
+        assert evidence['quote_used']['financial_contract']['symbol'] == q.symbol
+        assert evidence['decision']['final_result'] == 'HOLD'
+        assert evidence['runtime']['real_money_authorized'] is False
+        iol = evidence['inputs_used']['iol']
+        assert iol['state'] == 'NOT_CAPTURED'
+        assert iol['reason'] == 'A3_NATIVE_FUTURES_IOL_CACHE_NOT_APPLICABLE'
+        assert iol['decision_effect'] == 'NO_FACTUAL_BINDING'
+        spot = json.loads(db.execute("SELECT payload_json FROM decision_evidence_snapshots WHERE decision_key='spot'").fetchone()[0])
+        assert spot['inputs_used']['iol']['state'] == 'READY'
+        assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0] == 0

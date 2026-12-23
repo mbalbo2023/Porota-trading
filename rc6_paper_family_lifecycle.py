@@ -1716,7 +1716,8 @@ def future_cash_effect(store, currency, at, *, connection=None, exclusive=False)
             return future_cash_effect(store, currency, point, connection=owned, exclusive=exclusive)
     required = {"paper_family_lifecycle_events", "paper_family_lifecycle"}
     tables = {row[0] for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        "SELECT name FROM sqlite_master WHERE type='table' AND "
+        "name IN ('paper_family_lifecycle_events','paper_family_lifecycle')")}
     if not required.issubset(tables):
         raise RuntimeError("FUTURES_PARENT_SCHEMA_REQUIRED")
     register_exact_time_sql(connection)

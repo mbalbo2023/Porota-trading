@@ -282,7 +282,12 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
     contract = asdict(q.contract) if q.contract is not None else None
     # IOL is read only from its existing atomic cache.  This never invokes
     # the collector, changes gates or changes the factual PAPER action.
-    if include_iol:
+    # Native sequenced A3 futures have a distinct market and contract key;
+    # a symbol-only IOL spot cache is not a comparable observation. Preserve
+    # their exact A3 receipt below, without materializing that unrelated cache.
+    native_a3 = (include_iol and q.asset_class == "FUTUROS" and q.market == "A3"
+                 and q.metadata_source == "A3_VISOR_SEQUENCED")
+    if include_iol and not native_a3:
         try:
             from iol_shadow_decision_input_rc6 import read_for_decision
             iol_input = read_for_decision(q.symbol)
@@ -309,7 +314,8 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
             "state": "NOT_CAPTURED",
             "quality": "UNKNOWN",
             "freshness": "UNKNOWN",
-            "reason": "NON_CANDIDATE_DECISION_NO_IOL_CACHE_READ",
+            "reason": ("A3_NATIVE_FUTURES_IOL_CACHE_NOT_APPLICABLE" if native_a3 else
+                       "NON_CANDIDATE_DECISION_NO_IOL_CACHE_READ"),
             "coverage": {},
         }
     inputs_used = dict(detail) if isinstance(detail, dict) else {"detail": detail}

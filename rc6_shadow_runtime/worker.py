@@ -1649,6 +1649,43 @@ class _PaperPublicationCursor:
         return attempted
 
 
+def _runtime_failure_location(exc):
+    """Extract only scalar coordinates; a worker must never own traceback frames.
+
+    The innermost frame's f_back chain retains a failed tick's full inputs and
+    outputs even after Python clears the exception variable. Confine traceback
+    traversal to this short-lived call; preserve the deepest reviewed site.
+    """
+    # Only a reviewed source location is published. Never
+    # persist exception text, SQL, paths or a traceback.
+    allowed = {
+        "rc6_dynamic_universe/runtime.py": "runtime",
+        "rc6_shadow_runtime/worker.py": "worker",
+        "rc6_shadow_runtime/preopen.py": "preopen",
+        "rc6_dynamic_universe/promotion.py": "promotion",
+        "rc6_shadow_runtime/stages.py": "stages",
+        "rc6_shadow_runtime/families.py": "families",
+        "rc6_shadow_runtime/lab.py": "lab",
+        "rc6_shadow_runtime/entry_signals.py": "entry_signals",
+        "rc6_shadow_runtime/funnel.py": "funnel",
+        "rc6_shadow_runtime/source_reads.py": "source_reads",
+        "rc6_shadow_runtime/read_contract.py": "read_contract",
+        "rc6_shadow_runtime/persistence.py": "persistence",
+        "rc6_shadow_runtime/cold_audit.py": "cold_audit",
+        "rc6_audit_evidence/sqlite_snapshot.py": "snapshot",
+        "rc6_dynamic_universe/common.py": "common",
+        "rc6_dynamic_universe/live.py": "live",
+    }
+    location = {}
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        filename = frame.f_code.co_filename.replace("\\", "/")
+        for suffix, module in allowed.items():
+            if filename.endswith("/" + suffix):
+                location["error_module"] = module
+                location["error_line"] = line
+    return location
+
+
 def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     """Existing runtime owns the process/restart loop; only evidence is written."""
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
@@ -2054,32 +2091,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         failure["runtime_deadline_expired"] = (
                             getattr(exc, "rc6_deadline_expired", None) is True)
                     if isinstance(exc, (sqlite3.Error, ValueError)):
-                        # Only a reviewed source location is published. Never
-                        # persist exception text, SQL, paths or a traceback.
-                        allowed = {
-                            "rc6_dynamic_universe/runtime.py": "runtime",
-                            "rc6_shadow_runtime/worker.py": "worker",
-                            "rc6_shadow_runtime/preopen.py": "preopen",
-                            "rc6_dynamic_universe/promotion.py": "promotion",
-                            "rc6_shadow_runtime/stages.py": "stages",
-                            "rc6_shadow_runtime/families.py": "families",
-                            "rc6_shadow_runtime/lab.py": "lab",
-                            "rc6_shadow_runtime/entry_signals.py": "entry_signals",
-                            "rc6_shadow_runtime/funnel.py": "funnel",
-                            "rc6_shadow_runtime/source_reads.py": "source_reads",
-                            "rc6_shadow_runtime/read_contract.py": "read_contract",
-                            "rc6_shadow_runtime/persistence.py": "persistence",
-                            "rc6_shadow_runtime/cold_audit.py": "cold_audit",
-                            "rc6_audit_evidence/sqlite_snapshot.py": "snapshot",
-                            "rc6_dynamic_universe/common.py": "common",
-                            "rc6_dynamic_universe/live.py": "live",
-                        }
-                        for frame, line in traceback.walk_tb(exc.__traceback__):
-                            filename = frame.f_code.co_filename.replace("\\", "/")
-                            for suffix, module in allowed.items():
-                                if filename.endswith("/" + suffix):
-                                    failure["error_module"] = module
-                                    failure["error_line"] = line
+                        failure.update(_runtime_failure_location(exc))
                     failure["runtime_sql_diagnostics"] = _runtime_sql_status(
                         getattr(worker, "last_sqlite_diagnostics", None))
                     with worker.files as files:

@@ -258,10 +258,21 @@ def iol_gateway_reader_needs_reattach(error):
 
 
 def _identity(value, *, daily_reference=False):
-    if (not isinstance(value, (tuple, list)) or len(value) != 5
-            or any(type(part) is not str for part in value)):
-        raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
-    symbol, family, market, currency, term = value
+    # Scope refreshes validate thousands of exact native tuples. Avoid a
+    # generator per key without skipping any coordinate or changing the
+    # original validation of tuple/list subclasses or malformed inputs.
+    if type(value) is tuple or type(value) is list:
+        if len(value) != 5:
+            raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
+        symbol, family, market, currency, term = value
+        if (type(symbol) is not str or type(family) is not str or type(market) is not str
+                or type(currency) is not str or type(term) is not str):
+            raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
+    else:
+        if (not isinstance(value, (tuple, list)) or len(value) != 5
+                or any(type(part) is not str for part in value)):
+            raise ValueError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
+        symbol, family, market, currency, term = value
     # Index closes have no scanner, depth, stream or settlement authority.
     if (daily_reference and family == "INDICES" and market == "BYMA"
             and SYMBOL.fullmatch(symbol) and currency in ("ARS", "USD") and term in TERMS):
