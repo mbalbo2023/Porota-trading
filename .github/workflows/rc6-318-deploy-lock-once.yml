@@ -1,4 +1,4 @@
-name: "RC6 #318 · deploy lock holder READ_ONLY"
+name: "RC6 #318 · scheduler launcher custody READ_ONLY"
 on:
   push:
     branches: [audit/rc6-318-deploy-lock-readonly-20261223]
@@ -27,18 +27,17 @@ jobs:
           ref: a4a4c23706f306fa7850bd9105ff0913f4e552bd
           path: installed-code
           persist-credentials: false
-      - name: Verify exact reviewed observer and product head; local lock parser fixtures
+      - name: Verify exact custody probe and product head
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          test "$(git hash-object scripts/dashboard_audit_236/lock_holders_318.py)" = c7295a94315458e78fc8336155a205fc35495137
-          test "$(git hash-object scripts/dashboard_audit_236/fixtures/test_lock_holders_318.py)" = b2d9133250505d6aca6fbf516482039fa4035c6a
+          test "$(git hash-object scripts/dashboard_audit_236/launcher_custody_318.py)" = 2e0e130ce3b849f7db6d063f479b8d5fd497af8a
           test "$(git -C installed-code rev-parse HEAD)" = a4a4c23706f306fa7850bd9105ff0913f4e552bd
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 93404f89ce82dc656edc63f6ce150eae21aa9089
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 55c7c2b9239ef7f2f492ab7807f33db250c343e2
-          python3 -B -m unittest discover -s scripts/dashboard_audit_236/fixtures -p test_lock_holders_318.py
-      - name: Observe kernel lock holders and custody, without lock acquisition
+          python3 -B -c 'import ast,pathlib;ast.parse(pathlib.Path("scripts/dashboard_audit_236/launcher_custody_318.py").read_text())'
+      - name: Observe exact installed launcher metadata and SHA-256 only
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -47,13 +46,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           umask 077
-          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B scripts/dashboard_audit_236/lock_holders_318.py --output "$RUNNER_TEMP/lock318.json"
-          cat "$RUNNER_TEMP/lock318.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B scripts/dashboard_audit_236/launcher_custody_318.py --output "$RUNNER_TEMP/launcher318.json"
+          cat "$RUNNER_TEMP/launcher318.json"
       - name: Preserve sanitized evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-318-lock-readonly-${{ github.run_id }}
-          path: ${{ runner.temp }}/lock318.json
+          name: rc6-318-launcher-readonly-${{ github.run_id }}
+          path: ${{ runner.temp }}/launcher318.json
           retention-days: 30
           if-no-files-found: warn
