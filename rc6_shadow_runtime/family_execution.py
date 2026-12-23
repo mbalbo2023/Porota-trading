@@ -245,49 +245,62 @@ def continue_open_cases(files, source_loader, as_of, *, dataset):
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, INDEX_BYTES)
         connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         connection.execute("BEGIN IMMEDIATE")
-        active = {}
-        bytes_read = 0
-        for *stored_key, raw in connection.execute("""SELECT o.family,o.instrument,o.currency,o.reference,o.payload FROM family_cases AS o
-            WHERE o.dataset=? AND o.state='OPEN' AND o.family IN ('FCI','BONOS','LETRAS','OBLIGACIONES')
-              AND NOT EXISTS (SELECT 1 FROM family_cases AS c
-                WHERE (c.dataset,c.family,c.instrument,c.currency,c.reference,c.state)=
-                    (o.dataset,o.family,o.instrument,o.currency,o.reference,'CLOSED'))
-            ORDER BY o.family,o.instrument,o.currency,o.reference LIMIT ?""", (dataset, INDEX_ROWS+1)):
-            bytes_read += len(raw)
-            if len(active) == INDEX_ROWS or bytes_read > INDEX_BYTES:
-                return {**result, "status": "LEGACY_CASE_BUDGET_EXCEEDED"}
-            row = _validated(json.loads(raw), FAMILIES, at)
-            actual_key = tuple(row[k] for k in KEY)
-            if row["state"] != "OPEN" or actual_key != tuple(stored_key):
-                raise ValueError("SHADOW_LEGACY_CASE_IDENTITY_MISMATCH")
-            active[actual_key] = row
-        if not active:
-            return result
-        result = {"active": len(active), "updated": 0, "status": "LEGACY_EXISTING_CASES_ONLY"}
-        sources = source_loader()
-        for families, evaluate in _evaluators():
-            prior = [r for r in active.values() if r["family"] in families]
-            if not prior:
-                continue
-            if time.monotonic() > deadline:
-                raise ValueError("SHADOW_LEGACY_CASE_BUDGET_EXCEEDED")
-            rows = evaluate(dict(sources, OPEN_FAMILY_CASES=prior, TENURE_OBSERVE=True),
-                            at, continuation_only=True)
-            for original in rows:
-                row = _validated(original, families, at)
-                old = active.get(tuple(row.get(k) for k in KEY))
-                if (old is None or row["state"] not in ("OPEN", "CLOSED")
-                        or row.get("basis") != old.get("basis") or stamp(row["source_at"]) < stamp(old["source_at"])
-                        or _cash(row["entry_cash"]) != _cash(old["entry_cash"])
-                        or stamp(row["entry_at"]) != stamp(old["entry_at"])):
-                    continue
-                if row != old:
-                    if row["state"] == "CLOSED":
-                        row = {**row, "legacy_continuation": LEGACY_CLOSE_SCOPE}
-                    recorded = _record(connection, dataset, row, at)
-                    result["updated"] += int(recorded["state"] in ("OPEN", "CLOSED"))
+        return _continue_on_connection(connection, source_loader, at, dataset, deadline)
+
+
+def _continue_on_connection(connection, source_loader, at, dataset, deadline):
+    """The same compatibility evaluator; caller owns one atomic transaction.
+
+    A verified CLOSED replay supplies the *original* OPEN clock and inputs,
+    not today's latest archive or the current execution clock.
+    """
+    from co_market_sessions_hf6 import byma_paper_spot_open
+    if not byma_paper_spot_open(at):
+        raise ValueError("SHADOW_LEGACY_OBSERVATION_NOT_OPEN")
+    result = {"active": 0, "updated": 0, "status": "NO_EXISTING_CASES"}
+    active = {}
+    bytes_read = 0
+    for *stored_key, raw in connection.execute("""SELECT o.family,o.instrument,o.currency,o.reference,o.payload FROM family_cases AS o
+        WHERE o.dataset=? AND o.state='OPEN' AND o.family IN ('FCI','BONOS','LETRAS','OBLIGACIONES')
+          AND NOT EXISTS (SELECT 1 FROM family_cases AS c
+            WHERE (c.dataset,c.family,c.instrument,c.currency,c.reference,c.state)=
+                (o.dataset,o.family,o.instrument,o.currency,o.reference,'CLOSED'))
+        ORDER BY o.family,o.instrument,o.currency,o.reference LIMIT ?""", (dataset, INDEX_ROWS+1)):
+        bytes_read += len(raw)
+        if len(active) == INDEX_ROWS or bytes_read > INDEX_BYTES:
+            return {**result, "status": "LEGACY_CASE_BUDGET_EXCEEDED"}
+        row = _validated(json.loads(raw), FAMILIES, at)
+        actual_key = tuple(row[k] for k in KEY)
+        if row["state"] != "OPEN" or actual_key != tuple(stored_key):
+            raise ValueError("SHADOW_LEGACY_CASE_IDENTITY_MISMATCH")
+        active[actual_key] = row
+    if not active:
+        return result
+    result = {"active": len(active), "updated": 0, "status": "LEGACY_EXISTING_CASES_ONLY"}
+    sources = source_loader()
+    for families, evaluate in _evaluators():
+        prior = [r for r in active.values() if r["family"] in families]
+        if not prior:
+            continue
         if time.monotonic() > deadline:
             raise ValueError("SHADOW_LEGACY_CASE_BUDGET_EXCEEDED")
+        rows = evaluate(dict(sources, OPEN_FAMILY_CASES=prior, TENURE_OBSERVE=True),
+                        at, continuation_only=True)
+        for original in rows:
+            row = _validated(original, families, at)
+            old = active.get(tuple(row.get(k) for k in KEY))
+            if (old is None or row["state"] not in ("OPEN", "CLOSED")
+                    or row.get("basis") != old.get("basis") or stamp(row["source_at"]) < stamp(old["source_at"])
+                    or _cash(row["entry_cash"]) != _cash(old["entry_cash"])
+                    or stamp(row["entry_at"]) != stamp(old["entry_at"])):
+                continue
+            if row != old:
+                if row["state"] == "CLOSED":
+                    row = {**row, "legacy_continuation": LEGACY_CLOSE_SCOPE}
+                recorded = _record(connection, dataset, row, at)
+                result["updated"] += int(recorded["state"] in ("OPEN", "CLOSED"))
+    if time.monotonic() > deadline:
+        raise ValueError("SHADOW_LEGACY_CASE_BUDGET_EXCEEDED")
     return result
 
 
@@ -313,6 +326,11 @@ def publish(files, sources, at, dataset, *, closed_observation=False):
         report = run(files, dict(sources, TENURE_OBSERVE=True), at, dataset=dataset, overflow=extra,
                      include_legacy_closed=closed_observation)
         report.update(_observation_scope(closed_observation))
+        if closed_observation and files.root.name=="dynamic-shadow":
+            from .legacy_family import replay_status
+            legacy = replay_status(files)
+            if legacy is not None:
+                report["legacy_existing_case_open_replay"] = legacy
         if extra:
             size, rows = 0, []
             for row in extra[:INDEX_ROWS]:
