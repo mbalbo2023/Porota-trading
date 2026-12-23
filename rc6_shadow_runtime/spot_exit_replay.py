@@ -57,6 +57,8 @@ def _writer(database):
         identity TEXT NOT NULL, algorithm TEXT NOT NULL, cursor INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS positions(paper_id TEXT PRIMARY KEY,last_id INTEGER NOT NULL,
           last_sha TEXT NOT NULL,state_json TEXT NOT NULL);""")
+    from .debt_capacity_replay import OUTPUT_SCHEMA
+    conn.executescript(OUTPUT_SCHEMA)
     return conn
 
 
@@ -227,6 +229,8 @@ def run_closed(database,as_of,*,clock=None):
             raise ValueError("SPOT_EXIT_REPLAY_SOURCE_CHANGED")
         if not meta:
             out.execute("INSERT INTO meta VALUES(1,?,?,0)",(source_identity,ALGORITHM))
+        from .debt_capacity_replay import drain as drain_debt
+        debt=drain_debt(source,out,as_of,clock=clock)
         cursor=meta["cursor"] if meta else 0
         highest=source.execute("SELECT coalesce(max(id),0) FROM paper_spot_exit_facts").fetchone()[0]
         if highest<cursor:
@@ -252,7 +256,8 @@ def run_closed(database,as_of,*,clock=None):
                  "SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())!=("PRODUCTION_PAPER",0):
             raise ValueError("SPOT_EXIT_REPLAY_SOURCE_CHANGED")
         out.execute("UPDATE meta SET cursor=? WHERE id=1",(cursor,))
-        return {"state":"BACKLOG" if cursor<highest else "DRAINED","processed":count,"cursor":cursor,"highest":highest}
+        return {"state":"BACKLOG" if cursor<highest or debt["state"]=="BACKLOG" else "DRAINED",
+                "processed":count,"cursor":cursor,"highest":highest,"debt_capacity":debt}
 
 
 def read_position(database,paper_id,*,source_connection=None,now=None):
