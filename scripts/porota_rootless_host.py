@@ -42,6 +42,14 @@ PROJECT = "io.porota.project"
 DB_RELATIVE = Path("data/paper_v17/observer_v17.db")
 # The in-market IOL collector may hold the shared lock for up to 210 s.
 DEPLOY_LOCK_WAIT_SECONDS = 240
+DEPLOY_ADMISSION_LOCK = "deploy-admission.lock"
+SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
+# Reviewed stable bootstrap v1 bytes; no acceptance of arbitrary host source.
+# A future launcher revision must explicitly pin the reviewed predecessor
+# digest(s) before its own promotion; unknown host bytes fail closed.
+LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da704a54e0f0a"
+# Successful initial rootless Promote #183, product merge #1144 (642654b7).
+BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -519,6 +527,80 @@ def user_lock(path, *, wait_seconds=0):
         yield
     finally:
         os.close(fd)
+
+
+def private_lock_fd(path, uid, *, create=False, existing_fd=None):
+    """Open or validate the exact named regular private lock; never replace it."""
+    path = no_alias(path)
+    fd = existing_fd
+    try:
+        if fd is None:
+            flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        meta, named = os.fstat(fd), path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and
+                meta.st_nlink == 1 and not meta.st_mode & 0o077 and
+                (meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino), "SCHEDULER_LOCK_UNSAFE")
+        return fd
+    except (Hold, OSError) as exc:
+        if fd is not None and existing_fd is None:
+            os.close(fd)
+        raise Hold("SCHEDULER_LOCK_UNSAFE") from exc
+
+
+def scheduler_launcher_plan(identity):
+    """Read-only review of installed v1/v2 launcher; exact owner and bytes."""
+    from scripts.porota_rootless_jobs import LAUNCHER
+    path = no_alias(identity.state / SCHEDULER_LAUNCHER)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            meta, named = os.fstat(fd), path.lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and
+                    meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == 0o600 and
+                    (meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino) and
+                    meta.st_size <= 16384, "SCHEDULER_LAUNCHER_UNSAFE")
+            raw = os.read(fd, 16385)
+            require(len(raw) == meta.st_size, "SCHEDULER_LAUNCHER_UNSAFE")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise Hold("SCHEDULER_LAUNCHER_UNSAFE") from exc
+    target = LAUNCHER.encode()
+    observed = hashlib.sha256(raw).hexdigest()
+    expected = hashlib.sha256(target).hexdigest()
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
+            "expected_sha256": expected}, target
+
+
+def install_scheduler_launcher(identity, plan):
+    """Only called under deploy.lock EX after native safety gates/health."""
+    observed, target = scheduler_launcher_plan(identity)
+    require(observed == plan, "SCHEDULER_LAUNCHER_CHANGED")
+    updated = plan["sha256"] != plan["expected_sha256"]
+    if updated:
+        atomic_write(identity.state / SCHEDULER_LAUNCHER, target)
+    confirmed, _ = scheduler_launcher_plan(identity)
+    require(confirmed["sha256"] == plan["expected_sha256"], "SCHEDULER_LAUNCHER_INSTALL_MISMATCH")
+    return {"sha256": confirmed["sha256"], "previous_sha256": plan["sha256"],
+            "updated": updated, "protocol": "WRITER_INTENT_V2"}
+
+
+@contextmanager
+def deploy_owner_lock(identity, *, wait_seconds, admission):
+    """Do not admit new readers while a closed-window v2 deploy drains.
+
+    The initial v1 upgrade still needs a natural EX acquisition. The advisory
+    admission gate never replaces the real main lock or deferred/EXIT guards.
+    """
+    deadline = time.monotonic() + wait_seconds
+    scope = (user_lock(identity.state / DEPLOY_ADMISSION_LOCK, wait_seconds=wait_seconds)
+             if admission else nullcontext())
+    with scope:
+        remaining = max(0., deadline - time.monotonic()) if admission else wait_seconds
+        with user_lock(identity.state / "deploy.lock", wait_seconds=remaining):
+            yield
 
 
 class Docker:
@@ -2411,7 +2493,19 @@ class Host:
         }
         private_dir(self.identity.state)
         wait_seconds = DEPLOY_LOCK_WAIT_SECONDS if transition is None else 0
-        with user_lock(self.identity.state / "deploy.lock", wait_seconds=wait_seconds):
+        # Advisory only: a known v2 launcher can honor writer intent, and
+        # PREOPEN/OPEN must not suppress new source jobs for this drain. The
+        # authoritative deferred and EXIT checks remain under the main EX lock.
+        admission = False
+        if transition is None and (self.identity.state / "current.json").exists():
+            from co_market_sessions_hf6 import byma_paper_spot_phase
+            try:
+                seen_launcher, _ = scheduler_launcher_plan(self.identity)
+                admission = (seen_launcher["sha256"] == seen_launcher["expected_sha256"]
+                             and byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED")
+            except Hold:
+                pass  # No writer intent without verified launcher custody.
+        with deploy_owner_lock(self.identity, wait_seconds=wait_seconds, admission=admission):
             if guard:
                 guard()
             daemon_id = self.boundary()
@@ -2433,6 +2527,10 @@ class Host:
                          current.get("cleanup", {}).get("state") == "COMPLETE" and not current.get("roles"))),
                         "CURRENT_STATE_UNVERIFIED")
             self.check_inventory(current, allow_empty_migration=transition is not None)
+            launcher_plan = scheduler_launcher_plan(self.identity)[0] if transition is None else None
+            if launcher_plan is not None:
+                self.receipt["scheduler_admission"] = {"state": "PREFLIGHT_OK", "writer_intent": admission,
+                    "launcher_sha256": launcher_plan["sha256"]}
             if transition is not None:
                 self.receipt["migration_pending"] = True
             if current:
@@ -2617,6 +2715,9 @@ class Host:
                 if host_sources:
                     self.receipt["phase"] = "PRESERVED_HOST_SOURCES"
                     self.receipt["preserved_host_sources"] = install_preserved_sources(host_sources)
+                if launcher_plan is not None:
+                    self.receipt["phase"] = "SCHEDULER_LAUNCHER"
+                    self.receipt["scheduler_launcher"] = install_scheduler_launcher(self.identity, launcher_plan)
                 self.receipt.update({"state": "VALIDADO_RUNTIME", "real_orders_sent": 0,
                                      "operating_mode": "PRODUCTION_PAPER", "execution_mode": "SIMULATION"})
                 if current:

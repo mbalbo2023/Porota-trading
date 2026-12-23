@@ -1279,6 +1279,8 @@ class DeploymentFailureTests(unittest.TestCase):
         self.identity = host.Identity(os.getuid(), os.getgid(), "test", self.home)
         host.private_dir(self.identity.store)
         host.private_dir(self.identity.state)
+        from scripts.porota_rootless_jobs import LAUNCHER
+        host.atomic_write(self.identity.state / host.SCHEDULER_LAUNCHER, LAUNCHER.encode())
         (self.root / "data/paper_v17").mkdir(parents=True)
         with sqlite3.connect(self.root / host.DB_RELATIVE) as connection:
             connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
@@ -1638,6 +1640,18 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertFalse(manager.receipt["transition_started"])
         self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
         self.assertEqual(manager.receipt["phase"], "PAPER_EXIT_CONTINUITY_PREFLIGHT")
+        self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
+
+    def test_open_window_does_not_close_reader_admission(self):
+        manager = self.manager(previous=True)
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), \
+             patch.object(manager, "deferred_preflight",
+                          side_effect=host.Hold("DEFERRED_LEARNING_CONTINUITY_BLOCKED")):
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
+                manager.deploy(self.root, SHA, TREE, "next")
+        self.assertFalse(manager.receipt["scheduler_admission"]["writer_intent"])
+        self.assertFalse((self.identity.state / host.DEPLOY_ADMISSION_LOCK).exists())
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
         self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
 
     def test_open_spot_blocks_before_docker_load(self):
