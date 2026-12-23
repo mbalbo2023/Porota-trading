@@ -367,6 +367,16 @@ def render_execution(p, path):
         if payload.get("prospective_intraday_replay")=="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT":
             header += notice("Observación SHADOW al cierre con fuentes disponibles al reloj del corte. "
                              "Oportunidades intradía no capturadas: no verificadas; no se reconstruye la rueda.")
+        legacy = payload.get("legacy_existing_case_open_replay")
+        if isinstance(legacy, dict):
+            counters = [legacy.get(k) for k in ("applied", "backlog", "gaps")]
+            if all(type(n) is int and n >= 0 for n in counters):
+                header += notice(f"Continuación de casos SHADOW existentes · registro acumulado: "
+                                 f"{counters[0]} observaciones de rueda reproducidas al cierre, "
+                                 f"{counters[1]} pendientes, {counters[2]} brechas. "
+                                 "No acredita nuevas oportunidades intradía ni operaciones PAPER.")
+            else:
+                header += notice("Continuación de casos SHADOW existentes: cobertura no verificada.")
         if attrs.get("generation"):
             header += (f"<details class='source-line'><summary>Identificar el recibo</summary>"
                        f"<p>Identificador del corte · <code>{attrs['generation']}</code></p>"
