@@ -656,16 +656,27 @@ class DispatcherTests(unittest.TestCase):
         os.close(namespace["lock"])
 
     def test_launcher_v2_admission_stops_before_current_and_import(self):
-        if os.getuid() == 0:
-            self.skipTest("stable launcher rejects root identity by contract")
         account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
         output, namespace = io.StringIO(), {}
         with host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK), \
              patch.object(setup.pwd, "getpwuid", return_value=account), redirect_stdout(output), \
              self.assertRaises(SystemExit) as stopped:
             exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), namespace)
+        failure = json.loads(output.getvalue())
+        if os.getuid() == 0:
+            # Native replay deliberately runs as capability-denied namespace
+            # UID0. Verify the real identity gate; do not skip or fake UID.
+            # The exact image's ordinary botuser suite runs the positive path.
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(failure["state"], "BLOQUEADO")
+            self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("lock", namespace)
+            self.assertNotIn("admission", namespace)
+            return
         self.assertEqual(stopped.exception.code, 0)
-        self.assertEqual(json.loads(output.getvalue())["failure_signature"], "DEPLOY_IN_PROGRESS")
+        self.assertEqual(failure["state"], "SKIPPED")
+        self.assertEqual(failure["failure_signature"], "DEPLOY_IN_PROGRESS")
         os.close(namespace["lock"])
 
 
@@ -873,8 +884,6 @@ class FairAdmissionTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), target)
 
     def test_v2_launcher_can_execute_predecessor_module_without_new_api(self):
-        if os.getuid() == 0:
-            self.skipTest("stable launcher rejects root identity by contract")
         sha = "a" * 40
         state = self.identity.state
         base = state / "releases" / sha / "source" / "scripts"
@@ -889,6 +898,17 @@ class FairAdmissionTests(unittest.TestCase):
         child = subprocess.run([sys.executable, "-I", "-B", "-c", code,
                 str(self.identity.home), str(state / host.SCHEDULER_LAUNCHER)],
                 text=True, capture_output=True, timeout=3)
+        if os.getuid() == 0:
+            # Even a complete, otherwise valid predecessor fixture must not
+            # be imported under namespace UID0. Keep positive compatibility
+            # coverage in the ordinary nonroot exact-image suite.
+            self.assertEqual(child.returncode, 1, child.stdout + child.stderr)
+            failure = json.loads(child.stdout)
+            self.assertEqual(failure["state"], "BLOQUEADO")
+            self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("LEGACY_OK", child.stdout)
+            return
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
         self.assertEqual(child.stdout.strip(), "LEGACY_OK")
 
