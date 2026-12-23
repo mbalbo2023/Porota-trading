@@ -88,7 +88,7 @@ def test_journal_exclusive_owner_and_replay_idempotent(tmp_path,monkeypatch):
         "EXECUTION_MODE":"SIMULATION","REAL_ORDER_CAPABILITY":"BLOCKED","ALLOW_REAL_ORDERS":"false"}.items():
         monkeypatch.setenv(key,value)
     from scripts.rc6_source_cycle_dispatch import postclose_window
-    now=postclose_window(date(2026,10,5))[0]+timedelta(seconds=1)
+    now=postclose_window(date(2026,10,5))[0]+timedelta(hours=1,seconds=1)
     with sqlite3.connect(db) as c:
         c.execute("ALTER TABLE observer_state ADD COLUMN session_state TEXT NOT NULL DEFAULT 'CLOSED'")
     worker=SimpleNamespace(database=db);stop=Event()
