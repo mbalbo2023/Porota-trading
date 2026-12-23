@@ -373,11 +373,14 @@ def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
-    connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
+    written = connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
       (decision_key,captured_at,schema_version,payload_sha256,payload_json)
       VALUES(?,?,?,?,?)""",
       (evidence["decision_key"], evidence["captured_at"], DECISION_EVIDENCE_SCHEMA,
        evidence_hash, evidence_json))
+    if written.rowcount == 1 and evidence.get("decision", {}).get("reason") == "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY":
+        from rc6_debt_capacity_facts import locate
+        locate(connection, evidence, evidence_hash)
     return evidence_hash
 
 
@@ -654,8 +657,10 @@ class PaperStore:
         init_spot_exit_fact_schema(self)
         init_financial_schema(self)
         from rc6_monthly_learning import SOURCE_SCHEMA as monthly_learning_schema
+        from rc6_debt_capacity_facts import LOCATOR_SCHEMA
         with self.connect() as c:
             c.executescript(monthly_learning_schema)
+            c.executescript(LOCATOR_SCHEMA)
         from rc6_paper_family_lifecycle import init_schema as init_family_lifecycle_schema
         init_family_lifecycle_schema(self)
         # The parent owns this migration. Runtime children only read the FI
@@ -4127,12 +4132,9 @@ class PaperBroker:
                     # plan, decision and veto remain indivisible in PAPER.
                     from rc6_fixed_income_paper_model import SCHEMA as MODEL
                     if not maturity_entry and income_plan.get("paper_model") == MODEL:
-                        from rc6_shadow_runtime.debt_capacity import preselect
-                        observed_model = features.get("model_entry")
-                        features["size_diagnostics"]["preselection_shadow"] = preselect(
-                            contract=q.contract, cost=cost_policy, at=at, entry_price=entry,
-                            model=observed_model.get("detail") if isinstance(observed_model, dict) else None,
-                            sizing=features["size_diagnostics"])
+                        from rc6_debt_capacity_facts import marker
+                        features["size_diagnostics"]["preselection_shadow"] = marker(
+                            at=at, entry_price=entry, fee_digest=cost_receipt["policy_sha256"])
                 return False, income_capacity_error, None
             qty = reviewed_quantity
         if family == "OPCIONES" and features.get("strategy") == "OPTION_LONG_UNDERLYING_TREND_PAPER_V1":
