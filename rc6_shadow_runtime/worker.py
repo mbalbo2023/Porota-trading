@@ -29,6 +29,7 @@ from .persistence import (EvidenceFiles, EvidencePayloadLimit, canonical_ascii_c
                           checkpoint_ascii_chunks)
 from .audit_spool import AuditSpool
 from . import cold_audit, preopen_revision
+from .learning_clock import downstream_learning_closed
 from .checkpoint_parts import CheckpointParts
 from .timing import (POLL_SECONDS, PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
                      PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
@@ -1030,9 +1031,9 @@ class ShadowRuntime:
         return reports, errors
 
     def _continue_legacy_cases(self, at):
-        # Existing SHADOW obligations may finish on a current, real OPEN
-        # observation without reviving full OPEN analytics or PAPER coupling.
-        from . import family_execution, tenure
+        # Preserve actual OPEN evidence for existing SHADOW obligations only.
+        # Neither family valuation nor tenure scoring executes in this lane.
+        from . import family_execution, legacy_family, tenure
         from rc6_paper_selection_contract import ledger_source_identity
         if (self.paper_selection_owner or not self.downstream_paper or self.market_provider != "IOL_REST"
                 or session_context(at)["phase"] != "OPEN"):
@@ -1042,13 +1043,12 @@ class ShadowRuntime:
         dataset = ledger_source_identity(self.database)
         with self.files as files:
             try:
-                family = family_execution.continue_open_cases(
-                    files, lambda: self._sources(only={"IOL_FAMILY_REFERENCE", "IOL_MCP"})[0],
-                    at, dataset=dataset)
-                if family["active"] or family["status"] != "NO_EXISTING_CASES":
-                    LOG.info("SHADOW_LEGACY_FAMILY_CONTINUATION %s provider_requests=0", family)
+                family = legacy_family.capture(files, self.source_paths, at, dataset=dataset)
+                if family["active"] or family["status"] not in ("NO_EXISTING_CASES", "NOT_DUE"):
+                    LOG.info("SHADOW_LEGACY_FAMILY_CAPTURE status=%s backlog=%s gaps=%s provider_requests=0",
+                             family["status"], family.get("backlog"), family.get("gaps"))
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
-                LOG.warning("SHADOW_LEGACY_FAMILY_CONTINUATION_UNAVAILABLE")
+                LOG.warning("SHADOW_LEGACY_FAMILY_CAPTURE_UNAVAILABLE")
             try:
                 path = files.path(tenure.FILE)
                 if path.is_file():
@@ -1056,12 +1056,13 @@ class ShadowRuntime:
                     token = (dataset, stamp(at).astimezone(TZ).date(), stat.st_ino, stat.st_size, stat.st_mtime_ns)
                     if token != self._legacy_tenure_no_due:
                         result = tenure.continue_due(files, self.database, at, dataset)
-                        if result["due"]:
-                            LOG.info("SHADOW_LEGACY_TENURE_CONTINUATION %s provider_requests=0", result)
-                        else:
+                        if result["due"] or str(result.get("status", "")).startswith("NO_VERIFICADO"):
+                            LOG.info("SHADOW_LEGACY_TENURE_CAPTURE status=%s due=%s captured=%s provider_requests=0",
+                                     result.get("status"), result["due"], result.get("captured"))
+                        elif result["due"] == 0:
                             self._legacy_tenure_no_due = token
             except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
-                LOG.warning("SHADOW_LEGACY_TENURE_CONTINUATION_UNAVAILABLE")
+                LOG.warning("SHADOW_LEGACY_TENURE_CAPTURE_UNAVAILABLE")
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
@@ -1157,7 +1158,7 @@ class ShadowRuntime:
                 (self.downstream_paper and live_selection)):
             raise ValueError("PAPER_SELECTOR_WRONG_OWNER")
         if (self.downstream_paper and self.market_provider == "IOL_REST"
-                and session_context(at)["phase"] != "CLOSED"):
+                and not downstream_learning_closed(at)):
             raise ValueError("SHADOW_NEW_CLOSED_WORK_OUTSIDE_CLOSED")
         with self.files as files, ExitStack() as stack:
             spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
@@ -1592,6 +1593,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     pending_paper_publication = None
     pending_paper_since = None
     last_legacy_continuation = None
+    other_native_session_wait = False
     # Legacy non-isolated workloads keep their startup cadence. The
     # downstream IOL worker is not the PAPER selector; rootless Deploy V2
     # does not require manufacturing twelve CLOSED analytics cuts.
@@ -1622,16 +1624,17 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
             def crossed_into_live():
                 if not downstream_iol:
                     return False
-                phase = session_context(clock_fn())["phase"]
-                if phase == "CLOSED":
+                current = clock_fn()
+                phase = session_context(current)["phase"]
+                if phase == "CLOSED" and downstream_learning_closed(current):
                     return False
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
                 return True
             if live_selection and downstream_paper:
                 closed_uncertainty = None
                 stalled_witness = stalled_until = None
-                # PAPER owns scheduling and the preopen. SHADOW only performs
-                # the old optional learning step after a committed PAPER cut.
+                # PAPER owns scheduling and the preopen. SHADOW only captures
+                # committed causal inputs and legacy factual observations.
                 from rc6_paper_selection_contract import FILE, root
                 from rc6_paper_selection_reader import read_paper_operational_selection
                 from .live_learning import advance_from_paper,_deferred_root_exists,publish_deferred_status,strict_downstream
@@ -1678,15 +1681,15 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     except (OSError, ValueError, KeyError, TypeError):
                         LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
                     # The regular committed-input capture has priority. This
-                    # separately scheduled compatibility action also works
-                    # when no new PAPER publication exists.
+                    # existing compatibility capture also works when no new
+                    # PAPER publication exists; no model runs during OPEN.
                     now = time.monotonic()
                     if last_legacy_continuation is None or now-last_legacy_continuation >= POLL_SECONDS:
                         last_legacy_continuation = now
                         try:
                             worker._continue_legacy_cases(clock_fn())
                         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
-                            LOG.warning("SHADOW_LEGACY_CASE_CONTINUATION_UNAVAILABLE")
+                            LOG.warning("SHADOW_LEGACY_CASE_CAPTURE_UNAVAILABLE")
                 stop.wait(1)
                 continue
             if live_selection:
@@ -1700,6 +1703,17 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 advance(worker, selector, clock=clock_fn, started=tick_started, stop=stop)
                 stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
+            if downstream_iol and not downstream_learning_closed(as_of):
+                # Other native families are still OPEN/PREOPEN. Never start a
+                # full cut, replay, COLD audit or idle proof from a spot close.
+                stalled_witness = stalled_until = None
+                if not other_native_session_wait:
+                    LOG.info("SHADOW_LEARNING_DEFERRED_OTHER_NATIVE_SESSION provider_requests=0")
+                    other_native_session_wait = True
+                stop.wait(POLL_SECONDS)
+                continue
+            other_native_session_wait = False
+            legacy_pending = False
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
                 if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
@@ -1707,6 +1721,31 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         run_closed(database, as_of, clock=clock_fn)
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
+                    if crossed_into_live():
+                        stop.wait(1)
+                        continue
+                    from . import family_execution, legacy_family, tenure
+                    from rc6_paper_selection_contract import ledger_source_identity
+                    if any(worker.files.path(name).is_file() for name in (family_execution.JOURNAL, tenure.FILE)):
+                        try:
+                            dataset = ledger_source_identity(database)
+                            with worker.files as files:
+                                family = legacy_family.drain(files, as_of, dataset=dataset, clock=clock_fn)
+                                legacy_pending = bool(family["active"])
+                                if legacy_pending or family.get("gaps"):
+                                    LOG.info("SHADOW_LEGACY_FAMILY_REPLAY status=%s backlog=%s gaps=%s provider_requests=0",
+                                             family["status"], family.get("backlog"), family.get("gaps"))
+                                if not crossed_into_live():
+                                    report = tenure.replay_due(files, as_of, dataset, clock=clock_fn, stop=stop)
+                                    legacy_pending |= bool(report.get("pending"))
+                                    if report.get("replayed") or report.get("pending") or report.get("status") in ("PARTIAL_GAP", "NO_VERIFICADO"):
+                                        LOG.info("SHADOW_LEGACY_TENURE_REPLAY status=%s pending=%s provider_requests=0",
+                                                 report.get("status"), report.get("pending"))
+                        except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                            # Do not mutate a family/tenure baseline on an
+                            # unverified replay cut. PAPER never waits here.
+                            legacy_pending = True
+                            LOG.warning("SHADOW_LEGACY_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
                         stop.wait(1)
                         continue
@@ -1731,6 +1770,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                  deferred_close["status"])
                         stop.wait(POLL_SECONDS)
                         continue
+            if legacy_pending:
+                # The original observations must be consumed before a newer
+                # full SHADOW cut mutates the incumbent learning baseline.
+                # Independent PAPER and the deferred journal above never wait.
+                stalled_witness = stalled_until = None
+                stop.wait(POLL_SECONDS)
+                continue
             # Replay the original durable input before observing a new source.
             if getattr(worker, 'defer_audit', False):
                 with worker.files as files:
@@ -1738,7 +1784,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
                     cold_audit.drain(files)
             as_of = clock_fn()
-            if downstream_iol and session_context(as_of)["phase"] != "CLOSED":
+            if downstream_iol and not downstream_learning_closed(as_of):
                 # The previous sealed audit was drained, not discarded. Its
                 # completion cannot authorize a new full PREOPEN/OPEN cut.
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
