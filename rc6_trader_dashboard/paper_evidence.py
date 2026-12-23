@@ -714,7 +714,16 @@ def _close_analysis(row, fills):
             report["límite"] = "Supone vender el lote original sin costos ni deslizamiento. No acredita tamaño ni continuidad."
         else:
             report["trayectoria"] = "Sin mejor bid verificable. Ver cobertura y motivos de descarte."
-        path = object_terms(object_terms(row.get("exit_latest_assessment")).get("shadow_path"))
+        replay = object_terms(row.get("shadow_exit_replay"))
+        if replay.get("state") == "REPLAYED_FACTS":
+            path = object_terms(replay.get("path"))
+            report["origen SHADOW"] = "Reproducción de observaciones factualizadas, exclusivamente fuera de rueda."
+        else:
+            # Historical inline observations remain historical, never
+            # represented as a completed deferred replay.
+            path = object_terms(object_terms(row.get("exit_latest_assessment")).get("shadow_path"))
+            report["origen SHADOW"] = ("Observación histórica previa a la separación."
+                if path else "Reproducción fuera de rueda no verificada: " + str(replay.get("reason") or "SIN_RECIBO"))
         best_net = _net_path_point(row, path, path.get("best_net_before_intent"), quantity, entry, factor, fee)
         if not best_net:
             report["lote completo"] = "Sin marca neta acreditada hasta la primera intención de salida."
@@ -1078,6 +1087,9 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     else:
         row.update(book_window(store,row,side,end,budget,deadline))
     if closed:
+        if row.get("asset_class") in {"ACCIONES","CEDEARS","ETFS"}:
+            from rc6_shadow_runtime.spot_exit_replay import read_position
+            row["shadow_exit_replay"] = read_position(store.path,row["paper_id"],source_connection=store.connection,now=now)
         _close_analysis(row, fills)
     row["mfe_reason"] = row["mae_reason"] = row.get("trajectory_reason")
     row["trajectory_coverage_reason"] = row.get("trajectory_reason")

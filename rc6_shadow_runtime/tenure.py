@@ -152,18 +152,22 @@ def advance(previous, catalog, quotes, at, dataset, *, continuation_only=False):
 
 
 def continue_due(files, database, at, dataset):
-    """Read exact latest native books for existing due cases only; no new scenarios."""
-    from be_paper_engine import PaperStore
+    """Capture exact latest native books for due cases only; no OPEN economics."""
     from cg_paper_workspace import checked_path, identity_from_connection
-    from rc6_paper_admission_gate import iol_market_quote_reason
     from .persistence import EvidenceFiles
     from .timing import POLL_SECONDS
+    from . import tenure_deferred
     if files.root.name != "dynamic-shadow":
         raise ValueError("SHADOW_LEGACY_TENURE_OWNER_REQUIRED")
     at = stamp(at)
     result = {"due": 0, "updated": 0}
     if not byma_paper_spot_open(at) or not files.path(FILE).is_file():
         return result
+    gap = tenure_deferred.capture_gaps(files)
+    if gap and gap.get("retention_pressure"):
+        # No repeated full report parsing, source SQL or disk writes after the
+        # explicit retention stop. Existing raw evidence remains untouched.
+        return {**result, "due": None, "status": "NO_VERIFICADO_RETENTION_PRESSURE"}
     previous = EvidenceFiles(files.root, protected=files.protected, payload_limit=REPORT_BYTES).read(FILE)
     if previous is None:
         return result
@@ -191,62 +195,204 @@ def continue_due(files, database, at, dataset):
         start = (int(at.timestamp()) // POLL_SECONDS * LEGACY_DUE_PER_TICK) % len(keys)
         keys = (keys[start:] + keys[:start])[:LEGACY_DUE_PER_TICK]
     result["examined"] = len(keys)
-    path = checked_path(database)
-    before = path.stat()
-    deadline = time.monotonic() + 2.0
-    catalog, quotes = [], {}
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA query_only=ON")
-        c.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        c.execute("BEGIN")
-        safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
-            raise ValueError("TENURE_LEDGER_SAFETY")
-        source = digest({"dataset": identity_from_connection(c)["dataset_id"], "path": str(path),
-                         "inode": before.st_ino, "device": before.st_dev})
-        if dataset != source:
+    try:
+        path = checked_path(database)
+        before = path.stat()
+        deadline = time.monotonic() + 2.0
+        rows = []
+        raw_bytes = 0
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA query_only=ON")
+            c.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+            c.execute("BEGIN")
+            safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+            if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+                raise ValueError("TENURE_LEDGER_SAFETY")
+            source = digest({"dataset": identity_from_connection(c)["dataset_id"], "path": str(path),
+                             "inode": before.st_ino, "device": before.st_dev})
+            if dataset != source:
+                raise ValueError("TENURE_LEDGER_REPLACED")
+            # Only exact catalog identities and newest quote IDs; no historical or
+            # catalog scan. Quote validity is checked after, never before, LIMIT 1.
+            for k in keys:
+                if time.monotonic() > deadline:
+                    raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
+                row = c.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,capability
+                                   FROM financial_instrument_catalog
+                                   WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", k).fetchone()
+                if row is None:
+                    rows.append({"identity": list(k), "catalog": None, "quote": None})
+                    continue
+                record = c.execute("""SELECT q.id AS snapshot_id,q.symbol,q.asset_class,q.market,q.currency,q.settlement,
+                       q.last,q.trade_at,q.book_at,q.observed_at,q.bid,q.ask,q.bid_size,q.ask_size,
+                       q.last_kind,q.metadata_source,
+                       CASE WHEN length(q.contract_json)<=65536 THEN q.contract_json END AS contract_json,
+                       CASE WHEN length(q.iol_trade_evidence)<=65536 THEN q.iol_trade_evidence END AS iol_trade_evidence,
+                       q.opening_block_reason,
+                       CASE WHEN length(q.contract_json)>65536 OR length(q.iol_trade_evidence)>65536
+                            THEN 'OVERSIZED' ELSE 'RAW' END AS snapshot_status
+                    FROM market_snapshots q WHERE q.id=(
+                        SELECT x.id FROM market_snapshots x WHERE
+                        (x.symbol,x.asset_class,x.market,x.currency,x.settlement)=(?,?,?,?,?)
+                        ORDER BY x.id DESC LIMIT 1)""", k).fetchone()
+                # Keep native input exactly as read. No quote reconstruction,
+                # validity/admission, fee, valuation or simulation during OPEN.
+                item = {"identity": list(k), "catalog": dict(row),
+                        "quote": dict(record) if record is not None else None}
+                raw_bytes += len(tenure_deferred._encode(item))
+                if raw_bytes > tenure_deferred.MAX_CUT_BYTES:
+                    raise ValueError("TENURE_DEFERRED_CUT_CAP")
+                rows.append(item)
+        after = checked_path(path).stat()
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
             raise ValueError("TENURE_LEDGER_REPLACED")
-        # Only exact catalog identities and newest quote IDs; no historical or
-        # catalog scan. Quote validity is checked after, never before, LIMIT 1.
-        for k in keys:
-            if time.monotonic() > deadline:
-                raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
-            row = c.execute("""SELECT ticker,instrument_type,market,currency,settlement,status,capability
-                               FROM financial_instrument_catalog
-                               WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", k).fetchone()
-            if row is None:
-                continue
-            catalog.append(dict(row))
-            record = c.execute("""SELECT q.symbol,q.asset_class,q.market,q.currency,q.settlement,
-                   q.last,q.trade_at,q.book_at,q.observed_at,q.bid,q.ask,q.bid_size,q.ask_size,
-                   q.last_kind,q.metadata_source,q.contract_json,q.iol_trade_evidence,q.opening_block_reason
-                FROM market_snapshots q WHERE q.id=(
-                    SELECT x.id FROM market_snapshots x WHERE
-                    (x.symbol,x.asset_class,x.market,x.currency,x.settlement)=(?,?,?,?,?)
-                    ORDER BY x.id DESC LIMIT 1)
-                AND length(q.contract_json)<=65536 AND length(q.iol_trade_evidence)<=65536""", k).fetchone()
-            if record is None:
-                continue
-            try:
-                quote = PaperStore.quote_from_snapshot(record)
-                if quote.contract and quote.contract.key == k and not iol_market_quote_reason(quote, at):
-                    quotes[k] = quote
-            except (TypeError, KeyError, ArithmeticError, ValueError, OverflowError, AttributeError, RecursionError):
-                continue
-    after = checked_path(path).stat()
-    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
-        raise ValueError("TENURE_LEDGER_REPLACED")
-    if not quotes:
-        return result
-    report = advance(previous, catalog, quotes, at, dataset, continuation_only=True)
-    if time.monotonic() > deadline:
-        raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
-    result["updated"] = report["updates"]
-    if report["updates"]:
-        report.update(observation_scope="LEGACY_DUE_CASE_CONTINUATION_ONLY",
-                      prospective_intraday_replay="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT")
+        if time.monotonic() > deadline:
+            raise ValueError("TENURE_LEGACY_CASE_BUDGET_EXCEEDED")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        # The read-only source connection is closed before any SHADOW write.
+        reason = (str(exc) if str(exc) in {
+            "TENURE_LEDGER_SAFETY", "TENURE_LEDGER_REPLACED",
+            "TENURE_LEGACY_CASE_BUDGET_EXCEEDED", "TENURE_DEFERRED_CUT_CAP"}
+            else "TENURE_DEFERRED_SOURCE_READ_FAILED")
+        tenure_deferred.record_gap(files, at, reason)
+        return {**result, "status": "NO_VERIFICADO_CAPTURE_GAP", "captured": 0, "reason": reason}
+    oversized = any(row["quote"] and row["quote"]["snapshot_status"] == "OVERSIZED" for row in rows)
+    if oversized:
+        tenure_deferred.record_gap(files, at, "TENURE_DEFERRED_OVERSIZED_NATIVE_INPUT")
+    # An empty catalog cut is also evidence of absence, not a replayed trade.
+    captured = tenure_deferred.capture(files, dataset, at, rows)
+    if oversized and captured["status"] == "CAPTURED_RAW_ONLY":
+        captured["status"] = "CAPTURED_WITH_INPUT_GAPS"
+    return {**result, **captured}
+
+
+def replay_due(files, at, dataset, *, clock, stop=None):
+    """Replay only retained actual OPEN inputs, chronologically, while CLOSED.
+
+    Each cursor and resulting report replace the prior report atomically. An
+    interrupted run retries the same cut. A policy/build mismatch is terminal
+    non-completeness, not permission to reprice old inputs with new rules.
+    """
+    from be_paper_engine import PaperStore
+    from rc6_paper_admission_gate import iol_market_quote_reason
+    from .learning_clock import downstream_learning_closed
+    from .persistence import EvidenceFiles
+    from . import tenure_deferred as deferred
+    if files.root.name != "dynamic-shadow" or files.lock is None:
+        raise ValueError("SHADOW_LEGACY_TENURE_OWNER_REQUIRED")
+    at = stamp(at)
+    def closed():
+        return (downstream_learning_closed(at)
+                and downstream_learning_closed(stamp(clock()))
+                and (stop is None or not stop.is_set()))
+    if not closed():
+        return {"status": "NOT_CLOSED", "replayed": 0, "updated": 0}
+    previous = EvidenceFiles(files.root, protected=files.protected, payload_limit=REPORT_BYTES).read(FILE)
+    if previous is None:
+        # A journal must never be reconstructed into a new economic cohort.
+        if deferred.pending(files, previous):
+            raise ValueError("TENURE_DEFERRED_PRIOR_REPORT_MISSING")
+        return {"status": "NO_INPUT", "replayed": 0, "updated": 0, "pending": 0}
+    if (previous.get("schema") != SCHEMA or previous.get("mode") != "SHADOW"
+            or previous.get("dataset") != dataset or stamp(previous["as_of"]) > at
+            or previous.get("entry_authority") is not False or previous.get("real_routes_used") != []
+            or not isinstance(previous.get("cases"), dict) or len(previous["cases"]) > MAX_IDENTITIES*len(TERMS)):
+        raise ValueError("TENURE_CONTINUITY")
+    result = {"status": "REPLAYED", "replayed": 0, "updated": 0,
+              "pending": deferred.pending(files, previous)}
+    capture_gap = deferred.capture_gaps(files)
+    if capture_gap or previous.get(deferred.CURSOR, {}).get("gap_count"):
+        result["status"] = "NO_VERIFICADO_REPLAY_GAPS"
+    if capture_gap and previous.get("deferred_capture_gap") != capture_gap:
+        if not closed():
+            return result
+        previous = {**previous, "deferred_capture_gap": capture_gap,
+                    "prospective_intraday_replay": "NO_VERIFICADO_DEFERRED_INPUT_GAPS",
+                    "source_sha": os.getenv("POROTA_BUILD_SHA"),
+                    "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA")}
+        files.write(FILE, previous, payload_limit=REPORT_BYTES)
+        result["status"] = "NO_VERIFICADO_REPLAY_GAPS"
+    deadline = time.monotonic() + 2.0
+    for _ in range(deferred.MAX_REPLAY_PER_CALL):
+        if not closed() or time.monotonic() > deadline or not result["pending"]:
+            break
+        current = deferred.next_cut(files, previous)
+        cursor, sequence, sha, body, remaining = current
+        observed = stamp(body["as_of"])
+        if observed > at or observed > stamp(clock()):
+            raise ValueError("TENURE_DEFERRED_FUTURE_CUT")
+        if previous["dataset"] != dataset or body["dataset"] != dataset:
+            raise ValueError("TENURE_DEFERRED_SOURCE_CONTINUITY")
+        reason = None
+        if body["binding"] != deferred.binding():
+            reason = "BUILD_OR_POLICY_CHANGED"
+        elif stamp(previous["as_of"]) > observed:
+            reason = "PREVIOUS_REPORT_NEWER_THAN_CUT"
+        updated = 0
+        if reason:
+            report = dict(previous)
+        else:
+            rows = body["rows"]
+            if not isinstance(rows, list) or len(rows) > LEGACY_DUE_PER_TICK:
+                raise ValueError("TENURE_DEFERRED_CUT_BOUND")
+            catalog, quotes, encountered = [], {}, set()
+            for item in rows:
+                key = tuple(item["identity"])
+                if (key in encountered or len(key) != 5 or key[1] not in ELIGIBLE or key[2] != "BYMA"
+                        ):
+                    raise ValueError("TENURE_DEFERRED_IDENTITY_MISMATCH")
+                encountered.add(key)
+                if item["catalog"] is None:
+                    if item["quote"] is not None:
+                        raise ValueError("TENURE_DEFERRED_IDENTITY_MISMATCH")
+                    continue
+                if identity(item["catalog"]) != key:
+                    raise ValueError("TENURE_DEFERRED_IDENTITY_MISMATCH")
+                catalog.append(item["catalog"])
+                if item["quote"] is None:
+                    continue
+                record = item["quote"]
+                if (type(record.get("snapshot_id")) is not int or record["snapshot_id"] <= 0
+                        or tuple(record[k] for k in ("symbol","asset_class","market","currency","settlement")) != key):
+                    raise ValueError("TENURE_DEFERRED_IDENTITY_MISMATCH")
+                if record.get("snapshot_status") == "OVERSIZED":
+                    continue
+                if record.get("snapshot_status") != "RAW":
+                    raise ValueError("TENURE_DEFERRED_SNAPSHOT_STATUS")
+                try:
+                    quote = PaperStore.quote_from_snapshot(record)
+                    if quote.contract and quote.contract.key == key and not iol_market_quote_reason(quote, observed):
+                        quotes[key] = quote
+                except (TypeError, KeyError, ArithmeticError, ValueError, OverflowError, AttributeError, RecursionError):
+                    continue
+            candidate = advance(previous, catalog, quotes, observed, dataset, continuation_only=True)
+            updated = candidate["updates"]
+            # Do not redate the prior effective economic cut if no case changed.
+            report = candidate if updated else dict(previous)
+            report.update(observation_scope="LEGACY_DUE_CASE_DEFERRED_OPEN_REPLAY",
+                          prospective_intraday_replay="AVAILABLE_DURABLE_OPEN_INPUT")
+        gaps = cursor["gap_count"] + int(reason is not None)
+        report[deferred.CURSOR] = {"sequence": sequence, "sha256": sha, "gap_count": gaps,
+            "last_observation": observed.isoformat(), "last_terminal_gap": reason,
+            "input_source_sha": body["binding"]["source_sha"],
+            "input_source_tree": body["binding"]["source_tree"],
+            "last_replayed_at": at.isoformat()}
+        report.update(source_sha=os.getenv("POROTA_BUILD_SHA"),
+                      source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"))
+        if gaps or capture_gap:
+            report["prospective_intraday_replay"] = "NO_VERIFICADO_DEFERRED_INPUT_GAPS"
+        if capture_gap:
+            report["deferred_capture_gap"] = capture_gap
+        if not closed():
+            break
         files.write(FILE, report, payload_limit=REPORT_BYTES)
+        previous = report
+        result["updated"] += updated
+        result["replayed"] += 1
+        result["pending"] = remaining
+        if gaps or capture_gap:
+            result["status"] = "NO_VERIFICADO_REPLAY_GAPS"
     return result
 
 
@@ -256,6 +402,15 @@ def publish(files, catalog, quotes, at, dataset, *, closed_observation=False):
     if type(closed_observation) is not bool or closed_observation and byma_paper_spot_phase(stamp(at))!="CLOSED":
         raise ValueError("SHADOW_TENURE_OBSERVATION_CLOCK_INVALID")
     previous = files.read(FILE)
+    if files.root.name == "dynamic-shadow":
+        from . import tenure_deferred as deferred
+        # No independent CLOSED publication may move the effective clock past
+        # a queued OPEN input or erase the committed replay cursor/receipt.
+        if (deferred.pending(files, previous) or
+                (previous and deferred.CURSOR in previous) or deferred.capture_gaps(files)):
+            if not closed_observation:
+                raise ValueError("TENURE_DEFERRED_OWNER_REQUIRES_CLOSED")
+            return
     report = advance(previous, catalog, quotes, at, dataset)
     if closed_observation:
         # This preserves the prior case history and its exact clocks, but

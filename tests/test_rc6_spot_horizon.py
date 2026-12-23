@@ -1,6 +1,7 @@
 """RC6 spot horizon, immutable temporal attribution and bid-only protection."""
 from dataclasses import replace
 import json
+import sqlite3
 
 import pytest
 
@@ -37,6 +38,21 @@ def read(broker, phase="LATEST"):
         return json.loads(db.execute(
             "SELECT evidence_json FROM paper_exit_assessments WHERE phase=?", (phase,)).fetchone()[0])
 
+
+def shadow_replay(broker, paper_id=None, closed_at=None):
+    from rc6_shadow_runtime.spot_exit_replay import run_closed, read_position
+    as_of = closed_at or at("18:00")
+    for _ in range(20):
+        state = run_closed(broker.store.path, as_of)
+        if state["state"] == "DRAINED":
+            break
+    assert state["state"] == "DRAINED", state
+    if paper_id is None:
+        with broker.store.connect() as db:
+            paper_id = db.execute("SELECT paper_id FROM paper_positions").fetchone()[0]
+    result = read_position(broker.store.path, paper_id)
+    assert result["state"] in {"PARTIAL_OBSERVATIONS","REPLAYED_FACTS"}, result
+    return result
 
 def test_native_signal_freezes_clock_and_unchanged_rejection(broker):
     for n in range(8):
@@ -153,19 +169,19 @@ def test_bid_path_causal_full_depth_deduplicated_shadow_only(broker):
     for q in [book("11:01","102","0"), book("11:02","102"), book("11:02","102"),
               book("11:03","101.8"), book("11:04","100")]:
         assert sup.supervise(p, q, q.observed_at).state == "OPEN"
-    path = read(broker)["shadow_path"]
+    path = shadow_replay(broker,p["paper_id"])["path"]
     assert path["marks"] == 3
     assert path["mfe"]["book_at"] == at("11:02")
     assert path["mae"]["book_at"] == at("11:04")
     assert path["protect_on_first_net_decline"]["book_at"] == at("11:03")
     assert D(path["protect_on_first_net_decline"]["net_mark"]) > 0
     assert path["first_nonpositive_after_gain"]["book_at"] == at("11:04")
-    assert broker.store.open_positions()[0]["max_favorable"] == path["mfe"]["bid_return"]
+    assert broker.store.open_positions()[0]["max_favorable"] == "0"
     with broker.store.connect() as db:
         assert not db.execute("SELECT * FROM paper_fills WHERE side='SELL_SIMULATED'").fetchall()
     final = book("11:05","95")
     assert sup.supervise(p, final, final.observed_at).cause == "STOP_PAPER"
-    assert D(read(broker)["shadow_path"]["last_mark"]["net_mark"]) == D(broker.store.recent_closed()[0]["net_pnl"])
+    assert D(shadow_replay(broker,p["paper_id"])["path"]["last_mark"]["net_mark"]) == D(broker.store.recent_closed()[0]["net_pnl"])
 
 
 def test_earliest_clock_and_binding_cause_distinct_across_restart(broker):
@@ -190,8 +206,8 @@ def test_earliest_clock_and_binding_cause_distinct_across_restart(broker):
     assert read(broker, "ORIGINAL") == original
     latest = read(broker)
     assert latest["exit_clock"]["attempts_before"] == 1
-    assert latest["shadow_path"]["first_observed_cross"]["book_at"] == at("16:56")
-    assert latest["shadow_path"]["first_full_lot_cross"]["book_at"] == at("16:57")
+    assert shadow_replay(broker,p["paper_id"])["path"]["first_observed_cross"]["book_at"] == at("16:56")
+    assert shadow_replay(broker,p["paper_id"])["path"]["first_full_lot_cross"]["book_at"] == at("16:57")
     assert broker.store.recent_closed()[0]["close_reason"] == "EOD_PAPER"
     with broker.store.connect() as db:
         assert db.execute("SELECT attempts FROM paper_exit_intents").fetchone()[0] == 2
@@ -263,8 +279,8 @@ def test_abstention_filter_is_nonbinding_and_measured_against_actual_net(broker)
     sup = PositionExitSupervisor(broker, clock_fn=lambda: target.observed_at)
     assert sup.supervise(p,target,target.observed_at).cause == "TAKE_PROFIT_PAPER"
     with broker.store.connect() as db:
-        event = json.loads(db.execute("""SELECT detail FROM paper_events
-            WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON' AND paper_id=?""",(p["paper_id"],)).fetchone()[0])
+        assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
+        event = shadow_replay(broker,p["paper_id"])["comparison"]
     assert event["first_net_above_cost_at"] == target.book_at
     assert event["full_lot_net_positive_observed"]
     assert D(event["matched_abstention_minus_actual"]) == -D(event["actual_net"]) < 0
@@ -283,7 +299,88 @@ def test_protection_freezes_first_later_book_even_if_depth_fails(broker):
     for q in [book("11:02", "102"), book("11:03", "101.8"), book("11:03", "101.8"),
               book("11:04", "101", "0"), book("11:05", "102")]:
         sup.supervise(p, q, q.observed_at)
-    later = read(broker)["shadow_path"]["after_protection"]
+    later = shadow_replay(broker,p["paper_id"])["path"]["after_protection"]
     assert later["book_at"] == at("11:04") and later["signal_at"] == at("11:03")
     assert later["status"] == "NO_VERIFICADO" and "point" not in later
     assert len(broker.store.open_positions()) == 1
+
+
+def test_paper_exit_never_calls_shadow_even_if_shadow_broken(broker,monkeypatch):
+    import rc6_spot_horizon
+    from rc6_shadow_runtime.spot_exit_replay import run_closed, read_position, _path
+    def prohibited(*args,**kwargs):
+        raise AssertionError("PAPER must not run SHADOW computation")
+    monkeypatch.setattr(rc6_spot_horizon,"record_path",prohibited)
+    monkeypatch.setattr(rc6_spot_horizon,"settlement_comparison",prohibited)
+    monkeypatch.setattr(rc6_spot_horizon,"_observe",prohibited)
+    p=position(broker)
+    sup=PositionExitSupervisor(broker,clock_fn=lambda:at("11:03"))
+    q=book("11:02","95")
+    assert sup.supervise(p,q,q.observed_at).state=="CLOSED"
+    assert read(broker,"ORIGINAL")["exit_clock"]["binding_cause"]=="STOP_PAPER"
+    assert run_closed(broker.store.path,at("11:03"))=={"state":"NOT_DUE","processed":0}
+    assert not _path(broker.store.path).exists()
+    assert read_position(broker.store.path,p["paper_id"])["state"]=="NO_VERIFICADO"
+    with broker.store.connect() as db:
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0]==0
+        assert [r[0] for r in db.execute("SELECT side FROM paper_fills ORDER BY id")]==["BUY_SIMULATED","SELL_SIMULATED"]
+        assert [r[0] for r in db.execute("SELECT kind FROM paper_spot_exit_facts ORDER BY id")]==["START","OBSERVATION","END"]
+        assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
+
+
+def test_closed_replay_does_not_write_any_paper_row_and_restarts_idempotently(broker):
+    from rc6_shadow_runtime.spot_exit_replay import run_closed, read_position
+    p=position(broker)
+    q=book("11:02","95")
+    sup=PositionExitSupervisor(broker,clock_fn=lambda:q.observed_at)
+    assert sup.supervise(p,q,q.observed_at).state=="CLOSED"
+    with broker.store.connect() as db:
+        original="\n".join(db.iterdump())
+    result=shadow_replay(broker,p["paper_id"])
+    assert result["state"]=="REPLAYED_FACTS"
+    assert run_closed(broker.store.path,at("18:01"))["processed"]==0
+    assert read_position(broker.store.path,p["paper_id"])==result
+    assert read_position(broker.store.path,p["paper_id"],now=at("17:59"))["state"]=="NO_VERIFICADO"
+    with broker.store.connect() as db:
+        assert "\n".join(db.iterdump())==original
+        for verb in ("UPDATE paper_spot_exit_facts SET payload_json='tampered'","DELETE FROM paper_spot_exit_facts"):
+            with pytest.raises(sqlite3.IntegrityError,match="IMMUTABLE_SPOT_EXIT_FACT"):
+                db.execute(verb)
+
+
+def test_capture_gap_never_vetoes_sell_and_never_becomes_replay(broker,monkeypatch):
+    import rc6_spot_exit_facts as facts
+    from rc6_shadow_runtime.spot_exit_replay import run_closed,read_position
+    p=position(broker)
+    original=facts._append
+    def fail_observation(db,paper_id,kind,at,body,book_us=None):
+        if kind=="OBSERVATION":
+            raise ValueError("fixture gap")
+        return original(db,paper_id,kind,at,body,book_us)
+    monkeypatch.setattr(facts,"_append",fail_observation)
+    q=book("11:02","95")
+    sup=PositionExitSupervisor(broker,clock_fn=lambda:q.observed_at)
+    assert sup.supervise(p,q,q.observed_at).state=="CLOSED"
+    assert read(broker)["exit_clock"]["binding_cause"]=="STOP_PAPER"
+    assert run_closed(broker.store.path,at("18:00"))["state"]=="DRAINED"
+    report=read_position(broker.store.path,p["paper_id"])
+    assert report["state"]=="NO_VERIFICADO"
+    assert report["reason"]=="SPOT_EXIT_FACT_GAP"
+    assert "path" not in report
+
+
+
+def test_operational_non_iol_fallback_never_runs_inline_learning(broker, monkeypatch):
+    import rc6_spot_horizon as horizon
+    import historical_candle_shadow_rc6 as candles
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
+    monkeypatch.setattr(horizon, "entry_horizon", lambda *a, **kw: pytest.fail("runtime horizon"))
+    monkeypatch.setattr(candles, "collect", lambda *a, **kw: pytest.fail("runtime candles"))
+    for n in range(8):
+        q = quote(price=str(100+n), at=at(f"11:{n:02d}"))
+        broker.store.add_quote(q)
+    broker.clock_fn = lambda: q.observed_at
+    action, _, _, features = broker.decide(q)
+    assert action == "BUY"
+    assert features["entry_horizon_shadow"]["state"] == "NO_VERIFICADO"
+    assert features["historical_candle_shadow"]["state"] == "NO_VERIFICADO"

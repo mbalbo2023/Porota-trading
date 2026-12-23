@@ -1,5 +1,6 @@
 """Last-trade evidence from the authenticated, read-only IOL market stream."""
 from collections import Counter, OrderedDict, deque
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -8,6 +9,7 @@ from math import ceil, isfinite
 from secrets import token_hex
 from sys import getsizeof
 from threading import Condition, Lock, Thread
+from types import MappingProxyType
 import time
 
 from bs_instrument_contracts import aware_datetime, decimal_value
@@ -628,6 +630,37 @@ class IOLTradeStream:
         _send(socket, "disconnect")
 
 
+class FrozenMarketCatalog(Mapping):
+    """One copied, immutable transport-to-native map from the local gateway.
+
+    The pool may reuse its previously validated wire scope on object identity.
+    Ordinary mappings (including dynamic mapping proxies) still take the full
+    validation path because their backing content can change.
+    """
+
+    __slots__ = ("_values",)
+
+    def __init__(self, values):
+        if hasattr(self, "_values"):
+            raise AttributeError("IOL_FROZEN_MARKET_CATALOG")
+        object.__setattr__(self, "_values", MappingProxyType(dict(values)))
+
+    def __setattr__(self, name, value):
+        raise AttributeError("IOL_FROZEN_MARKET_CATALOG")
+
+    def __delattr__(self, name):
+        raise AttributeError("IOL_FROZEN_MARKET_CATALOG")
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+
 class IOLTradeStreamPool:
     """Share a bounded set of sockets between continuous and discovery traffic."""
 
@@ -773,10 +806,18 @@ class IOLTradeStreamPool:
 
     def sync_market_catalog(self, keys, *, opened=(), live_candidates=()):
         """Ranks are hints for coverage, never an extension of the exact wire catalog."""
-        catalog = self._wire_keys(keys)
-        opened = self._wire_keys(opened) & catalog
-        live = self._wire_keys(live_candidates) & catalog
+        opened = self._wire_keys(opened)
+        live = self._wire_keys(live_candidates)
         with self._lock:
+            # The gateway supplies a fresh frozen map for each changed exact
+            # native scope. Unchanged polls reuse its already validated wire
+            # keys, not the provider observations. Auth/retry and ranking
+            # checks are still executed on every poll. An intervening retire
+            # invalidates _family_source and forces full validation.
+            catalog = (self._catalog if type(keys) is FrozenMarketCatalog and self._family_source is keys
+                       else self._wire_keys(keys))
+            opened &= catalog
+            live &= catalog
             self._refresh_locked(self._bearer())
             # The gateway supplies its exact, de-duplicated transport map.
             # Do not classify a symbol by spelling. Legacy lists have no
@@ -784,7 +825,7 @@ class IOLTradeStreamPool:
             if self._family_source is not keys or self._catalog != catalog:
                 self._families = {}
                 self._family_source = None
-                if isinstance(keys, dict):
+                if isinstance(keys, Mapping):
                     families = {k: identity[1] for k, identity in keys.items()
                                 if isinstance(identity, tuple) and len(identity) == 5
                                 and identity[0] == k[0] and isinstance(identity[1], str)

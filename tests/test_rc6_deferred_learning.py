@@ -204,10 +204,13 @@ def test_wrapper_capture_no_evaluation_postclose_guard_and_clock(tmp_path,monkey
             assert s["captured"]==1 and s["backlog"]==1,s
         with sqlite3.connect(db) as c:
             c.execute("ALTER TABLE observer_state ADD COLUMN session_state TEXT NOT NULL DEFAULT 'OPEN'")
-        close=postclose_window(date(2026,10,5))[0]+timedelta(seconds=1)
+        spot_close=postclose_window(date(2026,10,5))[0]+timedelta(seconds=1)
+        close=spot_close+timedelta(hours=1)
         assert live_learning.replay_deferred(worker,journal=j,clock=lambda:close,stop=stop)["status"]=="DEFERRED_POSTCLOSE_GUARD"
         assert j.status()["processed"]==0
         with sqlite3.connect(db) as c:c.execute("UPDATE observer_state SET session_state='CLOSED'")
+        # A native spot close is not a global all-family close (A3).
+        assert live_learning.replay_deferred(worker,journal=j,clock=lambda:spot_close,stop=stop)["status"]=="DEFERRED_POSTCLOSE_GUARD"
         status=live_learning.replay_deferred(worker,journal=j,clock=lambda:close,stop=stop)
         assert status["processed"]==1 and status["backlog"]==0,status
         blob,sha=j.db.execute("SELECT blob,sha FROM last_report").fetchone()

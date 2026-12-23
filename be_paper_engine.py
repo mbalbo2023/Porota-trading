@@ -136,6 +136,28 @@ def _inline_entry_shadow_enabled(q):
     return not _iol_spot_signal(q)
 
 
+def _withheld_exit_shadow(q, at):
+    """Only a receipt of an unavailable learning result, never a signal.
+
+    The factual quote and EXIT gate proof are frozen in the existing native
+    decision snapshot. The counterfactual signal vector, specialized model
+    inputs and sector census at the veto were never frozen. Re-reading mutable
+    inputs after the veto cannot certify the same hypothetical decision.
+    """
+    missing = ["CAUSAL_SIGNAL_VECTOR_AT_VETO", "SPECIALIZED_MODEL_INPUTS_AT_VETO"]
+    if q.asset_class != "FUTUROS":
+        missing.extend(["SECTOR_CENSUS_AT_VETO", "RECOVERY_CORRELATION_INPUTS_AT_VETO"])
+    reason = "EXIT_WITHHELD_EXACT_CAUSAL_INPUTS_NOT_CAPTURED"
+    if q.metadata_source == "IOL_REST" and not q.iol_trade_evidence:
+        reason = "IOL_LAST_TRADE_EVIDENCE_MISSING"
+    return {"mode": "SHADOW", "entry_authority": False, "decision_effect": "NONE",
+            "state": "NO_VERIFICADO",
+            "evaluated_at": at.isoformat() if isinstance(at, datetime) else at, "reason": reason,
+            "evaluation_policy": "CLOSED_LEARNING_ONLY", "replay_state": "EXACT_REPLAY_UNAVAILABLE",
+            "factual_inputs": ["quote_used", "inputs_used.exit_admission"],
+            "missing_inputs": missing}
+
+
 def D(value, default="0") -> Decimal:
     try:
         result = Decimal(str(value))
@@ -351,11 +373,14 @@ def _insert_evidence_snapshot(connection, evidence: dict) -> str:
     evidence_json = json.dumps(
         evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
-    connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
+    written = connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots
       (decision_key,captured_at,schema_version,payload_sha256,payload_json)
       VALUES(?,?,?,?,?)""",
       (evidence["decision_key"], evidence["captured_at"], DECISION_EVIDENCE_SCHEMA,
        evidence_hash, evidence_json))
+    if written.rowcount == 1 and evidence.get("decision", {}).get("reason") == "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY":
+        from rc6_debt_capacity_facts import locate
+        locate(connection, evidence, evidence_hash)
     return evidence_hash
 
 
@@ -628,10 +653,14 @@ class PaperStore:
         # Fills PAPER consumen profundidad por snapshot. Esta tabla debe existir
         # también en una base nueva creada por los tests/runtime, antes del primer fill.
         spot_liquidity.init_schema(self)
+        from rc6_spot_exit_facts import init_schema as init_spot_exit_fact_schema
+        init_spot_exit_fact_schema(self)
         init_financial_schema(self)
         from rc6_monthly_learning import SOURCE_SCHEMA as monthly_learning_schema
+        from rc6_debt_capacity_facts import LOCATOR_SCHEMA
         with self.connect() as c:
             c.executescript(monthly_learning_schema)
+            c.executescript(LOCATOR_SCHEMA)
         from rc6_paper_family_lifecycle import init_schema as init_family_lifecycle_schema
         init_family_lifecycle_schema(self)
         # The parent owns this migration. Runtime children only read the FI
@@ -1334,7 +1363,6 @@ class PaperBroker:
                  emergency_reference_risk_pct=None):
         self.store = store
         self.a3_future_feed = None
-        self._exit_shadow_pending = {}
         self.admission_guard = admission_guard
         self.market_sale_witness = market_sale_witness
         self.initial_cash = D(initial_cash)
@@ -1554,6 +1582,8 @@ class PaperBroker:
             })
             if "exit_signal_shadow" in detail:
                 features["exit_signal_shadow"] = detail["exit_signal_shadow"]
+                if "exit_admission" in detail:
+                    features["exit_admission"] = detail["exit_admission"]
         key = f"{STRATEGY_VERSION}:{q.symbol}:{q.asset_class}:{q.settlement}:{q.currency}:{q.market}:{q.observed_at[:16]}:OBSERVATION_REJECTED:{reason_code}"
         persisted = self.store.record_decision(key, q, "HOLD", ZERO, reason_code, features)
         self._scanner_decision_receipt(scanner_receipt, key, persisted, "HOLD", features)
@@ -2491,11 +2521,7 @@ class PaperBroker:
             if exit_evidence and (error.startswith("EXIT_") or "NEEDS_SUPERVISION" in error):
                 features["exit_admission"] = {**exit_evidence, "reason": error}
                 if q.metadata_source == "IOL_REST":
-                    from rc6_exit_signal_shadow import observe, withheld
-                    features["exit_signal_shadow"] = observe(
-                        self.store, q, at, lambda: self._signal_at(
-                            q, at, family, currency, {}, lambda gate, passed, **kw: passed,
-                            withheld, shadow=True))
+                    features["exit_signal_shadow"] = _withheld_exit_shadow(q, at)
             return hold("PRE_SIGNAL", error, error, features)
         return self._signal_at(q, at, family, currency, exit_evidence, check, hold)
 
@@ -2579,7 +2605,12 @@ class PaperBroker:
         # CLOSED learning already consumes the causal native decision inputs,
         # but these two exact historical enrichments have no proven CLOSED
         # replay contract. Do not claim their calculation was completed.
-        inline_shadow = _inline_entry_shadow_enabled(q)
+        # Historical fixture evaluation is explicitly non-operational. A
+        # native clock, supervisor contract, or IOL source/provider can never
+        # fall through to inline diagnostics, including provider fallback.
+        inline_shadow = (not getattr(self, "clock_fn", None)
+                         and not getattr(self, "require_supervisor", False)
+                         and _inline_entry_shadow_enabled(q))
         deferred_shadow = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
             "state": "NO_VERIFICADO", "reason": "SHADOW_NATIVE_ENTRY_DIAGNOSTIC_NOT_COMPUTED",
             "evaluation_policy": "CLOSED_LEARNING_ONLY"}
@@ -3016,12 +3047,10 @@ class PaperBroker:
                 evaluate_when_blocked=evaluate_when_blocked)
         if self._maybe_close(q):
             if scanner_receipt is not None:
-                self._exit_shadow_pending.pop((q.symbol, q.asset_class, q.market, q.currency, q.settlement), None)
                 scanner_receipt["decision_state"] = "EXIT_HANDLED"
             return
         if self.store.open_position(q.symbol):
             if scanner_receipt is not None:
-                self._exit_shadow_pending.pop((q.symbol, q.asset_class, q.market, q.currency, q.settlement), None)
                 scanner_receipt["decision_state"] = "POSITION_ALREADY_OPEN"
             return
         if observation_only or (not allow_new_openings and not evaluate_when_blocked):
@@ -3030,9 +3059,6 @@ class PaperBroker:
                                               observed_signal=signal,
                                               scanner_opening_block_reason=scanner_opening_block_reason,
                                               scanner_receipt=scanner_receipt)
-            if scanner_receipt is not None and self._exit_shadow_pending:
-                from rc6_exit_signal_shadow import follow
-                follow(self._exit_shadow_pending, q, scanner_receipt, {}, funded=False)
             return
         action, score, reason, features = self.decide(q)
         signal_strategy = STRATEGY_VERSION
@@ -3054,10 +3080,6 @@ class PaperBroker:
         if persisted:
             self._finish_paper_decision(q, key, action, score, reason, features,
                                         allow_new_openings, opening_block_reason)
-        if scanner_receipt is not None and (self._exit_shadow_pending or "exit_signal_shadow" in features):
-            from rc6_exit_signal_shadow import follow
-            follow(self._exit_shadow_pending, q, scanner_receipt, features,
-                   funded=allow_new_openings and not opening_block_reason)
 
     def _finish_paper_decision(self, q, key, action, score, reason, features,
                                allow_new_openings, opening_block_reason):
@@ -3819,9 +3841,7 @@ class PaperBroker:
                     if (_family_operable("FUTUROS") and not q.opening_block_reason
                             and q.a3_book_evidence is not None and D(q.ask) >= D(q.bid) > 0
                             and D(q.ask_size) > 0):
-                        from rc6_exit_signal_shadow import observe
-                        features["exit_signal_shadow"] = observe(
-                            self.store, q, at, lambda: self._future_score(q, at, {}, dict(features)))
+                        features["exit_signal_shadow"] = _withheld_exit_shadow(q, at)
                 raise ValueError(error)
             if not _family_operable("FUTUROS") or q.opening_block_reason:
                 raise ValueError(q.opening_block_reason or "FUTURES_DISABLED_BY_SCOPE")
@@ -4112,12 +4132,9 @@ class PaperBroker:
                     # plan, decision and veto remain indivisible in PAPER.
                     from rc6_fixed_income_paper_model import SCHEMA as MODEL
                     if not maturity_entry and income_plan.get("paper_model") == MODEL:
-                        from rc6_shadow_runtime.debt_capacity import preselect
-                        observed_model = features.get("model_entry")
-                        features["size_diagnostics"]["preselection_shadow"] = preselect(
-                            contract=q.contract, cost=cost_policy, at=at, entry_price=entry,
-                            model=observed_model.get("detail") if isinstance(observed_model, dict) else None,
-                            sizing=features["size_diagnostics"])
+                        from rc6_debt_capacity_facts import marker
+                        features["size_diagnostics"]["preselection_shadow"] = marker(
+                            at=at, entry_price=entry, fee_digest=cost_receipt["policy_sha256"])
                 return False, income_capacity_error, None
             qty = reviewed_quantity
         if family == "OPCIONES" and features.get("strategy") == "OPTION_LONG_UNDERLYING_TREND_PAPER_V1":
@@ -4469,6 +4486,9 @@ class PaperBroker:
             c.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
                       (at, SOURCE, "PAPER_FILLED_BUY", paper_id,
                        f"Compra simulada {qty} {q.symbol} @ {entry}"))
+            if family in {"ACCIONES", "CEDEARS", "ETFS"}:
+                from rc6_spot_exit_facts import capture_start
+                capture_start(c,paper_id,at)
             if self.daily_risk:
                 self.daily_risk.evaluate(at,connection=c,quotes={q.symbol:q})
         mark_lineage(features, "entry_fill_committed", self)
@@ -4673,12 +4693,8 @@ class PaperBroker:
                  f'Venta simulada {qty} {q.symbol} @ {exit_price}; PnL de este fill {net}; '
                  f'remanente {remaining-qty}; posición {state}'))
             if final and family in {"ACCIONES", "CEDEARS", "ETFS"}:
-                try:
-                    from rc6_spot_horizon import settlement_comparison
-                    settlement_comparison(c, root, reason, at, total_net)
-                except Exception as exc:
-                    import logging
-                    logging.getLogger(__name__).warning("SPOT_COMPARISON_UNVERIFIED %s", type(exc).__name__)
+                from rc6_spot_exit_facts import capture_end
+                capture_end(c, root, reason, at, total_net)
             if rebate > 0:
                 c.execute('INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)',
                     (at,SOURCE,'PPI_INTRADAY_FEE_REBATE',p['paper_id'],
@@ -4688,7 +4704,18 @@ class PaperBroker:
                 self.daily_risk.evaluate(at,connection=c,quotes={q.symbol:q})
         return True
 
-    def mark_equity(self, quotes: dict, as_of=None):
+    def mark_equity(self, quotes: dict, as_of=None, *, periodic=False):
+        if periodic and as_of is not None and not quotes:
+            # Controller mark: compute in a read-only WAL cut, upgrade the
+            # same cut for all reconciliation writes. If another writer
+            # changed the database, recompute once under the original lock.
+            from rc6_performance.snapshot_writer import ProjectionWriter, SnapshotUnavailable
+            try:
+                with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
+                    writer = ProjectionWriter(c, timing, "EQUITY_MARK")
+                    return self._mark_equity_locked(quotes, as_of, c, before_write=writer.acquire)
+            except SnapshotUnavailable:
+                pass
         # Un snapshot financiero consistente mientras lector/escáner/reloj
         # escriben concurrentemente. No hay red ni IA dentro de este bloqueo.
         with WriterTiming("EQUITY_MARK") as timing, closing(self.store.connect()) as c, c:
@@ -4697,11 +4724,12 @@ class PaperBroker:
             timing.acquired()
             return self._mark_equity_locked(quotes, as_of, c)
 
-    def _mark_equity_locked(self, quotes, as_of, c):
+    def _mark_equity_locked(self, quotes, as_of, c, *, before_write=None):
         measured_at = as_of or now_iso()
         at = aware_datetime(measured_at)
-        # BEGIN IMMEDIATE excludes other writers. Reject any local write during
-        # projection before using the same partition or publishing the marks.
+        # A pinned read or write cut is consistent; the optional read cut
+        # must atomically upgrade before publishing. Reject any local write
+        # during projection before using the same partition or marks.
         changes = c.total_changes
 
         def require_same_cut():
@@ -4806,6 +4834,8 @@ class PaperBroker:
                                  "unrealized_pnl": unrealized, "realized_pnl": realized, "equity": equity}
             quality[currency] = ("STALE_MARKS" if stale else "CURRENT", stale)
         require_same_cut()
+        if before_write is not None:
+            before_write()
         c.executemany("INSERT OR REPLACE INTO paper_position_marks VALUES(?,?,?,?)",new_marks)
         for currency, values in results.items():
             c.execute("INSERT OR REPLACE INTO paper_valuation_quality VALUES(?,?,?,?)",

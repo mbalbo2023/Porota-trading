@@ -89,6 +89,14 @@ def decision_detail(row):
                      "features.entry_horizon_shadow.stressed_window.sessions|Ruedas comparadas al mismo plazo o menor|count;"
                      "features.entry_horizon_shadow.stressed_window.missing_cost_rows|Casos sin costos conciliados|count;"
                      "features.entry_horizon_shadow.prior_sessions.count|Operaciones comparables de ruedas previas|count")
+    debt_capacity = fields("debt_capacity_shadow.state|Replay de capacidad FI SHADOW (sin efecto operativo);"
+                           "debt_capacity_shadow.reason|Motivo del replay FI SHADOW;"
+                           "debt_capacity_shadow.known_at|Reloj de publicación SHADOW|datetime;"
+                           "debt_capacity_shadow.result.state|Resultado contrafactual FI SHADOW;"
+                           "debt_capacity_shadow.result.quantity_vn|Lote contrafactual VN · requiere nueva revisión;"
+                           "debt_capacity_shadow.result.principal_at_risk|Principal contrafactual ARS;"
+                           "debt_capacity_shadow.result.minimum_cash|Efectivo contrafactual mínimo ARS")
+    horizon += debt_capacity
     return (_DECISION_STAGE + tuple(field for field in horizon if lookup(row, field.key) is not None) + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
             + tuple(field for field in _DECISION_EVIDENCE
                     if field.key not in {"gate_version_id", "gate_version_at", "first_capture_at", "first_capture_sha256"}

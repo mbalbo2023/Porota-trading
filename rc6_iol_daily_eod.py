@@ -442,6 +442,23 @@ def _write(path, payload):
         Path(temporary).unlink(missing_ok=True)
 
 
+def _paper_safety_dataset(read):
+    safety = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+    if safety != ("PRODUCTION_PAPER", 0) or type(safety[1]) is not int:
+        raise ValueError("IOL_EOD_PAPER_SAFETY_REQUIRED")
+    return identity_from_connection(read)["dataset_id"]
+
+
+def _probe_paper_dataset(database):
+    """No cohort scan when an idle worker cannot resume the existing archive."""
+    deadline = time.monotonic() + .2
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.2)) as read:
+        read.execute("PRAGMA query_only=ON")
+        read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        read.execute("BEGIN")
+        return _paper_safety_dataset(read)
+
+
 def _cohort(database, session):
     """Required business cohort and independent, bounded catalog extension."""
     deadline = time.monotonic() + 2
@@ -451,10 +468,7 @@ def _cohort(database, session):
         read.execute("PRAGMA query_only=ON")
         read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         read.execute("BEGIN")
-        safety = read.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if safety != ("PRODUCTION_PAPER", 0) or type(safety[1]) is not int:
-            raise ValueError("IOL_EOD_PAPER_SAFETY_REQUIRED")
-        dataset = identity_from_connection(read)["dataset_id"]
+        dataset = _paper_safety_dataset(read)
         tables = {row[0] for row in read.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         required, reference = set(), set()
         if "paper_positions" in tables:
@@ -693,6 +707,19 @@ def _reference_coverage(verified, selected, extension):
     return "COMPLETE" if verified == selected else "PARTIAL"
 
 
+def _same_dataset_receipt(previous, dataset):
+    return (previous.get("schema") == SCHEMA and previous.get("paper_dataset_id") == dataset
+            and previous.get("source") == "IOL_REST" and previous.get("scope") == SCOPE
+            and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
+                {key: value for key, value in previous.items() if key != "receipt_sha256"}))
+
+
+def _check_database_inode(database, before):
+    after = database.stat()
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise ValueError("IOL_EOD_DATASET_CHANGED")
+
+
 def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS, budget_seconds=8,
              periodic=False, resume=False):
     """Resume native references under the existing owner's budget and checkpoint."""
@@ -706,27 +733,55 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         raise ValueError("IOL_EOD_BATCH_BOUND_INVALID")
     database = checked_path(db_path)
     before = database.stat()
-    dataset, targets, key_count, scope = _cohort(database, session)
     path = receipt_path(database)
     try:
         previous = _read(path)
     except (OSError, ValueError):
         previous = {}
-    same_dataset = (previous.get("schema") == SCHEMA and previous.get("paper_dataset_id") == dataset
-            and previous.get("source") == "IOL_REST" and previous.get("scope") == SCOPE
-            and isinstance(previous.get("entries"), dict) and previous.get("receipt_sha256") == digest(
-                {key: value for key, value in previous.items() if key != "receipt_sha256"}))
-    if same_dataset:
-        paused = _shared_pause(previous, at, release=not (periodic or resume))
+
+    # The candle idle loop is a follower, not a new archive producer. Old
+    # release/session, dry-run, foreign-dataset and shared cooldown receipts
+    # cannot authorize a resume. Prove the current SQLite safety/identity
+    # first, then leave these receipts untouched without enumerating the
+    # historical positions/fills and candidate catalog every idle poll.
+    if resume:
+        current_dataset = _probe_paper_dataset(database)
+        same_dataset = _same_dataset_receipt(previous, current_dataset)
+        if same_dataset:
+            paused = _shared_pause(previous, at, release=False)
+            if paused:
+                _check_database_inode(database, before)
+                return paused
+        if not (same_dataset and previous.get("session") == session
+                and previous.get("periodic_archive") is True
+                and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
+                and HASH.fullmatch(str(previous.get("receipt_sha256")))
+                and previous.get("query_policy") == EOD_QUERY_POLICY
+                and aware_datetime(previous["known_at"]) <= at):
+            _check_database_inode(database, before)
+            return {"state": "NOT_DUE"}
+
+    dataset, targets, key_count, scope = _cohort(database, session)
+    # Full cohort uses its own read snapshot. Never cross datasets between
+    # the lightweight admission check and that snapshot.
+    if resume and dataset != current_dataset:
+        raise ValueError("IOL_EOD_DATASET_CHANGED")
+    _check_database_inode(database, before)
+    same_dataset = _same_dataset_receipt(previous, dataset)
+    if same_dataset and not resume:
+        paused = _shared_pause(previous, at, release=not periodic)
         if paused:
             return paused
     keep = same_dataset and previous.get("session") == session
-    if resume and not (keep and previous.get("periodic_archive") is True
-            and previous.get("source_sha") == os.environ.get("POROTA_BUILD_SHA")
-            and HASH.fullmatch(str(previous.get("receipt_sha256")))
-            and previous.get("query_policy") == EOD_QUERY_POLICY
-            and _resume_pending(previous, at)):
-        return {"state": "NOT_DUE"}
+    fixed_cohort_sha256 = digest([targets, key_count, scope])
+    if resume and not _resume_pending(previous, at):
+        # A same-session receipt with no remaining due turn must still
+        # reconcile its fixed business denominator. A late fill/position or
+        # new small reference cohort may turn a completed batch into pending
+        # work. Rotating inventory/readiness never inherits a new authority
+        # from this hash; its existing periodic producer remains responsible.
+        if previous.get("fixed_cohort_sha256") == fixed_cohort_sha256:
+            return {"state": "NOT_DUE"}
     prior = previous["entries"] if keep else {}
     from rc6_iol_eod_catalog import Catalog
     catalog = Catalog(database, at, targets, previous if same_dataset and previous.get(
@@ -896,6 +951,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         "periodic_archive": bool(periodic or resume),
         "query_policy": EOD_QUERY_POLICY, "granularity_holds": dict(holds),
         "paper_dataset_id": dataset, "source_cohort_sha256": target_hash,
+        "fixed_cohort_sha256": fixed_cohort_sha256,
         "known_at": at.isoformat(), "source_sha": os.getenv("POROTA_BUILD_SHA"),
         "targets": targets, "entries": entries, "target_exact_keys": key_count,
         **scope, "verified_native_series": verified,
@@ -910,9 +966,7 @@ def _collect(*, db_path, now=None, clock=None, client=None, max_steps=MAX_STEPS,
         "settlement": "UNREPORTED", "density_authority": False,
         "all_families_approved": False, "paper_entry_authority": False}
     payload["receipt_sha256"] = digest(payload)
-    after = database.stat()
-    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-        raise ValueError("IOL_EOD_DATASET_CHANGED")
+    _check_database_inode(database, before)
     _write(path, payload)
     return {key: value for key, value in payload.items() if key not in {"entries", "targets", "paper_dataset_id", "catalog_progress", "catalog_cursor"}}
 

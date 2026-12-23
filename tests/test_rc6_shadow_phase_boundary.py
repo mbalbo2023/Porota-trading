@@ -16,7 +16,8 @@ def test_downstream_rechecks_phase_after_closed_work(tmp_path, monkeypatch, live
     closed = live_at.replace(hour=0, minute=0)
     assert runtime.session_context(closed)["phase"] == "CLOSED"
     assert runtime.session_context(live_at)["phase"] in {"PREOPEN", "OPEN"}
-    # 11 startup publications are completed before the deep-probe case.
+    # Downstream restart no longer manufactures eleven full publications:
+    # the first proof is checked before any full cut.
     clock_now = [closed]
     actions = []
     class Worker:
@@ -79,13 +80,13 @@ def test_downstream_rechecks_phase_after_closed_work(tmp_path, monkeypatch, live
     monkeypatch.setattr(live_learning, "progress_deferred_close", progress)
     monkeypatch.setattr(live_learning, "publish_deferred_status", lambda *a, **kw: pytest.fail("re-dated CLOSED receipt"))
     runtime.run_worker(instance.database, stop, clock_fn=clock, downstream_paper=True)
-    assert instance.ticks == (11 if boundary == "deep_probe" else 0)
+    assert instance.ticks == 0
     assert stop.waits[-1] == 1
     assert ("replay_committed" in actions) == (boundary == "deferred")
     assert ("existing_audit_drained" in actions) == (boundary != "deferred")
 
 
-@pytest.mark.parametrize("at", [NEXT_PREOPEN, OPEN])
+@pytest.mark.parametrize("at", [NEXT_PREOPEN, OPEN, OPEN + timedelta(hours=7)])
 def test_downstream_tick_direct_call_is_guarded_before_evidence_lock(at):
     # No DB or EvidenceFiles required: this role guard must precede all work.
     worker = object.__new__(runtime.ShadowRuntime)

@@ -33,7 +33,7 @@ from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
 from rc6_iol_trade_stream import (
-    IOLTradeStreamPool, MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade,
+    FrozenMarketCatalog, IOLTradeStreamPool, MAX_CONNECTIONS, MAX_TRADES, TRADE_EVIDENCE, TRADE_STATUS, WINDOW_BUCKETS, matched_trade,
     trade_match_diagnostic,
 )
 from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
@@ -479,7 +479,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                       live_candidates=()):
         if set(allowed) != set(ROLE_PRIORITIES):
             raise ValueError("IOL_GATEWAY_ROLE_SCOPE_REQUIRED")
-        scoped = {role: frozenset(_identity(key) for key in keys) for role, keys in allowed.items()}
+        # The normal selector supplies the same exact scanner inventory to
+        # both roles, then adds independent EXIT positions. Do not validate
+        # that very same iterable twice. Distinct inputs retain their full
+        # validation path, and ranks cannot widen the scope.
+        scanner_keys, exit_keys = allowed["scanner"], allowed["exit_reader"]
+        scanner = frozenset(_identity(key) for key in scanner_keys)
+        scoped = {"scanner": scanner,
+                  "exit_reader": scanner if exit_keys is scanner_keys and
+                  type(scanner_keys) in (tuple, list, set, frozenset) else
+                  frozenset(_identity(key) for key in exit_keys)}
         # Ranking information only. It can neither extend the read scope nor resolve a collision.
         live_candidates = scoped["scanner"].intersection(map(_identity, live_candidates))
         opened = tuple(sorted(_identity(key) for key in opened))
@@ -515,7 +524,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             daily_symbols[(key[0], MARKETS[key[2]])].append(key)
         # A shadow-only identity never changes a live reference.
         daily_symbols.update(reference_symbols)
-        stream_identities = {transport: keys[0] for transport, keys in by_transport.items() if len(keys) == 1}
+        stream_identities = FrozenMarketCatalog({transport: keys[0] for transport, keys in by_transport.items()
+                                                 if len(keys) == 1})
         stream_keys = {identity: transport for transport, identity in stream_identities.items()}
         opened_digest = exit_scope_digest(opened)
         revision = _sha({"allowed": {role: sorted(keys) for role, keys in scoped.items()},

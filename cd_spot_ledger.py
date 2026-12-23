@@ -6,6 +6,8 @@ Lecturas históricas reconstruyen cantidades/costos al instante solicitado.
 """
 from decimal import Decimal, ROUND_HALF_UP
 import json
+import sqlite3
+from collections import defaultdict
 
 from bs_instrument_contracts import aware_datetime, decimal_value, cash_currency
 from cf_sale_settlement import validated_sale_settlement
@@ -270,6 +272,10 @@ def cancel_open_paper_position(c, paper_id, at, authority):
 
 def partition(c, p, at=None):
     """Retorna remanente y realizaciones; no cambia filas ni etiqueta parciales."""
+    return _partition(c, p, at)
+
+
+def _partition(c, p, at=None, *, _batch_inputs=None):
     p = dict(p)
     at = aware_datetime(at) if at is not None else None
     if p['status'] == 'CANCELLED_ADMIN':
@@ -296,8 +302,11 @@ def partition(c, p, at=None):
             or (end and end < start)):
         raise ValueError('Cronología de posición inválida')
     original_qty, original_cost, entry_price, factor = entry_terms(p)
-    rows = sales(c,p['paper_id'])
-    fills = c.execute("SELECT * FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED'",(p['paper_id'],)).fetchall()
+    if _batch_inputs is None:
+        rows = sales(c,p['paper_id'])
+        fills = c.execute("SELECT * FROM paper_fills WHERE paper_id=? AND side='SELL_SIMULATED'",(p['paper_id'],)).fetchall()
+    else:
+        rows, fills = _batch_inputs
     if not rows:
         if (p['status']=='OPEN' and fills) or len(fills)>1:
             raise ValueError('Ventas sin asignación de cantidad/costo')
@@ -368,13 +377,89 @@ def partition(c, p, at=None):
     return p, realized
 
 
+# Query batching is a transport optimization, not a financial row limit.
+# Bound each group and preserve every position, every sale and every fill.
+_PROJECTION_BATCH = 256
+# If auxiliary histories in a batch are unusually large, discard the
+# optimization and run the original per-lot readers, never a partial walk.
+_PROJECTION_AUX_ROW_BUDGET = 8192
+
+
+def _batch_ordinary(row):
+    # All administrative and specialized native-FI proof paths retain their
+    # original readers (including the case of a missing native sidecar).
+    return (row['status'] != 'CANCELLED_ADMIN'
+            and row['close_reason'] != 'FI_NATIVE_MATURITY_REVIEWED'
+            and row['asset_class'] not in {'BONOS', 'LETRAS', 'OBLIGACIONES', 'ON'})
+
+
+def _ordinary_rows_at_cut(c, identities, sale_table):
+    # Join against the exact selected roots to preserve the source schema's
+    # comparison semantics and distinguish a missing fill in the LEFT JOIN.
+    marks = ','.join('?' for _ in identities)
+    by_sales, by_fills = defaultdict(list), defaultdict(list)
+    count = 0
+    budget = _PROJECTION_AUX_ROW_BUDGET
+    if sale_table:
+        for row in c.execute(f"""SELECT s.*,f.quantity,f.price,f.costs,f.filled_at,
+              f.side,f.paper_id AS fill_paper_id,f.source AS fill_source,
+              p.paper_id AS _projection_root FROM paper_positions p
+              JOIN paper_spot_sales s ON s.paper_id=p.paper_id
+              LEFT JOIN paper_fills f ON f.id=s.fill_id
+              WHERE p.paper_id IN ({marks})
+              ORDER BY p.paper_id,julianday(f.filled_at),s.fill_id
+              LIMIT {budget + 1}""", identities):
+            count += 1
+            if count > budget:
+                return None
+            row = dict(row)
+            by_sales[row.pop('_projection_root')].append(row)
+    for row in c.execute(f"""SELECT f.*,p.paper_id AS _projection_root
+            FROM paper_positions p JOIN paper_fills f ON f.paper_id=p.paper_id
+            WHERE p.paper_id IN ({marks}) AND f.side='SELL_SIMULATED'
+            LIMIT {budget + 1}""", identities):
+        count += 1
+        if count > budget:
+            return None
+        row = dict(row)
+        by_fills[row.pop('_projection_root')].append(row)
+    return by_sales, by_fills
+
+
 def positions_at(c, at=None):
     opened, closed = [], []
-    for row in c.execute('SELECT * FROM paper_positions ORDER BY opened_at,paper_id'):
-        remaining, realized = partition(c,row,at)
-        if remaining:
-            opened.append(remaining)
-        closed.extend(realized)
+    rows = c.execute('SELECT * FROM paper_positions ORDER BY opened_at,paper_id')
+    if not c.in_transaction:
+        # No proof of one shared cut; keep the independent original reads.
+        for row in rows:
+            remaining, realized = partition(c, row, at)
+            if remaining:
+                opened.append(remaining)
+            closed.extend(realized)
+        return opened, closed
+    changes = c.total_changes
+    sale_table = c.execute("SELECT 1 FROM sqlite_master WHERE name='paper_spot_sales'").fetchone() is not None
+    batch_size = max(1, min(_PROJECTION_BATCH, c.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+    while batch := rows.fetchmany(batch_size):
+        identities = tuple(row['paper_id'] for row in batch if _batch_ordinary(row)
+                           and row['paper_id'] is not None)
+        batched = (_ordinary_rows_at_cut(c, identities, sale_table) if identities
+                   else ({}, {}))
+        for row in batch:
+            if not c.in_transaction or c.total_changes != changes:
+                raise ValueError('PAPER_POSITION_PROJECTION_CHANGED')
+            if batched is not None and _batch_ordinary(row):
+                key = row['paper_id']
+                by_sales, by_fills = batched
+                remaining, realized = _partition(c, row, at,
+                    _batch_inputs=(by_sales.get(key, []), by_fills.get(key, [])))
+            else:
+                remaining, realized = partition(c, row, at)
+            if remaining:
+                opened.append(remaining)
+            closed.extend(realized)
+        if not c.in_transaction or c.total_changes != changes:
+            raise ValueError('PAPER_POSITION_PROJECTION_CHANGED')
     return opened, closed
 
 

@@ -292,6 +292,12 @@ def _tenure(p):
     if report.get("prospective_intraday_replay")=="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT":
         start += notice("Cierre SHADOW: se conserva el historial de casos; no se observaron ni reconstruyeron "
                         "libros de rueda omitidos. Nuevas oportunidades intradía: no verificadas.")
+    elif report.get("prospective_intraday_replay")=="AVAILABLE_DURABLE_OPEN_INPUT":
+        start += notice("Los casos existentes vencidos se evalúan al cierre con libros originales de rueda. "
+                        "No acredita nuevas oportunidades intradía ni operaciones PAPER.")
+    elif report.get("prospective_intraday_replay")=="NO_VERIFICADO_DEFERRED_INPUT_GAPS":
+        start += notice("La reproducción de observaciones originales de los casos vencidos tiene brechas; "
+                        "la cobertura no está verificada. Los resultados faltantes no se reconstruyen.")
     f = p.filters
     duration = int(f["horizonte"])
     labels = {"MARKET_CLOSED": "fuera de rueda", "AMBIGUOUS": "identidad repetida",

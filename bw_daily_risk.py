@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value, utc_microseconds
 from bt_caucion_paper import money
 from rc6_performance.writer_timing import WriterTiming
+from rc6_performance.snapshot_writer import (ProjectionWriter, SnapshotUnavailable,
+                                             risk_tables_have_triggers)
 
 TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 ZERO = Decimal('0')
@@ -183,14 +185,50 @@ class DailyRisk:
             return stored, self._mark_error(p, identity, stored, at)
         return (q, '') if supplied else (None, 'QUOTE_MISSING')
 
-    def evaluate(self, at, *, connection=None, quotes=None, projection_only=False):
+    def _evaluate_periodic_snapshot(self, at):
+        # This optimization serves the supervisor's standalone periodic
+        # evaluation, never a caller-owned admission/fill transaction.
+        with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
+            writer = ProjectionWriter(c, timing, "DAILY_RISK")
+            if risk_tables_have_triggers(c):
+                raise SnapshotUnavailable("DAILY_RISK_TRIGGERED_PROJECTION")
+            writes, state_params = [], {}
+            results = self._evaluate_cut(at, connection=c, projection_only=True,
+                                         _read_plan=(writes, state_params))
+            if not writes:
+                return results
+            writer.acquire()
+            for sql, params in writes:
+                c.execute(sql, params)
+            # Return the actual persisted receipt, not a predicted row.
+            for currency, (day,) in state_params.items():
+                row = dict(c.execute("SELECT * FROM paper_daily_risk WHERE day=? AND currency=?",
+                                     (day, currency)).fetchone())
+                if row['state'] == 'STALE_MARKS' and 'stale_marks' in results[currency]:
+                    row['stale_marks'] = results[currency]['stale_marks']
+                results[currency] = row
+            return results
+
+    def evaluate(self, at, *, connection=None, quotes=None, projection_only=False, periodic=False):
         at = aware_datetime(at)
         if connection is None:
+            if periodic and quotes is None:
+                try:
+                    return self._evaluate_periodic_snapshot(at)
+                except SnapshotUnavailable:
+                    # First day/capital, actual new loss, custom triggers or
+                    # concurrent commits: re-evaluate from the original locked
+                    # cut once, never publish a stale plan or skip a latch.
+                    pass
             with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
                 timing.before_begin()
                 c.execute('BEGIN IMMEDIATE')
                 timing.acquired()
                 return self.evaluate(at, connection=c, quotes=quotes, projection_only=True)
+        return self._evaluate_cut(at, connection=connection, quotes=quotes,
+                                  projection_only=projection_only)
+
+    def _evaluate_cut(self, at, *, connection, quotes=None, projection_only=False, _read_plan=None):
         c = connection
         locked_live = not projection_only and getattr(self.broker, 'clock_fn', None) is not None
         day = at.astimezone(TZ).date().isoformat()
@@ -205,6 +243,9 @@ class DailyRisk:
 
         def risk_write(sql, params):
             nonlocal expected_changes
+            if _read_plan is not None:
+                _read_plan[0].append((sql, params))
+                return
             cursor = c.execute(sql, params)
             if expected_changes is not None:
                 # rowcount covers this direct risk write. total_changes also
@@ -253,9 +294,18 @@ class DailyRisk:
                     'clock_skew_seconds':rollback_seconds,
                 }
                 continue
-            risk_write('INSERT OR IGNORE INTO paper_risk_capital VALUES(?,?)',(currency,str(capital)))
-            saved_capital = Decimal(c.execute('SELECT initial_capital FROM paper_risk_capital WHERE currency=?',
-                                             (currency,)).fetchone()[0])
+            if _read_plan is not None:
+                # No simulated insertion: first-of-day and first capital must
+                # preserve SQLite's original sequential full-lock semantics.
+                cap_row = c.execute('SELECT initial_capital FROM paper_risk_capital WHERE currency=?',
+                                    (currency,)).fetchone()
+                if previous is None or cap_row is None:
+                    raise SnapshotUnavailable("DAILY_RISK_INITIAL_CUT")
+                saved_capital = Decimal(cap_row[0])
+            else:
+                risk_write('INSERT OR IGNORE INTO paper_risk_capital VALUES(?,?)',(currency,str(capital)))
+                saved_capital = Decimal(c.execute('SELECT initial_capital FROM paper_risk_capital WHERE currency=?',
+                                                 (currency,)).fetchone()[0])
             baseline, equity, daily, budget = None, None, None, None
             issues = []
             state, detail = 'READY', 'Base del ledger; valuación neta de costos y deslizamiento de salida'
@@ -429,6 +479,11 @@ class DailyRisk:
                     state, detail = 'NO_CAPITAL', 'Sin base positiva en esta moneda'
                 else:
                     if not latched and loss_limit_crossed(daily, today_realized, budget):
+                        if _read_plan is not None:
+                            # Event + notification + exit intents are a
+                            # protective transaction; never batch them in a
+                            # read-only speculative plan.
+                            raise SnapshotUnavailable("DAILY_RISK_NEW_LATCH")
                         latched = at.isoformat()
                         risk_write('INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)',
                             (latched,'PRODUCTION_PAPER','PAPER_DAILY_LOSS',None,
@@ -459,8 +514,14 @@ class DailyRisk:
                  str(self.limit_pct),str(budget) if budget is not None else None,
                  str(equity) if equity is not None else None,str(daily) if daily is not None else None,
                  state,latched,at.isoformat(),detail))
-            results[currency] = dict(c.execute('SELECT * FROM paper_daily_risk WHERE day=? AND currency=?',
-                                              (day,currency)).fetchone())
+            if _read_plan is not None:
+                _read_plan[1][currency] = (day,)
+                # Only stale-mark metadata is needed until the actual write;
+                # never expose a predicted database row to a consumer.
+                results[currency] = {}
+            else:
+                results[currency] = dict(c.execute('SELECT * FROM paper_daily_risk WHERE day=? AND currency=?',
+                                                 (day,currency)).fetchone())
             if state == 'STALE_MARKS':
                 results[currency]['stale_marks'] = _stale_evidence(currency, input_at, input_at, issues)
         return results

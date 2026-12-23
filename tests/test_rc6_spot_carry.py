@@ -80,9 +80,10 @@ def test_carry_restarts_weekend_and_closes_at_remaining_trading_minutes(broker):
         trace = json.loads(db.execute("""SELECT evidence_json FROM paper_exit_assessments
             WHERE phase='ORIGINAL'""").fetchone()[0])["exit_clock"]
         assert trace["original_clock"] == "EOD_PAPER" and trace["intent_minus_deadline_s"] == 0
-        comparison = json.loads(db.execute("""SELECT detail FROM paper_events
-            WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'""").fetchone()[0])
-        assert D(comparison["actual_minus_eod_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
+        assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
+    from tests.test_rc6_spot_horizon import shadow_replay
+    comparison = shadow_replay(restarted,p["paper_id"],at("31","18:00"))["comparison"]
+    assert D(comparison["actual_minus_eod_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
 
 
 @pytest.mark.parametrize("params,reason",[

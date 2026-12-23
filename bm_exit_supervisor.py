@@ -245,12 +245,13 @@ class PositionExitSupervisor:
             observed = False
             if (assessment is not None and p.get("asset_class") in {"ACCIONES", "CEDEARS", "ETFS"}
                     and (cause or assessment.get("book_at"))):
+                from rc6_spot_exit_facts import capture_observation, factual_clock
+                # Mandatory PAPER exit-clock receipt does not depend on SHADOW.
                 try:
-                    from rc6_spot_horizon import record_path
-                    observed = record_path(c, self, p, quote, at, assessment, previous, cause, attempted, verdict)
-                except Exception as exc:
-                    # A missing mark must never suppress a stop, retry or SELL.
-                    assessment["shadow_error"] = type(exc).__name__
+                    factual_clock(c, self, p, at, assessment, previous, cause, attempted, verdict)
+                except (ValueError, KeyError, TypeError, ArithmeticError, sqlite3.Error) as exc:
+                    assessment["exit_clock_error"] = type(exc).__name__
+                observed = capture_observation(c,self.broker,p,quote,at,assessment,previous,cause)
             if assessment is not None and (cause or observed or assessment.get("max_hold_review")):
                 if new_intent and p.get("asset_class") in {"BONOS", "LETRAS", "OBLIGACIONES"}:
                     first = c.execute("""SELECT detail FROM paper_events WHERE event_type='PAPER_MAX_HOLD_REVIEW'
@@ -654,7 +655,7 @@ class PositionExitSupervisor:
             self.heartbeat(at, state='DEGRADED', detail=settlement_error)
         if self.broker.daily_risk:
             try:
-                self.broker.daily_risk.evaluate(at)
+                self.broker.daily_risk.evaluate(at, periodic=True)
             except Exception as exc:
                 # A failed account-wide risk projection must not blind valid
                 # held-lot supervision. Publish a durable block on new entries

@@ -117,6 +117,12 @@ def test_family_dashboard_only_reads_shadow_owner_and_surfaces_scope(tmp_path,mo
     html=dashboard.render_execution(page,'/trading')
     assert 'Oportunidades intradía no capturadas' in html and 'no se reconstruye la rueda' in html
     assert 'PAPER_FAMILY_MODEL' not in html
+    receipt["legacy_existing_case_open_replay"]={"status":"PARTIAL_GAP","applied":3,"backlog":1,"gaps":2}
+    with EvidenceFiles(shadow) as files: files.write(family_execution.CUT,receipt)
+    html=dashboard.render_execution(page,'/trading')
+    assert "3 observaciones de rueda reproducidas al cierre" in html and "1 pendientes, 2 brechas" in html
+    assert "No acredita nuevas oportunidades intradía ni operaciones PAPER" in html
+
 
 
 def test_model_apis_guard_paper_owner_and_closed_scope_directly(tmp_path):

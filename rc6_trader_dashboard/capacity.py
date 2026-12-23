@@ -84,8 +84,10 @@ def _turns(scan, family, measures):
     buys, holds, unknown, sector = (_count(turns, name) for name in (
         "EXIT_SHADOW_BUY", "EXIT_SHADOW_HOLD", "EXIT_SHADOW_UNVERIFIED", "EXIT_SHADOW_SECTOR_FAIL"))
     if None not in (buys, holds, unknown, sector) and sector <= buys and 0 < buys + holds + unknown <= selected:
-        status += (f" Señal SHADOW bajo veto de salida · favorables {buys}, en espera {holds}, "
-                   f"sin verificar {unknown}. De las favorables, {sector} con límite sectorial. "
+        status += (f" Contrafactual SHADOW bajo veto de salida · favorables verificados {buys}, "
+                   f"en espera verificados {holds}, sin verificar {unknown}. "
+                   f"De los favorables verificados, {sector} con límite sectorial. "
+                   "Los casos sin verificar no prueban una señal ni su ausencia. "
                    "Sin permiso de compra ni turnos adicionales.")
     decisions, observed_buys, native, fills = (_count(turns, name) for name in
         ("DECISIONS", "OBSERVED_BUY", "NATIVE_BUY", "BUY_SIMULATED"))
