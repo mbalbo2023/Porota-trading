@@ -1578,6 +1578,77 @@ class ShadowRuntime:
             return hot
 
 
+# At most one extra allocator collection per minute; never on every one-second
+# OPEN poll. Full CLOSED cuts retain their existing post-commit collection.
+_IDLE_HEAP_TRIM_INTERVAL_SECONDS = 60
+
+
+def _release_idle_heap_logged():
+    try:
+        LOG.info("DYNAMIC_SHADOW_IDLE_MEMORY %s", json.dumps(release_idle_heap(), sort_keys=True))
+    except Exception as memory_error:
+        # Optional allocator telemetry cannot revoke a committed financial cut
+        # or terminate the scanner's child loop.
+        LOG.warning("DYNAMIC_SHADOW_IDLE_MEMORY_UNAVAILABLE:%s", type(memory_error).__name__)
+
+
+class _PaperPublicationCursor:
+    """Retain only the receipt token and retry clock between OPEN polls."""
+    __slots__ = ("last", "pending", "pending_since")
+
+    def __init__(self):
+        self.last = self.pending = self.pending_since = None
+
+    def capture(self, worker, database, as_of, clock_fn, stop):
+        # Scope the verified report, schedule and downstream result to this
+        # call: a multi-MiB publication must not stay live until the next cut.
+        from rc6_paper_selection_contract import FILE, root
+        from rc6_paper_selection_reader import read_paper_operational_selection
+        from .live_learning import advance_from_paper, _deferred_root_exists, publish_deferred_status, strict_downstream
+        attempted = False
+        try:
+            stat = (root(database)/FILE).stat()
+            token = stat.st_ino, stat.st_size, stat.st_mtime_ns
+            if token != self.last:
+                attempted = True
+                wants_schedule=(strict_downstream(worker)
+                                or os.getenv("POROTA_SHADOW_DEFERRED_LEARNING","false").lower() in ("true","1")
+                                or _deferred_root_exists(worker))
+                if wants_schedule:
+                    published=read_paper_operational_selection(root(database),as_of=as_of,include_schedule=True)
+                else:
+                    published=read_paper_operational_selection(root(database),as_of=as_of)
+                # A producer publication and the small diagnostic SQLite
+                # terminal commit are independently atomic. Retry the SAME
+                # token within one native budget; never poll an unchanged
+                # broken receipt indefinitely.
+                if self.pending != token:
+                    self.pending = token
+                    self.pending_since = time.monotonic()
+                schedule=published.get("schedule") or {}
+                retry_window=time.monotonic()-self.pending_since<POLL_SECONDS
+                retryable=wants_schedule and (
+                    schedule.get("state")=="STARTED" or
+                    (schedule.get("state")=="NO_VERIFICADO" and schedule.get("reason") in
+                        {"PAPER_PLANNED_UNVERIFIED","PAPER_PLANNED_ATTEMPT_NOT_FOUND"}) or
+                    (published.get("state")=="NO_VERIFICADO" and published.get("reason") in
+                        {"PAPER_SELECTION_UNVERIFIED","PAPER_SELECTION_NOT_PUBLISHED"}))
+                if not (retryable and retry_window):
+                    downstream=advance_from_paper(worker,published,clock=clock_fn,stop=stop)
+                    retry_downstream=(wants_schedule and isinstance(downstream,dict) and
+                                      downstream.get("status")=="DEFERRED_STATUS_UNAVAILABLE")
+                    if not (retry_downstream and retry_window):
+                        self.last = token
+                        if wants_schedule:
+                            publish_deferred_status(worker,downstream,clock=clock_fn,phase="OPEN",selection=published)
+                        if isinstance(downstream,dict):
+                            LOG.info("SHADOW_DEFERRED_PROGRESS status=%s backlog=%s real_orders_sent=0",
+                                     downstream.get("status"),downstream.get("backlog"))
+        except (OSError, ValueError, KeyError, TypeError):
+            LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
+        return attempted
+
+
 def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     """Existing runtime owns the process/restart loop; only evidence is written."""
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
@@ -1589,11 +1660,29 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     idle_baseline = idle_deep = idle_pointer = None
     idle_heartbeat = 0.0
     deep_checked = 0.0
-    last_paper_publication = None
-    pending_paper_publication = None
-    pending_paper_since = None
+    paper_publication = _PaperPublicationCursor()
     last_legacy_continuation = None
     other_native_session_wait = False
+    last_idle_release = None
+    idle_release_pending = False
+    downstream_iol = False
+
+    def release_after_work(*, force=False):
+        nonlocal last_idle_release, idle_release_pending
+        if not force and (not downstream_iol or not idle_release_pending or stop.is_set()):
+            return
+        now = time.monotonic()
+        if not force and last_idle_release is not None and now-last_idle_release < _IDLE_HEAP_TRIM_INTERVAL_SECONDS:
+            return
+        last_idle_release = now
+        idle_release_pending = False
+        _release_idle_heap_logged()
+
+    def wait_idle(seconds):
+        # Do not insert optional heap work into an already-overdue cadence.
+        if seconds > 0:
+            release_after_work()
+        stop.wait(seconds)
     # Legacy non-isolated workloads keep their startup cadence. The
     # downstream IOL worker is not the PAPER selector; rootless Deploy V2
     # does not require manufacturing twelve CLOSED analytics cuts.
@@ -1615,6 +1704,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     downstream_paper=downstream_paper)
                 if downstream_paper and getattr(worker, "market_provider", None) == "IOL_REST":
                     bootstrap_cuts_remaining = 1
+                    idle_release_pending = True
             as_of = clock_fn()
             iol_owner = getattr(worker, "market_provider", None) == "IOL_REST"
             downstream_iol = downstream_paper and iol_owner
@@ -1635,62 +1725,21 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 stalled_witness = stalled_until = None
                 # PAPER owns scheduling and the preopen. SHADOW only captures
                 # committed causal inputs and legacy factual observations.
-                from rc6_paper_selection_contract import FILE, root
-                from rc6_paper_selection_reader import read_paper_operational_selection
-                from .live_learning import advance_from_paper,_deferred_root_exists,publish_deferred_status,strict_downstream
                 if session_context(as_of)["phase"] == "OPEN":
-                    try:
-                        stat = (root(database)/FILE).stat()
-                        token = stat.st_ino, stat.st_size, stat.st_mtime_ns
-                        if token != last_paper_publication:
-                            wants_schedule=(strict_downstream(worker)
-                                            or os.getenv("POROTA_SHADOW_DEFERRED_LEARNING","false").lower() in ("true","1")
-                                            or _deferred_root_exists(worker))
-                            if wants_schedule:
-                                published=read_paper_operational_selection(root(database),as_of=as_of,include_schedule=True)
-                            else:
-                                published=read_paper_operational_selection(root(database),as_of=as_of)
-                            # A producer publication and the small diagnostic
-                            # SQLite terminal commit are independently atomic.
-                            # A transient read/lock may appear as NO_VERIFICADO
-                            # rather than STARTED; neither proves a missing cut.
-                            # Retry the SAME token within one native budget;
-                            # never poll an unchanged broken receipt indefinitely.
-                            if pending_paper_publication!=token:
-                                pending_paper_publication=token
-                                pending_paper_since=time.monotonic()
-                            schedule=published.get("schedule") or {}
-                            retry_window=time.monotonic()-pending_paper_since<POLL_SECONDS
-                            retryable=wants_schedule and (
-                                schedule.get("state")=="STARTED" or
-                                (schedule.get("state")=="NO_VERIFICADO" and schedule.get("reason") in
-                                    {"PAPER_PLANNED_UNVERIFIED","PAPER_PLANNED_ATTEMPT_NOT_FOUND"}) or
-                                (published.get("state")=="NO_VERIFICADO" and published.get("reason") in
-                                    {"PAPER_SELECTION_UNVERIFIED","PAPER_SELECTION_NOT_PUBLISHED"}))
-                            if not (retryable and retry_window):
-                                downstream=advance_from_paper(worker,published,clock=clock_fn,stop=stop)
-                                retry_downstream=(wants_schedule and isinstance(downstream,dict) and
-                                                  downstream.get("status")=="DEFERRED_STATUS_UNAVAILABLE")
-                                if not (retry_downstream and retry_window):
-                                    last_paper_publication=token
-                                    if wants_schedule:
-                                        publish_deferred_status(worker,downstream,clock=clock_fn,phase="OPEN",selection=published)
-                                    if isinstance(downstream,dict):
-                                        LOG.info("SHADOW_DEFERRED_PROGRESS status=%s backlog=%s real_orders_sent=0",
-                                                 downstream.get("status"),downstream.get("backlog"))
-                    except (OSError, ValueError, KeyError, TypeError):
-                        LOG.warning("SHADOW_PAPER_SELECTION_CAPTURE_UNAVAILABLE")
+                    if paper_publication.capture(worker, database, as_of, clock_fn, stop):
+                        idle_release_pending = True
                     # The regular committed-input capture has priority. This
                     # existing compatibility capture also works when no new
                     # PAPER publication exists; no model runs during OPEN.
                     now = time.monotonic()
                     if last_legacy_continuation is None or now-last_legacy_continuation >= POLL_SECONDS:
                         last_legacy_continuation = now
+                        idle_release_pending = True
                         try:
                             worker._continue_legacy_cases(clock_fn())
                         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
                             LOG.warning("SHADOW_LEGACY_CASE_CAPTURE_UNAVAILABLE")
-                stop.wait(1)
+                wait_idle(1)
                 continue
             if live_selection:
                 tick_started = time.monotonic()
@@ -1701,7 +1750,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 selector = {k: report.get(k) for k in (*BINDINGS, "as_of", "phase", "status")}
                 del report
                 advance(worker, selector, clock=clock_fn, started=tick_started, stop=stop)
-                stop.wait(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
+                wait_idle(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             if downstream_iol and not downstream_learning_closed(as_of):
                 # Other native families are still OPEN/PREOPEN. Never start a
@@ -1710,19 +1759,20 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 if not other_native_session_wait:
                     LOG.info("SHADOW_LEARNING_DEFERRED_OTHER_NATIVE_SESSION provider_requests=0")
                     other_native_session_wait = True
-                stop.wait(POLL_SECONDS)
+                wait_idle(POLL_SECONDS)
                 continue
             other_native_session_wait = False
             legacy_pending = False
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
                 if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
+                    idle_release_pending = True
                     try:
                         run_closed(database, as_of, clock=clock_fn)
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
-                        stop.wait(1)
+                        wait_idle(1)
                         continue
                     from . import family_execution, legacy_family, tenure
                     from rc6_paper_selection_contract import ledger_source_identity
@@ -1746,39 +1796,51 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             # unverified replay cut. PAPER never waits here.
                             legacy_pending = True
                             LOG.warning("SHADOW_LEGACY_REPLAY_UNVERIFIED:%s", type(exc).__name__)
+                        finally:
+                            # Only the pending boolean survives the durable replay.
+                            family = report = None
                     if crossed_into_live():
-                        stop.wait(1)
+                        wait_idle(1)
                         continue
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
+                    idle_release_pending = True
                     deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
-                    if crossed_into_live():
+                    try:
+                        deferred_crossed = crossed_into_live()
+                        if not deferred_crossed:
+                            # Preserve the successful bridge receipt until a new
+                            # downstream cut. Do not refresh an old effective clock.
+                            if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
+                                publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
+                            deferred_active = bool(deferred_close.get("active"))
+                            if deferred_active:
+                                stalled_witness = stalled_until = None
+                                LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=CLOSED real_orders_sent=0 provider_requests=0",
+                                         deferred_close["status"])
+                    finally:
+                        del deferred_close
+                    if deferred_crossed:
                         # A committed replay remains in its journal. Do not
                         # redatetime its completion as a current CLOSED cut.
-                        stop.wait(1)
+                        wait_idle(1)
                         continue
-                    # Preserve the successful bridge receipt until a new
-                    # downstream cut. Do not refresh an old effective clock.
-                    if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
-                        publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
-                    if deferred_close.get("active"):
-                        stalled_witness = stalled_until = None
+                    if deferred_active:
                         # Active replay owns the lab cursor. Do not run an
                         # independent CLOSED lab from the stale incumbent state.
                         # Other PAPER services remain independent.
-                        LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=CLOSED real_orders_sent=0 provider_requests=0",
-                                 deferred_close["status"])
-                        stop.wait(POLL_SECONDS)
+                        wait_idle(POLL_SECONDS)
                         continue
             if legacy_pending:
                 # The original observations must be consumed before a newer
                 # full SHADOW cut mutates the incumbent learning baseline.
                 # Independent PAPER and the deferred journal above never wait.
                 stalled_witness = stalled_until = None
-                stop.wait(POLL_SECONDS)
+                wait_idle(POLL_SECONDS)
                 continue
             # Replay the original durable input before observing a new source.
             if getattr(worker, 'defer_audit', False):
+                idle_release_pending = True
                 with worker.files as files:
                     if getattr(worker, "market_provider", None) == "IOL_REST":
                         cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
@@ -1789,8 +1851,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # completion cannot authorize a new full PREOPEN/OPEN cut.
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
                          session_context(as_of)["phase"])
-                stop.wait(1)
+                wait_idle(1)
                 continue
+            idle_release_pending = True
             probe = (_closed_probe(worker, as_of, prefer_deep=(
                 idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
@@ -1808,7 +1871,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         deep_checked = time.monotonic()
                 due = time.monotonic() - idle_heartbeat >= 60
                 if crossed_into_live():
-                    stop.wait(1)
+                    wait_idle(1)
                     continue
                 if deep_ok:
                     try:
@@ -1822,7 +1885,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             idle_heartbeat = time.monotonic()
                             LOG.info("DYNAMIC_SHADOW_RUNTIME status=SHADOW_IDLE_MARKET_CLOSED phase=CLOSED "
                                      "real_orders_sent=0 provider_requests=0")
-                        stop.wait(POLL_SECONDS)
+                        wait_idle(POLL_SECONDS)
                         continue
                     # An unavailable successor PAPER freeze or bad current
                     # status/pointer cannot create a positive idle. The
@@ -1841,7 +1904,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 before_deep = (probe[1] if probe[0] == "deep" else
                                closed_input_signature(worker, as_of, deep_catalog=True))
             if crossed_into_live():
-                stop.wait(1)
+                wait_idle(1)
                 continue
             # PREOPEN/OPEN and the unsettled post-close interval never take
             # this retry path. A new proof always overrides it; known native
@@ -1854,11 +1917,11 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Same full independent source proof after two real matching
                 # committed stalled cuts; any changed proof immediately wins.
                 if crossed_into_live():
-                    stop.wait(1)
+                    wait_idle(1)
                     continue
                 if not publish_closed_uncertainty(worker, as_of, reason="SHADOW_CLOSED_BACKLOG_STALLED"):
                     LOG.warning("SHADOW_CLOSED_BACKLOG_STALLED_STATUS_UNVERIFIED")
-                stop.wait(POLL_SECONDS)
+                wait_idle(POLL_SECONDS)
                 continue
             stalled_until = None
             if stalled_witness is not None and proof != stalled_witness[0]:
@@ -1870,12 +1933,12 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Recheck the phase immediately before publishing a negative
                 # CLOSED-only status. No positive idle or source watermark.
                 if crossed_into_live():
-                    stop.wait(1)
+                    wait_idle(1)
                     continue
                 if not publish_closed_uncertainty(worker, as_of):
                     LOG.warning("SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED")
                 idle_baseline = idle_deep = idle_pointer = None
-                stop.wait(POLL_SECONDS)
+                wait_idle(POLL_SECONDS)
                 continue
             closed_uncertainty = None
             tick_started = time.monotonic()
@@ -1959,12 +2022,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                      or (after == probe and after_deep == before_deep
                                          and (not learning_drained or not audit_complete)))):
                             closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
-                try:
-                    LOG.info("DYNAMIC_SHADOW_IDLE_MEMORY %s", json.dumps(release_idle_heap(), sort_keys=True))
-                except Exception as memory_error:
-                    # Optional allocator telemetry cannot revoke a committed
-                    # financial cut or terminate the scanner's child loop.
-                    LOG.warning("DYNAMIC_SHADOW_IDLE_MEMORY_UNAVAILABLE:%s", type(memory_error).__name__)
+                release_after_work(force=True)
         except Exception as exc:
             tick_failed = True
             stalled_witness = stalled_until = None
@@ -2041,4 +2099,4 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
         remaining = POLL_SECONDS
         if not tick_failed and worker is not None and getattr(worker, 'pointer_committed_monotonic', None) is not None:
             remaining = max(0, tick_started + POLL_SECONDS - time.monotonic())
-        stop.wait(remaining)
+        wait_idle(remaining)

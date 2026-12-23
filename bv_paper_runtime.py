@@ -17,6 +17,7 @@ import json
 import re
 import tempfile
 from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timezone
 import os
 import signal
 import socket
@@ -29,13 +30,50 @@ import threading
 import time
 from pathlib import Path
 
-from be_paper_engine import PaperBroker, PaperStore, now_iso
-from bm_exit_supervisor import PositionExitSupervisor
-from bq_exit_policy import PaperSessionPolicy
 from cg_paper_workspace import DB_ENV, database_path, runtime_store, artifact_root
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("paper_runtime")
+
+
+def now_iso() -> str:
+    # Same UTC/microsecond contract as be_paper_engine.now_iso, without
+    # importing its trading classes just to read a clock in a local role.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def __getattr__(name):
+    """Keep the historical class exports without loading another role at startup."""
+    if name in {"PaperBroker", "PaperStore"}:
+        import be_paper_engine
+        return getattr(be_paper_engine, name)
+    if name == "PositionExitSupervisor":
+        from bm_exit_supervisor import PositionExitSupervisor
+        return PositionExitSupervisor
+    if name == "PaperSessionPolicy":
+        from bq_exit_policy import PaperSessionPolicy
+        return PaperSessionPolicy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _role_component(name):
+    # Resolve the actual class only in the owning role; also preserve runtime
+    # overrides of the existing module attributes used by offline tests.
+    return getattr(sys.modules[__name__], name)
+
+
+def _startup_iol_enabled():
+    # Same fail-closed selector contract as iol_primary_enabled in the
+    # gateway, but do not import its transport/stream clients before dispatch.
+    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    if provider not in {"PPI", "IOL_REST"}:
+        raise ValueError("RC6_MARKET_PROVIDER_INVALID")
+    return provider == "IOL_REST"
+
+
+def _performance_enabled(iol):
+    # The capture implementation is not a dependency of unrelated roles.
+    return iol and os.getenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE") == "1"
 
 
 def _ppi_gateway_catalog(store, *, expected_publication=None):
@@ -490,7 +528,7 @@ def broker_from_environment(store, **overrides):
         max_positions=os.getenv("PAPER_MAX_OPEN_POSITIONS", "5"),
         max_position_pct=os.getenv("PAPER_MAX_POSITION_PCT", "0.25"),
         max_total_exposure_pct=os.getenv("PAPER_MAX_TOTAL_EXPOSURE_PCT", "0.60"),
-        clock_fn=now_iso, session_policy=PaperSessionPolicy(), require_supervisor=True,
+        clock_fn=now_iso, session_policy=_role_component("PaperSessionPolicy")(), require_supervisor=True,
         quote_max_age_seconds=int(os.getenv("PAPER_BOOK_MAX_AGE_SECONDS", "120")),
         trade_max_age_seconds=int(os.getenv("PAPER_TRADE_MAX_AGE_SECONDS", "900")),
         signal_min_samples=int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES", "6")),
@@ -507,7 +545,7 @@ def broker_from_environment(store, **overrides):
     # All strategies share one ledger/technical cap, even when scalping
     # supplies a narrower risk_pct for its individual position size.
     values["emergency_reference_risk_pct"] = portfolio_reference
-    return PaperBroker(store, **values)
+    return _role_component("PaperBroker")(store, **values)
 
 
 class ChildProcesses:
@@ -727,7 +765,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     # Operator-approved Performance ingestion disable: this optional exit
     # telemetry would otherwise keep writing to the capped evidence database
     # even after the dedicated capture child is removed. EXIT stays active.
-    supervisor = PositionExitSupervisor(broker, clock_fn=clock_fn,
+    supervisor = _role_component("PositionExitSupervisor")(broker, clock_fn=clock_fn,
         session_policy=broker.session_policy,
         max_hold_minutes=int(os.getenv("PAPER_MAX_HOLD_MINUTES", "360")), telemetry=None)
     future_feed = None
@@ -1064,7 +1102,7 @@ def run_reader(store, stop):
     from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
     if os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() != "1":
         _support_schema(store)
-    policy = PaperSessionPolicy()
+    policy = _role_component("PaperSessionPolicy")()
     sale_witness = exit_reader_witness_from_environment(store)
     iol = iol_primary_enabled()
     connect_gateway = connect_iol_gateway_reader if iol else connect_paper_gateway_reader
@@ -1199,15 +1237,12 @@ def run_reader(store, stop):
 
 
 def main(argv=None):
-    from rc6_iol_market_gateway import iol_primary_enabled
-    from rc6_performance.capture import CAPTURE_ENV
-
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ['--ppi-gateway-worker'], ['--iol-gateway-worker'], ['--exit-reader'], ['--notification-worker'], ['--candle-worker'], ['--dynamic-shadow-worker'],
                     ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--performance-worker'], ['--paper-operational-selector']):
         raise ValueError("Argumentos desconocidos del runtime paper")
-    iol = iol_primary_enabled()
-    performance = iol and os.getenv(CAPTURE_ENV) == "1"
+    iol = _startup_iol_enabled()
+    performance = _performance_enabled(iol)
     if (iol and argv == ['--ppi-gateway-worker'] or
             not iol and argv == ['--iol-gateway-worker']):
         raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
@@ -1245,7 +1280,7 @@ def main(argv=None):
     if argv and inherited_schema:
         # El padre ya verificó identidad, capital y esquema. Evitamos el lock
         # de inicialización y las lecturas WAL concurrentes en cada hijo.
-        store = PaperStore(str(database_path()))
+        store = _role_component("PaperStore")(str(database_path()))
     else:
         os.environ.pop("POROTA_RUNTIME_SCHEMA_READY", None)
         store = runtime_store()
