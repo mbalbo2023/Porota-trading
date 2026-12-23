@@ -38,6 +38,11 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           path: installed-code
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: d28adf77a6bd92944cce258e419e0694782df2d0
+          path: residency-audit
+          persist-credentials: false
       - name: Verify exact current release, immutable receipt, and unchanged audit base and receipt
         id: release_pin
         env:
@@ -52,6 +57,9 @@ jobs:
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 4be8515cf60c93e79602a049805f927bb9633d67
+          test "$(git -C residency-audit rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
+          test "$(git -C residency-audit rev-parse 'HEAD^{tree}')" = 40d86fd3da4b6db9e9d60c88f7fa9669af9ef560
+          test "$(git hash-object residency-audit/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
           test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
           test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
@@ -95,7 +103,21 @@ jobs:
           PY
       - name: Syntax gate before remote observation
         run: |
-          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("ops/rc6_dashboard_content_audit/cadence_probe_314.py").read_text())'
+          python3 -B - <<'PY'
+          import ast, importlib.util
+          from pathlib import Path
+          p=Path("residency-audit/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py")
+          tree=ast.parse(p.read_text()); compile(tree,str(p),"exec")
+          original=Path("ops/rc6_dashboard_content_audit/cadence_probe_314.py")
+          ast.parse(original.read_text())
+          observer=next(n.value for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="OBSERVER" for t in n.targets))
+          compile(ast.literal_eval(observer),"embedded","exec")
+          spec=importlib.util.spec_from_file_location("residency_probe_fixture",p)
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          assert m.process_memory_rollup("Pss: 200 kB\nPrivate_Clean: 21 kB\nPrivate_Dirty: 20 kB\nPss_Anon: 40 kB\nSwapPss: 2 kB\n")["USS"]==41
+          assert m.process_memory_rollup("Private_Dirty: 1 kB\n") is None
+          assert m.pid_token((1,2))!=m.pid_token((1,3))
+          PY
       - name: Bounded exact host role census and SQL query-only evidence
         timeout-minutes: 4
         env:
@@ -110,7 +132,7 @@ jobs:
           export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
           args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA"
                 --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
-          python3 -B ops/rc6_dashboard_content_audit/cadence_probe_314.py "${args[@]}" --out "$RUNNER_TEMP/evidence/cadence-resource.json"
+          python3 -B residency-audit/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py "${args[@]}" --out "$RUNNER_TEMP/evidence/cadence-resource.json"
       - name: Verify physical PAPER operator pause and zero real orders
         run: |
           python3 -B - "$RUNNER_TEMP/evidence/cadence-resource.json" <<'PY'
@@ -138,3 +160,5 @@ jobs:
 # One-shot early PREOPEN 23-Dec ART; exact past probe, no schedule.
 
 # 2026-12-23 T-minus-45 passive cut: same exact probe, same release, no changes of behavior.
+
+# 23-Dec T-minus-10 PAUSED, bounded supplemental residency/percentile witness; no schedule.
