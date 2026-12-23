@@ -40,10 +40,57 @@ def test_model_bond_shadow_reprices_smaller_lot_without_overwriting_signed_decis
         q = current_quote(server, client, http, spec, AT)
         broker = PaperBroker(PaperStore(str(tmp_path / "shadow.sqlite")), initial_cash="1000000",
                              risk_pct=risk, economics_mode="BINDING", clock_fn=lambda: http.now.isoformat())
-        reason, detail = rejected(broker, q)
+        from rc6_shadow_runtime import debt_capacity
+        from rc6_shadow_runtime.spot_exit_replay import run_closed, _path
+        from rc6_shadow_runtime.debt_capacity_replay import read_result
+        original = debt_capacity.preselect
+        with monkeypatch.context() as local:
+            local.setattr(debt_capacity, "preselect", lambda **kw: pytest.fail("PAPER performed counterfactual"))
+            reason, detail = rejected(broker, q)
+            assert run_closed(broker.store.path, AT)["state"] == "NOT_DUE"
+            assert not _path(broker.store.path).exists()
+        with broker.store.connect() as db:
+            key, digest = db.execute("SELECT decision_key,payload_sha256 FROM paper_fi_capacity_capture").fetchone()
+            assert db.execute("SELECT payload_sha256 FROM decision_evidence_snapshots WHERE decision_key=?", (key,)).fetchone()[0] == digest
+            before = list(db.iterdump())
+        assert read_result(broker.store.path, key)["state"] == "NO_VERIFICADO"
+        called = []
+        monkeypatch.setattr(debt_capacity, "preselect", lambda **kw: called.append(kw) or original(**kw))
+        close = AT + timedelta(hours=8)
+        cut = run_closed(broker.store.path, close)
+        assert cut["debt_capacity"]["processed"] == 1 and len(called) == 1
+        assert run_closed(broker.store.path, close)["debt_capacity"]["processed"] == 0
+        assert len(called) == 1
+        replay = read_result(broker.store.path, key, now=close)
+        assert read_result(broker.store.path, key, now=AT)["state"] == "NO_VERIFICADO"
+        assert replay["state"] == "REPLAYED_FACTS", replay
+        assert replay["entry_authority"] is False and replay["decision_effect"] == "NONE"
+        from rc6_trader_dashboard.projection import Store, Projection
+        from rc6_trader_dashboard.view_common import decision_detail
+        with Store(broker.store.path, now=close) as source:
+            row, = Projection(source).decisions().rows
+            assert row["final"] == "BLOCKED"
+            assert row["debt_capacity_shadow"] == replay
+            assert "debt_capacity_shadow.state" in {field.key for field in decision_detail(row)}
+        with broker.store.connect() as db:
+            assert list(db.iterdump()) == before
+            with pytest.raises(__import__("sqlite3").IntegrityError, match="IMMUTABLE_FI_CAPACITY_CAPTURE"):
+                db.execute("DELETE FROM paper_fi_capacity_capture")
+            # Corrupt the source in this isolated fixture; a stored positive
+            # SHADOW result cannot survive changed raw bytes or a changed hash.
+            db.execute("UPDATE decision_evidence_snapshots SET payload_json=payload_json||' ' WHERE decision_key=?", (key,))
+        assert read_result(broker.store.path, key)["state"] == "NO_VERIFICADO"
+        from rc6_shadow_runtime.debt_capacity_replay import _replay
+        with broker.store.connect() as db:
+            locator = db.execute("SELECT * FROM paper_fi_capacity_capture").fetchone()
+            assert _replay(db, locator, close)["state"] == "NO_VERIFICADO"
+        assert len(called) == 1
     assert reason == "FI_NATIVE_MARKET_REVIEWED_LOT_EXCEEDS_CAPACITY"
     assert detail["fixed_income_exit_plan"]["quantity_vn"] == detail["model_entry"]["detail"]["quantity_vn"] == "10"
-    shadow = detail["size_diagnostics"]["preselection_shadow"]
+    marker = detail["size_diagnostics"]["preselection_shadow"]
+    assert not marker["entry_authority"] and marker["mode"] == "SHADOW"
+    assert marker["state"] == "NO_VERIFICADO" and marker["quantity_vn"] is None
+    shadow = replay["result"]
     assert not shadow["entry_authority"] and shadow["mode"] == "SHADOW"
     assert shadow["quantity_vn"] == expected
     assert Decimal(shadow["entry_price"]) == broker._spot_fill_price(q.ask, side="BUY", contract=spec, at=AT)
