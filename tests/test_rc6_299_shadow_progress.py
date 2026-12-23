@@ -1,4 +1,4 @@
-"""Daily learning advances independently of the IOL selector and COLD archive."""
+"""Strict production capture plus offline verification of historical evaluator behaviour."""
 from datetime import timedelta
 from types import SimpleNamespace
 import time
@@ -45,9 +45,20 @@ def source(tmp_path, monkeypatch):
     return store, tmp_path / "dynamic-shadow"
 
 
-def tick(store, at):
+def tick(store, at, *, legacy_offline=False):
     paper_tick(store.path, Once(), clock_fn=at.isoformat)
-    worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
+    if legacy_offline and worker.session_context(at)["phase"] == "OPEN":
+        # Exercise the historical evaluator only in an explicit detached
+        # harness. The real production worker below must never take this path.
+        root = paper_root(store.path).parent / "dynamic-shadow"
+        offline = SimpleNamespace(database=store.path, root=root,
+                                  files=EvidenceFiles(root, protected=(store.path,)),
+                                  downstream_paper=False, market_provider="IOL_REST")
+        selection = read_paper_operational_selection(paper_root(store.path), as_of=at,
+                                    expected_source_identity=ledger_source_identity(store.path))
+        learning.advance_from_paper(offline, selection, clock=at.isoformat, stop=Once())
+    else:
+        worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
     # Real dashboard read transaction is required to attest the dataset.
     with Store(store.path, now=at) as read_store:
         projection = Projection(read_store)
@@ -56,39 +67,39 @@ def tick(store, at):
     return projection
 
 
-def test_selector_then_incremental_experiments_restart_and_close(source, monkeypatch, tmp_path):
+def test_legacy_offline_incremental_experiments_restart_and_close(source, monkeypatch, tmp_path):
     monkeypatch.setattr("rc6_shadow_runtime.persistence._native_json_bound", native_storage(tmp_path))
     store, root = source
-    cold = tick(store, PRE - timedelta(minutes=50))
+    cold = tick(store, PRE - timedelta(minutes=51), legacy_offline=True)
     assert cold.shadow["report"]["phase"] == "CLOSED"
     stamp = (root / "CURRENT.json").read_bytes()
-    tick(store, PRE)
-    first = tick(store, OPEN)
+    tick(store, PRE, legacy_offline=True)
+    first = tick(store, OPEN, legacy_offline=True)
     assert first.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
     assert first.live_learning["report"]["entry_signal_lab"]["registered"] == 0
     insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
-    sample = tick(store, OPEN + timedelta(seconds=30))
+    sample = tick(store, OPEN + timedelta(seconds=30), legacy_offline=True)
     assert sample.live_learning["report"]["entry_signal_lab"]["registered"] == 1
     assert shadow_rows(sample, "experiments").as_of == sample.now.isoformat()
     assert "data-experiment-retained='1'" in render_experiments(sample)
     assert exits(sample).as_of == sample.now.isoformat()
     assert (root / "CURRENT.json").read_bytes() == stamp
     insert_book(store, native_book(OPEN + timedelta(seconds=310)))
-    measured = tick(store, OPEN + timedelta(seconds=320))
+    measured = tick(store, OPEN + timedelta(seconds=320), legacy_offline=True)
     assert measured.live_learning["report"]["entry_signal_lab"]["registered"] == 1
     assert shadow_rows(measured, "signals").total > 0
-    closed = tick(store, OPEN + timedelta(hours=8))
+    closed = tick(store, OPEN + timedelta(hours=8), legacy_offline=True)
     assert closed.live_learning == {}
     state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]
     assert state["registered"] == 1 and state["retired"] == 1
     assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
 
 
-def test_close_bridge_requires_exact_paper_owner_binding(source):
+def test_legacy_offline_close_bridge_requires_exact_paper_owner_binding(source):
     import copy
     store, root = source
-    tick(store, PRE)
-    tick(store, OPEN)
+    tick(store, PRE, legacy_offline=True)
+    tick(store, OPEN, legacy_offline=True)
     at = OPEN + timedelta(hours=8)
     paper = paper_root(store.path)
     before = (paper / "operational-selection.json.gz").read_bytes()
@@ -122,24 +133,24 @@ def test_close_bridge_requires_exact_paper_owner_binding(source):
     assert (paper / "operational-selection.json.gz").read_bytes()==before
 
 
-def test_hold_for_learning_error_does_not_revoke_fresh_selector(source):
+def test_legacy_offline_learning_error_does_not_revoke_fresh_selector(source):
     store, root = source
-    tick(store, PRE)
-    tick(store, OPEN)
+    tick(store, PRE, legacy_offline=True)
+    tick(store, OPEN, legacy_offline=True)
     cp = (root / learning.STATE).read_bytes()
     insert_decision(store, native_decision(OPEN + timedelta(seconds=2)), corrupt=True)
     at = OPEN + timedelta(minutes=3)
-    cut = tick(store, at)
+    cut = tick(store, at, legacy_offline=True)
     assert cut.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
     assert cut.live_learning == {}
     assert (root / learning.STATE).read_bytes() == cp
     assert EvidenceFiles(root).read(learning.REPORT)["as_of"] == OPEN.isoformat()
 
 
-def test_only_verified_learning_is_visible_in_open(source):
+def test_only_verified_historical_learning_receipt_is_visible(source):
     store, root = source
-    tick(store, PRE)
-    tick(store, OPEN)
+    tick(store, PRE, legacy_offline=True)
+    tick(store, OPEN, legacy_offline=True)
     select = read_paper_operational_selection(paper_root(store.path), as_of=OPEN,
                     expected_source_identity=ledger_source_identity(store.path))
     assert learning.read(root, now=OPEN, selection=select)["state"] == "LIVE_LEARNING"
@@ -167,16 +178,61 @@ def test_slow_selector_consumes_sleep_without_learning_work(monkeypatch):
     assert not calls
 
 
-def test_bounded_backlog_visible_and_resumed_without_duplicate_inputs(source):
+def test_legacy_offline_bounded_backlog_visible_and_resumed_without_duplicate_inputs(source):
     store, root = source
-    tick(store, PRE)
-    tick(store, OPEN)
+    tick(store, PRE, legacy_offline=True)
+    tick(store, OPEN, legacy_offline=True)
     for i in range(201):
         insert_decision(store, native_decision(OPEN + timedelta(seconds=5), key=f"d{i}"))
-    first = tick(store, OPEN + timedelta(seconds=30))
+    first = tick(store, OPEN + timedelta(seconds=30), legacy_offline=True)
     assert "Muestra parcial" in render_experiments(first)
     assert first.live_learning["report"]["entry_signal_lab"]["registered"] == 200
-    next_cut = tick(store, OPEN + timedelta(seconds=60))
+    next_cut = tick(store, OPEN + timedelta(seconds=60), legacy_offline=True)
     assert "Muestra parcial" not in render_experiments(next_cut)
     assert next_cut.live_learning["report"]["entry_signal_lab"]["registered"] == 201
     assert (root / learning.REPORT).stat().st_size <= learning.REPORT_LIMIT
+
+
+
+def test_production_open_captures_without_online_learning(source, monkeypatch, tmp_path):
+    from rc6_shadow_runtime import entry_signals, lab
+    from scripts.rc6_source_cycle_dispatch import postclose_window
+    import sqlite3
+    monkeypatch.setattr("rc6_shadow_runtime.persistence._native_json_bound", native_storage(tmp_path))
+    for key, value in {"EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED",
+                       "ALLOW_REAL_ORDERS": "false"}.items():
+        monkeypatch.setenv(key, value)
+    store, root = source
+    tick(store, PRE)
+    with monkeypatch.context() as local:
+        local.setattr(entry_signals, "evaluate_runtime_entry_signals",
+                      lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
+        local.setattr(lab, "evaluate_runtime_lab",
+                      lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
+        first = tick(store, OPEN)
+        assert first.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
+        assert first.live_learning == {}
+        assert not (root / learning.STATE).exists() and not (root / learning.REPORT).exists()
+        initial = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
+        assert initial["captured"] == 1 and initial["processed"] == 0
+        insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
+        sample = tick(store, OPEN + timedelta(seconds=30))
+        assert sample.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
+        assert sample.live_learning == {}
+        insert_book(store, native_book(OPEN + timedelta(seconds=310)))
+        measured = tick(store, OPEN + timedelta(seconds=320))
+        assert measured.live_learning == {}
+        receipt = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
+        assert receipt["captured"] == 3 and receipt["processed"] == 0
+        assert receipt["backlog"] == 3 and receipt["entry_authority"] is False
+        assert receipt["real_orders_sent"] == receipt["provider_requests"] == 0
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observer_state SET session_state='CLOSED'")
+    # The CLOSED worker drains the exact captured prefix; no retroactive OPEN
+    # report and no online calculation were needed to produce the result.
+    close = postclose_window(OPEN.date())[0] + timedelta(hours=1)
+    closed = tick(store, close)
+    assert closed.live_learning == {}
+    state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]
+    assert state["registered"] == 1 and state["retired"] == 1
+    assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
