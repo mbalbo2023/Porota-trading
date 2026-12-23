@@ -159,3 +159,75 @@ def test_same_connection_mutation_aborts_the_whole_valuation(partial_spot, monke
         assert db.execute("SELECT entry_price FROM paper_positions").fetchone()[0] == position["entry_price"]
         for table in ("paper_equity", "paper_equity_by_currency", "paper_equity_reconciliation"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def _trace_mark_reads(broker, monkeypatch):
+    statements = []
+    connect = broker.store.connect
+
+    def traced():
+        db = connect()
+        db.set_trace_callback(lambda sql: statements.append(sql) if (
+            sql.lstrip().upper().startswith('SELECT') and 'FROM paper_position_marks' in sql) else None)
+        return db
+
+    monkeypatch.setattr(broker.store, 'connect', traced)
+    return statements
+
+
+@pytest.mark.parametrize('periodic', [False, True])
+def test_equity_never_reads_marks_for_an_empty_pit_portfolio(partial_spot, monkeypatch, periodic):
+    broker, position, quote, sell = partial_spot()
+    assert broker._close(position, sell(2, '100'), 'TEST')
+    with closing(broker.store.connect()) as db, db:
+        db.execute('INSERT INTO paper_position_marks VALUES(?,?,?,?)',
+                   (position['paper_id'], '110', quote.book_at, quote.observed_at))
+    mark_reads = _trace_mark_reads(broker, monkeypatch)
+    result = broker.mark_equity({}, as_of=sell(2, '100').observed_at, periodic=periodic)
+    assert result['ARS']['exposure'] == 0
+    assert not mark_reads
+
+
+@pytest.mark.parametrize('periodic', [False, True])
+@pytest.mark.parametrize('future_clock', [None, 'book_at', 'marked_at'])
+def test_equity_fallback_reads_only_the_pit_open_position_and_checks_both_clocks(
+        partial_spot, monkeypatch, periodic, future_clock):
+    broker, position, quote, sell = partial_spot()
+    assert broker._close(position, sell(2, '100'), 'TEST')
+    # The position is CLOSED now, but OPEN at this historical cut. Offset
+    # timestamps must compare by instant; the other marks are unrelated.
+    clocks = {'book_at': '2026-08-25T11:00:00-03:00',
+              'marked_at': '2026-08-25T14:00:00+00:00'}
+    if future_clock:
+        clocks[future_clock] = '2026-08-25T11:00:01-03:00'
+    with closing(broker.store.connect()) as db, db:
+        db.executemany('INSERT INTO paper_position_marks VALUES(?,?,?,?)', [
+            (position['paper_id'], '110', clocks['book_at'], clocks['marked_at']),
+            *[(f'history-{i}', '99999', quote.book_at, quote.observed_at) for i in range(200)]])
+    mark_reads = _trace_mark_reads(broker, monkeypatch)
+    result = broker.mark_equity({}, as_of=quote.observed_at, periodic=periodic)
+    expected = Decimal(position['entry_price']) if future_clock else Decimal('110')
+    assert result['ARS']['exposure'] == expected * Decimal(position['quantity'])
+    assert result['ARS']['realized_pnl'] == 0
+    assert len(mark_reads) == 1 and "WHERE paper_id IS " in mark_reads[0]
+    assert position['paper_id'] in mark_reads[0] and 'history-' not in mark_reads[0]
+    with closing(broker.store.connect()) as db:
+        quality = db.execute("SELECT state,stale_positions FROM paper_valuation_quality WHERE currency='ARS'").fetchone()
+        assert tuple(quality) == ('STALE_MARKS', 1)
+        assert db.execute('SELECT count(*) FROM paper_position_marks').fetchone()[0] == 201
+        assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0] == 0
+
+
+def test_equity_uses_fresh_book_without_loading_any_fallback_mark(partial_spot, monkeypatch):
+    broker, position, quote, _ = partial_spot()
+    with closing(broker.store.connect()) as db, db:
+        db.execute('INSERT INTO paper_position_marks VALUES(?,?,?,?)',
+                   (position['paper_id'], '50', quote.book_at, quote.observed_at))
+    mark_reads = _trace_mark_reads(broker, monkeypatch)
+    result = broker.mark_equity({quote.symbol: quote}, as_of=quote.observed_at)
+    assert result['ARS']['exposure'] == quote.bid * Decimal(position['quantity'])
+    assert not mark_reads
+    with closing(broker.store.connect()) as db:
+        assert Decimal(db.execute('SELECT mark_price FROM paper_position_marks').fetchone()[0]) == quote.bid
+        quality = db.execute("SELECT state,stale_positions FROM paper_valuation_quality WHERE currency='ARS'").fetchone()
+        assert tuple(quality) == ('CURRENT', 0)

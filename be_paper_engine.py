@@ -282,7 +282,12 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
     contract = asdict(q.contract) if q.contract is not None else None
     # IOL is read only from its existing atomic cache.  This never invokes
     # the collector, changes gates or changes the factual PAPER action.
-    if include_iol:
+    # Native sequenced A3 futures have a distinct market and contract key;
+    # a symbol-only IOL spot cache is not a comparable observation. Preserve
+    # their exact A3 receipt below, without materializing that unrelated cache.
+    native_a3 = (include_iol and q.asset_class == "FUTUROS" and q.market == "A3"
+                 and q.metadata_source == "A3_VISOR_SEQUENCED")
+    if include_iol and not native_a3:
         try:
             from iol_shadow_decision_input_rc6 import read_for_decision
             iol_input = read_for_decision(q.symbol)
@@ -309,7 +314,8 @@ def _decision_evidence_payload(q: Quote, decision_key: str, technical: str,
             "state": "NOT_CAPTURED",
             "quality": "UNKNOWN",
             "freshness": "UNKNOWN",
-            "reason": "NON_CANDIDATE_DECISION_NO_IOL_CACHE_READ",
+            "reason": ("A3_NATIVE_FUTURES_IOL_CACHE_NOT_APPLICABLE" if native_a3 else
+                       "NON_CANDIDATE_DECISION_NO_IOL_CACHE_READ"),
             "coverage": {},
         }
     inputs_used = dict(detail) if isinstance(detail, dict) else {"detail": detail}
@@ -4745,7 +4751,6 @@ class PaperBroker:
             caucion_cash={currency: result[0] for currency, result in caucion_cut.items()})
         require_same_cut()
         results, quality, futures_pnl, new_marks = {}, {}, {}, []
-        last_marks = {r["paper_id"]: r for r in c.execute("SELECT * FROM paper_position_marks")}
         for currency in currencies:
             exposure = unrealized = ZERO
             fi_realized = ZERO
@@ -4773,7 +4778,14 @@ class PaperBroker:
                     mark = q.bid
                     new_marks.append((p["paper_id"],str(mark),q.book_at,measured_at))
                 else:
-                    previous = last_marks.get(p["paper_id"])
+                    # Only this PIT-open position needs a fallback mark. Use
+                    # its primary-key lookup within the same transaction,
+                    # not a scan/materialization of every historical mark.
+                    # IS also preserves legacy nullable keys; last row wins
+                    # as in the previous dict materialization for those keys.
+                    previous = c.execute("""SELECT * FROM paper_position_marks
+                        WHERE paper_id IS ? ORDER BY rowid DESC LIMIT 1""",
+                        (p["paper_id"],)).fetchone()
                     if previous and max(aware_datetime(previous['book_at']),aware_datetime(previous['marked_at'])) > aware_datetime(measured_at):
                         previous = None
                     mark = D(previous["mark_price"]) if previous else D(p["entry_price"])

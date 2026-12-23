@@ -126,3 +126,60 @@ def test_closed_only_skips_advisory_census_without_retiring_native_scope(tmp_pat
             assert etf in hints.candidates
         else:
             assert hints.candidates == frozenset() and hints._as_of is None
+
+
+def test_native_identity_hot_path_preserves_exact_validation_without_generator(monkeypatch):
+    import pytest
+    import rc6_iol_market_gateway as gateway
+
+    class StrSubclass(str):
+        pass
+
+    class TupleSubclass(tuple):
+        pass
+
+    # Existing subclass handling must retain the original validation; neither
+    # unicode/string subclasses nor a noncanonical wire coordinate is accepted.
+    assert gateway._identity(TupleSubclass(DEBT)) == DEBT
+    with pytest.raises(ValueError, match='IOL_GATEWAY_EXACT_IDENTITY_REQUIRED'):
+        gateway._identity((StrSubclass(DEBT[0]), *DEBT[1:]))
+    with pytest.raises(ValueError, match='IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED'):
+        gateway._identity(('DLR/DIC26', 'FUTUROS', 'A3', 'ARS', 'INMEDIATA'))
+    def fail_generator(*args):
+        pytest.fail('native exact tuple/list must validate coordinates without a generator')
+    monkeypatch.setattr(gateway, 'any', fail_generator, raising=False)
+    assert gateway._identity(DEBT) == gateway._identity(list(DEBT)) == DEBT
+    index = ('MERVAL', 'INDICES', 'BYMA', 'ARS', 'A-24HS')
+    assert gateway._identity(index, daily_reference=True) == index
+    with pytest.raises(ValueError, match='IOL_GATEWAY_EXACT_IDENTITY_UNSUPPORTED'):
+        gateway._identity(index)
+    with pytest.raises(ValueError, match='IOL_GATEWAY_EXACT_IDENTITY_REQUIRED'):
+        gateway._identity((None, *DEBT[1:]))
+    with pytest.raises(ValueError, match='IOL_GATEWAY_EXACT_IDENTITY_REQUIRED'):
+        gateway._identity(DEBT[:4])
+
+
+def test_gateway_reference_inventory_reads_positional_tuples_without_mutating_row_factory(database, monkeypatch):
+    import rc6_reference_identity as reference
+    from bv_paper_runtime import iol_reference_inventory
+    original = reference.reference_plan
+    with closing(sqlite3.connect(database)) as db, db:
+        # Exercise nontrivial aliases as well as verified T+1 extraction.
+        _mixed_catalog(db, divisor=100)
+        db.execute("UPDATE financial_instrument_catalog SET settlement_source='PPI_FIELD' WHERE ticker=?", (DEBT[0],))
+    reader = _Reader(database)
+    expected_daily = set()
+    expected = iol_reference_inventory(reader, now=NOW, daily_only=expected_daily)
+    cuts = []
+    def positional(connection, inventory, scanner, now, **kwargs):
+        assert connection.in_transaction
+        assert connection.row_factory is sqlite3.Row
+        assert all(type(row) is tuple for row in inventory)
+        cuts.append(len(inventory))
+        return original(connection, inventory, scanner, now, **kwargs)
+    monkeypatch.setattr(reference, 'reference_plan', positional)
+    actual_daily = set()
+    actual = iol_reference_inventory(reader, now=NOW, daily_only=actual_daily)
+    assert cuts and cuts[0] > len(actual[0])
+    assert actual == expected and actual_daily == expected_daily
+    assert DEBT in actual[2]

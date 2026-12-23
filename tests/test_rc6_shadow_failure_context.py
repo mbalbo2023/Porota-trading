@@ -110,3 +110,47 @@ def test_large_shadow_checkpoint_streams_envelope_without_raw_copies(tmp_path):
             tracemalloc.stop()
         assert peak < 4 * 1024**2
         assert files.read("checkpoint.json.gz") == payload
+
+
+def test_failed_worker_releases_traceback_payload_before_wait_and_keeps_deepest_allowed_site(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    class Payload:
+        pass
+
+    refs = []
+    def allocate_and_fail():
+        payload = Payload()
+        payload.buffer = bytearray(16 * 1024**2)
+        refs.append(weakref.ref(payload))
+        raise ValueError('PRIVATE_TEXT_NOT_A_RECEIPT')
+
+    # Include two reviewed locations, then an unreviewed deepest frame. A
+    # bounded status must retain the deepest *reviewed* line, never frame
+    # objects (whose f_back links otherwise keep the entire tick alive).
+    inner = {'allocate_and_fail': allocate_and_fail}
+    exec(compile('def reviewed_deep():\n    allocate_and_fail()\n',
+                 '/synthetic/rc6_shadow_runtime/entry_signals.py', 'exec'), inner)
+    outer = {'reviewed_deep': inner['reviewed_deep']}
+    exec(compile('def reviewed_outer():\n    reviewed_deep()\n',
+                 '/synthetic/rc6_dynamic_universe/runtime.py', 'exec'), outer)
+    def fail(*_args, **_kwargs):
+        outer['reviewed_outer']()
+
+    class Stop(OneTick):
+        def wait(self, seconds):
+            gc.collect()
+            assert refs and refs[0]() is None, 'failed computation pinned by worker traceback frame'
+            super().wait(seconds)
+
+    store = PaperStore(str(tmp_path / 'paper.db'))
+    monkeypatch.setattr(shadow.os, 'nice', lambda *_: None)
+    monkeypatch.setattr(shadow.ShadowRuntime, 'tick', fail)
+    shadow.run_worker(store.path, Stop(), clock_fn=lambda:'2026-10-15T03:00:00+00:00')
+    with EvidenceFiles(artifact_root(store.path) / 'dynamic-shadow') as files:
+        status = files.read('status.json')
+    assert status['status']=='FAIL_CLOSED'
+    assert (status['error_module'],status['error_line'])==('entry_signals',2)
+    assert 'PRIVATE_TEXT_NOT_A_RECEIPT' not in str(status)
+    assert 'synthetic' not in str(status)

@@ -4,7 +4,7 @@ Una lectura de Current no informa todos los negocios ni su volumen individual.
 Las barras muestreadas nunca se rotulan OHLCV completo, ni generan VWAP/dollar
 bars. Correcciones se anexan con su disponibilidad real; no reescriben el pasado.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -34,6 +34,21 @@ def canonical(value):
 
 def fingerprint(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+@contextmanager
+def _owned_store_connection(store):
+    connection = store.connect()
+    if type(connection) is sqlite3.Connection:
+        # PaperStore returns a plain sqlite3 connection: its context only
+        # commits/rolls back. Release FD, WAL reader and page cache explicitly.
+        with closing(connection), connection:
+            yield connection
+    else:
+        # Preserve the supplied lifetime contract for historical/read-only
+        # adapters which return a self-closing connection/context manager.
+        with connection as owned:
+            yield owned
 
 
 def bounds(value, resolution):
@@ -133,7 +148,7 @@ class Bar:
 def init_schema(store):
     from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
 
-    with store.connect() as c:
+    with _owned_store_connection(store) as c:
         c.executescript(f'''
         CREATE TABLE IF NOT EXISTS candle_series(
           series_id TEXT PRIMARY KEY, identity_json TEXT NOT NULL);
@@ -182,7 +197,7 @@ class CandleArchive:
         if known<body['end']:
             raise ValueError('Barra aún abierta: no se publica como cerrada')
         if connection is None:
-            with self.store.connect() as c:
+            with _owned_store_connection(self.store) as c:
                 c.execute('BEGIN IMMEDIATE')
                 return self.put(series,bar,known_at=known,connection=c)
         c=connection
@@ -209,7 +224,7 @@ class CandleArchive:
             filters+=' AND v.bar_start>=?'; args.append(stamp(start))
         if end is not None:
             filters+=' AND v.bar_end<=?'; args.append(stamp(end))
-        with self.store.connect() as c:
+        with _owned_store_connection(self.store) as c:
             rows=c.execute('''SELECT v.* FROM candle_versions v WHERE '''+filters+'''
               AND NOT EXISTS (SELECT 1 FROM candle_versions newer
                 WHERE newer.series_id=v.series_id AND newer.bar_start=v.bar_start
@@ -228,7 +243,7 @@ class CandleArchive:
         return result
 
     def inventory(self):
-        with self.store.connect() as c:
+        with _owned_store_connection(self.store) as c:
             rows=c.execute('''SELECT s.identity_json,v.series_id,COUNT(DISTINCT v.bar_start) bars,
               COUNT(*) versions,MIN(v.bar_start) first_bar,MAX(v.bar_end) last_bar,
               MAX(v.known_at) last_known_at FROM candle_versions v JOIN candle_series s USING(series_id)
@@ -240,30 +255,37 @@ class SampleMaterializer:
     """Checkpoint y agregados en una transacción acotada; nunca consulta PPI."""
     CLOSED_HEARTBEAT_SECONDS = 60
     CLOSED_IDLE_POLL_SECONDS = 15
+    LIVE_IDLE_HEARTBEAT_SECONDS = 10
+    LIVE_IDLE_POLL_SECONDS = 2
     def __init__(self,store,resolutions=('1m','5m')):
         if not resolutions or len(set(resolutions))!=len(resolutions) or any(r not in RESOLUTIONS for r in resolutions):
             raise ValueError('Resoluciones inválidas')
         self.store,self.resolutions,self.archive=store,tuple(resolutions),CandleArchive(store)
 
     def status(self,at,state,detail=''):
-        with self.store.connect() as c:
+        with _owned_store_connection(self.store) as c:
             c.execute('''INSERT INTO candle_worker_state VALUES(1,0,?,?,?)
               ON CONFLICT(id) DO UPDATE SET heartbeat_at=excluded.heartbeat_at,
                 state=excluded.state,detail=excluded.detail''',(stamp(at),state,detail))
 
-    def _idle_closed(self, at, now):
-        """Skip an empty write only when the closed-market proof is complete.
+    def _idle_without_work(self, at, now, *, clock_fn):
+        """Skip a writer only while a fresh heartbeat and no due work are proved.
 
         A new snapshot or overdue dirty bar goes through the original writer
-        on this tick. After an empty read, the next poll may wait up to
-        CLOSED_IDLE_POLL_SECONDS. Unknown calendar, SQL errors, or missing
-        state use the normal writer and its short interval.
+        on this tick. Preserve the CLOSED policy, and during live PREOPEN/OPEN
+        preserve the two-second poll and the exact next pending bar boundary.
+        Explicit historical cuts retain their prior live write semantics.
+        Unknown calendar, SQL errors or missing state use the original writer.
         """
         try:
-            if byma_paper_spot_phase(aware_datetime(at)) != 'CLOSED':
+            phase=byma_paper_spot_phase(aware_datetime(at))
+            live=clock_fn is not None and phase in ('PREOPEN','OPEN')
+            if not live and phase!='CLOSED':
                 return None
         except (OSError, TypeError, ValueError):
             return None
+        heartbeat_seconds=self.LIVE_IDLE_HEARTBEAT_SECONDS if live else self.CLOSED_HEARTBEAT_SECONDS
+        poll_seconds=self.LIVE_IDLE_POLL_SECONDS if live else self.CLOSED_IDLE_POLL_SECONDS
         try:
             with closing(sqlite3.connect(Path(self.store.path).as_uri()+'?mode=ro',
                                          uri=True,timeout=.05)) as c:
@@ -276,15 +298,37 @@ class SampleMaterializer:
                 age=(datetime.fromisoformat(now)-datetime.fromisoformat(state['heartbeat_at'])).total_seconds()
                 if age < 0:
                     raise ValueError('Reloj del materializador retrocedió')
-                if age >= self.CLOSED_HEARTBEAT_SECONDS:
+                if age >= heartbeat_seconds:
                     return None
                 cursor=state['cursor']
                 if c.execute('SELECT 1 FROM market_snapshots WHERE id>? LIMIT 1',(cursor,)).fetchone():
                     return None
-                if c.execute('SELECT 1 FROM candle_dirty WHERE bar_end<=? LIMIT 1',(now,)).fetchone():
-                    return None
-                return {'cursor':cursor,'accepted':0,'rejected':0,'versions':0,'state':'RUNNING',
-                        'next_poll_seconds': min(self.CLOSED_IDLE_POLL_SECONDS, self.CLOSED_HEARTBEAT_SECONDS-age)}
+                result={'cursor':cursor,'accepted':0,'rejected':0,'versions':0,'state':'RUNNING'}
+                delay=min(poll_seconds,heartbeat_seconds-age)
+                if live:
+                    next_end=c.execute('SELECT MIN(bar_end) FROM candle_dirty').fetchone()[0]
+                    # The clock may cross a close or the heartbeat deadline
+                    # during the hint. In such a case the original writer
+                    # obtains its own fresh, locked clock on this same tick.
+                    checked=stamp(clock_fn())
+                    if checked<now:
+                        return None
+                    age=(datetime.fromisoformat(checked)-datetime.fromisoformat(state['heartbeat_at'])).total_seconds()
+                    if age>=heartbeat_seconds:
+                        return None
+                    delay=min(poll_seconds,heartbeat_seconds-age)
+                    if next_end is not None:
+                        if stamp(next_end)<=checked:
+                            return None
+                        result['next_bar_end']=next_end
+                    # Separate marker: only next_poll_seconds grants the
+                    # CLOSED follower its existing EOD archive opportunity.
+                    result['next_live_poll_seconds']=delay
+                else:
+                    if c.execute('SELECT 1 FROM candle_dirty WHERE bar_end<=? LIMIT 1',(now,)).fetchone():
+                        return None
+                    result['next_poll_seconds']=delay
+                return result
         except (sqlite3.Error, TypeError, ValueError):
             return None
 
@@ -292,11 +336,11 @@ class SampleMaterializer:
         now=stamp(at)
         if not 1<=batch_size<=500:
             raise ValueError('Lote fuera del límite')
-        idle=self._idle_closed(at,now)
+        idle=self._idle_without_work(at,now,clock_fn=clock_fn)
         if idle is not None:
             return idle
         accepted=rejected=written=0
-        with self.store.connect() as c:
+        with _owned_store_connection(self.store) as c:
             c.execute('BEGIN IMMEDIATE')
             # The scanner may have committed while this writer waited. Only
             # the live worker can advance the cut, and only after taking the
@@ -521,7 +565,7 @@ def migrate_legacy(source_path,store,*,recorded_at,batch_size=500):
             return result
         rows=source.execute('SELECT * FROM market_historical_ohlcv ORDER BY symbol,date')
         while batch:=rows.fetchmany(batch_size):
-            with store.connect() as c:
+            with _owned_store_connection(store) as c:
                 c.execute('BEGIN IMMEDIATE')
                 for row in batch:
                     payload=dict(row)
@@ -536,13 +580,14 @@ def migrate_legacy(source_path,store,*,recorded_at,batch_size=500):
 
 def _live_candle_wait(result, completed_at, caught_up_once):
     """Wake at a known close, with at most one immediate follow-up per batch."""
+    wait_seconds=result.get('next_live_poll_seconds',2)
     if 'next_bar_end' not in result:
-        return result.get('next_poll_seconds', 2)
+        return result.get('next_poll_seconds',wait_seconds)
     seconds = (aware_datetime(result['next_bar_end']) - aware_datetime(completed_at)).total_seconds()
     if seconds <= 0:
         # Release the writer between batches. Do not spin on a stuck series.
         return 2 if caught_up_once else 0
-    return min(2, seconds)
+    return min(wait_seconds,seconds)
 
 
 def _defer_candle_lock(exc, stage):
