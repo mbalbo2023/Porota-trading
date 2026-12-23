@@ -1,0 +1,230 @@
+name: "RC6 #317 · bounded per-process memory attribution READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-2312-memory-attribution]
+    paths: ['.github/workflows/rc6-memory-attribution-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  cadence-census:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-2312-memory-attribution' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    # Exact physical/runtime receipt for new candidate. Independent READ_ONLY audit.
+    env:
+      AUDIT_ART_DATE: '2026-12-23'
+      DEPLOYMENT_SHA: '14864fe78e960929ed3466a11a88cfc10cf51d66'
+      SOURCE_SHA: 'a4a4c23706f306fa7850bd9105ff0913f4e552bd'
+      SOURCE_TREE: '93404f89ce82dc656edc63f6ce150eae21aa9089'
+      ARTIFACT_ID: '17611824278'
+      ARTIFACT_DIGEST: 'a6e4d0efe91cca57168761026e5e82ac1fd405a9bdafd20ee41d15c3048028b2'
+      DEPLOY_ATTEMPT: '51210335664-1'
+      IMAGE_ID: 'sha256:98b6cf8ef4a671a3940bf139951e6babf4ca34162995e381bb357bfbe5a079c5'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 55c5e7745e7aac030670e6d4eaa9959acca8e4a6
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact current release, immutable receipt, and unchanged audit base and receipt
+        id: release_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git rev-parse HEAD)" = "55c5e7745e7aac030670e6d4eaa9959acca8e4a6"
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 4be8515cf60c93e79602a049805f927bb9633d67
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_visual_audit.py)" = 637b39f82fcd1486cad8db82e92e6d32fdcd3d09
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_sql.py)" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_conceptual.py)" = 74629bcf70a5ef87b5d906111864124209c6e2a3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_audit_regression.py)" = 4492c901cc8f7be1cfa433381aaf9fbfb9061624
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_conceptual.py)" = 89076d2738c267e5a5c2bf9f9e0622717c83b691
+          test "$(git hash-object ops/rc6_dashboard_content_audit/paper_owner_runtime313_followup.py)" = 6e3c8e16f7269a5ed4198b7be7f1e0b2d58605d1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_paper_owner_runtime313_followup.py)" = 9fd77c6fc7a9d7009f457b28234113b558b064d7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/lock_causal_followup_313.py)" = 32d7f5b07715c791dc01199c3f16064e7f9df7a7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/writer_timing_followup_311.py)" = 7b4a786db3c8f4b00727f9f544a12a8d4f016159
+          test "$(git hash-object ops/rc6_dashboard_content_audit/shadow_stage_followup_311.py)" = 13226019f0ff155c4faa5b28bbec36cc8761b8e1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/idle_signature_followup_311.py)" = 233f3a25219af21ea7ace7c60711d72a9ae8a5e7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/audit_same_key311.py)" = fb62107332c1ade52919494a9e72b6556a7708d0
+          test "$(git hash-object ops/rc6_dashboard_content_audit/reason_version_witness.py)" = 52cfac565801c5de39491b9cfd3ffb456052a7b0
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
+          test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
+          gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
+          echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          import json
+          p=receipt["iol_rest"]["postclose_timer"]
+          assert p["postclose_budget_effective"] is True and p["postclose_budget_seconds"]==420
+          assert p["same_legacy_service_config"] is True and p["effective"] is True
+          inventory=receipt["installed_inventory"]["scheduler"]
+          t=inventory["timers"]["porota-snapshot-postclose-rc6.timer"]
+          assert t["binding"]=="MATCH" and t["active"]=="active"
+          assert t["service_expected"]==t["service_observed"]=="porota-snapshot-postclose-rc6.service"
+          evidence=Path(os.environ["RUNNER_TEMP"])/"evidence"; evidence.mkdir(exist_ok=True)
+          (evidence/"postclose-config.json").write_text(json.dumps({"schema":"rc6.postclose.installed-budget.v1","source_sha":receipt["source_sha"],"source_tree":receipt["source_tree"],"attempt":receipt["attempt"],"budget_seconds":p["postclose_budget_seconds"],"budget_effective":p["postclose_budget_effective"],"legacy_config_preserved":p["same_legacy_service_config"],"calendar":p["calendar"],"timer_binding":t["binding"],"timer_active":t["active"],"previous_service_execution":t["service"]["execution"],"previous_service_result":t["service"]["last_result"],"previous_service_finished_at":t["service"]["finished_at"],"new_execution":"NO_VERIFICADO_UNTIL_ACTUAL_DUE_WINDOW","real_orders_sent":receipt["real_orders_sent"]},sort_keys=True)+"\n")
+          PY
+      - name: Measure verified per-role memory components and system residual without operator changes
+        timeout-minutes: 4
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from scripts.porota_actions_host import connection, ssh_run
+          text=Path("ops/rc6_dashboard_content_audit/cadence_probe_314.py").read_text().split("def main():",1)[0]
+          for label,env in (("PRODUCT","DEPLOYMENT_SHA"),("SOURCE","SOURCE_SHA"),("TREE","SOURCE_TREE"),("IMAGE","IMAGE_ID")):
+              text+=f"\n{label}={os.environ[env]!r}\n"
+          text+=r'''
+          KEYS=("Rss","Pss","Pss_Anon","Pss_File","Pss_Shmem","Private_Clean","Private_Dirty","Private_Hugetlb","Swap","SwapPss","Anonymous","Shared_Clean","Shared_Dirty")
+          def components(proc):
+              value=parse_flat(_bounded_file(proc/"smaps_rollup",65536),KEYS)
+              if not {"Pss","Rss","Private_Clean","Private_Dirty"}.issubset(value):raise ValueError("SMAPS_FIELDS_UNAVAILABLE")
+              value["USS_known_kib"]=value["Private_Clean"]+value["Private_Dirty"]+value.get("Private_Hugetlb",0)
+              return value
+          def birth_stat(proc):
+              data=_bounded_file(proc/"stat",16384).rsplit(")",1)[1].split()
+              return int(data[19]),int(data[11])+int(data[12])
+          ORIGINAL_PROC_SAMPLE=_proc_sample
+          def _proc_sample(pid,cgroup,container):
+              proc=Path("/proc")/str(pid)
+              key,row=ORIGINAL_PROC_SAMPLE(pid,cgroup,container)
+              row["memory_components_kib"]=_read_best(lambda:components(proc))
+              if birth_stat(proc)[0]!=key[1] or parse_cgroup(_bounded_file(proc/"cgroup",8192))!=cgroup:raise ValueError("PROCESS_IDENTITY_CHANGED")
+              return key,row
+          OS_NAMES=frozenset(("systemd","systemd-journald","systemd-resolve","systemd-network","dockerd","containerd","containerd-shim","rootlesskit","slirp4netns","fuse-overlayfs","sshd","cron","rsyslogd","dbus-daemon","systemd-logind","systemd-udevd","packagekitd"))
+          def other_processes(known):
+              root=Path("/proc")
+              ids=[p for p in root.iterdir() if p.name.isdecimal()]
+              if len(ids)>256:return {},{"state":"NO_VERIFICADO","reason":"PROC_ENUM_CAP","enumerated":len(ids)}
+              rows={};invalid=0
+              for proc in ids:
+                  if int(proc.name) in known:continue
+                  try:
+                      start,ticks=birth_stat(proc)
+                      comm=_bounded_file(proc/"comm",256).strip()
+                      label=comm if comm in OS_NAMES else "OTHER_OS_OR_UNATTRIBUTED"
+                      mem=_read_best(lambda:components(proc))
+                      if birth_stat(proc)[0]!=start:raise ValueError("PID_REUSED")
+                      rows[(int(proc.name),start)]={"role":label,"ticks":ticks,"memory":mem}
+                  except (OSError,ValueError,IndexError):invalid+=1
+              return rows,{"state":"OBSERVED_PARTIAL" if invalid or any(v["memory"] is None for v in rows.values()) else "OBSERVED",
+                  "enumerated":len(ids),"unreadable_identity":invalid,"unreadable_smaps":sum(v["memory"] is None for v in rows.values())}
+          def actual():
+              import pwd,sys
+              u=pwd.getpwuid(os.getuid())
+              assert u.pw_name=="porotaadmin" and os.getuid()==os.geteuid()
+              source=Path(u.pw_dir)/".local/state/porota-rc6/releases"/SOURCE/"source"
+              assert source.is_dir() and not any(p.is_symlink() for p in (source,*source.parents))
+              sys.path.insert(0,str(source))
+              from scripts.porota_rootless_host import DB_RELATIVE,Identity,database_snapshot,read_release_state
+              from scripts.porota_rootless_jobs import scheduler_lock,verified_host
+              identity=Identity.current()
+              with scheduler_lock(identity):
+                  state,_=read_release_state(identity)
+                  assert (state["deployment_sha"],state["source_sha"],state["source_tree"],state["image_id"],state["health"]["orders_guard"])==(PRODUCT,SOURCE,TREE,IMAGE,"BLOCKED")
+                  assert (state["operating_mode"],state["execution_mode"],state["shadow_isolated"],state["real_orders_sent"])==("PRODUCTION_PAPER","SIMULATION",True,0)
+              manager,verified,_=verified_host(ROOT,identity)
+              assert state==verified
+              pids={}
+              for role in ("observer","dashboard","shadow"):
+                  ctr=manager.check_role(state,role)
+                  assert ctr["State"]["Running"] and ctr["Image"]==IMAGE
+                  pids[role]=ctr["State"]["Pid"]
+              dbpath=ROOT/DB_RELATIVE
+              assert database_snapshot(dbpath)==state["database"]
+              before=resource_snapshot(dbpath,pids)
+              os_before,ob=other_processes({key[0] for key in before["_processes"]})
+              time.sleep(3)
+              after_pids={k:manager.check_role(state,k)["State"]["Pid"] for k in pids}
+              assert after_pids==pids
+              after=resource_snapshot(dbpath,pids)
+              os_after,oa=other_processes({key[0] for key in after["_processes"]})
+              elapsed=(after["monotonic_ns"]-before["monotonic_ns"])/1e9
+              assert 0<elapsed<30
+              result=resource_delta(before,after)
+              rows=[]
+              for key in before["_processes"].keys()&after["_processes"].keys():
+                  a,b=before["_processes"][key],after["_processes"][key]
+                  if (a["role"],a["container"])!=(b["role"],b["container"]):continue
+                  rows.append({"role":b["role"],"container":b["container"],"memory_kib_before":a["memory_components_kib"],"memory_kib_after":b["memory_components_kib"]})
+              aggregates={}
+              for key in os_before.keys()&os_after.keys():
+                  a,b=os_before[key],os_after[key]
+                  if a["role"]!=b["role"] or b["ticks"]<a["ticks"]:continue
+                  row=aggregates.setdefault(b["role"],{"processes":0,"memory_visible":0,"pss_kib_visible":0,"uss_kib_known_visible":0,"cpu_cores_mean":0})
+                  row["processes"]+=1
+                  row["cpu_cores_mean"]+=(b["ticks"]-a["ticks"])/os.sysconf("SC_CLK_TCK")/elapsed
+                  if b["memory"]:
+                      row["memory_visible"]+=1
+                      row["pss_kib_visible"]+=b["memory"]["Pss"]
+                      row["uss_kib_known_visible"]+=b["memory"]["USS_known_kib"]
+              sql='import os,sqlite3;from cg_paper_workspace import database_path; assert os.getenv("EXECUTION_MODE")=="SIMULATION" and os.getenv("REAL_ORDER_CAPABILITY")=="BLOCKED"; d=sqlite3.connect(database_path().as_uri()+"?mode=ro",uri=True,timeout=.15); d.execute("PRAGMA query_only=ON"); assert tuple(d.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone())==("PRODUCTION_PAPER",0); from rc6_paper_admission_gate import paper_admission_check; c=paper_admission_check(); assert c.allowed is False and c.reason=="OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"; print("OK")'
+              verified_sql=manager.docker.command_result("container","exec",state["roles"]["observer"],"python","-B","-c",sql,timeout=12)
+              assert verified_sql.returncode==0 and verified_sql.stdout.strip() in ("OK",b"OK")
+              with scheduler_lock(identity):
+                  current,_=read_release_state(identity)
+                  assert current==state and database_snapshot(dbpath)==state["database"]
+              return {"status":"OBSERVED","cut_at_utc":utcnow(),"real_orders_sent":0,"admission":"OPERATOR_NO_GO_PENDING_EXPLICIT_REARM",
+                  "release":{"product":PRODUCT,"source":SOURCE,"tree":TREE},"host_mutations":0,"provider_requests":0,"resources":result,
+                  "role_memory_components":sorted(rows,key=lambda v:(v["container"],v["role"])),
+                  "os_process_visibility_before":ob,"os_process_visibility_after":oa,"os_process_aggregates_visible_only":aggregates,
+                  "limitation":"PSS/USS observable only; no raw PID/argv, not attribution of allocator allocations; host used minus PSS not an exact accounting residual; OS visible subtotal may omit privileged processes."}
+          try:
+              print(json.dumps(actual(),allow_nan=False,sort_keys=True))
+          except Exception as exc:
+              print(json.dumps({"status":"NO_VERIFICADO","error":type(exc).__name__}))
+          '''
+          compile(text,"<bounded-memory-attribution>","exec")
+          with connection(os.environ) as (ssh,_,_target):
+              observed=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=text.encode(),timeout=80)
+          assert observed.returncode==0 and len(observed.stdout)<256*1024
+          value=json.loads(observed.stdout)
+          print(json.dumps(value,sort_keys=True))
+          assert value["status"]=="OBSERVED" and value["real_orders_sent"]==0
+          out=Path(os.environ["RUNNER_TEMP"])/"evidence"/"memory-attribution.json"
+          out.write_text(json.dumps(value,sort_keys=True)+"\n")
+          PY
+      - name: Preserve sanitized attribution
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-317-memory-attribution-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/memory-attribution.json
+          if-no-files-found: error
+          retention-days: 30
