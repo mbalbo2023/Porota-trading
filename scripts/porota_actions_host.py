@@ -136,6 +136,67 @@ def validate_stage(path):
 
 
 _FI_ADMIN_HISTORICAL = object()
+_SHADOW_MAINTENANCE_HISTORICAL = object()
+
+
+def validate_shadow_maintenance_receipt(receipt, release, requested):
+    """An OPEN-window maintenance release must prove both fences, not a fake CLOSED."""
+    reason = 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'
+    continuity = receipt.get('deferred_deploy_continuity', {})
+    require(type(continuity) is dict, reason)
+    proof = continuity.get('maintenance_pause')
+    drain = receipt.get('collector_drain')
+    if requested is _SHADOW_MAINTENANCE_HISTORICAL:
+        requested = proof.get('receipt_sha256') if type(proof) is dict else None
+    if requested is None:
+        require(proof is None and drain is None, reason)
+        require(continuity.get('state') != 'ACTIVE_WINDOW' or
+                continuity.get('recovery_state') == 'OFFLINE_RECOVERY_REQUIRED', reason)
+        return
+    require(type(requested) is str and re.fullmatch(r'[0-9a-f]{64}', requested)
+            and type(proof) is dict and type(drain) is dict
+            and proof.get('state') == 'RETIRED_ZERO_EPOCHS'
+            and proof.get('receipt_sha256') == requested
+            and continuity.get('source_sha') == proof.get('predecessor_sha')
+            and continuity.get('source_tree') == proof.get('predecessor_tree')
+            and all(type(proof.get(k)) is str and re.fullmatch(r'[0-9a-f]{40}', proof[k])
+                    for k in ('predecessor_sha', 'predecessor_tree'))
+            and proof.get('predecessor_sha') != release['source_sha']
+            and proof.get('predecessor_tree') != release['source_tree']
+            and type(proof.get('predecessor_attempt')) is str
+            and re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', proof['predecessor_attempt'])
+            and all(type(proof.get(k)) is int and proof[k] > 0
+                    for k in ('operator_comment_id', 'rearm_run_id'))
+            and proof.get('retired_roles') == ['dashboard', 'observer', 'shadow']
+            and continuity.get('schema') == 'rc6.deferred-deploy-continuity.v1'
+            and continuity.get('enabled') is True
+            and ((continuity.get('phase') in {'PREOPEN', 'OPEN'} and continuity.get('state') == 'ACTIVE_WINDOW')
+                 or (continuity.get('phase') == 'CLOSED' and continuity.get('state') == 'NO_ACTIVE_EPOCH'))
+            and all(type(continuity.get(k)) is int and continuity[k] == 0
+                    for k in ('epoch_count', 'bridged_count', 'bytes_total'))
+            and continuity.get('unbridged') == []
+            and drain.get('state') == 'RESTORED'
+            and drain.get('unit') == 'porota-iol-shadow-collector-rc6.timer'
+            and drain.get('timer_active_before') in {'active', 'inactive'}
+            and drain.get('timer_active_after') == drain.get('timer_active_before')
+            and drain.get('timer_enabled_before') == drain.get('timer_enabled_after')
+            and drain.get('timer_enabled_before') in {'enabled', 'enabled-runtime', 'disabled'}
+            and (drain.get('timer_active_before') != 'inactive' or drain.get('timer_enabled_before') == 'disabled')
+            and type(drain.get('timer_config_sha256')) is str
+            and re.fullmatch(r'[0-9a-f]{64}', drain['timer_config_sha256'])
+            and drain.get('service_drained') is True and drain.get('service_force_stopped') is False,
+            reason)
+    try:
+        from zoneinfo import ZoneInfo
+        issued = datetime.fromisoformat(proof['issued_at_ar'])
+        checked = datetime.fromisoformat(continuity['checked_at'])
+        verified = datetime.fromisoformat(proof['verified_at'])
+        zone = ZoneInfo('America/Argentina/Buenos_Aires')
+        require(issued.tzinfo is not None and checked.tzinfo is not None and verified.tzinfo is not None
+                and issued <= checked <= verified
+                and issued.astimezone(zone).date() == verified.astimezone(zone).date(), reason)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(reason) from error
 
 
 def _custody_digest(value):
@@ -230,7 +291,8 @@ def validate_deferred_incomplete_receipt(receipt, release):
                     and continuity.get('predecessor_image_retained') is True, reason)
 
 
-def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL):
+def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL,
+                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL):
     from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence, fi_admin_request, Hold
 
     require(returncode == 0, 'HOST_COMMAND_FAILED')
@@ -260,6 +322,7 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_
         validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
     validate_deferred_incomplete_receipt(receipt, release)
+    validate_shadow_maintenance_receipt(receipt, release, shadow_maintenance_pause_sha256)
     proof = receipt.get('fi_admin_cancellation')
     if fi_admin is _FI_ADMIN_HISTORICAL:
         # Read-only postdeploy consumers inspect the already validated receipt.
@@ -668,11 +731,19 @@ def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout
     return failure
 
 
-def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None):
+def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
+            shadow_maintenance_pause_sha256=None):
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
 
     env = env or os.environ
     require(operation in {'inspect', 'prepare', 'deploy', 'migrate'}, 'HOST_OPERATION_INVALID')
+    if shadow_maintenance_pause_sha256 is not None:
+        require(operation == 'deploy' and fi_admin is None
+                and type(shadow_maintenance_pause_sha256) is str
+                and re.fullmatch(r'[0-9a-f]{64}', shadow_maintenance_pause_sha256)
+                and env.get('GITHUB_REPOSITORY') == 'mbalbo2023/Porota-trading'
+                and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'mbalbo2023',
+                'SHADOW_MAINTENANCE_AUTHORIZATION_INVALID')
     if fi_admin is not None:
         from scripts.porota_rootless_host import fi_admin_request, Hold
         require(operation == 'deploy' and type(fi_admin) is dict and
@@ -725,6 +796,8 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                 verified_download = Path(temporary)/'download.json'
                 verified_download.write_bytes(raw_download)
                 installer_path = source/'scripts/rc6_iol_rest_units.py'
+                require(shadow_maintenance_pause_sha256 is None or installer_path.is_file(),
+                        'SHADOW_MAINTENANCE_DRAIN_UNAVAILABLE')
                 if installer_path.is_file():
                     iol_installer = read_regular(installer_path, 65536)
                     try:
@@ -777,7 +850,16 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                 try:
                     # The host permits 10 minutes for image loading and 20 for
                     # startup. Leave time for verification and final receipts.
-                    proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
+                    if shadow_maintenance_pause_sha256 is not None:
+                        # The reviewed privileged wrapper stops only the known collector timer,
+                        # drains its current service naturally, runs the canonical host as the
+                        # original nonroot account, then restores the timer in finally.
+                        proc = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-',
+                            'deploy-drained', stage, release['source_sha'], release['source_tree'], attempt,
+                            shadow_maintenance_pause_sha256], data=iol_installer,
+                            timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS + 240)
+                    else:
+                        proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
                     if proc.returncode == 255:
                         raise ValueError('SSH_TRANSPORT_FAILED')
                 except ValueError as exc:
@@ -789,7 +871,8 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None)
                 result = decode_receipt(proc.stdout)
                 if operation in {'deploy', 'migrate'}:
                     try:
-                        validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin)
+                        validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin,
+                            shadow_maintenance_pause_sha256=shadow_maintenance_pause_sha256)
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                     deployment_phases(result, host_verified=True)
@@ -879,10 +962,12 @@ def main():
     parser.add_argument('--admin-fi-target-sha256')
     parser.add_argument('--admin-fi-approval-comment')
     parser.add_argument('--admin-fi-plan-sha256')
+    parser.add_argument('--shadow-maintenance-pause-sha256')
     args = parser.parse_args()
     if args.operation == 'audit-promotion':
-        if any((args.admin_fi_target_sha256, args.admin_fi_approval_comment, args.admin_fi_plan_sha256)):
-            parser.error('FI admin is deploy-only')
+        if any((args.admin_fi_target_sha256, args.admin_fi_approval_comment, args.admin_fi_plan_sha256,
+                args.shadow_maintenance_pause_sha256)):
+            parser.error('FI admin and SHADOW maintenance are deploy-only')
         if args.dashboard_receipt is None or args.promotion_operation is None:
             parser.error('audit-promotion requires --dashboard-receipt and --promotion-operation')
         result = read_local_receipt(args.receipt) or {'state': 'NO_VERIFICADO', 'real_orders_sent': None}
@@ -903,7 +988,8 @@ def main():
                                         args.admin_fi_plan_sha256)
         except Hold as error:
             raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
-        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin)
+        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin,
+                         shadow_maintenance_pause_sha256=args.shadow_maintenance_pause_sha256 or None)
         code = 0
     except (ValueError, OSError, KeyError) as exc:
         # No raw command, connection value, credential or stderr is published.
