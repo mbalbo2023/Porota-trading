@@ -24,6 +24,62 @@ class HostTransportTests(unittest.TestCase):
     def test_only_complete_exact_paper_runtime_is_accepted(self):
         host.validate_runtime_receipt(self.receipt, self.release, 0)
 
+    def test_shadow_maintenance_requires_explicit_pause_and_both_physical_fences(self):
+        digest = '1' * 64
+        proof = {'state': 'RETIRED_ZERO_EPOCHS', 'receipt_sha256': digest,
+                 'issued_at_ar': '2026-12-23T10:05:47-03:00',
+                 'verified_at': '2026-12-23T16:00:00+00:00',
+                 'operator_comment_id': 123, 'rearm_run_id': 456,
+                 'predecessor_sha': 'e' * 40, 'predecessor_tree': 'f' * 40,
+                 'predecessor_attempt': '100-1', 'retired_roles': ['dashboard', 'observer', 'shadow']}
+        continuity = {'schema': 'rc6.deferred-deploy-continuity.v1',
+                      'checked_at': '2026-12-23T15:59:00+00:00',
+                      'state': 'ACTIVE_WINDOW', 'phase': 'OPEN', 'enabled': True,
+                      'source_sha': proof['predecessor_sha'], 'source_tree': proof['predecessor_tree'],
+                      'epoch_count': 0, 'bridged_count': 0, 'bytes_total': 0, 'unbridged': [],
+                      'maintenance_pause': proof}
+        drain = {'state': 'RESTORED', 'unit': 'porota-iol-shadow-collector-rc6.timer',
+                 'timer_active_before': 'active', 'timer_active_after': 'active',
+                 'timer_enabled_before': 'enabled', 'timer_enabled_after': 'enabled',
+                 'timer_config_sha256': '2' * 64, 'service_drained': True, 'service_force_stopped': False}
+        receipt = {**self.receipt, 'deferred_deploy_continuity': continuity, 'collector_drain': drain}
+        host.validate_runtime_receipt(receipt, self.release, 0, shadow_maintenance_pause_sha256=digest)
+        host.validate_runtime_receipt(receipt, self.release, 0)  # persisted audit
+        for wrong in (None, '3' * 64):
+            with self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt(receipt, self.release, 0, shadow_maintenance_pause_sha256=wrong)
+        for field, value in (('epoch_count', 1), ('bytes_total', True), ('unbridged', [{}]),
+                             ('phase', 'CLOSED'), ('schema', 'other'), ('checked_at', '2026-12-23T16:01:00+00:00'),
+                             ('maintenance_pause', {**proof, 'state': 'PREPARED'}),
+                             ('maintenance_pause', {**proof, 'issued_at_ar': '2026-12-22T10:05:47-03:00'}),
+                             ('maintenance_pause', {**proof, 'retired_roles': ['observer', 'shadow']})):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt({**receipt, 'deferred_deploy_continuity': {**continuity, field: value}},
+                    self.release, 0, shadow_maintenance_pause_sha256=digest)
+        for field, value in (('state', 'DRAINED'), ('timer_active_after', 'inactive'),
+                             ('timer_enabled_after', 'disabled'), ('service_force_stopped', True),
+                             ('unit', 'foreign.timer'), ('service_drained', False)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'):
+                host.validate_runtime_receipt({**receipt, 'collector_drain': {**drain, field: value}},
+                    self.release, 0, shadow_maintenance_pause_sha256=digest)
+        with self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt({**receipt, 'collector_drain': {
+                **drain, 'timer_active_before': 'inactive', 'timer_active_after': 'inactive'}},
+                self.release, 0, shadow_maintenance_pause_sha256=digest)
+        with self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'):
+            host.validate_runtime_receipt({**self.receipt, 'deferred_deploy_continuity': {
+                k: v for k, v in continuity.items() if k != 'maintenance_pause'}}, self.release, 0)
+
+    def test_shadow_maintenance_rejects_non_owner_or_other_operation_before_connection(self):
+        env = {'GITHUB_REPOSITORY': 'mbalbo2023/Porota-trading', 'GITHUB_ACTOR': 'mbalbo2023',
+               'GITHUB_TRIGGERING_ACTOR': 'mbalbo2023'}
+        with patch.object(host, 'connection', side_effect=AssertionError('must not connect')):
+            for operation, values, digest in (
+                    ('deploy', {**env, 'GITHUB_TRIGGERING_ACTOR': 'other'}, '1'*64),
+                    ('migrate', env, '1'*64), ('deploy', env, 'not-a-digest')):
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, 'SHADOW_MAINTENANCE_AUTHORIZATION_INVALID'):
+                    host.execute(operation, Path('.'), env=values, shadow_maintenance_pause_sha256=digest)
+
     def test_admin_approval_is_exact_owner_candidate_target_and_plan(self):
         request = {'target_sha256': 'a'*64, 'approval_comment_id': '123', 'plan_sha256': 'b'*64}
         env = {'GITHUB_REPOSITORY': 'mbalbo2023/Porota-trading', 'GITHUB_ACTOR': 'mbalbo2023',

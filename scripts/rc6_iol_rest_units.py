@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 UNIT_ROOT = Path("/etc/systemd/system")
@@ -20,6 +22,16 @@ PRODUCT_ROOT = Path("/opt/porota-trading")
 SYSTEMCTL = "/usr/bin/systemctl"
 OVERRIDE = "95-porota-iol-rest.conf"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
+IOL_COLLECTOR = "porota-iol-shadow-collector-rc6.service"
+IOL_COLLECTOR_TIMER = IOL_COLLECTOR.removesuffix(".service") + ".timer"
+# Only an existing, verified timer is stopped, never a running collector.
+# The native service has a 210s TimeoutStartSec. Allow natural completion.
+COLLECTOR_DRAIN_SECONDS = 225
+COLLECTOR_DEPLOY_SECONDS = 2400
+COLLECTOR_WRAPPER_SECONDS = 2600
+# Two properties reads and one start, each bounded at 30s; keep the
+# restoration path within the Actions-side 2640s transport budget.
+COLLECTOR_RESTORE_RESERVE_SECONDS = 90
 POSTCLOSE = "porota-snapshot-postclose-rc6.service"
 POSTCLOSE_TIMER = POSTCLOSE.removesuffix(".service") + ".timer"
 # Existing calendar window floor+8..+15 is seven minutes. Only this managed
@@ -30,7 +42,7 @@ POSTCLOSE_BUDGET_CONTENT = b"[Service]\nTimeoutStartSec=7min\n"
 POSTCLOSE_CALENDARS = frozenset(f"Mon..Fri *-*-* {hour}:23:00 America/Argentina/Buenos_Aires" for hour in (17, 18))
 POSTCLOSE_TIMER_CONTENT = ("[Timer]\nOnCalendar=\n" + "".join("OnCalendar=" + value + "\n" for value in sorted(POSTCLOSE_CALENDARS))).encode()
 LEGACY = {
-    "porota-iol-shadow-collector-rc6.service": ("/scripts/rc6_source_cycle_dispatch.py", frozenset()),
+    IOL_COLLECTOR: ("/scripts/rc6_source_cycle_dispatch.py", frozenset()),
     IOL_HEALTH: ("/scripts/rc6_iol_oauth_health.py", frozenset({"90-porota-iol-release.conf"})),
 }
 SERVICE_KEYS = "ActiveState,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart,User,Group,Conditions,WorkingDirectory,TimeoutStartUSec"
@@ -385,10 +397,250 @@ def reconcile(account, *, install):
                 "postclose_budget_effective": bool(install or not budget_changed)}}
 
 
+def _collector_deploy_paths(account, stage, source_sha, source_tree, attempt, pause_sha256):
+    """Root only verifies exact coordinates; staged code always runs as SSH UID."""
+    require(account.pw_uid > 0 and account.pw_gid > 0 and
+            re.fullmatch(r"[a-z_][a-z0-9_-]*", account.pw_name) and
+            re.fullmatch(r"/[a-zA-Z0-9_/.-]+", account.pw_dir) and
+            ".." not in Path(account.pw_dir).parts, "IOL_COLLECTOR_ACCOUNT_INVALID")
+    require(re.fullmatch(r"[0-9a-f]{40}", source_sha) and
+            re.fullmatch(r"[0-9a-f]{40}", source_tree) and
+            re.fullmatch(r"[1-9][0-9]{0,15}-[1-9][0-9]{0,5}", attempt) and
+            re.fullmatch(r"[0-9a-f]{64}", pause_sha256), "IOL_COLLECTOR_DEPLOY_COORDINATES")
+    state = Path(account.pw_dir) / ".local/state/porota-rc6"
+    stage = Path(stage)
+    require(stage.parent == state and re.fullmatch(r"stage\.[A-Za-z0-9_-]+", stage.name),
+            "IOL_COLLECTOR_STAGE_INVALID")
+    for directory in (state, stage, stage / "source", stage / "source/scripts", stage / "release"):
+        checked_path(directory, account.pw_uid, directory=True)
+    require(stat.S_IMODE(stage.stat().st_mode) == 0o700, "IOL_COLLECTOR_STAGE_INVALID")
+    for path in (stage / "source/scripts/porota_rootless_host.py",
+                 stage / "source/scripts/rc6_operator_paper_rearm.py",
+                 stage / "release/release.json"):
+        checked_path(path, account.pw_uid)
+    return stage
+
+
+def _collector_nonroot_python(account):
+    return ["/usr/sbin/runuser", "-u", account.pw_name, "--", "/usr/bin/env", "-i",
+            f"HOME={account.pw_dir}", f"USER={account.pw_name}", f"LOGNAME={account.pw_name}",
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "POROTA_RUNTIME_BACKEND=ROOTLESS",
+            "PYTHONDONTWRITEBYTECODE=1", "/usr/bin/python3", "-B"]
+
+
+COLLECTOR_PAUSE_PROBE = """import os,sys
+from datetime import datetime,timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+sys.path.insert(0,sys.argv[1])
+from scripts.porota_rootless_host import decode,read_regular
+from scripts.rc6_operator_paper_rearm import trusted_operator_pause
+release=decode(read_regular(Path(sys.argv[2]),2*1024*1024))
+now=datetime.now(timezone.utc)
+pause=trusted_operator_pause(now=now,context='host')
+sys.exit(0 if os.getuid()==os.geteuid()>0 and release.get('source_sha')==sys.argv[3]
+         and release.get('source_tree')==sys.argv[4] and pause
+         and pause.get('receipt_sha256')==sys.argv[5]
+         and datetime.fromisoformat(pause['issued_at_ar']).astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date()
+         == now.astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date() else 1)
+"""
+
+
+def _collector_pause_verified(account, stage, source_sha, source_tree, pause_sha256):
+    # Never import staged code with root privileges or return private intent.
+    command = [*_collector_nonroot_python(account), "-I", "-c", COLLECTOR_PAUSE_PROBE,
+               str(stage / "source"), str(stage / "release/release.json"),
+               source_sha, source_tree, pause_sha256]
+    proc = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          check=False, timeout=15)
+    require(proc.returncode == 0, "IOL_COLLECTOR_PAUSE_UNVERIFIED")
+
+
+def _collector_timer_state():
+    state = properties(IOL_COLLECTOR_TIMER, TIMER_KEYS)
+    require(state.get("LoadState") == "loaded" and state.get("Triggers") == IOL_COLLECTOR and
+            state.get("NeedDaemonReload") == "no" and
+            state.get("ActiveState") in {"active", "inactive"} and
+            state.get("UnitFileState") in {"enabled", "disabled", "enabled-runtime"},
+            "IOL_COLLECTOR_TIMER_UNVERIFIED")
+    return state
+
+
+_COLLECTOR_SERVICE_PROPERTIES = SERVICE_KEYS + (
+    ",MainPID,ControlPID,PartOf,BindsTo,Requires,Requisite,BoundBy,RequiredBy,"
+    "StopWhenUnneeded,PropagatesStopTo,StopPropagatedFrom")
+
+
+def _collector_service_state(account):
+    service = properties(IOL_COLLECTOR, _COLLECTOR_SERVICE_PROPERTIES)
+    fragment = UNIT_ROOT / IOL_COLLECTOR
+    override = UNIT_ROOT / (IOL_COLLECTOR + ".d") / OVERRIDE
+    checked_path(fragment, 0)
+    checked_path(override, 0)
+    require(service.get("LoadState") == "loaded" and service.get("FragmentPath") == str(fragment)
+            and service.get("DropInPaths", "").split() == [str(override)]
+            and override.read_bytes() == definition(account, IOL_COLLECTOR)
+            and effective(service, account, IOL_COLLECTOR, override)
+            and service.get("WorkingDirectory") == str(PRODUCT_ROOT)
+            and service.get("TimeoutStartUSec") in {"3min 30s", "3min 30sec", "210s"}
+            and service.get("StopWhenUnneeded") == "no"
+            and all(IOL_COLLECTOR_TIMER not in service.get(key, "").split()
+                    for key in ("PartOf", "BindsTo", "Requires", "Requisite", "StopPropagatedFrom")),
+            "IOL_COLLECTOR_SERVICE_UNVERIFIED")
+    return service
+
+
+def _collector_timer_seal(state, original_active):
+    # ActiveState is intentionally changed only while the canonical child runs.
+    return timer_configuration(IOL_COLLECTOR_TIMER, dict(state, ActiveState=original_active))
+
+
+def _collector_child_receipt(raw):
+    require(type(raw) is bytes and 0 < len(raw) <= 131072, "IOL_COLLECTOR_CHILD_RECEIPT")
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            require(key not in value, "IOL_COLLECTOR_CHILD_RECEIPT")
+            value[key] = item
+        return value
+    def invalid(_):
+        raise ValueError("IOL_COLLECTOR_CHILD_RECEIPT")
+    result = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
+    require(type(result) is dict and "collector_drain" not in result,
+            "IOL_COLLECTOR_CHILD_RECEIPT")
+    return result
+
+
+class CollectorWrapperInterrupted(BaseException):
+    """Transport signals still pass through the timer-restoration finally."""
+
+
+def _collector_interrupt(_signal, _frame):
+    raise CollectorWrapperInterrupted()
+
+
+def deploy_drained(account, stage, source_sha, source_tree, attempt, pause_sha256, *,
+                   clock=time.monotonic, sleep=time.sleep):
+    """One-shot, no new units: drain the legacy launcher before rootless EX.
+
+    This wrapper is only reached by the owner-authorized canonical promotion.
+    An inactive timer remains inactive, an active one is started again even
+    after a failed child. No stop of the running collector and no mask/disable.
+    """
+    stage = _collector_deploy_paths(account, stage, source_sha, source_tree, attempt, pause_sha256)
+    deadline = clock() + COLLECTOR_WRAPPER_SECONDS
+    _collector_pause_verified(account, stage, source_sha, source_tree, pause_sha256)
+    before = _collector_timer_state()
+    # A hard process/host interruption cannot execute finally. A previously
+    # enabled timer unexpectedly inactive may be an unfinished maintenance
+    # drain. Never legitimize it as the new baseline on a blind retry.
+    require(before["ActiveState"] != "inactive" or before["UnitFileState"] == "disabled",
+            "IOL_COLLECTOR_TIMER_INITIAL_STATE_UNVERIFIED")
+    _collector_service_state(account)
+    original_active = before["ActiveState"]
+    seal = _collector_timer_seal(before, original_active)
+    receipt = {"state": "BLOQUEADO", "unit": IOL_COLLECTOR_TIMER,
+               "timer_active_before": original_active, "timer_active_after": None,
+               "timer_config_sha256": seal, "service_drained": False,
+               "service_force_stopped": False, "timer_enabled_before": before["UnitFileState"],
+               "timer_enabled_after": None}
+    result = {}
+    code = 1
+    # Even a command that exits nonzero could have changed timer state.
+    stop_requested = False
+    try:
+        if original_active == "active":
+            stop_requested = True
+            systemctl("stop", IOL_COLLECTOR_TIMER)
+        suspended = _collector_timer_state()
+        require(suspended.get("ActiveState") == "inactive"
+                and _collector_timer_seal(suspended, original_active) == seal,
+                "IOL_COLLECTOR_TIMER_DRAIN_UNVERIFIED")
+        stop_at = clock() + COLLECTOR_DRAIN_SECONDS
+        while True:
+            service = _collector_service_state(account)
+            if (service.get("ActiveState") in {"inactive", "failed"}
+                    and service.get("MainPID") == service.get("ControlPID") == "0"):
+                receipt["service_drained"] = True
+                break
+            require(clock() < stop_at, "IOL_COLLECTOR_DRAIN_TIMEOUT")
+            sleep(min(2., max(0., stop_at - clock())))
+        _collector_pause_verified(account, stage, source_sha, source_tree, pause_sha256)
+        drained = _collector_timer_state()
+        require(drained.get("ActiveState") == "inactive"
+                and _collector_timer_seal(drained, original_active) == seal,
+                "IOL_COLLECTOR_TIMER_DRAIN_UNVERIFIED")
+        budget = min(COLLECTOR_DEPLOY_SECONDS,
+                     deadline - clock() - COLLECTOR_RESTORE_RESERVE_SECONDS)
+        require(budget > 0, "IOL_COLLECTOR_DEPLOY_BUDGET")
+        command = [*_collector_nonroot_python(account),
+                   str(stage / "source/scripts/porota_rootless_host.py"), "deploy",
+                   "--root", str(PRODUCT_ROOT), "--release-dir", str(stage / "release"),
+                   "--source-sha", source_sha, "--source-tree", source_tree, "--attempt", attempt,
+                   "--shadow-maintenance-pause-sha256", pause_sha256]
+        try:
+            child = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   check=False, timeout=budget)
+        except subprocess.TimeoutExpired:
+            # Existing Actions transport handling preserves staging on 255.
+            # A timed-out rootless process is not proven stopped.
+            result = {"state": "NO_VERIFICADO", "phase": "TRANSPORT",
+                      "failure_signature": "IOL_COLLECTOR_CHILD_OUTCOME_UNKNOWN"}
+            code = 255
+        else:
+            result = _collector_child_receipt(child.stdout)
+            code = child.returncode if child.returncode >= 0 else 255
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc)
+        result = {"state": "BLOQUEADO", "phase": "COLLECTOR_DRAIN",
+                  "failure_signature": reason if re.fullmatch(r"IOL_[A-Z_]+", reason)
+                  else "IOL_COLLECTOR_DRAIN_UNVERIFIED"}
+    except CollectorWrapperInterrupted:
+        result = {"state": "NO_VERIFICADO", "phase": "TRANSPORT",
+                  "failure_signature": "IOL_COLLECTOR_CHILD_OUTCOME_UNKNOWN"}
+        code = 255
+    finally:
+        try:
+            now = _collector_timer_state()
+            require(_collector_timer_seal(now, original_active) == seal,
+                    "IOL_COLLECTOR_TIMER_CONFIG_CHANGED")
+            if stop_requested and now["ActiveState"] == "inactive":
+                systemctl("start", IOL_COLLECTOR_TIMER)
+            after = _collector_timer_state()
+            receipt.update(timer_active_after=after["ActiveState"], timer_enabled_after=after["UnitFileState"])
+            require(after["ActiveState"] == original_active
+                    and timer_configuration(IOL_COLLECTOR_TIMER, after) == seal,
+                    "IOL_COLLECTOR_TIMER_RESTORE_UNVERIFIED")
+            receipt["state"] = "RESTORED"
+        except (ValueError, OSError, subprocess.SubprocessError):
+            # No forced restoration on unknown external config. Preserve the
+            # child proof (if any), mark restoration failure independently.
+            receipt["state"] = "BLOQUEADO"
+            result["failure_signature"] = "IOL_COLLECTOR_TIMER_RESTORE_UNVERIFIED"
+            if code != 255:
+                code = 1
+    result["collector_drain"] = receipt
+    return result, code
+
+
 def main():
     try:
-        require(os.geteuid() == 0 and len(sys.argv) == 2 and sys.argv[1] in {"preflight", "install"},
+        require(os.geteuid() == 0 and len(sys.argv) >= 2,
                 "IOL_UNIT_MODE_DENIED")
+        if sys.argv[1] == "deploy-drained":
+            require(len(sys.argv) == 7, "IOL_UNIT_MODE_DENIED")
+            previous = {number: signal.signal(number, _collector_interrupt)
+                        for number in (signal.SIGHUP, signal.SIGTERM)}
+            try:
+                result, code = deploy_drained(pwd.getpwuid(int(os.environ["SUDO_UID"])), *sys.argv[2:])
+            finally:
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+            raw = json.dumps(result, sort_keys=True, allow_nan=False)
+            require(len(raw.encode()) + 1 <= 131072, "IOL_COLLECTOR_CHILD_RECEIPT")
+            print(raw)
+            return code
+        require(len(sys.argv) == 2 and sys.argv[1] in {"preflight", "install"}, "IOL_UNIT_MODE_DENIED")
         result = reconcile(pwd.getpwuid(int(os.environ["SUDO_UID"])), install=sys.argv[1] == "install")
     except (ValueError, OSError, subprocess.SubprocessError, KeyError) as exc:
         reason = str(exc)

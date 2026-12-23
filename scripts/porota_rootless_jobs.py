@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import fcntl
 from hashlib import sha256
@@ -34,6 +35,7 @@ from rc6_scheduler_snapshot import instant
 from scripts.porota_rootless_host import (
     Hold, Host, Identity, DB_RELATIVE, ROLES, database_snapshot, docker_failure, failure_evidence, no_alias,
     read_regular, read_release_state, require, runtime_roles, user_lock, write_json,
+    DEPLOY_ADMISSION_LOCK, private_lock_fd,
 )
 from scripts.rc6_candle_inmarket_evidence import JOURNAL_SCHEMA, PPI_SAMPLE_SOURCE, SAMPLE_SOURCE_BY_PROVIDER, journal_evidence
 
@@ -264,8 +266,26 @@ def _closed_report_receipt(unit, current, phase):
 
 # A stable bootstrap-installed launcher selects source by the validated private
 # release SHA. It never evaluates a path supplied by a caller or JSON field.
+# The bootstrap v1 bytes are explicitly pinned in porota_rootless_host.
+# V2 remains compatible with the predecessor jobs module after an interrupted
+# promotion; the outer lock is authoritative even if the old main() is used.
 LAUNCHER = r'''#!/usr/bin/python3
 import fcntl,json,os,pathlib,pwd,re,stat,sys
+def validate_lock(fd,path,uid):
+    assert not any(x.is_symlink() for x in (path,*path.parents))
+    meta=os.fstat(fd); named=path.lstat()
+    assert stat.S_ISREG(meta.st_mode) and meta.st_uid==uid and meta.st_nlink==1 and not meta.st_mode&0o077
+    assert (meta.st_dev,meta.st_ino)==(named.st_dev,named.st_ino)
+def lock_file(path,uid,create=False):
+    assert not any(x.is_symlink() for x in (path,*path.parents))
+    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY
+    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        validate_lock(fd,path,uid)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 stage='IDENTITY'
 try:
     p=pwd.getpwuid(os.getuid()); assert p.pw_uid>0
@@ -274,13 +294,21 @@ try:
     assert not any(x.is_symlink() for x in (state,*state.parents))
     meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
     stage='DEPLOY_LOCK'
-    lock=os.open(state/'deploy.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-    meta=os.fstat(lock); assert stat.S_ISREG(meta.st_mode) and meta.st_uid==p.pw_uid and meta.st_nlink==1 and not meta.st_mode&0o077
-    try: fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(json.dumps({'schema':'porota.rootless.job.v1','state':'SKIPPED','failure_signature':'DEPLOY_IN_PROGRESS'}))
-        raise SystemExit(0)
-    # Keep lock open through source selection, import, the job and postflight.
+    admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)
+    try:
+        lock=lock_file(state/'deploy.lock',p.pw_uid)
+        try:
+            fcntl.flock(admission,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            validate_lock(admission,state/'deploy-admission.lock',p.pw_uid)
+            validate_lock(lock,state/'deploy.lock',p.pw_uid)
+        except BlockingIOError:
+            print(json.dumps({'schema':'porota.rootless.job.v1','state':'SKIPPED','failure_signature':'DEPLOY_IN_PROGRESS'}))
+            raise SystemExit(0)
+    finally:
+        os.close(admission)
+    # Hold only the main lock throughout the job. Do not take the admission
+    # lock recursively: a queued writer must let pre-admitted readers finish.
     stage='CURRENT_RELEASE'
     current=state/'current.json'
     fd=os.open(current,os.O_RDONLY|os.O_NOFOLLOW); meta=os.fstat(fd)
@@ -294,29 +322,61 @@ try:
         meta=directory.stat(); assert stat.S_ISDIR(meta.st_mode) and meta.st_uid==p.pw_uid and not meta.st_mode&0o022
     sys.path.insert(0,str(source))
     stage='SOURCE_IMPORT'
-    from scripts.porota_rootless_jobs import main
+    from scripts import porota_rootless_jobs as jobs
 except Exception:
     print(json.dumps({'schema':'porota.rootless.job.v1','state':'BLOQUEADO','failure_signature':'SCHEDULER_LAUNCHER_CUSTODY','failure_stage':stage}))
     raise SystemExit(1)
-raise SystemExit(main())
+try:
+    raise SystemExit(jobs._run_from_launcher(lock) if hasattr(jobs,'_run_from_launcher') else jobs.main())
+finally:
+    os.close(lock)
 '''
+
+# The descriptor is set only inside this process by the private launcher. No
+# CLI token or environment variable can claim admission.
+_LAUNCHER_FD = ContextVar("scheduler_launcher_fd", default=None)
+
+
+def _run_from_launcher(fd):
+    token = _LAUNCHER_FD.set(fd)
+    try:
+        return main()
+    finally:
+        _LAUNCHER_FD.reset(token)
 
 
 @contextmanager
 def scheduler_lock(identity):
-    path = no_alias(identity.state / "deploy.lock")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        meta = os.fstat(fd)
-        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and meta.st_nlink == 1 and
-                not meta.st_mode & 0o077, "SCHEDULER_LOCK_UNSAFE")
+    path = identity.state / "deploy.lock"
+    inherited = _LAUNCHER_FD.get()
+    if inherited is not None:
+        # Validate the live descriptor and retain its real SH lock; do not
+        # wait for admission while the outer SH prevents a writer progressing.
+        private_lock_fd(path, identity.uid, existing_fd=inherited)
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(inherited, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            private_lock_fd(path, identity.uid, existing_fd=inherited)
         except BlockingIOError as exc:
             raise Hold("DEPLOY_IN_PROGRESS") from exc
         yield
+        return
+    admission = private_lock_fd(identity.state / DEPLOY_ADMISSION_LOCK, identity.uid, create=True)
+    fd = None
+    try:
+        try:
+            fcntl.flock(admission, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fd = private_lock_fd(path, identity.uid)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            private_lock_fd(identity.state / DEPLOY_ADMISSION_LOCK, identity.uid, existing_fd=admission)
+            private_lock_fd(path, identity.uid, existing_fd=fd)
+        except BlockingIOError as exc:
+            raise Hold("DEPLOY_IN_PROGRESS") from exc
+        finally:
+            os.close(admission)
+        yield
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def source_directory(identity, current):

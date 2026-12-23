@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -17,6 +18,188 @@ from rc6_source_consolidation import consolidate
 from scripts import rc6_iol_rest_units as units
 from scripts import rc6_source_cycle_dispatch as dispatch
 from scripts.porota_rootless_host import database_snapshot
+
+
+def _collector_drain_fixture(tmp_path, monkeypatch, *, active="active",
+                             child_code=0, service_busy=1, child_timeout=False,
+                             pause=True, timer_drift=False, restore_fail=False,
+                             enabled="enabled"):
+    # Real timer seal and effective service identity, no real systemd/host IO.
+    unit_root = tmp_path / "units"
+    unit_root.mkdir()
+    account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_name="porotaadmin",
+                              pw_dir=str(tmp_path / "home"))
+    service_fragment = unit_root / units.IOL_COLLECTOR
+    service_fragment.write_text("collector fixture")
+    override = unit_root / (units.IOL_COLLECTOR + ".d") / units.OVERRIDE
+    override.parent.mkdir()
+    override.write_bytes(units.definition(account, units.IOL_COLLECTOR))
+    timer_fragment = unit_root / units.IOL_COLLECTOR_TIMER
+    timer_fragment.write_text("timer fixture")
+    stage = Path(account.pw_dir) / ".local/state/porota-rc6/stage.X123"
+    stage.mkdir(parents=True, mode=0o700)
+    (stage / "source/scripts").mkdir(parents=True)
+    (stage / "release").mkdir()
+    for name in ("source/scripts/porota_rootless_host.py",
+                 "source/scripts/rc6_operator_paper_rearm.py", "release/release.json"):
+        (stage / name).write_text("{}")
+    now = [0.]
+    model = {"active": active, "busy": service_busy, "stopped": False}
+    events = []
+
+    def properties(unit, _keys):
+        if unit == units.IOL_COLLECTOR_TIMER:
+            return {"LoadState": "loaded", "ActiveState": model["active"], "UnitFileState": enabled,
+                    "Triggers": units.IOL_COLLECTOR, "TimersCalendar": "{ OnCalendar=Mon..Fri *-*-* 11..16:*:00 America/Argentina/Buenos_Aires ; next_elapse=n/a }",
+                    "AccuracyUSec": "5s", "Persistent": "no", "FragmentPath": str(timer_fragment),
+                    "DropInPaths": "", "NeedDaemonReload": "no"}
+        assert unit == units.IOL_COLLECTOR
+        busy = model["busy"] > 0
+        if model["stopped"] and busy:
+            model["busy"] -= 1
+        return {"LoadState": "loaded", "ActiveState": "activating" if busy else "inactive",
+                "MainPID": "7654" if busy else "0", "ControlPID": "0",
+                "FragmentPath": str(service_fragment), "DropInPaths": str(override),
+                "NeedDaemonReload": "no", "ExecStart": "{ argv[]=" +
+                units.launcher_command(account, units.IOL_COLLECTOR) + " ; }",
+                "User": account.pw_name, "Group": str(account.pw_gid), "Conditions": "",
+                "WorkingDirectory": str(units.PRODUCT_ROOT), "TimeoutStartUSec": "3min 30s",
+                "StopWhenUnneeded": "no"}
+
+    def control(*command):
+        assert command[1:] == (units.IOL_COLLECTOR_TIMER,)
+        assert command[0] in ("stop", "start")
+        events.append(command[0])
+        if command[0] == "stop":
+            model.update(active="inactive", stopped=True)
+            if timer_drift:
+                timer_fragment.write_text("foreign drift")
+        else:
+            if restore_fail:
+                raise ValueError("IOL_SYSTEMD_COMMAND_FAILED")
+            model["active"] = "active"
+
+    def run(command, **kwargs):
+        assert command[:4] == ["/usr/sbin/runuser", "-u", account.pw_name, "--"]
+        assert command[4:6] == ["/usr/bin/env", "-i"]
+        assert "POROTA_RUNTIME_BACKEND=ROOTLESS" in command
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        if units.COLLECTOR_PAUSE_PROBE in command:
+            assert kwargs["stdout"] is subprocess.DEVNULL
+            assert command[-3:] == ["a"*40, "b"*40, "c"*64]
+            assert "issued_at_ar" in units.COLLECTOR_PAUSE_PROBE
+            events.append("pause")
+            return SimpleNamespace(returncode=0 if pause else 1)
+        assert model["active"] == "inactive"
+        assert model["busy"] == 0
+        assert command[-2:] == ["--shadow-maintenance-pause-sha256", "c"*64]
+        assert command[-14:] == [str(stage / "source/scripts/porota_rootless_host.py"), "deploy",
+            "--root", str(units.PRODUCT_ROOT), "--release-dir", str(stage / "release"),
+            "--source-sha", "a"*40, "--source-tree", "b"*40,
+            "--attempt", "1234-1", "--shadow-maintenance-pause-sha256", "c"*64]
+        assert kwargs["stdout"] is subprocess.PIPE
+        assert 0 < kwargs["timeout"] <= units.COLLECTOR_DEPLOY_SECONDS
+        events.append("child")
+        if child_timeout:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return SimpleNamespace(returncode=child_code,
+            stdout=json.dumps({"state": "VALIDADO_RUNTIME" if child_code == 0 else "NO_VERIFICADO",
+                               "phase": "COMPLETE" if child_code == 0 else "POSTFLIGHT"}).encode())
+
+    monkeypatch.setattr(units, "UNIT_ROOT", unit_root)
+    monkeypatch.setattr(units, "checked_path", lambda *a, **kw: None)
+    monkeypatch.setattr(units, "properties", properties)
+    monkeypatch.setattr(units, "systemctl", control)
+    monkeypatch.setattr(units.subprocess, "run", run)
+
+    def execute():
+        return units.deploy_drained(account, str(stage), "a"*40, "b"*40, "1234-1", "c"*64,
+            clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    return execute, events, model
+
+
+@pytest.mark.parametrize("child_code", (0, 1))
+def test_collector_drain_active_restores_exact_timer_even_if_rootless_child_fails(tmp_path, monkeypatch, child_code):
+    execute, events, model = _collector_drain_fixture(tmp_path, monkeypatch, child_code=child_code)
+    result, code = execute()
+    assert code == child_code
+    assert events == ["pause", "stop", "pause", "child", "start"]
+    assert model["active"] == "active"
+    drain = result["collector_drain"]
+    assert drain == {"state": "RESTORED", "unit": units.IOL_COLLECTOR_TIMER,
+                     "timer_active_before": "active", "timer_active_after": "active",
+                     "timer_config_sha256": drain["timer_config_sha256"], "service_drained": True,
+                     "service_force_stopped": False, "timer_enabled_before": "enabled",
+                     "timer_enabled_after": "enabled"}
+    assert len(drain["timer_config_sha256"]) == 64
+
+
+def test_collector_drain_inactive_timer_is_not_started(tmp_path, monkeypatch):
+    execute, events, model = _collector_drain_fixture(tmp_path, monkeypatch,
+        active="inactive", service_busy=0, enabled="disabled")
+    result, code = execute()
+    assert code == 0
+    assert events == ["pause", "pause", "child"]
+    assert result["collector_drain"]["timer_active_after"] == model["active"] == "inactive"
+    assert result["collector_drain"]["timer_enabled_after"] == "disabled"
+
+
+@pytest.mark.parametrize("enabled", ("enabled", "enabled-runtime"))
+def test_collector_drain_refuses_enabled_but_inactive_initial_timer(tmp_path, monkeypatch, enabled):
+    execute, events, _model = _collector_drain_fixture(tmp_path, monkeypatch,
+        active="inactive", service_busy=0, enabled=enabled)
+    with pytest.raises(ValueError, match="IOL_COLLECTOR_TIMER_INITIAL_STATE_UNVERIFIED"):
+        execute()
+    assert events == ["pause"]
+
+
+def test_collector_drain_timeout_never_kills_busy_service_and_restores_timer(tmp_path, monkeypatch):
+    execute, events, model = _collector_drain_fixture(tmp_path, monkeypatch, service_busy=10000)
+    result, code = execute()
+    assert code == 1
+    assert result["failure_signature"] == "IOL_COLLECTOR_DRAIN_TIMEOUT"
+    assert events == ["pause", "stop", "start"]
+    assert result["collector_drain"]["state"] == "RESTORED"
+    assert result["collector_drain"]["service_drained"] is False
+    assert result["collector_drain"]["service_force_stopped"] is False
+    assert model["active"] == "active" and model["busy"] > 0
+
+
+def test_collector_drain_child_timeout_is_transport_unknown_and_timer_restored(tmp_path, monkeypatch):
+    execute, events, model = _collector_drain_fixture(tmp_path, monkeypatch, child_timeout=True)
+    result, code = execute()
+    assert code == 255
+    assert result["phase"] == "TRANSPORT"
+    assert result["collector_drain"]["state"] == "RESTORED"
+    assert events == ["pause", "stop", "pause", "child", "start"]
+    assert model["active"] == "active"
+
+
+def test_collector_drain_requires_trusted_pause_before_systemd_mutation(tmp_path, monkeypatch):
+    execute, events, _model = _collector_drain_fixture(tmp_path, monkeypatch, pause=False)
+    with pytest.raises(ValueError, match="IOL_COLLECTOR_PAUSE_UNVERIFIED"):
+        execute()
+    assert events == ["pause"]
+
+
+def test_collector_drain_external_timer_config_drift_is_not_forcibly_restarted(tmp_path, monkeypatch):
+    execute, events, _model = _collector_drain_fixture(tmp_path, monkeypatch, timer_drift=True)
+    result, code = execute()
+    assert code == 1
+    assert result["failure_signature"] == "IOL_COLLECTOR_TIMER_RESTORE_UNVERIFIED"
+    assert result["collector_drain"]["state"] == "BLOQUEADO"
+    assert events == ["pause", "stop"]
+
+
+def test_collector_drain_restore_failure_does_not_hide_rootless_receipt(tmp_path, monkeypatch):
+    execute, events, _model = _collector_drain_fixture(tmp_path, monkeypatch, restore_fail=True)
+    result, code = execute()
+    assert code == 1
+    assert result["state"] == "VALIDADO_RUNTIME"
+    assert result["phase"] == "COMPLETE"
+    assert result["failure_signature"] == "IOL_COLLECTOR_TIMER_RESTORE_UNVERIFIED"
+    assert result["collector_drain"]["state"] == "BLOQUEADO"
+    assert events == ["pause", "stop", "pause", "child", "start"]
 
 
 def test_systemctl_multiline_timer_properties_preserve_all_declared_rules(monkeypatch):

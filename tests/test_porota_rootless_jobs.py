@@ -1,5 +1,8 @@
 """Behavioral tests use explicit fake Docker/systemd, never a host daemon."""
 import base64
+import fcntl
+import threading
+import time
 import hashlib
 import io
 import json
@@ -651,6 +654,273 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 0)
         self.assertEqual(json.loads(output.getvalue())["state"], "SKIPPED")
         os.close(namespace["lock"])
+
+    def test_launcher_v2_admission_stops_before_current_and_import(self):
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
+        output, namespace = io.StringIO(), {}
+        with host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK), \
+             patch.object(setup.pwd, "getpwuid", return_value=account), redirect_stdout(output), \
+             self.assertRaises(SystemExit) as stopped:
+            exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), namespace)
+        failure = json.loads(output.getvalue())
+        if os.getuid() == 0:
+            # Native replay deliberately runs as capability-denied namespace
+            # UID0. Verify the real identity gate; do not skip or fake UID.
+            # The exact image's ordinary botuser suite runs the positive path.
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(failure["state"], "BLOQUEADO")
+            self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("lock", namespace)
+            self.assertNotIn("admission", namespace)
+            return
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertEqual(failure["state"], "SKIPPED")
+        self.assertEqual(failure["failure_signature"], "DEPLOY_IN_PROGRESS")
+        os.close(namespace["lock"])
+
+
+# Native v1 bootstrap bytes, preserved as a custody regression.
+LEGACY_LAUNCHER_FIXTURE = r'''#!/usr/bin/python3
+import fcntl,json,os,pathlib,pwd,re,stat,sys
+stage='IDENTITY'
+try:
+    p=pwd.getpwuid(os.getuid()); assert p.pw_uid>0
+    stage='STATE_CUSTODY'
+    state=pathlib.Path(p.pw_dir)/'.local/state/porota-rc6'
+    assert not any(x.is_symlink() for x in (state,*state.parents))
+    meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
+    stage='DEPLOY_LOCK'
+    lock=os.open(state/'deploy.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    meta=os.fstat(lock); assert stat.S_ISREG(meta.st_mode) and meta.st_uid==p.pw_uid and meta.st_nlink==1 and not meta.st_mode&0o077
+    try: fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(json.dumps({'schema':'porota.rootless.job.v1','state':'SKIPPED','failure_signature':'DEPLOY_IN_PROGRESS'}))
+        raise SystemExit(0)
+    # Keep lock open through source selection, import, the job and postflight.
+    stage='CURRENT_RELEASE'
+    current=state/'current.json'
+    fd=os.open(current,os.O_RDONLY|os.O_NOFOLLOW); meta=os.fstat(fd)
+    assert stat.S_ISREG(meta.st_mode) and meta.st_uid==p.pw_uid and meta.st_nlink==1 and not meta.st_mode&0o077 and meta.st_size<131072
+    raw=os.read(fd,131073); os.close(fd); data=json.loads(raw)
+    sha=data.get('source_sha',''); assert re.fullmatch('[0-9a-f]{40}',sha)
+    stage='SOURCE_CUSTODY'
+    source=state/'releases'/sha/'source'
+    for directory in (state/'releases',source.parent,source):
+        assert not directory.is_symlink()
+        meta=directory.stat(); assert stat.S_ISDIR(meta.st_mode) and meta.st_uid==p.pw_uid and not meta.st_mode&0o022
+    sys.path.insert(0,str(source))
+    stage='SOURCE_IMPORT'
+    from scripts.porota_rootless_jobs import main
+except Exception:
+    print(json.dumps({'schema':'porota.rootless.job.v1','state':'BLOQUEADO','failure_signature':'SCHEDULER_LAUNCHER_CUSTODY','failure_stage':stage}))
+    raise SystemExit(1)
+raise SystemExit(main())
+'''
+
+
+# Exact #1144 initial bootstrap launcher bytes (Promote #183).
+BOOTSTRAP_LAUNCHER_FIXTURE = r'''#!/usr/bin/python3
+import fcntl,json,os,pathlib,pwd,re,stat,sys
+try:
+    p=pwd.getpwuid(os.getuid()); assert p.pw_uid>0
+    state=pathlib.Path(p.pw_dir)/'.local/state/porota-rc6'
+    assert not any(x.is_symlink() for x in (state,*state.parents))
+    meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
+    lock=os.open(state/'deploy.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    meta=os.fstat(lock); assert stat.S_ISREG(meta.st_mode) and meta.st_uid==p.pw_uid and meta.st_nlink==1 and not meta.st_mode&0o077
+    try: fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(json.dumps({'schema':'porota.rootless.job.v1','state':'SKIPPED','failure_signature':'DEPLOY_IN_PROGRESS'}))
+        raise SystemExit(0)
+    # Keep lock open through source selection, import, the job and postflight.
+    current=state/'current.json'
+    fd=os.open(current,os.O_RDONLY|os.O_NOFOLLOW); meta=os.fstat(fd)
+    assert stat.S_ISREG(meta.st_mode) and meta.st_uid==p.pw_uid and meta.st_nlink==1 and not meta.st_mode&0o077 and meta.st_size<131072
+    raw=os.read(fd,131073); os.close(fd); data=json.loads(raw)
+    sha=data.get('source_sha',''); assert re.fullmatch('[0-9a-f]{40}',sha)
+    source=state/'releases'/sha/'source'
+    for directory in (state/'releases',source.parent,source):
+        assert not directory.is_symlink()
+        meta=directory.stat(); assert stat.S_ISDIR(meta.st_mode) and meta.st_uid==p.pw_uid and not meta.st_mode&0o022
+    sys.path.insert(0,str(source))
+    from scripts.porota_rootless_jobs import main
+except Exception:
+    print(json.dumps({'schema':'porota.rootless.job.v1','state':'BLOQUEADO','failure_signature':'SCHEDULER_LAUNCHER_CUSTODY'}))
+    raise SystemExit(79)
+raise SystemExit(main())
+'''
+
+
+class FairAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.identity = host.Identity(os.getuid(), os.getgid(), "test", Path(temporary.name))
+        host.private_dir(self.identity.state)
+        with host.user_lock(self.identity.state / "deploy.lock"):
+            pass
+
+    def test_writer_drains_pre_admitted_reader_and_excludes_direct_arrivals(self):
+        path = self.identity.state / "deploy.lock"
+        fd = host.private_lock_fd(path, self.identity.uid)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+        def writer():
+            try:
+                with host.deploy_owner_lock(self.identity, wait_seconds=4, admission=True):
+                    entered.set()
+                    if not release.wait(3):
+                        raise AssertionError("test writer timed out")
+            except BaseException as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=writer)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        token = jobs._LAUNCHER_FD.set(fd)
+        thread.start()
+        try:
+            # Wait until writer has closed admission but cannot yet take EX.
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    with host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK):
+                        pass
+                except host.Hold as exc:
+                    self.assertEqual(str(exc), "OWNER_BUSY")
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+            self.assertFalse(entered.is_set())
+            # The outer launcher SH is still valid; a nested scheduler call
+            # must complete while the writer waits, instead of deadlocking.
+            with jobs.scheduler_lock(self.identity):
+                self.assertFalse(entered.is_set())
+            jobs._LAUNCHER_FD.reset(token)
+            token = None
+            with self.assertRaisesRegex(host.Hold, "DEPLOY_IN_PROGRESS"):
+                with jobs.scheduler_lock(self.identity):
+                    self.fail("new reader passed closed admission")
+            # A separate process exercises the same kernel flock boundary.
+            command = [sys.executable, "-c",
+                "import os,sys; from pathlib import Path; "
+                "from scripts import porota_rootless_host as h, porota_rootless_jobs as j; "
+                "i=h.Identity(os.getuid(),os.getgid(),'test',Path(sys.argv[1])); "
+                "exec(\"try:\\n with j.scheduler_lock(i): print('ENTERED')\\nexcept h.Hold as e: print(str(e))\")",
+                str(self.identity.home)]
+            child = subprocess.run(command, text=True, capture_output=True, timeout=2)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(child.stdout.strip(), "DEPLOY_IN_PROGRESS")
+        finally:
+            if token is not None:
+                jobs._LAUNCHER_FD.reset(token)
+            os.close(fd)
+            acquired = entered.wait(2)
+            release.set()
+            thread.join(4)
+        self.assertTrue(acquired)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        with jobs.scheduler_lock(self.identity):
+            pass  # admission opens when writer exits
+
+    def test_timed_out_writer_never_steals_shared_lock_and_reopens_admission(self):
+        with jobs.scheduler_lock(self.identity):
+            with self.assertRaisesRegex(host.Hold, "OWNER_BUSY"):
+                with host.deploy_owner_lock(self.identity, wait_seconds=.05, admission=True):
+                    self.fail("writer displaced live reader")
+            with jobs.scheduler_lock(self.identity):
+                pass
+
+    def test_gate_disabled_preserves_legacy_reader_admission(self):
+        with host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK):
+            # Main EX is independent; known v1 or outside CLOSED never relies
+            # on the intent gate. No bypass of the main mutex.
+            with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+                with self.assertRaisesRegex(host.Hold, "DEPLOY_IN_PROGRESS"):
+                    with jobs.scheduler_lock(self.identity):
+                        self.fail("reader displaced main EX")
+
+    def test_admission_rejects_hardlink_and_alias(self):
+        target = self.identity.state / "foreign-lock"
+        host.atomic_write(target, b"")
+        admission = self.identity.state / host.DEPLOY_ADMISSION_LOCK
+        os.link(target, admission)
+        with self.assertRaisesRegex(host.Hold, "SCHEDULER_LOCK_UNSAFE"):
+            with jobs.scheduler_lock(self.identity):
+                self.fail("hardlinked lock accepted")
+        admission.unlink()
+        admission.symlink_to(target)
+        with self.assertRaises(host.Hold):
+            with jobs.scheduler_lock(self.identity):
+                self.fail("aliased lock accepted")
+
+    def test_launcher_upgrade_only_accepts_exact_old_or_new_bytes(self):
+        path = self.identity.state / host.SCHEDULER_LAUNCHER
+        legacy = LEGACY_LAUNCHER_FIXTURE.encode()
+        self.assertEqual(hashlib.sha256(legacy).hexdigest(), host.LEGACY_LAUNCHER_SHA256)
+        host.atomic_write(path, legacy)
+        plan, target = host.scheduler_launcher_plan(self.identity)
+        self.assertEqual(plan["sha256"], host.LEGACY_LAUNCHER_SHA256)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+            receipt = host.install_scheduler_launcher(self.identity, plan)
+        self.assertTrue(receipt["updated"])
+        self.assertEqual(path.read_bytes(), target)
+        next_plan, _ = host.scheduler_launcher_plan(self.identity)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=True):
+            self.assertFalse(host.install_scheduler_launcher(self.identity, next_plan)["updated"])
+        host.atomic_write(path, b"unreviewed")
+        with self.assertRaisesRegex(host.Hold, "SCHEDULER_LAUNCHER_UNKNOWN"):
+            host.scheduler_launcher_plan(self.identity)
+
+    def test_initial_bootstrap_launcher_upgrade_is_exact_and_idempotent(self):
+        path = self.identity.state / host.SCHEDULER_LAUNCHER
+        old = BOOTSTRAP_LAUNCHER_FIXTURE.encode()
+        self.assertEqual(hashlib.sha256(old).hexdigest(), host.BOOTSTRAP_LAUNCHER_SHA256)
+        host.atomic_write(path, old)
+        plan, target = host.scheduler_launcher_plan(self.identity)
+        self.assertEqual(plan["sha256"], host.BOOTSTRAP_LAUNCHER_SHA256)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+            self.assertTrue(host.install_scheduler_launcher(self.identity, plan)["updated"])
+        self.assertEqual(path.read_bytes(), target)
+
+    def test_v2_launcher_can_execute_predecessor_module_without_new_api(self):
+        sha = "a" * 40
+        state = self.identity.state
+        base = state / "releases" / sha / "source" / "scripts"
+        base.mkdir(parents=True, mode=0o700)
+        (base / "__init__.py").write_text("")
+        (base / "porota_rootless_jobs.py").write_text("def main():\n print('LEGACY_OK')\n return 0\n")
+        host.write_json(state / "current.json", {"source_sha": sha})
+        host.atomic_write(state / host.SCHEDULER_LAUNCHER, jobs.LAUNCHER.encode())
+        code = ("import os,pwd,pathlib,sys,types; "
+                "pwd.getpwuid=lambda uid:types.SimpleNamespace(pw_uid=uid,pw_dir=sys.argv[1]); "
+                "p=pathlib.Path(sys.argv[2]); exec(compile(p.read_bytes(),str(p),'exec'))")
+        child = subprocess.run([sys.executable, "-I", "-B", "-c", code,
+                str(self.identity.home), str(state / host.SCHEDULER_LAUNCHER)],
+                text=True, capture_output=True, timeout=3)
+        if os.getuid() == 0:
+            # Even a complete, otherwise valid predecessor fixture must not
+            # be imported under namespace UID0. Keep positive compatibility
+            # coverage in the ordinary nonroot exact-image suite.
+            self.assertEqual(child.returncode, 1, child.stdout + child.stderr)
+            failure = json.loads(child.stdout)
+            self.assertEqual(failure["state"], "BLOQUEADO")
+            self.assertEqual(failure["failure_signature"], "SCHEDULER_LAUNCHER_CUSTODY")
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertNotIn("LEGACY_OK", child.stdout)
+            return
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertEqual(child.stdout.strip(), "LEGACY_OK")
+
+    def test_launcher_upgrade_refuses_same_content_inode_replacement(self):
+        path = self.identity.state / host.SCHEDULER_LAUNCHER
+        host.atomic_write(path, LEGACY_LAUNCHER_FIXTURE.encode())
+        plan, _ = host.scheduler_launcher_plan(self.identity)
+        host.atomic_write(path, LEGACY_LAUNCHER_FIXTURE.encode())
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+            with self.assertRaisesRegex(host.Hold, "SCHEDULER_LAUNCHER_CHANGED"):
+                host.install_scheduler_launcher(self.identity, plan)
+        self.assertEqual(path.read_bytes(), LEGACY_LAUNCHER_FIXTURE.encode())
 
 
 class SchedulerMigrationTests(unittest.TestCase):

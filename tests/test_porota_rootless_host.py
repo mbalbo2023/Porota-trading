@@ -15,6 +15,7 @@ import unittest
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 try:
     from scripts import porota_rootless_host as host
@@ -24,6 +25,22 @@ except ImportError:
 SHA = "a" * 40
 TREE = "b" * 40
 IMAGE = "sha256:" + "c" * 64
+MAINTENANCE_DIGEST = "e" * 64
+
+
+def maintenance_pause_fixture():
+    return {"status": "PAPER_PAUSED_BY_OPERATOR", "receipt_sha256": MAINTENANCE_DIGEST,
+            "issued_at_ar": datetime.now(ZoneInfo("America/Argentina/Buenos_Aires")).isoformat(),
+            "operator_comment_id": 123, "rearm_run_id": 456}
+
+
+def maintenance_zero_fixture(current=None):
+    current = current or {"source_sha": SHA, "source_tree": TREE}
+    return {"schema": "rc6.deferred-deploy-continuity.v1",
+            "enabled": True, "phase": "OPEN", "state": "ACTIVE_WINDOW",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "source_sha": current["source_sha"], "source_tree": current["source_tree"],
+            "epoch_count": 0, "bridged_count": 0, "bytes_total": 0, "unbridged": []}
 
 
 def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=None, shadow_isolated=False):
@@ -63,6 +80,75 @@ class RootlessContracts(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+
+    def test_maintenance_provisional_requires_same_day_exact_pause_and_zero_inventory(self):
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
+        manager = host.Host.__new__(host.Host)
+        manager.root, manager.receipt = self.base, {}
+        old = {"source_sha": SHA, "source_tree": TREE, "attempt": "1-1", "shadow_isolated": True,
+               "roles": {"shadow": "1"*64, "observer": "2"*64, "dashboard": "3"*64}}
+        manager.check_role = lambda *_: {"Config": {"Env": ["POROTA_SHADOW_DEFERRED_LEARNING=true"]}}
+        proof = maintenance_zero_fixture()
+        pause = maintenance_pause_fixture()
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: copy.deepcopy(proof)), \
+             patch.object(intent, "trusted_operator_pause", return_value=pause) as trusted:
+            self.assertIsNone(manager.deferred_preflight(old, shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST))
+            receipt = manager.receipt["deferred_deploy_continuity"]
+            self.assertEqual(receipt["state"], "ACTIVE_WINDOW")
+            self.assertEqual(receipt["maintenance_pause"]["state"], "PREPARED")
+            self.assertEqual(receipt["maintenance_pause"]["receipt_sha256"], MAINTENANCE_DIGEST)
+            for bad in (None, {**pause, "receipt_sha256": "0"*64},
+                        {**pause, "issued_at_ar": (datetime.fromisoformat(pause["issued_at_ar"])
+                                                    - timedelta(days=1)).isoformat()}):
+                trusted.return_value = bad
+                with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_PAUSE_UNVERIFIED"):
+                    manager.deferred_preflight(old, shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+            trusted.return_value = pause
+            for changes in ({"epoch_count": 1, "bridged_count": 1}, {"epoch_count": False},
+                            {"schema": "wrong"}, {"checked_at": "invalid"},
+                            {"state": "NO_VERIFICADO"}, {"state": "UNBRIDGED_EVIDENCE", "unbridged": [{}]}):
+                proof.update(changes)
+                with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_EVIDENCE_PRESENT_OR_UNVERIFIED"):
+                    manager.deferred_preflight(old, shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+                proof = maintenance_zero_fixture()
+            for changed in ({**old, "shadow_isolated": False}, {**old, "deferred_incomplete_pending": {"plan": "old"}}):
+                with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_PAUSE_UNVERIFIED"):
+                    manager.deferred_preflight(changed, shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+
+    def test_maintenance_retirement_must_prove_restart_disabled_for_every_role(self):
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
+        manager = host.Host.__new__(host.Host)
+        manager.root, manager.receipt = self.base, {}
+        old = {"source_sha": SHA, "source_tree": TREE, "attempt": "1-1", "shadow_isolated": True,
+               "roles": {"shadow": "1"*64, "observer": "2"*64, "dashboard": "3"*64}}
+        items = {role: {"Config": {"Env": ["POROTA_SHADOW_DEFERRED_LEARNING=true"]},
+                        "State": {"Running": False, "Restarting": False},
+                        "HostConfig": {"RestartPolicy": {"Name": "no"}}} for role in old["roles"]}
+        manager.check_role = lambda _, role: items[role]
+        pause = maintenance_pause_fixture()
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: maintenance_zero_fixture()) as observe, \
+             patch.object(intent, "trusted_operator_pause", return_value=pause) as trusted:
+            prepared = manager.shadow_maintenance_pause(old, MAINTENANCE_DIGEST)
+            for key, val in (("Running", True), ("Restarting", True)):
+                items["shadow"]["State"][key] = val
+                with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_RETIREMENT_UNVERIFIED"):
+                    manager.confirm_shadow_maintenance_retired(old, MAINTENANCE_DIGEST, prepared)
+                items["shadow"]["State"][key] = False
+            items["observer"]["HostConfig"]["RestartPolicy"]["Name"] = "unless-stopped"
+            with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_RETIREMENT_UNVERIFIED"):
+                manager.confirm_shadow_maintenance_retired(old, MAINTENANCE_DIGEST, prepared)
+            observe.assert_not_called()
+            items["observer"]["HostConfig"]["RestartPolicy"]["Name"] = "no"
+            manager.confirm_shadow_maintenance_retired(old, MAINTENANCE_DIGEST, prepared)
+            receipt = manager.receipt["deferred_deploy_continuity"]
+            self.assertEqual(receipt["state"], "ACTIVE_WINDOW")
+            self.assertEqual(receipt["maintenance_pause"]["state"], "RETIRED_ZERO_EPOCHS")
+            self.assertEqual(receipt["maintenance_pause"]["retired_roles"], ["dashboard", "observer", "shadow"])
+            trusted.return_value = {**pause, "operator_comment_id": 999}
+            with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_PAUSE_CHANGED"):
+                manager.confirm_shadow_maintenance_retired(old, MAINTENANCE_DIGEST, prepared)
 
     def test_terminal_incomplete_custody_requires_exact_plan_and_all_retired_roles(self):
         # Resolve the very module that the host imports lazily. Package
@@ -1279,6 +1365,8 @@ class DeploymentFailureTests(unittest.TestCase):
         self.identity = host.Identity(os.getuid(), os.getgid(), "test", self.home)
         host.private_dir(self.identity.store)
         host.private_dir(self.identity.state)
+        from scripts.porota_rootless_jobs import LAUNCHER
+        host.atomic_write(self.identity.state / host.SCHEDULER_LAUNCHER, LAUNCHER.encode())
         (self.root / "data/paper_v17").mkdir(parents=True)
         with sqlite3.connect(self.root / host.DB_RELATIVE) as connection:
             connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
@@ -1338,9 +1426,12 @@ class DeploymentFailureTests(unittest.TestCase):
                     self.containers[args[-1]]["State"]["Running"] = True
                     return ""
                 if args[:2] == ("container", "update"):
+                    if "--restart=no" in args:
+                        self.containers[args[-1]]["HostConfig"]["RestartPolicy"] = {"Name": "no"}
                     return ""
                 if args[:2] == ("container", "stop"):
                     self.containers[args[-1]]["State"]["Running"] = False
+                    self.containers[args[-1]]["State"]["Restarting"] = False
                     return ""
                 if args[:2] == ("container", "rm"):
                     if failure == "cleanup" and self.containers[args[-1]]["Config"]["Labels"]["io.porota.attempt"] == "old":
@@ -1384,6 +1475,121 @@ class DeploymentFailureTests(unittest.TestCase):
             docker.images.add(old["image_id"])
             host.write_json(self.identity.state / "current.json", old)
         return manager
+
+    def isolated_previous(self, manager):
+        path = self.identity.state / "current.json"
+        old = json.loads(path.read_text())
+        old.update(source_sha="f"*40, source_tree="d"*40)
+        old["shadow_isolated"] = True
+        old["roles"]["shadow"] = "6" * 64
+        for role, cid in old["roles"].items():
+            item = container_fixture(self.root, self.identity.operator, role, attempt="old", image=old["image_id"],
+                                     cid=cid, shadow_isolated=True)
+            item["Config"]["Env"] = [f"POROTA_BUILD_SHA={old['source_sha']}" if value.startswith("POROTA_BUILD_SHA=")
+                                     else f"POROTA_CANDIDATE_TREE_SHA={old['source_tree']}"
+                                     if value.startswith("POROTA_CANDIDATE_TREE_SHA=") else value
+                                     for value in item["Config"]["Env"]]
+            item["State"]["Restarting"] = False
+            if role == "shadow":
+                item["Config"]["Env"].append("POROTA_SHADOW_DEFERRED_LEARNING=true")
+            manager.docker.containers[cid] = item
+        host.write_json(path, old)
+        return old
+
+    def test_maintenance_late_journal_blocks_start_and_preserves_predecessor(self):
+        manager = self.manager(previous=True)
+        old = self.isolated_previous(manager)
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
+        proof = maintenance_zero_fixture(old)
+        late = {**proof, "state": "UNBRIDGED_EVIDENCE", "epoch_count": 1, "bytes_total": 20,
+                "unbridged": [{"source_sha": old["source_sha"], "source_tree": old["source_tree"]}]}
+        raw = self.root / "data/market-evidence-sentinel"
+        raw.write_bytes(b"must preserve")
+        inside = False
+        observations = []
+        @contextmanager
+        def handoff(*args, **kwargs):
+            nonlocal inside
+            inside = True
+            try:
+                yield 0
+            finally:
+                inside = False
+        def observe(*args, **kwargs):
+            self.assertFalse(inside, "do not scan custody under EXIT reservation")
+            observations.append(True)
+            if len(observations) == 3:
+                self.assertTrue(all(not manager.docker.containers[cid]["State"]["Running"] for cid in old["roles"].values()))
+                return copy.deepcopy(late)
+            return copy.deepcopy(proof)
+        with patch.object(continuity, "observe", side_effect=observe), \
+             patch.object(intent, "trusted_operator_pause", return_value=maintenance_pause_fixture()), \
+             patch.object(host, "paper_exit_handoff", side_effect=handoff):
+            with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_EVIDENCE_PRESENT_OR_UNVERIFIED"):
+                manager.deploy(self.root, SHA, TREE, "next", shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+        self.assertEqual(len(observations), 3)
+        self.assertFalse(any(args[:2] == ("container", "start") for args in manager.docker.calls))
+        failed = json.loads((self.identity.state / "current.json").read_text())
+        self.assertEqual(failed["state"], "NO_VERIFICADO")
+        self.assertTrue(failed["fix_forward_ready"])
+        self.assertEqual(failed["shadow_maintenance_transition"]["state"], "PREPARED")
+        self.assertIn(old["image_id"], manager.docker.images)
+        self.assertEqual(raw.read_bytes(), b"must preserve")
+        self.assertEqual(manager.receipt["deferred_deploy_continuity"]["state"], "UNBRIDGED_EVIDENCE")
+
+    def test_maintenance_zero_window_keeps_exit_guard_and_verifies_after_retirement(self):
+        manager = self.manager(previous=True)
+        old = self.isolated_previous(manager)
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: maintenance_zero_fixture(old)), \
+             patch.object(intent, "trusted_operator_pause", return_value=maintenance_pause_fixture()), \
+             patch.object(host, "paper_exit_handoff", side_effect=host.Hold("PAPER_EXIT_CONTINUITY_OPEN_SPOT")):
+            with self.assertRaisesRegex(host.Hold, "PAPER_EXIT_CONTINUITY_OPEN_SPOT"):
+                manager.deploy(self.root, SHA, TREE, "next", shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+        self.assertTrue(all(manager.docker.containers[cid]["State"]["Running"] for cid in old["roles"].values()))
+        self.assertFalse(any(args[:2] == ("container", "stop") for args in manager.docker.calls))
+
+        manager = self.manager(previous=True)
+        old = self.isolated_previous(manager)
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: maintenance_zero_fixture(old)) as observe, \
+             patch.object(intent, "trusted_operator_pause", return_value=maintenance_pause_fixture()), \
+             patch.object(host, "paper_exit_handoff", return_value=nullcontext(0)):
+            result = manager.deploy(self.root, SHA, TREE, "next2", shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+        self.assertEqual(observe.call_count, 3)
+        self.assertEqual(result["deferred_deploy_continuity"]["state"], "ACTIVE_WINDOW")
+        self.assertEqual(result["deferred_deploy_continuity"]["maintenance_pause"]["state"], "RETIRED_ZERO_EPOCHS")
+        self.assertTrue(result["paper_exit_continuity"]["writer_reserved_through_retire"])
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+
+    def test_maintenance_interrupted_retirement_private_marker_is_fail_closed(self):
+        manager = self.manager(previous=True)
+        old = self.isolated_previous(manager)
+        continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
+        intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
+        with patch.object(continuity, "observe", side_effect=lambda *a, **kw: maintenance_zero_fixture(old)), \
+             patch.object(intent, "trusted_operator_pause", return_value=maintenance_pause_fixture()), \
+             patch.object(host, "paper_exit_handoff", return_value=nullcontext(0)), \
+             patch.object(manager, "retire", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                manager.deploy(self.root, SHA, TREE, "next", shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+        private = json.loads((self.identity.state / "current.json").read_text())
+        public = json.loads((self.root / "data/deploy/CURRENT_STATE_V2.json").read_text())
+        self.assertEqual(private["state"], "NO_VERIFICADO")
+        self.assertFalse(private["fix_forward_ready"])
+        self.assertEqual(public["validation_status"], "NO_VERIFICADO")
+
+    def test_maintenance_rejects_same_source_or_tree_before_predecessor_mutation(self):
+        manager = self.manager(previous=True)
+        path = self.identity.state / "current.json"
+        original = self.isolated_previous(manager)
+        for changed in ({**original, "source_sha": SHA}, {**original, "source_tree": TREE}):
+            host.write_json(path, changed)
+            with self.assertRaisesRegex(host.Hold, "SHADOW_MAINTENANCE_REPLACEMENT_REQUIRED"):
+                manager.deploy(self.root, SHA, TREE, "next", shadow_maintenance_pause_sha256=MAINTENANCE_DIGEST)
+        self.assertFalse(any(args[:2] in (("container", "stop"), ("container", "update"),
+                                              ("image", "load")) for args in manager.docker.calls))
 
     def test_deploy_fixture_does_not_evict_unrelated_lazy_imports(self):
         # Regression for full-image CI #1654: a whole-sys.modules snapshot
@@ -1638,6 +1844,18 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertFalse(manager.receipt["transition_started"])
         self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
         self.assertEqual(manager.receipt["phase"], "PAPER_EXIT_CONTINUITY_PREFLIGHT")
+        self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
+
+    def test_open_window_does_not_close_reader_admission(self):
+        manager = self.manager(previous=True)
+        with patch("co_market_sessions_hf6.byma_paper_spot_phase", return_value="OPEN"), \
+             patch.object(manager, "deferred_preflight",
+                          side_effect=host.Hold("DEFERRED_LEARNING_CONTINUITY_BLOCKED")):
+            with self.assertRaisesRegex(host.Hold, "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
+                manager.deploy(self.root, SHA, TREE, "next")
+        self.assertFalse(manager.receipt["scheduler_admission"]["writer_intent"])
+        self.assertFalse((self.identity.state / host.DEPLOY_ADMISSION_LOCK).exists())
+        self.assertTrue(manager.docker.containers["3" * 64]["State"]["Running"])
         self.assertNotIn(("image", "load"), [command[:2] for command in manager.docker.calls])
 
     def test_open_spot_blocks_before_docker_load(self):

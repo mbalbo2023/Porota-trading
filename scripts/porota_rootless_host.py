@@ -42,6 +42,14 @@ PROJECT = "io.porota.project"
 DB_RELATIVE = Path("data/paper_v17/observer_v17.db")
 # The in-market IOL collector may hold the shared lock for up to 210 s.
 DEPLOY_LOCK_WAIT_SECONDS = 240
+DEPLOY_ADMISSION_LOCK = "deploy-admission.lock"
+SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
+# Reviewed stable bootstrap v1 bytes; no acceptance of arbitrary host source.
+# A future launcher revision must explicitly pin the reviewed predecessor
+# digest(s) before its own promotion; unknown host bytes fail closed.
+LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da704a54e0f0a"
+# Successful initial rootless Promote #183, product merge #1144 (642654b7).
+BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -519,6 +527,80 @@ def user_lock(path, *, wait_seconds=0):
         yield
     finally:
         os.close(fd)
+
+
+def private_lock_fd(path, uid, *, create=False, existing_fd=None):
+    """Open or validate the exact named regular private lock; never replace it."""
+    path = no_alias(path)
+    fd = existing_fd
+    try:
+        if fd is None:
+            flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+            fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        meta, named = os.fstat(fd), path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and
+                meta.st_nlink == 1 and not meta.st_mode & 0o077 and
+                (meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino), "SCHEDULER_LOCK_UNSAFE")
+        return fd
+    except (Hold, OSError) as exc:
+        if fd is not None and existing_fd is None:
+            os.close(fd)
+        raise Hold("SCHEDULER_LOCK_UNSAFE") from exc
+
+
+def scheduler_launcher_plan(identity):
+    """Read-only review of installed v1/v2 launcher; exact owner and bytes."""
+    from scripts.porota_rootless_jobs import LAUNCHER
+    path = no_alias(identity.state / SCHEDULER_LAUNCHER)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            meta, named = os.fstat(fd), path.lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == identity.uid and
+                    meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == 0o600 and
+                    (meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino) and
+                    meta.st_size <= 16384, "SCHEDULER_LAUNCHER_UNSAFE")
+            raw = os.read(fd, 16385)
+            require(len(raw) == meta.st_size, "SCHEDULER_LAUNCHER_UNSAFE")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise Hold("SCHEDULER_LAUNCHER_UNSAFE") from exc
+    target = LAUNCHER.encode()
+    observed = hashlib.sha256(raw).hexdigest()
+    expected = hashlib.sha256(target).hexdigest()
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
+            "expected_sha256": expected}, target
+
+
+def install_scheduler_launcher(identity, plan):
+    """Only called under deploy.lock EX after native safety gates/health."""
+    observed, target = scheduler_launcher_plan(identity)
+    require(observed == plan, "SCHEDULER_LAUNCHER_CHANGED")
+    updated = plan["sha256"] != plan["expected_sha256"]
+    if updated:
+        atomic_write(identity.state / SCHEDULER_LAUNCHER, target)
+    confirmed, _ = scheduler_launcher_plan(identity)
+    require(confirmed["sha256"] == plan["expected_sha256"], "SCHEDULER_LAUNCHER_INSTALL_MISMATCH")
+    return {"sha256": confirmed["sha256"], "previous_sha256": plan["sha256"],
+            "updated": updated, "protocol": "WRITER_INTENT_V2"}
+
+
+@contextmanager
+def deploy_owner_lock(identity, *, wait_seconds, admission):
+    """Do not admit new readers while a closed-window v2 deploy drains.
+
+    The initial v1 upgrade still needs a natural EX acquisition. The advisory
+    admission gate never replaces the real main lock or deferred/EXIT guards.
+    """
+    deadline = time.monotonic() + wait_seconds
+    scope = (user_lock(identity.state / DEPLOY_ADMISSION_LOCK, wait_seconds=wait_seconds)
+             if admission else nullcontext())
+    with scope:
+        remaining = max(0., deadline - time.monotonic()) if admission else wait_seconds
+        with user_lock(identity.state / "deploy.lock", wait_seconds=remaining):
+            yield
 
 
 class Docker:
@@ -1941,7 +2023,85 @@ class Host:
                 "predecessor_sha": current["source_sha"], "predecessor_tree": current["source_tree"],
                 "predecessor_image_id": current["image_id"], "plan": plan}
 
-    def deferred_preflight(self, current):
+    def shadow_maintenance_pause(self, current, digest, *, now=None):
+        """A deploy exception is bound to the actual explicit operator PAUSE.
+
+        PAPER PAUSE alone does not stop the independent SHADOW producer. This
+        method proves authorization/scope only, never absence of live evidence.
+        """
+        from zoneinfo import ZoneInfo
+        from scripts.rc6_operator_paper_rearm import PAUSE_STATUS, trusted_operator_pause
+        reason = "SHADOW_MAINTENANCE_PAUSE_UNVERIFIED"
+        require(type(digest) is str and CID.fullmatch(digest) and
+                current.get("shadow_isolated") is True and
+                set(current.get("roles", {})) == set(runtime_roles(current)) and
+                all(type(cid) is str and CID.fullmatch(cid) for cid in current["roles"].values()) and
+                len(set(current["roles"].values())) == len(current["roles"]) and
+                SHA.fullmatch(str(current.get("source_sha", ""))) and
+                SHA.fullmatch(str(current.get("source_tree", ""))) and
+                ATTEMPT.fullmatch(str(current.get("attempt", ""))) and
+                current.get("deferred_incomplete_pending") is None,
+                reason)
+        at = now or datetime.now(timezone.utc)
+        pause = trusted_operator_pause(now=at, context="host")
+        zone = ZoneInfo("America/Argentina/Buenos_Aires")
+        try:
+            issued = datetime.fromisoformat(pause["issued_at_ar"])
+            require(pause.get("status") == PAUSE_STATUS and pause.get("receipt_sha256") == digest and
+                    issued.tzinfo is not None and issued <= at and
+                    issued.astimezone(zone).date() == at.astimezone(zone).date() and
+                    type(pause.get("operator_comment_id")) is int and pause["operator_comment_id"] > 0 and
+                    type(pause.get("rearm_run_id")) is int and pause["rearm_run_id"] > 0, reason)
+        except (TypeError, KeyError, ValueError, AttributeError) as exc:
+            raise Hold(reason) from exc
+        return {"state": "PREPARED", "receipt_sha256": digest,
+                "issued_at_ar": pause["issued_at_ar"],
+                "operator_comment_id": pause["operator_comment_id"], "rearm_run_id": pause["rearm_run_id"],
+                "predecessor_sha": current["source_sha"], "predecessor_tree": current["source_tree"],
+                "predecessor_attempt": current["attempt"]}
+
+    @staticmethod
+    def require_shadow_maintenance_zero(current, proof):
+        # This lane deliberately excludes even bridged/foreign epochs. Do not
+        # misrepresent OPEN as CLOSED or an unknown inventory as empty.
+        reason = "SHADOW_MAINTENANCE_EVIDENCE_PRESENT_OR_UNVERIFIED"
+        try:
+            checked_at = datetime.fromisoformat(proof["checked_at"])
+            require(checked_at.tzinfo is not None and checked_at <= datetime.now(timezone.utc), reason)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise Hold(reason) from exc
+        require(proof.get("schema") == "rc6.deferred-deploy-continuity.v1" and proof.get("enabled") is True and
+                proof.get("source_sha") == current["source_sha"] and
+                proof.get("source_tree") == current["source_tree"] and
+                ((proof.get("phase") in {"PREOPEN", "OPEN"} and proof.get("state") == "ACTIVE_WINDOW") or
+                 (proof.get("phase") == "CLOSED" and proof.get("state") == "NO_ACTIVE_EPOCH")) and
+                all(type(proof.get(key)) is int and proof[key] == 0 for key in
+                    ("epoch_count", "bridged_count", "bytes_total")) and proof.get("unbridged") == [],
+                reason)
+
+    def confirm_shadow_maintenance_retired(self, current, digest, prepared):
+        """Outside the EXIT SQLite reservation, prove the fenced inventory."""
+        from scripts.rc6_deferred_deploy_continuity import observe
+        require(self.shadow_maintenance_pause(current, digest) == prepared,
+                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
+        items = {role: self.check_role(current, role) for role in runtime_roles(current)}
+        require(all(item.get("State", {}).get("Running") is False and
+                    item.get("State", {}).get("Restarting") is False and
+                    item.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no"
+                    for item in items.values()), "SHADOW_MAINTENANCE_RETIREMENT_UNVERIFIED")
+        env = parse_env("\n".join(items["shadow"].get("Config", {}).get("Env", [])))
+        enabled = {"true": True, "false": False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING", "false").lower())
+        proof = observe(self.root / DB_RELATIVE, enabled=enabled,
+                        source_sha=current["source_sha"], source_tree=current["source_tree"])
+        self.receipt["deferred_deploy_continuity"] = proof
+        proof["maintenance_pause"] = dict(prepared)  # not certified if observation fails
+        self.require_shadow_maintenance_zero(current, proof)
+        require(self.shadow_maintenance_pause(current, digest) == prepared,
+                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
+        proof["maintenance_pause"].update(state="RETIRED_ZERO_EPOCHS",
+                retired_roles=sorted(items), verified_at=datetime.now(timezone.utc).isoformat())
+
+    def deferred_preflight(self, current, *, shadow_maintenance_pause_sha256=None):
         """No normal replacement strands causal SHADOW evidence.
 
         Only a verified terminally incomplete epoch of the exact predecessor
@@ -1957,6 +2117,14 @@ class Host:
         database = self.root / DB_RELATIVE
         proof = observe(database, enabled=enabled, source_sha=current["source_sha"], source_tree=current["source_tree"])
         self.receipt["deferred_deploy_continuity"] = proof
+        if shadow_maintenance_pause_sha256 is not None:
+            prepared = self.shadow_maintenance_pause(current, shadow_maintenance_pause_sha256)
+            self.require_shadow_maintenance_zero(current, proof)
+            # Provisional only while any predecessor role can still write. The
+            # deploy must repeat this proof and check the fenced inventory
+            # after normal EXIT-reserved retirement, before starting anything.
+            proof["maintenance_pause"] = prepared
+            return None
         pending = current.get("deferred_incomplete_pending")
         plan = None
         if pending is not None:
@@ -2382,7 +2550,7 @@ class Host:
         raise Hold("RUNTIME_STARTUP_TIMEOUT")
 
     def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None,
-               fi_admin=None):
+               fi_admin=None, shadow_maintenance_pause_sha256=None):
         from scripts.porota_release import verify_release
         require(SHA.fullmatch(source_sha) and SHA.fullmatch(source_tree) and ATTEMPT.fullmatch(attempt),
                 "RELEASE_COORDINATES_INVALID")
@@ -2391,6 +2559,13 @@ class Host:
                     set(fi_admin) == {"target_sha256", "approval_comment_id", "plan_sha256"} and
                     fi_admin_request(fi_admin["target_sha256"], fi_admin["approval_comment_id"],
                                      fi_admin["plan_sha256"]) == fi_admin, "FI_ADMIN_REQUEST_INVALID")
+        maintenance_options = {}
+        if shadow_maintenance_pause_sha256 is not None:
+            require(transition is None and fi_admin is None and
+                    type(shadow_maintenance_pause_sha256) is str and
+                    CID.fullmatch(shadow_maintenance_pause_sha256),
+                    "SHADOW_MAINTENANCE_REQUEST_INVALID")
+            maintenance_options["shadow_maintenance_pause_sha256"] = shadow_maintenance_pause_sha256
         release_dir = no_alias(release_dir)
         release = verify_release(release_dir, expected_sha=source_sha, expected_tree=source_tree)
         download_path = release_dir.parent / "download.json"
@@ -2411,7 +2586,19 @@ class Host:
         }
         private_dir(self.identity.state)
         wait_seconds = DEPLOY_LOCK_WAIT_SECONDS if transition is None else 0
-        with user_lock(self.identity.state / "deploy.lock", wait_seconds=wait_seconds):
+        # Advisory only: a known v2 launcher can honor writer intent, and
+        # PREOPEN/OPEN must not suppress new source jobs for this drain. The
+        # authoritative deferred and EXIT checks remain under the main EX lock.
+        admission = False
+        if transition is None and (self.identity.state / "current.json").exists():
+            from co_market_sessions_hf6 import byma_paper_spot_phase
+            try:
+                seen_launcher, _ = scheduler_launcher_plan(self.identity)
+                admission = (seen_launcher["sha256"] == seen_launcher["expected_sha256"]
+                             and byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED")
+            except Hold:
+                pass  # No writer intent without verified launcher custody.
+        with deploy_owner_lock(self.identity, wait_seconds=wait_seconds, admission=admission):
             if guard:
                 guard()
             daemon_id = self.boundary()
@@ -2419,6 +2606,12 @@ class Host:
             current_path = self.identity.state / "current.json"
             current = decode(read_regular(current_path)) if current_path.exists() else None
             require(current is not None or transition is not None, "INITIAL_MIGRATION_REQUIRED")
+            if maintenance_options:
+                # No same-release retirement through an emergency capability.
+                # The candidate must have a new exact source AND tree, before
+                # any cleanup, image load, or predecessor mutation.
+                require(current["source_sha"] != source_sha and current["source_tree"] != source_tree,
+                        "SHADOW_MAINTENANCE_REPLACEMENT_REQUIRED")
             if current:
                 require(current.get("fi_admin_recovery") is None and
                         current.get("fi_admin_pending_custody") is None, "FI_ADMIN_RECOVERY_REQUIRED")
@@ -2433,6 +2626,10 @@ class Host:
                          current.get("cleanup", {}).get("state") == "COMPLETE" and not current.get("roles"))),
                         "CURRENT_STATE_UNVERIFIED")
             self.check_inventory(current, allow_empty_migration=transition is not None)
+            launcher_plan = scheduler_launcher_plan(self.identity)[0] if transition is None else None
+            if launcher_plan is not None:
+                self.receipt["scheduler_admission"] = {"state": "PREFLIGHT_OK", "writer_intent": admission,
+                    "launcher_sha256": launcher_plan["sha256"]}
             if transition is not None:
                 self.receipt["migration_pending"] = True
             if current:
@@ -2471,6 +2668,7 @@ class Host:
             retire_started = False
             committed = False
             incomplete = initial_incomplete = None
+            initial_maintenance = prepared_maintenance = None
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
             predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
@@ -2480,7 +2678,9 @@ class Host:
             try:
                 if transition is None:
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    initial_incomplete = self.deferred_preflight(current)
+                    initial_incomplete = self.deferred_preflight(current, **maintenance_options)
+                    if maintenance_options:
+                        initial_maintenance = self.receipt["deferred_deploy_continuity"]["maintenance_pause"]
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
                     if fi_admin is not None:
                         require(predecessor is not None and self.observer_owns_exit(current),
@@ -2523,8 +2723,12 @@ class Host:
                 transfer_receipt = {}
                 if transition is None:
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    incomplete = self.deferred_preflight(current)
+                    incomplete = self.deferred_preflight(current, **maintenance_options)
                     require(incomplete == initial_incomplete, "DEFERRED_INCOMPLETE_PLAN_CHANGED")
+                    if maintenance_options:
+                        prepared_maintenance = self.receipt["deferred_deploy_continuity"]["maintenance_pause"]
+                        require(prepared_maintenance == initial_maintenance and incomplete is None,
+                                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
                     if incomplete is not None:
                         self.confirm_incomplete_preflight(current, incomplete)
                         self.receipt["deferred_incomplete_pending"] = incomplete
@@ -2544,7 +2748,13 @@ class Host:
                     # Never hold the EXIT reservation while scanning deferred
                     # files. Recheck only the source clock at the final boundary.
                     deferred=self.receipt.get("deferred_deploy_continuity",{})
-                    if deferred.get("enabled") is True and deferred.get("recovery_state")!="OFFLINE_RECOVERY_REQUIRED":
+                    if maintenance_options:
+                        # No journal scans while the EXIT writer reservation
+                        # is held. Recheck the exact PAUSE capability instead;
+                        # absence of evidence is checked after normal retirement.
+                        require(self.shadow_maintenance_pause(current, shadow_maintenance_pause_sha256)
+                                == prepared_maintenance, "SHADOW_MAINTENANCE_PAUSE_CHANGED")
+                    elif deferred.get("enabled") is True and deferred.get("recovery_state")!="OFFLINE_RECOVERY_REQUIRED":
                         from co_market_sessions_hf6 import byma_paper_spot_phase
                         require(byma_paper_spot_phase(datetime.now(timezone.utc)) not in {"PREOPEN","OPEN"},
                                 "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
@@ -2568,6 +2778,13 @@ class Host:
                         # the bootstrap's root-owned global lock. No supplied flag.
                         self.receipt["legacy_quiescence"] = transition()
                     if current:
+                        if maintenance_options:
+                            # Durable before the first container stop. A hard
+                            # interruption cannot leave a falsely validated
+                            # private marker for a partially retired runtime.
+                            retiring = dict(current, state="NO_VERIFICADO", fix_forward_ready=False,
+                                            shadow_maintenance_transition=dict(prepared_maintenance))
+                            write_json(current_path, retiring)
                         retire_started = True
                         self.retire(current)
                     if carried_funds is not None:
@@ -2592,6 +2809,16 @@ class Host:
                     current["deferred_incomplete_custody"] = list(self.receipt["deferred_incomplete_custody"])
                     current["deferred_recovery_custody"] = list(self.receipt["deferred_recovery_custody"])
                     write_json(current_path, current)
+                if maintenance_options:
+                    self.receipt["phase"] = "DEFERRED_SHADOW_MAINTENANCE_VERIFY"
+                    write_json(journal, self.receipt)
+                    # A producer may have created a journal between the last
+                    # provisional observation and actual retirement. Inspect
+                    # the now-stopped exact predecessor, outside the EXIT
+                    # reservation. On error the ordinary fix-forward failure
+                    # path retains its image/data and never starts the candidate.
+                    self.confirm_shadow_maintenance_retired(current, shadow_maintenance_pause_sha256,
+                                                            prepared_maintenance)
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
@@ -2617,6 +2844,9 @@ class Host:
                 if host_sources:
                     self.receipt["phase"] = "PRESERVED_HOST_SOURCES"
                     self.receipt["preserved_host_sources"] = install_preserved_sources(host_sources)
+                if launcher_plan is not None:
+                    self.receipt["phase"] = "SCHEDULER_LAUNCHER"
+                    self.receipt["scheduler_launcher"] = install_scheduler_launcher(self.identity, launcher_plan)
                 self.receipt.update({"state": "VALIDADO_RUNTIME", "real_orders_sent": 0,
                                      "operating_mode": "PRODUCTION_PAPER", "execution_mode": "SIMULATION"})
                 if current:
@@ -2689,6 +2919,8 @@ class Host:
                                 bool(current or self.receipt.get("legacy_quiescence", {}).get("state") == "QUIESCENT")})
                         if retire_started:
                             guard_fi_admin_recovery(failed, admin)
+                            if maintenance_options:
+                                failed["shadow_maintenance_transition"] = dict(prepared_maintenance)
                         write_json(current_path, failed)
                 write_json(journal, self.receipt)
                 if isinstance(exc, Hold):
@@ -2707,12 +2939,16 @@ def main(argv=None):
     parser.add_argument("--admin-fi-target-sha256")
     parser.add_argument("--admin-fi-approval-comment")
     parser.add_argument("--admin-fi-plan-sha256")
+    parser.add_argument("--shadow-maintenance-pause-sha256")
     args = parser.parse_args(argv)
     manager = None
     try:
         fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
                                     args.admin_fi_plan_sha256)
         require(fi_admin is None or args.operation == "deploy", "FI_ADMIN_REQUEST_INVALID")
+        require(args.shadow_maintenance_pause_sha256 is None or
+                args.operation == "deploy" and fi_admin is None and
+                CID.fullmatch(args.shadow_maintenance_pause_sha256), "SHADOW_MAINTENANCE_REQUEST_INVALID")
         manager = Host(args.root)
         if args.operation == "inspect":
             result = {"schema": "porota.rootless.runtime-inspect.v1", "state": "NO_VERIFICADO",
@@ -2736,7 +2972,9 @@ def main(argv=None):
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
             result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt,
-                                    **({"fi_admin": fi_admin} if fi_admin else {}))
+                                    **({"fi_admin": fi_admin} if fi_admin else {}),
+                                    **({"shadow_maintenance_pause_sha256": args.shadow_maintenance_pause_sha256}
+                                       if args.shadow_maintenance_pause_sha256 is not None else {}))
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as exc:
