@@ -1,4 +1,4 @@
-name: "RC6 #316 · physical FI, SHADOW custody, cadence and last 20 READ_ONLY"
+name: "RC6 #317 · bounded comparable cadence, processes and Telegram READ_ONLY"
 on:
   push:
     branches: [audit/rc6-314-cadence-readonly-20261222]
@@ -20,17 +20,18 @@ jobs:
     timeout-minutes: 8
     # Exact physical/runtime receipt for new candidate. Independent READ_ONLY audit.
     env:
-      AUDIT_ART_DATE: '2026-12-22'
-      DEPLOYMENT_SHA: '88a0257ba54cd68fb427bb7da3d4858a258ead1f'
-      SOURCE_SHA: 'd6f064872cc69e975628df8a92fc812475377581'
-      SOURCE_TREE: '2193f3e1dcb179ff1fc72db81d5297629f3c59b5'
-      ARTIFACT_ID: '17606215326'
-      ARTIFACT_DIGEST: 'f790e88d7fb3732ca370aca6a07b11f447a197fcf856e5ba28d9ba61f53de6f3'
-      DEPLOY_ATTEMPT: '51192957463-1'
-      IMAGE_ID: 'sha256:36dd9d2eb731da70393b325ff9ee20fb775986655f21bbb26a8fd608305261e2'
+      AUDIT_ART_DATE: '2026-12-23'
+      DEPLOYMENT_SHA: '14864fe78e960929ed3466a11a88cfc10cf51d66'
+      SOURCE_SHA: 'a4a4c23706f306fa7850bd9105ff0913f4e552bd'
+      SOURCE_TREE: '93404f89ce82dc656edc63f6ce150eae21aa9089'
+      ARTIFACT_ID: '17611824278'
+      ARTIFACT_DIGEST: 'a6e4d0efe91cca57168761026e5e82ac1fd405a9bdafd20ee41d15c3048028b2'
+      DEPLOY_ATTEMPT: '51210335664-1'
+      IMAGE_ID: 'sha256:98b6cf8ef4a671a3940bf139951e6babf4ca34162995e381bb357bfbe5a079c5'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: 55c5e7745e7aac030670e6d4eaa9959acca8e4a6
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -46,22 +47,57 @@ jobs:
           umask 077
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = "$AUDIT_ART_DATE"
           test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$DEPLOYMENT_SHA"
+          test "$(git rev-parse HEAD)" = "55c5e7745e7aac030670e6d4eaa9959acca8e4a6"
           test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
-          test "$(git hash-object ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py)" = bf73b26a527a5a0efce8f7cf8fcdeb2fb65c0de4
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git hash-object ops/rc6_dashboard_content_audit/cadence_probe_314.py)" = 4be8515cf60c93e79602a049805f927bb9633d67
+          test "$(git hash-object ops/rc6_dashboard_content_audit/read_dashboard.py)" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_scope.py)" = fabcb048f173015f100c2249eaf04c80300771f3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_compare.py)" = d04b7d136f5f0be4148097cb5ef2345f509c928c
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_visual_audit.py)" = 637b39f82fcd1486cad8db82e92e6d32fdcd3d09
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_sql.py)" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_conceptual.py)" = 74629bcf70a5ef87b5d906111864124209c6e2a3
+          test "$(git hash-object ops/rc6_dashboard_content_audit/semantic_audit_regression.py)" = 4492c901cc8f7be1cfa433381aaf9fbfb9061624
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_semantic_conceptual.py)" = 89076d2738c267e5a5c2bf9f9e0622717c83b691
+          test "$(git hash-object ops/rc6_dashboard_content_audit/paper_owner_runtime313_followup.py)" = 6e3c8e16f7269a5ed4198b7be7f1e0b2d58605d1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/test_paper_owner_runtime313_followup.py)" = 9fd77c6fc7a9d7009f457b28234113b558b064d7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/lock_causal_followup_313.py)" = 32d7f5b07715c791dc01199c3f16064e7f9df7a7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/writer_timing_followup_311.py)" = 7b4a786db3c8f4b00727f9f544a12a8d4f016159
+          test "$(git hash-object ops/rc6_dashboard_content_audit/shadow_stage_followup_311.py)" = 13226019f0ff155c4faa5b28bbec36cc8761b8e1
+          test "$(git hash-object ops/rc6_dashboard_content_audit/idle_signature_followup_311.py)" = 233f3a25219af21ea7ace7c60711d72a9ae8a5e7
+          test "$(git hash-object ops/rc6_dashboard_content_audit/audit_same_key311.py)" = fb62107332c1ade52919494a9e72b6556a7708d0
+          test "$(git hash-object ops/rc6_dashboard_content_audit/reason_version_witness.py)" = 52cfac565801c5de39491b9cfd3ffb456052a7b0
           test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .name)" = "porota-runtime-$DEPLOY_ATTEMPT"
           test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .expired)" = false
           test "$(gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID" --jq .digest)" = "sha256:$ARTIFACT_DIGEST"
           gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/runtime.zip"
           echo "$ARTIFACT_DIGEST  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
-          mkdir -p "$RUNNER_TEMP/evidence"
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B - "$RUNNER_TEMP/runtime.json" <<'PY'
+          import sys, os
+          from pathlib import Path
+          from scripts.porota_actions_host import decode_receipt, validate_runtime_receipt
+          receipt=decode_receipt(Path(sys.argv[1]).read_bytes())
+          for key,env in (("deployment_sha","DEPLOYMENT_SHA"),("source_sha","SOURCE_SHA"),("source_tree","SOURCE_TREE"),("attempt","DEPLOY_ATTEMPT"),("image_id","IMAGE_ID")):
+              assert receipt[key] == os.environ[env], key
+          validate_runtime_receipt(receipt,receipt,0)
+          import json
+          p=receipt["iol_rest"]["postclose_timer"]
+          assert p["postclose_budget_effective"] is True and p["postclose_budget_seconds"]==420
+          assert p["same_legacy_service_config"] is True and p["effective"] is True
+          inventory=receipt["installed_inventory"]["scheduler"]
+          t=inventory["timers"]["porota-snapshot-postclose-rc6.timer"]
+          assert t["binding"]=="MATCH" and t["active"]=="active"
+          assert t["service_expected"]==t["service_observed"]=="porota-snapshot-postclose-rc6.service"
+          evidence=Path(os.environ["RUNNER_TEMP"])/"evidence"; evidence.mkdir(exist_ok=True)
+          (evidence/"postclose-config.json").write_text(json.dumps({"schema":"rc6.postclose.installed-budget.v1","source_sha":receipt["source_sha"],"source_tree":receipt["source_tree"],"attempt":receipt["attempt"],"budget_seconds":p["postclose_budget_seconds"],"budget_effective":p["postclose_budget_effective"],"legacy_config_preserved":p["same_legacy_service_config"],"calendar":p["calendar"],"timer_binding":t["binding"],"timer_active":t["active"],"previous_service_execution":t["service"]["execution"],"previous_service_result":t["service"]["last_result"],"previous_service_finished_at":t["service"]["finished_at"],"new_execution":"NO_VERIFICADO_UNTIL_ACTUAL_DUE_WINDOW","real_orders_sent":receipt["real_orders_sent"]},sort_keys=True)+"\n")
+          PY
       - name: Syntax gate before remote observation
         run: |
-          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py").read_text())'
+          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("ops/rc6_dashboard_content_audit/cadence_probe_314.py").read_text())'
       - name: Bounded exact host role census and SQL query-only evidence
-        timeout-minutes: 5
+        timeout-minutes: 4
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -74,19 +110,17 @@ jobs:
           export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
           args=(--phase postdeploy --receipt "$RUNNER_TEMP/runtime.json" --deployment-sha "$DEPLOYMENT_SHA"
                 --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" --image-id "$IMAGE_ID" --attempt "$DEPLOY_ATTEMPT")
-          python3 -B ops/rc6_dashboard_content_audit/probe_fi_custody_postdeploy_last20.py "${args[@]}" \
-            --target-sha256 f9427b1f6962b718eec7e4f99ca6d6308c3251ccf549c4d44e0eb5145d43fc47 \
-            --plan-sha256 473cbe2ad827413a8240903cf9283054c600fd3dddf5f1b5bc5f1677fc184f8e \
-            --approval-comment-id 7970118833 \
-            --custody-plan-sha256 0b09886276febd749692748e9e579bb07976cfcfe35af8a31f03a2be685486e2 \
-            --out "$RUNNER_TEMP/evidence/fi-custody-last20.json"
+          python3 -B ops/rc6_dashboard_content_audit/cadence_probe_314.py "${args[@]}" --out "$RUNNER_TEMP/evidence/cadence-resource.json"
       - name: Preserve sanitized observation only
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: rc6-316-fi-custody-last20-${{ github.run_id }}
+          name: rc6-317-cadence-readonly-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/evidence/fi-custody-last20.json
+            ${{ runner.temp }}/evidence/cadence-resource.json
+            ${{ runner.temp }}/evidence/postclose-config.json
           retention-days: 30
           if-no-files-found: error
 
+
+# One-shot early PREOPEN 23-Dec ART; exact past probe, no schedule.
