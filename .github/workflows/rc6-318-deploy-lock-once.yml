@@ -1,0 +1,59 @@
+name: "RC6 #318 · deploy lock holder READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-318-deploy-lock-readonly-20261223]
+    paths: ['.github/workflows/rc6-318-deploy-lock-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-318-deploy-lock-readonly-20261223' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a4a4c23706f306fa7850bd9105ff0913f4e552bd
+          path: installed-code
+          persist-credentials: false
+      - name: Verify exact reviewed observer and product head; local lock parser fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$(git hash-object scripts/dashboard_audit_236/lock_holders_318.py)" = c7295a94315458e78fc8336155a205fc35495137
+          test "$(git hash-object scripts/dashboard_audit_236/fixtures/test_lock_holders_318.py)" = b2d9133250505d6aca6fbf516482039fa4035c6a
+          test "$(git -C installed-code rev-parse HEAD)" = a4a4c23706f306fa7850bd9105ff0913f4e552bd
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 93404f89ce82dc656edc63f6ce150eae21aa9089
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 55c7c2b9239ef7f2f492ab7807f33db250c343e2
+          python3 -B -m unittest discover -s scripts/dashboard_audit_236/fixtures -p test_lock_holders_318.py
+      - name: Observe kernel lock holders and custody, without lock acquisition
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          PYTHONPATH="$GITHUB_WORKSPACE/installed-code" python3 -B scripts/dashboard_audit_236/lock_holders_318.py --output "$RUNNER_TEMP/lock318.json"
+          cat "$RUNNER_TEMP/lock318.json"
+      - name: Preserve sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-318-lock-readonly-${{ github.run_id }}
+          path: ${{ runner.temp }}/lock318.json
+          retention-days: 30
+          if-no-files-found: warn
