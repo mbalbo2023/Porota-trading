@@ -88,3 +88,26 @@ def test_denials_release_scope_lock_before_measuring_open_exit_budget(tmp_path, 
         with pytest.raises(IOLRestError, match="IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED"):
             client.recent_trades()
         assert transport.calls == ["token", GGAL[0]]
+
+
+def test_gateway_clock_cache_does_not_cache_freshness_and_ipc_cost_is_bounded(tmp_path, tmp_path_factory):
+    from datetime import timedelta
+    from rc6_iol_market_gateway import _parse_native_clock_text, RECENT_TRADE_SECONDS
+    with open_fixture_iol_gateway(tmp_path, tmp_path_factory) as (owner, client, transport, _):
+        register(client, "scanner")
+        key = iol_trade_stream_key(GGAL)
+        stamp = AT.isoformat()
+        sample = dict(transport_key=list(key), trade_at=stamp, received_at=stamp,
+                      quote_at=stamp, quote_received_at=stamp, spread_bps=2)
+        owner.trade_stream = SimpleNamespace(state="SUBSCRIBED", recent_trades=lambda: [(key, sample)])
+        _parse_native_clock_text.cache_clear()
+        assert client.recent_trades()[0]["identity"] == list(GGAL)
+        assert client.recent_trades()[0]["identity"] == list(GGAL)
+        assert _parse_native_clock_text.cache_info().hits > 0
+        owner._clock = lambda: AT + timedelta(seconds=RECENT_TRADE_SECONDS + 1)
+        assert client.recent_trades() == []
+        costs = client.owner_status()["local_ipc"]
+        assert costs["dispatch_cost"]["iol_recent_trades"]["calls"] == 3
+        assert costs["scope"] == "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU"
+        assert costs["dispatch_cost"]["iol_recent_trades"]["thread_cpu_ms"] >= 0
+        _parse_native_clock_text.cache_clear()

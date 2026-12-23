@@ -766,6 +766,8 @@ def publish_child_health(store, children, *, recorded_at):
 
 
 def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
+    from rc6_performance.controller_timing import ControllerTiming, emit_controller_timing
+
     broker = broker_from_environment(store, clock_fn=clock_fn)
     # Operator-approved Performance ingestion disable: this optional exit
     # telemetry would otherwise keep writing to the capped evidence database
@@ -790,47 +792,64 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     processed_futures = {}
     last_futures_status = None
     last_valuation = 0.0
+    last_timing = None
     try:
         while not stop.is_set():
             cycle_started = time.monotonic()
-            children.poll()
+            timing = ControllerTiming()
+            with timing.stage("children_poll"):
+                children.poll()
             try:
-                publish_child_health(store, children, recorded_at=clock_fn())
+                with timing.stage("children_health"):
+                    publish_child_health(store, children, recorded_at=clock_fn())
             except Exception:
                 # Missing/stale health evidence fails the deploy gate, while
                 # local IO failure must not interrupt existing-position exits.
                 LOG.warning("RUNTIME_CHILD_HEALTH_PUBLICATION_FAILED")
             try:
-                supervisor.tick()
+                with timing.stage("spot_supervisor"):
+                    supervisor.tick()
                 if future_feed is not None:
-                    try:
-                        active = {position["symbol"] for position in store.active_future_positions()}
-                        state, quotes = future_feed.observation(clock_fn())
-                        status = (state, tuple(sorted(quotes)))
-                        if status != last_futures_status and _best_effort_runtime_event(
-                            store, "A3_FUTURES_PAPER_SOURCE",
-                            json.dumps({"state": state, "observed_contracts": status[1]}, sort_keys=True),
-                        ):
-                            last_futures_status = status
-                        for symbol, quote in quotes.items():
-                            evidence = quote.a3_book_evidence
-                            observation = (evidence["session"], evidence["sequence"])
-                            if processed_futures.get(symbol) == observation:
-                                continue
-                            store.add_quote(quote)
-                            if symbol not in active:
-                                broker.on_quote(quote)
-                            processed_futures[symbol] = observation
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        _best_effort_runtime_event(store, "A3_FUTURES_PAPER_TICK_FAILED",
-                                                   type(exc).__name__)
-                broker.supervise_futures(clock_fn())
+                    with timing.stage("future_feed"):
+                        try:
+                            active = None
+                            state, quotes = future_feed.observation(clock_fn())
+                            status = (state, tuple(sorted(quotes)))
+                            if status != last_futures_status and _best_effort_runtime_event(
+                                store, "A3_FUTURES_PAPER_SOURCE",
+                                json.dumps({"state": state, "observed_contracts": status[1]}, sort_keys=True),
+                            ):
+                                last_futures_status = status
+                            for symbol, quote in quotes.items():
+                                evidence = quote.a3_book_evidence
+                                observation = (evidence["session"], evidence["sequence"])
+                                if processed_futures.get(symbol) == observation:
+                                    continue
+                                if active is None:
+                                    # No new observation => no entry-routing
+                                    # scope read. The exit supervisor below
+                                    # still obtains its own fresh active book
+                                    # and runs every round, even if paused.
+                                    active = {position["symbol"] for position in store.active_future_positions()}
+                                store.add_quote(quote)
+                                if symbol not in active:
+                                    broker.on_quote(quote)
+                                processed_futures[symbol] = observation
+                        except (OSError, ValueError, sqlite3.Error) as exc:
+                            _best_effort_runtime_event(store, "A3_FUTURES_PAPER_TICK_FAILED",
+                                                       type(exc).__name__)
+                with timing.stage("future_supervisor"):
+                    broker.supervise_futures(clock_fn())
                 if time.monotonic() - last_valuation >= 30:
-                    broker.mark_equity({}, as_of=clock_fn(), periodic=True)
+                    with timing.stage("equity_mark"):
+                        broker.mark_equity({}, as_of=clock_fn(), periodic=True)
                     last_valuation = time.monotonic()
             except Exception as exc:
                 _best_effort_supervisor_heartbeat(
                     supervisor, clock_fn(), "DEGRADED", type(exc).__name__)
+            if last_timing is None or cycle_started - last_timing >= 60:
+                emit_controller_timing(now_iso(), timing, getattr(supervisor, "last_cycle_timing", {}))
+                last_timing = cycle_started
             # A cadence is a start-to-start target, not an extra sleep after
             # potentially expensive supervision and portfolio valuation. Do
             # not extend the independent admission freshness deadline.

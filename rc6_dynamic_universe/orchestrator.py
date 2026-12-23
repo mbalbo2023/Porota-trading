@@ -125,15 +125,27 @@ class UniverseOrchestrator:
             # each tick while retaining measured warmup and scheduling clocks.
             configuration.pop("capacity")
         config = digest(configuration)
-        old = deepcopy(previous or {})
+        old = previous or {}
         reused = old.get("configuration_fingerprint") == config
         if reused and stamp(old["planned_at"]) > at:
             raise ValueError("CHECKPOINT_FROM_FUTURE")
-        states = old.get("instruments", {}) if reused else {}
+        # Only instrument state is mutable below. The caller may hold a
+        # complete previous plan; its telemetry, history and stale checkpoints
+        # need not be recursively copied to compute this tick.
+        states = deepcopy(old.get("instruments", {})) if reused else {}
         last_plan = stamp(old["planned_at"]) if reused else opening
+        # Exact identities are immutable string tuples, so one digest per
+        # identity is sufficient within this plan. No prior generation,
+        # provider clock or risk/readiness result enters the memo.
+        identity_digests = {}
+        def identity_digest(key):
+            key = tuple(key)
+            if key not in identity_digests:
+                identity_digests[key] = digest(key)
+            return identity_digests[key]
         current = {}
         for k in sorted(eligible | set(opened)):
-            name = digest(k)
+            name = identity_digest(k)
             s = states.get(name, {})
             current[name] = {"identity": k, "state": s.get("state", "DISCOVERY"),
                              "selected_at": s.get("selected_at"),
@@ -155,7 +167,7 @@ class UniverseOrchestrator:
         # Both provider AND receipt clocks must exist; no retrospective receipt rewrite.
         for obs in sorted(observations, key=lambda r: (stamp(r["received_at"]), stamp(r["source_at"]), tuple(r["identity"]))):
             k = tuple(obs["identity"])
-            s = current.get(digest(k))
+            s = current.get(identity_digest(k))
             source, received = stamp(obs["source_at"]), stamp(obs["received_at"])
             if source > received or received > at:
                 raise ValueError("FUTURE_OBSERVATION")
@@ -231,7 +243,7 @@ class UniverseOrchestrator:
                     s["last_useful_observation_at"] = s["samples"][-1]
         for event in events:
             k = tuple(event["identity"])
-            s = current.get(digest(k))
+            s = current.get(identity_digest(k))
             if s is None:
                 continue
             event_at = stamp(event["at"])
@@ -296,12 +308,12 @@ class UniverseOrchestrator:
         if iol and free > discovery_slots:
             hot_slots = max(1, hot_slots)
         hot = {tuple(s["identity"]) for s in prospects if warmed(s) and s["state"] in {"WARM", "HOT"}
-               and not states.get(digest(s["identity"]), {}).get("observation_only")}
-        hot = set(sorted(hot, key=lambda k: priority(current[digest(k)]))[:hot_slots])
+               and not states.get(identity_digest(s["identity"]), {}).get("observation_only")}
+        hot = set(sorted(hot, key=lambda k: priority(current[identity_digest(k)]))[:hot_slots])
         warm_slots = max(0, free - discovery_slots - (len(hot) if iol else hot_slots))
         warm_capacity = warm_slots * max(1, floor(self.policy.warm_seconds/self.policy.hot_seconds))
         warm = {tuple(s["identity"]) for s in prospects if tuple(s["identity"]) not in hot}
-        warm = set(sorted(warm, key=lambda k: priority(current[digest(k)]))[:warm_capacity])
+        warm = set(sorted(warm, key=lambda k: priority(current[identity_digest(k)]))[:warm_capacity])
         # Only use otherwise idle Equity reads. No preopen/event prospect is
         # displaced, no extra slot is created and this path cannot seed HOT.
         activity = {}
@@ -309,8 +321,8 @@ class UniverseOrchestrator:
                 and valid_capacity and phase == "OPEN" and at >= opening and sampling_pairs):
             activity = _observed_activity(current, sampling_pairs, prospective_keys, at, opening,
                                           payload.get("config", {}))
-            warm = set(sorted(activity, key=lambda k: (current[digest(k)]["selected_at"] or "",
-                              priority(current[digest(k)])))[:warm_slots])
+            warm = set(sorted(activity, key=lambda k: (current[identity_digest(k)]["selected_at"] or "",
+                              priority(current[identity_digest(k)])))[:warm_slots])
         for s in current.values():
             k = tuple(s["identity"])
             before = s["state"]
@@ -338,7 +350,7 @@ class UniverseOrchestrator:
         discovery_due = sorted([s for s in current.values() if s["state"] == "DISCOVERY"
                                 and due(s, self.policy.discovery_seconds)],
                                key=discovery_order)[:discovery_slots]
-        selected = opened + [k for k in sorted(hot) if due(current[digest(k)], self.policy.hot_seconds)]
+        selected = opened + [k for k in sorted(hot) if due(current[identity_digest(k)], self.policy.hot_seconds)]
         selected += [tuple(s["identity"]) for s in warm_due + discovery_due if tuple(s["identity"]) not in selected]
         if phase != "OPEN" or at < opening:
             selected = []
@@ -346,12 +358,15 @@ class UniverseOrchestrator:
         elif not valid_capacity:
             selected = opened
         for k in selected:
-            current[digest(k)]["selected_at"] = at.isoformat()
+            current[identity_digest(k)]["selected_at"] = at.isoformat()
         telemetry = []
         ages, touched, useful_count = [], 0, 0
+        routes = {}
         for k, record in zip(self.keys, self.catalog):
-            route = strategy_route(k[1], scalping=self.policy.engine == "SCALPING")
-            s = current.get(digest(k), {})
+            if k[1] not in routes:
+                routes[k[1]] = strategy_route(k[1], scalping=self.policy.engine == "SCALPING")
+            route = routes[k[1]]
+            s = current.get(identity_digest(k), {})
             row = ranks.get(k, {})
             state = s.get("state", "EXCLUDED")
             age = (at-stamp(s["last_touched_at"] or opening)).total_seconds() if k in eligible else None
@@ -422,7 +437,7 @@ class UniverseOrchestrator:
                 continue
             group = groups.setdefault(row["family"], {"eligible": 0, "touched_in_window": 0, "fresh_useful": 0, "sources": {}})
             group["eligible"] += 1
-            s = current.get(digest(row["identity"]), {})
+            s = current.get(identity_digest(row["identity"]), {})
             group["touched_in_window"] += int(bool(s.get("attempts")))
             group["fresh_useful"] += int(bool(fresh(s)))
             if s.get("source"):

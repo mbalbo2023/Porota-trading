@@ -10,6 +10,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import resource
 from pathlib import Path
@@ -742,6 +743,23 @@ def durable_report_view(report, *, catalog_ready_count, engine_views=None, famil
     return view
 
 
+def _same_frozen_json(left, right):
+    """Typed canonical equality for decoded JSON; no new encoding allocation."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return (left.keys() == right.keys() and all(
+            _same_frozen_json(value, right[key]) for key, value in left.items()))
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_frozen_json(a, b) for a, b in zip(left, right))
+    if type(left) is float:
+        return left == right and math.copysign(1, left) == math.copysign(1, right)
+    return type(left) in (str, int, bool) and left == right
+
+
 def _share_equal_frozen_rows(frozen):
     """Equal immutable rankings can share storage within this private tick.
 
@@ -753,7 +771,11 @@ def _share_equal_frozen_rows(frozen):
         payload = engine.get("payload", {})
         candidate = payload.get("rows")
         if isinstance(candidate, list):
-            if rows is not None and candidate == rows:
+            # Python equality treats e.g. 0 and False or -0.0 and 0.0 as
+            # equal. A canonical comparison is required before aliasing
+            # independently attested rows. The OPEN cache shares these rows
+            # once; subsequent ticks take the object-identity path.
+            if rows is not None and _same_frozen_json(candidate, rows):
                 payload["rows"] = rows
             else:
                 rows = candidate
@@ -943,6 +965,8 @@ class ShadowRuntime:
         protected = ([self.database, self.history_database, self.capacity_path]
                      + self.source_inputs + capacity_protected)
         self.files = EvidenceFiles(self.root, protected=protected, maximum_bytes=maximum_bytes)
+        self._paper_open_freeze_cache = (preopen_revision.OpenFreezeCache(_share_equal_frozen_rows)
+                                         if self.paper_selection_owner else None)
         configuration_inputs = {"version": VERSION, "row_limit": row_limit,
             "provider_additional_requests": 0, "tick_seconds": 30,
             "policies": self.policies, "history": str(self.history_database),
@@ -1255,8 +1279,13 @@ class ShadowRuntime:
                 freeze_name, frozen = preopen_revision.read_existing(EvidenceFiles(root(self.database)),
                     source_id=source_id, context=context, at=at, iol=True)
             else:
+                cache = self._paper_open_freeze_cache
+                if cache is not None:
+                    cache.bind((source_id, context["session"]) if context["phase"] == "OPEN" else None)
+                    if context["phase"] != "OPEN":
+                        cache = None
                 freeze_name, frozen = preopen_revision.resolve(files, source_id=source_id, context=context,
-                    at=at, iol=self.market_provider == "IOL_REST", build=build_cut)
+                    at=at, iol=self.market_provider == "IOL_REST", build=build_cut, cache=cache)
             del build_cut
             if frozen is not None:
                 _share_equal_frozen_rows(frozen)

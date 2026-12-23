@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from functools import partial
+from functools import lru_cache, partial
 from hashlib import sha256
 import logging
 from math import ceil, inf
@@ -108,6 +108,19 @@ _IPC_OPERATIONS = frozenset({
     "iol_prepare_trades", "iol_trade_coverage", "iol_recent_trades", "iol_scalping_trades",
     "iol_trade_activity", "iol_native_sale_book2",
 })
+
+
+@lru_cache(maxsize=2048)
+def _parse_native_clock_text(value):
+    # Cache only the pure parse of a short immutable provider timestamp.
+    # Eligibility, causality, freshness and bearer/scope are checked afresh.
+    return aware_datetime(value).astimezone(timezone.utc)
+
+
+def _native_clock(value):
+    if type(value) is str and 0 < len(value) <= 64:
+        return _parse_native_clock_text(value)
+    return aware_datetime(value).astimezone(timezone.utc)
 
 
 class IOLExitStatusUnavailable(SharedFeedUnavailable):
@@ -472,6 +485,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._ipc_lock = Lock()
         self._peer_closed = Counter()
         self._peer_closed_max_ms = {}
+        self._ipc_cost = {}  # fixed operation vocabulary, no request bodies
         self._wire_consumer = None
         self._fi_assets = {}
         self._fi_exit_books = deque(maxlen=SALE_BOOK_RETENTION)
@@ -1496,8 +1510,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if request["consumer"] == "scalping" and identity[1] not in EQUITY_FAMILIES:
                     continue
                 try:
-                    trade_at = aware_datetime(sample.get("trade_at")).astimezone(timezone.utc)
-                    received_at = aware_datetime(sample.get("received_at")).astimezone(timezone.utc)
+                    trade_at = _native_clock(sample.get("trade_at"))
+                    received_at = _native_clock(sample.get("received_at"))
                 except (ValueError, TypeError, OverflowError):
                     continue
                 if (not trade_at <= received_at <= checked_at
@@ -1653,8 +1667,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if type(spread) not in (int, float) or not 0 <= spread < 20_000:
             return {}
         try:
-            quoted = aware_datetime(sample.get("quote_at")).astimezone(timezone.utc)
-            received = aware_datetime(sample.get("quote_received_at")).astimezone(timezone.utc)
+            quoted = _native_clock(sample.get("quote_at"))
+            received = _native_clock(sample.get("quote_received_at"))
         except (TypeError, ValueError, OverflowError):
             return {}
         if quoted <= received <= checked_at and (checked_at - quoted).total_seconds() <= RECENT_TRADE_SECONDS:
@@ -1685,6 +1699,20 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             return self._response("IOL_GATEWAY_READ_DEADLINE", wire_calls="NO_VERIFICADO")
 
     def dispatch(self, request, *, peer_pid=None):
+        # Thread CPU excludes time waiting on the separate native demand
+        # router. Wall time includes that wait. Fixed labels bound residency.
+        op = request.get("op") if isinstance(request, dict) else None
+        label = op if type(op) is str and op in _IPC_OPERATIONS else "other"
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        try:
+            return self._dispatch(request, peer_pid=peer_pid)
+        finally:
+            elapsed, spent = time.monotonic_ns() - start, time.thread_time_ns() - cpu
+            with self._ipc_lock:
+                count, wall, total_cpu, peak = self._ipc_cost.get(label, (0, 0, 0, 0))
+                self._ipc_cost[label] = count + 1, wall + elapsed, total_cpu + spent, max(peak, elapsed)
+
+    def _dispatch(self, request, *, peer_pid=None):
         if not isinstance(request, dict):
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
         operation = request.get("op")
@@ -1736,7 +1764,13 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                         if type(window.get(key)) in (bool, int)}
                 with self._ipc_lock:
                     result["local_ipc"] = {"peer_closed": dict(self._peer_closed),
-                                           "peer_closed_max_ms": dict(self._peer_closed_max_ms)}
+                                           "peer_closed_max_ms": dict(self._peer_closed_max_ms),
+                                           "dispatch_cost": {
+                                               op: {"calls": count, "wall_ms": wall // 1_000_000,
+                                                    "thread_cpu_ms": cpu // 1_000_000,
+                                                    "max_wall_ms": peak // 1_000_000}
+                                               for op, (count, wall, cpu, peak) in self._ipc_cost.items()},
+                                           "scope": "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU"}
             return result
         if operation != "iol_market_read" or set(request) not in (
                 REQUEST_FIELDS, REQUEST_FIELDS | {"prior_fi_book"}):

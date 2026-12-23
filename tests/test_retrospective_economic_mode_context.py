@@ -103,3 +103,15 @@ class ContextTests(unittest.TestCase):
         _economics_terms(row,{})
         self.assertEqual(row["economics_display"],"NOT_EVALUATED")
 if __name__=="__main__":unittest.main()
+
+
+def test_gate_payload_decoded_once_even_when_economics_conflict_checks_all_rows():
+    from rc6_paper_retrospective import _object
+    rows = [gate("SHADOW") for _ in range(9)] + [gate("BINDING")]
+    with patch("rc6_paper_retrospective._atomic_entry", return_value={}), \
+         patch("rc6_paper_retrospective._object", wraps=_object) as decode:
+        result = _entry(None, {"paper_id": "SYNTH", "asset_class": "ACCIONES"}, {},
+                        {"SYNTH": rows}, None, None)
+    assert decode.call_count == len(rows)
+    assert result["gate_receipts_truncated"] is True
+    assert result["economic_admission_effect"] == "ECONOMIC_RECEIPT_CONFLICT"

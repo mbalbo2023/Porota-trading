@@ -284,11 +284,11 @@ def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys
     return result
 
 
-def _economics_context(linked, atomic, outcomes, admitted):
+def _economics_context(linked, atomic, outcomes, admitted, *, parsed_details=None):
     """Assess policy context separately from the recorded economic boolean."""
     gate_modes = []
-    for gate in linked:
-        detail = _object(gate["detail_json"])
+    for detail in (parsed_details if parsed_details is not None else
+                   (_object(gate["detail_json"]) for gate in linked)):
         economics = detail.get("economics")
         if isinstance(economics, dict) and type(economics.get("passed")) is bool:
             mode = detail.get("economics_mode")
@@ -325,8 +325,10 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
     linked = gates.get(position["paper_id"], [])
     result["gate_receipts"] = []
     single_gate = None
-    for gate in linked[:8]:
-        detail = _object(gate["detail_json"])
+    # Parse each immutable gate once in this pinned reader cut. Preserve all
+    # gates for the economics conflict check, not just the eight UI receipts.
+    parsed_details = [_object(gate["detail_json"]) for gate in linked]
+    for gate, detail in zip(linked[:8], parsed_details[:8]):
         if len(linked) == 1:
             single_gate = gate, detail
         result["gate_receipts"].append({key: gate[key] for key in
@@ -348,8 +350,8 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
     if approved and not atomic:
         result.update(state="RECORDED_GATE_ADMISSION", reason="MUTABLE_GATE_RECEIPT_ONLY")
     outcomes = set()
-    for gate in linked:
-        economics = _object(gate["detail_json"]).get("economics")
+    for detail in parsed_details:
+        economics = detail.get("economics")
         if isinstance(economics, dict) and type(economics.get("passed")) is bool:
             outcomes.add(economics["passed"])
     result["economic_correctness"] = (
@@ -358,7 +360,8 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
         "RECORDED_GATE_FAILED" if False in outcomes else
         "HISTORICAL_ECONOMIC_EXPECTATION_NOT_RETAINED")
     result.update(_economics_context(linked, atomic, outcomes,
-                                     bool(approved or atomic.get("state") == "RECORDED_ATOMIC_ADMISSION")))
+                                     bool(approved or atomic.get("state") == "RECORDED_ATOMIC_ADMISSION"),
+                                     parsed_details=parsed_details))
     # A correct local ledger/admission does not establish expected profitability.
     result["edge_state"] = "NO_VERIFICADO"
     result["edge_reason"] = "REALIZED_PNL_DOES_NOT_ESTABLISH_EX_ANTE_EDGE"

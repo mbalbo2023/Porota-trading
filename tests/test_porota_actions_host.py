@@ -298,7 +298,9 @@ class HostTransportTests(unittest.TestCase):
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
                        'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0}},
                    'synthetic_replay': {**coordinates, 'status': 'PASS', 'multi_instrument_replay': {'status': 'PASS'},
-                       'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0}}
+                       'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0,
+                       'execution_location': 'GITHUB_ACTIONS_RUNNER',
+                       'fixture_storage': {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}}}
         dashboard = {**coordinates, 'state': 'VERIFICADO', 'schema': 'porota.dashboard.playwright.v1',
                      'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0}
         host.deployment_phases(runtime, host_verified=True)
@@ -349,9 +351,10 @@ class HostTransportTests(unittest.TestCase):
                  patch('scripts.porota_actions_release.git', return_value=download['deployment_sha']), \
                  patch.object(host, 'iol_rest_units', side_effect=units), \
                  patch.object(host, 'installed_iol_postflight', side_effect=installed), \
+                 patch.object(host, 'runner_isolated_replay', side_effect=lambda *_: phases.append('runner_replay') or {'status': 'PASS'}), \
                  patch.object(host, 'scheduler_postflight', side_effect=scheduled):
                 host.execute('deploy', repo, release_dir, env={'GITHUB_RUN_ID': '99', 'GITHUB_RUN_ATTEMPT': '1'})
-        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'replay', 'paper_opening',
+        self.assertEqual(phases, ['preflight', 'install', 'inventory', 'runner_replay', 'paper_opening',
                                   'release_evidence', 'health'])
 
         phases.clear()
@@ -402,6 +405,22 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
         self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+
+    def test_offhost_replay_never_loads_an_image_without_exact_physical_installation(self):
+        for altered in ({'image_id': 'sha256:'+'f'*64}, {'state': 'DESPLEGADO'}, {'real_orders_sent': 1}):
+            with patch.object(host.subprocess, 'run', side_effect=AssertionError('no docker before physical proof')):
+                result = host.runner_isolated_replay(Path('/not-used'), self.release,
+                    {**self.receipt, 'attempt': '99-1', **altered})
+            self.assertEqual(result['status'], 'NO_VERIFICADO')
+            self.assertEqual(result['reason'], 'RUNNER_REPLAY_INSTALLED_RELEASE_MISMATCH')
+
+    def test_replay_location_and_cleanup_are_required_for_integral_audit(self):
+        for altered in ({'execution_location': 'DROPLET'}, {'fixture_storage': {'remaining': 1}}):
+            runtime, dashboard = self.promotion_evidence()
+            runtime['synthetic_replay'].update(altered)
+            self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                                   host_succeeded=True, dashboard_succeeded=True))
+            self.assertFalse(runtime['deployment_phases']['integral_audit']['checks']['isolated_replay'])
 
     def test_installed_inventory_must_reconcile_both_snapshots_even_with_healthy_scheduler(self):
         # Promote 284 reported a successful inventory while four queries were missing.

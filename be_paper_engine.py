@@ -1223,14 +1223,35 @@ class PaperStore:
         # Read the observational cache before taking SQLite's writer lock.
         # The decision and its immutable evidence still commit together.
         action_code = str(action or "").upper()
+        # An explicit operator pause is a pre-signal rejection, not a native
+        # signal/SHADOW experiment. Keep the factual quote and immutable HOLD
+        # receipt, but do not load/materialize an unrelated observational cache
+        # for a calculation which was never authorized or performed.
+        operator_pre_signal_hold = (
+            action_code == "HOLD" and reason == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"
+            and isinstance(features, dict)
+            and features.get("pre_signal_rejection") is True
+            and features.get("entry_authority") is False
+        )
         evidence = None
-        if action_code not in EVIDENCE_GATE_ACTIONS:
+        if action_code not in EVIDENCE_GATE_ACTIONS and not operator_pre_signal_hold:
             evidence = _decision_evidence_payload(
                 q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
                 action_code, reason, None, features,
                 action=action_code, score=score, include_iol=True)
         try:
             with closing(self.connect()) as c, c:
+                if operator_pre_signal_hold:
+                    # The existing unique key already defines minute-level
+                    # idempotence. Avoid a losing INSERT and snapshot build;
+                    # retain the database constraint as the concurrent guard.
+                    if c.execute("SELECT 1 FROM paper_decisions WHERE decision_key=?",
+                                 (key,)).fetchone():
+                        return False
+                    evidence = _decision_evidence_payload(
+                        q, key, "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
+                        action_code, reason, None, features,
+                        action=action_code, score=score, include_iol=False)
                 features_json = json.dumps(features, ensure_ascii=False)
                 c.execute("""INSERT INTO paper_decisions VALUES(NULL,?,?,?,?,?,?,?,?,?)""",
                           (SOURCE, STRATEGY_VERSION, key, q.observed_at, q.symbol,

@@ -3537,8 +3537,23 @@ def _scanner_opening_capacity(request, *, focus, feasibility):
     return True, ""
 
 
-def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair, cedear_window, pair=None):
+def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair, cedear_window, pair=None,
+                                 iol_session=False):
     from rc6_dynamic_universe.iol_coverage import SPECIALIZED_SCANNER_FAMILIES
+
+    if iol_session:
+        from rc6_paper_admission_gate import operator_pause_reason
+
+        # This check is deliberately per quote, after the market observation
+        # has been persisted. A missing or revoked rearm retains the canonical
+        # NO_GO reason. Reopening is never authorized here: the broker still
+        # enforces the full live release/session/contract gate at admission.
+        # Do not suppress technical HOLD observations or cache a GO decision.
+        reason = operator_pause_reason(datetime.now(TZ))
+        if reason == "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM":
+            return dict(allow_new_openings=False, opening_block_reason=reason,
+                        evaluate_when_blocked=False, observation_only=False,
+                        scanner_opening_block_reason=reason)
 
     allow_openings, reason = _scanner_opening_capacity(request, focus=focus, feasibility=feasibility)
     if (allow_openings and not confirmed_pair
@@ -3575,6 +3590,74 @@ def _scanner_quote_entry_options(request, *, focus, feasibility, confirmed_pair,
         observation_only=funded_observation and confirmed_pair,
         scanner_opening_block_reason=scanner_opening_block_reason,
     )
+
+
+def _scanner_pause_valuation_reuse(store, *, iol, checked_at):
+    """Coalesce a duplicate mark only during NO_GO with no spot exposure.
+
+    A complete, recent same-cut valuation plus an independently fresh clock is
+    required. The existing controller cadence is 30s; if it has not produced
+    a current cut, the scanner performs its normal valuation. This is a
+    descriptive receipt, never an admission/EXIT readiness credential.
+    """
+    if not iol:
+        return None
+    from bs_instrument_contracts import CASH_CURRENCIES, aware_datetime
+    from rc6_paper_admission_gate import operator_pause_reason
+
+    if operator_pause_reason(checked_at) != "OPERATOR_NO_GO_PENDING_EXPLICIT_REARM":
+        return None
+    try:
+        with closing(store.connect()) as c, c:
+            c.execute("BEGIN")
+            # A scanner book can change the mark of an existing spot lot; in
+            # that case keep the scanner's valuation with its current quotes.
+            # Unknown statuses also fall back to full ledger reconciliation.
+            if c.execute("""SELECT 1 FROM paper_positions
+                         WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN') LIMIT 1""").fetchone():
+                return None
+            clock = c.execute("SELECT heartbeat_at,state FROM paper_supervisor_state WHERE id=1").fetchone()
+            if not clock or clock[1] != "RUNNING" or not (
+                    0 <= (checked_at - aware_datetime(clock[0])).total_seconds() <= 20):
+                return None
+            rows = []
+            for currency in sorted(CASH_CURRENCIES):
+                row = c.execute("""SELECT e.measured_at,q.measured_at,q.state,q.stale_positions,
+                                            e.id,r.equity_id
+                    FROM paper_equity_by_currency e
+                    JOIN paper_equity_reconciliation r ON r.currency=e.currency
+                    JOIN paper_valuation_quality q ON q.currency=e.currency
+                    WHERE e.currency=? ORDER BY e.id DESC LIMIT 1""", (currency,)).fetchone()
+                if (not row or row[0] != row[1] or row[2] != "CURRENT"
+                        or row[3] != 0 or row[4] != row[5]
+                        or not 0 <= (checked_at - aware_datetime(row[0])).total_seconds() <= 30):
+                    return None
+                rows.append(row[0])
+            if len(set(rows)) != 1:
+                return None
+            return {"state": "REUSED_RECENT_COHERENT_FLAT_MARK_NO_GO", "measured_at": rows[0],
+                    "checked_at": checked_at.isoformat(), "entry_authority": False}
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+
+
+def _scanner_gateway_dispatch_cost(metrics):
+    """Bounded cumulative gateway IPC counters, no requests or identities."""
+    from rc6_iol_market_gateway import _IPC_OPERATIONS
+
+    ipc = metrics.get("local_ipc") if isinstance(metrics, dict) else None
+    if not isinstance(ipc, dict) or ipc.get("scope") != "IPC_DISPATCH_THREAD_NOT_NATIVE_ROUTER_CPU":
+        return None
+    counters = ipc.get("dispatch_cost")
+    if not isinstance(counters, dict):
+        return None
+    fields = ("calls", "wall_ms", "thread_cpu_ms", "max_wall_ms")
+    result = {}
+    for key in sorted(_IPC_OPERATIONS | {"other"}):
+        value = counters.get(key)
+        if isinstance(value, dict) and all(type(value.get(f)) is int and value[f] >= 0 for f in fields):
+            result[key] = {f: value[f] for f in fields}
+    return result
 
 
 def _link_scanner_gates(store, outcomes):
@@ -4916,6 +4999,13 @@ def run():
             cycle_deadline = cycle_origin + min(
                 INTERVAL, active_plan.get("cadence_seconds", INTERVAL))
             cycle_started = now_iso()
+            # Each IOL observation is durably inserted before this map is
+            # updated. The valuation already reads the latest persisted quote
+            # under its own pinned cut. Retaining every historical identity's
+            # full Quote (book/contract/receipts) in RAM is redundant; retain
+            # only the current batch. Keep the legacy PPI path unchanged.
+            if iol:
+                quotes.clear()
             cycle_clock = time.perf_counter()
             cycle_ok = 0
             cycle_failures = 0
@@ -5068,16 +5158,24 @@ def run():
                     # persisted Book without granting a new entry or cash.
                     if not observation_hold:
                         failure_phase = "PAPER_ENTRY"
+                        entry_policy_started = perf_counter() if iol else None
+                        entry_policy_cpu = process_time() if iol else None
                         cedear_window = cedear_opening_gate(asset_class, datetime.now(TZ))
                         entry_options = _scanner_quote_entry_options(
                             request_key, focus=focus, feasibility=feasibility, confirmed_pair=bool(pair),
-                            cedear_window=cedear_window, pair=pair)
+                            cedear_window=cedear_window, pair=pair, iol_session=iol)
                         if iol:
+                            symbol_timings["entry_policy_ms"] = (perf_counter() - entry_policy_started) * 1000
+                            symbol_timings["entry_policy_cpu_ms"] = (process_time() - entry_policy_cpu) * 1000
                             entry_options["scanner_receipt"] = dispatch.rows[request_key]
-                        broker_started = time.perf_counter() if iol else None
+                        broker_started = perf_counter() if iol else None
+                        broker_cpu = process_time() if iol else None
+                        # Always call the broker, even under NO_GO; its first
+                        # obligation is to supervise/close existing exposure.
                         broker.on_quote(q, **entry_options)
                         if iol:
-                            symbol_timings["broker_ms"] = (time.perf_counter() - broker_started) * 1000
+                            symbol_timings["broker_ms"] = (perf_counter() - broker_started) * 1000
+                            symbol_timings["broker_cpu_ms"] = (process_time() - broker_cpu) * 1000
                             dispatch.record(request_key, now_iso(), failure_phase,
                                             entry_options["opening_block_reason"] or "PAPER_BROKER_CALLED",
                                             scanner_reason=entry_options["scanner_opening_block_reason"],
@@ -5167,7 +5265,22 @@ def run():
                           file=sys.stderr, flush=True)
             if not observation_hold:
                 try:
-                    broker.mark_equity(quotes)
+                    # The controller also writes a complete portfolio mark
+                    # every 30s. Under explicit pause, coalesce only when its
+                    # recent cut is already proven and no spot quote changes
+                    # are needed. Missing, stale or inconsistent cuts always
+                    # retain the original full scanner valuation.
+                    reuse_mark = _scanner_pause_valuation_reuse(
+                        store, iol=iol, checked_at=datetime.now(TZ))
+                    if reuse_mark is None:
+                        valuation_started, valuation_cpu = perf_counter(), process_time()
+                        broker.mark_equity(quotes)
+                        if iol:
+                            feasibility["scanner_valuation"] = {
+                                "state": "MARKED", "wall_ms": (perf_counter() - valuation_started) * 1000,
+                                "cpu_ms": (process_time() - valuation_cpu) * 1000}
+                    else:
+                        feasibility["scanner_valuation"] = reuse_mark
                 except ValueError as exc:
                     if not str(exc).startswith("CAUCION_LEDGER_INVALID:"):
                         raise
@@ -5177,6 +5290,9 @@ def run():
                     next_caucion_ledger_recheck = time.monotonic() + CAUCION_LEDGER_RECHECK_SECONDS
                     observation_hold = "CAUCION_LEDGER_INVALID"
                     store.event(observation_hold, "Valuación PAPER suspendida hasta validar el ledger.")
+            # No unbounded residual quote map across IOL cycles or CLOSED.
+            if iol:
+                quotes.clear()
             feasibility["observation_counts"] = {
                 "selected": len(symbols), "instruments_dispatched": cycle_requested,
                 "identity_rejections": cycle_identity_rejections,
@@ -5266,6 +5382,9 @@ def run():
                     feasibility["iol_wire_budget"] = metrics["wire_budget"]
                 if metrics and isinstance(metrics.get("trade_coverage"), dict):
                     feasibility["iol_trade_coverage"] = metrics["trade_coverage"]
+                ipc_cost = _scanner_gateway_dispatch_cost(metrics)
+                if ipc_cost is not None:
+                    feasibility["iol_gateway_dispatch_cost_cumulative"] = ipc_cost
             # Link to the previous actual scan even if its receipt was deferred.
             previous_scanner_started_at = cycle_started
             renewal_due = False
