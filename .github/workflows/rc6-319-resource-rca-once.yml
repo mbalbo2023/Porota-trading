@@ -1,0 +1,87 @@
+name: "RC6 #319 resource RCA one-shot READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-319-resource-rca-20261223]
+    paths: ['.github/workflows/rc6-319-resource-rca-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  resource-rca:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-319-resource-rca-20261223' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1f5ca15832af6de4e52b414533f7bce579645293
+          path: installed-code
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: d28adf77a6bd92944cce258e419e0694782df2d0
+          path: audit-probe
+          persist-credentials: false
+      - name: Verify exact physical source and immutable prior evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-23
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = a6da0970b8cda9ae9dacfeca687f25c2fabeeec2
+          test "$(git -C installed-code rev-parse HEAD)" = 1f5ca15832af6de4e52b414533f7bce579645293
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 68c6850bbe3d2c7e10a116ce9df730f45eabd71b
+          test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
+          test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17685529727 --jq .digest)" = sha256:6c0f9ee0146e81522fb01349e573d20b68c1004edf9386bdeaca76a11e8b4ff9
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17685529727/zip > "$RUNNER_TEMP/runtime.zip"
+          echo "6c0f9ee0146e81522fb01349e573d20b68c1004edf9386bdeaca76a11e8b4ff9  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+      - name: Observe 35 seconds only, exact role CPU PSS swap and I/O
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          python3 -B - <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          receipt=json.loads(Path(os.environ["RUNNER_TEMP"]+"/runtime.json").read_bytes())
+          expected={"deployment_sha":"a6da0970b8cda9ae9dacfeca687f25c2fabeeec2","source_sha":"1f5ca15832af6de4e52b414533f7bce579645293","source_tree":"68c6850bbe3d2c7e10a116ce9df730f45eabd71b","attempt":"51387905905-2","image_id":"sha256:fa7fcba5f4160206e1f3507bad32a448a6e3d302f28c5bbecda75f2c67bbbc31"}
+          assert all(receipt[k]==v for k,v in expected.items())
+          assert receipt["deployment_phases"]["physical_installation"]["state"]=="DESPLEGADO"
+          assert receipt["deployment_phases"]["initial_health"]["state"]=="VALIDADO_RUNTIME"
+          assert receipt["real_orders_sent"]==0 and receipt["health"]["orders_guard"]=="BLOCKED"
+          probe=Path("audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py").read_text().split("def main():",1)[0]
+          for label,key in (("PRODUCT","deployment_sha"),("SOURCE","source_sha"),("TREE","source_tree"),("ATTEMPT","attempt"),("IMAGE","image_id")):
+              probe+="\n"+label+"="+repr(expected[key])+"\n"
+          probe+="\n"+"def host_perf():\n    import pwd,sys\n    u=pwd.getpwuid(os.getuid())\n    assert u.pw_name==\"porotaadmin\" and os.getuid()==os.geteuid()\n    src=Path(u.pw_dir)/\".local/state/porota-rc6/releases\"/SOURCE/\"source\"\n    assert src.is_dir() and not any(p.is_symlink() for p in (src,*src.parents))\n    sys.path.insert(0,str(src))\n    from scripts.porota_rootless_host import DB_RELATIVE,Identity,database_snapshot,read_release_state\n    from scripts.porota_rootless_jobs import scheduler_lock,verified_host\n    user=Identity.current()\n    with scheduler_lock(user):\n        state,_=read_release_state(user)\n        assert (state[\"deployment_sha\"],state[\"source_sha\"],state[\"source_tree\"],state[\"image_id\"],state[\"attempt\"])==(PRODUCT,SOURCE,TREE,IMAGE,ATTEMPT)\n        assert (state[\"operating_mode\"],state[\"execution_mode\"],state[\"shadow_isolated\"],state[\"real_orders_sent\"],state[\"health\"][\"orders_guard\"])==(\"PRODUCTION_PAPER\",\"SIMULATION\",True,0,\"BLOCKED\")\n    manager,verified,_=verified_host(ROOT,user)\n    assert state==verified\n    def pids():\n        out={}\n        for role in (\"observer\",\"dashboard\",\"shadow\"):\n            ctr=manager.check_role(state,role)\n            assert ctr[\"State\"][\"Running\"] and ctr[\"Image\"]==IMAGE\n            out[role]=ctr[\"State\"][\"Pid\"]\n        return out\n    dbpath=ROOT/DB_RELATIVE\n    assert database_snapshot(dbpath)==state[\"database\"]\n    initial=pids()\n    before=resource_snapshot(dbpath,initial)\n    time.sleep(35)\n    ending=pids()\n    after=resource_snapshot(dbpath,ending)\n    assert initial==ending\n    result=resource_delta(before,after)\n    # The narrowly scoped projection runs only after the CPU window; no raw\n    # command lines, balances, report payloads or provider requests exported.\n    code=\"\"\"import os,json\nfrom scripts.rc6_installed_runtime_metrics import CONTAINER_PROBE\nscope={\"__name__\":\"resource_projection\"}\nexec(compile(CONTAINER_PROBE,\"installed_probe\",\"exec\"),scope)\ncontroller_metrics,paper_selection_metrics,artifact_root,HOT=(scope[k] for k in (\"controller_metrics\",\"paper_selection_metrics\",\"artifact_root\",\"HOT\"))\nfrom rc6_paper_admission_gate import paper_admission_check\nfrom datetime import datetime,timezone\nassert os.getenv(\"EXECUTION_MODE\")==\"SIMULATION\" and os.getenv(\"REAL_ORDER_CAPABILITY\")==\"BLOCKED\"\nsha,tree=os.getenv(\"POROTA_BUILD_SHA\"),os.getenv(\"POROTA_CANDIDATE_TREE_SHA\")\nc=controller_metrics(sha,tree)\nw=c.get(\"workers\",{}).get(\"paper_operational_selector\",{}) if c.get(\"fresh_within_120s\") else {}\ns=paper_selection_metrics(artifact_root(HOT)/\"paper-operational-selection\",w,sha,tree,database=HOT)\na=paper_admission_check(now=datetime.now(timezone.utc))\nprint(json.dumps({\"selection\":s,\"admission\":{\"allowed\":a.allowed,\"reason\":a.reason},\"controller_fresh\":c.get(\"fresh_within_120s\"),\"source_sha\":sha,\"source_tree\":tree},allow_nan=False))\n\"\"\"\n    projection=manager.docker.command_result(\"container\",\"exec\",state[\"roles\"][\"observer\"],\"python\",\"-B\",\"-c\",code,timeout=12)\n    assert projection.returncode==0\n    details=json.loads(projection.stdout)\n    assert (details[\"source_sha\"],details[\"source_tree\"])==(SOURCE,TREE)\n    assert not details[\"admission\"][\"allowed\"] and details[\"admission\"][\"reason\"]==\"OPERATOR_NO_GO_PENDING_EXPLICIT_REARM\"\n    with scheduler_lock(user):\n        current,_=read_release_state(user)\n        assert state==current and database_snapshot(dbpath)==state[\"database\"]\n    return {\"status\":\"OBSERVED\",\"source_sha\":SOURCE,\"source_tree\":TREE,\"deployment_sha\":PRODUCT,\"attempt\":ATTEMPT,\"image_id\":IMAGE,\"real_orders_sent\":0,\"read_only\":True,\"host_mutations\":0,\"provider_requests\":0,\"cut_at_utc\":utcnow(),\"resources\":result,**details}\ntry:\n    print(json.dumps(host_perf(),allow_nan=False))\nexcept Exception as error:\n    print(json.dumps({\"status\":\"NO_VERIFICADO\",\"error\":type(error).__name__}))\n"
+          compile(probe,"resource_probe","exec")
+          sys.path.insert(0,str(Path("installed-code").resolve()))
+          from scripts.porota_actions_host import connection,ssh_run
+          with connection(os.environ) as (ssh,_,target):
+              p=ssh_run(ssh,["/usr/bin/python3","-I","-B","-"],data=probe.encode(),timeout=100)
+          assert p.returncode==0 and len(p.stdout)<=4*1024*1024
+          j=json.loads(p.stdout)
+          out=Path(os.environ["RUNNER_TEMP"])/"resource-rca.json"
+          out.write_text(json.dumps(j,sort_keys=True,allow_nan=False)+"\n")
+          print("RESOURCE_RCA",j.get("status"),"real_orders_sent",j.get("real_orders_sent"),"window",j.get("resources",{}).get("elapsed_s"))
+          assert j.get("status")=="OBSERVED" and j.get("real_orders_sent")==0 and j.get("host_mutations")==0 and j.get("provider_requests")==0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-319-resource-rca-${{ github.run_id }}
+          path: ${{ runner.temp }}/resource-rca.json
+          retention-days: 30
+          if-no-files-found: warn
