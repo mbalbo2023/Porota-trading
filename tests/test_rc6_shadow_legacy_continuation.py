@@ -115,7 +115,9 @@ def test_debt_continuation_existing_exact_identity_only(tmp_path):
         assert journal.publish(files, {}, at_close, "legacy", closed_observation=True)["rows"] == report["rows"]
 
 
-def test_tenure_due_exact_latest_quote_closes_no_other_horizons_and_never_writes_paper(tmp_path):
+def test_tenure_due_exact_latest_quote_closes_no_other_horizons_and_never_writes_paper(tmp_path,monkeypatch):
+    monkeypatch.setenv("POROTA_BUILD_SHA", "1"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "2"*40)
     store, _ = make_store(tmp_path, count=0)
     source = ledger_source_identity(store.path)
     old, at = noon("2026-11-04"), noon("2026-12-10")
@@ -140,15 +142,24 @@ def test_tenure_due_exact_latest_quote_closes_no_other_horizons_and_never_writes
         assert files.read(tenure.FILE) == initial
         store.add_quote(q)
         result = tenure.continue_due(files, store.path, at, source)
-        assert result["updated"] == 1
+        # OPEN captures only raw exact latest input, even on the due day.
+        assert result["updated"] == 0 and result["status"] == "CAPTURED_RAW_ONLY"
+        assert files.read(tenure.FILE) == initial
+        assert tenure.replay_due(files, at, source, clock=lambda: at)["status"] == "NOT_CLOSED"
+        closed = at + timedelta(hours=10)
+        result = tenure.replay_due(files, closed, source, clock=lambda: closed)
+        assert result["updated"] == 1 and result["replayed"] == 2 and result["pending"] == 0
         report = files.read(tenure.FILE)
+        assert report["as_of"] == tenure.stamp(at).isoformat()
         assert report["cases"].keys() == initial["cases"].keys()
         assert report["cases"][first]["state"] == "CLOSED"
         assert report["cases"][first]["entry"] == initial["cases"][first]["entry"]
-        assert report["observation_scope"] == "LEGACY_DUE_CASE_CONTINUATION_ONLY"
-        assert report["prospective_intraday_replay"] == "NO_VERIFICADO_NO_DURABLE_OPEN_INPUT"
+        assert report["observation_scope"] == "LEGACY_DUE_CASE_DEFERRED_OPEN_REPLAY"
+        assert report["prospective_intraday_replay"] == "AVAILABLE_DURABLE_OPEN_INPUT"
         assert all(report["cases"][k] == initial["cases"][k] for k in report["cases"] if k != first)
-        assert tenure.continue_due(files, store.path, at, source)["updated"] == 0
+        assert tenure.replay_due(files, closed, source, clock=lambda: closed)["replayed"] == 0
+        assert files.read(tenure.FILE) == report
+        tenure.publish(files, [], {}, closed, source, closed_observation=True)
         assert files.read(tenure.FILE) == report
     with EvidenceFiles(tmp_path/"paper-operational-selection") as paper:
         with pytest.raises(ValueError,match="OWNER_REQUIRED"):
