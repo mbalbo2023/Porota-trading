@@ -18,15 +18,25 @@ from bv_paper_runtime import _exit_portfolio, _best_effort_runtime_event
 LOG = logging.getLogger("archive_ppi_offhost_fixture")
 
 
-def _require_offhost_http_fixture():
+def _require_offhost_http_fixture(fake_send):
     from requests.adapters import HTTPAdapter
-    module = getattr(HTTPAdapter.send, "__module__", "")
-    if module != "tests.test_rc6_ppi_gateway_family_ready":
+    from bd_ppi_readonly_guard import ReadOnlyTransportGuard
+    # The real guard wraps HTTPAdapter.send after the replay installs its
+    # fixture. Verify the live guard's actual underlying transport and
+    # custody, not merely the module name of the guard wrapper.
+    guard = ReadOnlyTransportGuard._active_guard
+    if guard is None:
+        original = HTTPAdapter.send
+    else:
+        guard._require_owned_hooks()
+        original = guard._original_send
+    if (original is not fake_send or getattr(fake_send, "__module__", "") not in {
+            "tests.test_rc6_ppi_gateway_family_ready", "test_rc6_ppi_gateway_family_ready"}):
         raise AssertionError("ARCHIVAL_PPI_FAKE_HTTP_TRANSPORT_REQUIRED")
 
 
-def _start_ppi_gateway_server(owner):
-    _require_offhost_http_fixture()
+def _start_ppi_gateway_server(owner, *, fake_send):
+    _require_offhost_http_fixture(fake_send)
     owner.start_gateway()
     server_thread = threading.Thread(
         target=owner.serve_gateway_forever,
@@ -45,14 +55,14 @@ def _close_ppi_gateway_server(owner, server_thread):
     owner.close_gateway()  # refuses an in-flight wire executor
 
 
-def collect_archival_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
+def collect_archival_exit_books(reader, store, policy, at, *, fake_send, should_stop=lambda: False,
                        pause=lambda: None, beat=lambda: None, sale_witness=None,
                        portfolio=None, verified=None, book_expiries=None):
     """Historical replay only: original book/receipt/position traversal."""
     from rc6_ppi_gateway_reader_adapter import SharedPPIReaderAdapter
     if not isinstance(reader, SharedPPIReaderAdapter):
         raise AssertionError("ARCHIVAL_PPI_FIXTURE_READER_REQUIRED")
-    _require_offhost_http_fixture()
+    _require_offhost_http_fixture(fake_send)
     from bf_production_paper_observer import normalize_quote
     from dataclasses import replace
     from bs_instrument_contracts import contract_from_metadata

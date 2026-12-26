@@ -241,7 +241,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
     server_thread = None
     try:
         if os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1":
-            server_thread = _start_ppi_gateway_server(gateway)
+            server_thread = _start_ppi_gateway_server(gateway, fake_send=send)
             client = ReadOnlyUnixFeedClient(socket_path=gateway_socket, timeout_seconds=5)
             assert client.owner_status()["native_router"]["running"]
             assert client.acquire_native("scanner", method="current", five_key=key,
@@ -377,7 +377,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
         exit_reader = SharedPPIReaderAdapter(consumer="exit_reader", catalog_source_digest=digest, client=client)
         exit_reader.login_once()
         before_exit = len(calls)
-        assert collect_archival_exit_books(exit_reader, store, policy, at) == 0
+        assert collect_archival_exit_books(exit_reader, store, policy, at, fake_send=send) == 0
         assert calls[before_exit:] == ["Book"]
         if family == "FUTUROS":
             broker.on_quote(store.latest_quote(position), allow_new_openings=False)
