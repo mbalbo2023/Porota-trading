@@ -235,6 +235,105 @@ jobs:
               risk_rows=optional(risk_row_receipt)
               # Reuse exact installed, read-only scheduler projection. No service is started.
               scheduler=optional(bounded_cadence) or {'state':'NO_VERIFICADO'}
+              def retired_unit_custody():
+                  # Read only the two exact residual units, never Watch, and
+                  # publish metadata, not unit contents, argv, or dependency names.
+                  import hashlib, subprocess
+                  pair=('porota-ppi-argentina-nightly-rc6.timer','porota-ppi-argentina-nightly-rc6.service')
+                  roots={Path('/etc/systemd/system'):'ETC_SYSTEMD_SYSTEM',
+                         Path('/usr/lib/systemd/system'):'USR_LIB_SYSTEMD_SYSTEM',
+                         Path('/lib/systemd/system'):'LIB_SYSTEMD_SYSTEM'}
+                  dep_keys=('RequiredBy','WantedBy','BoundBy','ConsistsOf','TriggeredBy','UpheldBy','Triggers')
+                  keys=('Id','LoadState','ActiveState','UnitFileState','FragmentPath','DropInPaths','NeedDaemonReload',*dep_keys)
+                  def run(args):
+                      return subprocess.run(('/usr/bin/systemctl',*args),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          timeout=4,check=False,env={'PATH':'/usr/bin:/bin','LC_ALL':'C','SYSTEMD_COLORS':'0'})
+                  def dependency_summary(values):
+                      if len(values)>256 or any(len(v)>256 or not re.fullmatch(r'[A-Za-z0-9_.:@\\-]+',v) for v in values):
+                          return {'state':'NO_VERIFICADO','reason':'DEPENDENCY_BOUND_OR_FORMAT'}
+                      unique=set(values)
+                      approved=sorted(unique.intersection(pair))
+                      return {'state':'OBSERVED','unique_count':len(unique),'pair_identities':approved,
+                              'other_identity_count':len(unique)-len(approved)}
+                  def file_custody(raw,unit,dropin=False):
+                      path=Path(raw)
+                      parent=path.parent
+                      if dropin:
+                          approved=(parent.name==unit+'.d' and parent.parent in roots and
+                                    re.fullmatch(r'[A-Za-z0-9_.-]{1,128}\.conf',path.name) is not None)
+                          location=roots.get(parent.parent)
+                      else:
+                          approved=parent in roots and path.name==unit
+                          location=roots.get(parent)
+                      if not path.is_absolute() or not approved:
+                          return {'state':'NO_VERIFICADO','reason':'FRAGMENT_LOCATION_UNAPPROVED'}
+                      try:
+                          if any(p.is_symlink() for p in (path,*path.parents)):
+                              return {'state':'NO_VERIFICADO','reason':'FRAGMENT_ALIAS'}
+                          fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                          try:
+                              before=os.fstat(fd); named=path.lstat()
+                              def receipt_meta(t):
+                                  return {'uid':t.st_uid,'gid':t.st_gid,'mode':oct(stat.S_IMODE(t.st_mode)),
+                                          'nlink':t.st_nlink,'bytes':t.st_size}
+                              meta=receipt_meta(before)
+                              if (not stat.S_ISREG(before.st_mode) or before.st_uid!=0 or before.st_nlink!=1 or
+                                      before.st_mode&0o022 or not 0<before.st_size<=65536 or
+                                      (before.st_dev,before.st_ino)!=(named.st_dev,named.st_ino)):
+                                  return {'state':'NO_VERIFICADO','reason':'FRAGMENT_CUSTODY_UNVERIFIED','location':location,**meta}
+                              raw_bytes=os.read(fd,65537)
+                              after=os.fstat(fd); named_after=path.lstat()
+                              def identity(t):
+                                  return (t.st_dev,t.st_ino,t.st_size,t.st_mode,t.st_uid,t.st_gid,t.st_nlink,t.st_mtime_ns,t.st_ctime_ns)
+                              if (len(raw_bytes)!=before.st_size or identity(before)!=identity(after)
+                                      or identity(before)!=identity(named_after)):
+                                  return {'state':'NO_VERIFICADO','reason':'FRAGMENT_CHANGED'}
+                              return {'state':'OBSERVED_ROOT_OWNED','location':location,**meta,
+                                      'sha256':hashlib.sha256(raw_bytes).hexdigest()}
+                          finally:os.close(fd)
+                      except OSError as exc:
+                          return {'state':'NO_VERIFICADO','reason':'FRAGMENT_READ_UNAVAILABLE','error':type(exc).__name__}
+                  def observe(unit):
+                      result=run(('show','--all','--no-pager','--property='+','.join(keys),'--',unit))
+                      if len(result.stdout)>16384:return {'state':'NO_VERIFICADO','reason':'UNIT_METADATA_BOUND'}
+                      fields={}
+                      for line in result.stdout.decode('utf-8').splitlines():
+                          key,sep,value=line.partition('=')
+                          if key not in keys or not sep:continue
+                          if key in fields:return {'state':'NO_VERIFICADO','reason':'UNIT_METADATA_DUPLICATE'}
+                          fields[key]=value
+                      if (fields.get('Id')!=unit or (result.returncode!=0 and not
+                              (result.returncode in (1,4) and fields.get('LoadState')=='not-found'))):
+                          return {'state':'NO_VERIFICADO','reason':'UNIT_SHOW_UNVERIFIED'}
+                      states={k:fields[k] if fields.get(k) in allowed else None
+                              for k,allowed in {'LoadState':{'loaded','not-found','masked','error','bad-setting','stub'},
+                                  'ActiveState':{'active','activating','inactive','deactivating','failed','reloading','maintenance'},
+                                  'UnitFileState':{'enabled','enabled-runtime','disabled','static','masked','masked-runtime',
+                                                   'indirect','generated','alias','linked','linked-runtime','transient'},
+                                  'NeedDaemonReload':{'yes','no'}}.items()}
+                      fragment=fields.get('FragmentPath','')
+                      dropins=fields.get('DropInPaths','').split()
+                      frag=(file_custody(fragment,unit) if fragment else
+                            {'state':'ABSENT' if fields.get('LoadState')=='not-found' else 'NO_VERIFICADO'})
+                      drops=([file_custody(path,unit,True) for path in dropins] if len(dropins)<=16 else None)
+                      direct={key:dependency_summary(fields[key].split()) if key in fields else {'state':'NO_VERIFICADO'}
+                              for key in dep_keys}
+                      reverse=run(('list-dependencies','--reverse','--all','--plain','--no-pager','--',unit))
+                      reverse_summary={'state':'NO_VERIFICADO'}
+                      if reverse.returncode==0 and len(reverse.stdout)<=32768:
+                          values=[line.strip() for line in reverse.stdout.decode('utf-8').splitlines() if line.strip()]
+                          if values and values[0]==unit:
+                              reverse_summary=dependency_summary(values[1:])
+                      return {'state':'OBSERVED_METADATA','unit':unit,**states,'fragment':frag,
+                              'dropin_count':len(dropins),'dropins':drops,'direct_dependencies':direct,
+                              'transitive_reverse_dependencies':reverse_summary,
+                              'physical_retirement_authority':'NOT_ESTABLISHED'}
+                  receipts={unit:optional(lambda unit=unit:observe(unit)) for unit in pair}
+                  return {'state':'OBSERVED_METADATA' if all(row.get('state')=='OBSERVED_METADATA'
+                             for row in receipts.values()) else 'NO_VERIFICADO',
+                          'scope':'EXACT_RESIDUAL_UNIT_PAIR_METADATA_ONLY_NO_RELOAD_NO_MUTATION_NO_WATCH',
+                          'units':receipts,'retirement_authority':'NOT_ESTABLISHED'}
+              residual_unit_custody=optional(retired_unit_custody)
               shadow_ctr=manager.check_role(state,'shadow')
               env=parse_env('\n'.join(shadow_ctr['Config']['Env']))
               enabled={'true':True,'false':False}.get(env.get('POROTA_SHADOW_DEFERRED_LEARNING','false').lower())
@@ -340,7 +439,7 @@ jobs:
                   current,_=read_release_state(user)
                   assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
               assert pids()==initial
-              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows}
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
           try:
               print(json.dumps(post_audit(),allow_nan=False))
           except Exception as error:
@@ -386,6 +485,7 @@ jobs:
           log('POST_AUDIT_COUNTERFACTUAL',data['counterfactual_current'])
           log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
           log('POST_AUDIT_RISK_ROWS',data['risk_row_receipt'])
+          log('POST_AUDIT_RESIDUAL_UNIT_CUSTODY',data['residual_unit_custody'])
           PY
       - uses: actions/upload-artifact@v4
         if: always()
