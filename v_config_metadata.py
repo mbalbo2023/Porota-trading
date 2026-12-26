@@ -12,10 +12,6 @@ de tener las descripciones.
 # (variable, sección, descripción corta, ejemplo, es_sensible)
 CONFIG_METADATA = [
     # --- Credenciales ---
-    ("PPI_API_KEY", "Credenciales", "Usuario técnico para operar tu cuenta de PPI.", "a1B2c3D4...", True),
-    ("PPI_API_SECRET", "Credenciales", "Contraseña técnica de PPI.", "x9Y8z7W6...", True),
-    ("PPI_ACCOUNT_NUMBER", "Credenciales", "Tu número de cuenta en PPI.", "12345678", False),
-    ("ENVIRONMENT", "Credenciales", "SANDBOX (práctica) o PRODUCTION (plata real).", "SANDBOX", False),
     ("GEMINI_API_KEY", "Credenciales", "Llave de Google AI Studio para el motor de IA.", "AIzaSyD...", True),
     ("GEMINI_MODEL", "Credenciales", "Modelo de Gemini a usar.", "gemini-2.5-flash-lite", False),
     ("TELEGRAM_BOT_TOKEN", "Credenciales", "Token del bot de Telegram (BotFather).", "123456789:AAE...", True),
@@ -43,7 +39,6 @@ CONFIG_METADATA = [
     ("CCL_INTRADAY_CIRCUIT_BREAKER_PCT", "Kill switch", "% que el CCL puede moverse en el día antes de cortar.", "3.0", False),
     ("MAX_EXPOSURE_PER_TICKER_PCT", "Kill switch", "% máximo del capital total en un mismo ticker.", "40.0", False),
     # --- Costos y hurdle ---
-    ("PPI_COMMISSION_PCT", "Costos y hurdle", "Comisión de PPI por tramo.", "0.006", False),
     ("IVA_PCT", "Costos y hurdle", "IVA sobre la comisión.", "0.21", False),
     ("BYMA_FEE_PCT", "Costos y hurdle", "Derecho de mercado de BYMA.", "0.0008", False),
     ("DEFAULT_RISK_PREMIUM_PCT", "Costos y hurdle", "Extra de exigencia sobre el piso de inflación/devaluación.", "1.5", False),
@@ -52,8 +47,6 @@ CONFIG_METADATA = [
     ("MACRO_CONFIG_STALE_FALLBACK_PCT", "Costos y hurdle", "Piso conservador si el dato está vencido.", "8.0", False),
     ("MONTHLY_FIXED_COSTS_ARS", "Costos y hurdle", "Costo fijo mensual del servidor (informativo).", "0", False),
     # --- Ejecución ---
-    ("ORDER_EXECUTION_MODE", "Ejecución", "'auto' (sin botón, ejecuta directo — default en SANDBOX) o 'confirm' (botón en Telegram — default en PRODUCTION). Vacío = automático según ENVIRONMENT.", "auto", False),
-    ("PRODUCTION_AUTO_EXECUTE_CONFIRMED", "Ejecución", "Interruptor extra si PRODUCTION + ORDER_EXECUTION_MODE=auto a la vez.", "false", False),
     ("ORDER_CONFIRMATION_TIMEOUT_MINUTES", "Ejecución", "Minutos para confirmar antes de que la propuesta venza (modo confirm).", "10", False),
     ("PRICE_REVALIDATION_TOLERANCE_PCT", "Ejecución", "% máximo que el precio puede moverse antes de ejecutar/confirmar.", "1.0", False),
     ("POLL_CONFIRMATIONS_INTERVAL_SECONDS", "Ejecución", "Cada cuántos segundos se revisan los botones de Telegram (modo confirm).", "4", False),
@@ -68,10 +61,7 @@ CONFIG_METADATA = [
     ("MAX_DISCOVERED_PER_TYPE", "Universo de instrumentos", "Tope de instrumentos descubiertos por tipo.", "40", False),
     ("MIN_LIQUIDITY_ARS", "Universo de instrumentos", "Volumen promedio mínimo (pesos) para analizar un instrumento.", "5000000", False),
     ("INSTRUMENT_WATCHLIST_PATH", "Universo de instrumentos", "Archivo con la watchlist de respaldo.", "n_instrument_watchlist.json", False),
-    ("TECHNICAL_DATA_SOURCE_CEDEARS", "Universo de instrumentos", "Fuente operativa del análisis técnico de CEDEARs.", "ppi", False),
     ("YFINANCE_SHADOW_ONLY", "Universo de instrumentos", "Mantiene Yahoo aislado para investigación; nunca interviene en operaciones.", "true", False),
-    ("PPI_AUTH_RETRY_COOLDOWN_SECONDS", "Robustez API PPI", "Espera mínima tras un login fallido; compartida por todos los hilos.", "3600", False),
-    ("PPI_RATE_LIMIT_COOLDOWN_SECONDS", "Robustez API PPI", "Espera tras una respuesta 429/cuota excedida.", "3600", False),
     ("AIOPS_ALERT_COOLDOWN_SECONDS", "AIOps (detección de anomalías)", "Tiempo mínimo entre alertas AIOps equivalentes.", "1800", False),
     ("AIOPS_CONFIRM_ANOMALY_SAMPLES", "AIOps (detección de anomalías)", "Muestras anómalas consecutivas para confirmar una alerta.", "3", False),
     # --- Aprendizaje ---
@@ -91,10 +81,7 @@ CONFIG_METADATA = [
     ("CSRF_TOKEN_MAX_AGE_SECONDS", "Dashboard y técnico", "Vigencia del token anti-CSRF del editor de configuración.", "900", False),
     ("DB_PATH", "Dashboard y técnico", "Dónde vive el archivo de la base de datos (dentro de ./data para que sobreviva a un reinicio del contenedor Docker — CORREGIDO EN v13.0).", "data/trading_system.db", False),
     ("NEWS_MAX_AGE_SECONDS", "Dashboard y técnico", "Antigüedad máxima de una noticia (segundos).", "21600", False),
-    ("PPI_MAX_REQUESTS_PER_SECOND", "Dashboard y técnico", "Freno de velocidad hacia la API de PPI.", "2", False),
     # --- NUEVO EN v13.0 ---
-    ("PPI_CLIENT_ID", "Credenciales", "Opcional — fallback de headers para Sandbox. Vacío = comportamiento normal (recomendado salvo que soporte de PPI confirme que hace falta).", "API_CLI_REST", True),
-    ("PPI_CLIENT_KEY", "Credenciales", "Opcional — ver PPI_CLIENT_ID. Vacío = comportamiento normal.", "ppApiCliSB", True),
     ("LOG_DIR", "Dashboard y técnico", "Carpeta donde se guarda el log descargable desde el dashboard.", "data/logs", False),
     ("PROPOSALS_DIR", "Dashboard y técnico", "Carpeta donde el motor SRE guarda sus diagnósticos de crashes.", "data/proposals", False),
     ("BACKUP_DIR", "Infraestructura", "Carpeta de backups diarios automáticos de la base.", "data/backups", False),
@@ -110,18 +97,13 @@ CONFIG_METADATA = [
     # --- Encontradas al auditar variable por variable (existían en .env
     # desde v12.0 pero nunca se habían agregado acá — quedaban fuera del
     # editor visual del dashboard sin que nada lo avisara) ---
-    ("CIRCUIT_FAILURE_THRESHOLD", "Robustez API PPI", "Fallas de servidor/red consecutivas antes de abrir el Circuit Breaker.", "5", False),
-    ("CIRCUIT_OPEN_COOLDOWN_SECONDS", "Robustez API PPI", "Segundos que el Circuit Breaker corta llamadas antes de probar de nuevo.", "60", False),
-    ("CAUCIONES_AUTO_PLACEMENT", "Robustez API PPI", "Flag heredado sin efecto: la ruta que devolvía presupuestos como colocaciones fue retirada. El asignador paper exige política y contratos explícitos; no activa órdenes reales.", "false", False),
+    ("CIRCUIT_FAILURE_THRESHOLD", "Robustez histórica", "Fallas de servidor/red consecutivas antes de abrir el Circuit Breaker.", "5", False),
+    ("CIRCUIT_OPEN_COOLDOWN_SECONDS", "Robustez histórica", "Segundos que el Circuit Breaker corta llamadas antes de probar de nuevo.", "60", False),
+    ("CAUCIONES_AUTO_PLACEMENT", "Robustez histórica", "Flag heredado sin efecto: la ruta que devolvía presupuestos como colocaciones fue retirada. El asignador paper exige política y contratos explícitos; no activa órdenes reales.", "false", False),
     ("DASHBOARD_DOMAIN", "Dashboard y técnico", "Dominio propio para HTTPS automático con Caddy (vacío = sin HTTPS).", "", False),
     ("ENV_FILE_PATH", "Dashboard y técnico", "Ruta del .env que lee/escribe el editor visual del dashboard.", ".env", False),
     # --- NUEVO EN v14.0 ---
-    # Tiempo real (streams oficiales de PPI vía SignalR — ver x_ppi_websocket.py)
-    ("PPI_STREAM_ENABLED", "Tiempo real (streams PPI)", "Activa los streams oficiales de PPI para precios en vivo. Si falla, el bot cae solo a polling HTTP.", "true", False),
-    ("PPI_STREAM_ACCOUNT_ENABLED", "Tiempo real (streams PPI)", "Activa el stream de cuenta: avisos push de cambio de estado de las órdenes (incluye cantidad ejecutada real).", "true", False),
-    ("PPI_STREAM_MAX_TICK_AGE_SECONDS", "Tiempo real (streams PPI)", "Antigüedad máxima de un precio en vivo antes de descartarlo y salir a pedirlo por HTTP.", "5", False),
-    ("PPI_STREAM_STALE_ALERT_SECONDS", "Tiempo real (streams PPI)", "Segundos sin recibir ningún tick antes de que llegue un aviso por Telegram.", "120", False),
-    ("PPI_STREAM_MAX_SUBSCRIPTIONS", "Tiempo real (streams PPI)", "Tope de instrumentos suscritos al stream a la vez.", "60", False),
+    # No hay configuración de streams de proveedor retirado.
     # Cierre de fin de día (riesgo overnight)
     ("EOD_CLOSE_ENABLED", "Cierre de fin de día", "Cierra a mercado las posiciones intradía antes de la campana, para no quedar expuesto de un día para otro.", "true", False),
     ("EOD_CLOSE_MINUTES_BEFORE", "Cierre de fin de día", "Cuántos minutos antes del cierre de rueda se ejecuta ese cierre forzado.", "5", False),
@@ -136,7 +118,7 @@ CONFIG_METADATA = [
     ("LOG_WATCH_INTERVAL_MINUTES", "Vigilancia de logs", "Cada cuántos minutos se revisan las líneas nuevas del log.", "30", False),
     ("LOG_WATCH_REPEAT_SUPPRESS_MINUTES", "Vigilancia de logs", "Tiempo mínimo antes de volver a avisar por el MISMO tipo de error (anti-spam).", "60", False),
     # Análisis técnico
-    ("TECHNICAL_MAX_WORKERS", "Universo de instrumentos", "Descargas de velas en paralelo (solo contra yfinance, nunca contra PPI).", "6", False),
+    ("TECHNICAL_MAX_WORKERS", "Universo de instrumentos", "Descargas de velas paralelas en investigación histórica no operativa.", "6", False),
     ("TECHNICAL_CACHE_SECONDS", "Universo de instrumentos", "Segundos que se reutiliza una descarga de velas dentro de la misma vuelta de escaneo.", "45", False),
     # --- Completadas en v14.0 tras auditar os.getenv() contra este archivo ---
     # (existían en el código desde v12/v13 pero nunca habían llegado al editor
@@ -146,7 +128,7 @@ CONFIG_METADATA = [
     ("AIOPS_CONTAMINATION", "AIOps (detección de anomalías)", "Proporción esperada de muestras anómalas (parámetro del Isolation Forest). Más alto = más sensible.", "0.05", False),
     ("AIOPS_MIN_TRAINING_SAMPLES", "AIOps (detección de anomalías)", "Muestras mínimas antes de empezar a detectar de verdad.", "50", False),
     ("AIOPS_RETRAIN_EVERY_N_SAMPLES", "AIOps (detección de anomalías)", "Cada cuántas muestras se reentrena el modelo con el historial reciente.", "200", False),
-    ("AIOPS_NORMAL_LATENCY_MS", "AIOps (detección de anomalías)", "Latencia considerada normal hacia PPI, para el arranque en frío del modelo.", "400", False),
+    ("AIOPS_NORMAL_LATENCY_MS", "AIOps (detección de anomalías)", "Latencia diagnóstica para el arranque en frío del modelo.", "400", False),
     ("AIOPS_NORMAL_RAM_MB", "AIOps (detección de anomalías)", "Memoria considerada normal del proceso, para el arranque en frío.", "300", False),
     ("AIOPS_NORMAL_SLIPPAGE_PCT", "AIOps (detección de anomalías)", "Slippage considerado normal, para el arranque en frío.", "0.1", False),
     ("BACKTEST_ASSUMED_SPREAD_PCT", "Backtest", "Spread supuesto al simular, para no sobreestimar el resultado histórico.", "0.2", False),
@@ -156,7 +138,6 @@ CONFIG_METADATA = [
     ("J_MAIN_PID_FILE", "Dashboard y técnico", "Dónde deja el entrypoint el PID del proceso del bot.", "data/j_main.pid", False),
     ("LOG_WATCH_STATE_PATH", "Vigilancia de logs", "Dónde se guarda hasta qué punto del log ya se revisó (para no releer lo mismo).", "data/log_watch_state.json", False),
     ("LOG_WATCH_MAX_SIGNATURES_PER_MESSAGE", "Vigilancia de logs", "Cuántos tipos distintos de error como máximo entran en un mismo aviso de Telegram.", "6", False),
-    ("PPI_STREAM_WATCHDOG_INTERVAL_SECONDS", "Tiempo real (streams PPI)", "Cada cuánto se controla que el stream siga recibiendo datos.", "60", False),
 
     # --- v16.0 · Arranque controlado ---
     ("STARTUP_REQUIRE_AUTH", "Arranque", "Si el bot pide autorización por Telegram antes de operar. En true no arranca solo.", "true", False),
@@ -179,17 +160,14 @@ CONFIG_METADATA = [
     ("DEGRADED_HURDLE_MULT", "Portón operativo", "Cuánto se sube el piso de rentabilidad con contexto degradado.", "1.5", False),
     ("NO_OPEN_MINUTES_BEFORE_CLOSE", "Portón operativo", "Minutos antes del cierre en que se deja de abrir posiciones.", "20", False),
     ("CLOCK_DRIFT_MAX_SECONDS", "Portón operativo", "Desfasaje de reloj tolerado antes de frenar todo.", "120", False),
-    # --- v16.0 · Datos históricos e IOL ---
-    ("IOL_ENABLED", "Datos históricos", "Activa el conector de Invertir Online. En false no se hace ninguna llamada.", "false", False),
-    ("IOL_USERNAME", "Datos históricos", "Usuario de IOL.", "tu_usuario", True),
-    ("IOL_PASSWORD", "Datos históricos", "Contraseña de IOL.", "tu_clave", True),
+    # --- Datos históricos e IOL; credenciales y habilitación son exclusivamente de Deploy V2 ---
     ("IOL_TIMEOUT_SECONDS", "Datos históricos", "Tiempo máximo de espera por llamada a IOL.", "12", False),
     ("IOL_RATE_LIMIT_SLEEP", "Datos históricos", "Pausa entre llamadas a IOL. Protege la cuota mensual.", "0.25", False),
     ("HIST_DB_PATH", "Datos históricos", "Archivo del histórico de precios.", "./data/market_history.db", False),
     ("HIST_DEFAULT_DAYS", "Datos históricos", "Días de historia que se bajan por instrumento.", "365", False),
     ("HIST_MIN_DAYS_USABLE", "Datos históricos", "Mínimo de velas para que las métricas históricas tengan sentido.", "90", False),
     ("HIST_BATCH_SLEEP", "Datos históricos", "Pausa entre instrumentos durante la descarga masiva.", "0.25", False),
-    ("DOBLE_CHEQUEO_UMBRAL_PCT", "Datos históricos", "Diferencia con Yahoo a partir de la cual el precio de PPI se considera sospechoso.", "5.0", False),
+    ("DOBLE_CHEQUEO_UMBRAL_PCT", "Datos históricos", "Umbral de contraste histórico sin autoridad de mercado.", "5.0", False),
     ("MACRO_PUBLICATION_LAG_DAYS", "Datos históricos", "Desfasaje de publicación del IPC. Evita que el backtest use datos del futuro.", "20", False),
     # --- v16.0 · Costos ---
     ("BYMA_FEE_TAXED", "Costos", "Si los derechos de mercado tributan IVA. En true suman 0,0968% por tramo en vez de 0,08%.", "true", False),

@@ -285,7 +285,10 @@ def test_normal_scanner_read_scope_is_not_permission_to_bypass_nominal_inputs_or
         q = observer._read_scanner_quote(scanner, store, spec.symbol, spec.family, spec.settlement,
                                         identity=spec.key, priority="HOT", persist_iol=True)
         assert q.contract == spec and not q.opening_block_reason
-        assert admission.paper_admission_guard(q, store) == (True, "")
+        # The observation path remains intact, but the final native admission
+        # now rejects missing/late/contradictory independent economics itself.
+        expected = (True, "") if mutation == "insufficient_cash" else (False, reason)
+        assert admission.paper_admission_guard(q, store) == expected
         broker = PaperBroker(store, initial_cash=".01" if mutation == "insufficient_cash" else "10000000",
             risk_pct=".01", ai_mode="OFF", economics_mode="BINDING", clock_fn=lambda: http.now.isoformat(),
             session_policy=PaperSessionPolicy(), admission_guard=admission.paper_admission_guard)
@@ -379,3 +382,4 @@ def test_native_unit_is_hash_bound_and_old_absent_receipt_retains_explicit_model
     receipt["receipt_sha256"] = _sha({k: v for k, v in receipt.items() if k != "receipt_sha256"})
     iol_native_book_fields(receipt, spec.key)
     iol_book_contract_units(receipt, spec)
+

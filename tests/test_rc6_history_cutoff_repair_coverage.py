@@ -64,8 +64,8 @@ def _external_attempt(tmp_path, monkeypatch, *, close=100, recorded_at="2026-09-
                       row_key="one", quality="VALID_PAYLOAD", changes=None):
     import fb_raw_evidence_exact_v1 as exact
 
-    monkeypatch.setenv("PPI_HISTORY_RAW_STORAGE_MODE", "EXTERNAL_EXACT_V1")
-    monkeypatch.setenv("PPI_HISTORY_EVIDENCE_ROOT", str(tmp_path / "exact"))
+    monkeypatch.setenv("POROTA_ARCHIVE_HISTORY_STORAGE_MODE", "EXTERNAL_EXACT_V1")
+    monkeypatch.setenv("POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT", str(tmp_path / "exact"))
     monkeypatch.setattr(repair, "_history_store", lambda: _Store(tmp_path / "no-legacy.db"))
     wrapper = {**_ppi_wrapper(close=close), "price_basis": "RAW",
                "adjustment_basis": "RAW_NO_ADJUSTMENT",
@@ -154,7 +154,7 @@ def test_external_manifest_rejects_deeply_nested_payload_without_crashing_run(
 def test_existing_manifest_with_missing_table_fails_closed(tmp_path, monkeypatch):
     import fb_raw_evidence_exact_v1 as exact
 
-    monkeypatch.setenv("PPI_HISTORY_EVIDENCE_ROOT", str(tmp_path / "corrupt-manifest"))
+    monkeypatch.setenv("POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT", str(tmp_path / "corrupt-manifest"))
     monkeypatch.setattr(repair, "_history_store", lambda: _Store(tmp_path / "no-legacy.db"))
     manifest = exact.manifest_path()
     manifest.parent.mkdir(parents=True)

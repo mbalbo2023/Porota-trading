@@ -1247,7 +1247,7 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
         reviewed = {}
         if include_contracts and has_ledger and (identity is None or identity[1] in FAMILIES):
             from rc6_iol_catalog_review import reviewed_candidates
-            reviewed = reviewed_candidates(c, store, now, identity)
+            reviewed = reviewed_candidates(c, store, now, identity, compact=static_checks)
         native_spot = {}
         if has_ledger:
             from rc6_iol_reference_inventory import native_spot_candidates
@@ -1342,7 +1342,10 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             result[key] = None if eod_keys_only else record
     if include_contracts:
         for key, record in reviewed.items():
-            result.setdefault(key, record)
+            if record.get("iol_native_debt_economics"):
+                result[key] = record
+            else:
+                result.setdefault(key, record)
     if include_contracts or include_local_etf_reference:
         for key in references:
             # The listing still reserves its transport against an unattested
@@ -1362,6 +1365,17 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
     if record is None:
         return {"currency": None, "market": None, "metadata_source": None,
                 "opening_block_reason": "Falta catálogo confirmado o la identidad es ambigua"}
+    if "iol_native_debt_contract" in record:
+        from rc6_iol_catalog_review import NATIVE_DEBT_SOURCE
+        spec = record["iol_native_debt_contract"]
+        key = tuple(record[name] for name in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        reason = "IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED"
+        if (iol_live_settlement and record.get("iol_native_debt_economics_rechecked") is True
+                and isinstance(spec, InstrumentContract) and spec.key == key
+                and spec.metadata_source == NATIVE_DEBT_SOURCE and record.get("status") == "AVAILABLE"):
+            reason = rc6_underlying_opening_block(key[0], key[1]) or ""
+        return {"currency": key[3], "market": key[2], "contract": spec,
+                "metadata_source": NATIVE_DEBT_SOURCE, "opening_block_reason": reason}
     if "iol_native_spot_receipt" in record:
         from rc6_iol_reference_inventory import native_spot_receipt, NATIVE_SPOT_SOURCE
         from iol_rest_readonly_rc6 import IOLRestError
@@ -1435,3 +1449,4 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
         reason = holiday_reason if not reason else f"{reason}; {holiday_reason}"
     return {"currency": record["currency"], "market": record["market"], "contract": spec,
             "metadata_source": f"PPI_CATALOG:{record['last_seen_at']}", "opening_block_reason": reason}
+

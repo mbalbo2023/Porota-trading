@@ -631,6 +631,9 @@ class RootlessContracts(unittest.TestCase):
         for env in (observer, dashboard):
             self.assertEqual(env["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
             self.assertTrue(config.keys().isdisjoint(env))
+            self.assertFalse(any(key.startswith(host.RETIRED_PROVIDER_ENV_PREFIXES) for key in env))
+            self.assertEqual({k: v for k, v in env.items() if k.startswith("POROTA_ARCHIVE_HISTORY_")},
+                             host.ARCHIVE_LOCAL_HISTORY)
         attempts = self.base / "attempts"
         (attempts / "next").mkdir(parents=True, mode=0o700)
         secret = attempts / "next" / host.IOL_CREDENTIALS_FILE
@@ -651,6 +654,25 @@ class RootlessContracts(unittest.TestCase):
         item["Config"]["Env"].append("POROTA_PPI_DIRECT_REST_RECOVERY=1")
         with self.assertRaisesRegex(host.Hold, "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY"):
             validate()
+
+    def test_exact_predecessor_archive_environment_is_read_only_compatibility(self):
+        source, tree, image, attempt = host._PREDECESSOR_ARCHIVE_IDENTITY
+        identity = dict(source_sha=source, source_tree=tree, image_id=image, attempt=attempt)
+        predecessor = dict(host._PREDECESSOR_ARCHIVE_ENV)
+        current = dict(host.ARCHIVE_LOCAL_HISTORY)
+        self.assertTrue(host._validate_archive_environment(predecessor, **identity))
+        self.assertFalse(host._validate_archive_environment(current, **identity))
+        for key, value in (("source_sha", SHA), ("source_tree", TREE), ("image_id", IMAGE),
+                           ("attempt", "next")):
+            revised = dict(identity, **{key: value})
+            self.assertFalse(host._validate_archive_environment(predecessor, **revised))
+            self.assertTrue(host._validate_archive_environment(current, **revised))
+        self.assertFalse(host._validate_archive_environment(
+            dict(predecessor, PPI_API_KEY="no"), **identity))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, PAPER_PPI_CALL_BUDGET_SECONDS="2"), **dict(identity, attempt="next")))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT="/elsewhere"), **dict(identity, attempt="next")))
 
     def test_iol_nominal_market_policy_pins_reach_only_the_observer(self):
         values = {"POROTA_FI_EVIDENCE_MANIFEST_SHA256": "a" * 64,
@@ -1563,7 +1585,7 @@ class DeploymentFailureTests(unittest.TestCase):
         previous["market_provider"] = manager.receipt["market_provider"] = "IOL_REST"
         def iol(item):
             env = item["Config"]["Env"]
-            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.PPI_LOCAL_HISTORY.items()]])
+            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.ARCHIVE_LOCAL_HISTORY.items()]])
             if item["Config"]["Labels"]["io.porota.role"] == "observer":
                 env.append(f"POROTA_IOL_REST_CONFIG={host.IOL_CREDENTIAL_MOUNT}")
                 item["Mounts"][-1].update(Destination=host.IOL_CREDENTIAL_MOUNT,

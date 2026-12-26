@@ -243,6 +243,106 @@ def _project(connection, key, receipt, now):
     return record
 
 
+NATIVE_DEBT_SOURCE = "IOL_NATIVE_ASSET + INDEPENDENT_DATED_NOMINAL_ECONOMICS"
+_NATIVE_DEBT_REASONS = {"PPI_PRIMARY_IDENTITY_NOT_VERIFIED", "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED",
+                        "PPI_FRESHNESS_STALE", "CAPABILITY:" + MISSING}
+
+
+def _native_debt_project(connection, store, key, receipt, now, *, prior=None, compact=False):
+    """A provider-neutral hint + exact IOL receipt + independent economics.
+
+    No archived provider field (including nominalInPrice) grants the contract.
+    An existing reviewed official schedule or release-pinned IOL policy must
+    prove the candidate basis and PAPER quantity grid. Bulk planning may reuse
+    only the same published observation witness; a single-key admission always
+    rechecks the actual economics and does not trust the planning marker.
+    """
+    from bs_instrument_contracts import InstrumentContract, CASH_CURRENCIES
+    from rc6_iol_market_data import validate_asset_identity, TERMS
+    from rc6_contract_bridge import hard_blocked_bridge
+    from rc6_fixed_income_iol_evidence import iol_contract_reason, iol_reviewed_policy
+    from bu_instrument_catalog import contract_for
+
+    _require(len(key) == 5 and SYMBOL.fullmatch(key[0]) and key[1] in DEBT
+             and key[2] == "BYMA" and key[3] in CASH_CURRENCIES and key[4] in TERMS,
+             "IOL_NATIVE_DEBT_SCOPE_UNVERIFIED")
+    observed, asset = native_receipt(receipt, key[0])
+    _require(receipt["method"] == "get_asset_info" and observed <= now
+             and observed.astimezone(BA).date() == now.astimezone(BA).date(), "IOL_CATALOG_REVIEW_NOT_CURRENT")
+    validate_asset_identity(asset, key)
+    _require(asset.get("term") == TERMS[key[4]], "IOL_CATALOG_TERM_UNVERIFIED")
+    rows = connection.execute("""SELECT f.*,p.can_simulate AS ledger_allowed,p.status AS ledger_status,
+                 p.detail AS ledger_detail FROM financial_instrument_catalog f
+        JOIN candidate_identity_v2 p USING(ticker,instrument_type,market,currency,settlement)
+        WHERE f.ticker=? AND f.status IN ('AVAILABLE','STALE')""", (key[0],)).fetchall()
+    matching = [dict(row) for row in rows if tuple(row[name] for name in IDENTITY_FIELDS) == key]
+    _require(len(matching) == 1 and matching[0]["status"] == "AVAILABLE", "IOL_CATALOG_HINT_UNAVAILABLE")
+    # A stale competing instrument remains a veto; unknown labels do not
+    # establish an alternative executable identity.
+    competing = connection.execute("""SELECT 1 FROM financial_instrument_catalog
+        WHERE ticker=? AND status IN ('AVAILABLE','STALE')
+          AND market NOT IN ('','UNKNOWN','NO_VERIFICADO') AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+          AND (instrument_type<>? OR market<>? OR currency<>?) LIMIT 1""", key[:4]).fetchone()
+    _require(not competing, "IOL_NATIVE_DEBT_IDENTITY_AMBIGUOUS")
+    record = matching[0]
+    raw = record["raw"] = json.loads(record.pop("metadata_json"))
+    _require(isinstance(raw, dict) and not raw.get("_contract_conflicts")
+             and not hard_blocked_bridge(raw.get("_contract_bridge"))
+             and not any(raw.get(name) is False for name in ("operable", "isActive", "isTradable")),
+             "IOL_NATIVE_DEBT_CONTRACT_VETO")
+    _require(aware_datetime(record["last_seen_at"]) <= observed, "IOL_CATALOG_LINEAGE_NEWER_THAN_REVIEW")
+    flags = str(record["ledger_detail"]).split(";")
+    if record["ledger_status"] == "PAUSED_EXPLICIT" and key[1] == "OBLIGACIONES":
+        _require(flags.pop(0) == "PAUSED_EXPLICIT:ON_CONTRACT_UNRESOLVED", "PAPER_OPERATOR_OR_LEDGER_HOLD")
+    else:
+        _require(record["ledger_status"] == "AVAILABLE", "PAPER_OPERATOR_OR_LEDGER_HOLD")
+    _require((record["ledger_allowed"] == 1 and flags == ["READY_PAPER_SPOT"])
+             or (record["ledger_allowed"] == 0 and bool(flags) and set(flags) <= _NATIVE_DEBT_REASONS),
+             "PAPER_UNRELATED_LEDGER_HOLD")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='complementary_contract_retry'").fetchone():
+        _require(not connection.execute("""SELECT 1 FROM complementary_contract_retry
+            WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?) LIMIT 1""", key).fetchone(),
+                 "RETRY_IDENTITY_UNRESOLVED")
+    contrary = connection.execute("""SELECT rejected_at FROM iol_catalog_receipts
+        WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key).fetchone()
+    _require(not contrary or not contrary[0] or aware_datetime(contrary[0]) < observed, "IOL_NEWER_NATIVE_REJECTION")
+    basis = _basis(asset.get("units_per_lot"))
+    # A one-VN grid is the existing explicit PAPER model; the independent
+    # economy below must match it. Never infer a broker fill minimum.
+    info = asset.get("provider_trading_info", {})
+    _require(isinstance(info, dict) and "minimum_investment" not in info and all(
+        Decimal(str(info.get(f, 1))) == 1 for f in ("minimum_quantity", "lot_size")), "IOL_QUANTITY_GRID_CONFLICT")
+    spec = InstrumentContract(key[0],key[1],key[3],key[2],key[4],Decimal(1)/basis,Decimal(1),
+                              NATIVE_DEBT_SOURCE,minimum_quantity=Decimal(1))
+    if raw.get("financial_contract_v17"):
+        archived = contract_for(record)
+        _require(archived.key == key and archived.cash_multiplier == spec.cash_multiplier
+                 and archived.quantity_step == spec.quantity_step and archived.minimum_quantity == spec.minimum_quantity,
+                 "NOMINAL_PREVIOUS_CONTRACT_CONFLICT")
+    if raw.get("nominalInPrice") is not None:
+        _require(_basis(raw["nominalInPrice"]) == basis, "NOMINAL_PREVIOUS_CONTRACT_CONFLICT")
+    _require(not iol_contract_reason(key,spec), "IOL_NOMINAL_CONTRACT_INVALID")
+    marker = prior.get("native_economics") if isinstance(prior,dict) else None
+    if compact and isinstance(marker,dict) and marker.get("asset_sha256") == receipt["receipt_sha256"]:
+        # This is an observation key only. A full exact lookup must prove
+        # economics (including its current release and validity) again.
+        economy = marker
+        checked = False
+    else:
+        try:
+            row, _costs, pin = iol_reviewed_policy(store,key,spec,now)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise Hold("IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED") from exc
+        economy = {"asset_sha256": receipt["receipt_sha256"], "policy_sha256": pin,
+                   "authority": row["economic_policy_authority"], "release_sha256": row["release_sha256"]}
+        checked = True
+    record.update(capability="READY_PAPER_SPOT", iol_native_debt_contract=spec,
+                  iol_native_debt_economics=economy, iol_native_debt_economics_rechecked=checked,
+                  iol_contract_review={"asset_sha256":receipt["receipt_sha256"],"received_at":receipt["received_at"],
+                                       "basis":str(basis), "change_hashes":{}, "legacy_alias":False})
+    return record
+
+
 def _load(root):
     path = Path(root) / FILE
     try:
@@ -267,7 +367,7 @@ def _load(root):
     return {}
 
 
-def _current_projection(connection, key, receipt, now, root, buckets):
+def _current_projection(connection, key, receipt, now, root, buckets, *, store=None, prior=None, compact=False):
     """A later native asset from another collector turn supersedes the review."""
     observed, _ = native_receipt(receipt, key[0])
     _require(receipt["method"] == "get_asset_info" and observed <= now
@@ -284,12 +384,24 @@ def _current_projection(connection, key, receipt, now, root, buckets):
             # Re-run every identity, term, nominal and ledger check against
             # this actual proof. No combining clocks or fields across reads.
             receipt = latest
+    if store is not None and key[1] in DEBT:
+        try:
+            return _native_debt_project(connection, store, key, receipt, now, prior=prior, compact=compact)
+        except READ_ERRORS + (IOLRestError,):
+            # Historical paired proofs remain diagnostic read hints only.
+            # Never downgrade a native candidate or a new provider-neutral
+            # hint to archived lineage authority.
+            seed = connection.execute("""SELECT settlement_source FROM financial_instrument_catalog
+                WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key).fetchone()
+            if (isinstance(prior,dict) and prior.get("native_economics")
+                    or not seed or seed[0] != "REQUEST_CANDIDATE" or key[3] not in VENUES):
+                raise
     return _project(connection, key, receipt, now)
 
 
-def reviewed_candidates(connection, store, now, identity):
+def reviewed_candidates(connection, store, now, identity, *, compact=False):
     """A failed or missing witness never falls back to yesterday's contract."""
-    if not getattr(store, "path", None) or (identity and identity[3] not in VENUES):
+    if not getattr(store, "path", None) or (identity and identity[1] not in DEBT):
         return {}
     root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
     references = _load(root)
@@ -300,7 +412,12 @@ def reviewed_candidates(connection, store, now, identity):
             continue
         key = tuple(label.split("|"))
         try:
-            selected[key] = _current_projection(connection, key, row["receipt"], now, root, buckets)
+            # Existing old observation hints need no repeated policy reads
+            # during scanner/EOD planning. Native publication carries a
+            # bounded compact witness, but exact BUY always re-verifies.
+            native_store = store if not compact or row.get("native_economics") else None
+            selected[key] = _current_projection(connection, key, row["receipt"], now, root, buckets,
+                                                store=native_store, prior=row, compact=compact)
         except READ_ERRORS + (IOLRestError,):
             continue
     return selected
@@ -311,21 +428,27 @@ def _excluded(connection):
     rows = connection.execute("""SELECT f.ticker,f.instrument_type,f.market,f.currency,f.settlement,
             f.status,f.capability FROM financial_instrument_catalog f
         WHERE f.instrument_type IN ('ACCIONES','CEDEARS','OBLIGACIONES','BONOS','LETRAS')
-          AND f.market='BYMA' AND f.currency IN ('USD_MEP','USD_CCL') AND f.settlement='A-24HS'
-          AND f.status IN ('AVAILABLE','STALE') AND f.settlement_source='REQUEST_CANDIDATE'
-          AND (f.status='STALE' OR f.capability<>'READY_PAPER_SPOT'
+          AND f.market='BYMA' AND f.settlement='A-24HS' AND (
+            (f.currency IN ('USD_MEP','USD_CCL') AND f.status IN ('AVAILABLE','STALE')
+             AND f.settlement_source='REQUEST_CANDIDATE'
+             AND (f.status='STALE' OR f.capability<>'READY_PAPER_SPOT'
               OR f.ticker GLOB '*[^A-Z0-9._-]*' OR EXISTS (
                 SELECT 1 FROM financial_instrument_catalog g WHERE g.ticker=f.ticker AND g.instrument_type=f.instrument_type
                   AND g.status IN ('AVAILABLE','STALE') AND g.currency<>f.currency
                   AND g.currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
                   AND NOT (g.currency='USD' AND g.settlement_source IN
-                          ('IOL_COMPLEMENTARY','BYMA_PUBLIC_COMPLEMENTARY'))))""")
+                          ('IOL_COMPLEMENTARY','BYMA_PUBLIC_COMPLEMENTARY')))))
+            OR (f.instrument_type IN ('OBLIGACIONES','BONOS','LETRAS') AND f.status='AVAILABLE'
+                AND f.currency IN ('ARS','USD','USD_MEP','USD_CCL') AND f.settlement_source='IOL_COMPLEMENTARY'
+                AND f.capability IN ('READY_PAPER_SPOT','NEEDS_NOMINAL_UNITS')))""")
     return {"|".join(r[:5]): tuple(r[5:]) for r in rows}
 
 
 def collect_review(client, *, db_path, root, now=None):
     """Use at most one existing regular discovery slot, never a new client."""
     from iol_shadow_collector_rc6 import _atomic_json, is_operational_market_window, exact_t1_observation_phase
+    from types import SimpleNamespace
+    store = SimpleNamespace(path=db_path)
 
     at = now or datetime.now(timezone.utc)
     if not is_operational_market_window(at) or exact_t1_observation_phase(at):
@@ -353,13 +476,15 @@ def collect_review(client, *, db_path, root, now=None):
                             # still fails, retain the normal background retry.
                             try:
                                 projected = _current_projection(db, tuple(label.split("|")),
-                                                                row["receipt"], at, root, buckets)
+                                                                row["receipt"], at, root, buckets, store=store, prior=row)
                             except READ_ERRORS + (IOLRestError,):
                                 continue
                             proof = projected["iol_contract_review"]
                             reviews[label] = {**row, **release, "reason": "RECHECK_NATIVE_BOOK",
                                               "deferred": False, "basis": proof["basis"],
                                               "change_hashes": proof["change_hashes"]}
+                            if projected.get("iol_native_debt_economics"):
+                                reviews[label]["native_economics"] = projected["iol_native_debt_economics"]
                 except READ_ERRORS:
                     pass
         # Invalid transport keys need no provider slot. Keep them visible.
@@ -370,7 +495,7 @@ def collect_review(client, *, db_path, root, now=None):
         # A newer native contradiction invalidates this asset receipt.
         # Force re-observation on the next turn without touching the veto.
         for rejected in db.execute("""SELECT ticker,instrument_type,market,currency,settlement,rejected_at
-                FROM iol_catalog_receipts WHERE currency IN ('USD_MEP','USD_CCL') AND rejected_at IS NOT NULL"""):
+                FROM iol_catalog_receipts WHERE rejected_at IS NOT NULL"""):
             label = "|".join(rejected[:5])
             previous = reviews.get(label, {})
             if previous.get("reason") == "RECHECK_NATIVE_BOOK":
@@ -394,9 +519,11 @@ def collect_review(client, *, db_path, root, now=None):
             client.call("get_asset_info", {"symbol": key[0], "market": "BCBA"})
             row["receipt"] = client.last_reference_receipt
             checked = now or datetime.now(timezone.utc)
-            projected = _current_projection(db, key, row["receipt"], checked, root, {})
+            projected = _current_projection(db, key, row["receipt"], checked, root, {}, store=store)
             row.update(reason="RECHECK_NATIVE_BOOK", basis=projected["iol_contract_review"]["basis"],
                        change_hashes=projected["iol_contract_review"]["change_hashes"])
+            if projected.get("iol_native_debt_economics"):
+                row["native_economics"] = projected["iol_native_debt_economics"]
         except (Hold, IOLRestError) as exc:
             reason = str(exc)
             row["reason"] = reason if re.fullmatch(r"[A-Z0-9_]{1,100}", reason) else "IOL_REVIEW_UNAVAILABLE"
@@ -415,7 +542,7 @@ def catalog_review_status(connection, path, now, keys):
     root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(path).parent.parent / "market"))
     keys = tuple(tuple(key) for key in keys)
     result = visible(connection, root, now, keys)
-    if not any(key[3] in VENUES for key in keys if len(key) == 5):
+    if not any(key[1] in DEBT or key[3] in VENUES for key in keys if len(key) == 5):
         return result
     reviews = _load(root)
     for key in keys:
@@ -435,3 +562,4 @@ def catalog_review_status(connection, path, now, keys):
         except READ_ERRORS:
             continue
     return result
+

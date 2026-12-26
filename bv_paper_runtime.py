@@ -1069,6 +1069,23 @@ class _PaperQuietValuation:
         self.last_mark = None
 
 
+# The existing child-health contract allows a 30s receipt. Keep a full
+# publication every 15s in a known quiet calendar window, or immediately on
+# process/signer state change; supervision itself is never suppressed here.
+_PAPER_QUIET_CHILD_HEALTH_SECONDS = 15
+
+
+def _child_health_due(children, *, quiet, now, last_at, previous):
+    if (not quiet or last_at is None or previous is None or
+            now - last_at >= _PAPER_QUIET_CHILD_HEALTH_SECONDS):
+        return True
+    snapshot = children.snapshot()
+    sale = getattr(children, "exit_sale", None)
+    sale_state = sale.status() if sale else None
+    return (snapshot != previous.get("children") or
+            sale_state != previous.get("fixed_income_sale"))
+
+
 def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     if getattr(children, "gateway_role", None) not in {None, "iol_gateway"}:
         raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
@@ -1104,20 +1121,29 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     valuation = _PaperQuietValuation()
     last_supervision = last_quiet = None
     last_timing = None
+    child_health_at = child_health_receipt = None
     try:
         while not stop.is_set():
             cycle_started = time.monotonic()
             timing = ControllerTiming()
             with timing.stage("children_poll"):
                 children.poll()
+            calendar_at = clock_fn()
             try:
                 with timing.stage("children_health"):
-                    publish_child_health(store, children, recorded_at=clock_fn())
+                    # Use only a verified quiet window; uncertain calendar
+                    # preserves the original full-frequency health receipt.
+                    quiet_health = future_feed is not None and _quiet_paper_window(calendar_at)
+                    if _child_health_due(children, quiet=quiet_health, now=cycle_started,
+                                         last_at=child_health_at, previous=child_health_receipt):
+                        child_health_receipt = publish_child_health(store, children, recorded_at=calendar_at)
+                        child_health_at = cycle_started
             except Exception:
+                # Failed writes never advance the cadence; retry next cycle.
+                child_health_at = child_health_receipt = None
                 # Missing/stale health evidence fails the deploy gate, while
                 # local IO failure must not interrupt existing-position exits.
                 LOG.warning("RUNTIME_CHILD_HEALTH_PUBLICATION_FAILED")
-            calendar_at = clock_fn()
             if future_feed is not None:
                 a3_feed_allowed = _controller_a3_feed_allowed(store, calendar_at)
                 if a3_feed_allowed:

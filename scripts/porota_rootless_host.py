@@ -77,8 +77,35 @@ IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "paper_op
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 IOL_CREDENTIALS_FILE = "iol-rest.env"
 MARKET_PROVIDER_ENV = "POROTA_RC6_MARKET_PROVIDER"
-PPI_LOCAL_HISTORY = {"PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
-                     "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1"}
+# Immutable historical evidence location; never a live market-data selector.
+ARCHIVE_LOCAL_HISTORY = {
+    "POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
+    "POROTA_ARCHIVE_HISTORY_STORAGE_MODE": "EXTERNAL_EXACT_V1",
+}
+RETIRED_PROVIDER_ENV_PREFIXES = ("PPI_", "POROTA_PPI_", "PAPER_PPI_")
+# Sole deployed predecessor #322, receipt artifact 17910712129.  These old
+# non-secret names are recognized ONLY to identify and retire its exact CIDs.
+# They must not be generated or accepted on any new release.
+_PREDECESSOR_ARCHIVE_IDENTITY = (
+    "1cd1b943057b2f35f17ebff7d7fb11c3e6615582",
+    "b71443d3fcf45095ad6e2bd3df20f7f98e80b732",
+    "sha256:fd93135a37a5b7928654ca5d1b83f8524e42d98c31edc9538ee10b2e9070bfb3",
+    "51943299218-1",
+)
+_PREDECESSOR_ARCHIVE_ENV = {
+    "PPI_HISTORY_EVIDENCE_ROOT": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT"],
+    "PPI_HISTORY_RAW_STORAGE_MODE": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_STORAGE_MODE"],
+}
+
+
+def _validate_archive_environment(env, *, source_sha, source_tree, image_id, attempt):
+    retired = {key: value for key, value in env.items()
+               if key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    archive = {key: value for key, value in env.items()
+               if key.startswith("POROTA_ARCHIVE_HISTORY_")}
+    if (source_sha, source_tree, image_id, attempt) == _PREDECESSOR_ARCHIVE_IDENTITY:
+        return retired == _PREDECESSOR_ARCHIVE_ENV and not archive
+    return not retired and archive == ARCHIVE_LOCAL_HISTORY
 DOCKER_OPERATIONS = {
     ("image", "load"): "IMAGE_LOAD", ("image", "inspect"): "IMAGE_INSPECT",
     ("image", "ls"): "IMAGE_LS", ("image", "rm"): "IMAGE_RM",
@@ -734,8 +761,9 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
     from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
 
-    common = {key: value for key, value in common.items() if not key.startswith(("PPI_", "POROTA_PPI_"))}
-    common.update(PPI_LOCAL_HISTORY)
+    common = {key: value for key, value in common.items()
+              if not key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    common.update(ARCHIVE_LOCAL_HISTORY)
     common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
     # The intraday lane still requires FORCE_CLOSE. Only supervised
     # Equity Spot can earn one bounded continuation on its own evidence.
@@ -1563,8 +1591,8 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
     require(market_provider in {"PPI", "IOL_REST"} and env.get(MARKET_PROVIDER_ENV, "PPI") == market_provider,
             "RUNTIME_MARKET_PROVIDER_MISMATCH")
     if market_provider == "IOL_REST":
-        require({key: value for key, value in env.items() if key.startswith(("PPI_", "POROTA_PPI_"))}
-                == PPI_LOCAL_HISTORY and
+        require(_validate_archive_environment(env, source_sha=source_sha, source_tree=source_tree,
+                                              image_id=image_id, attempt=attempt) and
                 {"IOL_USERNAME", "IOL_PASSWORD"}.isdisjoint(env) and
                 env.get("POROTA_IOL_REST_CONFIG") == (IOL_CREDENTIAL_MOUNT if role == "observer" else None),
                 "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY")
@@ -2682,7 +2710,7 @@ class Host:
                            "SERVER_TIMEZONE", "DASHBOARD_OPERATION_MODE", "EXECUTION_MODE",
                            "REAL_ORDER_CAPABILITY", "MAX_DAILY_LOSS_PCT", "POROTA_CONTRACT_EVIDENCE_MODE"}
             environments["shadow"] = {key: value for key, value in observer.items()
-                                      if key.startswith("PAPER_") or key in shadow_keys or key in PPI_LOCAL_HISTORY}
+                                      if key.startswith("PAPER_") or key in shadow_keys or key in ARCHIVE_LOCAL_HISTORY}
             observer[SHADOW_ISOLATED_ENV] = "1"
         for role, values in environments.items():
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")

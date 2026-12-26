@@ -871,6 +871,20 @@ def _parse_env_values(raw: str) -> dict:
     return values
 
 
+def _paper_profile_read_only() -> bool:
+    return (os.getenv("DASHBOARD_OPERATION_MODE", "").strip().upper() == "PRODUCTION_PAPER"
+            or os.getenv("POROTA_RC6_MARKET_PROVIDER", "").strip().upper() == "IOL_REST")
+
+
+def _is_frozen_provider_setting(key: str) -> bool:
+    return (key.startswith(("PPI_", "POROTA_PPI_", "PAPER_PPI_", "POROTA_ARCHIVE_HISTORY_"))
+            or key in {"ENVIRONMENT", "POROTA_MODE", "DASHBOARD_OPERATION_MODE",
+                       "POROTA_RC6_MARKET_PROVIDER", "ALLOW_REAL_ORDERS",
+                       "REAL_ORDER_CAPABILITY", "EXECUTION_MODE", "ORDER_EXECUTION_MODE",
+                       "PRODUCTION_AUTO_EXECUTE_CONFIRMED", "STARTUP_AUTO_MODE",
+                       "IOL_ENABLED", "IOL_USERNAME", "IOL_PASSWORD", "POROTA_IOL_REST_CONFIG"})
+
+
 def _mask(value: str) -> str:
     if not value:
         return ""
@@ -880,6 +894,17 @@ def _mask(value: str) -> str:
 @app.get("/config", response_class=HTMLResponse)
 def config_editor(token: str = Query(default=""), authorization: Optional[str] = Header(default=None)):
     _check_auth(token, authorization)
+    if _paper_profile_read_only():
+        return """<!doctype html>
+<html lang="es"><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuración PAPER</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:680px;margin:2rem auto;padding:0 1rem">
+<h1>Configuración PAPER</h1>
+<p>Perfil fijo de Deploy V2. Fuente operativa: IOL REST, sólo datos de mercado.</p>
+<p>PRODUCTION_PAPER · SIMULATION. Órdenes reales bloqueadas.</p>
+<p>Esta pantalla es de sólo lectura. Las credenciales y los cambios de configuración
+se gestionan exclusivamente mediante el despliegue validado.</p>
+<p><a href="/">Volver al inicio</a></p></body></html>"""
     csrf = _csrf_token()
     raw = _read_env_raw()
     current = _parse_env_values(raw)
@@ -1020,6 +1045,12 @@ async def config_save(request: Request, token: str = Query(default=""),
     submitted_csrf = form.get("csrf_token", "")
     if not _verify_csrf_token(submitted_csrf):
         raise HTTPException(status_code=403, detail="Token CSRF inválido o vencido — volvé a abrir /config y reintentá.")
+    # Provider, custody and execution are exclusively immutable Deploy V2
+    # policy. Do not read or write any historical secrets through this route.
+    if _paper_profile_read_only():
+        raise HTTPException(status_code=403, detail="Configuración PAPER de solo lectura; cambios por Deploy V2.")
+    if any(_is_frozen_provider_setting(str(key)) for key in form.keys()):
+        raise HTTPException(status_code=403, detail="Proveedor y modo de ejecución no editables.")
     raw = _read_env_raw()
     current = _parse_env_values(raw)
 
@@ -1109,6 +1140,8 @@ async def restart_request(request: Request, token: str = Query(default=""),
     form = await request.form()
     if not _verify_csrf_token(form.get("csrf_token", "")):
         raise HTTPException(status_code=403, detail="Token CSRF inválido o vencido.")
+    if _paper_profile_read_only():
+        raise HTTPException(status_code=403, detail="Reinicio PAPER exclusivamente por Deploy V2.")
 
     request_id = form.get("request_id", "")
     # Revalidación del lado del servidor: aunque el formulario venga con un
