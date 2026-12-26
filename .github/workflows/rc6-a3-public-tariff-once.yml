@@ -1,0 +1,100 @@
+name: "RC6 A3 official product tariff evidence OFFHOST once"
+on:
+  push:
+    branches: [audit/rc6-1431-trader-visual-20261226]
+    paths: ['.github/workflows/rc6-a3-public-tariff-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rc6-a3-public-tariff-once
+  cancel-in-progress: false
+jobs:
+  observation:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Observe at most three bounded public HTTPS documents
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          command -v pdftotext
+          command -v pdfinfo
+          mkdir -p "$RUNNER_TEMP/a3"
+          python3 -B - "$RUNNER_TEMP/a3" <<'PY'
+          import datetime, hashlib, html.parser, json, pathlib, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+          out=pathlib.Path(sys.argv[1]); limit=5*1024*1024
+          allowed={'a3mercados.com.ar','www.a3mercados.com.ar','matbarofex.com.ar','www.matbarofex.com.ar','mtr.com.ar','www.mtr.com.ar','argentinaclearing.com.ar','www.argentinaclearing.com.ar'}
+          observed=[]; requests=0
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def is_allowed(url):
+              p=urllib.parse.urlsplit(url)
+              return p.scheme=='https' and p.hostname in allowed and not p.username and not p.password and p.port in (None,443)
+          def get(url,name):
+              global requests
+              if not is_allowed(url) or requests>=3:return None
+              requests+=1
+              row={'source_url':url,'name':name}
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'POROTA-RC6 public reference audit (read-only)','Accept':'text/html,application/pdf,application/octet-stream'})
+                  with opener.open(req,timeout=20) as response:
+                      raw=response.read(limit+1)
+                      if response.status !=200 or not raw or len(raw)>limit:raise ValueError('BOUND_OR_STATUS')
+                      row.update(http_status=response.status,content_type=response.headers.get('Content-Type',''),sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                  file=out/name;file.write_bytes(raw)
+                  if raw.startswith(b'%PDF-'):
+                      subprocess.run(['pdftotext','-layout',str(file),str(file)+'.txt'],check=True,timeout=10)
+                      links=subprocess.run(['pdfinfo','-url',str(file)],check=True,capture_output=True,text=True,timeout=10).stdout
+                      (out/(name+'.links.txt')).write_text(links)
+                      row['pdf_text_sha256']=hashlib.sha256((out/(name+'.txt')).read_bytes()).hexdigest()
+                  observed.append(row);return raw
+              except Exception as e:
+                  row.update(error=type(e).__name__,http_status=getattr(e,'code',None)); observed.append(row);return None
+          class Links(html.parser.HTMLParser):
+              def __init__(self): super().__init__(); self.links=[];self.current=None
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      d=dict(attrs);self.current=[d.get('href',''),d.get('title','')]
+              def handle_data(self,data):
+                  if self.current is not None:self.current[1]+=' '+data
+              def handle_endtag(self,tag):
+                  if tag=='a' and self.current is not None:
+                      self.links.append(self.current);self.current=None
+          source='https://a3mercados.com.ar/productos/futuros-y-opciones/monedas/dolar'
+          page=get(source,'product.html'); candidates=[]
+          if page:
+              parser=Links();parser.feed(page.decode('utf-8','replace'))
+              for href, label in parser.links:
+                  if 'arancel' in (label+' '+href).lower() or 'derecho' in label.lower():
+                      link=urllib.parse.urljoin(source,href)
+                      if link!=source and len(link)<1200:
+                          candidates.append({'source_url':link,'label':' '.join(label.split())[:240],'allowed':is_allowed(link)})
+          choice=list(dict.fromkeys(x['source_url'] for x in candidates if x['allowed'] and 'arancel' in (x['label']+' '+x['source_url']).lower() and x['source_url']!=source))
+          if len(choice)==1:
+              get(choice[0],'linked-tariff')
+          if not choice or len(choice)!=1:
+              guide='https://www.matbarofex.com.ar/documentos/investigacion/guia-de-negociacion-contrato-de-futuros-y-opciones-sobre-dolar'
+              raw=get(guide,'guide.pdf')
+              if raw and raw.startswith(b'%PDF-'):
+                  links=(out/'guide.pdf.links.txt').read_text()
+                  possible=list(dict.fromkeys(x.rstrip(').,') for x in re.findall(r'https://[^\s<>]+',links) if 'arancel' in x.lower() or 'derecho' in x.lower()))
+                  candidates.extend({'source_url':x,'label':'PDF link','allowed':is_allowed(x)} for x in possible[:30])
+                  valid=[x for x in possible if is_allowed(x)]
+                  if len(valid)==1:get(valid[0],'guide-linked-tariff')
+          result={'schema':'rc6.a3.public-tariff-observation.v1','documents':observed,'candidate_links':candidates[:50],'http_requests':requests,'official_account_terms_verified':False,'entry_authority':False,'real_orders_sent':0}
+          (out/'receipt.json').write_text(json.dumps(result,indent=2,sort_keys=True))
+          print(json.dumps(result,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-a3-official-public-tariff-receipt
+          path: ${{ runner.temp }}/a3/
+          if-no-files-found: error
+          retention-days: 7
