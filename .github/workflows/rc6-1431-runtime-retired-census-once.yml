@@ -30,3 +30,7 @@ jobs:
           git grep -n -E 'native_gateway_transport|focused_archive_collected_executed|synthetic_replay.*(PASS|count)' -- 'scripts/*.py' '.github/workflows/*.yml' 'ops/*.py' || true
           echo "EXACT LEGACY TEST INVOCATIONS"
           git grep -n -E 'replay_native_family\(|from c_ppi_client|import c_ppi_client|from ppi_client|from signalrcore' -- 'tests/*.py' 'test_*.py' || true
+          echo "LAZY ARCHIVAL WIRE TEST CALLERS"
+          git grep -n -E 'ProductionMarketReader\(|\.login_once\(|approved\(wire\)|measure\(wire\)|run_benchmark\(' -- tests || true
+          echo "ARCHIVE COORDINATOR SELECTOR"
+          git grep -n -E 'PPI_HISTORY_COORDINATOR_MODE' -- '*.py' '*.yml' '*.yaml' || true
