@@ -382,6 +382,14 @@ def run(root, candidate, output, channel, seconds):
                             active_text = row["screens"][viewport]["content"]["text"]
                             fail_if(re.search(r"\bPPI\b|PPI_", active_text, re.IGNORECASE),
                                     "VISUAL_RETIRED_SOURCE_IN_ACTIVE_SCREEN:" + path)
+                            if path == "/sistema":
+                                fail_if("Último estado publicado del runtime" not in active_text
+                                        or "No acredita PID físico del host" not in active_text,
+                                        "VISUAL_RUNTIME_RECEIPT_SCOPE")
+                            if path == "/sistema/salud":
+                                fail_if("Último contador de órdenes reales · SQLite" not in active_text
+                                        or "No sustituye el recibo independiente" not in active_text,
+                                        "VISUAL_ORDER_COUNTER_SCOPE")
                         page.set_viewport_size(VIEWPORTS["desktop"])
                         row["outside_details"] = capture_outside_details(page, visual, folder, receipt["screenshots"],
                             f"{index:02}-{safe_slug(path)}-desktop", deadline)
