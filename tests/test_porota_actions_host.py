@@ -414,6 +414,38 @@ class HostTransportTests(unittest.TestCase):
             self.assertEqual(result['status'], 'NO_VERIFICADO')
             self.assertEqual(result['reason'], 'RUNNER_REPLAY_INSTALLED_RELEASE_MISMATCH')
 
+    def test_offhost_replay_workspace_hold_preserves_typed_failure_and_never_starts(self):
+        from scripts.porota_rootless_host import Hold
+        image, cid = self.release['image_id'], 'd' * 64
+        owned = {'Id': cid, 'Image': image, 'Config': {'Labels': {
+            'io.porota.scope': 'rc6-iol-offhost-postflight-99-1'}}, 'State': {'Running': False}}
+        calls = []
+
+        def docker(argv, **_):
+            args = argv[1:]
+            calls.append(args[:2])
+            out = {('image', 'load'): b'', ('image', 'inspect'): image.encode(),
+                   ('container', 'create'): cid.encode(),
+                   ('container', 'inspect'): json.dumps([owned]).encode(),
+                   ('container', 'rm'): b''}.get(tuple(args[:2]))
+            if out is None:
+                raise AssertionError('unverified workspace must never start')
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr=b'')
+
+        physical = {**self.receipt, 'attempt': '99-1'}
+        with patch('scripts.porota_release.verify_release'), \
+                patch('scripts.rc6_iol_installed_replay.workspace_volume',
+                      side_effect=Hold('REPLAY_WORKSPACE_IDENTITY_UNVERIFIED')), \
+                patch.object(host.subprocess, 'run', side_effect=docker):
+            result = host.runner_isolated_replay(Path('/not-used'), self.release, physical)
+        self.assertEqual(result['status'], 'NO_VERIFICADO')
+        self.assertEqual(result['reason'], 'REPLAY_WORKSPACE_IDENTITY_UNVERIFIED')
+        self.assertEqual(result['image_id'], physical['image_id'])
+        self.assertEqual(result['attempt'], physical['attempt'])
+        self.assertIn(['container', 'rm'], calls)
+        self.assertNotIn(['container', 'start'], calls)
+        self.assertEqual(physical['state'], 'VALIDADO_RUNTIME')
+
     def test_replay_location_and_cleanup_are_required_for_integral_audit(self):
         for altered in ({'execution_location': 'DROPLET'}, {'fixture_storage': {'remaining': 1}}):
             runtime, dashboard = self.promotion_evidence()

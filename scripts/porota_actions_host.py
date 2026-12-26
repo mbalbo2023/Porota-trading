@@ -742,6 +742,7 @@ def runner_isolated_replay(release_dir, release, physical):
     preserves the native fixture gate without competing with the 2-vCPU host.
     """
     from scripts.rc6_iol_installed_replay import workspace_volume
+    from scripts.porota_rootless_host import Hold
     from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES, fixture_execution_valid
 
     cid = None
@@ -803,8 +804,8 @@ def runner_isolated_replay(release_dir, release, physical):
                     and native.get('status') == 'PASS', 'RUNNER_REPLAY_NATIVE_FUND_NOT_EXERCISED')
         result.update(base, network='NONE', operational_mounts=0, real_orders_sent=0,
                       workspace='DISPOSABLE_CONTAINER', observed_at=datetime.now(timezone.utc).isoformat())
-    except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
-        failure = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r'[A-Z_0-9]{1,96}', str(exc)) else type(exc).__name__
+    except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        failure = str(exc) if isinstance(exc, (ValueError, Hold)) and re.fullmatch(r'[A-Z_0-9]{1,96}', str(exc)) else type(exc).__name__
         result = {**base, 'status': 'NO_VERIFICADO', 'reason': failure}
     finally:
         if cid and re.fullmatch(r'[a-f0-9]{64}', cid):
@@ -820,7 +821,7 @@ def runner_isolated_replay(release_dir, release, physical):
                     result['fixture_storage'] = {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}
                 else:
                     docker('container', 'rm', cid)
-            except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError):
+            except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError):
                 result = {**base, 'status': 'NO_VERIFICADO', 'reason': 'RUNNER_REPLAY_CLEANUP_UNVERIFIED'}
     return result
 
