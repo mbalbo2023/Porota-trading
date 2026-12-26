@@ -1,0 +1,372 @@
+name: RC6 322 offhost paired historical-projection and component replay once
+on:
+  push:
+    branches: [audit/rc6-322-replay-offhost-20261226]
+    paths: ['.github/workflows/rc6-322-replay-offhost-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-322-offhost-replay
+  cancel-in-progress: false
+jobs:
+  paired-offhost:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-322-replay-offhost-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact tested pre-improvement source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1f5ca15832af6de4e52b414533f7bce579645293
+          path: baseline
+          persist-credentials: false
+      - name: Checkout exact tested successor source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1cd1b943057b2f35f17ebff7d7fb11c3e6615582
+          path: candidate
+          persist-credentials: false
+      - name: Checkout previously executed factual EXIT replay harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 2d1a77e2261a8a0ac84864390d42b056c9c1f815
+          path: historical-harness
+          persist-credentials: false
+      - name: Authenticate both previously built archives and retained historical projections
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C baseline rev-parse 'HEAD^{tree}')" = 68c6850bbe3d2c7e10a116ce9df730f45eabd71b
+          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = b71443d3fcf45095ad6e2bd3df20f7f98e80b732
+          test "$(git -C historical-harness rev-parse HEAD)" = 2d1a77e2261a8a0ac84864390d42b056c9c1f815
+          work="$RUNNER_TEMP/rc6-322-replay"
+          mkdir -m 755 "$work"
+          mkdir -m 755 "$work/input" "$work/result"
+          cd candidate
+          # Each repository is the exact immutable candidate checkout; the canonical
+          # verifier checks bundle source bytes, image digest and receipts, not runtime.
+          python3 -B -m scripts.porota_actions_release --directory "$work/before/release" \
+            --repository "$GITHUB_WORKSPACE/baseline" --candidate-sha 1f5ca15832af6de4e52b414533f7bce579645293 --run-id 51381558833
+          python3 -B -m scripts.porota_actions_release --directory "$work/after/release" \
+            --repository "$GITHUB_WORKSPACE/candidate" --candidate-sha 1cd1b943057b2f35f17ebff7d7fb11c3e6615582 --run-id 51906991239
+          jq -e '.artifact_id==17684703493 and .artifact_digest=="sha256:7cafcf29441a2cb40d36475dcb3c6d8f0747c2971fdf5c66b37a213e547f5fe4"' "$work/before/download.json" >/dev/null
+          jq -e '.artifact_id==17897068364 and .artifact_digest=="sha256:3f09cf0d3a299ec829197b0a358291bdc14f9265a1629fbfec78c00243d85fe7"' "$work/after/download.json" >/dev/null
+          function prior() {
+            local run="$1" artifact="$2" digest="$3" out="$4"
+            gh api "repos/mbalbo2023/Porota-trading/actions/runs/$run/artifacts?per_page=100" \
+              | jq -e --argjson id "$artifact" --arg dg "sha256:$digest" '.artifacts | any(.id==$id and .expired==false and .digest==$dg and .size_in_bytes>0 and .size_in_bytes<4194304)' >/dev/null
+            gh api "repos/mbalbo2023/Porota-trading/actions/artifacts/$artifact/zip" > "$out"
+            printf '%s  %s\n' "$digest" "$out" | sha256sum --check --status
+          }
+          prior 50712237114 17399889631 6b035924835b034f3451a7a7425dd59a19cc359414abd9b02f216326d9c1300f "$work/factual-clock.zip"
+          prior 50707414980 17398558498 d75ebcd29665e67a346fbe608f8aa421bf32add72b8e932c8078547271dad3fa "$work/scanner-census.zip"
+          prior 50706805711 17398543403 791db26dd438beecf593ad52692eb09699148b1ef976f4dd0f9c053f47fd5fda "$work/ledger-census.zip"
+          cp "$GITHUB_WORKSPACE/historical-harness/ops/rc6_dashboard_content_audit/replay_historical_ingress.py" "$work/input/historical.py"
+          # Only the 177 exact prior causal state/clock vectors enter the replay.
+          # No raw books, secrets, source DB, full trade stream or alternative orders.
+          python3 -B - "$work" <<'PY'
+          import hashlib, json, pathlib, sys, zipfile
+          w=pathlib.Path(sys.argv[1])
+          def open_receipt(name):
+              with zipfile.ZipFile(w/name) as z:
+                  info,=z.infolist()
+                  assert 0<info.file_size<=4*1024*1024 and not info.is_dir()
+                  d=json.loads(z.read(info))
+              assert d['status']=='OBSERVED' and d['real_orders_sent']==0
+              assert d['query_only'] is True and d['read_only'] is True
+              assert d['provider_requests']==d['host_mutations']==0
+              assert [x['session_date_art'] for x in d['days']]==['2026-12-16','2026-12-17','2026-12-18']
+              return d
+          old=open_receipt('factual-clock.zip')
+          assert old['source_sha']=='23486e72e88ebe9182b804ea34ae7ab7a9b3ce4b'
+          assert old['source_tree']=='204c027bd786e73fc5e731e6986faabb714eb625'
+          rows=[dict(r,day=d['session_date_art']) for d in old['days'] for r in d['causal_buy_gate']['clock_receipts']]
+          assert len(rows)==len({r['ref'] for r in rows})==177
+          scanner=open_receipt('scanner-census.zip')
+          ledger=open_receipt('ledger-census.zip')
+          shape=[]
+          for day in scanner['days']:
+              part=day['scanner']
+              assert part['status']=='OBSERVED' and part['truncated'] is False
+              releases=part['by_recorded_release']
+              assert all(type(r['cycles']) is int and r['cycles']>=0 for r in releases)
+              cycles=sum(r['cycles'] for r in releases)
+              reads=sum(f['reads_started'] for r in releases for f in r['families'].values())
+              assert 0<cycles<=4000 and 0<=reads<=2000000
+              shape.append({'date':day['session_date_art'],'cycles':cycles,'reads':reads,
+                            'rows_sampled':part['rows_sampled']})
+          assert sum(x['cycles'] for x in shape)==2562
+          (w/'input/scanner_shape.json').write_text(json.dumps(shape,sort_keys=True))
+          # Historical script used the causal report for complete ledger counts;
+          # the independent scanner/ledger ZIPs corroborate provenance, not ticks.
+          digest=hashlib.sha256((w/'input/historical.py').read_bytes()).hexdigest()
+          (w/'input/rows.json').write_text(json.dumps(rows,separators=(',',':'),allow_nan=False))
+          (w/'result/data.json').write_text(json.dumps({
+              'scope':'177 retained exact EXIT clock/state projections; independent scanner and ledger census only',
+              'dates':[d['session_date_art'] for d in scanner['days']],
+              'scanner_cycles':2562,'scanner_census_shape':shape,
+              'scanner_scope':'retained aggregate per-day cycle/read volume only; synthetic uniform allocation, not original interarrival times',
+              'ledger_census_days':len(ledger['days']), 'clock_vectors':len(rows),
+              'historical_harness_sha256':digest,
+              'artifact_ids':[17399889631,17398558498,17398543403],
+              'original_replay_scope':'EXIT prefix only; unknown owner/portfolio not treated READY; no raw market stream',
+          },sort_keys=True)+'\n')
+          PY
+          chmod 644 "$work/input/"*
+          # Raw export bytes are not uploaded to Actions, printed, or mounted into
+          # any later stage except the minimal causal rows above.
+          rm "$work/"{factual-clock,scanner-census,ledger-census}.zip
+      - name: Wait for exact #322 promotion before the offhost comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for i in $(seq 1 60); do
+            receipt=$(gh api repos/mbalbo2023/Porota-trading/actions/runs/51943299218)
+            jq -e '.id==51943299218 and .run_number==322 and .run_attempt==1 and .head_sha=="f7cdd37b0c8d73d7ad56a4572742714acb1141d3" and .path==".github/workflows/porota-deploy-v2-promote.yml"' <<<"$receipt" >/dev/null
+            if jq -e '.status=="completed"' <<<"$receipt" >/dev/null; then
+              jq -e '.conclusion=="success"' <<<"$receipt" >/dev/null
+              echo 'Exact #322 promotion concluded SUCCESS; starting isolated component comparison.'
+              exit 0
+            fi
+            sleep 15
+          done
+          echo 'Exact promotion has not concluded; no benchmark performed.'
+          exit 1
+      - name: Same-run repeated paired benchmark in exact immutable images
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          work="$RUNNER_TEMP/rc6-322-replay"
+          # No token passed into this step or into isolated containers.
+          unset GH_TOKEN GITHUB_TOKEN
+          cat > "$work/input/component.py" <<'PY'
+          import collections, hashlib, importlib, inspect, json, os, pathlib, resource, statistics, sys, tempfile, time
+          from contextlib import closing
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          sys.path.insert(0,'/app')
+          sys.path.insert(0,'/audit')
+          def sha(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+          def rss():
+              out={'process_peak_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
+              for line in Path('/proc/self/smaps_rollup').read_text().splitlines():
+                  if line.startswith('Pss:'):out['process_end_pss_kib']=int(line.split()[1])
+              return out
+          def timing(samples):
+              a=sorted(samples); n=len(a)
+              return {'samples':n,'median_ms':statistics.median(a),'p95_ms':a[(95*n+99)//100-1],'p99_ms':a[(99*n+99)//100-1],'max_ms':a[-1]}
+          def run_hist():
+              import historical
+              rows=json.loads(Path('/audit/rows.json').read_text())
+              assert len(rows)==177
+              # Replay 177 factual projections in recorded order, repeated for
+              # measurement stability. Iterations are not new historical events.
+              batch=rows*20
+              w,c=time.perf_counter_ns(),time.process_time_ns()
+              out=historical.worker(Path('/app'),batch)
+              wall,cpu=(time.perf_counter_ns()-w)/1e6,(time.process_time_ns()-c)/1e6
+              decisions=out['results']; assert len(decisions)==3540
+              assert all(decisions[i*177:(i+1)*177]==decisions[:177] for i in range(20))
+              return dict(scope='FACTUAL_EXIT_PREFIX_REPEATED_20_TIMES',clock_vectors=177,iterations=20,
+                          verdicts=dict(collections.Counter(x['verdict'] for x in decisions[:177])),
+                          parity_sha256=sha(decisions[:177]),module_sha256=out['module_sha256'],wall_ms=wall,cpu_ms=cpu,**rss())
+          def run_sql():
+              from be_paper_engine import PaperStore
+              at='2026-12-16T11:02:00-03:00'
+              with tempfile.TemporaryDirectory() as temp:
+                  book=PaperStore(str(Path(temp)/'paper.db'))
+                  with closing(book.connect()) as db, db:
+                      # Same explicit non-productive fixture as the #1428 controller
+                      # regression: one active/unknown and 2999 closed unrelated rows.
+                      db.executemany("""INSERT INTO paper_positions
+                        (paper_id,source,strategy_version,symbol,asset_class,settlement,status,
+                         quantity,entry_price,entry_cost,stop_price,target_price,opened_at,closed_at,
+                         features_json,currency,market)
+                        VALUES(?,'PRODUCTION_PAPER','fixture',?,'ACCIONES','CI',?,'1','1000','0',
+                               '980','1040',?,?,?,?,'BYMA')""",
+                        ((str(i),str(i),'CLOSED' if i else 'UNVERIFIED',at,at if i else None,
+                          '{"fixture":"'+'x'*512+'"}','USD' if i else 'ARS') for i in range(3000)))
+                      queries={'currency_clock':('SELECT opened_at,closed_at FROM paper_positions WHERE currency=?',('ARS',)),
+                               'exit_scope':("SELECT * FROM paper_positions WHERE status NOT IN ('CLOSED','CANCELLED_ADMIN') ORDER BY opened_at,paper_id",())}
+                      output={}
+                      for label,(query,args) in queries.items():
+                          steps=[0]
+                          def count():steps[0]+=1;return 0
+                          db.set_progress_handler(count,1)
+                          try: result=[tuple(r) for r in db.execute(query,args)]
+                          finally: db.set_progress_handler(None,0)
+                          assert len(result)==1
+                          w=[]; c=[]
+                          for unused in range(100):
+                              started=time.perf_counter_ns(); cpu=time.process_time_ns()
+                              answer=[tuple(r) for r in db.execute(query,args)]
+                              w.append((time.perf_counter_ns()-started)/1e6)
+                              c.append((time.process_time_ns()-cpu)/1e6)
+                              assert answer==result
+                          output[label]={'sqlite_vm_steps':steps[0],'wall':timing(w),'cpu':timing(c),'result_sha256':sha(result)}
+              return dict(scope='SYNTHETIC_IDENTICAL_3000_POSITION_INDEX_FIXTURE_NOT_HISTORICAL_LEDGER',
+                          result=output,**rss())
+          def run_selector():
+              from rc6_shadow_runtime import preopen_revision as revision
+              from rc6_shadow_runtime.persistence import EvidenceFiles
+              from rc6_dynamic_universe.common import digest
+              at=datetime(2026,12,16,14,0,tzinfo=timezone.utc)
+              pre=at-timedelta(minutes=10)
+              context={'phase':'OPEN','session':'2026-12-16','opening':at,'cutoff':at-timedelta(minutes=40)}
+              source='offline-synthetic-not-authority'
+              # Scenario size from #1428 prior selector benchmark, NOT a replay
+              # of 6000 factual identities or a real provider preopen.
+              rows=[{'identity':[f'FIXTURE{i:05}', 'ACCIONES','BYMA','ARS','INMEDIATA'],
+                     'value':i,'fixture':'x'*512} for i in range(6000)]
+              fp={'session_open':at.isoformat(),'cutoff':context['cutoff'].isoformat(),
+                  'frozen_at':pre.isoformat(),'knowledge_cutoff':pre.isoformat(),'rows':rows}
+              payload={'source_identity':source,'frozen':{engine:{'payload':fp.copy(),'digest':digest(fp)} for engine in ('SCALPING','EQUITY_SPOT')}}
+              with tempfile.TemporaryDirectory() as temp:
+                  files=EvidenceFiles(Path(temp)/'evidence')
+                  name=f"preopen-{context['session']}-t10.json.gz"
+                  opts={}
+                  if 'cache' in inspect.signature(revision.read_existing).parameters:
+                      from rc6_shadow_runtime.worker import _share_equal_frozen_rows
+                      cache=revision.OpenFreezeCache(_share_equal_frozen_rows)
+                      cache.bind((source,context['session'])); opts['cache']=cache
+                  with files:
+                      files.write(name,payload,immutable=True)
+                      cold={};w=[];c=[]; seen=[]
+                      for i in range(9):
+                          start=time.perf_counter_ns(); cpu=time.process_time_ns()
+                          chosen,val=revision.read_existing(files,source_id=source,context=context,at=at+timedelta(seconds=i*30),iol=True,**opts)
+                          wall=(time.perf_counter_ns()-start)/1e6; spent=(time.process_time_ns()-cpu)/1e6
+                          assert chosen==name
+                          # Independent compare outside measured call.
+                          got=digest(val)
+                          if i==0:cold={'wall_ms':wall,'cpu_ms':spent}
+                          else:w.append(wall);c.append(spent)
+                          seen.append(got)
+                      assert len(set(seen))==1
+                      cached=bool(opts and opts['cache'].value is not None)
+              return dict(scope='SYNTHETIC_6000_IDENTITIES_IMMUTABLE_PREOPEN_COMPONENT_ONLY',
+                          parity_sha256=seen[0],cache_retained=cached,cold=cold,warm_wall=timing(w),warm_cpu=timing(c),**rss())
+          def run_gateway_shape():
+              from rc6_iol_market_gateway import IOLMarketGateway, RECENT_TRADE_SECONDS
+              shape=json.loads(Path('/audit/scanner_shape.json').read_text())
+              assert sum(d['cycles'] for d in shape)==2562
+              out=[]; w=[]; c=[]; calls=0
+              for d in shape:
+                  at=datetime.fromisoformat(d['date']+'T14:00:00+00:00')
+                  quotient,remainder=divmod(d['reads'],d['cycles'])
+                  for i in range(d['cycles']):
+                      now=at+timedelta(seconds=5*i)
+                      count=quotient+int(i<remainder)
+                      quote=now-timedelta(seconds=1 if i%5 else RECENT_TRADE_SECONDS+1)
+                      # Deterministic synthetic timestamps, not reconstructed
+                      # historical book, quote, REST/WS interarrival or spreads.
+                      sample={'quote_at':quote.isoformat(),'quote_received_at':now.isoformat(),'spread_bps':2}
+                      expected={'quote_at':quote.isoformat(),'spread_bps':2} if i%5 else {}
+                      start=time.perf_counter_ns(); cpu=time.process_time_ns()
+                      for _ in range(count):
+                          got=IOLMarketGateway._bbo_ranking(sample,now)
+                          assert got==expected
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      spent=(time.process_time_ns()-cpu)/1e6
+                      if count:w.append(elapsed);c.append(spent)
+                      out.append((count,expected));calls+=count
+              assert calls==sum(d['reads'] for d in shape) and calls>0
+              return dict(scope='HISTORICAL_SCANNER_AGGREGATE_SHAPE_SYNTHETIC_BBO_COMPONENT',
+                          cycles=2562,synthetic_rank_calls=calls,parity_sha256=sha(out),
+                          wall_total_ms=sum(w),cpu_total_ms=sum(c),cycle_wall=timing(w),cycle_cpu=timing(c),**rss())
+          mode=sys.argv[1]
+          out={'historical':run_hist,'sql':run_sql,'selector':run_selector,'gateway_shape':run_gateway_shape}[mode]()
+          # An aggregate only. Factual vectors, refs, prices and rows are not
+          # returned (even on ordinary success). Network is disabled by Docker.
+          print(json.dumps(out,sort_keys=True,allow_nan=False))
+          PY
+          chmod 644 "$work/input/component.py"
+          # Load once, using exact validated image ID and archive already tested.
+          # No rebuild and no new release/promotion.
+          for label in before after; do
+            id="$(jq -r .image_id "$work/$label/download.json")"
+            [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker load --input "$work/$label/release/porota-predeploy-image.tar.gz" >/dev/null
+            test "$(docker inspect --type image -f '{{.Id}}' "$id")" = "$id"
+          done
+          # Identical CPU and memory caps, serial and alternating run order.
+          # No host mount, networking, secret env or application volume.
+          for round in 1 2 3; do
+            if [[ "$round" == 2 ]]; then order="after before"; else order="before after"; fi
+            for label in $order; do
+              id="$(jq -r .image_id "$work/$label/download.json")"
+              for mode in historical sql selector gateway_shape; do
+                # docker stderr/log stays runner-local on failure. No rows printed.
+                if ! timeout 120 docker run --rm --network none --read-only --no-healthcheck \
+                  --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 128 \
+                  --cpus 1 --memory 768m --memory-swap 768m --user 1000:1000 \
+                  --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+                  --mount "type=bind,src=$work/input,dst=/audit,readonly" \
+                  --workdir /tmp --entrypoint python "$id" -B /audit/component.py "$mode" \
+                  > "$work/$label-$round-$mode.json" 2>"$work/$label-$round-$mode.err"; then
+                  echo "OFFHOST_COMPONENT_FAILED label=$label mode=$mode paired_round=$round"
+                  exit 1
+                fi
+              done
+            done
+          done
+          python3 -B - "$work" <<'PY'
+          import json,pathlib,statistics,sys
+          w=pathlib.Path(sys.argv[1]); report={}
+          def load(name):return json.loads((w/name).read_text())
+          report['schema']='rc6.offhost-paired-component-audit.v1'
+          report['scope']='OFFHOST_ONLY; no full market replay, production load, or physical certification'
+          report['execution']={'location':'GITHUB_HOSTED_RUNNER','network':'NONE','operational_mounts':0,'provider_requests':0,
+                              'real_orders_sent':0,'paired_samples':3,'cpu_cap':1,'memory_cap_mib':768,
+                              'order':['before-after','after-before','before-after']}
+          report['source']={label:load(f'{label}/download.json') for label in ('before','after')}
+          report['historical_sources']=load('result/data.json')
+          modes=('historical','sql','selector','gateway_shape')
+          results={mode:{label:[load(f'{label}-{i}-{mode}.json') for i in range(1,4)] for label in ('before','after')} for mode in modes}
+          for mode in ('historical','selector','gateway_shape'):
+              assert len({r['parity_sha256'] for v in results[mode].values() for r in v})==1, f'{mode.upper()}_PARITY_MISMATCH'
+          for label in ('exit_scope','currency_clock'):
+              assert len({r['result'][label]['result_sha256'] for v in results['sql'].values() for r in v})==1, 'SQL_RESULT_MISMATCH'
+          def m(mode,label,lookup):return statistics.median(lookup(x) for x in results[mode][label])
+          def compare(mode,f):
+              a,b=(m(mode,k,f) for k in ('before','after'))
+              return {'before_median':a,'after_median':b,'relative_after_before':b/a if a>0 else None}
+          report['comparison']={'historical_cpu_ms':compare('historical',lambda x:x['cpu_ms']),
+             'historical_wall_ms':compare('historical',lambda x:x['wall_ms']),
+             'selector_warm_cpu_median_ms':compare('selector',lambda x:x['warm_cpu']['median_ms']),
+             'selector_cold_cpu_ms':compare('selector',lambda x:x['cold']['cpu_ms']),
+             'gateway_shape_cpu_total_ms':compare('gateway_shape',lambda x:x['cpu_total_ms']),
+             'gateway_shape_wall_total_ms':compare('gateway_shape',lambda x:x['wall_total_ms']),
+             'currency_vm_steps':compare('sql',lambda x:x['result']['currency_clock']['sqlite_vm_steps']),
+             'exit_vm_steps':compare('sql',lambda x:x['result']['exit_scope']['sqlite_vm_steps']),
+             'rss_peak_kib':{mode:compare(mode,lambda x:x['process_peak_rss_kib']) for mode in modes}}
+          report['samples']=results
+          report['status']='PASS_COMPONENT_PARITY'
+          report['limitations']=['Only EXIT admission prefix uses retained actual clock vectors (177 unique, repeated); candidate admissions/fills/PnL are not computed.',
+             'Gateway BBO timing uses synthetic inputs, sized to the authenticated 2562 scanner cycles and projected reads (uniform allocation within each date); no real order book, IPC or provider request.',
+             'SQL and selector are synthetic same-input components. CPU/wall/memory changes are runner observations, not Droplet or full-session throughput.',
+             'No complete historical stream of raw Current/Book/WS/REST or all source/model vectors; unknown PIT data is not fabricated.',
+             'No IPC pipeline saturation, real gateway provider latency, writer contention, complete 10-family replay, or physical OPEN result measured.',
+             'Selector tail percentiles from 8 warm samples are coarse; SQL latency uses 100 samples per operation.',
+             'No automatic acceptance threshold, runtime rearm, or deploy action follows this diagnostic.']
+          (w/'result/aggregate.json').write_text(json.dumps(report,indent=2,sort_keys=True)+'\n')
+          print(json.dumps({'state':report['status'],'comparison':report['comparison']},sort_keys=True))
+          PY
+      - name: Preserve aggregate-only offhost evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-322-offhost-paired-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-322-replay/result/aggregate.json
+          if-no-files-found: error
+          retention-days: 30
