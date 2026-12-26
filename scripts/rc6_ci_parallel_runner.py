@@ -779,7 +779,13 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             runner_dir.mkdir(mode=0o700)
             executed = runner_dir / "executed.json"
             xml_path = runner_dir / "junit.xml"
-            isolated_base = runner_dir / "basetemp"
+            # Keep tmp_path below the same private, disk-backed run root,
+            # but do not spend Linux's 107-byte pathname AF_UNIX budget on
+            # the nested shard/SDK evidence directories. Every shard/scope
+            # owns a distinct basetemp and the outer TemporaryDirectory
+            # cleans it together with the evidence.
+            scope_code = {None: "n", "ACTIVE": "a", "ARCHIVE_FIXTURES": "h"}[scope]
+            isolated_base = temp_dir / f"t{i:02d}{scope_code}"
             internal_error_file = runner_dir / "internalerror.json"
             test_failure_file = runner_dir / "first-failure.json"
             test_failures_dir = runner_dir / "failure-details"

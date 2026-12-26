@@ -125,6 +125,70 @@ class TestParallelProofRunner(unittest.TestCase):
                 self.assertTrue(basetemp.is_relative_to(disk_root))
                 self.assertNotEqual(scratch._storage_type(basetemp), "tmpfs")
 
+    def test_serial_sdk_shards_keep_real_unix_socket_paths_within_kernel_limit(self):
+        # #1716 failed two real AF_UNIX fixtures at bind() in the exact image.
+        # pytest creates <basetemp>/<node.name[:30]>0; a Linux pathname socket
+        # requires <=107 encoded bytes (108-byte sun_path including NUL).
+        # Use the runner's generated paths, not a mocked shorter fixture,
+        # and substitute only the canonical disk-backed parent /var/tmp.
+        from scripts import rc6_ci_sdk_partition as sdk
+        names = [f"tests/test_rc6_ci_parallel_runner.py::test_case_{i:02d}" for i in range(32)]
+        fake = FakePytest(require_parallel=False, nodes=names)
+        paths = []
+
+        def scope_environment(env, repo, scope, receipt):
+            return {**env, "TEST_SDK_SCOPE": scope, "TEST_SDK_RECEIPT": str(receipt)}
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if scope := env.get("TEST_SDK_SCOPE"):
+                receipt = Path(env["TEST_SDK_RECEIPT"])
+                receipt.write_text(json.dumps({
+                    "schema": "rc6.ci.sdk-scope.v1", "scope": scope,
+                    "sdk": {dist: "ABSENT" if scope == "ACTIVE" else version
+                            for dist, (_, version) in sdk.SDK.items()}}))
+                receipt.chmod(0o600)
+            if any(arg.startswith("--basetemp=") for arg in argv):
+                basetemp = Path(next(arg.split("=", 1)[1] for arg in argv
+                                     if arg.startswith("--basetemp=")))
+                self.assertFalse(basetemp.exists())
+                basetemp.mkdir(mode=0o700)
+                (basetemp / "fixture-owned").touch()
+                paths.append((scope, basetemp))
+            return result
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            disk_root = Path(directory)
+            output = disk_root / "combined.xml"
+            with patch.dict(os.environ, {"RUNNER_TEMP": directory}), \
+                    patch.object(runner, "_invoke", invoke), \
+                    patch.object(sdk, "scope_environment", side_effect=scope_environment), \
+                    patch.object(sdk, "policy_partition", return_value=(
+                        set(names[::2]), set(names[1::2]), "a" * 64)), \
+                    patch("scripts.rc6_iol_offhost._fixture_selection", return_value=[names[1]]):
+                proof = runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=1,
+                                   output_junit=output, sdk_profiles=True)
+            self.assertEqual(proof["status"], "GREEN_QUORUM_OFFLINE_ONLY")
+            self.assertEqual(proof["executed"], 32)
+            self.assertEqual(len(paths), 32)
+            self.assertEqual(len({path for _, path in paths}), 32)
+            self.assertEqual([scope for scope, _ in paths], ["ACTIVE", "ARCHIVE_FIXTURES"] * 16)
+            fixtures = (
+                ("test_stale_gateway_socket_reclaimed_only_under_exclusive_owner_lock", "gateway"),
+                ("test_actual_unix_peer_birth_tick_and_generation_custody", "private"),
+            )
+            for scope, basetemp in paths:
+                canonical = Path("/var/tmp") / basetemp.relative_to(disk_root)
+                for node_name, child in fixtures:
+                    # Both test names consist solely of ASCII letters and '_'.
+                    # Also check a future multi-digit numbered tmp_path suffix.
+                    for ordinal in (0, 10):
+                        socket_path = canonical / (node_name[:30] + str(ordinal)) / child / "market.sock"
+                        self.assertLessEqual(len(os.fsencode(socket_path)), 107,
+                                             (scope, str(socket_path)))
+                # Private TemporaryDirectory owns cleanup of every shard/scope.
+                self.assertFalse(basetemp.exists())
+
     def test_tmpfs_runner_temp_fails_closed_before_collecting_pytest(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
             fake = FakePytest()
