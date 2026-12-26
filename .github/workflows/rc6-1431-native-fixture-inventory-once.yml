@@ -1,0 +1,28 @@
+name: RC6 #1431 exact native fixture caller inventory (OFFHOST)
+on:
+  push:
+    branches: [audit/rc6-1431-trader-visual-20261226]
+    paths: ['.github/workflows/rc6-1431-native-fixture-inventory-once.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4f41509630f19c95eaff7b32fd935891706c2876
+          persist-credentials: false
+      - name: Inventory test caller names only (no external connections)
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = '4f41509630f19c95eaff7b32fd935891706c2876'
+          test "$(git rev-parse 'HEAD^{tree}')" = '1d24f0148a0a68aa30f1caaf5c13060152480b4a'
+          for symbol in collect_exit_books run_clock publish_child_health run_ppi_gateway_worker _make_ppi_gateway_owner _run_ppi_gateway_owned_loop _startup_iol_enabled _run_exit_reader _run_scanner_worker; do
+            echo "=== $symbol ==="
+            git grep -l -F "$symbol" -- 'tests/*.py' 'test_*.py' || true
+          done
+          echo '=== test inventory path counts ==='
+          git ls-files 'tests/test_*.py' | wc -l
