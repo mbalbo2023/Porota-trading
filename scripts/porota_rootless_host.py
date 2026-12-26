@@ -43,6 +43,11 @@ DB_RELATIVE = Path("data/paper_v17/observer_v17.db")
 # The in-market IOL collector may hold the shared lock for up to 210 s.
 DEPLOY_LOCK_WAIT_SECONDS = 240
 DEPLOY_ADMISSION_LOCK = "deploy-admission.lock"
+# A deploy spends a bounded read budget on already preserved archives. This
+# is not a storage quota and never authorizes pruning. Exhaustion holds the
+# deploy pending a separately verified historical custody plan.
+COLD2_HISTORY_VERIFY_MAX_BYTES = 2 * 1024**3
+COLD2_HISTORY_VERIFY_MAX_SECONDS = 90
 SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
 # Reviewed stable bootstrap v1 bytes; no acceptance of arbitrary host source.
 # A future launcher revision must explicitly pin the reviewed predecessor
@@ -524,7 +529,7 @@ def user_lock(path, *, wait_seconds=0):
         require((meta.st_dev, meta.st_ino) == (named.st_dev, named.st_ino)
                 and named.st_nlink == 1 and named.st_uid == os.getuid()
                 and not named.st_mode & 0o077, "LOCK_UNSAFE")
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -599,8 +604,8 @@ def deploy_owner_lock(identity, *, wait_seconds, admission):
              if admission else nullcontext())
     with scope:
         remaining = max(0., deadline - time.monotonic()) if admission else wait_seconds
-        with user_lock(identity.state / "deploy.lock", wait_seconds=remaining):
-            yield
+        with user_lock(identity.state / "deploy.lock", wait_seconds=remaining) as fd:
+            yield fd
 
 
 class Docker:
@@ -1964,6 +1969,274 @@ class Host:
         require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
         return running or predecessor.get("Restarting") is True
 
+    @staticmethod
+    def cold2_identity(plan):
+        # Stable across resumable same-device moves; never trust source/archive
+        # filenames or a queue state alone as the identity of a failed cut.
+        keys = ("snapshot_id", "manifest_sha256", "manifest_file_sha256", "receipt_sha256", "queue_sha256", "pack_sha256", "pack_bytes", "cut",
+                "failure_code", "failure_phase")
+        require(isinstance(plan, dict) and re.fullmatch(r"[a-f0-9]{32}", str(plan.get("snapshot_id", "")))
+                and all(CID.fullmatch(str(plan.get(k, ""))) for k in
+                        ("manifest_sha256", "manifest_file_sha256", "receipt_sha256", "queue_sha256", "pack_sha256", "cut"))
+                and type(plan.get("pack_bytes")) is int and 0 < plan["pack_bytes"] <= 512*1024**2
+                and (plan.get("failure_code"), plan.get("failure_phase")) ==
+                    ("SHADOW_EVIDENCE_CAPACITY_REACHED", "REPORT_WRITE"),
+                "COLD2_ROOTLESS_PLAN_UNVERIFIED")
+        return {k: plan[k] for k in keys}
+
+    @staticmethod
+    def cold2_pause():
+        # An explicit PAUSE is durable across releases. Its original SHA/date
+        # is provenance, not permission to rearm the current release.
+        from scripts.rc6_operator_paper_rearm import PAUSE_STATUS, trusted_operator_pause
+        pause = trusted_operator_pause(now=datetime.now(timezone.utc), context="host")
+        require(isinstance(pause, dict) and pause.get("status") == PAUSE_STATUS and
+                CID.fullmatch(str(pause.get("receipt_sha256", ""))) and
+                all(type(pause.get(k)) is int and pause[k] > 0 for k in ("operator_comment_id", "rearm_run_id")),
+                "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED")
+        return dict(pause)
+
+    def cold2_lock_held(self, fd):
+        # The very same file descriptor yielded by deploy_owner_lock is
+        # required, and a separately opened descriptor must see its EX lock.
+        lock = self.identity.state / "deploy.lock"
+        require(type(fd) is int, "COLD2_ROOTLESS_DEPLOY_LOCK_UNVERIFIED")
+        private_lock_fd(lock, self.identity.uid, existing_fd=fd)
+        probe = private_lock_fd(lock, self.identity.uid)
+        try:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            raise Hold("COLD2_ROOTLESS_DEPLOY_LOCK_UNVERIFIED")
+        finally:
+            os.close(probe)
+
+    @staticmethod
+    def cold2_error(exc):
+        code = str(exc)
+        return Hold(code if re.fullmatch(r"(?:COLD2|SHADOW)_[A-Z0-9_]{1,96}", code)
+                    else "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
+
+    def cold2_plan(self, current, lock_fd, *, hash_pack=True):
+        from scripts.rc6_cold2_successor import rootless_plan
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        try:
+            observed = rootless_plan(self.root, hash_pack=False)
+        except (ValueError, OSError) as exc:
+            raise self.cold2_error(exc) from exc
+        pending = current.get("cold2_pending")
+        if observed is None:
+            require(pending is None, "COLD2_ROOTLESS_PENDING_EVIDENCE_MISSING")
+            return None
+        ident = self.cold2_identity(observed)
+        history = current.get("cold2_custody", [])
+        require(type(history) is list and len(history) <= 64 and all(isinstance(x, dict) for x in history),
+                "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+        previous = [x for x in history if isinstance(x.get("identity"), dict) and
+                    x["identity"].get("snapshot_id") == ident["snapshot_id"]]
+        if previous:
+            require(len(previous) == 1 and previous[0].get("identity") == ident and pending is None and
+                    observed.get("archive_complete") is True and observed.get("queue_failed") is False,
+                    "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+            return None  # already archived, revalidated; never archive it again
+        require(sum(self.cold2_identity(entry.get("identity"))["pack_bytes"] for entry in history) +
+                ident["pack_bytes"] <= COLD2_HISTORY_VERIFY_MAX_BYTES, "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
+        if hash_pack:
+            try:
+                require(self.cold2_identity(rootless_plan(self.root)) == ident, "COLD2_ROOTLESS_PLAN_CHANGED")
+            except (ValueError, OSError) as exc:
+                raise self.cold2_error(exc) from exc
+        self.cold2_lock_held(lock_fd)
+        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED" and
+                current.get("shadow_isolated") is True and
+                current.get("market_provider") == self.receipt.get("market_provider") == "IOL_REST" and
+                set(current.get("roles", {})) == set(runtime_roles(current)) and
+                all(CID.fullmatch(str(cid)) for cid in current["roles"].values()) and
+                len(set(current["roles"].values())) == 3 and
+                current["source_sha"] != self.receipt["source_sha"] and
+                current["source_tree"] != self.receipt["source_tree"] and
+                current["image_id"] != self.receipt["image_id"] and
+                current.get("deferred_incomplete_pending") is None,
+                "COLD2_ROOTLESS_PREDECESSOR_UNVERIFIED")
+        roles = [self.check_role(current, role) for role in runtime_roles(current)]
+        states = [role["State"] for role in roles]
+        recovering = (current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True and
+                      all(role.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no" for role in roles))
+        require(all(type(x.get("Running")) is bool and x.get("Restarting") is False for x in states) and
+                (all(x["Running"] for x in states) or recovering and all(not x["Running"] for x in states)),
+                "COLD2_ROOTLESS_RETIREMENT_UNVERIFIED")
+        plan = {"state": "PREPARED", "identity": ident, "operator_pause": self.cold2_pause(),
+                "predecessor": {k: current[k] for k in ("source_sha", "source_tree", "image_id", "attempt", "roles")}}
+        require(pending is None or pending == plan, "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
+        return plan
+
+    def verify_cold2_history(self, current, lock_fd):
+        from scripts.rc6_cold2_successor import verify_rootless_custody
+        history = current.get("cold2_custody", [])
+        require(type(history) is list and len(history) <= 64, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+        if not history:
+            return
+        self.receipt["phase"] = "COLD2_ROOTLESS_HISTORY_PREFLIGHT"
+        require(all(isinstance(entry, dict) and entry.get("state") == "QUARANTINED_FAILED" for entry in history),
+                "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+        identities = [self.cold2_identity(entry.get("identity")) for entry in history]
+        size = sum(ident["pack_bytes"] for ident in identities)
+        require(size <= COLD2_HISTORY_VERIFY_MAX_BYTES, "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
+        started = time.monotonic()
+        seen = set()
+        for ident in identities:
+            require(time.monotonic() - started < COLD2_HISTORY_VERIFY_MAX_SECONDS,
+                    "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
+            self.cold2_lock_held(lock_fd)
+            require(ident["snapshot_id"] not in seen, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+            seen.add(ident["snapshot_id"])
+            try:
+                require(verify_rootless_custody(self.root, ident).get("state") == "PRESERVED",
+                        "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+            except (ValueError, OSError) as exc:
+                raise self.cold2_error(exc) from exc
+            require(time.monotonic() - started < COLD2_HISTORY_VERIFY_MAX_SECONDS,
+                    "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
+        self.receipt["cold2_history_verification"] = {"state":"PRESERVED", "archive_count":len(seen),
+             "pack_bytes_verified":size, "elapsed_ms":round((time.monotonic()-started)*1000, 3),
+             "max_pack_bytes":COLD2_HISTORY_VERIFY_MAX_BYTES, "max_seconds":COLD2_HISTORY_VERIFY_MAX_SECONDS}
+
+    def confirm_no_new_cold2(self, current):
+        from scripts.rc6_cold2_successor import rootless_plan
+        try:
+            late = rootless_plan(self.root, hash_pack=False)
+        except (ValueError, OSError) as exc:
+            raise self.cold2_error(exc) from exc
+        if late is not None:
+            ident = self.cold2_identity(late)
+            require(late.get("archive_complete") is True and late.get("queue_failed") is False and
+                    any(entry.get("identity") == ident for entry in current.get("cold2_custody", [])),
+                    "COLD2_ROOTLESS_LATE_FAILED_CUT")
+
+    def cold2_book(self, before, predecessor, transfer_receipt):
+        # The EXIT reservation proved the actual book before retirement. After
+        # all roles stop, re-read the full native active FCI journal, not only
+        # its prefix: no new event, position or liability is permitted during
+        # custody. No false flat-book claim for native FCI obligations.
+        from scripts.rc6_paper_deploy_preflight import EXPOSURES, MAX_OPEN_PER_FAMILY
+        path = self.root / DB_RELATIVE
+        require(database_snapshot(path) == before and
+                self.receipt.get("paper_exit_continuity", {}).get("writer_reserved_through_retire") is True,
+                "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
+        try:
+            with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                deadline = time.monotonic() + 3
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                rows = conn.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchall()
+                require(len(rows) == 1 and rows[0][0] == "PRODUCTION_PAPER" and
+                        type(rows[0][1]) is int and rows[0][1] == 0 and rows[0][2] in ("CLOSED", "MARKET_CLOSED"),
+                        "COLD2_ROOTLESS_PAPER_SESSION_UNVERIFIED")
+                identity = conn.execute("SELECT dataset_id FROM paper_workspace WHERE id=1").fetchall()
+                require(len(identity) == 1 and hashlib.sha256(str(identity[0][0]).encode()).hexdigest()
+                        == before["dataset_sha256"], "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
+                for family, table, active in EXPOSURES:
+                    require(conn.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone() is None,
+                            f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
+                funds = conn.execute("""SELECT * FROM paper_family_lifecycle
+                    WHERE family='FCI' AND state<>'REDEEMED' ORDER BY lifecycle_id LIMIT ?""",
+                    (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
+                require(len(funds) <= MAX_OPEN_PER_FAMILY, "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
+                if funds:
+                    require(isinstance(predecessor, NativeFundTransfer) and predecessor.prefixes and
+                            transfer_receipt.get("fund_handoff_policy") == "RC6_NATIVE_PAPER_JOURNAL_V1",
+                            "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
+                    observed = []
+                    for fund in funds:
+                        _, _, events = _fund_chain(conn, fund, datetime.now(timezone.utc))
+                        observed.append((fund["lifecycle_id"], len(events), _fund_digest(events)))
+                    require(tuple(observed) == predecessor.prefixes and
+                            _fund_digest(observed) == transfer_receipt.get("native_ledger_sha256"),
+                            "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
+                    return {"active_native_funds": len(funds), "native_ledger_sha256": _fund_digest(observed)}
+                require(not transfer_receipt and not getattr(predecessor, "prefixes", ()),
+                        "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
+                return {"active_native_funds": 0, "native_ledger_sha256": None}
+        except sqlite3.Error as exc:
+            raise Hold("COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED") from exc
+
+    def commit_cold2_handoff(self, current, plan, lock_fd, before, predecessor, transfer_receipt, *, guard=None):
+        from co_market_sessions_hf6 import byma_paper_spot_phase
+        from scripts.rc6_cold2_successor import quarantine, rootless_plan, verify_rootless_custody
+        require(current.get("cold2_pending") == plan, "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
+        expected_ids = plan["predecessor"]["roles"]
+        candidate_ids = self.receipt["roles"]
+        seen = {}
+
+        def should_abort():
+            self.cold2_lock_held(lock_fd)
+            require(self.cold2_pause() == plan["operator_pause"] and
+                    byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                    "COLD2_ROOTLESS_ADMISSION_CHANGED")
+            return False
+
+        def admission():
+            should_abort()
+            if guard:
+                guard()
+            named = decode(read_regular(self.identity.state / "current.json"))
+            require(named.get("cold2_pending") == plan and named.get("state") == "NO_VERIFICADO" and
+                    all(named.get(k) == v for k, v in plan["predecessor"].items()),
+                    "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
+            require(set(candidate_ids) == set(expected_ids) == {"observer", "dashboard", "shadow"} and
+                    len(set(expected_ids.values()) | set(candidate_ids.values())) == 6 and
+                    set(self.docker.call("container", "ls", "--all", "--quiet", "--no-trunc").splitlines()) ==
+                    set(expected_ids.values()) | set(candidate_ids.values()), "COLD2_ROOTLESS_INVENTORY_UNVERIFIED")
+            for document, ids, retired in ((current, expected_ids, True), (self.receipt, candidate_ids, False)):
+                require(document["roles"] == ids, "COLD2_ROOTLESS_INVENTORY_UNVERIFIED")
+                for role in sorted(ids):
+                    item = self.check_role(document, role)  # labels, image, mounts, PAPER order block
+                    state = item["State"]
+                    require(state.get("Running") is False and state.get("Restarting") is False and
+                            type(state.get("Pid")) is int and state["Pid"] == 0 and
+                            (item.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no" if retired
+                             else state.get("Status") == "created"), "COLD2_ROOTLESS_RETIREMENT_UNVERIFIED")
+            book = self.cold2_book(before, predecessor, transfer_receipt)
+            if seen:
+                require(seen == book, "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
+            else:
+                seen.update(book)
+            return {"status": "DRAINED", "owned_ids": dict(expected_ids), "owned_stopped": True,
+                    "market_closed": True, "lock_held": True, "mode": "PRODUCTION_PAPER",
+                    "real_routes": "NOT_CALLED", "order_routing_blocked": True, "inflight_absent": True,
+                    "critical_safety_verified": True, "rootless_native_fund_handoff_verified": True,
+                    "ppi_watch_accessed": False, "real_orders_sent": 0}
+
+        try:
+            admission()
+            observed = rootless_plan(self.root, hash_pack=False)
+            require(self.cold2_identity(observed) == plan["identity"], "COLD2_ROOTLESS_PLAN_CHANGED")
+            result = quarantine(self.root, admission=admission, expected_owned_ids=expected_ids, rootless_admission=True,
+                                should_abort=should_abort)
+            admission()
+            final = rootless_plan(self.root, hash_pack=False)
+            require(self.cold2_identity(final) == plan["identity"] and final.get("archive_complete") is True and
+                    final.get("queue_failed") is False and result.get("state") in {"QUARANTINED_FAILED", "ALREADY_QUARANTINED"}
+                    and result.get("snapshot_id") == plan["identity"]["snapshot_id"] and result.get("old_cut_revoked") is True,
+                    "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
+            preserved = verify_rootless_custody(self.root, plan["identity"])
+            require(preserved.get("state") == "PRESERVED", "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
+            admission()
+        except (ValueError, OSError) as exc:
+            raise self.cold2_error(exc) from exc
+        history = list(current.get("cold2_custody", []))
+        history.append({"state": "QUARANTINED_FAILED", "identity": plan["identity"], "predecessor": plan["predecessor"],
+                        "operator_pause": plan["operator_pause"], "archive_receipt": result, "archive_verification": preserved,
+                        "paper_book": seen,
+                        "rootless_lock_verified": True, "retired_roles": sorted(expected_ids),
+                        "verified_at": datetime.now(timezone.utc).isoformat()})
+        require(len(history) <= 64, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
+        self.receipt["cold2_custody"] = history
+        return history
+
     def exit_handoff(self, current, before, *, same_iol, predecessor, **options):
         active = self.observer_owns_exit(current)
         if predecessor is not None:
@@ -2445,7 +2718,9 @@ class Host:
             self.docker.call("container", "update", "--restart=no", item["Id"])
             if item["State"].get("Running"):
                 self.docker.call("container", "stop", "--time", "30", item["Id"], timeout=45)
-            require(self.check_role(document, role)["State"].get("Running") is False, "RUNTIME_STOP_UNVERIFIED")
+            retired = self.check_role(document, role)
+            require(retired["State"].get("Running") is False and retired["State"].get("Restarting") is False and
+                    retired.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no", "RUNTIME_STOP_UNVERIFIED")
 
     def cleanup_runtime(self, document):
         for role in reversed(runtime_roles(document)):
@@ -2598,7 +2873,7 @@ class Host:
                              and byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED")
             except Hold:
                 pass  # No writer intent without verified launcher custody.
-        with deploy_owner_lock(self.identity, wait_seconds=wait_seconds, admission=admission):
+        with deploy_owner_lock(self.identity, wait_seconds=wait_seconds, admission=admission) as deploy_lock_fd:
             if guard:
                 guard()
             daemon_id = self.boundary()
@@ -2636,6 +2911,9 @@ class Host:
                 self.resume_cleanup(current, current_path)
                 if current.get("deferred_recovery_custody"):
                     self.receipt["deferred_recovery_custody"]=list(current["deferred_recovery_custody"])
+                if current.get("cold2_custody"):
+                    self.receipt["cold2_custody"] = list(current["cold2_custody"])
+                self.verify_cold2_history(current, deploy_lock_fd)
                 self.verify_incomplete_history(current)
                 if current.get("fi_admin_committed"):
                     self.receipt["fi_admin_committed"] = verify_committed_fi_admin(
@@ -2669,6 +2947,7 @@ class Host:
             committed = False
             incomplete = initial_incomplete = None
             initial_maintenance = prepared_maintenance = None
+            initial_cold2 = cold2 = None
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
             predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
@@ -2677,8 +2956,15 @@ class Host:
             admin = None
             try:
                 if transition is None:
+                    self.receipt["phase"] = "COLD2_ROOTLESS_PREFLIGHT"
+                    initial_cold2 = self.cold2_plan(current, deploy_lock_fd)
+                    if initial_cold2 is not None:
+                        require(predecessor is not None and not maintenance_options and fi_admin is None,
+                                "COLD2_ROOTLESS_COMBINED_TRANSITION_UNSUPPORTED")
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
                     initial_incomplete = self.deferred_preflight(current, **maintenance_options)
+                    require(initial_cold2 is None or initial_incomplete is None,
+                            "COLD2_ROOTLESS_COMBINED_TRANSITION_UNSUPPORTED")
                     if maintenance_options:
                         initial_maintenance = self.receipt["deferred_deploy_continuity"]["maintenance_pause"]
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
@@ -2722,6 +3008,9 @@ class Host:
                 carried_by_state = {}
                 transfer_receipt = {}
                 if transition is None:
+                    self.receipt["phase"] = "COLD2_ROOTLESS_PREFLIGHT"
+                    cold2 = self.cold2_plan(current, deploy_lock_fd, hash_pack=False)
+                    require(cold2 == initial_cold2, "COLD2_ROOTLESS_PLAN_CHANGED")
                     self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
                     incomplete = self.deferred_preflight(current, **maintenance_options)
                     require(incomplete == initial_incomplete, "DEFERRED_INCOMPLETE_PLAN_CHANGED")
@@ -2758,6 +3047,12 @@ class Host:
                         from co_market_sessions_hf6 import byma_paper_spot_phase
                         require(byma_paper_spot_phase(datetime.now(timezone.utc)) not in {"PREOPEN","OPEN"},
                                 "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
+                    if cold2 is not None:
+                        from co_market_sessions_hf6 import byma_paper_spot_phase
+                        require(self.cold2_pause() == cold2["operator_pause"] and
+                                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                                "COLD2_ROOTLESS_ADMISSION_CHANGED")
+                        self.cold2_lock_held(deploy_lock_fd)
                     self.receipt["phase"] = "QUIESCE"
                     transitioned = True  # A partially failed transition is still a mutation attempt.
                     if incomplete is not None:
@@ -2778,6 +3073,13 @@ class Host:
                         # the bootstrap's root-owned global lock. No supplied flag.
                         self.receipt["legacy_quiescence"] = transition()
                     if current:
+                        if cold2 is not None:
+                            self.receipt["cold2_pending"] = cold2
+                            current.update(state="NO_VERIFICADO", fix_forward_ready=False, cold2_pending=cold2)
+                            # Fence private state before the first real stop;
+                            # persist the exact immutable recovery coordinates.
+                            write_json(current_path, current)
+                            write_json(journal, self.receipt)
                         if maintenance_options:
                             # Durable before the first container stop. A hard
                             # interruption cannot leave a falsely validated
@@ -2789,6 +3091,15 @@ class Host:
                         self.retire(current)
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"]["writer_reserved_through_retire"] = True
+                    elif cold2 is not None:
+                        # A stopped retry with no native FCI obligations takes
+                        # the same writer reservation but returns no flat-book
+                        # claim. The custody guard proves the complete book.
+                        require(predecessor is not None and predecessor.confirm_stopped(),
+                                "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
+                        self.receipt["paper_exit_continuity"] = {"writer_reserved_through_retire": True,
+                            "paper_book_flat": None, "stopped_observer_rechecked": True,
+                            "checked_at": datetime.now(timezone.utc).isoformat()}
                 if admin is not None:
                     require(admin.receipt.get("state") == "CANCELLED_ADMIN", "FI_ADMIN_RECEIPT_UNVERIFIED")
                     self.receipt["paper_exit_continuity"]["paper_book_flat"] = carried_funds == 0
@@ -2819,6 +3130,21 @@ class Host:
                     # path retains its image/data and never starts the candidate.
                     self.confirm_shadow_maintenance_retired(current, shadow_maintenance_pause_sha256,
                                                             prepared_maintenance)
+                if cold2 is not None:
+                    self.receipt["phase"] = "COLD2_ROOTLESS_CUSTODY"
+                    write_json(journal, self.receipt)
+                    history = self.commit_cold2_handoff(current, cold2, deploy_lock_fd, before,
+                                                       predecessor, transfer_receipt, guard=guard)
+                    current.pop("cold2_pending", None)
+                    self.receipt.pop("cold2_pending", None)
+                    current["cold2_custody"] = history
+                    write_json(current_path, current)
+                    write_json(journal, self.receipt)
+                    require(self.cold2_pause() == cold2["operator_pause"], "COLD2_ROOTLESS_ADMISSION_CHANGED")
+                elif transition is None:
+                    # A new failed queue can appear after provisional
+                    # preflight, while the predecessor is still alive.
+                    self.confirm_no_new_cold2(current)
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)

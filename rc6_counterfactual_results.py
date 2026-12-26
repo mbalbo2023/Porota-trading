@@ -112,10 +112,10 @@ def _signal(raw, at, config):
     return (payload, receipt, profiles, engine, origin), None
 
 
-def _row(read, out, raw, signal, at):
+def _row(read, out, raw, signal, at, *, strict_interrupt=False):
     from rc6_counterfactual_close import _clock, factual_followup
     payload, receipt, profiles, engine, origin = signal
-    follow = factual_followup(read, payload, at, manifest=out)
+    follow = factual_followup(read, payload, at, manifest=out, strict_interrupt=strict_interrupt)
     closed = follow["state"] == "PAPER_CLOSED"
     if closed and (follow["currency"] != payload["quote_used"]["currency"]
                    or _clock(follow["closed_at"]) > at or not Decimal(follow["net_pnl"]).is_finite()):
@@ -177,9 +177,9 @@ RELATION = """profile_result_rows r JOIN evidence e ON e.closure_id=? AND e.deci
               WHERE r.cut_id=?"""
 
 
-def materialize_cut(read, out, cut, at):
+def materialize_cut(read, out, cut, at, *, budget):
     """Attach a separate immutable result set to a verified manifest, once."""
-    from rc6_counterfactual_close import (BATCH, MAX_INPUT_BYTES, CONSERVATIVE_RULES, SnapshotError)
+    from rc6_counterfactual_close import (BATCH, MAX_INPUT_BYTES, CONSERVATIVE_RULES, SnapshotError, CloseBudgetError)
     if cut["rules"] != CONSERVATIVE_RULES:
         return
     params = _parameters()
@@ -197,6 +197,7 @@ def materialize_cut(read, out, cut, at):
     source_rows = out.execute("""SELECT i.k,i.stamp,i.h,e.kind,e.reason FROM input_cut i JOIN evidence e
                ON e.closure_id=? AND e.decision_key=i.k ORDER BY i.k""", (cut["id"],))
     while batch := source_rows.fetchmany(BATCH):
+        budget.check("PROFILE_RESULTS")
         # Rejected rows were already classified in the hash-verified close.
         # Avoid loading their payloads again. Scalping without a live profile
         # is a reconstruction candidate, not a blanket exclusion.
@@ -210,22 +211,27 @@ def materialize_cut(read, out, cut, at):
         if not needed:
             continue
         placeholders = ",".join("?" for _ in needed)
-        with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,
-                CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS payload_json
-                FROM decision_evidence_snapshots WHERE decision_key IN ({placeholders})""",
-                [MAX_INPUT_BYTES, *(z["k"] for z in needed)])) as cursor:
-            bodies = {r["decision_key"]:r for r in cursor}
+        with budget.reading("SOURCE_DECISION_PAYLOADS"):
+            with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,
+                    CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS payload_json
+                    FROM decision_evidence_snapshots WHERE decision_key IN ({placeholders})""",
+                    [MAX_INPUT_BYTES, *(z["k"] for z in needed)])) as cursor:
+                bodies = {r["decision_key"]:r for r in cursor}
         pending = []
         for item in needed:
             raw = bodies.get(item["k"])
             if not raw or raw["captured_at"] != item["stamp"] or raw["payload_sha256"] != item["h"]:
                 raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
             try:
+                budget.check("PROFILE_RESULTS")
                 signal, error = _signal(raw, at, params["scalping_reconstruction"])
                 if error:
                     excluded[error] += 1
                     continue
-                pending.append((cut_id, *_row(read, out, raw, signal, at)))
+                with budget.reading("SOURCE_FACTUAL_FOLLOWUP"):
+                    pending.append((cut_id, *_row(read, out, raw, signal, at, strict_interrupt=True)))
+            except CloseBudgetError:
+                raise
             except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError):
                 excluded["PROFILE_EVIDENCE_INVALID"] += 1
         out.executemany("INSERT INTO profile_result_rows VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", pending)
@@ -239,7 +245,9 @@ def materialize_cut(read, out, cut, at):
     summary = _summary(out, RELATION, (cut["id"], cut_id))
     if n + sum(excluded.values()) != cut["inspected"] or sum(r["n"] for r in summary) != n * len(LABELS):
         raise SnapshotError("PROFILE_RESULT_TOTAL_MISMATCH")
-    if identity_from_connection(read)["dataset_id"] != cut["dataset"]:
+    with budget.reading("SOURCE_IDENTITY_RECHECK"):
+        still_dataset = identity_from_connection(read)["dataset_id"]
+    if still_dataset != cut["dataset"]:
         raise SnapshotError("PAPER_SOURCE_REPLACED")
     out.execute("""UPDATE profile_result_cuts SET comparable=?,native=?,excluded=?,summary=? WHERE id=?""",
                 (n, native, _json(excluded), _json(summary), cut_id))

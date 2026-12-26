@@ -278,13 +278,17 @@ def _receipt(archive):
 OWNED = ('porota_production_observer', 'porota_production_dashboard')
 
 
-def _admit(root, admission, expected_owned_ids):
+def _admit(root, admission, expected_owned_ids, *, rootless_admission=False):
     """Revalidate the live admission and reserve at every destructive boundary."""
+    if type(rootless_admission) is not bool:
+        raise ValueError('COLD2_ROOTLESS_ADMISSION_MODE_REQUIRED')
     state=admission()
     ids=state.get('owned_ids') if type(state) is dict else None
-    if (type(expected_owned_ids) is not dict or set(expected_owned_ids) != set(OWNED)
+    expected_roles = {'observer','dashboard','shadow'} if rootless_admission else set(OWNED)
+    if (type(expected_owned_ids) is not dict or set(expected_owned_ids) != expected_roles
             or any(type(value) is not str or re.fullmatch('[a-f0-9]{64}',value) is None
-                   for value in expected_owned_ids.values())):
+                   for value in expected_owned_ids.values()) or
+            rootless_admission and len(set(expected_owned_ids.values())) != len(expected_roles)):
         raise ValueError('COLD2_EXPECTED_OWNED_IDS_REQUIRED')
     # Intraday COLD archive is allowed only with the operator-authorized,
     # immutable PAPER carryover witness rechecked by the caller at every
@@ -344,14 +348,27 @@ def _admit(root, admission, expected_owned_ids):
                      state.get('open_paper_carryover') is False and
                      state.get('intraday_caucion') is False and
                      carry is None and caucion is None)
+    # Rootless split has an independent third SHADOW owner and the canonical
+    # native fund handoff may retain holdings/subscriptions. Never pretend an
+    # FCI book is flat or pass rootless IDs through the old two-role contract.
+    rootless_closed = (type(state) is dict and state.get('market_closed') is True and
+                       state.get('rootless_native_fund_handoff_verified') is True and
+                       state.get('market_open_suspended') is not True and
+                       state.get('intraday_caucion') is not True and
+                       state.get('open_paper_carryover') is not True and
+                       state.get('pending_caucion') is not True and
+                       carry is None and caucion is None)
+    book_verified = (rootless_closed if rootless_admission else
+                     (closed or closed_pending_caucion or intraday or intraday_caucion or intraday_flat))
+    critical_key = 'critical_safety_verified' if rootless_admission else 'critical_healthy'
     if (type(state) is not dict or state.get('status') != 'DRAINED' or
-            state.get('owned_stopped') is not True or not (closed or closed_pending_caucion or intraday or intraday_caucion or intraday_flat) or
+            state.get('owned_stopped') is not True or not book_verified or
             state.get('lock_held') is not True or
             state.get('mode') != 'PRODUCTION_PAPER' or
             state.get('real_routes') != 'NOT_CALLED' or
             state.get('order_routing_blocked') is not True or
             state.get('inflight_absent') is not True or
-            state.get('critical_healthy') is not True or
+            state.get(critical_key) is not True or
             type(ids) is not dict or ids != expected_owned_ids or
             state.get('ppi_watch_accessed') is not False or
             type(state.get('real_orders_sent')) is not int or state['real_orders_sent'] != 0):

@@ -35,7 +35,17 @@ OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENC
 BATCH = 64
 MAX_SESSION_DECISIONS = 20000
 MAX_INPUT_BYTES = 262144
+# Minimum outer release timeout is 150 s. Preserve 45 s of Scalping scan,
+# 10 s of its publication, 5 s of final receipt and 15 s of other learning.
+# Keep the original 20 s manifest wall budget; later read operations are
+# individually bounded and all share the same processing deadline.
 MAX_SESSION_SECONDS = 20
+MAX_CLOSE_WALL_SECONDS = 75
+COUNTERFACTUAL_FAILURE_PHASES = frozenset({
+    "SOURCE_GUARD", "SOURCE_MANIFEST_CLOCKS", "SOURCE_MANIFEST_HASHES",
+    "SOURCE_DECISION_PAYLOADS", "DECISION_PROJECTION", "SOURCE_FACTUAL_FOLLOWUP",
+    "PROFILE_RESULTS", "SOURCE_IDENTITY_RECHECK", "PUBLICATION",
+})
 SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS closures(
@@ -148,37 +158,129 @@ def _writer(path):
         raise
 
 
-def _manifest(read, output, day, at):
-    # The index narrows ISO text even for legacy mixed UTC offsets. Compare exact
-    # aware instants in Python (SQLite julianday rounds at millisecond boundaries).
+class CloseBudgetError(SnapshotError):
+    """Safe stage-specific interruption; never publish an incomplete cut."""
+    def __init__(self, reason, phase):
+        super().__init__(reason)
+        self.failure_phase = phase
+
+
+class _ReadBudget:
+    def __init__(self, read, deadline):
+        self.read = read
+        self.deadline = deadline
+        self.manifest_deadline = None
+
+    def start_manifest(self):
+        # The original manifest's 20 s contract includes parse and hash work.
+        # Never renew it for a batch or for the second index/table pass.
+        if self.manifest_deadline is not None:
+            raise RuntimeError("COUNTERFACTUAL_MANIFEST_BUDGET_ALREADY_STARTED")
+        self.manifest_deadline = time.monotonic() + MAX_SESSION_SECONDS
+
+    def check(self, phase):
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise CloseBudgetError("COUNTERFACTUAL_PROCESSING_TIME_BUDGET", phase)
+        if (phase in {"SOURCE_MANIFEST_CLOCKS", "SOURCE_MANIFEST_HASHES"}
+                and self.manifest_deadline is not None and now >= self.manifest_deadline):
+            raise CloseBudgetError("DECISION_SESSION_READ_BUDGET", phase)
+
+    @contextmanager
+    def reading(self, phase):
+        self.check(phase)
+        manifest = phase in {"SOURCE_MANIFEST_CLOCKS", "SOURCE_MANIFEST_HASHES"}
+        deadline = min(self.deadline, self.manifest_deadline if manifest
+                       else time.monotonic() + MAX_SESSION_SECONDS)
+        interrupted = False
+
+        def progress():
+            nonlocal interrupted
+            interrupted = time.monotonic() >= deadline
+            return int(interrupted)
+
+        def budget_failure():
+            return CloseBudgetError("COUNTERFACTUAL_PROCESSING_TIME_BUDGET" if time.monotonic() >= self.deadline
+                                    else "DECISION_SESSION_READ_BUDGET", phase)
+
+        self.read.set_progress_handler(progress, 1000)
+        try:
+            yield
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+                raise
+            # Distinguish budget exhaustion from an independent interruption.
+            if not interrupted and time.monotonic() < deadline:
+                raise CloseBudgetError("SQLITE_INTERRUPT", phase) from exc
+            raise budget_failure() from exc
+        except ValueError as exc:
+            # Workspace identity deliberately sanitizes source SQLite errors.
+            # Its local interrupt must still invalidate the entire transaction.
+            if not interrupted:
+                raise
+            raise budget_failure() from exc
+        finally:
+            # Clear each statement-specific handler before later Python work,
+            # another source statement, rollback, or connection cleanup.
+            self.read.set_progress_handler(None, 0)
+        if interrupted or time.monotonic() >= deadline:
+            raise budget_failure()
+
+
+def _manifest(read, output, day, at, budget):
+    # The existing index covers clocks and keys, not payload_sha256. First
+    # inspect exactly those small index records across the lexical envelope;
+    # only read the frozen hash from the source table for the selected day.
+    # The BEGIN snapshot binds both passes; preserve the original digest order.
     low = (day - timedelta(days=1)).isoformat()
     high = (day + timedelta(days=2)).isoformat()
     output.execute("""CREATE TEMP TABLE input_cut(
         k TEXT PRIMARY KEY, stamp TEXT NOT NULL, instant TEXT NOT NULL, h TEXT NOT NULL) WITHOUT ROWID""")
     digest = sha256()
     count = 0
-    deadline = time.monotonic() + MAX_SESSION_SECONDS
-    read.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-    columns = [r["name"] for r in read.execute("PRAGMA index_info(idx_decision_evidence_captured)")]
-    if columns[:2] != ["captured_at", "decision_key"]:
-        raise SnapshotError("DECISION_SESSION_INDEX_REQUIRED")
-    sql = """SELECT decision_key,captured_at,payload_sha256 FROM decision_evidence_snapshots
-             INDEXED BY idx_decision_evidence_captured WHERE captured_at>=? AND captured_at<?
-             ORDER BY captured_at,decision_key"""
-    with closing(read.execute(sql, (low, high))) as rows:
-        for key, raw_time, fingerprint in rows:
-            instant = _clock(raw_time)
-            if instant.astimezone(ART).date() != day:
+    budget.start_manifest()
+    with budget.reading("SOURCE_MANIFEST_CLOCKS"):
+        columns = [r["name"] for r in read.execute("PRAGMA index_info(idx_decision_evidence_captured)")]
+        if columns[:2] != ["captured_at", "decision_key"]:
+            raise SnapshotError("DECISION_SESSION_INDEX_REQUIRED")
+        rows = read.execute("""SELECT decision_key,captured_at FROM decision_evidence_snapshots
+              INDEXED BY idx_decision_evidence_captured WHERE captured_at>=? AND captured_at<?
+              ORDER BY captured_at,decision_key""", (low, high))
+    with closing(rows):
+        while True:
+            with budget.reading("SOURCE_MANIFEST_CLOCKS"):
+                batch = rows.fetchmany(BATCH)
+            if not batch:
+                break
+            selected = []
+            for key, raw_time in batch:
+                budget.check("SOURCE_MANIFEST_CLOCKS")
+                instant = _clock(raw_time)
+                if instant.astimezone(ART).date() != day:
+                    continue
+                if instant > at:
+                    raise SnapshotError("DECISION_CLOCK_AFTER_CLOSE_CUT")
+                if not isinstance(key, str) or not key:
+                    raise SnapshotError("DECISION_KEY_MISSING")
+                if count + len(selected) >= MAX_SESSION_DECISIONS:
+                    raise CloseBudgetError("DECISION_SESSION_READ_BUDGET", "SOURCE_MANIFEST_CLOCKS")
+                selected.append((key, raw_time, instant.isoformat()))
+            if not selected:
                 continue
-            if instant > at:
-                raise SnapshotError("DECISION_CLOCK_AFTER_CLOSE_CUT")
-            if not isinstance(key, str) or not key:
-                raise SnapshotError("DECISION_KEY_MISSING")
-            if count >= MAX_SESSION_DECISIONS or time.monotonic() > deadline:
-                raise SnapshotError("DECISION_SESSION_READ_BUDGET")
-            output.execute("INSERT INTO input_cut VALUES(?,?,?,?)", (key, raw_time, instant.isoformat(), fingerprint))
-            digest.update(json.dumps([key, raw_time, fingerprint], separators=(",", ":")).encode() + b"\n")
-            count += 1
+            marks = ",".join("?" for _ in selected)
+            with budget.reading("SOURCE_MANIFEST_HASHES"):
+                hashes = {r[0]: (r[1], r[2]) for r in read.execute(f"""SELECT decision_key,captured_at,payload_sha256
+                    FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""", [r[0] for r in selected])}
+            for key, raw_time, stamp in selected:
+                budget.check("SOURCE_MANIFEST_HASHES")
+                row = hashes.get(key)
+                if not row or row[0] != raw_time:
+                    raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
+                fingerprint = row[1]
+                output.execute("INSERT INTO input_cut VALUES(?,?,?,?)", (key, raw_time, stamp, fingerprint))
+                digest.update(json.dumps([key, raw_time, fingerprint], separators=(",", ":")).encode() + b"\n")
+                count += 1
+    budget.check("SOURCE_MANIFEST_HASHES")
     return count, digest.hexdigest()
 
 
@@ -370,7 +472,7 @@ def _scalping_cycle_veto(read, payload, contract, cutoff):
             "cycle_attempted_at": event["attempted_at"], "cycle_sha256": sha256(raw.encode()).hexdigest()}
 
 
-def factual_followup(read, payload, cutoff, *, manifest=None):
+def factual_followup(read, payload, cutoff, *, manifest=None, strict_interrupt=False):
     """Post-close only. Link the exact PAPER position, never price a SHADOW fill.
 
     A Scalping signal and its later admission have different keys. The atomic
@@ -466,7 +568,11 @@ def factual_followup(read, payload, cutoff, *, manifest=None):
             return missing
         return result | {"state": "PAPER_CLOSED", "closed_at": position["closed_at"],
                          "net_pnl": position["net_pnl"], "close_reason": position["close_reason"]}
-    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
+    except sqlite3.Error as exc:
+        if strict_interrupt and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            raise
+        return missing
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
         return missing
 
 
@@ -557,17 +663,19 @@ def _insert_result(out, cid, raw, at):
         return payload
 
 
-def _run(source, out, at, day):
+def _run(source, out, at, day, deadline):
     stat = source.stat()
     with source_reader(source) as read:
+        budget = _ReadBudget(read, deadline)
         read.execute("BEGIN")
         try:
-            dataset = identity_from_connection(read)["dataset_id"]
-            guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
+            with budget.reading("SOURCE_GUARD"):
+                dataset = identity_from_connection(read)["dataset_id"]
+                guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
             if (not guard or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
                     or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
                 raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
-            expected, digest = _manifest(read, out, day, at)
+            expected, digest = _manifest(read, out, day, at, budget)
         finally:
             read.rollback()
         out.execute("""INSERT INTO closures(dataset,session,rules,source_dev,source_inode) VALUES(?,?,?,?,?)
@@ -591,7 +699,8 @@ def _run(source, out, at, day):
                     raise SnapshotError("LEARNING_POLICY_VERSION_DIVERGED")
         from rc6_counterfactual_results import materialize_cut
         if cut["manifest"] == digest:
-            materialize_cut(read, out, cut, at)
+            materialize_cut(read, out, cut, at, budget=budget)
+            budget.check("PUBLICATION")
             return dict(cut)
         changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
                  WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?,?))
@@ -603,11 +712,12 @@ def _run(source, out, at, day):
                  SELECT 1 FROM evidence WHERE closure_id=? AND decision_key=i.k) ORDER BY k""", (cid,))
         while batch := pending.fetchmany(BATCH):
             marks = ",".join("?" for _ in batch)
-            with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,
-                 CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END payload_json
-                 FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""",
-                                     [MAX_INPUT_BYTES, *(r[0] for r in batch)])) as cursor:
-                records = {r["decision_key"]: r for r in cursor}
+            with budget.reading("SOURCE_DECISION_PAYLOADS"):
+                with closing(read.execute(f"""SELECT decision_key,captured_at,payload_sha256,
+                     CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END payload_json
+                     FROM decision_evidence_snapshots WHERE decision_key IN ({marks})""",
+                                         [MAX_INPUT_BYTES, *(r[0] for r in batch)])) as cursor:
+                    records = {r["decision_key"]: r for r in cursor}
             # No source transaction is held during profile evaluation or result writes.
             for key, stamp, fingerprint in batch:
                 r = records.get(key)
@@ -615,17 +725,21 @@ def _run(source, out, at, day):
                     raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
                 if r["payload_json"] is None:
                     raise SnapshotError("DECISION_PAYLOAD_READ_BUDGET")
+                budget.check("DECISION_PROJECTION")
                 native = _insert_result(out, cid, r, at.isoformat())
                 if native:
-                    result = factual_followup(read, native, at, manifest=out)
+                    with budget.reading("SOURCE_FACTUAL_FOLLOWUP"):
+                        result = factual_followup(read, native, at, manifest=out, strict_interrupt=True)
                     out.execute("INSERT INTO factual_followups VALUES(?,?,?)", (cid, key, json.dumps(result)))
         kinds = dict(out.execute("SELECT kind,count(*) FROM evidence WHERE closure_id=? GROUP BY kind", (cid,)))
         counts = dict.fromkeys(OUTCOMES, 0)
         counts.update(out.execute("SELECT outcome,count(*) FROM comparisons WHERE closure_id=? GROUP BY outcome", (cid,)))
         n, aux = kinds.get("DECISION", 0), kinds.get("AUXILIARY", 0)
         after = source.stat()
+        with budget.reading("SOURCE_IDENTITY_RECHECK"):
+            still_dataset = identity_from_connection(read)["dataset_id"]
         if ((after.st_dev, after.st_ino) != (stat.st_dev, stat.st_ino)
-                or identity_from_connection(read)["dataset_id"] != dataset):
+                or still_dataset != dataset):
             raise SnapshotError("PAPER_SOURCE_REPLACED")
         alternatives = len(PROFILE_ORDER) if RULES == CONSERVATIVE_RULES else len(PROFILE_ORDER) - 1
         if n + aux != expected or sum(counts.values()) != n * alternatives:
@@ -636,11 +750,14 @@ def _run(source, out, at, day):
         out.execute("""INSERT INTO close_revisions SELECT id,revision,manifest,completed_at,release_sha,
                     inspected,decisions,auxiliary,counts FROM closures WHERE id=?""", (cid,))
         published = dict(out.execute("SELECT * FROM closures WHERE id=?", (cid,)).fetchone())
-        materialize_cut(read, out, published, at)
+        materialize_cut(read, out, published, at, budget=budget)
+        budget.check("PUBLICATION")
         return published
 
 
-def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False):
+def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False, deadline=None):
+    wall_deadline = time.monotonic() + MAX_CLOSE_WALL_SECONDS
+    deadline = min(deadline, wall_deadline) if deadline is not None else wall_deadline
     at = _clock(at)
     day = session or at.astimezone(ART).date()
     if (not isinstance(day, date) or not es_dia_habil_operativo(day)
@@ -662,13 +779,25 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                         (day.isoformat(), at.isoformat(), error))
         with out:
             attempt("RUNNING_OR_INTERRUPTED")
+        def run_session(session_day):
+            # Output joins, writes and summaries share the explicit processing
+            # deadline. Clear before savepoint rollback and failure publication.
+            out.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            try:
+                return _run(source, out, at, session_day, deadline)
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT and time.monotonic() >= deadline:
+                    raise CloseBudgetError("COUNTERFACTUAL_PROCESSING_TIME_BUDGET", "PUBLICATION") from exc
+                raise
+            finally:
+                out.set_progress_handler(None, 0)
         try:
             out.execute("BEGIN IMMEDIATE")
             if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
                     or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
                     or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
                 raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
-            cut = _run(source, out, at, day)
+            cut = run_session(day)
             problem = None
             if session is None:
                 previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?,?)
@@ -678,13 +807,20 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                     out.execute("SAVEPOINT previous_close")
                     try:
                         out.execute("DROP TABLE temp.input_cut")
-                        reconciled = _run(source, out, at, date.fromisoformat(previous[0]))
+                        reconciled = run_session(date.fromisoformat(previous[0]))
                         cut["previous_session"] = {"session": previous[0], "revision": reconciled["revision"]}
                     except (OSError, ValueError, sqlite3.Error) as exc:
+                        # SQLite can roll back the entire transaction when a
+                        # progress handler interrupts a DML statement. Do not
+                        # mask that typed failure with a nonexistent savepoint
+                        # or publish a revision that SQLite already discarded.
+                        if not out.in_transaction:
+                            raise
                         out.execute("ROLLBACK TO previous_close")
                         problem = f"RUEDA_{previous[0]}_{_error(exc)}"
                     finally:
-                        out.execute("RELEASE previous_close")
+                        if out.in_transaction:
+                            out.execute("RELEASE previous_close")
             attempt(problem)
             cut["reconciliation_error"] = problem
             out.commit()

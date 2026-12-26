@@ -712,6 +712,25 @@ class EvidenceFiles:
             finally:
                 tmp.unlink(missing_ok=True)
 
+    def _report_capacity(self, *, staged_bytes=0, staged_entry=False):
+        """Joined staging/live quota; diagnostic has no file names or contents."""
+        count, size = 0, 0
+        for path in self.root.iterdir():
+            count += 1
+            if count > 512:
+                break
+            size += path.lstat().st_size
+        return {"entries": count + int(staged_entry), "entry_limit": 512,
+                "bytes": size + staged_bytes, "byte_limit": self.maximum_bytes,
+                "staged_bytes": staged_bytes}
+
+    @staticmethod
+    def _check_report_capacity(capacity):
+        if capacity["entries"] > capacity["entry_limit"] or capacity["bytes"] > capacity["byte_limit"]:
+            error = ValueError("SHADOW_EVIDENCE_CAPACITY_REACHED")
+            error.rc6_capacity = dict(capacity)
+            raise error
+
     def write_streamed_report(self, payload, *, raw_limit=512 * 1024**2, immutable_shared_rows=()):
         """Store canonical full audit separately from the bounded hot-path view."""
         if self.lock is None:
@@ -725,6 +744,8 @@ class EvidenceFiles:
         def charge(name, wall, cpu):
             profile[name + '_seconds'] += time.monotonic() - wall
             profile[name + '_cpu_seconds'] += time.process_time() - cpu
+        admission = self._report_capacity(staged_entry=True)
+        self._check_report_capacity(admission)
         with tempfile.NamedTemporaryFile(dir=self.root, prefix=".computed-report.",
                 suffix=".tmp", delete=False) as stream:
             tmp = Path(stream.name)
@@ -747,6 +768,11 @@ class EvidenceFiles:
                         wall, cpu = time.monotonic(), time.process_time()
                         hasher.update(chunk)
                         zipped.write(chunk)
+                        # Gas gauge before the next block: actual buffered bytes,
+                        # including staging, may not exceed the live root quota.
+                        written = stream.tell()
+                        self._check_report_capacity({**admission, "bytes":admission["bytes"]+written,
+                                                     "staged_bytes":written})
                         charge('compress_hash', wall, cpu)
                 wall, cpu = time.monotonic(), time.process_time()
                 stream.flush()
@@ -754,9 +780,11 @@ class EvidenceFiles:
                 charge('fsync', wall, cpu)
                 name = "computed-" + hasher.hexdigest() + ".json.gz"
                 target = self.path(name)
-                files = list(self.root.iterdir())
-                if len(files) > 512 or sum(p.lstat().st_size for p in files) > self.maximum_bytes:
-                    raise ValueError("SHADOW_EVIDENCE_CAPACITY_REACHED")
+                # Reconcile exact current namespace (including staged file)
+                # after gzip trailer and fsync, not just the preflight estimate.
+                measured = self._report_capacity()
+                measured["staged_bytes"] = stream.tell()
+                self._check_report_capacity(measured)
                 if not target.exists():
                     tmp.replace(target)
                     directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)

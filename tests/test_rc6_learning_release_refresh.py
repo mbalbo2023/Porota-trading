@@ -141,7 +141,10 @@ def test_release_limits_scalping_publication_by_parent_slack(native, monkeypatch
     calls = []
     materialize = scalping.materialize_until_complete
     clock = SimpleNamespace(seconds=0)
-    monkeypatch.setattr(release, "time", SimpleNamespace(monotonic=lambda: clock.seconds))
+    import rc6_counterfactual_close as close
+    shared_clock = SimpleNamespace(monotonic=lambda: clock.seconds)
+    monkeypatch.setattr(release, "time", shared_clock)
+    monkeypatch.setattr(close, "time", shared_clock)
     fci = release._fci_metadata
 
     def timed_fci(store, now):
@@ -161,3 +164,24 @@ def test_release_limits_scalping_publication_by_parent_slack(native, monkeypatch
         assert receipt["scalping"] == {"state": "BLOCKED", "reason": "SCALPING_RETROSPECTIVE_TIME_BUDGET"}
     else:
         assert calls == [budget] and receipt["exit_code"] == 0
+
+
+def test_counterfactual_budget_failure_preserves_phase_in_host_receipt(native, monkeypatch):
+    from rc6_counterfactual_close import CloseBudgetError, COUNTERFACTUAL_FAILURE_PHASES
+    from scripts.porota_rootless_jobs import _learning_component_summary, LEARNING_COUNTERFACTUAL_FAILURE_PHASES
+
+    def fail(**kwargs):
+        assert "deadline" in kwargs
+        raise CloseBudgetError("DECISION_SESSION_READ_BUDGET", "SOURCE_MANIFEST_HASHES")
+
+    monkeypatch.setattr(release, "materialize", fail)
+    receipt = release.refresh()
+    assert receipt["exit_code"] == 2 and receipt["state"] == "PARTIAL"
+    assert receipt["counterfactual"] == {"state": "BLOCKED", "reason": "DECISION_SESSION_READ_BUDGET",
+                                         "failure_phase": "SOURCE_MANIFEST_HASHES"}
+    summarized = _learning_component_summary("counterfactual", receipt["counterfactual"])
+    assert summarized["reason"] == "DECISION_SESSION_READ_BUDGET"
+    assert summarized["failure_phase"] == "SOURCE_MANIFEST_HASHES"
+    assert LEARNING_COUNTERFACTUAL_FAILURE_PHASES == COUNTERFACTUAL_FAILURE_PHASES
+    unknown = _learning_component_summary("counterfactual", {"failure_phase": "/private/path"})
+    assert unknown["failure_phase"] is None
