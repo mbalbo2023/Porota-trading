@@ -1,0 +1,396 @@
+name: "RC6 #322 post-promotion CLOSED residency and scheduler READ_ONLY"
+on:
+  push:
+    branches: [audit/rc6-319-resource-rca-20261223]
+    paths: ['.github/workflows/rc6-319-transient-rca-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  resource-rca:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-319-resource-rca-20261223' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 09397b75adb2591c521fe05fb156f51eb061336f
+          path: installed-code
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: d28adf77a6bd92944cce258e419e0694782df2d0
+          path: audit-probe
+          persist-credentials: false
+      - name: Verify exact #322 promotion and immutable receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-26
+          repo=mbalbo2023/Porota-trading
+          product=__PRODUCT_SHA__
+          test "$(gh api repos/$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$product"
+          test "$(git -C installed-code rev-parse HEAD)" = 09397b75adb2591c521fe05fb156f51eb061336f
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = c9e2ae9a594e12d184c475fc515f3fc47252938c
+          test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
+          test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
+          run=__DEPLOY_RUN__
+          gh api repos/$repo/actions/runs/$run > "$RUNNER_TEMP/promote.json"
+          jq -e --arg product "$product" '.id==__DEPLOY_RUN__ and .run_number==__DEPLOY_NUMBER__ and .run_attempt==1 and .status=="completed" and .conclusion=="success" and .head_sha==$product and .path==".github/workflows/porota-deploy-v2-promote.yml"' "$RUNNER_TEMP/promote.json" >/dev/null
+          gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" > "$RUNNER_TEMP/receipts.json"
+          jq -e '[.artifacts[]|select(.name=="porota-runtime-__DEPLOY_RUN__-1" and .expired==false)]|length==1' "$RUNNER_TEMP/receipts.json" >/dev/null
+          artifact=$(jq -er '.artifacts[]|select(.name=="porota-runtime-__DEPLOY_RUN__-1" and .expired==false)|.id' "$RUNNER_TEMP/receipts.json")
+          digest=$(jq -er '.artifacts[]|select(.name=="porota-runtime-__DEPLOY_RUN__-1" and .expired==false)|.digest' "$RUNNER_TEMP/receipts.json")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh api repos/$repo/actions/artifacts/$artifact/zip > "$RUNNER_TEMP/runtime.zip"
+          printf '%s  %s\n' "${digest#sha256:}" "$RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          test "$(unzip -Z1 "$RUNNER_TEMP/runtime.zip" | grep -cx runtime.json)" = 1
+          unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
+          jq -n --argjson run "$run" --argjson artifact "$artifact" --arg digest "$digest" '{run_id:$run,artifact_id:$artifact,digest:$digest}' > "$RUNNER_TEMP/receipt-binding.json"
+      - name: One bounded passive successor process, resource and timer observation
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          python3 -B - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          receipt=json.loads((tmp/'runtime.json').read_bytes())
+          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'09397b75adb2591c521fe05fb156f51eb061336f','source_tree':'c9e2ae9a594e12d184c475fc515f3fc47252938c','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
+          assert all(receipt[k]==v for k,v in expected.items())
+          assert receipt['deployment_phases']['physical_installation']['state']=='DESPLEGADO'
+          assert receipt['deployment_phases']['initial_health']['state']=='VALIDADO_RUNTIME'
+          assert (receipt['operating_mode'],receipt['execution_mode'],receipt['shadow_isolated'],receipt['real_orders_sent'],receipt['health']['orders_guard'])==('PRODUCTION_PAPER','SIMULATION',True,0,'BLOCKED')
+          probe=Path('audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py').read_text().split('def main():',1)[0]
+          for label,key in (('PRODUCT','deployment_sha'),('SOURCE','source_sha'),('TREE','source_tree'),('ATTEMPT','attempt'),('IMAGE','image_id')):
+              probe+='\n'+label+'='+repr(expected[key])+'\n'
+          installed_at=receipt['deployment_phases']['physical_installation']['containers_started_at']
+          probe+='\nINSTALLED='+repr(installed_at)+'\n'
+          probe+=r'''
+          def post_audit():
+              import pwd, sqlite3, sys
+              from contextlib import closing
+              u=pwd.getpwuid(os.getuid())
+              assert u.pw_name=='porotaadmin' and os.getuid()==os.geteuid()
+              source=Path(u.pw_dir)/'.local/state/porota-rc6/releases'/SOURCE/'source'
+              assert source.is_dir() and not any(p.is_symlink() for p in (source,*source.parents))
+              sys.path.insert(0,str(source))
+              from scripts.porota_rootless_host import DB_RELATIVE,DEPLOY_ADMISSION_LOCK,Identity,database_snapshot,read_release_state,parse_env
+              from scripts.porota_rootless_jobs import scheduler_lock,verified_host
+              from scripts.rc6_operator_paper_rearm import trusted_operator_pause
+              from co_market_sessions_hf6 import byma_paper_spot_phase
+              user=Identity.current()
+              assert (user.state/DEPLOY_ADMISSION_LOCK).is_file()  # existing lock only, never create it
+              with scheduler_lock(user):
+                  state,_=read_release_state(user)
+                  assert (state['deployment_sha'],state['source_sha'],state['source_tree'],state['attempt'],state['image_id'])==(PRODUCT,SOURCE,TREE,ATTEMPT,IMAGE)
+                  assert (state['operating_mode'],state['execution_mode'],state['shadow_isolated'],state['real_orders_sent'],state['health']['orders_guard'])==('PRODUCTION_PAPER','SIMULATION',True,0,'BLOCKED')
+              dbpath=ROOT/DB_RELATIVE
+              def sqlite_ro_prepared(path, *, require_delete=False):
+                  # SQLite mode=ro alone may CREATE WAL/SHM when the WAL DB
+                  # was closed. Admit only an already usable native read
+                  # boundary. Never open a hot rollback journal for recovery.
+                  path=Path(path).absolute()
+                  if any(p.is_symlink() for p in (path,*path.parents)):
+                      return False
+                  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                  try:
+                      meta=os.fstat(fd); named=path.lstat()
+                      if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1 or
+                              (meta.st_dev,meta.st_ino)!=(named.st_dev,named.st_ino)):
+                          return False
+                      header=os.read(fd,100)
+                  finally:os.close(fd)
+                  if len(header)!=100 or header[:16]!=b'SQLite format 3\x00':return False
+                  wal=path.with_name(path.name+'-wal')
+                  shm=path.with_name(path.name+'-shm')
+                  journal=path.with_name(path.name+'-journal')
+                  present=lambda p:p.exists() or p.is_symlink()
+                  if present(journal):return False
+                  if header[18:20]==b'\x01\x01':
+                      return not present(wal) and not present(shm)
+                  if require_delete or header[18:20]!=b'\x02\x02':
+                      return False
+                  # Already-existing regular WAL sidecars required; no
+                  # fallback to immutable mode that would omit live WAL.
+                  for sidecar in (wal,shm):
+                      if not present(sidecar) or sidecar.is_symlink():return False
+                      sm=sidecar.lstat()
+                      if not stat.S_ISREG(sm.st_mode) or sm.st_nlink!=1:return False
+                  return True
+              assert sqlite_ro_prepared(dbpath)
+              manager,verified,_=verified_host(ROOT,user)
+              assert state==verified
+              assert sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
+              def guarded_state():
+                  now=datetime.now(timezone.utc)
+                  assert byma_paper_spot_phase(now)=='CLOSED'
+                  pause=trusted_operator_pause(now=now,context='rootless_host') or {}
+                  assert pause.get('status')=='PAPER_PAUSED_BY_OPERATOR'
+                  assert sqlite_ro_prepared(dbpath)
+                  with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+                      db.execute('PRAGMA query_only=ON')
+                      row=db.execute('SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1').fetchone()
+                      assert row and row[:2]==('PRODUCTION_PAPER',0) and type(row[1]) is int and row[2] in {'MARKET_CLOSED','CLOSED'}
+                      assert db.total_changes==0
+                  return {'phase':'CLOSED','observer_session_state':row[2],'status':pause['status'],'receipt_sha256':pause.get('receipt_sha256')}
+              def pids():
+                  result={}
+                  for role in ('observer','dashboard','shadow'):
+                      ctr=manager.check_role(state,role)
+                      assert ctr['State']['Running'] is True and ctr['Image']==IMAGE
+                      result[role]=ctr['State']['Pid']
+                  return result
+              guard=guarded_state()
+              initial=pids()
+              before=resource_snapshot(dbpath,initial)
+              start=time.monotonic()
+              time.sleep(max(0,30-(time.monotonic()-start)))
+              after_pids=pids()
+              assert after_pids==initial
+              after=resource_snapshot(dbpath,after_pids)
+              resources=resource_delta(before,after)
+              assert 29.9<=resources['elapsed_s']<=60
+              def optional(fn):
+                  try:return fn()
+                  except Exception as exc:return {'state':'NO_VERIFICADO','error':type(exc).__name__}
+              # Bounded exact container-config policy receipt, not a claim of a live
+              # broker's internal state or portfolio-wide risk coverage. Only allowlisted
+              # numeric/enumerated non-secret policy values are emitted.
+              def risk_policy_config():
+                  import re
+                  from decimal import Decimal
+                  from de_concurrent_risk_capacity_hf6 import derive_emergency_position_cap
+                  obs=manager.check_role(state,'observer')
+                  env=parse_env('\n'.join(obs['Config']['Env']))
+                  nums=('PAPER_RISK_PER_TRADE','PAPER_MAX_OPEN_POSITIONS','PAPER_MAX_POSITION_PCT','PAPER_MAX_TOTAL_EXPOSURE_PCT','PAPER_DAILY_SOFT_STOP_PCT','MAX_DAILY_LOSS_PCT','PAPER_MAX_POSITIONS_PER_SECTOR','PAPER_STOP_LOSS_PCT','PAPER_TARGET_GAIN_PCT','PAPER_MAX_HOLD_MINUTES','PAPER_SCALPING_RISK_PER_TRADE','PAPER_SCALPING_MAX_OPEN_POSITIONS','PAPER_SCALPING_MAX_HOLD_MINUTES','PAPER_SCALPING_STOP_LOSS_PCT','PAPER_SCALPING_TARGET_GAIN_PCT','PAPER_SCALPING_MIN_NET_MARGIN','PAPER_SCALPING_MAX_SPREAD','PAPER_MIN_NET_REWARD_RISK','PAPER_FCI_MAX_BUDGET_SHARE')
+                  enums={'PAPER_EOD_POLICY':{'FORCE_CLOSE'},'PAPER_SPOT_CARRY_POLICY':{'RISK_CHECKED_NEXT_SESSION'},'PAPER_SECTOR_CONCENTRATION_POLICY':{'BINDING','ALERT_ONLY','OBSERVATION_ONLY'}}
+                  result={}
+                  missing=[]
+                  for key in nums:
+                      v=env.get(key,'')
+                      if re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,10})?',v) and Decimal(v).is_finite():
+                          result[key]=v
+                      else:missing.append(key)
+                  for key,allowed in enums.items():
+                      if env.get(key) in allowed:result[key]=env[key]
+                      else:missing.append(key)
+                  config=env.get('PAPER_EMERGENCY_MAX_OPEN_POSITIONS','')
+                  if config in {'AUTO','DERIVED'} or re.fullmatch(r'[1-9][0-9]{0,5}',config):
+                      result['PAPER_EMERGENCY_MAX_OPEN_POSITIONS']=config
+                  else:missing.append('PAPER_EMERGENCY_MAX_OPEN_POSITIONS')
+                  if missing:
+                      return {'state':'NO_VERIFICADO','config':result,'missing_or_invalid':missing}
+                  cap,origin=derive_emergency_position_cap(soft_stop_pct=result['PAPER_DAILY_SOFT_STOP_PCT'],risk_per_trade_fraction=result['PAPER_RISK_PER_TRADE'],configured=config)
+                  return {'state':'OBSERVED_CONTAINER_CONFIG','config':result,'derived_emergency_count':cap,'derived_count_origin':origin,'broker_internal_state':'NO_VERIFICADO','wealth_aggregate_control':'NO_VERIFICADO'}
+              risk_config=optional(risk_policy_config)
+              # Current/last retained DailyRisk evidence; indexed date only,
+              # bounded four currency rows. Does not run the risk engine.
+              def risk_row_receipt():
+                  from decimal import Decimal, InvalidOperation
+                  from zoneinfo import ZoneInfo
+                  def amount(v):
+                      try:
+                          d=Decimal(str(v))
+                          return d if d.is_finite() else None
+                      except (InvalidOperation,ValueError,TypeError):return None
+                  if not sqlite_ro_prepared(dbpath):
+                      return {'state':'NO_VERIFICADO','reason':'PAPER_DB_READ_BOUNDARY_UNVERIFIED'}
+                  with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+                      db.execute('PRAGMA query_only=ON')
+                      day=db.execute('SELECT MAX(day) FROM paper_daily_risk').fetchone()[0]
+                      if not day:return {'state':'NO_VERIFICADO','reason':'NO_DAILY_RISK_ROWS'}
+                      rows=db.execute("SELECT currency,state,baseline_equity,last_equity,daily_pnl,loss_budget,limit_pct,evaluated_at,latched_at FROM paper_daily_risk WHERE day=? ORDER BY currency LIMIT 5",(day,)).fetchall()
+                      assert len(rows)<=4 and db.total_changes==0
+                  report=[]
+                  for currency,status,base,last,pnl,budget,limit,evaluated,latch in rows:
+                      assert currency in {'ARS','USD','USD_MEP','USD_CCL'}
+                      base,last,pnl,budget,limit=map(amount,(base,last,pnl,budget,limit))
+                      missing=[]
+                      if base is None or base<=0:missing.append('baseline_equity')
+                      if last is None:missing.append('last_equity')
+                      if pnl is None:missing.append('daily_pnl')
+                      if budget is None or budget<0:missing.append('loss_budget')
+                      if limit is None or not 0<limit<=100:missing.append('limit_pct')
+                      try:
+                          when=datetime.fromisoformat(evaluated)
+                          causal=when.tzinfo is not None and when<=datetime.now(timezone.utc)
+                      except (ValueError,TypeError):causal=False
+                      if not causal:missing.append('evaluated_at')
+                      report.append({'currency':currency,'source_state':status if status in {'READY','STALE','STALE_MARKS','LATCHED','HOLD','UNVERIFIED','NO_VERIFICADO','CONFIG_CHANGED','BASELINE_UNAVAILABLE','NO_CAPITAL','MARGIN_DEFICIT','INVALID_LEDGER','CLOCK_ROLLBACK'} else 'OTHER_RECORDED_STATE','basis_fields_present':not missing,'missing':missing,'latch_recorded':bool(latch) or status=='LATCHED','evaluated_at':evaluated if causal else None})
+                  return {'state':'OBSERVED_RETAINED_ROWS','last_day':day,'current_session_evaluation':day==datetime.now(timezone.utc).astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date().isoformat(),'rows':report,'aggregate_wealth':'NO_VERIFICADO'}
+              risk_rows=optional(risk_row_receipt)
+              # Reuse exact installed, read-only scheduler projection. No service is started.
+              scheduler=optional(bounded_cadence) or {'state':'NO_VERIFICADO'}
+              shadow_ctr=manager.check_role(state,'shadow')
+              env=parse_env('\n'.join(shadow_ctr['Config']['Env']))
+              enabled={'true':True,'false':False}.get(env.get('POROTA_SHADOW_DEFERRED_LEARNING','false').lower())
+              assert type(enabled) is bool
+              from cg_paper_workspace import artifact_root
+              artifact=artifact_root(dbpath)
+              now=datetime.now(timezone.utc)
+              def custody_status():
+                  from scripts.rc6_deferred_deploy_continuity import observe
+                  # Exact deferred journal and planned-session ledger are
+                  # DELETE-mode stores. Verify headers before their installed
+                  # mode=ro readers, including the bridge's nested seal read.
+                  for directory, deferred, limit in (
+                      (artifact/'dynamic-shadow-deferred',True,64),
+                      (artifact/'paper-operational-selection'/'planned-sequences',False,192)):
+                      if directory.is_symlink():return {'state':'NO_VERIFICADO','reason':'CUSTODY_ALIAS'}
+                      if not directory.exists():continue
+                      with os.scandir(directory) as items:
+                          for i,item in enumerate(items):
+                              if i>=limit:return {'state':'NO_VERIFICADO','reason':'CUSTODY_READ_BOUND'}
+                              if deferred:db=Path(item.path)/'shadow-cuts.sqlite'
+                              elif item.name.endswith('.sqlite'):db=Path(item.path)
+                              else:continue
+                              if not sqlite_ro_prepared(db,require_delete=True):
+                                  return {'state':'NO_VERIFICADO','reason':'CUSTODY_DELETE_READ_BOUNDARY_UNVERIFIED'}
+                  row=observe(dbpath,enabled=enabled,source_sha=SOURCE,source_tree=TREE,now=now)
+                  return {k:row.get(k) for k in ('state','phase','enabled','epoch_count','bridged_count','bytes_total','checked_at')}
+              custody=optional(custody_status)
+              archive_root=artifact/'dynamic-shadow-deferred-archive'
+              def bounded_archive_inventory():
+                  from rc6_shadow_runtime.deferred_archive import archive_inventory
+                  if archive_root.exists():
+                      with os.scandir(archive_root) as items:
+                          if any(i>=64 for i,_ in enumerate(items)):
+                              return {'state':'NO_VERIFICADO','reason':'AUDIT_ARCHIVE_64_ENTRY_BOUND'}
+                  return archive_inventory(artifact)
+              custody['archive']=optional(bounded_archive_inventory) or {'state':'NO_VERIFICADO'}
+              def metadata_status():
+                  from rc6_shadow_runtime.persistence import EvidenceFiles
+                  files=EvidenceFiles(artifact/'dynamic-shadow',payload_limit=131072)
+                  row=files.read('status.json')
+                  if not isinstance(row,dict) or row.get('real_orders_sent')!=0 or row.get('real_routes')!='NOT_CALLED':
+                      return {'state':'NO_VERIFICADO'}
+                  # Never output raw learned reports, symbols or payloads.
+                  result={k:row[k] for k in ('status','state','as_of','source_sha','source_tree','phase','real_orders_sent','real_routes') if k in row}
+                  # A previous release's status is not proof of current SHADOW.
+                  shadow_births=[birth for (pid,birth),v in after.get('_processes',{}).items() if v.get('container')=='shadow' and v.get('role')=='SHADOW']
+                  try:
+                      observed=datetime.fromisoformat(row['as_of'])
+                      uptime=float(_bounded_file('/proc/uptime',128).split()[0])
+                      age=uptime-shadow_births[0]/os.sysconf('SC_CLK_TCK')
+                      result['after_worker_start']=len(shadow_births)==1 and 0<=(datetime.now(timezone.utc)-observed).total_seconds()<=age
+                  except (OSError,ValueError,TypeError,AttributeError,KeyError,IndexError):result['after_worker_start']=False
+                  return result
+              custody['shadow_status']=optional(metadata_status) or {'state':'NO_VERIFICADO'}
+              def cf_metadata():
+                  from rc6_counterfactual_close import read_page,DB_NAME
+                  report_db=artifact/'reports'/DB_NAME
+                  if not report_db.exists() and not report_db.is_symlink():
+                      return {'state':'NO_VERIFICADO','reason':'COUNTERFACTUAL_NO_PUBLISHED_STORE'}
+                  if not sqlite_ro_prepared(dbpath) or not sqlite_ro_prepared(report_db):
+                      return {'state':'NO_VERIFICADO','reason':'COUNTERFACTUAL_NO_MUTATION_READ_BOUNDARY_UNVERIFIED'}
+                  # The product reader binds its supplied path to PAPER_V17_DB_PATH.
+                  # SSH starts in the account's home; never rely on its working directory.
+                  previous=os.environ.get('PAPER_V17_DB_PATH')
+                  os.environ['PAPER_V17_DB_PATH']=str(dbpath)
+                  try:row=read_page(as_of=now,offset=0,limit=1,db_path=dbpath)
+                  finally:
+                      if previous is None:os.environ.pop('PAPER_V17_DB_PATH',None)
+                      else:os.environ['PAPER_V17_DB_PATH']=previous
+                  if not isinstance(row,dict):return {'state':'NO_VERIFICADO'}
+                  result={k:row.get(k) for k in ('state','as_of','session','revision','rules','total','decision_total')}
+                  try:result['publication_since_install']=datetime.fromisoformat(INSTALLED)<=datetime.fromisoformat(row['as_of'])<=now
+                  except (TypeError,ValueError,KeyError):result['publication_since_install']=None
+                  return result
+              cf=optional(cf_metadata) or {'state':'NO_VERIFICADO'}
+              # Physical metadata only: #322 deployment already hash-verified the full COLD pack.
+              # Re-reading the 233 MB pack here would contaminate the passive resource observation.
+              cold=[]
+              for entry in state.get('cold2_custody',[])[:64]:
+                  identity=entry.get('identity',{})
+                  snapshot=identity.get('snapshot_id','')
+                  if not isinstance(snapshot,str) or not re.fullmatch('[a-f0-9]{32}',snapshot):
+                      cold.append({'state':'NO_VERIFICADO'}); continue
+                  path=ROOT/'data/deploy'/('rc6-failed-cold-'+snapshot)
+                  def archive_metadata():
+                      assert not any(p.is_symlink() for p in (path,*path.parents))
+                      from scripts.rc6_cold2_successor import old
+                      manifest=old.envelope(path/('manifest-'+snapshot+'.json'),cold=True)
+                      assert old.sha(path/('manifest-'+snapshot+'.json'))==identity['manifest_file_sha256']
+                      pack=path/(snapshot+'.pack')
+                      st=pack.lstat()
+                      assert stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not pack.is_symlink()
+                      saved=manifest['pack_identity']
+                      assert isinstance(saved,list) and len(saved)==5
+                      assert [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns]==saved[:4]
+                      assert st.st_size==identity['pack_bytes'] and manifest['pack_sha256']==identity['pack_sha256']
+                      assert entry.get('archive_verification',{}).get('state')=='PRESERVED'
+                      return {'state':'METADATA_MATCH','pack_bytes':st.st_size,'pack_sha256_from_deploy_receipt':identity['pack_sha256'],'same_inode_mtime_size':True,'fresh_full_pack_hash':'NOT_REPEATED'}
+                  cold.append(optional(archive_metadata) or {'state':'NO_VERIFICADO'})
+              assert guarded_state()==guard
+              with scheduler_lock(user):
+                  current,_=read_release_state(user)
+                  assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
+              assert pids()==initial
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows}
+          try:
+              print(json.dumps(post_audit(),allow_nan=False))
+          except Exception as error:
+              print(json.dumps({'state':'NO_VERIFICADO','error':type(error).__name__}))
+          '''
+          compile(probe,'post_audit','exec')
+          sys.path.insert(0,str(Path('installed-code').resolve()))
+          from scripts.porota_actions_host import connection,ssh_run
+          with connection(os.environ) as (ssh,_,target):
+              received=ssh_run(ssh,['/usr/bin/python3','-I','-B','-'],data=probe.encode(),timeout=140)
+          assert received.returncode==0 and len(received.stdout)<=4*1024*1024
+          data=json.loads(received.stdout)
+          data['promotion_receipt']=json.loads((tmp/'receipt-binding.json').read_bytes())
+          (tmp/'post-audit-322.json').write_text(json.dumps(data,allow_nan=False,sort_keys=True)+'\n')
+          print('RC6_SUCCESSOR_POST_AUDIT',data.get('state'),'real_orders_sent',data.get('real_orders_sent'),'window',data.get('resources',{}).get('elapsed_s'),'scheduler',data.get('scheduler',{}).get('state'),'error_class',data.get('error'))
+          assert data.get('state')=='OBSERVED' and data.get('real_orders_sent')==0 and data.get('host_mutations')==0 and data.get('provider_requests')==0
+          assert all(data[k]==v for k,v in expected.items()) and data['safety']['phase']=='CLOSED'
+          # Structured, sanitized text projection for connector reads, not just ZIP.
+          # No raw file paths, argv, environment, PID, account data, symbol or order detail.
+          def log(label,payload):
+              print(label,json.dumps(payload,sort_keys=True,allow_nan=False,separators=(',',':')))
+          r=data['resources']
+          log('POST_AUDIT_BINDING',{'promotion_receipt':data['promotion_receipt'],**{k:data[k] for k in expected},'cut_at_utc':data['cut_at_utc'],'safety':data['safety']})
+          log('POST_AUDIT_HOST',{k:r.get(k) for k in ('status','elapsed_s','host_psi_percent','host_cpu','host_memory_kib_start','host_memory_kib_end','host_swap_page_delta','exact_db_device_delta','wal_bytes_start','wal_bytes_end','host_memory_breakdown_kib_start','host_memory_breakdown_kib_end')})
+          log('POST_AUDIT_CGROUP',{'roles':r.get('roles'),'start':r.get('cgroup_memory_breakdown_bytes_start'),'end':r.get('cgroup_memory_breakdown_bytes_end')})
+          pc=r.get('process_role_census',{})
+          log('POST_AUDIT_PROCESS_CENSUS',{k:pc.get(k) for k in ('state','visibility_start','visibility_end','processes_new','processes_gone','matching_pids_births')})
+          for row in pc.get('rows',[]):
+              log('POST_AUDIT_ROLE',{k:row.get(k) for k in ('container','role','cpu_cores_mean','rss_kib_start','rss_kib_end','pss_kib_start','pss_kib_end','rollup_kib_start','rollup_kib_end','io_delta')})
+          osr=r.get('os_process_census',{})
+          log('POST_AUDIT_OS_CENSUS',{k:osr.get(k) for k in ('state','matched','new','gone','cpu_count_online_python','os_matched_cpu_cores_mean','porota_cgroup_cpu_cores_mean','approx_cpu_cores_residual')})
+          for row in osr.get('rows',[])[:32]:
+              log('POST_AUDIT_OS_ROLE',{k:row.get(k) for k in ('role','cpu_cores_mean','rss_kib_start','rss_kib_end','rollup_kib_start','rollup_kib_end')})
+          sch=data['scheduler']
+          log('POST_AUDIT_SCHEDULER',{k:sch.get(k) for k in ('state','observed_units','requested_units')})
+          for unit,row in sorted(sch.get('timers',{}).items()):
+              log('POST_AUDIT_TIMER',{'unit':unit,**{k:row.get(k) for k in ('role','load','active','enabled','binding','service_expected','last_trigger_at','next_realtime_at','next_monotonic_at','service')}})
+          for unit,row in sorted(sch.get('services',{}).items()):
+              if row.get('active') in {'active','activating','failed'}:
+                  log('POST_AUDIT_ACTIVE_SERVICE',{'unit':unit,**row})
+          log('POST_AUDIT_CUSTODY',data['shadow_custody'])
+          log('POST_AUDIT_COLD2',data['cold2_custody_metadata'])
+          log('POST_AUDIT_COUNTERFACTUAL',data['counterfactual_current'])
+          log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
+          log('POST_AUDIT_RISK_ROWS',data['risk_row_receipt'])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-322-post-audit-${{ github.run_id }}
+          path: ${{ runner.temp }}/post-audit-322.json
+          if-no-files-found: error
+          retention-days: 30
