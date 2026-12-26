@@ -1233,6 +1233,20 @@ jobs:
                   except (OSError,ValueError,TypeError,AttributeError,KeyError,IndexError):result['after_worker_start']=False
                   return result
               custody['shadow_status']=optional(metadata_status) or {'state':'NO_VERIFICADO'}
+              # Distinguish previous security evidence from current parked liveness.
+              # One bounded status read after both resource endpoints, no SQLite.
+              def prior_safety_audit():
+                  from rc6_shadow_runtime.daily_work import read_prior_safety
+                  row=read_prior_safety(artifact/'dynamic-shadow',datetime.now(timezone.utc))
+                  assert isinstance(row,dict) and set(row)=={'scope','state','status_receipt_at','real_orders_sent','provider_requests','real_routes'}
+                  assert row['scope']=='LAST_RETAINED_SHADOW_STATUS_NOT_CURRENT'
+                  assert row['state'] in {'PRIOR_SAFE_OBSERVATION','PRIOR_UNSAFE_OBSERVATION','PRIOR_SAFETY_UNKNOWN','NO_PRIOR_RECEIPT'}
+                  assert all(row[k] is None or (type(row[k]) is int and row[k]>=0) for k in ('real_orders_sent','provider_requests'))
+                  assert row['real_routes'] is None or row['real_routes'] in ('NOT_CALLED','CALLED')
+                  unsafe=any(type(row[k]) is int and row[k]>0 for k in ('real_orders_sent','provider_requests')) or row['real_routes']=='CALLED'
+                  assert unsafe==(row['state']=='PRIOR_UNSAFE_OBSERVATION')
+                  return row
+              custody['shadow_prior_safety']=optional(prior_safety_audit)
               def cf_metadata():
                   from rc6_counterfactual_close import read_page,DB_NAME
                   report_db=artifact/'reports'/DB_NAME
