@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 09397b75adb2591c521fe05fb156f51eb061336f
+          ref: efca43f3ec1394c09b9328a298f5f149c0e65a8a
           path: installed-code
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -38,8 +38,8 @@ jobs:
           repo=mbalbo2023/Porota-trading
           product=__PRODUCT_SHA__
           test "$(gh api repos/$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$product"
-          test "$(git -C installed-code rev-parse HEAD)" = 09397b75adb2591c521fe05fb156f51eb061336f
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = c9e2ae9a594e12d184c475fc515f3fc47252938c
+          test "$(git -C installed-code rev-parse HEAD)" = efca43f3ec1394c09b9328a298f5f149c0e65a8a
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 107a0c0722856325bb96ea2e01d248cf9a7d0895
           test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
           test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
           run=__DEPLOY_RUN__
@@ -69,7 +69,7 @@ jobs:
           from pathlib import Path
           tmp=Path(os.environ['RUNNER_TEMP'])
           receipt=json.loads((tmp/'runtime.json').read_bytes())
-          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'09397b75adb2591c521fe05fb156f51eb061336f','source_tree':'c9e2ae9a594e12d184c475fc515f3fc47252938c','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
+          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'efca43f3ec1394c09b9328a298f5f149c0e65a8a','source_tree':'107a0c0722856325bb96ea2e01d248cf9a7d0895','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
           assert all(receipt[k]==v for k,v in expected.items())
           assert receipt['deployment_phases']['physical_installation']['state']=='DESPLEGADO'
           assert receipt['deployment_phases']['initial_health']['state']=='VALIDADO_RUNTIME'
