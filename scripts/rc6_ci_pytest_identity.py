@@ -19,12 +19,21 @@ import stat
 import sys
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 from scripts.rc6_ci_shard_quorum import manifest, ShardQuorumRed, _NODEID_REASON_CODES
 
 
 PROPERTY = "rc6_nodeid_sha256"
 FAILURE_DETAIL_LIMIT = 32
+# Only fixed local SDK scope guard codes; never an exception message from
+# arbitrary test/plugin code or an untrusted path/credential.
+SDK_SCOPE_FINISH_REASONS = frozenset({
+    "SDK_ACTIVE_OVERLAY_PATH", "SDK_ACTIVE_DISTRIBUTION_PRESENT",
+    "SDK_ACTIVE_MODULE_PRESENT", "SDK_SCOPE_INVALID",
+    "SDK_ARCHIVE_OVERLAY_REQUIRED", "SDK_ARCHIVE_DISTRIBUTION_SCOPE",
+    "SDK_ARCHIVE_MODULE_SCOPE", "SDK_SCOPE_RECEIPT_TARGET",
+})
 _LAST_ACTIVE_MODULE = None
 
 
@@ -41,7 +50,15 @@ def pytest_configure(config):
 def pytest_sessionfinish(session, exitstatus):
     if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE") and int(exitstatus) == 0:
         from scripts.rc6_ci_sdk_partition import finish_scope
-        finish_scope()
+        try:
+            finish_scope()
+        except Exception as error:
+            # Pytest can exit 1 from sessionfinish without invoking either
+            # pytest_exception_interact or pytest_internalerror. Preserve a
+            # bounded source-only diagnostic and the original nonzero exit.
+            _record_internalerror(SimpleNamespace(type=type(error), value=error),
+                                  phase="sessionfinish")
+            raise
 
 
 def nodeid_digest(nodeid: str) -> str:
@@ -208,11 +225,12 @@ def pytest_exception_interact(node, call, report):
         pass
 
 def pytest_internalerror(excrepr, excinfo):
-    """Persist a PRIVATE sanitized pytest INTERNAL_ERROR cause, fail-closed.
+    """Persist a PRIVATE sanitized pytest INTERNAL_ERROR cause, fail-closed."""
+    _record_internalerror(excinfo)
 
-    Never copy raw traceback, credentials, parameters or node IDs. The hook
-    itself must not create another Python exception during emergency handling.
-    """
+
+def _record_internalerror(excinfo, *, phase=None):
+    """Never copy raw traceback, credentials, parameters or node IDs."""
     target = os.environ.get("RC6_CI_INTERNAL_ERROR_PATH", "")
     if not (_enabled() and target):
         return
@@ -227,6 +245,11 @@ def pytest_internalerror(excrepr, excinfo):
         # Reuse an existing fixed reason identifier, not arbitrary exception
         # text or private nodeid values. Do not relax any length/UTF8 rule.
         error = getattr(excinfo, "value", None)
+        if phase == "sessionfinish":
+            receipt["phase"] = phase
+            from scripts.rc6_ci_sdk_partition import SDKPartitionError
+            if isinstance(error, SDKPartitionError) and str(error) in SDK_SCOPE_FINISH_REASONS:
+                receipt["sdk_scope_reason"] = str(error)
         if isinstance(error, ShardQuorumRed):
             marker = "RC6_SHARD_QUORUM_RED:"
             msg = str(error)

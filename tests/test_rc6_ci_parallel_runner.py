@@ -608,6 +608,79 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertEqual(len([cmd for cmd in fake.calls
                               if any(arg.startswith("--junitxml=") for arg in cmd)]), 1)
 
+    def test_sdk_scope_sessionfinish_red_is_typed_without_overwriting_receipt(self):
+        from scripts import rc6_ci_sdk_partition as sdk
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            target = Path(directory) / "internalerror.json"
+            scope = Path(directory) / "sdk-scope.json"
+            scope.write_text("EXISTING_PRIVATE_RECEIPT", encoding="utf-8")
+            with patch.dict(os.environ, {
+                    "RC6_CI_IDENTITY_PROOF": "1",
+                    "RC6_CI_INTERNAL_ERROR_PATH": str(target),
+                    "RC6_CI_SDK_SCOPE": "ACTIVE",
+                    "RC6_CI_SDK_SCOPE_RECEIPT": str(scope)}), \
+                 patch.object(sdk, "_sdk_scope_check", return_value={}):
+                with self.assertRaisesRegex(sdk.SDKPartitionError, "SDK_SCOPE_RECEIPT_TARGET"):
+                    identity.pytest_sessionfinish(None, 0)
+            receipt = runner._verified_internalerror_sidecar(target, REPO)
+            self.assertEqual(receipt["phase"], "sessionfinish")
+            self.assertEqual(receipt["exception_type"], "SDKPartitionError")
+            self.assertEqual(receipt["sdk_scope_reason"], "SDK_SCOPE_RECEIPT_TARGET")
+            self.assertEqual(receipt["source_file"], "scripts/rc6_ci_sdk_partition.py")
+            self.assertEqual(scope.read_text(), "EXISTING_PRIVATE_RECEIPT")
+            self.assertNotIn("PRIVATE", target.read_text())
+            self.assertEqual(target.stat().st_mode & 0o077, 0)
+
+    def test_sessionfinish_exit1_stops_before_next_shard_with_no_failed_test(self):
+        fake = FakePytest(require_parallel=False)
+
+        def sessionfinish(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if any(arg.startswith("--junitxml=") for arg in argv):
+                path = Path(env["RC6_CI_INTERNAL_ERROR_PATH"])
+                path.write_text(json.dumps({
+                    "schema": "rc6.pytest.internalerror.v1",
+                    "exception_type": "SDKPartitionError",
+                    "phase": "sessionfinish",
+                    "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+                    "source_file": "scripts/rc6_ci_sdk_partition.py",
+                    "source_line": 165}))
+                path.chmod(0o600)
+                return subprocess.CompletedProcess(argv, 1, "PRIVATE_TEST", "PRIVATE_TRACE")
+            return result
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", sessionfinish):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=2,
+                               max_workers=1, output_junit=Path(directory) / "combined.xml")
+        error = caught.exception
+        self.assertEqual(error.reason, "SHARD_PYTEST_INTERNAL_ERROR")
+        self.assertEqual(error.process_exit_code, 1)
+        self.assertEqual(error.internal_error, {
+            "exception_type": "SDKPartitionError", "phase": "sessionfinish",
+            "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+            "source_file": "scripts/rc6_ci_sdk_partition.py", "source_line": 165})
+        self.assertEqual(error.failed_test_bases, [])
+        self.assertNotIn("PRIVATE", str(error))
+        self.assertEqual(len([cmd for cmd in fake.calls
+                              if any(arg.startswith("--junitxml=") for arg in cmd)]), 1)
+
+    def test_sessionfinish_sidecar_rejects_untrusted_scope_reason(self):
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            path = Path(directory) / "internalerror.json"
+            for variant in (
+                    {"phase": "PRIVATE"},
+                    {"phase": "sessionfinish", "sdk_scope_reason": "PRIVATE"},
+                    {"sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET"},
+                    {"phase": "sessionfinish", "exception_type": "RuntimeError",
+                     "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET"}):
+                record = {"schema": "rc6.pytest.internalerror.v1",
+                          "exception_type": "SDKPartitionError", **variant}
+                path.write_text(json.dumps(record), encoding="utf-8")
+                path.chmod(0o600)
+                self.assertIsNone(runner._verified_internalerror_sidecar(path, REPO))
+
     def test_internalerror_sidecar_disallows_private_forgery_and_symlink(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
             path = Path(directory) / "internalerror.json"
@@ -863,6 +936,9 @@ class TestParallelProofRunner(unittest.TestCase):
     def test_new_diagnostic_regressions_are_real_unittest_members(self):
         required = ("test_pytest_internalerror_hook_writes_private_typed_receipt",
                     "test_pytest_internalerror_exit3_stops_before_next_shard",
+                    "test_sdk_scope_sessionfinish_red_is_typed_without_overwriting_receipt",
+                    "test_sessionfinish_exit1_stops_before_next_shard_with_no_failed_test",
+                    "test_sessionfinish_sidecar_rejects_untrusted_scope_reason",
                     "test_internalerror_sidecar_disallows_private_forgery_and_symlink",
                     "test_xunit2_exact_failure_name_without_params",
                     "test_nonzero_shard_propagates_only_sanitized_static_test_base",

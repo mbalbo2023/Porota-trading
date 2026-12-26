@@ -1761,7 +1761,7 @@ def current_shadow_parked(root, source_sha, source_tree):
 
 def classify_shadow_parked(receipt, previous, *, root, source_sha, source_tree, now, started):
     """Two advancing calendar/custody-verified heartbeats from the exact worker."""
-    from rc6_shadow_runtime.daily_work import parked_expected, read_parked
+    from rc6_shadow_runtime.daily_work import parked_expected, read_parked, read_prior_safety
     from co_market_sessions_hf6 import TZ
     pending = {"status": "PENDING", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
     try:
@@ -1793,10 +1793,16 @@ def classify_shadow_parked(receipt, previous, *, root, source_sha, source_tree, 
                 ("session_date_ar", "reason", "worker_pid", "worker_start_ticks", "source_sha", "candidate_tree_sha"))):
             previous_at = datetime.fromisoformat(previous["observed_at"])
             if observed > previous_at:
+                prior = read_prior_safety(root, now)
+                safety_gate = {"PRIOR_UNSAFE_OBSERVATION": "BLOCKED",
+                               "PRIOR_SAFE_OBSERVATION": "PRIOR_ZERO_OBSERVED",
+                               "PRIOR_SAFETY_UNKNOWN": "NO_VERIFICADO",
+                               "NO_PRIOR_RECEIPT": "NOT_APPLICABLE"}[prior["state"]]
                 return {"status": "READY", "acceptance_mode": "PARKED_NOT_DUE",
                         "heartbeat_count": 2, "first_heartbeat": previous["observed_at"],
                         "receipt": receipt, "source_freshness_renewed": False,
-                        "learning_validated": False}
+                        "learning_validated": False, "prior_safety": prior,
+                        "prior_safety_gate": safety_gate}
             if observed < previous_at:
                 return pending
         return {"status": "PENDING", "reason": "SHADOW_PARKED_SECOND_HEARTBEAT_REQUIRED",
@@ -2965,6 +2971,8 @@ class Host:
                                 parked_first = parked_gate.get("receipt")
                                 sleep(10)
                                 continue
+                            require(parked_gate["prior_safety_gate"] != "BLOCKED",
+                                    "SHADOW_PRIOR_SAFETY_INCIDENT")
                             evidence["shadow_parked"] = parked_gate
                         elif phase not in {"OPEN_CAPTURE_ONLY", "POSTCLOSE_ELIGIBLE"}:
                             # Missing completion, missed window or unaudited

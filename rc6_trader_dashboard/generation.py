@@ -21,7 +21,7 @@ def read_shadow(root: Path, reader=None, *, historical=False, as_of=None):
         # Preserve retrospective access, and never read old CURRENT as live
         # merely because the SHADOW process is correctly parked.
         if not historical and os.getenv("POROTA_BUILD_SHA") and os.getenv("POROTA_CANDIDATE_TREE_SHA"):
-            from rc6_shadow_runtime.daily_work import read_parked, parked_expected
+            from rc6_shadow_runtime.daily_work import read_parked, parked_expected, read_prior_safety
             from rc6_shadow_runtime.learning_clock import workload_reason
             at = as_of or datetime.now(timezone.utc)
             try:
@@ -29,7 +29,7 @@ def read_shadow(root: Path, reader=None, *, historical=False, as_of=None):
                     parked = read_parked(root, os.environ["POROTA_BUILD_SHA"],
                                          os.environ["POROTA_CANDIDATE_TREE_SHA"], at)
                     return {"state": "SHADOW_PARKED_NOT_DUE", "reason": parked["reason"],
-                            "report": {}, "parked": parked}
+                            "report": {}, "parked": parked, "prior_safety": read_prior_safety(root, at)}
                 if workload_reason(at) in {"POSTCLOSE_WINDOW_MISSED", "UNAUDITED_CALENDAR"}:
                     return {"state": "NO_VERIFICADO", "reason": workload_reason(at), "report": {}}
             except (OSError, ValueError, TypeError, KeyError):

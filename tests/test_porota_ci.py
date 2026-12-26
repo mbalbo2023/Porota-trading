@@ -167,6 +167,35 @@ productive_scope:
         self.assertNotIn("PRIVATE", json.dumps(receipt))
         self.assertEqual(json.loads(output.read_text()), receipt)
 
+    def test_governed_sessionfinish_red_carries_exact_scope_reason_not_test_failure(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        output = self.root / "receipt.json"
+
+        def failed(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 6, 6)
+            raise ParallelRunnerRed(
+                "SHARD_PYTEST_INTERNAL_ERROR", process_exit_code=1,
+                last_active_module="tests/test_rc6_ci_release_required_guard.py",
+                internal_error={"exception_type": "SDKPartitionError",
+                                "phase": "sessionfinish",
+                                "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+                                "source_file": "scripts/rc6_ci_sdk_partition.py",
+                                "source_line": 165})
+
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["validation_failure_phase"], "SHARD_PYTEST_INTERNAL_ERROR")
+        self.assertEqual(receipt["shard_process_exit_code"], 1)
+        self.assertEqual(receipt["pytest_internal_phase"], "sessionfinish")
+        self.assertEqual(receipt["pytest_internal_exception_type"], "SDKPartitionError")
+        self.assertEqual(receipt["pytest_internal_sdk_scope_reason"], "SDK_SCOPE_RECEIPT_TARGET")
+        self.assertEqual(receipt["pytest_internal_source_file"], "scripts/rc6_ci_sdk_partition.py")
+        self.assertEqual(receipt["pytest_internal_source_line"], 165)
+        self.assertNotIn("failed_test_module", receipt)
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
     def test_governed_signal_with_oom_preserves_last_module_not_approval(self):
         module = importlib.import_module("scripts.porota_ci")
         from scripts.rc6_ci_parallel_runner import ParallelRunnerRed

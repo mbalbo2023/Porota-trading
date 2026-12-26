@@ -586,13 +586,28 @@ class Projection:
         parked = archived.get("parked")
         if archived["state"] == "SHADOW_PARKED_NOT_DUE" and parked:
             heartbeat = parked["observed_at"]
+            prior = archived.get("prior_safety") or {"state": "PRIOR_SAFETY_UNKNOWN"}
+            safety_label = {
+                "NO_PRIOR_RECEIPT": "Sin recibo anterior de seguridad SHADOW.",
+                "PRIOR_SAFE_OBSERVATION": "Última observación anterior: cero órdenes y solicitudes; no acredita seguridad actual.",
+                "PRIOR_UNSAFE_OBSERVATION": "ALERTA: última observación de seguridad SHADOW anterior no segura.",
+                "PRIOR_SAFETY_UNKNOWN": "Seguridad SHADOW anterior no verificable.",
+            }.get(prior["state"], "Seguridad SHADOW anterior no verificable.")
             return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
                     "state": archived["state"], "as_of": heartbeat,
                     "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": 90,
                     "freshness": freshness(heartbeat, self.now, 90),
                     "reason": archived.get("reason"), "real_orders_sent": parked["real_orders_sent"],
+                    "real_orders_scope": "PARKED_NO_WORK_HEARTBEAT_ONLY", "prior_safety": prior,
+                    "code": safety_label,
                     "detail": {"sesión": parked["session_date_ar"], "aprendizaje_validado": False,
-                               "evidencia_mercado_renovada": False}}
+                               "evidencia_mercado_renovada": False,
+                               "alcance_seguridad_anterior": "Último status.json conservado; separado del latido actual.",
+                               "seguridad_anterior": safety_label,
+                               "reloj_recibo_anterior": prior.get("status_receipt_at"),
+                               "órdenes_reales_anteriores": prior.get("real_orders_sent"),
+                               "solicitudes_proveedor_anteriores": prior.get("provider_requests"),
+                               "ruta_real_anterior": prior.get("real_routes")}}
         if archived.get("reason") == "SHADOW_PARKED_RECEIPT_UNVERIFIED":
             return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
                     "state": UNKNOWN, "freshness": UNKNOWN, "reason": archived["reason"],

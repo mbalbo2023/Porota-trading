@@ -206,3 +206,43 @@ def read_parked(root, expected_sha, expected_tree, at):
             or not 0 <= age <= 90 or parked_expected(root, observed) != expected_reason):
         raise ValueError("GENERATION_PARKED_CLOCK_UNVERIFIED")
     return row
+
+
+def read_prior_safety(root, at):
+    """Last retained status safety only; never a current work/market receipt."""
+    result = {"scope": "LAST_RETAINED_SHADOW_STATUS_NOT_CURRENT",
+              "state": "PRIOR_SAFETY_UNKNOWN", "status_receipt_at": None,
+              "real_orders_sent": None, "provider_requests": None, "real_routes": None}
+    try:
+        files = EvidenceFiles(root, payload_limit=256 * 1024)
+        present = files.path("status.json").exists()
+        row = files.read("status.json")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        return result
+    if row is None and not present:
+        return {**result, "state": "NO_PRIOR_RECEIPT"}
+    if not isinstance(row, dict):
+        return result
+    for key in ("real_orders_sent", "provider_requests"):
+        value = row.get(key)
+        if type(value) is int and value >= 0:
+            result[key] = value
+    routes = row.get("real_routes")
+    if routes in ("NOT_CALLED", "CALLED"):
+        result["real_routes"] = routes
+    try:
+        observed = datetime.fromisoformat(row["as_of"])
+        if observed.tzinfo is not None and observed <= stamp(at):
+            result["status_receipt_at"] = observed.isoformat()
+    except (KeyError, ValueError, TypeError, OverflowError):
+        pass
+    if (any(type(result[key]) is int and result[key] > 0 for key in ("real_orders_sent", "provider_requests"))
+            or result["real_routes"] == "CALLED"):
+        # An invalid/missing other field or clock must not hide a known incident.
+        result["state"] = "PRIOR_UNSAFE_OBSERVATION"
+    elif (result["real_orders_sent"] == 0 and result["provider_requests"] == 0
+            and result["real_routes"] == "NOT_CALLED" and result["status_receipt_at"] is not None
+            and row.get("status") in ("SHADOW_OBSERVING", "FAIL_CLOSED", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION")
+            and row.get("safety_observation") in (None, "PRIOR_STATUS")):
+        result["state"] = "PRIOR_SAFE_OBSERVATION"
+    return result

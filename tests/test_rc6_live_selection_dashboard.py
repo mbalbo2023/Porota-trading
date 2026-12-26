@@ -327,7 +327,10 @@ def test_universe_shows_catalog_denominator_and_explains_held_market_filters(wor
         assert metrics["Con filtros de mercado cumplidos"] == metrics["WARM"] == metrics["HOT prospectivos"] == "0"
         assert overview.count("El ajuste de ritmo REST no quedó acreditado.") == 1
         assert "2 variantes del registro de aptitud" in overview
-        assert overview.index("Embudo de observación PAPER en rueda") < overview.index("Variantes aptas en catálogo")
+        # Catalog aptitude is a retained registry, not current executable
+        # readiness. The independently measured market funnel must lead.
+        assert metrics["Aptas según el registro original de catálogo"] == "1"
+        assert overview.index("Embudo de observación PAPER en rueda") < overview.index("Aptas según el registro original de catálogo")
         coverage = render(p, BY_KEY["universo"], "coverage")
         assert "/universo/familias" in coverage
         assert "El ajuste de ritmo REST no quedó acreditado." in coverage

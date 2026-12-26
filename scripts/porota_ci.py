@@ -372,6 +372,11 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                             failure.internal_error):
                         receipt["pytest_internal_exception_type"] = (
                             failure.internal_error["exception_type"])
+                        if "phase" in failure.internal_error:
+                            receipt["pytest_internal_phase"] = failure.internal_error["phase"]
+                        if "sdk_scope_reason" in failure.internal_error:
+                            receipt["pytest_internal_sdk_scope_reason"] = (
+                                failure.internal_error["sdk_scope_reason"])
                         if "quorum_reason" in failure.internal_error:
                             receipt["pytest_internal_quorum_reason"] = (
                                 failure.internal_error["quorum_reason"])

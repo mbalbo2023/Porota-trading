@@ -186,13 +186,24 @@ def _verified_internalerror_sidecar(path: Path, repo: Path) -> dict | None:
         if (type(record) is not dict or
                 record.get("schema") != "rc6.pytest.internalerror.v1" or
                 set(record) - {"schema", "exception_type", "quorum_reason",
-                               "source_file", "source_line"}):
+                               "source_file", "source_line", "phase", "sdk_scope_reason"}):
             return None
         kind = record.get("exception_type")
         if (type(kind) is not str or
                 not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", kind)):
             return None
         result = {"exception_type": kind}
+        if "phase" in record:
+            if record["phase"] != "sessionfinish":
+                return None
+            result["phase"] = record["phase"]
+        if "sdk_scope_reason" in record:
+            from scripts.rc6_ci_pytest_identity import SDK_SCOPE_FINISH_REASONS
+            subtype = record["sdk_scope_reason"]
+            if (record.get("phase") != "sessionfinish" or kind != "SDKPartitionError"
+                    or type(subtype) is not str or subtype not in SDK_SCOPE_FINISH_REASONS):
+                return None
+            result["sdk_scope_reason"] = subtype
         subtype = record.get("quorum_reason")
         if subtype is not None:
             if (kind != "ShardQuorumRed" or
@@ -745,13 +756,18 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 failure_module = (missing_module or
                     _failed_module_from_junit(xml_path, repo)
                     or _failed_module_from_pytest_summary(result, repo))
+                detail = (_verified_internalerror_sidecar(internal_error_file, repo)
+                          if result.returncode in (1, 3) else None)
+                # A sessionfinish failure may unwind pytest with code 1
+                # after every test passed; accept only its typed private
+                # receipt, never infer it from stdout or change the RED exit.
+                if result.returncode == 1 and (not detail or detail.get("phase") != "sessionfinish"):
+                    detail = None
                 reason = ("SHARD_PROCESS_SIGNAL" if type(result.returncode) is int
                           and result.returncode < 0 else
                           "SHARD_PYTEST_NODEID_NOT_FOUND" if missing_module
-                          else "SHARD_PYTEST_INTERNAL_ERROR" if result.returncode == 3
+                          else "SHARD_PYTEST_INTERNAL_ERROR" if result.returncode == 3 or detail
                           else "SHARD_PYTEST_NONZERO")
-                detail = (_verified_internalerror_sidecar(internal_error_file, repo)
-                          if result.returncode == 3 else None)
                 test_failure = (_verified_test_failure_sidecar(
                     test_failure_file, repo) if result.returncode > 0 else None)
                 failure_bases, failure_bases_truncated = _failed_test_bases_from_junit(

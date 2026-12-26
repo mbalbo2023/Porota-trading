@@ -268,7 +268,7 @@ def paper_selection_metrics(root, worker, sha, tree, *, now=None, database=None)
 def shadow_metrics(worker, sha, tree):
     root = artifact_root(HOT) / 'dynamic-shadow'
     from rc6_shadow_runtime.learning_clock import workload_reason
-    from rc6_shadow_runtime.daily_work import parked_expected
+    from rc6_shadow_runtime.daily_work import parked_expected, read_prior_safety
     now = datetime.now(timezone.utc)
     phase = workload_reason(now)
     try:
@@ -283,6 +283,7 @@ def shadow_metrics(worker, sha, tree):
         verified = parked.get('state') == 'PARKED_NOT_DUE'
         return {'state': 'PARKED_NOT_DUE' if verified else 'NO_VERIFICADO',
                 'parked': parked, 'learning_validated': False, 'source_freshness_renewed': False,
+                'prior_safety': read_prior_safety(root, now),
                 'idle': {'state': 'NOT_DUE', 'reason': expected},
                 'status': {'state': 'NOT_DUE', 'reason': expected},
                 'publication_window': {'state': 'NOT_DUE', 'reason': expected,

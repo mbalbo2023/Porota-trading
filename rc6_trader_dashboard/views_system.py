@@ -73,6 +73,10 @@ def render(p, destination, tab):
         state = p.runtime
         worker_page = p.workers()
         worker_states = {row.get("worker"): row.get("state") for row in worker_page.rows}
+        shadow = next((row for row in worker_page.rows if row.get("worker") == "Aprendizaje SHADOW"), {})
+        prior_safety = (shadow.get("prior_safety") or {}).get("state")
+        safety_notice = (notice(shadow["code"], critical=prior_safety == "PRIOR_UNSAFE_OBSERVATION")
+                         if prior_safety in ("PRIOR_UNSAFE_OBSERVATION", "PRIOR_SAFETY_UNKNOWN") else "")
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
                                 "observer_state · reloj de proceso", kind="status"),
                          _orders_counter_card(state),
@@ -80,7 +84,7 @@ def render(p, destination, tab):
                                 "Prioridad de observación; sin autoridad BUY", kind="status"),
                          metric("Aprendizaje SHADOW", worker_states.get("Aprendizaje SHADOW"),
                                 "Laboratorio; sin efecto sobre admisión PAPER", kind="status")))
-        return "<div class='metric-grid'>" + cards + "</div>" + render_table(
+        return safety_notice + "<div class='metric-grid'>" + cards + "</div>" + render_table(
             p, destination, tab, worker_page, "Salud de runtime y workers", WORKERS, worker_detail,
             identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
