@@ -24,12 +24,12 @@ jobs:
     env:
       POROTA_RC6_MARKET_PROVIDER: IOL_REST
       PYTHONDONTWRITEBYTECODE: 1
-      CANDIDATE_SHA: 0bd9374984a9dabbdda42a3732d7679c7213cca8
-      CANDIDATE_TREE: 9d7cd31182b5a800b29dff23687684f3462b2b8b
+      CANDIDATE_SHA: 84b1694f0c5dd3add2e8c5bba2d98ca21e3c482b
+      CANDIDATE_TREE: 3a84f830f79b82e19c5d144deb78e8aca9ca5d2f
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 0bd9374984a9dabbdda42a3732d7679c7213cca8
+          ref: 84b1694f0c5dd3add2e8c5bba2d98ca21e3c482b
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
