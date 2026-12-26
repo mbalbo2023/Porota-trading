@@ -1228,10 +1228,13 @@ def test_home_close_card_uses_the_audited_paper_clock():
 
     before = paper_close_card(datetime.fromisoformat("2026-12-09T16:35:00-03:00"))
     assert "0 h 25 min" in before and "17:00" in before
+    assert "Cierre de rueda spot BYMA (PAPER)" in before and "otras familias" in before
     closed = paper_close_card(datetime.fromisoformat("2026-12-09T17:00:00-03:00"))
-    assert "Rueda PAPER cerrada" in closed and "17:00" in closed
+    assert "Rueda spot PAPER cerrada" in closed and "17:00" in closed
+    assert "Cierre de rueda spot BYMA (PAPER)" in closed and "otras familias" in closed
     holiday = paper_close_card(datetime.fromisoformat("2026-12-08T16:35:00-03:00"))
     assert "Sin rueda" in holiday and "17:00" not in holiday
+    assert "spot BYMA" in holiday and "otras familias" in holiday
 
 
 def test_caucion_fingerprint_is_in_approved_ro_projection_and_valid_costs_render(client, database):
@@ -1632,3 +1635,35 @@ def test_version_of_motor_not_independent_strategy_in_risk_and_journal(client, m
             label = dialog.find("dt", string="Versión del motor")
             assert label and label.find_next_sibling("dd").get_text(strip=True) == "S1"
             assert dialog.find("dt", string="Estrategia") is None
+
+
+def test_investment_cash_exposes_all_same_cut_equity_components(database, client):
+    from rc6_trader_dashboard.investment import _cash
+
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS paper_equity_reconciliation(
+              currency TEXT PRIMARY KEY, equity_id INTEGER, futures_unrealized_pnl TEXT);
+            CREATE TABLE IF NOT EXISTS paper_valuation_quality(
+              currency TEXT PRIMARY KEY, measured_at TEXT, state TEXT, stale_positions INTEGER);
+        """)
+        db.execute("INSERT INTO paper_equity_by_currency VALUES(1000,?,?,?,?,?,?,?,?,?,?)",
+                   (STAMP, "ARS", "100", "200", "10", "30", "2.5", "0", "0", "337.5"))
+        db.execute("INSERT OR REPLACE INTO paper_equity_reconciliation VALUES('ARS',1000,'-5')")
+        db.execute("INSERT INTO paper_equity_by_currency VALUES(1001,?,?,?,?,?,?,?,?,?,?)",
+                   (STAMP, "USD", "90", "40", "0", "0", "0", "0", "0", "130"))
+        db.execute("INSERT OR REPLACE INTO paper_equity_reconciliation VALUES('USD',999,'12345')")
+    with Store(database, now=NOW) as store:
+        html = BeautifulSoup(_cash(Projection(store)), "html.parser")
+    ars = html.find("h3", string="ARS · caja disponible PAPER").parent.get_text(" ", strip=True)
+    assert all(label in ars for label in (
+        "100,00", "Cobros pendientes · 10,00", "Exposición · 200,00",
+        "Principal en cauciones · 30,00", "Devengado de cauciones · 2,50",
+        "PnL no realizado de futuros · -5,00", "Patrimonio · 337,50", "Conciliado"))
+    usd = html.find("h3", string="USD · caja disponible PAPER").parent.get_text(" ", strip=True)
+    assert "PnL no realizado de futuros · sin cálculo" in usd
+    assert "Falta el PnL de futuros del mismo asiento de valuación." in usd
+    assert "12345" not in usd
+    pnl = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser").get_text(" ", strip=True)
+    assert "PnL por moneda · cierres PAPER · ledger de posiciones" in pnl
+    assert "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo." in pnl

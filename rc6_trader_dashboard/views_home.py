@@ -60,20 +60,20 @@ def paper_close_card(now):
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
 
-    title = "Cierre de rueda PAPER"
+    title = "Cierre de rueda spot BYMA (PAPER)"
     local = now.astimezone(TZ)
     day = local.date()
     if day.year not in ANIOS_AUDITADOS:
-        return metric(title, None, reason="El calendario PAPER no acredita el año de esta rueda.")
+        return metric(title, None, reason="El calendario spot BYMA no acredita el año de esta rueda.")
     if not es_dia_habil_operativo(day):
-        return metric(title, "Sin rueda", "Día inhábil para el simulador spot.")
+        return metric(title, "Sin rueda", "Día inhábil para spot BYMA; otras familias tienen sus propias ventanas.")
     closing = datetime.combine(day, BYMA_PAPER_SPOT.regular_close, TZ)
-    stamp = clock_text(closing)
+    stamp = f"{clock_text(closing)} · Horario regular spot BYMA; otras familias tienen sus propias ventanas."
     if local >= closing:
-        return metric(title, "Rueda PAPER cerrada", stamp)
+        return metric(title, "Rueda spot PAPER cerrada", stamp)
     opening = datetime.combine(day, BYMA_PAPER_SPOT.regular_open, TZ)
     if local < opening:
-        return metric(title, "Rueda PAPER pendiente", stamp)
+        return metric(title, "Rueda spot PAPER pendiente", stamp)
     minutes = int((closing - local).total_seconds()) // 60
     return metric(title, f"{minutes // 60} h {minutes % 60:02d} min", stamp)
 

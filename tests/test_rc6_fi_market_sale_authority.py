@@ -376,7 +376,7 @@ def test_existing_exit_supervisor_applies_authenticated_sale_without_generic_spo
 def test_exit_reader_and_supervisor_replay_archived_wheel_books(tmp_path, monkeypatch, ticker):
     from bm_exit_supervisor import PositionExitSupervisor
     from bq_exit_policy import PaperSessionPolicy
-    from bv_paper_runtime import collect_exit_books
+    from tests.rc6_archival_ppi_runtime_fixture import collect_archival_exit_books
     from rc6_fixed_income_sale_witness import ExitReaderSaleWitness, read_witness
 
     variant = ARCHIVE["variants"][ticker]
@@ -423,7 +423,7 @@ def test_exit_reader_and_supervisor_replay_archived_wheel_books(tmp_path, monkey
     monkeypatch.setattr("bf_production_paper_observer.now_iso", lambda: clock["at"])
     reader = SimpleNamespace(book_with_native_receipt=capture_once)
     test_signer = Ed25519PrivateKey.from_private_bytes(key.read_bytes())
-    assert collect_exit_books(reader, store, policy, clock["at"],
+    assert collect_archival_exit_books(reader, store, policy, clock["at"], capture_once=capture_once,
                               sale_witness=ExitReaderSaleWitness(store, exit_signer=test_signer)) == 0
     witness = read_witness(store, decision)
     assert witness["payload"]["book2"] == roles["first_eligible"]

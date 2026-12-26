@@ -2,8 +2,8 @@
 
 The real runtime must not import these routines. This copy preserves the
 historical book/receipt/EXIT assertions without reopening a production path.
-The test's intercepted HTTPAdapter.send is mandatory before owner start or
-any archived book access; the default Requests transport is rejected.
+HTTP replay requires the intercepted HTTPAdapter.send; the signed FI replay
+accepts only its exact in-memory fixture capture. No production transport.
 """
 from contextlib import nullcontext
 import logging
@@ -55,14 +55,27 @@ def _close_ppi_gateway_server(owner, server_thread):
     owner.close_gateway()  # refuses an in-flight wire executor
 
 
-def collect_archival_exit_books(reader, store, policy, at, *, fake_send, should_stop=lambda: False,
+def collect_archival_exit_books(reader, store, policy, at, *, fake_send=None, capture_once=None, should_stop=lambda: False,
                        pause=lambda: None, beat=lambda: None, sale_witness=None,
                        portfolio=None, verified=None, book_expiries=None):
     """Historical replay only: original book/receipt/position traversal."""
     from rc6_ppi_gateway_reader_adapter import SharedPPIReaderAdapter
-    if not isinstance(reader, SharedPPIReaderAdapter):
-        raise AssertionError("ARCHIVAL_PPI_FIXTURE_READER_REQUIRED")
-    _require_offhost_http_fixture(fake_send)
+    from types import SimpleNamespace, FunctionType
+    if capture_once is not None:
+        # Only the six signed FI cases' local historical capture is accepted;
+        # an arbitrary duck-typed provider or callable cannot use this route.
+        if (fake_send is not None or type(reader) is not SimpleNamespace
+                or vars(reader) != {"book_with_native_receipt": capture_once}
+                or type(capture_once) is not FunctionType
+                or capture_once.__module__ not in {
+                    "tests.test_rc6_fi_market_sale_authority", "test_rc6_fi_market_sale_authority"}
+                or capture_once.__qualname__ !=
+                    "test_exit_reader_and_supervisor_replay_archived_wheel_books.<locals>.capture_once"):
+            raise AssertionError("ARCHIVAL_FI_IN_MEMORY_CAPTURE_REQUIRED")
+    else:
+        if not isinstance(reader, SharedPPIReaderAdapter):
+            raise AssertionError("ARCHIVAL_PPI_FIXTURE_READER_REQUIRED")
+        _require_offhost_http_fixture(fake_send)
     from bf_production_paper_observer import normalize_quote
     from dataclasses import replace
     from bs_instrument_contracts import contract_from_metadata

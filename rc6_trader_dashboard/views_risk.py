@@ -422,9 +422,11 @@ def render(p, destination, tab):
         return render_exit_liquidity(p, destination, tab)
     if tab == "pnl":
         detail = tuple(field for field in PERFORMANCE_DETAIL if field.key not in {"drawdown", "holding_time"})
-        return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres PAPER", PERFORMANCE, detail,
+        return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres PAPER · ledger de posiciones", PERFORMANCE, detail,
                             identity=False, evidence=False,
-                            note="El ledger de simulación PAPER atribuye el resultado realizado y los costos por estrategia, familia y moneda. El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
+                            note="El ledger paper_positions atribuye el resultado realizado y los costos por estrategia, familia y moneda. "
+                                 "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo. "
+                                 "El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
                             "<p><a class='button' href='/analitica/contrafactuales?channel=rendimiento'>Consultar drawdown de cartera PAPER ARS · Rendimiento real</a></p>")
     return render_table(p, destination, tab, event_risk_page(p), "Event Risk · observación SHADOW",
                         fields("symbol|Identidad;mode|Canal|status;state|Evento|status;as_of|Reloj del evento|datetime;reason|Motivo"),

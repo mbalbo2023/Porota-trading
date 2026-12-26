@@ -42,7 +42,7 @@ CANDIDATE_EVALUATION = {
     "CATALOG_PENDING": "Evaluación pendiente de publicación",
     "CATALOG_AMBIGUOUS": "Identidad ambigua en el registro",
 }
-PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;"
+PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes elegibles IOL|count;fresh_pairs|Pares frescos|count;"
                       "reason|Motivo observado del corte;catalog_check|Control de identidad")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)

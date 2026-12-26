@@ -39,6 +39,10 @@ import hmac
 import hashlib
 import json
 import os
+# Only the managed IOL profile may start the interactive production dashboard.
+# Read-only historical test imports remain usable without launching the service.
+if __name__ == "__main__" and os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
+    raise SystemExit("RC6_MARKET_PROVIDER_INVALID")
 import sqlite3
 import time
 from datetime import date, datetime, timedelta

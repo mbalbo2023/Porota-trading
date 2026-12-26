@@ -28,6 +28,20 @@ class LegacyLaunchGuardsTest(unittest.TestCase):
                 self.assertFalse(db.exists())
                 self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_direct_dashboard_requires_managed_iol_profile(self):
+        for profile in (None, "PPI", ""):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                env = dict(os.environ, PAPER_V17_DB_PATH=str(Path(tmp) / "db"))
+                if profile is None:
+                    env.pop("POROTA_RC6_MARKET_PROVIDER", None)
+                else:
+                    env["POROTA_RC6_MARKET_PROVIDER"] = profile
+                result = subprocess.run([sys.executable, str(ROOT / "o_dashboard.py")], cwd=tmp, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("RC6_MARKET_PROVIDER_INVALID", result.stderr)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def test_old_image_entrypoint_and_real_motor_cannot_launch_with_any_profile(self):
         for filename, reason in (
             ("entrypoint.py", "RC6_LEGACY_ENTRYPOINT_DISABLED_USE_DEPLOY_V2"),
