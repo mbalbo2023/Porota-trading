@@ -595,14 +595,19 @@ def test_fi_exit_during_holiday_and_next_preopen_stays_read_only(tmp_path, monke
     from bm_exit_supervisor import PositionExitSupervisor
     from bq_exit_policy import PaperSessionPolicy
     from bv_paper_runtime import collect_exit_books
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
 
     store, _, _, _, _, _, _ = setup(tmp_path, monkeypatch, ticker="GD30", family="BONOS", prepare=False)
     policy = PaperSessionPolicy()
     position, = store.exit_positions()[0]
-    def unexpected_book(*args):
-        pytest.fail("A market closed by the PAPER calendar must not need a book")
 
-    reader = SimpleNamespace(book_with_native_receipt=unexpected_book)
+    # Exercise the native IOL adapter type guard while refusing *any* IPC
+    # boundary access. The closed calendar must short-circuit before a read.
+    class NoReadClient:
+        def __getattribute__(self, name):
+            pytest.fail(f"A market closed by the PAPER calendar must not access IOL: {name}")
+
+    reader = IOLGatewayMarketReader(NoReadClient(), consumer="exit_reader")
     for at, reason in [("2026-11-23T11:00:00-03:00", "MARKET_CLOSED_OR_CALENDAR_UNKNOWN"),
                        ("2026-11-24T10:16:00-03:00", "OUTSIDE_PAPER_EXECUTION_WINDOW")]:
         broker = PaperBroker(store, session_policy=policy, clock_fn=lambda: at)
