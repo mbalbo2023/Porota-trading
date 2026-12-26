@@ -52,7 +52,7 @@ development:
   isolated_branch_required: true
   parallel_development_default: true
   shared_runtime_writers_serialized: true
-  ppi_watch_must_not_be_modified: true
+  unrelated_services_must_not_be_modified: true
   chat_memory_is_runtime_source_of_truth: false
   runtime_evidence_required: true
   read_only_nonblocking: true
@@ -94,7 +94,10 @@ deployment:
   external_market_source_connectivity_veto_allowed: false
   external_market_source_freshness_veto_allowed: false
   external_market_source_unavailability_effect: AMBER_ALERT_ONLY
-  external_market_sources: [PPI, IOL, BYMA, A3, ROFEX, OTHER_COMPLEMENTARY_PROVIDERS]
+  external_market_sources: [IOL, BYMA, A3, ROFEX, OTHER_COMPLEMENTARY_PROVIDERS]
+  operational_market_provider: IOL_REST
+  retired_market_provider_routes_allowed: false
+  historical_provenance_is_operational_authority: false
   external_source_contract_corruption_remains_red: true
   paper_instrument_readiness_on_source_failure: FAIL_CLOSED
   host_access_artifact_integrity_and_paper_safety_still_blocking: true
@@ -164,7 +167,6 @@ cleanup:
     - active_or_referenced_containers_and_images
     - volumes_and_sqlite_databases
     - bind_mounted_data
-    - ppi_watch
     - shared_host_or_other_service_resources
 
 workflow_governance:

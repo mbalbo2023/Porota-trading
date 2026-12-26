@@ -66,6 +66,7 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
         "iol_gateway": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--iol-gateway-worker"],
         "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
         "paper_operational_selector": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--paper-operational-selector"],
+        "performance": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--performance-worker"],
         "dynamic_shadow": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--dynamic-shadow-worker"],
         "exit_reader": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--exit-reader"],
         "notifications": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--notification-worker"],

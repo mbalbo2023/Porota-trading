@@ -17,8 +17,8 @@ import bf_production_paper_observer as observer
 import bu_instrument_catalog as catalog
 from bm_exit_supervisor import PositionExitSupervisor
 from bq_exit_policy import PaperSessionPolicy
-from bv_paper_runtime import (
-    _close_ppi_gateway_server, _start_ppi_gateway_server, collect_exit_books,
+from tests.rc6_archival_ppi_runtime_fixture import (
+    _close_ppi_gateway_server, _start_ppi_gateway_server, collect_archival_exit_books,
 )
 import cp_contract_evidence_v2_hf6 as evidence
 import cr_contract_evidence_v2_mass_hf6 as mass
@@ -377,7 +377,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
         exit_reader = SharedPPIReaderAdapter(consumer="exit_reader", catalog_source_digest=digest, client=client)
         exit_reader.login_once()
         before_exit = len(calls)
-        assert collect_exit_books(exit_reader, store, policy, at) == 0
+        assert collect_archival_exit_books(exit_reader, store, policy, at) == 0
         assert calls[before_exit:] == ["Book"]
         if family == "FUTUROS":
             broker.on_quote(store.latest_quote(position), allow_new_openings=False)
