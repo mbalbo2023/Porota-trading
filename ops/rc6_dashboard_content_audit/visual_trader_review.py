@@ -169,6 +169,15 @@ def audit_tables(page, visual, folder, images, tag, deadline):
                     # the first modal image per table/view/viewport for review.
                     if ordinal == 1 and j == 1:
                         raw["modal_image"] = screenshot(page, folder, images, f"{tag}-tabla{t}-detalle1")
+                    # Verify the final fact can actually be reached on a scrollable tablet drawer.
+                    last = dialog.locator(".dialog-body > dl.facts > div").last
+                    last.scroll_into_view_if_needed(timeout=4_000)
+                    tail = last.evaluate("""el => {
+                        const r = el.getBoundingClientRect(), d = el.closest('dialog').getBoundingClientRect();
+                        return r.width > 0 && r.bottom > Math.max(0,d.top) && r.top < Math.min(innerHeight,d.bottom);
+                    }""")
+                    fail_if(not tail, "VISUAL_DIALOG_TAIL_UNREACHABLE")
+                    raw["details"][-1]["last_fact_scroll_reached"] = True
                 finally:
                     page.keyboard.press("Escape")
                     fail_if(dialog.evaluate("d => d.open") or not button.evaluate("b => document.activeElement === b"),
@@ -279,12 +288,31 @@ def source_semantics(page, origin, visual, receipt):
     fail_if(archive.count() != 1, "VISUAL_SOURCE_ARCHIVE_LINK_MISSING")
     response = visual.click_document(page, archive, origin + "/sistema/integraciones?source_archive=1", {})
     fail_if(response.status != 200, "VISUAL_SOURCE_ARCHIVE_NAVIGATION")
-    row = page.locator("tr[data-row]").filter(has_text="PPI_ARCHIVE_AUDIT_ONLY")
-    fail_if(row.count() != 1 or "HISTORICAL_CONTEXT" not in row.inner_text()
-            or row.locator("[data-status='OPERATIONAL_ACCESS_DISABLED']").count() != 1,
-            "VISUAL_ARCHIVE_HAS_OPERATIVE_AUTHORITY")
+    # Inspect exact direct cells, not status descendants in the closed row detail.
+    # A detail intentionally repeats the state: counting both was a false failure.
+    table = page.locator("#terminal-content table:visible").filter(
+        has=page.locator('td[data-label="Fuente / scope"]').get_by_text(
+            "PPI_ARCHIVE_AUDIT_ONLY", exact=True))
+    fail_if(table.count() != 1, "VISUAL_ARCHIVE_TABLE_AMBIGUOUS")
+    row = table.locator(":scope > tbody > tr[data-row='true']").filter(
+        has=page.locator('td[data-label="Fuente / scope"]').get_by_text(
+            "PPI_ARCHIVE_AUDIT_ONLY", exact=True))
+    fail_if(row.count() != 1, "VISUAL_ARCHIVE_ROW_AMBIGUOUS")
+    facts = {f["label"]: f for f in row.evaluate(ROW_FACTS)}
     receipt["source_provenance"] = {"native_auth": "VERDE (synthetic IOL receipt)",
-        "legacy_hidden_from_active": True, "legacy_explicit_archive": True}
+        "legacy_hidden_from_active": True, "archive_row_facts": facts}
+    fail_if(facts.get("Fuente / scope", {}).get("text") != "PPI_ARCHIVE_AUDIT_ONLY"
+            or facts.get("Autoridad", {}).get("text") != "HISTORICAL_CONTEXT"
+            or facts.get("Estado", {}).get("states") != ["OPERATIONAL_ACCESS_DISABLED"]
+            or "no acredita un chequeo operativo actual" not in facts.get("Frescura del chequeo", {}).get("text", ""),
+            "VISUAL_ARCHIVE_HAS_OPERATIVE_AUTHORITY")
+    receipt["source_provenance"]["legacy_explicit_archive"] = True
+    open_path(page, origin, "/sistema/validacion", "sistema/validacion")
+    content = page.locator("#terminal-content")
+    fail_if(content.get_by_text("Contraste histórico archivado", exact=True).count() < 1
+            or "Comparación histórica PPI/IOL" in content.inner_text(),
+            "VISUAL_ACTIVE_VALIDATION_RETIRED_SOURCE_LABEL")
+    receipt["source_provenance"]["active_validation_neutral_archive_label"] = True
 
 
 def load_candidate(root):
@@ -326,7 +354,8 @@ def run(root, candidate, output, channel, seconds):
                     else:
                         blocked_browser_requests.append({"method": req.method, "origin": urlsplit(req.url).netloc})
                         route.abort()
-                context = browser.new_context(viewport=VIEWPORTS["desktop"], service_workers="block")
+                context = browser.new_context(viewport=VIEWPORTS["desktop"], service_workers="block",
+                                              locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
                 context.route("**/*", restrict)
                 page = context.new_page()
                 page.set_default_timeout(8_000)
@@ -348,6 +377,11 @@ def run(root, candidate, output, channel, seconds):
                             page.set_viewport_size(size)
                             row["screens"][viewport] = audit_screen(page, visual, folder, receipt["screenshots"],
                                 f"{index:02}-{safe_slug(path)}-{viewport}", deadline)
+                            # Active route copy must not present the retired provider as current.
+                            # Historical provenance is covered independently in explicitly archived secondary views.
+                            active_text = row["screens"][viewport]["content"]["text"]
+                            fail_if(re.search(r"\bPPI\b|PPI_", active_text, re.IGNORECASE),
+                                    "VISUAL_RETIRED_SOURCE_IN_ACTIVE_SCREEN:" + path)
                         page.set_viewport_size(VIEWPORTS["desktop"])
                         row["outside_details"] = capture_outside_details(page, visual, folder, receipt["screenshots"],
                             f"{index:02}-{safe_slug(path)}-desktop", deadline)
