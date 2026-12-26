@@ -54,6 +54,7 @@ jobs:
           test "$(git -C historical-harness rev-parse HEAD)" = 2d1a77e2261a8a0ac84864390d42b056c9c1f815
           work="$RUNNER_TEMP/rc6-322-replay"
           mkdir -m 755 "$work"
+          date +%s > "$work/.paired-start-epoch"
           mkdir -m 755 "$work/input" "$work/result"
           cd candidate
           # Each repository is the exact immutable candidate checkout; the canonical
@@ -475,4 +476,131 @@ jobs:
             ${{ runner.temp }}/rc6-322-replay/result/exit-reader-before.json
             ${{ runner.temp }}/rc6-322-replay/result/exit-reader-after.json
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Optional same-run Python calc timing diagnostic (not a release gate)
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          unset GH_TOKEN GITHUB_TOKEN
+          work="$RUNNER_TEMP/rc6-322-replay"
+          out="$work/result/python-calc-paired.json"
+          mkdir -m 700 "$work/python-calc"
+          # Primary aggregate has already been uploaded. Never risk its budget
+          # or prolong a late job to obtain this independent diagnostic.
+          now=$(date +%s)
+          start=$(cat "$work/.paired-start-epoch")
+          if [[ ! "$start" =~ ^[0-9]{10}$ ]] || (( now < start || now-start > 1200 )); then
+            printf '%s\n' '{"schema":"rc6.python-calc-paired.v1","state":"NO_VERIFICADO","reason":"OPTIONAL_DIAGNOSTIC_BUDGET_NOT_AVAILABLE","runtime_performance":"NO_VERIFICADO"}' > "$out"
+            exit 0
+          fi
+          active_name=
+          trap 'if [[ -n "$active_name" ]]; then timeout 8 docker rm -f "$active_name" >/dev/null 2>&1 || true; fi' EXIT
+          for round in 1 2 3; do
+            if [[ "$round" == 2 ]]; then order="after before"; else order="before after"; fi
+            for label in $order; do
+              id=$(jq -er .image_id "$work/$label/download.json")
+              [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]
+              test "$(docker inspect --type image -f '{{.Id}}' "$id")" = "$id"
+              active_name="rc6-calc-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$round-$label"
+              # Same exact canonical benchmark entrypoint and timed calc loop;
+              # identical limits per image and no input bind mount at all.
+              if timeout --kill-after=2s 45 docker run --rm --name "$active_name" --pull never \
+                --network none --read-only --no-healthcheck --cap-drop ALL \
+                --security-opt no-new-privileges:true --pids-limit 128 --cpus 1 \
+                --memory 768m --memory-swap 768m --user 1000:1000 \
+                --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+                -e PYTHONHASHSEED=0 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+                -e MKL_NUM_THREADS=1 -e TZ=UTC -e PYTHONNOUSERSITE=1 \
+                -e POROTA_MODE=PRODUCTION_PAPER -e POROTA_EXECUTION_MODE=SIMULATION \
+                --workdir /app --entrypoint python "$id" \
+                -B -m scripts.porota_py312_runtime_benchmark \
+                > "$work/python-calc/$label-$round.json" 2> "$work/python-calc/$label-$round.err"; then
+                code=0
+              else
+                code=$?
+              fi
+              printf '%s\n' "$code" > "$work/python-calc/$label-$round.exit"
+              # Exact optional-owned container only, including a timed-out CLI.
+              timeout 8 docker rm -f "$active_name" >/dev/null 2>&1 || true
+              active_name=
+              rm -f "$work/python-calc/$label-$round.err"
+            done
+          done
+          python3 -B - "$work" <<'PY'
+          import json, math, pathlib, statistics, sys
+          w=pathlib.Path(sys.argv[1])
+          raw=w/'python-calc'
+          fields=('cpu_median_20_iterations_seconds','wall_median_20_iterations_seconds','peak_rss_kib')
+          def load(p):
+              assert p.stat().st_size<=65536
+              value=json.loads(p.read_bytes())
+              assert type(value) is dict
+              return value
+          def number(value):
+              return type(value) in (int,float) and math.isfinite(value) and value>0
+          report={'schema':'rc6.python-calc-paired.v1',
+                  'state':'NO_VERIFICADO','scope':'OFFHOST_SAME_RUN_EXACT_CANONICAL_CALC_DIAGNOSTIC_ONLY',
+                  'runtime_performance':'NO_VERIFICADO','source_freshness_renewed':False,
+                  'execution':{'location':'GITHUB_HOSTED_RUNNER','network':'NONE','input_bind_mounts':0,
+                    'operational_mounts':0,'provider_requests':0,'real_orders_sent':0,
+                    'paired_samples_requested':3,'cpu_cap':1,'memory_cap_mib':768,
+                    'order':['before-after','after-before','before-after']},
+                  'limitations':['CPU/wall measure median of five batches of 20 identical calc iterations; IOL vector and SDK imports are outside that measured interval.',
+                    'Peak RSS covers the entire benchmark process, including imports; SDK packaging differs across releases.',
+                    'Neither physical droplet performance nor historical 3.11 acceptance is inferred; canonical thresholds unchanged.'],
+                  'source':{},'samples':{},'comparison':None}
+          for label in ('before','after'):
+              binding=load(w/label/'download.json')
+              report['source'][label]={k:binding[k] for k in
+                  ('candidate_sha','source_sha','source_tree','image_id','artifact_id','artifact_digest','run_id','run_attempt') if k in binding}
+              rows=[]
+              for round in (1,2,3):
+                  stem=raw/f'{label}-{round}'
+                  row={'round':round,'state':'NO_VERIFICADO'}
+                  try:
+                      assert stem.with_suffix('.exit').read_text().strip()=='0'
+                      p=load(stem.with_suffix('.json'))
+                      assert p['schema']=='porota.python.semantic-parity.v2'
+                      assert p['status']==p['semantic_status']=='PASS' and p['python']=='3.12.16'
+                      assert p['performance_scope']=='OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY'
+                      assert p['runtime_performance']=='NO_VERIFICADO' and p['numeric_max_abs_delta']==0
+                      resources={k:p['resources'][k] for k in fields}
+                      assert all(number(v) for v in resources.values())
+                      historical=p.get('ratios_to_offhost_311')
+                      assert type(historical) is dict and set(historical)==set(fields) and all(number(v) for v in historical.values())
+                      row.update(state='OBSERVED',resources=resources,ratios_to_offhost_311=historical,
+                                 semantic_status='PASS',sdk_scope=p.get('sdk_scope'),
+                                 numpy=p['numpy'],scipy=p['scipy'],sklearn=p['sklearn'])
+                  except (OSError,ValueError,TypeError,KeyError,AssertionError,OverflowError):
+                      row['reason']='EXACT_BENCHMARK_EXECUTION_OR_RECEIPT_UNVERIFIED'
+                  rows.append(row)
+              report['samples'][label]=rows
+          if all(row['state']=='OBSERVED' for v in report['samples'].values() for row in v):
+              before=report['samples']['before'];after=report['samples']['after']
+              comparison={}
+              for key in fields:
+                  a=[r['resources'][key] for r in before];b=[r['resources'][key] for r in after]
+                  aa,bb=statistics.median(a),statistics.median(b)
+                  comparison[key]={'before_samples':a,'after_samples':b,'before_median':aa,'after_median':bb,
+                                   'ratio_after_before':bb/aa,
+                                   'pair_ratios_after_before':[y/x for x,y in zip(a,b)]}
+              report.update(state='OBSERVED_DIAGNOSTIC_ONLY',comparison=comparison)
+          else:
+              report['reason']='AT_LEAST_ONE_PAIRED_BENCHMARK_UNVERIFIED'
+          (w/'result/python-calc-paired.json').write_text(json.dumps(report,sort_keys=True,allow_nan=False)+'\n')
+          print(json.dumps({'state':report['state'],'comparison':report['comparison']},allow_nan=False,sort_keys=True))
+          PY
+      - name: Preserve optional paired Python calc diagnostic
+        if: success()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-322-python-calc-paired-${{ github.run_id }}
+          path: ${{ runner.temp }}/rc6-322-replay/result/python-calc-paired.json
+          if-no-files-found: warn
           retention-days: 30
