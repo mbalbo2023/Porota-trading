@@ -497,3 +497,51 @@ def test_sparse_intent_index_avoids_dense_hold_feature_scan_under_same_vm_budget
     assert report["coverage"]["simulated_order_intents"] == 706
     assert report["limits"]["query_seconds"] == 5
     assert report["totals"]["unreconciled_spot_positions"] == 0
+
+
+def test_scalping_motor_is_exact_atomic_fill_attribution_not_shared_version(native):
+    """Two closed same-ticker cases, one unrelated and one conflicting witness."""
+    from be_paper_engine import Quote, _atomic_admission_snapshot, _insert_evidence_snapshot
+
+    _, store = native
+    with store.connect() as db:
+        for i, mode in enumerate(("scalping", "scalping", "other", "conflict", "missing"), start=1):
+            opened = f"2026-12-0{i}T15:00:00+00:00"
+            evaluated = f"2026-12-0{i}T14:59:59+00:00"
+            captured = f"2026-12-0{i}T15:00:01+00:00"
+            closed = f"2026-12-0{i}T15:02:00+00:00"
+            pk = f"lot-{i}"
+            position(db, pk, opened=opened, closed=closed)
+            db.execute("UPDATE paper_positions SET strategy_version='paper-momentum-v17.0.0-rc6' WHERE paper_id=?", (pk,))
+            if mode == "missing":
+                # Neither the shared version nor a raw feature tag is evidence.
+                db.execute("UPDATE paper_positions SET features_json=? WHERE paper_id=?",
+                           (json.dumps({"execution_style": "SCALPING_PAPER"}), pk))
+                continue
+            decision = ("SPOT_NATIVE:" + evaluated if mode == "other" else
+                        "SCALPING:" + ("WRONG" if mode == "conflict" else "GGAL")
+                        + ":ACCIONES:BYMA:ARS:INMEDIATA:" + evaluated)
+            q = Quote("GGAL", "ACCIONES", "INMEDIATA", *(Decimal(n) for n in (100,99,100,10,10)),
+                      opened, currency="ARS", market="BYMA", metadata_source="TEST")
+            atomic = _atomic_admission_snapshot(q, {"native_decision_key": decision,
+                **({"execution_style": "SCALPING_PAPER"} if mode != "other" else {})},
+                pk, opened, captured, ".8")
+            digest = _insert_evidence_snapshot(db, atomic)
+            link = {"financial_admission_snapshot_key": atomic["decision_key"],
+                    "financial_admission_snapshot_sha256": digest}
+            db.execute("UPDATE paper_positions SET features_json=? WHERE paper_id=?", (json.dumps(link), pk))
+    report = read_report(retrospective.materialize(at=AT))
+    assert report["coverage"]["positions"] == 5 and report["coverage"]["fills"] == 10
+    assert report["totals"]["spot_realized_net_by_currency"] == {"ARS": "15"}
+    rows = {row["paper_id"]: row for row in report["operations"]}
+    assert all(row["strategy_version"] == "paper-momentum-v17.0.0-rc6" for row in rows.values())
+    assert rows["lot-1"]["execution_motor"] == rows["lot-2"]["execution_motor"] == "SCALPING_PAPER"
+    assert rows["lot-1"]["execution_candidate_key"].startswith("SCALPING:GGAL:ACCIONES:BYMA:ARS:INMEDIATA:")
+    assert rows["lot-3"]["execution_motor"] == "OTHER_NATIVE_PAPER"
+    assert rows["lot-4"]["execution_motor"] is None and rows["lot-5"]["execution_motor"] is None
+    assert report["scalping_execution"] == {
+        "state": "VERIFIED_MINIMUM", "scope": "RECONCILED_ATOMIC_NATIVE_ADMISSIONS_ONLY",
+        "verified_positions": 2, "verified_closed_positions": 2, "verified_fills": 4,
+        "unknown_motor_positions": 2, "orphan_fills": 0, "realized_net_by_currency": {"ARS": "6"}}
+    assert report["safety"]["native_real_orders_sent"] == 0
+

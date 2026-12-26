@@ -450,7 +450,7 @@ def entry_side(row, fills):
     return "LONG"
 
 
-def financial_terms(row, features, learning, receipt):
+def financial_terms(row, features, learning, receipt, *, fills=()):
     key = learning.get("financial_admission_snapshot_key") or features.get("financial_admission_snapshot_key")
     expected_digest = learning.get("financial_admission_snapshot_sha256") or features.get("financial_admission_snapshot_sha256")
     pit = payload(receipt, key) if key and expected_digest and expected_digest == receipt.get("payload_sha256") else {}
@@ -458,6 +458,28 @@ def financial_terms(row, features, learning, receipt):
             and object_terms(pit.get("decision")).get("paper_id") == row.get("paper_id")
             and identity(object_terms(pit.get("quote_used"))) == identity(row)
             and clock(pit.get("admission_at")) == clock(row.get("opened_at")) and bool(clock(row.get("opened_at"))))
+    # No read amplification: reuse the already batched exact receipt and fill
+    # evidence. Neither the shared strategy_version nor an unverified feature
+    # tag can identify a motor.
+    row.update(execution_motor=None,
+               execution_motor_reason="El recibo atómico y el fill no acreditan el motor de esta apertura.")
+    link_fields = ("financial_admission_snapshot_key", "financial_admission_snapshot_sha256")
+    consistent = all((data.get(link_fields[0]), data.get(link_fields[1]))
+                     in ((None, None), (key, expected_digest))
+                     for data in (features, learning))
+    buys = [fill for fill in fills if fill.get("side") == "BUY_SIMULATED"]
+    if (good and consistent and entry_side(row, fills) and len(buys) == 1
+            and number(buys[0].get("costs")) is not None
+            and number(buys[0].get("costs")) == number(row.get("entry_cost"))):
+        from rc6_paper_retrospective import atomic_execution_motor
+        motor = atomic_execution_motor(pit, key, row)
+        if motor["execution_motor"]:
+            row.update(execution_motor=("Scalping PAPER" if motor["execution_motor"] == "SCALPING_PAPER"
+                                        else "Otro motor PAPER (clave nativa)"),
+                       execution_motor_reason=motor["execution_motor_reason"])
+            if motor.get("execution_candidate_key"):
+                row.update(execution_candidate_key=motor["execution_candidate_key"],
+                           execution_candidate_at=motor["execution_candidate_at"])
     row["entry_authority"] = "Admisión PAPER registrada junto al fill" if good else None
     row["entry_authority_reason"] = "No se encontró el recibo atómico de admisión de esta posición con hash, identidad y hora coincidentes."
     row["admission_at"] = pit.get("admission_at") if good else None
@@ -1018,7 +1040,7 @@ def position_terms(row, fills, sample, receipts, trigger, assessments, store, no
     budget = number(policy.get("book_max_age_seconds", 120))
     budget = float(budget) if budget and budget > 0 else 120
     key = sample.get("financial_admission_snapshot_key") or features.get("financial_admission_snapshot_key")
-    financial_terms(row,features,sample,receipts.get(key, {}))
+    financial_terms(row,features,sample,receipts.get(key, {}), fills=fills)
     deadlines(row,features,now)
     row["side"] = side
     row["side_reason"] = "Falta un fill de apertura PAPER que coincida en origen, precio, cantidad y reloj."

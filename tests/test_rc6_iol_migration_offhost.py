@@ -2201,6 +2201,11 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
                                                      iol_window_receipt=window_receipt)
         assert db.execute("SELECT COUNT(*) FROM ppi_intraday_points").fetchone()[0] == 0
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
+    # This fixture tests the full native receipt-to-fill path. Keep the general
+    # engine SHADOW, but provide a synthetic target that genuinely covers the
+    # exact cost contract and net reward/risk; production defaults stay intact.
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_SCALPING_TARGET_GAIN_PCT", ".06")
     supervisor = PositionExitSupervisor(runtime.broker_from_environment(store),
                                         clock_fn=lambda: transport.now.isoformat())
     supervisor.tick()
@@ -2217,6 +2222,10 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     assert scalping.promote_paper_candidate(store, record, at=transport.now) == "OPENED_SIMULATED"
     position, = store.open_positions()
     assert position["symbol"] == GGAL[0]
+    features = json.loads(position["features_json"])
+    assert features["execution_style"] == "SCALPING_PAPER"
+    assert features["economics_mode"] == "BINDING"
+    assert features["economics"]["passed"] is True
     stream_session = "b" * 64
     counter += 17
     assert len(sample(last_sample_index + 1)[GGAL]["points"]) == last_sample_index + 1

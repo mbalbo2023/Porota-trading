@@ -1,4 +1,4 @@
-"""Passive USD catalog review for IOL. The durable PPI row never changes.
+"""Independent bounded debt-catalog review for IOL. Historical rows are immutable.
 
 One regular discovery slot can read an asset even if the scanner cannot yet
 select it. A matching receipt permits a fresh scanner observation only. Trade,
@@ -17,11 +17,10 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime
-from cp_contract_evidence_v2_hf6 import evidence_hash, material_evidence, normalize_family
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE, SYMBOL
-from rc6_contract_reconciliation_guard import IDENTITY_FIELDS, same_legacy_on_identity
+from rc6_contract_reconciliation_guard import IDENTITY_FIELDS
 import rc6_iol_reference_inventory as inventory
-from rc6_iol_reference_inventory import (IOL_CATALOG_UNAMBIGUOUS, family_catalog_assessments, native_receipt, visible)
+from rc6_iol_reference_inventory import native_receipt, visible
 
 BA = ZoneInfo("America/Argentina/Buenos_Aires")
 FILE = "iol_catalog_review_latest.json"
@@ -30,10 +29,6 @@ VENUES = ("USD_MEP", "USD_CCL")
 DEBT = ("BONOS", "LETRAS", "OBLIGACIONES")
 MISSING = "NEEDS_NOMINAL_UNITS"
 CHANGED = "CONTRACT_EVIDENCE_REVIEW_REQUIRED"
-PPI = "PPI_STRUCTURED_API"
-RULE = "DERIVED_OFFICIAL_RULE"
-SOURCES = {PPI: "PPI_API:/api/1.0/marketdata/searchinstrument",
-           RULE: "PPI_QUOTE_BASIS+POROTA_PAPER_NOMINAL_POLICY:v1"}
 READ_ERRORS = (ValueError, ArithmeticError, TypeError, KeyError, OSError, AttributeError, sqlite3.Error)
 
 
@@ -54,193 +49,6 @@ def _basis(value):
     except (ArithmeticError, ValueError, TypeError):
         pass
     raise Hold("NOMINAL_BASIS_UNVERIFIED")
-
-
-def _verify_transition(connection, key, basis, required, cutoff):
-    """Accept only a paired PPI 1→100 and reciprocal simulator 1→0.01.
-
-    Never clear a change flag. Both snapshots and current pointers are re-read
-    on admission. Missing tables, an orphan change or a third delta fail shut.
-    """
-    from rc6_contract_bridge import normalize_group
-
-    args = (normalize_family(key[1]), key[0], *key[2:])
-    changes = connection.execute("""SELECT source_class,previous_hash,current_hash,detected_at
-        FROM contract_evidence_v2_changes
-        WHERE (family,ticker,market,currency,settlement)=(?,?,?,?,?)
-          AND status='CHANGED_REVIEW_REQUIRED'""", args).fetchall()
-    current = connection.execute("""SELECT s.*, c.evidence_hash AS latest_hash, c.observed_at AS latest_at
-        FROM contract_evidence_v2_current c LEFT JOIN contract_evidence_v2_snapshots s
-          USING(family,ticker,market,currency,settlement,source_class,snapshot_id)
-        WHERE (c.family,c.ticker,c.market,c.currency,c.settlement)=(?,?,?,?,?)""", args).fetchall()
-    if not current and not changes and not required:
-        return {}
-    rows = []
-    for row in current:
-        item = dict(row)
-        data = json.loads(item["evidence_json"])
-        _require(isinstance(data, dict), "NOMINAL_V2_SOURCE_INVALID")
-        source = item["source_class"]
-        _require(source in SOURCES and item["source_ref"] == SOURCES[source]
-                 and evidence_hash(data) == item["evidence_hash"] == item["latest_hash"]
-                 and aware_datetime(item["latest_at"]) <= cutoff, "NOMINAL_V2_SOURCE_UNVERIFIED")
-        if source == PPI:
-            _require(_basis(data.get("ppi_nominal_in_price")) == _basis(data.get("price_quote_unit")) == basis
-                     and (data.get("market"), data.get("currency"), data.get("settlement")) == key[2:],
-                     "NOMINAL_V2_PPI_CONFLICT")
-        rows.append({**item, "evidence": data})
-    latest = {r["source_class"]: r for r in rows}
-    _require(latest.keys() == SOURCES.keys(), "NOMINAL_V2_PAIR_INCOMPLETE")
-    reviewed = {}
-    for source, old_hash, new_hash, detected in changes:
-        _require(source in latest and source not in reviewed and aware_datetime(detected) <= cutoff,
-                 "NOMINAL_V2_OTHER_CHANGE")
-        old = connection.execute("""SELECT evidence_json,source_ref,observed_at
-            FROM contract_evidence_v2_snapshots
-            WHERE (family,ticker,market,currency,settlement,source_class,evidence_hash)=(?,?,?,?,?,?,?)""",
-            (*args, source, old_hash)).fetchone()
-        _require(old and old[1] == SOURCES[source] and aware_datetime(old[2]) <= cutoff
-                 and new_hash == latest[source]["latest_hash"], "NOMINAL_V2_CHANGE_UNBOUND")
-        prior = json.loads(old[0])
-        _require(evidence_hash(prior) == old_hash, "NOMINAL_V2_PREVIOUS_HASH_INVALID")
-        before, after = (material_evidence(d) for d in (prior, latest[source]["evidence"]))
-        delta = {"ppi_nominal_in_price": (1, 100), "price_quote_unit": (1, 100)} if source == PPI else {
-            "paper_cash_multiplier": (1, Decimal("0.01"))}
-        for field, (a, b) in delta.items():
-            _require(Decimal(str(before.pop(field))) == a and Decimal(str(after.pop(field))) == b,
-                     "NOMINAL_V2_TRANSITION_UNVERIFIED")
-        _require(evidence_hash(before) == evidence_hash(after), "NOMINAL_V2_OTHER_CHANGE")
-        reviewed[source] = new_hash
-    _require((required and basis == 100 and reviewed.keys() == SOURCES.keys())
-             or (not required and not changes), "NOMINAL_V2_CHANGE_PAIR_REQUIRED")
-    normalized = normalize_group(rows, now=cutoff)
-    contract = normalized["financial_contract_v17"]
-    _require(contract and Decimal(str(contract["cash_multiplier"])) * basis == 1
-             and Decimal(str(contract["minimum_quantity"])) == Decimal(str(contract["quantity_step"])) == 1,
-             "NOMINAL_V2_ECONOMICS_CONFLICT")
-    return reviewed
-
-
-def _primary(connection, key):
-    from bu_instrument_catalog import _iol_spot_primary
-
-    rows = connection.execute("""SELECT f.*,p.can_simulate AS ledger_allowed,p.status AS ledger_status,
-                 p.detail AS ledger_detail
-        FROM financial_instrument_catalog f LEFT JOIN candidate_identity_v2 p
-        USING(ticker,instrument_type,market,currency,settlement)
-        WHERE f.ticker=? AND f.status IN ('AVAILABLE','STALE')""", (key[0],))
-    active = alias = None
-    for row in rows:
-        record = dict(row)
-        identity = tuple(record[field] for field in IDENTITY_FIELDS)
-        if identity == key:
-            active = record
-        elif identity == (key[0], "ON", *key[2:]) and key[1] == "OBLIGACIONES":
-            alias = record
-        elif (identity[1:3] == key[1:3] and identity[3] in {"USD","UNKNOWN","NO_VERIFICADO",""}
-              and record["settlement_source"] in {"IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY"}):
-            continue
-        elif identity[1:4] != key[1:4]:
-            raise Hold("PPI_WIRE_IDENTITY_AMBIGUOUS")
-    _require(active and active["status"] == "AVAILABLE", "PPI_CATALOG_NOT_AVAILABLE")
-    raw = active["raw"] = json.loads(active.pop("metadata_json"))
-    _require(_iol_spot_primary(active) and active["settlement_source"] == "REQUEST_CANDIDATE",
-             "PPI_DOLLAR_IDENTITY_UNVERIFIED")
-    _require(not raw.get("_contract_conflicts") and not any(
-        raw.get(field) is False for field in ("operable", "isActive", "isTradable")), "PPI_PROVIDER_VETO")
-    if alias:
-        alias["raw"] = json.loads(alias["metadata_json"])
-        # Pre-provenance ON rows may lack a discovery label. They never
-        # provide an economic term or current availability. In that case
-        # require the literal legacy instrument, market, currency and symbol
-        # to match in addition to the ISIN, basis and all negative flags.
-        old = alias["raw"]
-        origin = old.get("_discovery_source")
-        from bs_instrument_contracts import cash_currency
-        from rc6_multisource_discovery import canonical_family, canonical_market
-        prelabel = (origin in (None, "") and alias["settlement_source"] == "REQUEST_CANDIDATE"
-                    and old.get("settlement") in (None, "")
-                    and (old.get("ticker") or old.get("symbol")) == key[0]
-                    and canonical_family(old.get("type") or old.get("instrumentType")) == key[1]
-                    and canonical_market(old.get("market")) == key[2]
-                    and cash_currency(old.get("currency")) == key[3])
-        _require((origin == "PPI_PRIMARY" or prelabel) and same_legacy_on_identity(active, alias),
-                 "PPI_LEGACY_ON_ALIAS_UNVERIFIED")
-    return active, alias
-
-
-def _verify_ledger(connection, key, record, alias):
-    retry = []
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='complementary_contract_retry'").fetchone():
-        retry = [tuple(r) for r in connection.execute("""SELECT state,reason FROM complementary_contract_retry
-            WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key)]
-    _require(not retry or (alias and retry == [("PENDING_SPECIAL", "COMPLEMENTARY_IDENTITY_AMBIGUOUS:matches=2")]),
-             "RETRY_IDENTITY_UNRESOLVED")
-    flags = str(record["ledger_detail"]).split(";")
-    if key[1] == "OBLIGACIONES":
-        wrapper = ("ON_IDENTITY_AMBIGUOUS" if "RETRY_IDENTITY_AMBIGUOUS" in flags else "ON_CONTRACT_UNRESOLVED")
-        _require(record["ledger_status"] == "PAUSED_EXPLICIT"
-                 and flags.pop(0) == "PAUSED_EXPLICIT:" + wrapper, "PAPER_OPERATOR_OR_LEDGER_HOLD")
-    else:
-        _require(record["ledger_status"] == "AVAILABLE", "PAPER_OPERATOR_OR_LEDGER_HOLD")
-    cap = record["capability"]
-    mandatory = {"CAPABILITY:" + cap, "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"}
-    replaceable = mandatory | {"PPI_FRESHNESS_STALE"}
-    if retry and alias:
-        replaceable.add("RETRY_IDENTITY_AMBIGUOUS")
-    _require(cap in (MISSING, CHANGED) and record["ledger_allowed"] == 0
-             and mandatory <= set(flags) <= replaceable, "PAPER_UNRELATED_LEDGER_HOLD")
-
-
-def _project(connection, key, receipt, now):
-    """Ephemeral, scope-limited projection. No UPDATEs, including STALE aliases."""
-    from rc6_iol_market_data import validate_asset_identity
-    from rc6_fixed_income_iol_evidence import iol_contract_reason
-    from bu_instrument_catalog import contract_for
-
-    _require(len(key) == 5 and SYMBOL.fullmatch(key[0]) and key[2] == "BYMA"
-             and key[3] in VENUES and key[4] == "A-24HS", "IOL_REVIEW_SCOPE_UNVERIFIED")
-    observed, asset = native_receipt(receipt, key[0])
-    _require(receipt["method"] == "get_asset_info", "IOL_CATALOG_REVIEW_METHOD_INVALID")
-    _require(observed <= now and observed.astimezone(BA).date() == now.astimezone(BA).date(),
-             "IOL_CATALOG_REVIEW_NOT_CURRENT")
-    validate_asset_identity(asset, key)
-    _require(asset.get("term") == "T1", "IOL_CATALOG_TERM_UNVERIFIED")
-    record, alias = _primary(connection, key)
-    _require(key[1] in DEBT, "IOL_NON_DEBT_MANUAL_REVIEW")
-    _require(aware_datetime(record["last_seen_at"]) <= observed, "PPI_LINEAGE_NEWER_THAN_REVIEW")
-    _verify_ledger(connection, key, record, alias)
-    contrary = connection.execute("""SELECT rejected_at FROM iol_catalog_receipts
-        WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key).fetchone()
-    _require(not contrary or not contrary[0] or aware_datetime(contrary[0]) < observed, "IOL_NEWER_NATIVE_REJECTION")
-    raw = record["raw"]
-    basis = _basis(raw.get("nominalInPrice"))
-    _require(_basis(asset.get("units_per_lot")) == basis, "PPI_IOL_QUOTE_BASIS_CONFLICT")
-    info = asset.get("provider_trading_info", {})
-    _require(isinstance(info, dict) and "minimum_investment" not in info and all(
-        Decimal(str(info.get(f, 1))) == 1 for f in ("minimum_quantity", "lot_size")), "IOL_QUANTITY_GRID_CONFLICT")
-    changed = record["capability"] == CHANGED
-    bridge = raw.get("_contract_bridge")
-    _require((changed and isinstance(bridge, dict) and bridge.get("status") == "BLOCKED"
-              and bridge.get("gaps") == ["CHANGE_REVIEW_REQUIRED"]) or (not changed and not bridge),
-             "PPI_UNRELATED_CONTRACT_HOLD")
-    reviewed = _verify_transition(connection, key, basis, changed, observed)
-    if raw.get("financial_contract_v17"):
-        from bs_instrument_contracts import contract_from_metadata
-        spec = contract_from_metadata(key[0], key[1], raw["financial_contract_v17"])
-        _require(spec.key == key and spec.cash_multiplier * basis == 1
-                 and spec.minimum_quantity == spec.quantity_step == 1, "NOMINAL_PREVIOUS_CONTRACT_CONFLICT")
-    review = {"asset_sha256": receipt["receipt_sha256"], "received_at": receipt["received_at"],
-              "basis": str(basis), "change_hashes": reviewed, "legacy_alias": bool(alias),
-              "original_capability": record["capability"], "original_bridge": raw.pop("_contract_bridge", None)}
-    # One simulated VN is the existing PAPER quantity policy. It is not
-    # inferred from units_per_lot or asserted as the broker's minimum size.
-    raw["financial_contract_v17"] = {"family": key[1], "market": key[2], "currency": key[3], "settlement": key[4],
-        "cash_multiplier": str(Decimal(1) / basis), "quantity_step": "1", "minimum_quantity": "1",
-        "metadata_source": "PPI_QUOTE_BASIS+IOL_T1+POROTA_PAPER_NOMINAL_POLICY:v1"}
-    record.update(capability="READY_PAPER_SPOT", iol_contract_review=review)
-    _require(not iol_contract_reason(key, contract_for(record)), "IOL_NOMINAL_CONTRACT_INVALID")
-    return record
 
 
 NATIVE_DEBT_SOURCE = "IOL_NATIVE_ASSET + INDEPENDENT_DATED_NOMINAL_ECONOMICS"
@@ -415,7 +223,7 @@ def _excluded(connection):
     """Include cold STALE rows for diagnosis. Never turn them into AVAILABLE."""
     rows = connection.execute("""SELECT f.ticker,f.instrument_type,f.market,f.currency,f.settlement,
             f.status,f.capability FROM financial_instrument_catalog f
-        WHERE f.instrument_type IN ('ACCIONES','CEDEARS','OBLIGACIONES','BONOS','LETRAS')
+        WHERE f.instrument_type IN ('OBLIGACIONES','BONOS','LETRAS')
           AND f.market='BYMA' AND f.settlement='A-24HS' AND (
             (f.currency IN ('USD_MEP','USD_CCL') AND f.status IN ('AVAILABLE','STALE')
              AND f.settlement_source='REQUEST_CANDIDATE'

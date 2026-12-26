@@ -196,8 +196,13 @@ def test_scalping_etf_range_waits_for_exact_sized_cost(book, monkeypatch, commis
     monkeypatch.setattr(costs, "paper_cost_contract", lambda *a, **k: policy)
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
     monkeypatch.setattr(gate, "paper_admission_guard", lambda q, store: (True, ""))
+    # Isolate the exact sized historical-range screen from the now-binding
+    # ex-ante reward/risk screen. This intentionally synthetic target lets
+    # even the high-fee scenario pass projected economics; the observed
+    # event range remains unchanged and must still veto that candidate.
     monkeypatch.setattr(runtime, "broker_from_environment", lambda store, **kwargs:
-        broker(store, clock, admission_guard=kwargs["admission_guard"], economics_mode="SHADOW"))
+        broker(store, clock, admission_guard=kwargs["admission_guard"], economics_mode="SHADOW",
+               target_gain_pct=".50"))
     record = {"ticker": "MERV", "instrument_type": "ACCIONES", "currency": "ARS", "market": "BYMA",
               "settlement": "A-24HS", "capability": "READY_PAPER_SPOT", "status": "AVAILABLE"}
     scalping.init_schema(store)
@@ -209,7 +214,10 @@ def test_scalping_etf_range_waits_for_exact_sized_cost(book, monkeypatch, commis
     assert scalping.promote_paper_candidate(store, record, at=AT) == expected
     with store.connect() as c:
         evidence = c.execute("SELECT detail_json FROM trade_gate_evaluations").fetchone()
-        observed = json.loads(evidence[0])["scalping_range_screen"]
+        detail = json.loads(evidence[0])
+        assert detail["economics_mode"] == "BINDING"
+        assert detail["economics"]["passed"] is True
+        observed = detail["scalping_range_screen"]
         assert observed["quantity_pending"] is False
         assert observed["passed"] == (expected == "OPENED_SIMULATED")
         assert c.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0

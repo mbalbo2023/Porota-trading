@@ -47,10 +47,23 @@ def test_archived_review_receipt_does_not_authorize_active_scope(monkeypatch,tmp
           'type':key[1],'term':'T1','units_per_lot':100}}
     receipt['receipt_sha256']=_sha(receipt)
     monkeypatch.setattr(review,'_load',lambda root:{'|'.join(key):{'reason':'RECHECK_NATIVE_BOOK','receipt':receipt}})
-    monkeypatch.setattr(review,'_project',lambda *a,**k:pytest.fail('archival evaluator consulted in active IOL scope'))
+    assert not hasattr(review, '_project')  # historical evaluator is test-fixture-only
     assert review.reviewed_candidates(None,SimpleNamespace(path=str(tmp_path/'paper.db')),now,key)=={}
     def missing(*args,**kwargs):
         raise review.Hold('IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED')
     monkeypatch.setattr(review,'_native_debt_project',missing)
     with pytest.raises(review.Hold,match='IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED'):
         review._current_projection(None,key,receipt,now,tmp_path,{},store=SimpleNamespace(path='fake'))
+
+
+def test_debt_review_queue_does_not_consume_equity_discovery_slots():
+    import sqlite3
+    with sqlite3.connect(":memory:") as db:
+        db.execute("""CREATE TABLE financial_instrument_catalog
+            (ticker TEXT, instrument_type TEXT, market TEXT, currency TEXT, settlement TEXT,
+             status TEXT, capability TEXT, settlement_source TEXT)""")
+        rows = [("FIXEQ", "ACCIONES", "BYMA", "USD_MEP", "A-24HS", "STALE", "NEEDS_NOMINAL_UNITS", "REQUEST_CANDIDATE"),
+                ("FIXCED", "CEDEARS", "BYMA", "USD_MEP", "A-24HS", "STALE", "NEEDS_NOMINAL_UNITS", "REQUEST_CANDIDATE"),
+                ("FIXDEBT", "BONOS", "BYMA", "USD_MEP", "A-24HS", "STALE", "NEEDS_NOMINAL_UNITS", "REQUEST_CANDIDATE")]
+        db.executemany("INSERT INTO financial_instrument_catalog VALUES (?,?,?,?,?,?,?,?)", rows)
+        assert review._excluded(db) == {"FIXDEBT|BONOS|BYMA|USD_MEP|A-24HS": ("STALE", "NEEDS_NOMINAL_UNITS")}

@@ -2706,7 +2706,12 @@ class PaperBroker:
     def _economic_admission(self, q, features, *, quantity=None):
         """One truthful economic contract, used by every PAPER admission caller."""
         fixed_income_entry = self._fixed_income_entry_plan(q, features) is not None
-        mode = "BINDING" if fixed_income_entry else self.economics_mode
+        # A SCALPING signal's retrospective event range is not executable
+        # net reward/risk. Its short stop/target must pass the shared cost
+        # contract even when the general PAPER diagnostics run in SHADOW.
+        # Both the preview and the locked fill call this same authority.
+        scalping_entry = features.get("execution_style") == "SCALPING_PAPER"
+        mode = "BINDING" if fixed_income_entry or scalping_entry else self.economics_mode
         try:
             economics = (self._candidate_economics(q, features) if quantity is None else
                          self._candidate_economics(q, features, quantity=quantity))
