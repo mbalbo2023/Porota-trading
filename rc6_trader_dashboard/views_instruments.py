@@ -65,7 +65,7 @@ def render(p, destination, tab):
     clocks = fields("snapshot_at|Fecha de la versión del documento|datetime")
     if any(row.get("effective_at") for row in page.rows):
         clocks += fields("effective_at|Fecha de efecto|datetime")
-    provenance = ("IOL REST es la fuente operativa. Los datos de PPI conservan su procedencia histórica. " if iol_profile else
+    provenance = ("IOL REST es la fuente operativa. Las fuentes históricas conservan su procedencia original. " if iol_profile else
                   "PPI es la fuente primaria e IOL aporta referencia complementaria. ")
     # Keep the exact same identity, but separate contractual conditions from
     # receipt integrity: a valid digest is not operational entry authority.

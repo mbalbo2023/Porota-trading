@@ -348,6 +348,9 @@ def _fresh(value, seconds=180):
 def mode_banner():
     mismatch, mode = _mode_mismatch()
     title, detail = MODE_INFO.get(mode, (f"MODO {mode}", "Estado operativo no reconocido."))
+    if mode == "PRODUCTION_PAPER" and os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+        detail = ("IOL REST para lectura de mercado; compras y ventas simuladas; "
+                  "órdenes reales: estado actual NO_VERIFICADO sin recibo externo vinculado.")
     dataset = (' Dataset PAPER v17 independiente: una migración verificada puede conservar catálogo e históricos; '
                'nunca traslada posiciones, saldos ni aprendizaje operativo.'
                if mode in {'PRODUCTION_PAPER', 'DETENIDO'} else '')

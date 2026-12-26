@@ -605,7 +605,8 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observer["PAPER_MAX_OPEN_POSITIONS"], "5")
         self.assertEqual(observer["PAPER_V17_DB_PATH"], "/app/data/paper_v17/observer_v17.db")
         self.assertEqual(observer["REAL_ORDER_CAPABILITY"], "BLOCKED")
-        self.assertEqual(observer["POROTA_FI_HISTORICAL_PAPER_SALE"], "1")
+        self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", observer)
+        self.assertEqual(observer["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
         self.assertEqual(dashboard["DASHBOARD_OPERATION_MODE"], "PRODUCTION_PAPER")
         self.assertEqual(observer["PAPER_T1_FULL_DATE_RELEASE"], dashboard["PAPER_T1_FULL_DATE_RELEASE"])
         self.assertEqual(dashboard["PAPER_T1_FULL_DATE_RELEASE"], "true")
@@ -614,6 +615,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertNotIn("TELEGRAM_BOT_TOKEN", dashboard)
         self.assertNotIn("PYTHONPATH", dashboard)
         self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", dashboard)
+
+    def test_new_release_cannot_select_a_retired_provider(self):
+        for provider in ("PPI", "", None, "UNKNOWN"):
+            with self.subTest(provider=provider), self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+                host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "auth"}, SHA, TREE, provider=provider)
 
     def test_iol_release_mounts_only_its_minimal_readonly_secret(self):
         config = {"PPI_API_KEY": "legacy", "IOL_PASSWORD": "literal$()!", "IOL_USERNAME": "fixture",
@@ -1181,8 +1187,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(frozen["image_tar_sha256"], "e" * 64)
         self.assertEqual(frozen["real_orders_sent_required"], 0)
         mode = json.loads((self.base / "data/operation_mode.json").read_text())
-        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["PPI_ORDERS"]),
+        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["ORDER_ROUTES"]),
                          ("PRODUCTION_PAPER", "SIMULATED", "BLOCKED"))
+        self.assertEqual(mode["apis"], {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"})
+        with self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+            host.publish_release_marker(self.base, release, validated=True, provider="PPI")
 
     def test_private_release_state_rechecks_hash_identity_policy_and_directory_custody(self):
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)

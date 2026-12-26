@@ -16,6 +16,11 @@ Cambios de esta revisión:
     de un fallback inventado — se propaga tal cual a Gemini, que vetea.
 """
 
+# Historical real/PPI motor is not an executable RC6 PAPER role.
+# Reject before imports, dotenv, SQLite, credentials or provider client setup.
+if __name__ == "__main__":
+    raise SystemExit("RC6_LEGACY_TRADING_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")
+
 import time
 import threading
 import bb_runtime_status
@@ -1135,6 +1140,8 @@ def _handle_shutdown_signal(signum, frame):
 
 
 def main():
+    raise RuntimeError("RC6_LEGACY_TRADING_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")
+    # Historical implementation retained below for source audit only.
     _runtime_heartbeat.start("STARTING", detail="Inicializando motor de trading.")
     bb_runtime_status.write_config_presence()
     # NUEVO EN v13.0 — se registra antes que nada más, junto al hook de

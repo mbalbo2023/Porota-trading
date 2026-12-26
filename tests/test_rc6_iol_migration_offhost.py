@@ -601,8 +601,16 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
     monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
     assert not catalog.iol_spot_catalog(store, now=AT)
     assert identity in catalog.iol_spot_catalog(store, now=AT, include_contracts=True)
-    owner = _make_iol_gateway_owner(store, tmp_path / "native" / "market.sock")
+    # The deterministic fixture is in an open BYMA session; production's
+    # wall clock can be closed and must remain dormant at startup.
+    owner = _make_iol_gateway_owner(store, tmp_path / "native" / "market.sock", at=AT)
+    assert owner.catalog_projection_mode == "FULL"
     assert identity in owner.allowed["scanner"]
+    closed = _make_iol_gateway_owner(store, tmp_path / "closed" / "market.sock",
+                                     at=AT + timedelta(days=4))
+    assert closed.catalog_projection_mode == "DORMANT_EXIT_ONLY"
+    assert not closed.allowed["scanner"]
+    assert identity in catalog.iol_spot_catalog(store, now=AT, include_contracts=True)
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity) as (server, client, transport, _):
         register(client, "scanner")
         evidence = {"trade_at": (transport.now - timedelta(seconds=3)).isoformat(),

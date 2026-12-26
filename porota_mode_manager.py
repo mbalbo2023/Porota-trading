@@ -3,7 +3,7 @@
 
 Uso:
   python porota_mode_manager.py status
-  python porota_mode_manager.py simulation
+  python porota_mode_manager.py simulation  # HOLD: usar Deploy V2
   python porota_mode_manager.py sandbox
   python porota_mode_manager.py stop
 
@@ -456,27 +456,10 @@ def start_dashboard(mode, image=IMAGE, *, _session=None, _prior_retired=False):
 
 
 def simulation(*, _session=None):
-    # Pure configuration validation can reject an unsafe selector without
-    # touching Docker or writing runtime files, even while custody is absent.
-    ppi_budget_observer_selectors(env_file())
-    session = _custody_session(_session)
-    # A root-owned three-role attempt is required before even inspecting the
-    # image or writing a local env file. No env flag can bypass this gate.
-    image = simulation_image(_session=session)
-    secret = ROOT / ".secrets" / "ppi_production.json"
-    if not secret.exists():
-        raise RuntimeError("Falta el secreto productivo de solo lectura.")
-    observer_runtime_env()
-    stop_engines(_session=session)
-    write_mode("PENDING_CUSTODY_SEAL", "NONE", "NONE",
-               {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "TELEGRAM": "MODE_NOTIFICATIONS_ONLY",
-                "PPI_ORDERS": "BLOCKED", "PYTHON_MATH_ENGINE": "ACTIVE"}, detail="Iniciando")
-    start_dashboard("PRODUCTION_PAPER", image=image, _session=session, _prior_retired=True)
-    session.birth("observer")
-    session.verify_observer_sources()
-    # A1031 DEPLOY_OWNER alone seals and validates all 3 birth roles through
-    # Deploy V2. This manager publishes only an explicit Iniciando/PENDING state;
-    # no activation notification or READY evidence comes from two births.
+    """Legacy launch retired; no secret, environment, custody or Docker access."""
+    del _session
+    print("CAMBIO_DE_MODO=HOLD\nERROR=RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2", file=sys.stderr)
+    raise SystemExit(79)
 
 
 def sandbox():
@@ -526,6 +509,8 @@ def status():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     action = argv[0].lower() if argv else "status"
+    if action in ("simulation", "simulacion"):
+        simulation()  # before lock, custody helper, env or provider secret
     if action == "sandbox":
         sandbox()  # PAPER-only HOLD before lock-file or Docker side effects.
     if action in ("production", "produccion"):
@@ -536,18 +521,14 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Local mode decisions are serialized *before* invoking the trusted
         # helper. The host helper separately locks and binds its root intent.
-        session = (_begin_custody() if action in
-                   ("simulation", "simulacion", "stop", "detenido") else None)
-        if action in ("simulation", "simulacion"):
-            simulation(_session=session)
-        elif action in ("stop", "detenido"):
+        session = _begin_custody() if action in ("stop", "detenido") else None
+        if action in ("stop", "detenido"):
             stop(_session=session)
         elif action == "status":
             status()
         else:
             raise SystemExit("Uso: porota-mode <status|simulation|sandbox|stop|production>")
-    result = ("PENDING_CUSTODY_SEAL" if action in ("simulation", "simulacion")
-              else "NO_VERIFICADO" if action == "status" else "OK")
+    result = "NO_VERIFICADO" if action == "status" else "OK"
     summary = (f"POROTA_MODE={result}\nACCION={action.upper()}\n"
                f"MANIFIESTO={MODE_FILE}\nDASHBOARD_24X7=NO_VERIFICADO")
     print(summary)

@@ -50,7 +50,7 @@ def test_gateway_rotation_reattaches_scanner_and_scalping_without_429_login():
     assert "PPI_GATEWAY_REATTACH_REQUIRED" in scalping_source
     assert "next_login = time.monotonic() + 15" in scalping_source
     assert "next_login = time.monotonic() + 15" in exit_source
-    assert "gateway_reader_needs_reattach(exc)" in exit_source
+    assert "iol_gateway_reader_needs_reattach(exc)" in exit_source
 
 
 def test_local_owner_custody_never_claims_physical_global_exclusivity():
@@ -87,7 +87,7 @@ def test_runtime_starts_gateway_worker_before_scanner_exit_scalping():
             return None
 
     children = runtime.ChildProcesses({
-        "ppi_gateway": ["gateway"], "scanner": ["scanner"],
+        "iol_gateway": ["gateway"], "scanner": ["scanner"],
         "exit_reader": ["exit"], "intraday_scalping": ["scalping"]},
         startup_grace_seconds=5,
         spawn=lambda command, **kwargs: (started.append(command[0]), Child())[1],
@@ -115,17 +115,17 @@ def test_parent_registers_child_pid_birth_and_rebinds_after_owner_generation(tmp
             pass
 
         def owner_status(self):
-            return {"state": "OPEN", "session_generation": generation[0]}
+            return {"state": "OPEN", "session_generation": generation[0], "owner_pid": os.getpid()}
 
         def register_client(self, role, *, pid, proc_starttime):
             registrations.append((role, pid, proc_starttime, generation[0]))
 
-    with patch("rc6_ppi_shared_feed.ReadOnlyUnixFeedClient", FakeGatewayClient), \
-         patch("rc6_ppi_gateway_reader_adapter.gateway_socket_path",
+    with patch("rc6_iol_market_gateway.IOLGatewayClient", FakeGatewayClient), \
+         patch("rc6_iol_market_gateway.iol_gateway_socket_path",
                lambda database: tmp_path / "unconnected.sock"), \
          patch.object(runtime, "database_path", lambda: tmp_path / "paper.sqlite"):
         children = runtime.ChildProcesses({
-            "ppi_gateway": ["gateway"], "scanner": ["scanner"],
+            "iol_gateway": ["gateway"], "scanner": ["scanner"],
             "exit_reader": ["exit"]}, startup_grace_seconds=5,
             spawn=lambda *a, **kw: Child(), clock=lambda: clock[0])
         children.poll()
@@ -220,9 +220,9 @@ def test_owner_lifetime_lease_never_deletes_non_socket_or_symlink(tmp_path):
     assert path.is_symlink()
 
 
-def test_gateway_factory_uses_diagnostic_keys_without_paper_promotion(
+def test_archival_catalog_authority_uses_diagnostic_keys_without_paper_promotion(
         tmp_path, monkeypatch):
-    """SQLite-only actual factory: no owner open, SDK login, wire or socket."""
+    """Historical identity evidence only; the operational factory is retired."""
     import json
     from be_paper_engine import PaperStore
     from bu_instrument_catalog import init_schema
@@ -239,17 +239,18 @@ def test_gateway_factory_uses_diagnostic_keys_without_paper_promotion(
                  "_discovery_source": "PPI_PRIMARY", "ticker": key[0],
                  "type": key[1], "market": key[2], "currency": key[3],
              })))
+    from rc6_ppi_shared_session_owner import PrimaryPPICatalogAuthority, load_primary_ppi_catalog_snapshot
+    import pytest
+
     monkeypatch.setenv("POROTA_PPI_DIRECT_REST_RECOVERY", "1")
-    with patch("rc6_ppi_shared_session_owner.PPISharedSessionOwner") as owner_cls, \
-         patch("bf_production_paper_observer._secret",
-               side_effect=AssertionError("CREDENTIALS_MUST_NOT_BE_READ")):
-        runtime._make_ppi_gateway_owner(store)
-    kwargs = owner_cls.call_args.kwargs
-    assert kwargs["catalog_five_keys"] == [key]
-    assert set(kwargs["consumer_five_keys"]) == {
-        "scanner", "exit_reader", "scalping"}
-    assert all(keys == [key] for keys in kwargs["consumer_five_keys"].values())
-    authority = kwargs["catalog_authority"]
+    with pytest.raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
+        runtime._make_ppi_gateway_owner(object())
+    # Read the archived provenance explicitly, not through an operational
+    # gateway factory and not with a provider session.
+    _, query_keys, _, provider_attested_keys = load_primary_ppi_catalog_snapshot(
+        store.path, include_diagnostic_candidates=True)
+    assert list(query_keys) == [key]
+    authority = PrimaryPPICatalogAuthority(provider_attested_keys, query_keys=query_keys)
     assert authority.permits("PPI_NATIVE_QUERY_IDENTITY_UNIQUE", five_key=key)
     assert authority.permits("PPI_FIVE_KEY_CATALOG_ATTESTED", five_key=key) is False
     assert authority.permits("PPI_FIVE_KEY_CATALOG_ATTESTED") is False

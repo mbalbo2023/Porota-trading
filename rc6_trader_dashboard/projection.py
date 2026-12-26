@@ -389,13 +389,9 @@ class Projection:
     def iol_authentication(self):
         if self.market_provider != "IOL_REST":
             return {}
+        from er_dashboard_truth_projection_rc6 import iol_authentication_receipt
         row = self.store.one("api_health", "component=?", ("IOL_REST_AUTH",))
-        fresh = freshness(row.get("checked_at"), self.now, 180)
-        if fresh != "FRESH" or row.get("state") not in {"VERDE", "ROJO", "AMARILLO"}:
-            return {"state": UNKNOWN, "reason": "El owner del Gateway IOL no publicó una comprobación de sesión vigente."}
-        if row["state"] == "AMARILLO":
-            return {"state": UNKNOWN, "reason": "La observación del Gateway IOL aún no acredita la vigencia de la sesión REST."}
-        return {"state": row["state"], "reason": row.get("detail")}
+        return iol_authentication_receipt(row, self.now)
 
     @cached_property
     def iol_scanner_sample(self):
@@ -1332,6 +1328,10 @@ class Projection:
             return Page('market_snapshots', reason='COHORT_READ_BUDGET_OR_SCHEMA')
         latest = {}
         for row in samples:
+            # Old snapshots remain available in exact identity/history views.
+            # They must not supply a current IOL or A3 source observation.
+            if self.market_provider == "IOL_REST" and row.get("metadata_source") not in {"IOL_REST", VISOR_SOURCE}:
+                continue
             latest.setdefault(tuple(row.get(k) for k in identity), row)
         keys = list(dict.fromkeys(tuple(row.get(k) for k in identity) for row in positions))
         focus = self.filters.get('q')
@@ -1361,6 +1361,10 @@ class Projection:
         return Page('Latest500 local records /10 identities; OPEN priority', rows,
                     len(rows) if rows else None, 'OBSERVED_SAMPLE' if rows else UNKNOWN,
                     reason='' if rows else 'Falta una muestra local para estas identidades.')
+
+    @property
+    def source_archive(self):
+        return self.market_provider == "IOL_REST" and self.filters.get("source_archive") == "1"
 
     def sources(self):
         # api_health is an observed record, not a live ping on every render.
@@ -1394,10 +1398,24 @@ class Projection:
         components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if iol_profile else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
         order = (f"CASE component WHEN '{components[0]}' THEN 0 "
                  f"WHEN '{components[1]}' THEN 1 ELSE 2 END,component") if "component" in cols else ""
-        # Reserve the first row for IOL. Its collector writes mounted JSON,
-        # not source_sync; read the same scoped projection as /api/dashboard/truth.
-        page = self.store.page("api_health", order=order, offset=max(0, self.offset - 1),
-                               limit=9 if self.offset == 0 else 10)
+        # Exclude retired-provider receipt rows before counting/paging the live
+        # integrations. A separate read-only archive preserves the raw source,
+        # component, observed state, detail and timestamps without granting
+        # them current health, quality or operational authority.
+        where = ""
+        if iol_profile:
+            attribution = " OR ".join(f"upper(COALESCE(\"{key}\",'')) LIKE 'PPI%'"
+                                      for key in ("source", "component") if key in cols)
+            if attribution:
+                where = f"({attribution})" if self.source_archive else f"NOT ({attribution})"
+            elif self.source_archive:
+                return Page("api_health", offset=self.offset, reason="SOURCE_ATTRIBUTION_UNAVAILABLE")
+        if self.source_archive:
+            page = self.store.page("api_health", where=where, order=order, offset=self.offset, limit=10)
+        else:
+            # Reserve the first row for the independent IOL reference cache.
+            page = self.store.page("api_health", where=where, order=order, offset=max(0, self.offset - 1),
+                                   limit=9 if self.offset == 0 else 10)
         page.offset = self.offset
         for row in page.rows:
             component = str(row.get("component") or "")
@@ -1421,9 +1439,10 @@ class Projection:
                        decision_effect="IDENTITY_OR_MARKET_INPUT" if primary else "OBSERVE_ONLY")
             if iol_profile and ppi_attribution:
                 row.update(role="HISTORICAL_CONTEXT", state="OPERATIONAL_ACCESS_DISABLED",
-                           freshness=freshness(checked, self.now, budget), decision_effect="HISTORICAL_PROVENANCE",
+                           freshness=UNKNOWN, check_freshness=UNKNOWN, decision_effect="HISTORICAL_PROVENANCE",
                            data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
-                           reason="La huella de PPI se conserva con su procedencia histórica. El perfil RC6 usa IOL REST.")
+                           check_freshness_reason="Recibo archivado; no acredita un chequeo operativo actual.",
+                           reason="Se conserva la procedencia original del recibo, sin acceso operativo.")
                 continue
             if iol_profile and component == "IOL_REST_MARKETDATA":
                 row.update(self.iol_scanner_sample)
@@ -1467,6 +1486,8 @@ class Projection:
                                          "La comprobación vigente carece de un estado de integración."),
                            state=(observed if component == "BYMA_INSTRUMENTS_API" and observed == "GRIS"
                                   else observed if quality == "FRESH" else UNKNOWN))
+        if self.source_archive:
+            return page
         if self.offset == 0:
             from er_dashboard_truth_projection_rc6 import iol_truth
             iol = iol_truth()

@@ -948,6 +948,11 @@ def instrument_market(p):
             row["source"] = "IOL_REST"
             if key[2] == "BYMA" and byma_paper_spot_phase(p.now) != "OPEN":
                 row["quote_context"] = "Referencia fuera de rueda PAPER"
+        elif getattr(p, "market_provider", None) == "IOL_REST":
+            # Keep the exact historical sample and its provenance, but do not
+            # present a recent legacy snapshot as active IOL market data.
+            row.update(source=row.get("metadata_source") or row.get("source"),
+                       quote_context="Recibo no operativo · procedencia original")
     return page
 
 

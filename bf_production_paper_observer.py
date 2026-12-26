@@ -12,6 +12,8 @@ import fcntl
 import json
 import math
 import os
+if __name__ == "__main__" and os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
+    raise SystemExit("RC6_MARKET_PROVIDER_INVALID")
 import re
 import signal
 import sqlite3
@@ -4670,13 +4672,16 @@ def _settle_cauciones_fail_closed(broker, blocked, next_retry, tick):
 
 
 def run():
+    # Also fence programmatic execution of the production scanner; imported
+    # historical analysis/helpers remain available without a runtime profile.
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
+        raise ValueError("RC6_MARKET_PROVIDER_INVALID")
     from rc6_dynamic_universe.iol_coverage import SampledTradeCoverage
     from rc6_iol_market_gateway import (
-        connect_iol_gateway_reader, iol_gateway_reader_needs_reattach, iol_primary_enabled,
+        connect_iol_gateway_reader, iol_gateway_reader_needs_reattach,
     )
-    from rc6_ppi_gateway_reader_adapter import connect_paper_gateway_reader
 
-    iol = iol_primary_enabled()
+    iol = True
     sampled_coverage = SampledTradeCoverage() if iol else None
     previous_scanner_started_at = None
     source_label = "IOL REST" if iol else "PPI Producción"
@@ -4809,10 +4814,7 @@ def run():
                                 ppi_auth="NOT_ATTEMPTED",
                                 heartbeat_at=now_iso(), real_orders_sent=0,
                                 detail="Arranque: comprobando PID/generación del propietario.")
-                    if iol:
-                        reader = connect_iol_gateway_reader(store.path, consumer="scanner")
-                    else:
-                        reader = connect_paper_gateway_reader(store.path, consumer="scanner")
+                    reader = connect_iol_gateway_reader(store.path, consumer="scanner")
                     store.event("IOL_GATEWAY_ATTACHED" if iol else "PPI_GATEWAY_ATTACHED",
                                 "consumer=scanner;no_sdk_login")
                     _health(store, auth_component, "AMARILLO" if iol else "VERDE",

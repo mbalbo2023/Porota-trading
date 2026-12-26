@@ -1566,8 +1566,13 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
         sources = {row["component"]: row for row in projection.sources().rows}
         assert sources["IOL_REST_MARKETDATA"]["role"] == "PRIMARY"
         assert sources["IOL_REST_MARKETDATA"]["provider_clock"] is None
-        assert sources["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
-        assert sources["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
+        assert "PPI_PRODUCTION_MARKETDATA" not in sources
+        historical = {row["component"]: row for row in Projection(store, {"source_archive": "1"}).sources().rows}
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["observed_state"] == "VERDE"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["detail"] == "captura previa"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["check_freshness"] == "NO_VERIFICADO"
         assert projection.iol_authentication["state"] == "NO_VERIFICADO"
     html, _ = build_page("/en-vivo", {}, database)
     doc = BeautifulSoup(html, "html.parser")
@@ -1576,6 +1581,13 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
     assert "Autenticación PPI" not in strip.get_text(" ", strip=True)
     assert any("IOL REST" in reason.get_text(" ", strip=True) and "mercado" in reason.get_text(" ", strip=True)
                for reason in strip.select(".unverified-reason"))
+    active, _ = build_page("/sistema/integraciones", {}, database)
+    archived, _ = build_page("/sistema/integraciones", {"source_archive": "1"}, database)
+    assert "PPI_PRODUCTION_MARKETDATA" not in active
+    assert "Consultar archivo histórico de integraciones" in active
+    assert "Recibos de integración · archivo histórico" in archived
+    assert "PPI_PRODUCTION_MARKETDATA" in archived
+    assert "captura previa" in archived
 
 
 def test_historical_net_per_close_is_not_a_prediction_on_dashboard_surfaces(client, database, monkeypatch):

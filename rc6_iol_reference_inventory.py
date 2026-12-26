@@ -161,6 +161,116 @@ def visible(connection, root, now, keys):
     return result
 
 
+# Native scanner and collector inventory use the existing fourteen-day
+# instrument identity lifetime. This policy is independent of any archived
+# provider source label. Native clocks, not cache publication, own the age.
+IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS = 14 * 86400
+NATIVE_T1_MAX_ROWS = 20_000
+
+
+def native_t1_reference_keys(connection, root, now, *, candidates=None,
+                             max_rows=NATIVE_T1_MAX_ROWS):
+    """Exact native IOL T+1 evidence for restricted reference sessions.
+
+    Catalog coordinates are request hints and collision/veto constraints only.
+    A catalog source string (of any provider) cannot qualify a native read.
+    The scanner persists an exact-key dual receipt, or the collector supplies
+    an authenticated-gateway reference receipt with explicit default T1.
+    Process one bucket at a time: at most 256 bounded files, no retained
+    inventory or authority across refreshes.
+    """
+    from collections import defaultdict
+    from iol_shadow_collector_rc6 import (exact_t1_observation_phase,
+                                           is_verified_t1_reference_window)
+    from rc6_iol_catalog_receipt import clocks
+    from rc6_iol_market_data import validate_asset_identity
+
+    cutoff = aware_datetime(now)
+    if not exact_t1_observation_phase(cutoff):
+        return frozenset()
+    has_receipts = connection.execute("""SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='iol_catalog_receipts'""").fetchone() is not None
+    columns = ("r.asset_received_at,r.settlement_received_at,r.asset_sha256,"
+               "r.settlement_sha256,r.rejected_at" if has_receipts
+               else "NULL,NULL,NULL,NULL,NULL")
+    join = ("LEFT JOIN iol_catalog_receipts r "
+            "USING(ticker,instrument_type,market,currency,settlement)"
+            if has_receipts else "")
+    with closing(connection.cursor()) as cursor:
+        cursor.row_factory = None
+        rows = cursor.execute(f"""SELECT i.ticker,i.instrument_type,i.market,i.currency,
+            i.settlement,i.status,i.last_seen_at,{columns}
+            FROM financial_instrument_catalog i {join}
+            WHERE i.status IN ('AVAILABLE','STALE') AND i.market='BYMA'
+              AND i.settlement='A-24HS' ORDER BY i.ticker LIMIT ?""",
+            (max_rows + 1,)).fetchall()
+    if len(rows) > max_rows:
+        raise ValueError("LATE_CATALOG_CAPACITY_UNVERIFIED")
+
+    # Same native symbol/market/term cannot choose between competing family
+    # or currency keys. Even a stale conflicting coordinate remains a veto.
+    by_symbol = defaultdict(list)
+    for row in rows:
+        by_symbol[row[0]].append(row)
+    buckets = defaultdict(list)
+    for symbol, siblings in by_symbol.items():
+        if len(siblings) != 1 or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+            continue
+        row = siblings[0]
+        key = tuple(row[:5])
+        if (row[5] != "AVAILABLE" or key[3] not in {"ARS", "USD", "USD_MEP", "USD_CCL"}
+                or not is_verified_t1_reference_window(cutoff, family=key[1], market=key[2],
+                    settlement=key[4], native_receipt=True)
+                or (candidates is not None and key not in candidates)):
+            continue
+        buckets[_bucket(root, symbol) if root is not None else None].append(row)
+
+    verified = set()
+    for bucket, matches in buckets.items():
+        passive = _load(bucket) if bucket is not None else {}
+        for row in matches:
+            key = tuple(row[:5])
+            try:
+                seen = aware_datetime(row[6])
+                rejected = aware_datetime(row[11]) if row[11] else None
+                if seen > cutoff or rejected is not None and rejected > cutoff:
+                    continue
+                native = clocks(dict(zip(
+                    ("asset_received_at", "settlement_received_at", "asset_sha256", "settlement_sha256"),
+                    row[7:11])), cutoff)
+                source = native[0] if native else None
+                receipt = passive.get(key[0])
+                if receipt:
+                    stamp, asset = native_receipt(receipt, key[0])
+                    if stamp > cutoff:
+                        continue
+                    if receipt["method"] != "get_asset_info":
+                        # A newer contradictory family receipt invalidates the
+                        # old exact key; an FCI receipt cannot attest spot T1.
+                        if source is None or stamp >= source:
+                            continue
+                    else:
+                        try:
+                            validate_asset_identity(asset, key)
+                        except IOLRestError:
+                            if source is None or stamp >= source:
+                                continue
+                        else:
+                            # A different default term does not invalidate a
+                            # scanner's independently proven exact book term.
+                            if asset.get("term") == "T1" and (source is None or stamp > source):
+                                source = stamp
+                if (source is not None and seen <= source <= cutoff
+                        and (rejected is None or rejected < source)
+                        and (cutoff - source).total_seconds() <= IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS):
+                    verified.add(key)
+            except ERRORS:
+                # Invalid native proof, chronology or veto is never a fallback
+                # to a catalog provenance string.
+                continue
+    return frozenset(verified)
+
+
 def cold_asset(client, *, db_path, root, cycle, now=None):
     """Rotate one unconfirmed key. Skip renewed keys, including other consumers."""
     from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS

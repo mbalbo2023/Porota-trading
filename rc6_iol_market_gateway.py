@@ -882,7 +882,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             raise IOLRestError("IOL_REST_AUTH_ON_HOLD", failure_class="WIRE_WINDOW")
         if method in {"get_asset_quote", "get_asset_depth", "get_asset_info"} and arguments.get("term", "T1") == "T1":
             if precheck_only:
-                # Eligible method/window only. The unique, provider-attested
+                # Eligible method/window only. The unique, native-IOL-attested
                 # T+1 key is still required at the actual native wire start.
                 return
             scope = self._scope
@@ -891,7 +891,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             if scope.state == "CURRENT" and len(keys) == 1 and keys[0] in scope.verified_t1:
                 _, family, market, _, settlement = keys[0]
                 if is_verified_t1_reference_window(now, family=family, market=market,
-                                                   settlement=settlement, settlement_source="PPI_FIELD"):
+                                                   settlement=settlement, native_receipt=True):
                     return keys[0]
         raise IOLRestError("IOL_GATEWAY_LATE_REFERENCE_SCOPE_DENIED", failure_class="WIRE_WINDOW")
 

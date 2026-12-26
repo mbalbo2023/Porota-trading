@@ -46,7 +46,8 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     entry = importlib.import_module(Path(command[1]).stem)
     assert callable(getattr(entry, "main", None)), "Compose must start the PAPER controller, not the scanner alone"
     store = PaperStore(str(tmp_path / "paper.db"))
-    environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture-only"}, SHA, TREE)
+    environment, _ = host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture-only"}, SHA, TREE,
+                                              provider="IOL_REST")
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv(host.SHADOW_ISOLATED_ENV, raising=False)
@@ -62,8 +63,9 @@ def test_compose_observer_plans_all_workers_under_the_exit_clock(tmp_path, monke
     assert len(clocks) == 1 and clocks[0][0] is store
     children = clocks[0][1]
     expected = {
-        "ppi_gateway": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--ppi-gateway-worker"],
+        "iol_gateway": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--iol-gateway-worker"],
         "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
+        "paper_operational_selector": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--paper-operational-selector"],
         "dynamic_shadow": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--dynamic-shadow-worker"],
         "exit_reader": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--exit-reader"],
         "notifications": [sys.executable, str(ROOT / "bv_paper_runtime.py"), "--notification-worker"],
@@ -87,7 +89,9 @@ def test_performance_capture_cli_requires_managed_iol_activation(tmp_path, monke
     monkeypatch.setattr(entry, "database_path", lambda: tmp_path / "observer.db")
     monkeypatch.setattr(signal, "signal", lambda *_: None)
     with patch("rc6_performance.capture.run_worker", side_effect=AssertionError("writer was reached")):
-        with pytest.raises(ValueError, match="PERFORMANCE_SHADOW_CAPTURE_DISABLED"):
+        expected_error = ("PERFORMANCE_SHADOW_CAPTURE_DISABLED" if provider == "IOL_REST"
+                          else "RC6_MARKET_PROVIDER_INVALID")
+        with pytest.raises(ValueError, match=expected_error):
             entry.main(["--performance-worker"])
     assert not list(tmp_path.glob("*performance*"))
 

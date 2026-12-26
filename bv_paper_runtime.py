@@ -1,9 +1,8 @@
 """Runtime PAPER: reloj, gateway, escáner, lector y archivo aislados.
 
-No envía órdenes. Un hijo gateway es dueño del único login PPI de estos
-consumidores; scanner/EXIT/scalping sólo demandan lectura por AF_UNIX.
-Esto no prueba exclusividad account-wide ni aislamiento físico del secret
-compartido en compose; A670/OPEN permanecen fail-closed sin ese test.
+PAPER/SHADOW only. Un único gateway IOL REST posee el acceso de mercado.
+Scanner/EXIT/scalping sólo demandan lectura por AF_UNIX; A3 conserva su
+fuente de futuros independiente. No hay ruta de proveedor alternativo.
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ import errno
 import json
 import re
 import tempfile
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import os
 import signal
@@ -65,10 +64,9 @@ def _role_component(name):
 def _startup_iol_enabled():
     # Same fail-closed selector contract as iol_primary_enabled in the
     # gateway, but do not import its transport/stream clients before dispatch.
-    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
-    if provider not in {"PPI", "IOL_REST"}:
+    if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
         raise ValueError("RC6_MARKET_PROVIDER_INVALID")
-    return provider == "IOL_REST"
+    return True
 
 
 def _performance_enabled(iol):
@@ -76,72 +74,16 @@ def _performance_enabled(iol):
     return iol and os.getenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE") == "1"
 
 
-def _ppi_gateway_catalog(store, *, expected_publication=None):
-    from rc6_ppi_shared_session_owner import (
-        PrimaryPPICatalogAuthority, load_primary_ppi_catalog_snapshot,
-    )
-
-    rows, query_keys, digest, provider_attested_keys = load_primary_ppi_catalog_snapshot(
-        store.path, include_diagnostic_candidates=True,
-        expected_publication=expected_publication)
-    # Query keys stay separate from the literal PPI_FIELD authority.
-    return dict(
-        catalog_authority=PrimaryPPICatalogAuthority(
-            provider_attested_keys, query_keys=query_keys),
-        ppi_catalog_rows=rows, catalog_five_keys=query_keys,
-        catalog_source_digest=digest,
-        consumer_five_keys={role: list(query_keys)
-                            for role in ("scanner", "exit_reader", "scalping")},
-    )
-
-
 def _make_ppi_gateway_owner(store):
-    """Concreto owner PAPER0: una fábrica SDK, catálogo literal, guard real."""
-    from bd_ppi_readonly_guard import ProductionMarketReader
-    from bf_production_paper_observer import _secret
-    from rc6_ppi_global_budget import PaperDirectReadBudget
-    from rc6_ppi_gateway_reader_adapter import gateway_socket_path
-    from rc6_ppi_native_request_receipt import SettlementReceiptSigner, release_coordinates
-    from rc6_ppi_shared_session_owner import (
-        PPISharedSessionOwner, ObservedPaperCapacityAuthority,
-    )
-
-    if os.getenv("POROTA_PPI_DIRECT_REST_RECOVERY") != "1":
-        raise RuntimeError("PPI_OBSERVED_DIRECT_BUDGET_NOT_ENABLED")
-    catalog = _ppi_gateway_catalog(store)
-    budget = PaperDirectReadBudget(store.path)
-    capacity = ObservedPaperCapacityAuthority(budget)
-    release = release_coordinates()
-
-    class _NoUnverifiedStreamPermit:
-        def permits(self, action, *, five_key=None):
-            return False  # no account/Watch subscription entitlement assumed
-
-    def reader_factory():
-        return ProductionMarketReader(
-            *_secret(), audit=store.audit_http, budget=budget,
-            consumer="SCANNER", priority="DISCOVERY", owner_managed_refresh=True)
-
-    def sdk_instrument(ticker, family, settlement):
-        from ppi_client.models.instrument import Instrument
-        return Instrument(ticker, family, settlement)
-
-    return PPISharedSessionOwner(
-        reader_factory=reader_factory, instrument_factory=sdk_instrument,
-        stream_authority=_NoUnverifiedStreamPermit(),
-        external_capacity_authority=capacity,
-        socket_path=gateway_socket_path(store.path), **catalog,
-        settlement_signer=SettlementReceiptSigner(release) if release else None,
-    )
+    """Retired operational factory. Do not load SDK, credentials or database."""
+    raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
 
 
 @contextmanager
-def ppi_gateway_lifetime_lease(socket_path):
-    """Cross-PID lock held from BEFORE login to AFTER reader close.
+def market_gateway_lifetime_lease(socket_path):
+    """Cross-PID lock from BEFORE owner start until AFTER reader close.
 
-    Unlike the 900s login interlock or per-GET flock, this prevents a second
-    gateway worker in this PAPER workspace even after the cooldown expires.
-    It does not exclude unrelated legacy jobs or another workspace/account.
+    Provider-neutral AF_UNIX lifetime custody, not account-wide exclusivity.
     """
     private = Path(socket_path).parent
     if private.is_symlink():
@@ -210,12 +152,13 @@ def _reclaim_stale_gateway_socket_under_lease(path):
     return True
 
 
+# Historical local-socket tests may retain this neutral custody alias.
+ppi_gateway_lifetime_lease = market_gateway_lifetime_lease
+
+
 def run_ppi_gateway_worker(store, stop):
-    """One dedicated SDK process; NO reader login in any other PAPER child."""
-    from rc6_ppi_gateway_reader_adapter import gateway_socket_path
-    socket_path = gateway_socket_path(store.path)
-    with ppi_gateway_lifetime_lease(socket_path):
-        _run_ppi_gateway_owned_loop(store, stop)
+    """Explicitly retired, including direct imports that bypass main()."""
+    raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
 
 
 def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, identity_counts=None,
@@ -247,8 +190,23 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
         reference_keys = reference_plan(connection, inventory, scan_keys, now, routes=routes,
                                         identity_counts=identity_counts, daily_only=daily_only,
                                         row_causes=row_causes)
-    verified_t1 = iol_gateway_identities(tuple(row[:5]) for row in inventory
-        if row[2] == "BYMA" and row[4] == "A-24HS" and row[5:] == ("AVAILABLE", "PPI_FIELD"))
+        # A historical catalog source label is a candidate hint, never an
+        # authority for late native collection. Restricted sessions require
+        # the exact IOL scanner/collector proof and current negative guards.
+        from iol_shadow_collector_rc6 import exact_t1_observation_phase
+        verified_t1 = frozenset()
+        if exact_t1_observation_phase(now):
+            from rc6_iol_reference_inventory import native_t1_reference_keys
+            path = getattr(store, "path", None)
+            root = (Path(os.getenv("POROTA_IOL_SHADOW_ROOT",
+                             Path(path).parent.parent / "market")) if path else None)
+            try:
+                verified_t1 = native_t1_reference_keys(connection, root, now,
+                    candidates=reference_keys)
+            except (sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+                # Missing/malformed native evidence is not a reason to
+                # discard independent dated references or existing EXIT.
+                LOG.warning("IOL_NATIVE_T1_REFERENCE_SCOPE_UNVERIFIED")
     return scan_keys, reference_keys, verified_t1
 
 
@@ -494,11 +452,12 @@ class _IOLScopeCadence:
 
 
 def run_iol_gateway_worker(store, stop):
+    _startup_iol_enabled()
     from rc6_iol_market_gateway import iol_gateway_socket_path
     from rc6_sector_coverage import StreamCandidateHints
 
     socket_path = iol_gateway_socket_path(store.path)
-    with ppi_gateway_lifetime_lease(socket_path):
+    with market_gateway_lifetime_lease(socket_path):
         hints = StreamCandidateHints()
         initial_at = datetime.now(timezone.utc)
         owner = _make_iol_gateway_owner(store, socket_path, hints=hints, at=initial_at)
@@ -544,101 +503,9 @@ def run_iol_gateway_worker(store, stop):
             trade_reader.join(timeout=5)
 
 
-def _start_ppi_gateway_server(owner):
-    owner.start_gateway()
-    server_thread = threading.Thread(
-        target=owner.serve_gateway_forever,
-        name="ppi-single-owner-unix-server", daemon=True)
-    server_thread.start()
-    return server_thread
-
-
-def _close_ppi_gateway_server(owner, server_thread):
-    if server_thread is not None and server_thread.is_alive():
-        owner.shutdown_gateway()
-        server_thread.join(timeout=5)
-        if server_thread.is_alive():
-            # Never restore the guard while a listener can dispatch reads.
-            raise RuntimeError("PPI_GATEWAY_SOCKET_DRAIN_UNVERIFIED")
-    owner.close_gateway()  # refuses an in-flight wire executor
-
-
 def _run_ppi_gateway_owned_loop(store, stop):
-    from rc6_scanner_login_interlock import ScannerLoginInterlock
-    from rc6_ppi_shared_session_owner import (
-        AUTH_COOLDOWN_SECONDS, complete_ppi_catalog_publication,
-    )
-    interlock = ScannerLoginInterlock(store.path, AUTH_COOLDOWN_SECONDS)
-    next_attempt = 0.0
-    while not stop.is_set():
-        if time.monotonic() < next_attempt:
-            stop.wait(5)
-            continue
-        owner = None
-        server_thread = None
-        try:
-            # Validate source and PAPER identity BEFORE reserving a login.
-            observed_publication = complete_ppi_catalog_publication(store.path)
-            owner = _make_ppi_gateway_owner(store)
-            decision = interlock.reserve()
-            if decision != "ALLOWED":
-                raise RuntimeError("PPI_GATEWAY_LOGIN_INTERLOCK_" + decision)
-            owner.open_once()  # the only login_api in these four children
-            server_thread = _start_ppi_gateway_server(owner)
-            status = owner.status()
-            _best_effort_runtime_event(store, "PPI_GATEWAY_OWNER_OPEN",
-                "pid=" + str(status["owner_pid"]) +
-                ";generation=" + status["session_generation"] +
-                ";login_count=1;provider_quota=UNKNOWN;runtime_global=NO_VERIFICADO")
-            while not stop.wait(5):
-                if not server_thread.is_alive():
-                    raise RuntimeError("PPI_GATEWAY_SERVER_THREAD_EXITED")
-                status = owner.status()
-                if status["session_recovery_pending"]:
-                    refresh = owner.refresh_invalid_session()
-                    if refresh:
-                        _best_effort_runtime_event(store, "PPI_GATEWAY_AUTH_REFRESH", refresh)
-                    if owner.session_recovery_due():
-                        _best_effort_runtime_event(store, "PPI_GATEWAY_AUTH_RECOVERY", "PPI_HTTP_401")
-                        break
-                    continue
-                try:
-                    publication = complete_ppi_catalog_publication(store.path)
-                    if publication is None or publication == observed_publication:
-                        continue
-                    catalog = _ppi_gateway_catalog(
-                        store, expected_publication=publication)
-                except ValueError as exc:
-                    if str(exc) in {"PPI_PRIMARY_CATALOG_UNAVAILABLE",
-                                    "PPI_PRIMARY_CATALOG_PUBLICATION_CHANGED"}:
-                        # Keep the existing complete snapshot on a transient
-                        # read or a newer catalog write. Check the marker again.
-                        continue
-                    _best_effort_runtime_event(
-                        store, "PPI_GATEWAY_CATALOG_HOLD", type(exc).__name__)
-                    raise
-                digest = catalog["catalog_source_digest"]
-                if digest != status["catalog_source_digest"]:
-                    if not owner.begin_gateway_catalog_refresh():
-                        continue
-                    _close_ppi_gateway_server(owner, server_thread)
-                    server_thread = None
-                    if stop.is_set():
-                        break
-                    owner.bind_refreshed_gateway_catalog(**catalog)
-                    server_thread = _start_ppi_gateway_server(owner)
-                    _best_effort_runtime_event(
-                        store, "PPI_GATEWAY_CATALOG_REFRESHED", digest)
-                observed_publication = publication
-        except Exception as exc:
-            LOG.warning("PPI_GATEWAY_HOLD:%s", type(exc).__name__)
-            _best_effort_runtime_event(store, "PPI_GATEWAY_HOLD", type(exc).__name__)
-            next_attempt = time.monotonic() + AUTH_COOLDOWN_SECONDS
-        finally:
-            if owner is not None:
-                _close_ppi_gateway_server(owner, server_thread)
-                if owner.status()["state"] in {"OPEN", "CATALOG_REFRESH"}:
-                    owner.close()
+    """Retired lower-level entry: fail before reading ledger or transport."""
+    raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
 
 
 def _sqlite_contention(exc):
@@ -737,17 +604,16 @@ class ChildProcesses:
                  spawn=subprocess.Popen, clock=time.monotonic):
         self.commands, self.cooldown = commands, cooldown_seconds
         self.spawn, self.clock = spawn, clock
-        # El scanner recibe el primer acceso a SQLite/PPI. Arrancar todos los
-        # consumidores juntos generaba I/O local antes de su primer pulso.
+        # Evitar que todos los consumidores compitan por SQLite al arrancar.
         started = self.clock()
         self.processes = {}
         self._gateway_registered = {}
         self._gateway_generation = None
         self._gateway_registration_due = started
-        gateway_roles = {"iol_gateway", "ppi_gateway"}.intersection(commands)
-        if len(gateway_roles) > 1:
-            raise ValueError("RC6_MULTIPLE_MARKET_GATEWAYS")
-        self.gateway_role = next(iter(gateway_roles), None)
+        if "ppi_gateway" in commands or any(
+                "--ppi-gateway-worker" in command for command in commands.values()):
+            raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
+        self.gateway_role = "iol_gateway" if "iol_gateway" in commands else None
         from rc6_fixed_income_sale_authority import deployed_exit_signing_model
         from rc6_fixed_income_sale_witness import ExitReaderKeyChannel
 
@@ -816,33 +682,20 @@ class ChildProcesses:
         """
         roles = {"scanner": "scanner", "exit_reader": "exit_reader", "intraday_scalping": "scalping"}
         try:
-            from rc6_ppi_shared_feed import (ReadOnlyUnixFeedClient,
-                                             ReadOnlyUnixFeedServer)
+            # Shared AF_UNIX protocol/PID helper contains no provider login.
+            from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
             gateway = self.processes.get(self.gateway_role)
             if gateway is None or gateway.poll() is not None:
                 raise RuntimeError("RC6_GATEWAY_PROCESS_NOT_RUNNING")
-            if self.gateway_role == "iol_gateway":
-                from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
+            if self.gateway_role != "iol_gateway":
+                raise RuntimeError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
+            from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
 
-                client = IOLGatewayClient(socket_path=iol_gateway_socket_path(database_path()),
-                                          timeout_seconds=.4)
-            else:
-                from rc6_ppi_gateway_reader_adapter import gateway_socket_path
-
-                client = ReadOnlyUnixFeedClient(socket_path=gateway_socket_path(database_path()),
-                                                timeout_seconds=.4)
+            client = IOLGatewayClient(socket_path=iol_gateway_socket_path(database_path()),
+                                      timeout_seconds=.4)
             status = client.owner_status()
-            if self.gateway_role == "iol_gateway" and status.get("owner_pid") != gateway.pid:
+            if status.get("owner_pid") != gateway.pid:
                 raise RuntimeError("IOL_GATEWAY_SUPERVISED_PID_MISMATCH")
-            if self.gateway_role == "ppi_gateway" and "settlement_signer_public_key" in status:
-                from rc6_ppi_native_request_receipt import pin_gateway_signer
-
-                try:
-                    pin_gateway_signer(database_path(), status, expected_pid=gateway.pid)
-                except (OSError, ValueError) as exc:
-                    # A broken settlement pin blocks only new settlement
-                    # authority. Existing PPI/EXIT roles still register.
-                    LOG.warning("PPI_SETTLEMENT_SIGNER_HOLD:%s", type(exc).__name__)
             generation = status["session_generation"]
             if generation != self._gateway_generation:
                 self._gateway_registered.clear()
@@ -891,6 +744,8 @@ class ChildProcesses:
 
 def publish_child_health(store, children, *, recorded_at):
     """Atomic allowlisted child health; generation evidence is checked separately."""
+    if getattr(children, "gateway_role", None) != "iol_gateway":
+        raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
     # Source pins supplied by the verified release are authoritative. Do not
     # reread/parse the potentially large provenance document every heartbeat
     # when both pins already exist. The fallback still has its original
@@ -911,16 +766,10 @@ def publish_child_health(store, children, *, recorded_at):
         sha = None
     if not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree):
         tree = None
-    iol = getattr(children, "gateway_role", None) == "iol_gateway"
-    budget_observation = {"status": "NOT_APPLICABLE" if iol else "UNVERIFIED"}
-    if not iol:
-        try:
-            from rc6_ppi_global_budget import runtime_budget_snapshot
-            budget_observation = runtime_budget_snapshot(store.path, as_of=recorded_at)
-        except (ImportError, OSError, ValueError, sqlite3.Error):
-            pass
     payload = {"schema": "rc6.runtime-child-health.v1", "recorded_at": recorded_at,
-        "ppi_budget": budget_observation, "market_provider": "IOL_REST" if iol else "PPI",
+        # Historical schema key retained for existing evidence consumers; no
+        # provider budget read or legacy account connection is performed.
+        "ppi_budget": {"status": "NOT_APPLICABLE"}, "market_provider": "IOL_REST",
         "source_sha": sha, "candidate_tree_sha": tree,
         "children": children.snapshot(), "mode": "PRODUCTION_PAPER",
         "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
@@ -1221,6 +1070,8 @@ class _PaperQuietValuation:
 
 
 def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
+    if getattr(children, "gateway_role", None) not in {None, "iol_gateway"}:
+        raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
     from rc6_performance.controller_timing import ControllerTiming, emit_controller_timing
 
     broker = broker_from_environment(store, clock_fn=clock_fn)
@@ -1356,24 +1207,39 @@ def _exit_portfolio(store, *, include_futures=True):
                          for future in futures)], invalid
 
 
+def _iol_auth_invalid(error):
+    """Transport/session authentication failure without retired SDK imports."""
+    current = error
+    for _ in range(6):
+        response = getattr(current, "response", None)
+        if (getattr(current, "status_code", None) in {401, 403}
+                or getattr(response, "status_code", None) in {401, 403}):
+            return True
+        if any(token in str(current).lower() for token in (
+                "unauthorized", "not authorized", "no autorizado", "token expired",
+                "invalid token", "authentication required", "sesión expirada")):
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+        if current is None:
+            break
+    return False
+
+
 def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                        pause=lambda: None, beat=lambda: None, sale_witness=None,
                        portfolio=None, verified=None, book_expiries=None):
     """Un book por abierta; jamás depende de último negocio o de Gemini."""
-    from bf_production_paper_observer import normalize_quote
-    from dataclasses import replace
     from bs_instrument_contracts import contract_from_metadata
-    from rc6_fixed_income_sale_authority import SALE_FAMILIES, native_book_fields, native_market_sale_enabled
+    from rc6_fixed_income_sale_authority import SALE_FAMILIES
     from rc6_fixed_income_iol_evidence import iol_contract_reason
     from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
-    from bd_ppi_readonly_guard import retry_read, session_invalid
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe.routing import EQUITY_FAMILIES
     from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_gateway_reader_needs_reattach, fi_stale_event_suffix
-    from rc6_ppi_gateway_reader_adapter import gateway_reader_needs_reattach
-    import bu_instrument_catalog as catalog
-    from rc6_paper_family_lifecycle import future_position_contract
-    positions, invalid = _exit_portfolio(store) if portfolio is None else portfolio
+    if not isinstance(reader, IOLGatewayMarketReader):
+        raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
+    # A3 EXIT is owned by the separate exact futures feed in run_clock.
+    positions, invalid = _exit_portfolio(store, include_futures=False) if portfolio is None else portfolio
     failures = len(invalid)
     for p in positions:
         if should_stop():
@@ -1383,83 +1249,34 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
         iol_observation = None
         started = time.monotonic()
         try:
-            is_future = p.get("asset_class") == "FUTUROS"
-            if not is_future and policy.execution_error(p, at):
+            if policy.execution_error(p, at):
                 continue
-            original_contract = future_position_contract(p) if is_future else None
             stage = "BROKER_BOOK"
-            scope = getattr(reader, "read_scope", None)
             identity = (p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"])
-            if isinstance(reader, IOLGatewayMarketReader):
-                if p["asset_class"] not in EQUITY_FAMILIES | FIXED_INCOME_FAMILIES | {"OPCIONES"}:
-                    raise IOLRestError("IOL_SPECIALIZED_EXIT_EVIDENCE_REQUIRED")
-                terms = json.loads(p.get("features_json") or "{}").get("financial_contract")
-                held_contract = contract_from_metadata(p["symbol"], p["asset_class"], terms) if terms else None
-                if p["asset_class"] == "OPCIONES" and (
-                        held_contract is None or held_contract.settlement != "INMEDIATA"):
-                    raise IOLRestError("IOL_OPTION_HELD_CONTRACT_UNVERIFIED")
-                if p["asset_class"] in FIXED_INCOME_FAMILIES:
-                    reason = iol_contract_reason(identity, held_contract)
-                    if reason:
-                        raise ValueError(reason)
-                decision = None
-                if p["asset_class"] in SALE_FAMILIES and sale_witness:
-                    try:
-                        decision = sale_witness.acknowledge(p["paper_id"])
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        LOG.warning("FI_EXIT_ACK_UNAVAILABLE:%s", type(exc).__name__)
-                iol_observation = reader.observe(identity, contract=held_contract, priority="EXIT_CRITICAL", exit_only=True)
-                q = iol_observation.quote
-                if decision:
-                    try:
-                        sale_witness.witness_first_later_book(decision)
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        LOG.warning("FI_EXIT_BOOK2_UNAVAILABLE:%s", type(exc).__name__)
-            else:
-                native_book_reader = getattr(reader, "book_with_native_receipt", None)
-                native_book = None
-                decision = None
-                native_sale = (p["asset_class"] in SALE_FAMILIES and callable(native_book_reader)
-                               and native_market_sale_enabled(identity))
-                if native_sale and sale_witness:
-                    try:
-                        decision = sale_witness.acknowledge(p["paper_id"])
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        LOG.warning("FI_EXIT_ACK_UNAVAILABLE:%s", type(exc).__name__)
-                with (scope(priority="EXIT_CRITICAL", identity=identity) if callable(scope) else nullcontext()):
-                    if native_sale:
-                        native_book = retry_read(lambda: native_book_reader(
-                            p["symbol"], p["asset_class"], p["settlement"]), retries=1)
-                        book = native_book["raw_payload"]
-                    else:
-                        book = retry_read(lambda: reader.book(
-                            p["symbol"],p["asset_class"],p["settlement"]), retries=1)
-                if decision:
-                    try:
-                        sale_witness.witness_first_later_book(decision)
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        LOG.warning("FI_EXIT_BOOK2_UNAVAILABLE:%s", type(exc).__name__)
-                stage = "CATALOG_LOOKUP"
-                metadata = catalog.lookup(store,p["symbol"],p["asset_class"],p["settlement"],
-                                          market=p["market"], currency=p["currency"])
-                stage = "NORMALIZE_QUOTE"
-                q = normalize_quote(p["symbol"],p["asset_class"],p["settlement"],{},book,
-                                    metadata=metadata, identity=identity)
-                if native_book is not None:
-                    try:
-                        native_book_fields(native_book, identity)
-                        held_contract = contract_from_metadata(p["symbol"], p["asset_class"],
-                            json.loads(p["features_json"])["financial_contract"])
-                        if held_contract.key == identity:
-                            q = replace(q, contract=held_contract, ppi_native_rest_book=native_book)
-                    except (ValueError, KeyError, TypeError, ArithmeticError):
-                        # Preserve the ordinary exit mark, without binding an ambiguous witness.
-                        pass
-                if is_future:
-                    # Request identity is the exact position; catalog changes cannot
-                    # invent new exit terms or grant fresh entry authority.
-                    q = replace(q, contract=original_contract, currency=p["currency"],
-                                market=p["market"], opening_block_reason="FUTURES_EXIT_ONLY_DURABLE_CONTRACT")
+            if p["asset_class"] not in EQUITY_FAMILIES | FIXED_INCOME_FAMILIES | {"OPCIONES"}:
+                raise IOLRestError("IOL_SPECIALIZED_EXIT_EVIDENCE_REQUIRED")
+            terms = json.loads(p.get("features_json") or "{}").get("financial_contract")
+            held_contract = contract_from_metadata(p["symbol"], p["asset_class"], terms) if terms else None
+            if p["asset_class"] == "OPCIONES" and (
+                    held_contract is None or held_contract.settlement != "INMEDIATA"):
+                raise IOLRestError("IOL_OPTION_HELD_CONTRACT_UNVERIFIED")
+            if p["asset_class"] in FIXED_INCOME_FAMILIES:
+                reason = iol_contract_reason(identity, held_contract)
+                if reason:
+                    raise ValueError(reason)
+            decision = None
+            if p["asset_class"] in SALE_FAMILIES and sale_witness:
+                try:
+                    decision = sale_witness.acknowledge(p["paper_id"])
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    LOG.warning("FI_EXIT_ACK_UNAVAILABLE:%s", type(exc).__name__)
+            iol_observation = reader.observe(identity, contract=held_contract, priority="EXIT_CRITICAL", exit_only=True)
+            q = iol_observation.quote
+            if decision:
+                try:
+                    sale_witness.witness_first_later_book(decision)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    LOG.warning("FI_EXIT_BOOK2_UNAVAILABLE:%s", type(exc).__name__)
             stage = "PERSIST_QUOTE"
             if verified is not None:
                 # The IOL round only credits a book after exact identity,
@@ -1489,16 +1306,15 @@ def collect_exit_books(reader, store, policy, at, *, should_stop=lambda: False,
                 book_expiries.append(min(utc_microseconds(q.book_at), utc_microseconds(q.observed_at))
                                      + max_age * 1_000_000)
         except Exception as exc:
-            if session_invalid(exc) or (stage == "BROKER_BOOK" and (
-                    gateway_reader_needs_reattach(exc) or isinstance(reader, IOLGatewayMarketReader)
-                    and iol_gateway_reader_needs_reattach(exc))):
+            if _iol_auth_invalid(exc) or (stage == "BROKER_BOOK" and
+                    iol_gateway_reader_needs_reattach(exc)):
                 raise
             failures += 1
             sqlite_code = str(getattr(exc, "sqlite_errorname", "") or "")
             suffix = (";sqlite=" + sqlite_code) if sqlite_code else ""
             if isinstance(exc, IOLRestError) and re.fullmatch(r"[A-Z0-9_]{1,96}", str(exc)):
                 suffix += f";iol_reason={exc}"
-                if stage == "BROKER_BOOK" and isinstance(reader, IOLGatewayMarketReader):
+                if stage == "BROKER_BOOK":
                     suffix += fi_stale_event_suffix(exc, identity)
             suffix += f";elapsed_ms={round((time.monotonic() - started) * 1000, 3)}"
             _best_effort_runtime_event(
@@ -1580,44 +1396,24 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     return ("READY" if ready else "DEGRADED"), detail, elapsed
 
 
-def exit_reader_cadence(store, at):
-    """Only a verified feasible dynamic envelope can change the read schedule."""
-    from rc6_dynamic_universe.promotion import capacity_controller_from_environment
-    state=capacity_controller_from_environment(store.path).state(at)
-    if state.get("status")!="APPROVED_DYNAMIC":
-        return None
-    exit_capacity=state.get("exit_capacity",{})
-    if exit_capacity.get("status")!="READY":
-        return None
-    cadence=state["budget_settings"]["critical_book_seconds"]
-    if isinstance(cadence,bool) or not isinstance(cadence,int) or cadence<=0:
-        return None
-    return float(cadence)
-
-
 def run_reader(store, stop):
-    # Imports de red sólo en el hijo. El reloj padre no instala interceptores
-    # ni comparte cliente HTTP mutable con el escáner.
-    from bd_ppi_readonly_guard import session_invalid
+    # Native IOL access only in this child; no direct provider credential.
+    _startup_iol_enabled()
     from bf_production_paper_observer import _support_schema, _market_phase
     from rc6_iol_market_gateway import (
         EXIT_POLL_SECONDS, IOLExitStatusUnavailable, connect_iol_gateway_reader,
-        iol_gateway_reader_needs_reattach, iol_primary_enabled,
+        iol_gateway_reader_needs_reattach,
     )
-    from rc6_ppi_gateway_reader_adapter import (
-        connect_paper_gateway_reader, gateway_reader_needs_reattach)
-    from rc6_dynamic_universe.promotion import DEFAULT_POLICY
     from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
     if os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() != "1":
         _support_schema(store)
     policy = _role_component("PaperSessionPolicy")()
     sale_witness = exit_reader_witness_from_environment(store)
-    iol = iol_primary_enabled()
-    connect_gateway = connect_iol_gateway_reader if iol else connect_paper_gateway_reader
     reader, next_login = None, 0.0
-    pending_scope_reset = False
-    def status(state,detail=""):
+
+    def status(state, detail=""):
         return _reader_status_write(store, state, detail)
+
     try:
         while not stop.is_set():
             if _market_phase() != "OPEN":
@@ -1630,80 +1426,24 @@ def run_reader(store, stop):
                     stop.wait(5)
                     continue
                 try:
-                    reader = connect_gateway(store.path, consumer="exit_reader")
-                    if pending_scope_reset:
-                        reader.discard_exit_round_scope()
-                        pending_scope_reset = False
-                    store.event("IOL_GATEWAY_ATTACHED" if iol else "PPI_GATEWAY_ATTACHED",
-                                "consumer=exit_reader;no_sdk_login")
+                    reader = connect_iol_gateway_reader(store.path, consumer="exit_reader")
+                    store.event("IOL_GATEWAY_ATTACHED", "consumer=exit_reader;no_sdk_login")
                     status("VERIFYING", "Lector conectado; verificando cobertura de salida")
                 except Exception as exc:
                     if reader:
                         reader.close()
                     reader = None
-                    next_login = time.monotonic() + 15  # local AF_UNIX only, never PPI login
+                    next_login = time.monotonic() + 15  # local AF_UNIX only
                     store.event("EXIT_READER_GATEWAY_ATTACH_ERROR", type(exc).__name__)
-                    status("ERROR",type(exc).__name__)
+                    status("ERROR", type(exc).__name__)
                     continue
             try:
-                if iol:
-                    cadence = EXIT_POLL_SECONDS
-                    state, detail, elapsed = _collect_iol_exit_round(
-                        reader, store, policy, now_iso(), stop,
-                        beat=lambda: None,
-                        deadline_seconds=cadence, sale_witness=sale_witness)
-                    status(state, detail)
-                    stop.wait(max(0.0, cadence-elapsed))
-                    continue
-                round_started=time.monotonic()
-                cadence=exit_reader_cadence(store,now_iso())
-                budget_round="NOT_OBSERVED"
-                try:
-                    failures = collect_exit_books(
-                        reader, store, policy, now_iso(), should_stop=stop.is_set,
-                        sale_witness=sale_witness,
-                        pause=(lambda: None) if cadence is not None else (lambda: stop.wait(1)),
-                        beat=lambda: status("VERIFYING", "Recorriendo posiciones abiertas"))
-                    elapsed=time.monotonic()-round_started
-                    # A completed producer traversal is the only place that
-                    # may report factual EXIT coverage to the shared budget.
-                    # The budget itself verifies current PAPER ledger identity,
-                    # native leases, failures and deadline before COMPLETE.
-                    # A stop can make collect_exit_books return zero after a
-                    # partial traversal; it must never certify that round.
-                    if not stop.is_set():
-                        try:
-                            observed=reader.observe_exit_round(
-                                elapsed_seconds=elapsed,
-                                deadline_seconds=(cadence if cadence is not None else
-                                    DEFAULT_POLICY["budget"]["critical_book_seconds"]),
-                                failures=failures)
-                            # Only the shared budget may certify a completed
-                            # EXIT observation. Never show READY when it
-                            # explicitly returned DEGRADED/unmeasured.
-                            if isinstance(observed,dict) and observed.get("status") in {
-                                    "COMPLETE","DEGRADED","BASELINE_NOT_MEASURED"}:
-                                budget_round=observed["status"]
-                            else:
-                                budget_round="NO_VERIFICADO"
-                        except Exception as exc:
-                            LOG.warning("EXIT_READER_ROUND_OBSERVATION_UNAVAILABLE:%s",
-                                        type(exc).__name__)
-                finally:
-                    # A partial/failed traversal must not carry a frozen
-                    # admission scope into the next EXIT round. This local
-                    # scope reset performs no PPI GET or sidecar mutation.
-                    # If reset itself fails, stop this reader; reusing its
-                    # unproven scope could authorize a false COMPLETE later.
-                    try:
-                        reader.discard_exit_round_scope()
-                    except Exception as exc:
-                        if gateway_reader_needs_reattach(exc):
-                            # Verify reset on the next pin before any read.
-                            pending_scope_reset = True
-                            raise
-                        # A reset failure cannot be recovered as Book contention.
-                        raise RuntimeError("EXIT_READER_SCOPE_RESET_UNVERIFIED") from exc
+                cadence = EXIT_POLL_SECONDS
+                state, detail, elapsed = _collect_iol_exit_round(
+                    reader, store, policy, now_iso(), stop, beat=lambda: None,
+                    deadline_seconds=cadence, sale_witness=sale_witness)
+                status(state, detail)
+                stop.wait(max(0.0, cadence - elapsed))
             except sqlite3.OperationalError as exc:
                 if not _sqlite_contention(exc):
                     raise
@@ -1711,31 +1451,18 @@ def run_reader(store, stop):
                 LOG.warning("EXIT_READER_SQLITE_CONTENTION:%s",
                             getattr(exc, "sqlite_errorname", "SQLITE_LOCKED"))
                 stop.wait(1)
-                continue
             except Exception as exc:
-                if not (session_invalid(exc) or gateway_reader_needs_reattach(exc)
-                        or iol and iol_gateway_reader_needs_reattach(exc)):
+                if not (_iol_auth_invalid(exc) or iol_gateway_reader_needs_reattach(exc)):
                     raise
                 _best_effort_runtime_event(store, "EXIT_READER_GATEWAY_REATTACH", type(exc).__name__)
                 status("ERROR", "Gateway ausente, rotado o auth inválida; reconexión local")
                 reader.close()
                 reader = None
-                # Only a lost local status probe is safe to re-pin next pulse.
-                # Preserve the cooldown for a possible in-flight provider GET,
-                # a changed owner, failed authentication and every PPI failure.
-                local_probe = iol and isinstance(exc, IOLExitStatusUnavailable) and not session_invalid(exc)
+                # Local status probes can re-pin on next pulse; wire/auth
+                # failures and owner changes retain the longer cooldown.
+                local_probe = isinstance(exc, IOLExitStatusUnavailable) and not _iol_auth_invalid(exc)
                 next_login = time.monotonic() + (EXIT_POLL_SECONDS if local_probe else 60)
                 stop.wait(5)
-                continue
-            missed=cadence is not None and elapsed>cadence
-            detail=f"{failures} errores de lectura de abiertas; round_seconds={elapsed:.6f}; "
-            detail+=(f"critical_cadence_seconds={cadence}; deadline_missed={missed}"
-                if cadence is not None else "baseline_cadence=NO_VERIFICADO")
-            detail+=f"; budget_round={budget_round}"
-            status("DEGRADED" if failures or missed or budget_round!="COMPLETE" else "READY",detail)
-            # Do not add per-position sleeps and a second five-second pause to
-            # an approved EXIT round. Slow transport remains observable.
-            stop.wait(max(0.0,cadence-elapsed) if cadence is not None else 5)
     finally:
         try:
             status("STOPPED")
@@ -1751,8 +1478,7 @@ def main(argv=None):
         raise ValueError("Argumentos desconocidos del runtime paper")
     iol = _startup_iol_enabled()
     performance = _performance_enabled(iol)
-    if (iol and argv == ['--ppi-gateway-worker'] or
-            not iol and argv == ['--iol-gateway-worker']):
+    if argv == ['--ppi-gateway-worker']:
         raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1761,11 +1487,9 @@ def main(argv=None):
         # Local-only reader: no runtime_store/PaperBroker/schema/provider in
         # this worker. The rootless service owns its restart when isolated.
         from rc6_shadow_runtime.worker import run_worker
-        run_worker(database_path(), stop, clock_fn=now_iso, downstream_paper=iol)
+        run_worker(database_path(), stop, clock_fn=now_iso, downstream_paper=True)
         return 0
     if argv == ['--paper-operational-selector']:
-        if not iol:
-            raise ValueError("PAPER_SELECTOR_MARKET_PROVIDER")
         # Local scheduler only. No runtime_store, broker, provider or gateway
         # registration; direct SQLite mode=ro and isolated PAPER evidence.
         from rc6_paper_operational_selector import run_worker
@@ -1782,8 +1506,7 @@ def main(argv=None):
         return 0
     # Sólo el proceso padre prepara el esquema. Los hijos heredan la marca
     # y deben abrir SQLite sin ejecutar DDL ni reconstruir índices: al borrar
-    # esa marca cada worker volvía a tomar el lock y el scanner nunca llegaba
-    # a su primer login PPI.
+    # esa marca cada worker volvía a tomar el lock y demoraba al scanner.
     inherited_schema = os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() == "1"
     if argv and inherited_schema:
         # El padre ya verificó identidad, capital y esquema. Evitamos el lock
@@ -1797,9 +1520,6 @@ def main(argv=None):
         os.environ["POROTA_RUNTIME_SCHEMA_READY"] = "1"
     # Los hijos cambian cwd; todos deben heredar la misma ruta absoluta.
     os.environ[DB_ENV] = store.path
-    if argv == ["--ppi-gateway-worker"]:
-        run_ppi_gateway_worker(store, stop)
-        return 0
     if argv == ["--iol-gateway-worker"]:
         run_iol_gateway_worker(store, stop)
         return 0
@@ -1825,13 +1545,10 @@ def main(argv=None):
     # Un reloj por libro, incluso si se intenta iniciar otro contenedor.
     with open(store.path + ".runtime.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        gateway = "iol_gateway" if iol else "ppi_gateway"
-        gateway_flag = "--iol-gateway-worker" if iol else "--ppi-gateway-worker"
         children = ChildProcesses({
-            gateway: [sys.executable, str(Path(__file__).resolve()), gateway_flag],
+            "iol_gateway": [sys.executable, str(Path(__file__).resolve()), "--iol-gateway-worker"],
             "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
-            **({"paper_operational_selector": [sys.executable, str(Path(__file__).resolve()), "--paper-operational-selector"]}
-               if iol else {}),
+            "paper_operational_selector": [sys.executable, str(Path(__file__).resolve()), "--paper-operational-selector"],
             **({"dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"]}
                if os.getenv("POROTA_RC6_SHADOW_ISOLATED") != "1" else {}),
             **({"performance": [sys.executable, str(Path(__file__).resolve()), "--performance-worker"]}
@@ -1839,10 +1556,8 @@ def main(argv=None):
             "exit_reader": [sys.executable, str(Path(__file__).resolve()), "--exit-reader"],
             "notifications": [sys.executable, str(Path(__file__).resolve()), "--notification-worker"],
             "candles": [sys.executable, str(Path(__file__).resolve()), "--candle-worker"],
-            **({"intraday_scalping": [sys.executable, str(Path(__file__).resolve()), "--intraday-scalping-worker"]}
-              if iol or os.getenv("PAPER_SCALPING_MODE", "OFF").upper() in {"ACTIVE_PAPER", "ACTIVE_OBSERVE"} else {}),
-            **({"caucion_cash_sweep": [sys.executable, str(Path(__file__).resolve()), "--caucion-cash-sweep-worker"]}
-              if iol or os.getenv("PAPER_CAUCION_SWEEP_MODE", "OFF").upper() == "ACTIVE_PAPER" else {}),
+            "intraday_scalping": [sys.executable, str(Path(__file__).resolve()), "--intraday-scalping-worker"],
+            "caucion_cash_sweep": [sys.executable, str(Path(__file__).resolve()), "--caucion-cash-sweep-worker"],
         })
         run_clock(store,children,stop)
     return 0

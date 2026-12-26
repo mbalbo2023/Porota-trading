@@ -465,9 +465,10 @@ def download_evidence(raw, release):
     return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI",
+def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="IOL_REST",
                            physical_evidence=None):
-    """Keep the existing operator rearm reader compatible and fail closed."""
+    """Write an IOL-only active release marker; keep signed archive readers compatible."""
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     directory = no_alias(root / "data/deploy")
     directory.mkdir(mode=0o755, exist_ok=True)
     frozen = {"candidate_sha": release["source_sha"], "candidate_tree_sha": release["source_tree"],
@@ -486,8 +487,7 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
                       download_receipt_sha256=download["download_receipt_sha256"])
     if validated and physical_evidence is not None:
         marker["physical_evidence"] = physical_evidence
-    if provider == "IOL_REST":
-        marker["market_provider"] = provider
+    marker["market_provider"] = provider
     if manifest is not None:
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
@@ -496,10 +496,8 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
         atomic_write(directory / name, (json.dumps(value, sort_keys=True) + "\n").encode(), private=False)
     mode = {"schema_version": 1, "mode": "PRODUCTION_PAPER" if validated else "PENDING_RUNTIME_VALIDATION",
             "engine": "PYTHON", "execution": "SIMULATED",
-            "apis": {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "PPI_ORDERS": "BLOCKED"},
+            "apis": {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"},
             "changed_at": marker["recorded_at"], "telegram_notification": "NOT_SENT"}
-    if provider == "IOL_REST":
-        mode["apis"].update(IOL_REST="MARKET_DATA_READ_ONLY", PPI_PRODUCTION="DISABLED")
     atomic_write(root / "data/operation_mode.json", (json.dumps(mode, sort_keys=True) + "\n").encode(), private=False)
 
 
@@ -717,9 +715,10 @@ def parse_env(raw):
     return result
 
 
-def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
-    from porota_mode_manager import paper_settings, ppi_budget_observer_selectors
+def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
+    from porota_mode_manager import paper_settings
     from rc6_performance.capture import CAPTURE_ENV
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
                 "REAL_ORDERS_CONFIG")
@@ -733,43 +732,36 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                    "PAPER_T1_FULL_DATE_RELEASE": "true",
                    "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
-    require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
-    if provider == "IOL_REST":
-        from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
+    from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
 
-        common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
-        common.update(PPI_LOCAL_HISTORY)
-        common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
-        # The intraday lane still requires FORCE_CLOSE. Only supervised
-        # Equity Spot can earn one bounded continuation on its own evidence.
-        common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
-        common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
-        # Both processes consume the same release-owned PAPER allocation.
-        # Hard stop and per-trade caps stay pinned by paper_settings.
-        common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
-        common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
-        common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
-        common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
+    common = {key: value for key, value in common.items() if not key.startswith(("PPI_", "POROTA_PPI_"))}
+    common.update(PPI_LOCAL_HISTORY)
+    common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
+    # The intraday lane still requires FORCE_CLOSE. Only supervised
+    # Equity Spot can earn one bounded continuation on its own evidence.
+    common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
+    common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
+    # Both processes consume the same release-owned PAPER allocation.
+    # Hard stop and per-trade caps stay pinned by paper_settings.
+    common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
+    common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
+    common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
+    common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
-    if provider == "IOL_REST":
-        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
-                         CAPTURE_ENV: "1"})
-        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
-        require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
-                re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
-                "IOL_MARKET_READ_BUDGET_INVALID")
-        observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
-        for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
-            pin = config.get(name, "")
-            if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
-                observer[name] = pin
-        common[MARKET_PROVIDER_ENV] = provider
-    else:
-        observer.update(ppi_budget_observer_selectors(config))
-        observer.update({"PPI_PRODUCTION_SECRET_FILE": "/run/secrets/ppi_production.json",
-                         "POROTA_FI_HISTORICAL_PAPER_SALE": "1"})
+    observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
+                     CAPTURE_ENV: "1"})
+    reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
+    require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
+            re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
+            "IOL_MARKET_READ_BUDGET_INVALID")
+    observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
+    for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
+        pin = config.get(name, "")
+        if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
+            observer[name] = pin
+    common[MARKET_PROVIDER_ENV] = provider
     safe = {key: value for key, value in dashboard.items()
             if key.startswith(("DASHBOARD_", "COOKIE_", "SESSION_")) and
             not key.startswith(("DASHBOARD_OPERATION_MODE", "DASHBOARD_PORT", "DASHBOARD_HOST"))}

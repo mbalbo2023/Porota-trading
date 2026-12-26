@@ -56,9 +56,18 @@ def render(p, destination, tab):
             identity=False, evidence=False,
             note="Integraciones tiene su propia vista. Un heartbeat o un HTTP 200 no acreditan actividad PAPER ni fills.")
     if tab == "integraciones":
+        if getattr(p, "source_archive", False):
+            return ("<p><a class='button' href='/sistema/integraciones'>Volver a integraciones activas</a></p>"
+                    + render_table(p, destination, tab, p.sources(), "Recibos de integración · archivo histórico",
+                                    SOURCES, lambda row: (*fields("source|Fuente original registrada"), *source_detail(row)),
+                                    identity=False, evidence=False,
+                                    note="Recibos conservados con procedencia, reloj y estado observado originales. "
+                                         "No constituyen salud actual ni acreditan acceso, cotización o admisión PAPER."))
+        archive = ("<p><a class='text-link' href='/sistema/integraciones?source_archive=1'>Consultar archivo histórico de integraciones</a></p>"
+                   if getattr(p, "market_provider", None) == "IOL_REST" else "")
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
                             source_detail, identity=False, evidence=False,
-                            note="El estado vigente depende de la frescura y del alcance del chequeo. El último estado registrado se conserva como texto del recibo, no como veredicto actual. Un chequeo de integración no acredita cotización ni admisión PAPER.")
+                            note="El estado vigente depende de la frescura y del alcance del chequeo. El último estado registrado se conserva como texto del recibo, no como veredicto actual. Un chequeo de integración no acredita cotización ni admisión PAPER.") + archive
     if tab == "workers":
         return render_table(p, destination, tab, p.workers(critical=False), "Workers & lag", WORKERS,
                             worker_detail, identity=False, evidence=False,

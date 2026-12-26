@@ -164,7 +164,7 @@ def test_gateway_reference_inventory_reads_positional_tuples_without_mutating_ro
     from bv_paper_runtime import iol_reference_inventory
     original = reference.reference_plan
     with closing(sqlite3.connect(database)) as db, db:
-        # Exercise nontrivial aliases as well as verified T+1 extraction.
+        # Exercise nontrivial aliases; historical labels do not grant T+1.
         _mixed_catalog(db, divisor=100)
         db.execute("UPDATE financial_instrument_catalog SET settlement_source='PPI_FIELD' WHERE ticker=?", (DEBT[0],))
     reader = _Reader(database)
@@ -182,7 +182,7 @@ def test_gateway_reference_inventory_reads_positional_tuples_without_mutating_ro
     actual = iol_reference_inventory(reader, now=NOW, daily_only=actual_daily)
     assert cuts and cuts[0] > len(actual[0])
     assert actual == expected and actual_daily == expected_daily
-    assert DEBT in actual[2]
+    assert DEBT not in actual[2]
 
 
 def test_verified_quiet_key_projection_matches_full_scope_and_not_active(database):
@@ -227,7 +227,7 @@ def test_verified_quiet_key_projection_matches_full_scope_and_not_active(databas
         db.execute("UPDATE candidate_identity_v2 SET can_simulate=1, detail='READY_PAPER_SPOT' WHERE ticker=?",
                    (DEBT[0],))
     first = compare(NOW)
-    assert DEBT in first[0]["scanner"] and DEBT in first[2] and DEBT in first[3]
+    assert DEBT in first[0]["scanner"] and DEBT in first[2] and DEBT not in first[3]
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("""UPDATE candidate_identity_v2
                       SET can_simulate=0, status='PAUSED_EXPLICIT', detail='OPERATOR_PAUSED'
