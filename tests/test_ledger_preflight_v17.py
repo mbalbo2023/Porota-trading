@@ -65,6 +65,9 @@ def test_legacy_defaults_are_reported_not_persisted(position, kind):
     with b.store.connect() as c:
         for row in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
             c.execute('DROP TRIGGER "' + row[0] + '"')
+        # This legacy schema predates the currency column and its covering
+        # risk index. SQLite rejects DROP COLUMN while the index references it.
+        c.execute('DROP INDEX idx_paper_position_risk_currency_clock')
         for name in ('currency', 'market', 'currency_source'):
             c.execute('ALTER TABLE paper_positions DROP COLUMN ' + name)
         c.execute('DROP TABLE paper_sale_receivables')
