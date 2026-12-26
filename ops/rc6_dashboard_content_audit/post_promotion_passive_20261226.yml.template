@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 407981f083634e1f2406bd7421d5ec63abdc97bb
+          ref: efca43f3ec1394c09b9328a298f5f149c0e65a8a
           path: installed-code
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -38,8 +38,8 @@ jobs:
           repo=mbalbo2023/Porota-trading
           product=__PRODUCT_SHA__
           test "$(gh api repos/$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$product"
-          test "$(git -C installed-code rev-parse HEAD)" = 407981f083634e1f2406bd7421d5ec63abdc97bb
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f37451c0a2f96d6753c70e0ae0886a20aedb4d1a
+          test "$(git -C installed-code rev-parse HEAD)" = efca43f3ec1394c09b9328a298f5f149c0e65a8a
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 107a0c0722856325bb96ea2e01d248cf9a7d0895
           test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
           test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
           run=__DEPLOY_RUN__
@@ -69,7 +69,7 @@ jobs:
           from pathlib import Path
           tmp=Path(os.environ['RUNNER_TEMP'])
           receipt=json.loads((tmp/'runtime.json').read_bytes())
-          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'407981f083634e1f2406bd7421d5ec63abdc97bb','source_tree':'f37451c0a2f96d6753c70e0ae0886a20aedb4d1a','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
+          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'efca43f3ec1394c09b9328a298f5f149c0e65a8a','source_tree':'107a0c0722856325bb96ea2e01d248cf9a7d0895','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
           assert all(receipt[k]==v for k,v in expected.items())
           assert receipt['deployment_phases']['physical_installation']['state']=='DESPLEGADO'
           assert receipt['deployment_phases']['initial_health']['state']=='VALIDADO_RUNTIME'
@@ -181,6 +181,131 @@ jobs:
                       before.get('measured_at')==latest['measured_at']),
                   'scheduled_wait_overlap_seconds':round(overlap,6),
                   'cycle_kind':latest['cycle_kind']}
+          def parked_projection(row, *, source, tree, installed, worker_started, observed, no_session):
+              """Heartbeat is not a generation nor a learning freshness receipt."""
+              from datetime import datetime
+              from zoneinfo import ZoneInfo
+              invalid={"state":"NO_VERIFICADO","reason":"SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+              if not isinstance(row,dict) or no_session is not True:
+                  return invalid
+              if (row.get("schema")!="rc6.shadow-parked.v1" or row.get("state")!="PARKED_NOT_DUE"
+                      or row.get("reason")!="NO_TRADING_SESSION" or row.get("source_sha")!=source
+                      or row.get("candidate_tree_sha")!=tree or row.get("source_freshness_renewed") is not False
+                      or type(row.get("provider_requests")) is not int or row["provider_requests"]!=0
+                      or type(row.get("real_orders_sent")) is not int or row["real_orders_sent"]!=0
+                      or row.get("real_routes")!="NOT_CALLED"):
+                  return invalid
+              try:
+                  seen=datetime.fromisoformat(row["observed_at"])
+                  age=(observed-seen).total_seconds()
+                  if (not max(installed,worker_started)<=seen<=observed or not 0<=age<=90 or
+                          seen.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()!=row.get("session_date_ar")
+                          or observed.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat()!=row.get("session_date_ar")):
+                      return invalid
+              except (KeyError,ValueError,TypeError,OverflowError):return invalid
+              return {"state":"PARKED_NOT_DUE","reason":"NO_TRADING_SESSION","observed_at":seen.isoformat(),
+                      "session_date_ar":row["session_date_ar"],"heartbeat_age_seconds":round(age,3),
+                      "source_freshness_renewed":False,"provider_requests":0,"real_orders_sent":0,"real_routes":"NOT_CALLED"}
+
+          def parked_window(before,after,*,same_worker,resources):
+              """One passive 30-s cut, never infer that a process is absent or zero cost."""
+              result={"state":"NO_VERIFICADO","before":before.get("parked"),"after":after.get("parked"),
+                      "same_resident_worker":same_worker, "publications":{},"source_freshness_renewed":False}
+              if not same_worker or any(row.get("parked",{}).get("state")!="PARKED_NOT_DUE" for row in (before,after)):
+                  return {**result,"reason":"SHADOW_PARKED_ENDPOINT_UNVERIFIED"}
+              for role in ("generation","daily","closed_work","status"):
+                  old=before.get("receipts",{}).get(role,{})
+                  new=after.get("receipts",{}).get(role,{})
+                  if old.get("state") not in {"ABSENT","PREDATES_DEPLOY"} or old!=new:
+                      return {**result,"reason":"SHADOW_PUBLICATION_CHANGED_OR_UNVERIFIED","failed_role":role}
+                  result["publications"][role]={"state":old["state"],"unchanged_during_sample":True}
+              rows=[r for r in resources.get("process_role_census",{}).get("rows",[])
+                    if r.get("container")=="shadow" and r.get("role")=="SHADOW"]
+              if len(rows)!=1:
+                  return {**result,"reason":"SHADOW_PROCESS_RESOURCE_UNVERIFIED"}
+              row=rows[0]
+              # Same physical units and duration as #322's 0.92245 core cut. Do not
+              # compare an entirely different work phase or claim a performance A/B.
+              cpu=row.get("cpu_cores_mean")
+              result["physical_resource_window"]={k:row.get(k) for k in
+                  ("cpu_cores_mean","rss_kib_start","rss_kib_end","pss_kib_start","pss_kib_end","io_delta")}
+              if type(cpu) in (int,float) and 0<=cpu:
+                  result["prior_322_cpu_cores_mean"]=0.92245
+                  result["cpu_observed_difference_cores"]=round(cpu-0.92245,6)
+              return {**result,"state":"OBSERVED_PARKED_NOT_DUE","historical_comparison_only":True,
+                      "no_new_work_receipts_since_deploy":True,"resident_process":True,
+                      "not_evidence_of_zero_resources":True}
+          def cf_coverage_projection(native, report, *, source_stat, dataset, now,
+                                     calendar, art, rules, current_rules, deadline, clock):
+              """Bounded index-only inventory of captured evidence days, not decisions/P&L."""
+              from datetime import date,datetime,timedelta
+              import sqlite3
+              result={"state":"NO_VERIFICADO","scope":"LAST_32_CALENDAR_DAYS_AUDITED_CAPTURE_DATES",
+                      "source":"decision_evidence_snapshots/captured_at","includes_auxiliary_receipts":True,
+                      "payloads_read":False,"source_freshness_renewed":False}
+              def check():
+                  if clock()>=deadline:raise TimeoutError
+              today=now.astimezone(art).date()
+              low=today-timedelta(days=31)
+              source_days=set(); closures=set(); current=set()
+              count=0
+              try:
+                  for connection in (native,report):
+                      connection.execute("PRAGMA query_only=ON")
+                      connection.set_progress_handler(lambda:int(clock()>=deadline),1000)
+                      if not connection.in_transaction:connection.execute("BEGIN")
+                  index=native.execute("PRAGMA index_info(idx_decision_evidence_captured)").fetchall()
+                  if [row[2] for row in index[:2]]!=["captured_at","decision_key"]:
+                      return result|{"reason":"CF_COVERAGE_INDEX_UNVERIFIED"}
+                  # Cover text clocks with UTC/local offsets rather than grouping by
+                  # lexical date; validate the actual local date and cutoff in Python.
+                  cursor=native.execute("""SELECT captured_at FROM decision_evidence_snapshots
+                       INDEXED BY idx_decision_evidence_captured WHERE captured_at>=? AND captured_at<?
+                       ORDER BY captured_at""",((low-timedelta(days=1)).isoformat(),(today+timedelta(days=2)).isoformat()))
+                  while batch:=cursor.fetchmany(512):
+                      check();count+=len(batch)
+                      if count>200000:raise TimeoutError
+                      for (stamp,) in batch:
+                          at=datetime.fromisoformat(stamp.replace("Z","+00:00"))
+                          if at.tzinfo is None or at.utcoffset() is None:
+                              return result|{"reason":"CF_COVERAGE_CAPTURE_CLOCK_UNVERIFIED"}
+                          day=at.astimezone(art).date()
+                          if not low<=day<=today or at>now:
+                              continue
+                          if calendar(day):
+                              source_days.add(day.isoformat())
+                  check()
+                  found=report.execute("""SELECT c.session,c.rules FROM closures c
+                      WHERE c.dataset=? AND c.source_dev=? AND c.source_inode=? AND c.session>=?
+                        AND c.session<=? AND c.rules IN (?,?,?)
+                        AND EXISTS(SELECT 1 FROM close_revisions v WHERE v.closure_id=c.id AND v.completed_at<=?)
+                      ORDER BY c.session,c.rules LIMIT 129""",
+                      (dataset,source_stat.st_dev,source_stat.st_ino,low.isoformat(),today.isoformat(),
+                       *rules,now.isoformat())).fetchall()
+                  if len(found)>128:raise TimeoutError
+                  for day,rule in found:
+                      if date.fromisoformat(day).isoformat()!=day or rule not in rules:
+                          return result|{"reason":"CF_COVERAGE_CLOSURE_IDENTITY_UNVERIFIED"}
+                      closures.add(day)
+                      if rule==current_rules:current.add(day)
+                  check()
+                  if native.total_changes or report.total_changes:
+                      return result|{"reason":"CF_COVERAGE_READONLY_CONTRADICTION"}
+                  missing=source_days-closures
+                  return result|{"state":"PENDING" if missing else "OBSERVED_BOUNDED_COVERAGE",
+                                 "scope_start_ar":low.isoformat(),"scope_end_ar":today.isoformat(),
+                                 "source_capture_rows_scanned":count,"audited_capture_dates":len(source_days),
+                                 "dates_with_any_valid_closure":len(source_days&closures),
+                                 "dates_with_current_rules_closure":len(source_days&current),
+                                 "dates_with_only_historical_rules":len((source_days&closures)-current),
+                                 "missing_closure_dates_count":len(missing),"missing_closure_dates_ar":sorted(missing),
+                                 "coverage_of_older_dates":"NO_VERIFICADO"}
+              except (TimeoutError,sqlite3.Error):
+                  return result|{"reason":"CF_COVERAGE_BUDGET_OR_READ_UNVERIFIED"}
+              except (ValueError,TypeError,OverflowError,AttributeError):
+                  return result|{"reason":"CF_COVERAGE_CLOCK_OR_SCHEMA_UNVERIFIED"}
+              finally:
+                  native.set_progress_handler(None,0);report.set_progress_handler(None,0)
           def post_audit():
               import pwd, sqlite3, sys
               from contextlib import closing
@@ -302,6 +427,52 @@ jobs:
                   except Exception:
                       # No raw exception/path/account or partial metric can leak.
                       return {'state':'NO_VERIFICADO','reason':'SHADOW_WORK_READ_UNVERIFIED'},identity
+              def read_daily_parked(identity):
+                  observed=datetime.now(timezone.utc)
+                  from rc6_shadow_runtime.learning_clock import workload_reason
+                  installed=datetime.fromisoformat(INSTALLED.replace("Z","+00:00"))
+                  def exact_file(name, *, maximum=16384, payload=False):
+                      path=artifact/'dynamic-shadow'/name
+                      assert not any(p.is_symlink() for p in (path,*path.parents))
+                      try:
+                          fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                      except FileNotFoundError:
+                          return {"state":"ABSENT"} if not payload else None
+                      with os.fdopen(fd,'rb') as stream:
+                          st=os.fstat(stream.fileno()); named=path.lstat()
+                          assert stat.S_ISREG(st.st_mode) and st.st_nlink==1
+                          assert (st.st_dev,st.st_ino)==(named.st_dev,named.st_ino)
+                          assert 0<st.st_size<=maximum
+                          raw=stream.read(maximum+1)
+                          final=os.fstat(stream.fileno()); named_after=path.lstat()
+                          def index(meta):
+                              return (meta.st_dev,meta.st_ino,meta.st_size,meta.st_mtime_ns,meta.st_ctime_ns,meta.st_mode,meta.st_nlink)
+                          assert index(st)==index(final)==index(named_after) and len(raw)==st.st_size
+                      envelope=json.loads(raw)
+                      row=envelope.get("payload")
+                      assert isinstance(row,dict) and envelope.get("digest")==streamed_digest(row)
+                      if payload:return row
+                      # Hold exact private file identity and verified envelope digest only
+                      # in-memory for endpoint equality; it never crosses to logs.
+                      modified=datetime.fromtimestamp(st.st_mtime_ns/1e9,timezone.utc)
+                      return {"state":"PREDATES_DEPLOY" if modified<installed else "NEW_SINCE_DEPLOY",
+                              "_identity":index(st),"_digest":envelope["digest"]}
+                  try:
+                      assert identity is not None
+                      _,birth=identity
+                      age=float(_bounded_file('/proc/uptime',128).split()[0])-birth/os.sysconf('SC_CLK_TCK')
+                      assert age>=0
+                      worker_started=observed-timedelta(seconds=age)
+                      heartbeat=exact_file("postclose-parked.json",payload=True)
+                      parked=parked_projection(heartbeat,source=SOURCE,tree=TREE,installed=installed,worker_started=worker_started,
+                                               observed=observed,no_session=workload_reason(observed)=="NO_TRADING_SESSION")
+                      receipts={role:exact_file(name,maximum=maximum) for role,name,maximum in (
+                          ("generation","CURRENT.json",16384),("daily","postclose-session.json",16384),
+                          ("closed_work","closed-work.json",16384),("status","status.json",256*1024))}
+                      return {"parked":parked,"receipts":receipts}
+                  except Exception:
+                      # A malformed/aliased/moving private file cannot become evidence.
+                      return {"parked":{"state":"NO_VERIFICADO","reason":"SHADOW_PARKED_READ_UNVERIFIED"},"receipts":{}}
               def native_learning_closed(at):
                   try:return downstream_learning_closed(at) is True
                   except Exception:return False
@@ -311,6 +482,7 @@ jobs:
               before=resource_snapshot(dbpath,initial)
               closed_before=native_learning_closed(sample_started)
               shadow_work_before,shadow_identity_before=read_shadow_work(before)
+              parked_before=read_daily_parked(shadow_identity_before)
               start=time.monotonic()
               time.sleep(max(0,30-(time.monotonic()-start)))
               after_pids=pids()
@@ -319,12 +491,21 @@ jobs:
               sample_finished=datetime.now(timezone.utc)
               closed_after=native_learning_closed(sample_finished)
               shadow_work_after,shadow_identity_after=read_shadow_work(after)
+              parked_after=read_daily_parked(shadow_identity_after)
               shadow_work=shadow_work_window(shadow_work_before,shadow_work_after,
                   before_identity=shadow_identity_before,after_identity=shadow_identity_after,
                   sample_started=sample_started,sample_finished=sample_finished,
                   native_closed_before=closed_before,native_closed_after=closed_after)
               resources=resource_delta(before,after)
               assert 29.9<=resources['elapsed_s']<=60
+              parked=parked_window(parked_before,parked_after,
+                  same_worker=shadow_identity_before is not None and shadow_identity_before==shadow_identity_after,
+                  resources=resources)
+              if parked.get('state')=='OBSERVED_PARKED_NOT_DUE':
+                  # The current release intentionally produced no new work
+                  # receipt; its last diagnostic may be absent or stale.
+                  shadow_work={'state':'OBSERVED_PARKED_NOT_DUE','previous_stage_receipts':shadow_work,
+                               'source_freshness_renewed':False}
               def optional(fn):
                   try:return fn()
                   except Exception as exc:return {'state':'NO_VERIFICADO','error':type(exc).__name__}
@@ -569,6 +750,34 @@ jobs:
                   except (TypeError,ValueError,KeyError):result['publication_since_install']=None
                   return result
               cf=optional(cf_metadata) or {'state':'NO_VERIFICADO'}
+              def cf_historical_coverage():
+                  from rc6_counterfactual_close import DB_NAME,RULE_VERSIONS,RULES,ART
+                  from cg_paper_workspace import identity_from_connection
+                  from ak_byma_calendar import es_dia_habil_operativo
+                  from scripts.rc6_source_cycle_dispatch import postclose_window
+                  report_db=artifact/'reports'/DB_NAME
+                  if not sqlite_ro_prepared(dbpath) or not sqlite_ro_prepared(report_db):
+                      return {"state":"NO_VERIFICADO","reason":"CF_COVERAGE_READ_BOUNDARY_UNVERIFIED"}
+                  # Starts after the 30s passive resource sample. Strict bounded reads
+                  # across existing native WAL and report store; no copy/recovery/write.
+                  deadline=time.monotonic()+2.0
+                  source_stat=dbpath.stat()
+                  report_stat=report_db.stat()
+                  with closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=.15)) as native, \
+                          closing(sqlite3.connect(report_db.as_uri()+"?mode=ro",uri=True,timeout=.15)) as report:
+                      native.row_factory=sqlite3.Row
+                      native.execute("PRAGMA query_only=ON")
+                      native.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
+                      native.execute("BEGIN")
+                      dataset=identity_from_connection(native)["dataset_id"]
+                      result=cf_coverage_projection(native,report,source_stat=source_stat,dataset=dataset,
+                          now=now,calendar=lambda day:es_dia_habil_operativo(day) and postclose_window(day)[0]<=now,
+                          art=ART,rules=RULE_VERSIONS,current_rules=RULES,
+                          deadline=deadline,clock=time.monotonic)
+                  if not os.path.samestat(source_stat,dbpath.stat()) or not os.path.samestat(report_stat,report_db.stat()):
+                      return {"state":"NO_VERIFICADO","reason":"CF_COVERAGE_SOURCE_REPLACED"}
+                  return result
+              cf_coverage=optional(cf_historical_coverage) or {"state":"NO_VERIFICADO"}
               # Physical metadata only: #322 deployment already hash-verified the full COLD pack.
               # Re-reading the 233 MB pack here would contaminate the passive resource observation.
               cold=[]
@@ -598,7 +807,7 @@ jobs:
                   current,_=read_release_state(user)
                   assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
               assert pids()==initial
-              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'shadow_daily_gate':parked,'cold2_custody_metadata':cold,'counterfactual_current':cf,'counterfactual_historical_coverage':cf_coverage,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
           try:
               print(json.dumps(post_audit(),allow_nan=False))
           except Exception as error:
@@ -641,8 +850,10 @@ jobs:
                   log('POST_AUDIT_ACTIVE_SERVICE',{'unit':unit,**row})
           log('POST_AUDIT_CUSTODY',data['shadow_custody'])
           log('POST_AUDIT_SHADOW_STAGES',data['shadow_work_stages'])
+          log('POST_AUDIT_SHADOW_DAILY_GATE',data['shadow_daily_gate'])
           log('POST_AUDIT_COLD2',data['cold2_custody_metadata'])
           log('POST_AUDIT_COUNTERFACTUAL',data['counterfactual_current'])
+          log('POST_AUDIT_COUNTERFACTUAL_COVERAGE',data['counterfactual_historical_coverage'])
           log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
           log('POST_AUDIT_RISK_ROWS',data['risk_row_receipt'])
           log('POST_AUDIT_RESIDUAL_UNIT_CUSTODY',data['residual_unit_custody'])
