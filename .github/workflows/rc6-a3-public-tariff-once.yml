@@ -21,12 +21,13 @@ jobs:
       - name: Observe at most three bounded public HTTPS documents
         run: |
           set -Eeuo pipefail
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          command -v pdftotext
-          command -v pdfinfo
           mkdir -p "$RUNNER_TEMP/a3"
+          if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+            printf '%s\n' '{"state":"NO_VERIFICADO","reason":"RUNNER_ENVIRONMENT_UNPROVEN","http_requests":0,"real_orders_sent":0}' > "$RUNNER_TEMP/a3/receipt.json"
+            exit 1
+          fi
           python3 -B - "$RUNNER_TEMP/a3" <<'PY'
-          import datetime, hashlib, html.parser, json, pathlib, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+          import datetime, hashlib, html.parser, json, pathlib, re, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
           out=pathlib.Path(sys.argv[1]); limit=5*1024*1024
           allowed={'a3mercados.com.ar','www.a3mercados.com.ar','matbarofex.com.ar','www.matbarofex.com.ar','mtr.com.ar','www.mtr.com.ar','argentinaclearing.com.ar','www.argentinaclearing.com.ar'}
           observed=[]; requests=0
@@ -48,7 +49,7 @@ jobs:
                       if response.status !=200 or not raw or len(raw)>limit:raise ValueError('BOUND_OR_STATUS')
                       row.update(http_status=response.status,content_type=response.headers.get('Content-Type',''),sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
                   file=out/name;file.write_bytes(raw)
-                  if raw.startswith(b'%PDF-'):
+                  if raw.startswith(b'%PDF-') and shutil.which('pdftotext') and shutil.which('pdfinfo'):
                       subprocess.run(['pdftotext','-layout',str(file),str(file)+'.txt'],check=True,timeout=10)
                       links=subprocess.run(['pdfinfo','-url',str(file)],check=True,capture_output=True,text=True,timeout=10).stdout
                       (out/(name+'.links.txt')).write_text(links)
@@ -81,7 +82,7 @@ jobs:
           if not choice or len(choice)!=1:
               guide='https://www.matbarofex.com.ar/documentos/investigacion/guia-de-negociacion-contrato-de-futuros-y-opciones-sobre-dolar'
               raw=get(guide,'guide.pdf')
-              if raw and raw.startswith(b'%PDF-'):
+              if raw and raw.startswith(b'%PDF-') and (out/'guide.pdf.links.txt').exists():
                   links=(out/'guide.pdf.links.txt').read_text()
                   possible=list(dict.fromkeys(x.rstrip(').,') for x in re.findall(r'https://[^\s<>]+',links) if 'arancel' in x.lower() or 'derecho' in x.lower()))
                   candidates.extend({'source_url':x,'label':'PDF link','allowed':is_allowed(x)} for x in possible[:30])
