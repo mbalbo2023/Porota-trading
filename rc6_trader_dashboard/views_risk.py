@@ -175,7 +175,7 @@ def portfolio_bridge(p):
             continue
         parts = exposure_breakdown(p, row)
         summary = fields("measured_at|Corte del patrimonio|datetime;cash|Caja disponible|exact_cash;"
-                         "pending_proceeds|Cobros pendientes|exact_cash;exposure|Exposición total|exact_cash;"
+                         "pending_proceeds|Cobros pendientes|exact_cash;exposure|Capital invertido o reservado|exact_cash;"
                          "caucion_principal|Principal en cauciones|exact_cash;caucion_accrued|Devengado de cauciones|exact_cash;"
                          "futures_unrealized_pnl|PnL no realizado de futuros|exact_cash;"
                          "equity|Patrimonio PAPER|exact_cash;reconciliation_state|Conciliación;"
@@ -190,7 +190,7 @@ def portfolio_bridge(p):
     if not sections:
         return notice("Sin un asiento de patrimonio verificable para desglosar la exposición.")
     return ("<section class='panel'><h2>Composición de la exposición y conciliación PAPER</h2>"
-            "<p>La exposición incluye posiciones spot, garantías de futuros y FCI. La caja, los cobros pendientes, "
+            "<p>El capital invertido o reservado incluye posiciones spot, garantías de futuros y FCI. No mide exposición económica nocional, bruta o neta de derivados. No es un límite de pérdida. La caja, los cobros pendientes, "
             "las cauciones y el PnL de futuros se computan por separado una sola vez.</p>"
             + "".join(sections) +
             "<p><a href='/trading/tesoreria'>Tenencias y rescates FCI</a> · "
@@ -401,7 +401,7 @@ def render(p, destination, tab):
             return columns
         return render_table(p, destination, tab, p.risk(), "Límites diarios PAPER por moneda", DAILY_RISK, detail,
                             identity=False, evidence=False,
-                            note="DailyRisk evalúa la pérdida diaria de valuación y el resultado realizado por moneda. Los topes de estrategia y familia figuran en los recibos de admisión de cada operación (trade_gate_evaluations).") + fund_risk_panel(p)
+                            note="DailyRisk publica la pérdida diaria por moneda. El estado del productor no certifica por sí solo la base de cálculo ni el riesgo patrimonial agregado. El límite duro activa protección; no garantiza una pérdida máxima. Los topes de estrategia y familia figuran en los recibos de admisión (trade_gate_evaluations).") + fund_risk_panel(p)
     if tab == "exposicion":
         currency = p.filters.get("currency")
         scope = (f"Moneda de la exposición <strong>{e(currency)}</strong> · "

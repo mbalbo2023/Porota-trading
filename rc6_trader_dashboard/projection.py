@@ -1193,8 +1193,34 @@ class Projection:
                 row["daily_loss"] = str(max(Decimal(0), -pnl))
             else:
                 row["daily_loss_reason"] = "La valuación diaria de esta moneda no publicó un PnL medido."
-            row["latch_state"] = ("Corte diario activado" if row.get("latched_at") or row.get("state") == "LATCHED"
-                                  else "Corte diario sin activar")
+            # Keep the producer's state, but do not turn an incomplete row into
+            # certified risk or treat missing data as an inactive stop.
+            base = decimal_amount(row.get("baseline_equity"))
+            last = decimal_amount(row.get("last_equity"))
+            budget = decimal_amount(row.get("loss_budget"))
+            limit = decimal_amount(row.get("limit_pct"))
+            missing = []
+            if base is None or base <= 0:
+                missing.append("patrimonio base")
+            if last is None:
+                missing.append("patrimonio evaluado")
+            if pnl is None:
+                missing.append("PnL diario")
+            if budget is None or budget < 0:
+                missing.append("presupuesto de pérdida")
+            if limit is None or not 0 < limit <= 100:
+                missing.append("límite hard")
+            if age(row.get("evaluated_at"), self.now) is None:
+                missing.append("reloj de evaluación")
+            row["risk_basis"] = ("NO_VERIFICADO · faltan o son inválidos: " + ", ".join(missing)
+                                 if missing else "Campos base presentes · no certifica la fórmula ni el riesgo global")
+            row["risk_basis_complete"] = not missing
+            if row.get("latched_at") or row.get("state") == "LATCHED":
+                row["latch_state"] = "Corte diario activado según el registro"
+            elif row.get("state") == "READY" and not missing:
+                row["latch_state"] = "Corte diario sin activar según el registro"
+            else:
+                row["latch_state"] = "Activación no acreditada por este registro"
         return page
 
     def worker_status(self, table, label, budget=30):
@@ -1228,6 +1254,8 @@ class Projection:
                                 "as_of_reason": reason, "age_seconds_reason": reason})
             status = {"STALE": " corte vencido", UNKNOWN: " reloj sin acreditar"}.get(
                 row["freshness"], recorded_state if recorded_state != UNKNOWN else " estado sin acreditar")
+            if not row.get("risk_basis_complete"):
+                status += " · cálculo sin acreditar"
             summaries.append(f"{row.get('currency') or 'Moneda sin acreditar'}:{status}")
         clocks = [line["as_of"] for line in evaluations if line["as_of"]]
         latest = max(clocks, default=None)
