@@ -22,7 +22,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          command -v pdftotext
           out="$RUNNER_TEMP/byma-public-rights"
           mkdir -p "$out"
           url='https://cdn.prod.website-files.com/6697a441a50c6b926e1972e0/6b0f323b1bdd72ff36cc5e6e_BYMA-Derechos-Mercado-sobre-Operaciones-upload-2026-12-01.pdf'
@@ -30,8 +29,7 @@ jobs:
           test "$status" = 200
           test "$(head -c5 "$out/rights.pdf")" = '%PDF-'
           captured="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-          pdftotext -layout "$out/rights.pdf" "$out/rights.txt"
-          jq -n --arg source "$url" --arg observed "$captured" --arg sha "$(sha256sum "$out/rights.pdf" | cut -d' ' -f1)" --arg text_sha "$(sha256sum "$out/rights.txt" | cut -d' ' -f1)" --argjson size "$(wc -c < "$out/rights.pdf")" '{schema:"rc6.byma.public-rights-observation.v1",source_url:$source,observed_at:$observed,pdf_sha256:$sha,text_sha256:$text_sha,bytes:$size,http_status:200,http_requests:1,account_terms_verified:false,entry_authority:false,real_orders_sent:0}' > "$out/receipt.json"
+          jq -n --arg source "$url" --arg observed "$captured" --arg sha "$(sha256sum "$out/rights.pdf" | cut -d' ' -f1)" --argjson size "$(wc -c < "$out/rights.pdf")" '{schema:"rc6.byma.public-rights-observation.v1",source_url:$source,observed_at:$observed,pdf_sha256:$sha,bytes:$size,http_status:200,http_requests:1,account_terms_verified:false,entry_authority:false,real_orders_sent:0}' > "$out/receipt.json"
           cat "$out/receipt.json"
       - uses: actions/upload-artifact@v4
         if: always()
