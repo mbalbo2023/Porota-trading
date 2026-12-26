@@ -365,10 +365,13 @@ def test_history_stale_gap_holiday_future_and_unknown_calendar():
     assert features.history_session_quality(days,q,at.replace(year=2027))['state']=='HISTORY_CALENDAR_UNVERIFIED'
 
 
+GENERATION_AT = datetime.fromisoformat("2026-12-23T18:24:00-03:00")
+
+
 def committed(root):
-    report={'as_of':NOW.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED',
-            'operational_funnel':{'as_of':NOW.isoformat(),'by_currency_channel':[{'currency':'ARS','channel':'NATIVE_FACTUAL','stages':{'PAPER_OPENED':2}}]}}
-    status={'as_of':NOW.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED','status':'SHADOW_OBSERVING',
+    report={'as_of':GENERATION_AT.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED',
+            'operational_funnel':{'as_of':GENERATION_AT.isoformat(),'by_currency_channel':[{'currency':'ARS','channel':'NATIVE_FACTUAL','stages':{'PAPER_OPENED':2}}]}}
+    status={'as_of':GENERATION_AT.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED','status':'SHADOW_OBSERVING',
             'configuration_fingerprint':'fixture','report_digest':digest(report)}
     with EvidenceFiles(root) as files:
         files.write('status.json',status)
@@ -376,25 +379,35 @@ def committed(root):
     return report,status
 
 
-def test_real_generation_writer_reader_and_failure_revocation(tmp_path):
+def test_real_generation_writer_reader_and_failure_revocation(tmp_path, monkeypatch):
+    # Make the release-aware live calendar guard active even in a local test.
+    monkeypatch.setenv('POROTA_BUILD_SHA', 'a' * 40)
+    monkeypatch.setenv('POROTA_CANDIDATE_TREE_SHA', 'b' * 40)
     report,status=committed(tmp_path/'shadow')
     cut=read_committed_generation(tmp_path/'shadow')
     assert cut['report']['operational_funnel']==report['operational_funnel']
-    assert read_shadow(tmp_path/'shadow')['state']=='COMMITTED_COHERENT_SHADOW'
+    assert read_shadow(tmp_path/'shadow',as_of=GENERATION_AT)['state']=='COMMITTED_COHERENT_SHADOW'
+    # A weekend cannot present the old generation as live; historical retrieval can.
+    saturday = datetime.fromisoformat('2026-12-26T12:00:00-03:00')
+    off_session = read_shadow(tmp_path/'shadow',as_of=saturday)
+    assert off_session['state']=='NO_VERIFICADO' and off_session['report']=={}
+    assert off_session['reason']=='SHADOW_PARKED_RECEIPT_UNVERIFIED'
+    assert read_shadow(tmp_path/'shadow',historical=True)['state']=='HISTORICAL_COHERENT_SHADOW'
     with EvidenceFiles(tmp_path/'shadow') as files:
         files.write('status.json',status|{'status':'FAIL_CLOSED'})
-    assert read_shadow(tmp_path/'shadow')['state']=='NO_VERIFICADO'
+    assert read_shadow(tmp_path/'shadow',as_of=GENERATION_AT)['state']=='NO_VERIFICADO'
 
 
 def test_generation_tamper_and_missing_pointer_never_invent_data(tmp_path):
     root=tmp_path/'shadow'
-    assert read_shadow(root)['report']=={} and not root.exists()
+    assert read_shadow(root,as_of=GENERATION_AT)['report']=={} and not root.exists()
     committed(root)
+    assert read_shadow(root,as_of=GENERATION_AT)['state']=='COMMITTED_COHERENT_SHADOW'
     pointer=json.loads((root/'CURRENT.json').read_text())
     pointer['payload']['file']='../../other'
     pointer['digest']=digest(pointer['payload'])
     (root/'CURRENT.json').write_text(json.dumps(pointer))
-    assert read_shadow(root)['state']=='NO_VERIFICADO'
+    assert read_shadow(root,as_of=GENERATION_AT)['state']=='NO_VERIFICADO'
 
 
 def test_sql_deadline_is_not_spent_allocating_thousands_of_catalog_rows(tmp_path,monkeypatch):
