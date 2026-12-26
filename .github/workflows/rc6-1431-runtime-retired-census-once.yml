@@ -1,0 +1,32 @@
+name: "RC6 #1431 operational legacy selector census (OFFHOST)"
+on:
+  push:
+    branches: [audit/rc6-1431-trader-visual-20261226]
+    paths: ['.github/workflows/rc6-1431-runtime-retired-census-once.yml']
+permissions:
+  contents: read
+jobs:
+  census:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 40fab746ce9b00176e4c0549514da1281168664a
+          persist-credentials: false
+      - name: Exact source selector and installed replay contract census
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "40fab746ce9b00176e4c0549514da1281168664a"
+          test "$(git rev-parse 'HEAD^{tree}')" = "73758dc90324f5b509845a476b0a8066bf254ce3"
+          echo "HISTORY ENV AND PATH READERS"
+          git grep -n -E 'PPI_HISTORY_EVIDENCE_ROOT|PPI_HISTORY_RAW_STORAGE_MODE|PPI_LOCAL_HISTORY' -- '*.py' '*.yml' '*.yaml' || true
+          echo "REPLAY CONTRACT READERS"
+          git grep -n -E 'native_gateway_transport|focused_archive_collected_executed|synthetic_replay.*(PASS|count)' -- 'scripts/*.py' '.github/workflows/*.yml' 'ops/*.py' || true
+          echo "EXACT LEGACY TEST INVOCATIONS"
+          git grep -n -E 'replay_native_family\(|from c_ppi_client|import c_ppi_client|from ppi_client|from signalrcore' -- 'tests/*.py' 'test_*.py' || true
