@@ -67,6 +67,9 @@ jobs:
   # The existing synthetic job remains exactly as above. The head-commit
   # marker is an additional one-shot fence, not a substitution for bindings.
   physical-postpromotion:
+    permissions:
+      contents: read
+      actions: read
     if: >-
       github.repository == 'mbalbo2023/Porota-trading' &&
       github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
