@@ -1,0 +1,197 @@
+name: "RC6 #323 exact postpromotion trader visual review"
+on:
+  push:
+    branches: [audit/rc6-1431-trader-visual-20261226]
+    paths:
+      - '.github/workflows/rc6-trader-visual-review-once.yml'
+      - 'ops/rc6_dashboard_content_audit/visual_trader_review.py'
+      - 'ops/rc6_dashboard_content_audit/visual_universe_review.py'
+      - 'ops/rc6_dashboard_content_audit/visual_portfolio_review.py'
+      - 'ops/rc6_dashboard_content_audit/physical_trader_review.py'
+permissions:
+  contents: read
+concurrency:
+  group: rc6-1431-offhost-trader-visual
+  cancel-in-progress: false
+jobs:
+  exact-visual:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+      && github.run_attempt == 1
+      && github.event.head_commit.message != 'audit: exact #323 physical dashboard visual QA'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      POROTA_RC6_MARKET_PROVIDER: IOL_REST
+      PYTHONDONTWRITEBYTECODE: 1
+      CANDIDATE_SHA: 84b1694f0c5dd3add2e8c5bba2d98ca21e3c482b
+      CANDIDATE_TREE: 3a84f830f79b82e19c5d144deb78e8aca9ca5d2f
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 84b1694f0c5dd3add2e8c5bba2d98ca21e3c482b
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: audit-script
+          persist-credentials: false
+      - name: Verify exact candidate and prepare browser
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test "$(git -C audit-script rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C candidate status --porcelain --untracked-files=all)"
+          command -v google-chrome >/dev/null
+          python3 -m pip install --disable-pip-version-check -r candidate/requirements.lock.txt playwright==1.55.0
+      - name: Review every canonical view and available per-table details in actual Chromium
+        run: |
+          set -Eeuo pipefail
+          python3 -B audit-script/ops/rc6_dashboard_content_audit/visual_trader_review.py \
+            --repo-root "$GITHUB_WORKSPACE/candidate" --candidate-sha "$CANDIDATE_SHA" \
+            --output "$RUNNER_TEMP/porota-visual-review" --seconds 960
+      - name: Preserve synthetic visual evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-trader-visual-review-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/porota-visual-review/
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
+
+  # Separate live QA only after an explicitly bound, successful #323.
+  # The existing synthetic job remains exactly as above. The head-commit
+  # marker is an additional one-shot fence, not a substitution for bindings.
+  physical-postpromotion:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1 &&
+      github.event.head_commit.message == 'audit: exact #323 physical dashboard visual QA'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    concurrency:
+      group: rc6-unified-paper-deploy
+      cancel-in-progress: false
+    env:
+      PRODUCT_SHA: '__FINAL_PRODUCT_SHA__'
+      SOURCE_SHA: '__FINAL_SOURCE_SHA__'
+      SOURCE_TREE: '__FINAL_SOURCE_TREE__'
+      IMAGE_ID: '__FINAL_IMAGE_ID__'
+      PROMOTION_RUN: '__PROMOTION_RUN_ID__'
+      PROMOTION_ARTIFACT: '__PROMOTION_ARTIFACT_ID__'
+      PROMOTION_DIGEST: '__PROMOTION_ARTIFACT_DIGEST__'
+      PREDEPLOY_RUN: '__PREDEPLOY_RUN_ID__'
+      PREDEPLOY_ATTEMPT: '__PREDEPLOY_RUN_ATTEMPT__'
+      PREDEPLOY_ARTIFACT: '__PREDEPLOY_ARTIFACT_ID__'
+      PREDEPLOY_DIGEST: '__PREDEPLOY_ARTIFACT_DIGEST__'
+      PAUSE_SHA256: '__SAME_DAY_TRUSTED_PAUSE_SHA256__'
+      DATE_AR: '__EXACT_WEEKEND_DATE_AR__'
+      PYTHONDONTWRITEBYTECODE: 1
+    steps:
+      - name: Verify one-shot bindings and exact successful promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ "$PRODUCT_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_TREE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ && "$PROMOTION_DIGEST" =~ ^sha256:[a-f0-9]{64}$ && "$PREDEPLOY_DIGEST" =~ ^sha256:[a-f0-9]{64}$ && "$PAUSE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$PROMOTION_RUN" =~ ^[1-9][0-9]*$ && "$PROMOTION_ARTIFACT" =~ ^[1-9][0-9]*$ && "$PREDEPLOY_RUN" =~ ^[1-9][0-9]*$ && "$PREDEPLOY_ATTEMPT" =~ ^[1-9][0-9]*$ && "$PREDEPLOY_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$DATE_AR" == "$(TZ=America/Argentina/Buenos_Aires date +%F)" ]]
+          [[ "$(TZ=America/Argentina/Buenos_Aires date +%u)" =~ ^[67]$ ]]
+          repo=mbalbo2023/Porota-trading
+          test "$(gh api repos/$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$PRODUCT_SHA"
+          gh api repos/$repo/actions/runs/$PROMOTION_RUN | jq -e --arg product "$PRODUCT_SHA" --argjson id "$PROMOTION_RUN" '
+             .id==$id and .run_number==323 and .status=="completed" and .conclusion=="success" and .run_attempt==1 and
+             .head_sha==$product and .head_branch=="deploy/rc6-pr69-isolated-20260915" and
+             .path==".github/workflows/porota-deploy-v2-promote.yml"' >/dev/null
+          gh api repos/$repo/actions/runs/$PREDEPLOY_RUN | jq -e --arg source "$SOURCE_SHA" --argjson id "$PREDEPLOY_RUN" --argjson attempt "$PREDEPLOY_ATTEMPT" '
+             .id==$id and .status=="completed" and .conclusion=="success" and
+             .head_sha==$source and .run_attempt==$attempt and .path==".github/workflows/porota-predeploy-v2.yml"' >/dev/null
+          mkdir -m 700 "$RUNNER_TEMP/physical-visual"
+          p="$RUNNER_TEMP/physical-visual"
+          gh api "repos/$repo/actions/runs/$PROMOTION_RUN/artifacts?per_page=100" |
+            jq -e --arg name "porota-runtime-$PROMOTION_RUN-1" --arg digest "$PROMOTION_DIGEST" --argjson id "$PROMOTION_ARTIFACT" '
+              [.artifacts[]|select(.name==$name and .id==$id and .digest==$digest and .expired==false)]|length==1' >/dev/null
+          gh api "repos/$repo/actions/runs/$PREDEPLOY_RUN/artifacts?per_page=100" |
+            jq -e --arg digest "$PREDEPLOY_DIGEST" --argjson id "$PREDEPLOY_ARTIFACT" '
+              [.artifacts[]|select(.id==$id and .digest==$digest and .expired==false)]|length==1' >/dev/null
+          gh api repos/$repo/actions/artifacts/$PROMOTION_ARTIFACT/zip > "$p/receipt.zip"
+          printf '%s  %s\n' "${PROMOTION_DIGEST#sha256:}" "$p/receipt.zip" | sha256sum --check -
+          python3 -B - "$p/receipt.zip" <<'PYZIP'
+          import sys,zipfile
+          from pathlib import Path
+          path=Path(sys.argv[1])
+          assert path.stat().st_size<=64*1024*1024
+          with zipfile.ZipFile(path) as z:
+              for name,limit in (("runtime.json",131072),("dashboard-playwright.json",1048576),("download.json",16384)):
+                  members=[m for m in z.infolist() if m.filename==name]
+                  assert len(members)==1 and 0<members[0].file_size<=limit
+          PYZIP
+          for f in runtime.json dashboard-playwright.json download.json; do
+            test "$(unzip -Z1 "$p/receipt.zip" | grep -Fxc "$f")" = 1
+            unzip -p "$p/receipt.zip" "$f" > "$p/$f"
+          done
+          python3 -B - <<'PY'
+          import json,os
+          from pathlib import Path
+          e=os.environ
+          d={'deployment_sha':e['PRODUCT_SHA'],'source_sha':e['SOURCE_SHA'],'source_tree':e['SOURCE_TREE'],
+             'image_id':e['IMAGE_ID'],'attempt':e['PROMOTION_RUN']+'-1','date_ar':e['DATE_AR'],
+             'pause_sha256':e['PAUSE_SHA256'],'promotion_run_id':int(e['PROMOTION_RUN']),
+             'promotion_artifact_id':int(e['PROMOTION_ARTIFACT']),'promotion_digest':e['PROMOTION_DIGEST'],
+             'predeploy_run_id':int(e['PREDEPLOY_RUN']),'predeploy_run_attempt':int(e['PREDEPLOY_ATTEMPT']),'predeploy_artifact_id':int(e['PREDEPLOY_ARTIFACT']),
+             'predeploy_digest':e['PREDEPLOY_DIGEST']}
+          (Path(e['RUNNER_TEMP'])/'physical-visual'/'binding.json').write_text(json.dumps(d))
+          PY
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: installed-code
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: audit-script
+          persist-credentials: false
+      - name: Verify exact source and prepare isolated runner Chromium
+        run: |
+          set -Eeuo pipefail
+          test "$(git -C installed-code rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C audit-script rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C installed-code status --porcelain --untracked-files=all)"
+          test "$(git hash-object audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py)" = 2a823b8c976111e20ccb4a2bd28ee5be50effdc3
+          test -f installed-code/scripts/rc6_dashboard_playwright_postdeploy.py
+          python3 -m venv "$RUNNER_TEMP/physical-visual/venv"
+          "$RUNNER_TEMP/physical-visual/venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+          "$RUNNER_TEMP/physical-visual/venv/bin/python" -B audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py --self-test
+      - name: Exact installed QA, one browser, serial guarded bounded chunks
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          p="$RUNNER_TEMP/physical-visual"
+          "$p/venv/bin/python" -B audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py \
+            --binding "$p/binding.json" --runtime "$p/runtime.json" --dashboard "$p/dashboard-playwright.json" \
+            --download "$p/download.json" --output "$p/physical-visual-receipt.json"
+      - name: Preserve redacted actual DOM-QA receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-323-physical-trader-visual-${{ env.SOURCE_SHA }}
+          path: ${{ runner.temp }}/physical-visual/physical-visual-receipt.json
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 6
