@@ -1,0 +1,65 @@
+name: "RC6 CAFCI official workbook connectivity - one bounded OFFHOST read"
+on:
+  push:
+    branches: [audit/rc6-1431-trader-visual-20261226]
+    paths: ['.github/workflows/rc6-cafci-offhost-once.yml']
+permissions:
+  contents: read
+jobs:
+  public-reference:
+    if: >-
+      github.repository == 'mbalbo2023/Porota-trading' &&
+      github.ref == 'refs/heads/audit/rc6-1431-trader-visual-20261226' &&
+      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ec19df2b33e965a6591609b4b2ee114b06817c89
+          persist-credentials: false
+      - name: Verify official public reference using exact RC6 parser
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = ec19df2b33e965a6591609b4b2ee114b06817c89
+          test "$(git rev-parse 'HEAD^{tree}')" = 024f4d023a5c3b7b70f33cb7c9cb49c0a2318661
+          python3 -B - <<'PY'
+          import datetime, email.message, hashlib, json, urllib.request, urllib.error
+          from pathlib import Path
+          import os
+          from rc6_cafci_fci_reference import SOURCE_URL, MAX_COMPRESSED_BYTES, parse_cafci_daily_reference
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          record={'schema':'rc6.cafci.public-connectivity.v1','candidate_sha':'ec19df2b33e965a6591609b4b2ee114b06817c89', 'scope':'OFFHOST_PUBLIC_REFERENCE_ONLY','provider_requests':1,'real_orders_sent':0,'entry_authority':False,'source_url':SOURCE_URL,'droplet_connectivity':'NO_VERIFICADO'}
+          try:
+              req=urllib.request.Request(SOURCE_URL,headers={'Accept':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','User-Agent':'Porota-RC6-PUBLIC-REFERENCE-VALIDATION/1.0'})
+              with urllib.request.build_opener(NoRedirect()).open(req,timeout=15) as resp:
+                  if resp.status != 200 or resp.geturl()!=SOURCE_URL: raise ValueError('CAFCI_HTTPS_OR_STATUS_UNVERIFIED')
+                  length=resp.headers.get('Content-Length')
+                  if length and not 0<int(length)<=MAX_COMPRESSED_BYTES: raise ValueError('CAFCI_CONTENT_LENGTH_OUTSIDE_LIMIT')
+                  msg=email.message.Message(); msg['Content-Disposition']=resp.headers.get('Content-Disposition','')
+                  name=msg.get_filename(); modified=resp.headers.get('Last-Modified')
+                  data=resp.read(MAX_COMPRESSED_BYTES+1)
+                  if not 0<len(data)<=MAX_COMPRESSED_BYTES: raise ValueError('CAFCI_RESPONSE_OUTSIDE_LIMIT')
+                  captured=datetime.datetime.now(datetime.timezone.utc)
+                  digest=hashlib.sha256(data).hexdigest()
+                  record.update(http_status=200,bytes=len(data),captured_at=captured.isoformat(),filename=name,last_modified=modified,sha256=digest)
+              current=parse_cafci_daily_reference(data,captured_at=captured,http_last_modified_at=modified,expected_sha256=digest,source_filename=name)
+              record.update(status='PUBLIC_WORKBOOK_PARSED',report_date=current.report_date.isoformat(),summary=current.summary)
+          except urllib.error.HTTPError as exc:
+              record.update(status='NO_VERIFICADO',error='HTTP_ERROR',http_status=exc.code)
+          except Exception as exc:
+              record.update(status='NO_VERIFICADO',error=type(exc).__name__,reason=str(exc)[:160] if isinstance(exc,ValueError) and str(exc).startswith('CAFCI_') else 'SOURCE_OR_PARSE_UNVERIFIED')
+          finally:
+              Path(os.environ['RUNNER_TEMP'],'cafci-connectivity.json').write_text(json.dumps(record,sort_keys=True)+'\n')
+              print(json.dumps(record,sort_keys=True))
+          if record['status']!='PUBLIC_WORKBOOK_PARSED': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc6-cafci-public-connectivity-${{ github.run_id }}
+          path: ${{ runner.temp }}/cafci-connectivity.json
+          if-no-files-found: error
+          retention-days: 7
