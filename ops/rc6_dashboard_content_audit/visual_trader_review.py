@@ -496,6 +496,33 @@ def run(root, candidate, output, channel, seconds):
                     receipt["portfolio_review"] = module.audit_portfolio(page, origin, deadline, output=output / "portfolio-base")
                     if hasattr(module, "run_rich_portfolio"):
                         receipt["portfolio_rich_fixture"] = module.run_rich_portfolio(fixture, browser, deadline, Path(temp), output=output / "portfolio-rich")
+                # The canonical terminal fixture serves build_page(), not the
+                # legacy FastAPI /config handler. Render its actual candidate
+                # response under isolated fixture auth, at both viewports.
+                from unittest.mock import patch
+                import o_dashboard as legacy_dashboard
+                with patch.dict(os.environ, {"DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
+                                              "POROTA_RC6_MARKET_PROVIDER": "IOL_REST"}), \
+                     patch.object(legacy_dashboard, "_check_auth", return_value=None):
+                    config_html = legacy_dashboard.config_editor(token="", authorization=None)
+                receipt["legacy_config_read_only"] = {}
+                for viewport, size in VIEWPORTS.items():
+                    page.set_viewport_size(size)
+                    page.set_content(config_html, wait_until="domcontentloaded")
+                    config_text = page.locator("body").inner_text()
+                    fail_if(not all(label in config_text for label in ("Configuración PAPER", "IOL REST",
+                              "SIMULATION", "sólo lectura", "Órdenes reales bloqueadas"))
+                            or "Guardar cambios" in config_text or page.locator("form").count() != 0
+                            or page.locator("a").count() != 1
+                            or page.get_by_role("link", name="Volver al inicio").get_attribute("href") != "/"
+                            or re.search(r"\bPPI\b|PPI_", config_text, re.IGNORECASE),
+                            "VISUAL_LEGACY_CONFIG_NOT_READ_ONLY")
+                    receipt["legacy_config_read_only"][viewport] = {
+                        "content": bounded_text(config_text), "fixture_auth": True,
+                        "forms": 0, "screenshot": screenshot(page, folder, receipt["screenshots"],
+                                                               "config-read-only-" + viewport)}
+                page.get_by_role("link", name="Volver al inicio").click()
+                page.wait_for_url(origin + "/", timeout=8000)
                 receipt["blocked_browser_requests"] = blocked_browser_requests
                 fail_if(bool(blocked_browser_requests), "VISUAL_NON_LOOPBACK_OR_MUTATING_BROWSER_REQUEST")
                 receipt["javascript_errors"] = js_errors
