@@ -107,6 +107,11 @@ class Harness:
         monkeypatch.setattr(scalping.time, "monotonic", lambda: self.monotonic)
         monkeypatch.setattr(readonly, "retry_read", lambda call, **kwargs: retry_offline(call, **kwargs))
         monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
+        # Independent capability guard tests need economically admissible
+        # synthetic Stop/TP, so an unrelated cost veto cannot mask regression.
+        # SCALPING is always BINDING even if the common broker is SHADOW.
+        monkeypatch.setenv("PAPER_SCALPING_TARGET_GAIN_PCT", ".06")
+        monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
         monkeypatch.setenv("PAPER_INTRADAY_SCAN_SECONDS", "60")
         monkeypatch.setenv("POROTA_DYNAMIC_CAPACITY_MODE", "OFF")
         # Simulate a valid external T-10 receipt for the historical 05/10
@@ -163,6 +168,14 @@ class Harness:
                 "candidates": [dict(r) for r in c.execute("SELECT * FROM scalping_candidates ORDER BY id")],
                 "events": [dict(r) for r in c.execute("SELECT * FROM paper_events ORDER BY id")],
             })
+
+    def assert_binding_scalping_fill(self):
+        with self.store.connect() as c:
+            position, = c.execute("SELECT features_json FROM paper_positions").fetchall()
+        features = json.loads(position["features_json"])
+        assert features["execution_style"] == "SCALPING_PAPER"
+        assert features["economics_mode"] == "BINDING"
+        assert features["economics"]["passed"] is True
 
     def run(self):
         self.quote()
@@ -297,6 +310,7 @@ def test_old_confirmed_history_cannot_supply_recovery_warmup_or_candidate(tmp_pa
     assert h.cuts[6]["candidates"][-1]["action"] == "BUY_CANDIDATE"
     assert h.cuts[6]["candidates"][-1]["points"] == 15
     assert h.cuts[6]["fills"] == 1
+    h.assert_binding_scalping_fill()
     with h.store.connect() as c:
         retained = [tuple(r) for r in c.execute("SELECT * FROM ppi_intraday_points WHERE event_at<=? ORDER BY event_at", (historical[-1][5],))]
     assert retained == historical  # immutable historical evidence preserved
@@ -721,6 +735,7 @@ def test_never_negative_legacy_contract_retains_native_warmup_and_paper_entry(tm
     assert native_detail["schema"] == "rc6.intraday-source-contract.v1"
     assert "capability" not in native_detail
     assert h.cuts[-1]["fills"] == 1
+    h.assert_binding_scalping_fill()
     assert all(cut["heartbeat"]["failed"] == 0 for cut in h.cuts)
 
 
