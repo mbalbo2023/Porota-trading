@@ -168,7 +168,9 @@ def test_risk_pnl_menu_truthfully_links_existing_patrimonial_drawdown(tmp_path, 
     doc = render("/riesgo/pnl", path, monkeypatch)
     assert doc.select_one(".subnav a[href='/riesgo/pnl']").text.strip() == "P&L realizado"
     assert "P&L / Drawdown" not in doc.text
-    table(doc, "PnL por moneda · cierres PAPER")
+    table(doc, "PnL por moneda · cierres PAPER · ledger de posiciones")
+    assert "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo." in doc.text
+    assert "El resultado de cierres no es drawdown patrimonial." in doc.text
     link = doc.select_one("main a[href='/analitica/contrafactuales?channel=rendimiento']")
     assert link.text == "Consultar drawdown de cartera PAPER ARS · Rendimiento real"
     target = render("/analitica/contrafactuales", path, monkeypatch, channel="rendimiento")

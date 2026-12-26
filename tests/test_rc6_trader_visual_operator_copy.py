@@ -64,13 +64,28 @@ def test_worker_gap_explained_without_raw_table_in_primary_rows(database):
         original = next(row for row in page.rows if row["worker"] == "Supervisor de salidas")
         short = next(row for row in _workers_display(page).rows if row["worker"] == "Supervisor de salidas")
         assert original["source"] == short["source"] == "paper_supervisor_state"
-        assert original["state"] == short["state"]
-        assert original["state_reason"] == "paper_supervisor_state sin un latido verificable para este corte."
-        assert short["state_reason"] == "Sin latido verificable al corte."
+        # No heartbeat means unknown, never a healthy or fabricated clock.
+        assert original["state"] == short["state"] == "NO_VERIFICADO"
+        assert original["freshness"] == short["freshness"] == "NO_VERIFICADO"
+        assert original["as_of"] is short["as_of"] is None
+        assert original["age_seconds"] is short["age_seconds"] is None
+        # The canonical projection now distinguishes the four evidence gaps.
+        # Its human-readable reasons already need no raw-table shortening.
+        reasons = {
+            "state_reason": ("Estado", "Estado sin acreditar: Sin reloj de latido"),
+            "as_of_reason": ("Última observación", "Sin reloj de latido"),
+            "age_seconds_reason": ("Edad (s)", "Edad no calculable: Sin reloj de latido"),
+            "freshness_reason": ("Vigencia", "Vigencia sin acreditar: Sin reloj de latido"),
+        }
         rows = _rows(live(p, BY_KEY["en-vivo"], "workers"))
         supervisor = next(row for row in rows if _cell(row, "Componente") == "Supervisor de salidas")
-        assert "paper_supervisor_state" not in _cell(supervisor, "Estado")
-        assert "paper_supervisor_state" not in _cell(supervisor, "Última observación")
+        for key, (label, reason) in reasons.items():
+            assert original[key] == short[key] == reason
+            assert _cell(supervisor, label) == reason
+            assert "paper_supervisor_state" not in _cell(supervisor, label)
+            cell = supervisor.select_one(f"td[data-label='{label}']")
+            assert cell.select_one("[data-status='NO_VERIFICADO']")
+            assert cell.select_one("time") is None
         assert "paper_supervisor_state" in supervisor.select_one("dialog").get_text(" ", strip=True)
 
 

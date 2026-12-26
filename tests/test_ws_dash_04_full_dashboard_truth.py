@@ -161,6 +161,18 @@ def test_projection_aggregates_family_aliases_without_last_write_wins():
 
 def test_truth_endpoint_payload_includes_the_full_canonical_projection(monkeypatch):
     canonical = _truth()
+    # Match the current canonical runtime projection. A historical PPI auth
+    # value must not become an IOL session receipt on the truth endpoint.
+    canonical["runtime"].update({
+        "ppi_auth": "UNKNOWN",
+        "ppi_auth_scope": "HISTORICAL_COMPATIBILITY_ONLY",
+        "market_provider": "IOL_REST",
+        "market_authentication": {
+            "provider": "IOL_REST", "source": "api_health.IOL_REST_AUTH",
+            "checked_at": None, "state": "NO_VERIFICADO",
+            "reason": "El owner del Gateway IOL no publicó una comprobación de sesión vigente.",
+        },
+    })
     monkeypatch.setattr(truth_layer.projection, "build", lambda *_args, **_kwargs: canonical)
     monkeypatch.setattr(truth_layer.bg, "_table", lambda _name: False)
     result = truth_layer.runtime_truth()
@@ -168,6 +180,11 @@ def test_truth_endpoint_payload_includes_the_full_canonical_projection(monkeypat
     assert result["readiness"]["ready"] == 5558
     assert result["catalog"]["source"] == "financial_instrument_catalog"
     assert result["history"]["governs_readiness"] is False
+    assert result["ppi_auth_scope"] == "HISTORICAL_COMPATIBILITY_ONLY"
+    assert result["market_provider"] == "IOL_REST"
+    assert result["market_authentication"] == canonical["runtime"]["market_authentication"]
+    assert result["market_authentication"]["state"] == "NO_VERIFICADO"
+    assert result["real_orders_sent"] == 0
 
 
 def test_iol_live_cache_fresh_cache_stale_and_unavailable_are_distinct():

@@ -1331,7 +1331,8 @@ def test_home_does_not_call_failed_performance_read_an_empty_day(client, monkeyp
     assert "Sin cierres medidos en este scope" not in response.text
 
 
-def test_system_health_and_integrations_keep_distinct_authorities(client):
+def test_system_health_and_integrations_keep_distinct_authorities(client, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     health = client.get("/sistema/salud")
     sources = client.get("/sistema/integraciones")
     assert "Salud de runtime y workers" in health.text
@@ -1342,7 +1343,8 @@ def test_system_health_and_integrations_keep_distinct_authorities(client):
     assert "Cauciones · cash sweep" in workers.text and "WINDOW_NOT_OPEN" in workers.text
     source_rows = BeautifulSoup(sources.text, "html.parser").select(".terminal-table tr[data-row]")
     assert len(source_rows) <= 10
-    assert "IOL · caché complementario" in source_rows[0].get_text()
+    assert "IOL · caché de referencia" in source_rows[0].get_text()
+    assert "REFERENCE / OBSERVE_ONLY" in source_rows[0].get_text()
     assert "SOURCE_UNAVAILABLE" in source_rows[0].get_text()
     assert "source_sync IOL: LIVE_FRESH" in sources.text  # Scoped diagnostic, not live authority.
 
