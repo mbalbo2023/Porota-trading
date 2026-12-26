@@ -1,4 +1,4 @@
-name: "RC6 #322 scheduler and counterfactual context RCA READ_ONLY"
+name: "RC6 #322 scheduler launcher precise stage RCA READ_ONLY"
 on:
   push:
     branches: [audit/rc6-319-resource-rca-20261223]
@@ -105,30 +105,19 @@ jobs:
           with closing(sqlite3.connect(dbpath.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
               db.execute('PRAGMA query_only=ON')
               assert db.execute('SELECT mode,real_orders_sent FROM observer_state WHERE id=1').fetchone()==('PRODUCTION_PAPER',0)
-          # The first #322 probe passed explicit db_path without configuring
-          # PAPER_V17_DB_PATH; compare against context actually used by the app.
-          def projection(row):
-              assert isinstance(row,dict)
-              out={k:row.get(k) for k in ('state','as_of','session','revision','rules','total','decision_total')}
-              reason=row.get('reason','')
-              out['reason_code']=reason.rsplit(' · ',1)[-1] if re.fullmatch('[A-Z][A-Z0-9_]{1,95}',reason.rsplit(' · ',1)[-1]) else None
-              return out
-          from rc6_counterfactual_close import read_page
-          from cg_paper_workspace import database_path
-          incorrect=projection(read_page(as_of=now,offset=0,limit=1,db_path=dbpath))
-          mismatch=database_path()!=dbpath
-          os.environ.update(host_job_environment(root,user,state,source))
-          assert database_path()==dbpath
-          corrected=projection(read_page(as_of=now,offset=0,limit=1,db_path=dbpath))
-          # Direct current dashboard context; no rows, credentials, URLs or source identifiers emitted.
-          code="import json,re\nfrom datetime import datetime,timezone\nfrom rc6_counterfactual_close import read_page\nfrom cg_paper_workspace import database_path\nr=read_page(as_of=datetime.now(timezone.utc),offset=0,limit=1,db_path=database_path())\nif not isinstance(r,dict): print(json.dumps({'state':'NO_VERIFICADO','reason_code':'NO_PUBLICATION'}))\nelse:\n    a={k:r.get(k) for k in ('state','as_of','session','revision','rules','total','decision_total')}\n    reason=r.get('reason','').rsplit(' · ',1)[-1]\n    a['reason_code']=reason if re.fullmatch('[A-Z][A-Z0-9_]{1,95}',reason) else None\n    print(json.dumps(a))\n"
-          manager.check_role(state,'dashboard')
-          d=manager.docker.command_result('exec',state['roles']['dashboard'],'python','-B','-c',code,timeout=12)
-          dashboard=json.loads(d.stdout) if d.returncode==0 and len(d.stdout)<4096 else {'state':'NO_VERIFICADO','reason_code':'DASHBOARD_EXEC_FAILED'}
+          # Exact source custody already verified above; report only metadata.
+          import stat,hashlib
+          from scripts.porota_rootless_host import scheduler_launcher_plan
+          plan,_=scheduler_launcher_plan(user)
+          meta={}
+          for label,path in (('current',user.state/'current.json'),('admission',user.state/'deploy-admission.lock'),('lock',user.state/'deploy.lock'),('source',source)):
+              st=path.lstat()
+              meta[label]={'bytes':st.st_size,'owner_matches':st.st_uid==user.uid,'mode':oct(stat.S_IMODE(st.st_mode)),'links':st.st_nlink,'is_symlink':path.is_symlink()}
+          launcher={'hash':plan['sha256'],'expected_hash':plan['expected_sha256'],'metadata':meta}
           units=('porota-introspection-rc6.service','porota-introspection-publish-rc6.service','porota-runtime-evidence-rc6.service','porota-iol-shadow-collector-rc6.service')
           observed={}
           for unit in units:
-              props=('ActiveState','SubState','Result','ExecMainStatus','ExecMainStartTimestamp','ExecMainExitTimestamp')
+              props=('ActiveState','SubState','Result','ExecMainStatus','ExecMainStartTimestamp','ExecMainExitTimestamp','User','Group')
               result=subprocess.run(('systemctl','show',unit,*sum((['-p',k] for k in props),[])),capture_output=True,text=True,timeout=5,check=False)
               values=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line and line.split('=',1)[0] in props)
               safe={k:v for k,v in values.items() if len(v)<128 and '\n' not in v}
@@ -140,14 +129,29 @@ jobs:
                           row=json.loads(ln); msg=row.get('MESSAGE',''); ts=int(row.get('__REALTIME_TIMESTAMP','0'))
                           if not isinstance(msg,str): continue
                           tags=sorted(set(re.findall(r'\b(?:SCHEDULER_[A-Z0-9_]{2,100}|IOL_[A-Z0-9_]{2,100}|REPORT_OUTSIDE_PAPER_WHEEL|DEPLOY_IN_PROGRESS|BLOQUEADO|SKIPPED|NOT_DUE|EXECUTED|SOURCE_CYCLE_[A-Z0-9_]{2,100}|ROOTLESS_[A-Z0-9_]{2,100})\b',msg)))[:12]
-                          if tags:events.append({'at':datetime.fromtimestamp(ts/1e6,timezone.utc).isoformat(),'tags':tags})
+                          try:
+                              payload=json.loads(msg)
+                              if not isinstance(payload,dict): payload={}
+                          except (ValueError,TypeError):payload={}
+                          stage=payload.get('failure_stage')
+                          if stage not in ('IDENTITY','STATE_CUSTODY','DEPLOY_LOCK','CURRENT_RELEASE','SOURCE_CUSTODY','SOURCE_IMPORT'):stage=None
+                          cycle=payload.get('commands')
+                          if not isinstance(cycle,list):cycle=[]
+                          projected=[]
+                          for cmd in cycle[:4]:
+                              if not isinstance(cmd,dict):continue
+                              detail=cmd.get('source_cycle')
+                              if not isinstance(detail,dict):detail={}
+                              def safe_code(v):return v if isinstance(v,str) and re.fullmatch('[A-Z][A-Z0-9_]{1,95}',v) else None
+                              projected.append({'exit_code':cmd.get('exit_code') if type(cmd.get('exit_code')) is int else None,'state':safe_code(detail.get('state')),'reason':safe_code(detail.get('reason')),'status':safe_code(detail.get('status')),'result':safe_code(cmd.get('result'))})
+                          if tags or stage:events.append({'at':datetime.fromtimestamp(ts/1e6,timezone.utc).isoformat(),'tags':tags,'failure_stage':stage,'command_states':projected})
                       except (ValueError,TypeError,OverflowError):continue
               observed[unit]={'systemctl_state':'OBSERVED' if result.returncode==0 else 'NO_VERIFICADO','props':safe,'journal_state':'OBSERVED' if events else 'NO_VERIFICADO','events':events[-12:]}
           with scheduler_lock(user):
               again,_=read_release_state(user)
               assert again==state and database_snapshot(dbpath)==state['database']
           assert byma_paper_spot_phase(datetime.now(timezone.utc))=='CLOSED'
-          print(json.dumps({'state':'OBSERVED','at':now.isoformat(),'binding':EXPECTED,'real_orders_sent':0,'provider_requests':0,'host_mutations':0,'counterfactual':{'original_probe_mismatched_context':mismatch,'wrong_context':incorrect,'correct_host_context':corrected,'dashboard_context':dashboard},'services':observed},sort_keys=True))
+          print(json.dumps({'state':'OBSERVED','at':now.isoformat(),'binding':EXPECTED,'real_orders_sent':0,'provider_requests':0,'host_mutations':0,'launcher':launcher,'services':observed},sort_keys=True))
           '''
           # Indentation in the inner code string is normalized before compilation.
           # The surrounding YAML removes ten spaces uniformly, as does this code.
@@ -165,6 +169,6 @@ jobs:
           PYTHON
       - uses: actions/upload-artifact@v4
         with:
-          name: rc6-323-scheduler-cf-rca-${{ github.run_id }}
+          name: rc6-323-launcher-stage-rca-${{ github.run_id }}
           path: ${{ runner.temp }}/rca-323.json
           if-no-files-found: error
