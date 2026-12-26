@@ -74,7 +74,7 @@ jobs:
       github.run_attempt == 1 &&
       github.event.head_commit.message == 'audit: exact #323 physical dashboard visual QA'
     runs-on: ubuntu-24.04
-    timeout-minutes: 42
+    timeout-minutes: 56
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false
@@ -160,6 +160,11 @@ jobs:
           ref: ${{ github.sha }}
           path: audit-script
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e9fd0b74487dcad1d0c63fba94e4c4c7eb35d768
+          path: semantic-audit
+          persist-credentials: false
       - name: Verify exact source and prepare isolated runner Chromium
         run: |
           set -Eeuo pipefail
@@ -168,12 +173,27 @@ jobs:
           test "$(git -C audit-script rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git -C installed-code status --porcelain --untracked-files=all)"
           test "$(git hash-object audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py)" = 2a823b8c976111e20ccb4a2bd28ee5be50effdc3
+          test "$(git -C semantic-audit rev-parse HEAD)" = e9fd0b74487dcad1d0c63fba94e4c4c7eb35d768
+          test -z "$(git -C semantic-audit status --porcelain --untracked-files=all)"
+          test "$(git hash-object audit-script/ops/rc6_dashboard_content_audit/physical_semantic_subset.py)" = 941339948e081afdbc12644608782019e68f6f2d
+          sem=semantic-audit/ops/rc6_dashboard_content_audit
+          test "$(git hash-object "$sem/semantic_sql.py")" = b4f0ed9b8090c5ee38bf1526d53dcf560fcbf431
+          test "$(git hash-object "$sem/semantic_compare.py")" = d04b7d136f5f0be4148097cb5ef2345f509c928c
+          test "$(git hash-object "$sem/read_dashboard.py")" = aa1e313d22d255bf519ce126926a757868994f07
+          test "$(git hash-object "$sem/test_ledger_row_witness_fixture.py")" = 85381c62259c1cc58c4327f224fddac6675b67ab
+          test "$(git hash-object "$sem/test_current_capacity_witness_fixture.py")" = 98a982226e9d6a5b2ebb9a97be6e9d9cac4acf56
           test -f installed-code/scripts/rc6_dashboard_playwright_postdeploy.py
           python3 -m venv "$RUNNER_TEMP/physical-visual/venv"
           "$RUNNER_TEMP/physical-visual/venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
           command -v google-chrome >/dev/null
           "$RUNNER_TEMP/physical-visual/venv/bin/python" -B audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py --self-test
+          p="$RUNNER_TEMP/physical-visual/venv/bin/python"
+          export PYTHONPATH="$GITHUB_WORKSPACE/installed-code"
+          "$p" -B "$sem/test_ledger_row_witness_fixture.py"
+          "$p" -B "$sem/test_current_capacity_witness_fixture.py"
+          "$p" -B audit-script/ops/rc6_dashboard_content_audit/physical_semantic_subset.py --self-test
       - name: Exact installed QA, one browser, serial guarded bounded chunks
+        id: physical_dom
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -186,12 +206,29 @@ jobs:
           "$p/venv/bin/python" -B audit-script/ops/rc6_dashboard_content_audit/physical_trader_review.py \
             --binding "$p/binding.json" --runtime "$p/runtime.json" --dashboard "$p/dashboard-playwright.json" \
             --download "$p/download.json" --output "$p/physical-visual-receipt.json"
-      - name: Preserve redacted actual DOM-QA receipt only
+      - name: Exact installed 11-route SQL source subset, separate bounded lease groups
+        if: ${{ !cancelled() && steps.physical_dom.outcome == 'success' }}
+        timeout-minutes: 12
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          p="$RUNNER_TEMP/physical-visual"
+          "$p/venv/bin/python" -B audit-script/ops/rc6_dashboard_content_audit/physical_semantic_subset.py \
+            --binding "$p/binding.json" --runtime "$p/runtime.json" --dashboard "$p/dashboard-playwright.json" \
+            --download "$p/download.json" --dom "$p/physical-visual-receipt.json" --output "$p/physical-semantic-receipt.json"
+      - name: Preserve redacted actual DOM-QA and source subset receipts only
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rc6-323-physical-trader-visual-${{ env.SOURCE_SHA }}
-          path: ${{ runner.temp }}/physical-visual/physical-visual-receipt.json
+          path: |
+            ${{ runner.temp }}/physical-visual/physical-visual-receipt.json
+            ${{ runner.temp }}/physical-visual/physical-semantic-receipt.json
           if-no-files-found: warn
           retention-days: 14
           compression-level: 6
