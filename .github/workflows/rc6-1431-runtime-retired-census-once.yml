@@ -17,20 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 40fab746ce9b00176e4c0549514da1281168664a
+          ref: c4668a47eaa23b0f7ad4e69c4852a780aeb70a51
           persist-credentials: false
       - name: Exact source selector and installed replay contract census
         run: |
           set -Eeuo pipefail
-          test "$(git rev-parse HEAD)" = "40fab746ce9b00176e4c0549514da1281168664a"
-          test "$(git rev-parse 'HEAD^{tree}')" = "73758dc90324f5b509845a476b0a8066bf254ce3"
+          test "$(git rev-parse HEAD)" = "c4668a47eaa23b0f7ad4e69c4852a780aeb70a51"
+          test "$(git rev-parse 'HEAD^{tree}')" = "6a47906a3884289db80cc730d0a20c7b6b7ef6d6"
           echo "HISTORY ENV AND PATH READERS"
           git grep -n -E 'PPI_HISTORY_EVIDENCE_ROOT|PPI_HISTORY_RAW_STORAGE_MODE|PPI_LOCAL_HISTORY' -- '*.py' '*.yml' '*.yaml' || true
           echo "REPLAY CONTRACT READERS"
           git grep -n -E 'native_gateway_transport|focused_archive_collected_executed|synthetic_replay.*(PASS|count)' -- 'scripts/*.py' '.github/workflows/*.yml' 'ops/*.py' || true
           echo "EXACT LEGACY TEST INVOCATIONS"
           git grep -n -E 'replay_native_family\(|from c_ppi_client|import c_ppi_client|from ppi_client|from signalrcore' -- 'tests/*.py' 'test_*.py' || true
-          echo "LAZY ARCHIVAL WIRE TEST CALLERS"
-          git grep -n -E 'ProductionMarketReader\(|\.login_once\(|approved\(wire\)|measure\(wire\)|run_benchmark\(' -- tests || true
-          echo "ARCHIVE COORDINATOR SELECTOR"
-          git grep -n -E 'PPI_HISTORY_COORDINATOR_MODE' -- '*.py' '*.yml' '*.yaml' || true
+          echo "OPERATIONAL AND ARCHIVE MODULE IMPORT CENSUS"
+          git grep -n -E '(from|import) (rc6_ppi_|bd_ppi_|c_ppi_client|x_ppi_|ppi_client|signalrcoreppi)' -- '*.py' ':!tests/**' ':!test_*.py' || true
+          echo "ARCHIVE LEGACY SELECTORS IN ACTIVE IOL FILES"
+          git grep -n -E 'PPI_.*(KEY|SECRET|TOKEN|WATCH)|PPI_PRIMARY|PPI_FIELD|PPI_GATEWAY' -- 'rc6_iol*.py' 'bv_paper_runtime.py' 'bf_production_paper_observer.py' 'rc6_paper_admission_gate.py' 'rc6_option_paper_strategy.py' 'rc6_fixed_income_iol_evidence.py' 'rc6_futures_visor.py' 'porota_mode_manager.py' || true
