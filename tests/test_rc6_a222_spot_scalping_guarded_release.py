@@ -398,6 +398,12 @@ class A222GuardedScalpingTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)
 
     def test_default_synthetic_scalping_profile_is_vetoed_by_binding_net_economics(self):
+        self._assert_default_synthetic_scalping_profile_is_vetoed("BINDING")
+
+    def test_shadow_diagnostics_cannot_disable_scalping_net_economics(self):
+        self._assert_default_synthetic_scalping_profile_is_vetoed("SHADOW")
+
+    def _assert_default_synthetic_scalping_profile_is_vetoed(self, mode):
         # The same genuine synthetic BUY_CANDIDATE is insufficient: brokerage,
         # exit fees, slippage and the 2% target fail the shared binding gate.
         # We pin defaults explicitly so this test cannot be accidentally
@@ -406,7 +412,7 @@ class A222GuardedScalpingTests(unittest.TestCase):
         self._seed_synthetic_exit_availability()
         with patch.dict(os.environ, {
             "PAPER_SCALPING_MODE": "ACTIVE_PAPER",
-            "PAPER_ECONOMIC_GATE_MODE": "BINDING",
+            "PAPER_ECONOMIC_GATE_MODE": mode,
             "PAPER_SCALPING_TARGET_GAIN_PCT": "0.02",
             "PAPER_SCALPING_STOP_LOSS_PCT": "0.008",
             "PAPER_MIN_NET_REWARD_RISK": "1.20",
@@ -418,6 +424,9 @@ class A222GuardedScalpingTests(unittest.TestCase):
         with self.store.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)
+            gate = json.loads(connection.execute("SELECT detail_json FROM trade_gate_evaluations").fetchone()[0])
+            self.assertEqual(gate["economics_mode"], "BINDING")
+            self.assertIs(gate["economics"]["passed"], False)
 
     def test_promotion_rejects_deteriorated_spread_missing_depth_and_changed_contract(self):
         record, terms = self._scalping_buy_candidate(financial_contract=_contract(10))
@@ -440,15 +449,24 @@ class A222GuardedScalpingTests(unittest.TestCase):
     def test_promotion_cannot_fill_below_confirmed_contract_minimum(self):
         record, _ = self._scalping_buy_candidate(financial_contract=_contract(300))
         self._seed_synthetic_exit_availability()
+        # Synthetic economics must pass so the real admission reaches this
+        # downstream guard. SCALPING always binds costs, even in SHADOW mode.
         with patch.dict(os.environ, {"PAPER_SCALPING_MODE": "ACTIVE_PAPER",
-                                     "PAPER_ECONOMIC_GATE_MODE": "SHADOW",
+                                     "PAPER_ECONOMIC_GATE_MODE": "BINDING",
+                                     "PAPER_SCALPING_TARGET_GAIN_PCT": "0.05",
+                                     "PAPER_SCALPING_STOP_LOSS_PCT": "0.008",
+                                     "PAPER_MIN_NET_REWARD_RISK": "1.20",
                                      "PAPER_SECTOR_CONCENTRATION_POLICY": "OBSERVATION_ONLY"}), \
              patch.object(runtime, "now_iso", return_value=AT.isoformat()), \
              patch.object(preopen, "admission_status", return_value=(True, "")):
             result = scalping.promote_paper_candidate(self.store, record, at=AT)
-        self.assertTrue(result.startswith("BLOCKED:CONTRACT_QUANTITY_INVALID:"), result)
+        self.assertEqual(result, "BLOCKED:CONTRACT_QUANTITY_INVALID:Cantidad inferior al mínimo del instrumento")
         with self.store.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)
+            gate = json.loads(connection.execute("SELECT detail_json FROM trade_gate_evaluations").fetchone()[0])
+            self.assertEqual(gate["economics_mode"], "BINDING")
+            self.assertIs(gate["economics"]["passed"], True)
 
     def test_promotion_rechecks_snapshot_inside_fill_transaction(self):
         record, terms = self._scalping_buy_candidate(financial_contract=_contract(10))
@@ -460,8 +478,13 @@ class A222GuardedScalpingTests(unittest.TestCase):
             self.store.add_quote(replace(_quote(), ask=Decimal("110"), **terms))
             return recorded
 
+        # Synthetic economics must pass so the real admission reaches this
+        # downstream guard. SCALPING always binds costs, even in SHADOW mode.
         with patch.dict(os.environ, {"PAPER_SCALPING_MODE": "ACTIVE_PAPER",
-                                     "PAPER_ECONOMIC_GATE_MODE": "SHADOW",
+                                     "PAPER_ECONOMIC_GATE_MODE": "BINDING",
+                                     "PAPER_SCALPING_TARGET_GAIN_PCT": "0.05",
+                                     "PAPER_SCALPING_STOP_LOSS_PCT": "0.008",
+                                     "PAPER_MIN_NET_REWARD_RISK": "1.20",
                                      "PAPER_SECTOR_CONCENTRATION_POLICY": "OBSERVATION_ONLY"}), \
              patch.object(self.store, "record_decision", side_effect=replace_book_after_decision), \
              patch.object(runtime, "now_iso", return_value=AT.isoformat()), \
@@ -470,6 +493,10 @@ class A222GuardedScalpingTests(unittest.TestCase):
         self.assertEqual(result, "BLOCKED:SCALPING_BOOK_CHANGED_BEFORE_FILL")
         with self.store.connect() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0], 0)
+            gate = json.loads(connection.execute("SELECT detail_json FROM trade_gate_evaluations").fetchone()[0])
+            self.assertEqual(gate["economics_mode"], "BINDING")
+            self.assertIs(gate["economics"]["passed"], True)
 
     def test_promotion_rechecks_closed_price_revision_inside_fill_transaction(self):
         record, _ = self._scalping_buy_candidate(

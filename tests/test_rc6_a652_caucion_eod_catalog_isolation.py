@@ -73,11 +73,15 @@ def test_global_caucion_hold_still_has_local_closed_maintenance_before_continue(
     assert "sleep" in _call_names(phase_guard.body[:-1])
 
     cut = loop.body.index(blocked)
-    gated_calls = {"connect_paper_gateway_reader", "broker_from_environment",
+    # The productive observer attaches to the sole native IOL gateway.
+    # The admission/EXIT ordering is unchanged; do not require a retired
+    # transport just because the historical A652 fixture named it.
+    gated_calls = {"connect_iol_gateway_reader", "broker_from_environment",
                    "service_tick", "_read_scanner_quote", "on_quote", "mark_equity"}
+    retired_direct_calls = {"connect_paper_gateway_reader", "ProductionMarketReader", "login_once"}
     assert gated_calls <= _call_names(loop.body[cut + 1:])
-    assert _call_names(loop.body[:cut + 1]).isdisjoint(
-        gated_calls | {"ProductionMarketReader", "login_once"})
+    assert _call_names(loop.body[:cut + 1]).isdisjoint(gated_calls | retired_direct_calls)
+    assert _call_names(loop.body).isdisjoint(retired_direct_calls)
 
 
 def test_closed_blocked_ledger_runs_only_local_reconcile_and_preserves_gate():

@@ -4968,6 +4968,33 @@ def run():
                 time.sleep(COMMAND_POLL_SECONDS)
                 continue
             if phase == "PREOPEN":
+                # Readiness is published after PAPER initialization and local
+                # services. Recheck the pinned local IOL owner at this exact
+                # boundary: the owner/role can rotate while those services run.
+                # This is owner-status IPC only, never OAuth or a market GET.
+                # PREOPEN does not require an authenticated provider session.
+                from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
+
+                try:
+                    owner_status = reader.metrics
+                    scanner_tick = ReadOnlyUnixFeedServer.process_starttime(os.getpid())
+                    registrations = owner_status.get("registered_clients")
+                    reason = ("" if scanner_tick is not None and isinstance(registrations, dict)
+                              and registrations.get("scanner") == {
+                                  "pid": os.getpid(), "proc_starttime": scanner_tick}
+                              else "IOL_GATEWAY_UNREGISTERED_CLIENT")
+                except Exception as exc:
+                    reason = _scanner_iol_error(exc)
+                if reason:
+                    reader.close()
+                    reader = None
+                    next_login_at = time.time() + GATEWAY_LOCAL_ATTACH_RETRY_SECONDS
+                    _health(store, auth_component, "ROJO", reason, source_label)
+                    store.event("IOL_GATEWAY_REATTACH_REQUIRED", reason)
+                    store.state(process_state="DEGRADED", ppi_auth="NOT_ATTEMPTED",
+                                session_state=phase, heartbeat_at=now_iso(), real_orders_sent=0,
+                                detail=reason)
+                    continue
                 store.state(process_state="READY_PREOPEN", session_state="PREOPEN",
                             heartbeat_at=now_iso(), real_orders_sent=0,
                             detail="Preapertura: Gateway conectado; cero evaluaciones y cero operaciones.")

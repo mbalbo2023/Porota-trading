@@ -406,6 +406,27 @@ def publish_closed_uncertainty(worker, at, *, reason="SHADOW_CLOSED_INPUT_PROOF_
         return True
 
 
+def _downstream_failure_safety(files):
+    """Preserve the last bounded observation; a failure is not evidence of zero."""
+    try:
+        prior = EvidenceFiles(files.root, payload_limit=256 * 1024).read("status.json")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        prior = None
+    prior = prior if isinstance(prior, dict) else {}
+    counters = {
+        name: value if type(value := prior.get(name)) is int and value >= 0 else None
+        for name in ("real_orders_sent", "provider_requests")
+    }
+    routes = prior.get("real_routes")
+    if not isinstance(routes, str) or routes not in ("NOT_CALLED", "CALLED"):
+        routes = None
+    return {**counters, "real_routes": routes,
+            "safety_observation": ("PRIOR_STATUS" if all(value is not None for value in counters.values())
+                                   and routes is not None else "NO_VERIFICADO"),
+            "source_state": "NO_VERIFICADO", "source_freshness_renewed": False,
+            "decision_effect": "NONE"}
+
+
 def release_idle_heap():
     """Return already-free glibc heap pages after the full report is released.
 
@@ -2592,6 +2613,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             files.write(LIVE_SELECTION_FILE, failure)
                             files.write(LAST_SELECTION_FAILURE, failure)
                         else:
+                            if downstream_paper:
+                                failure.update(_downstream_failure_safety(files))
                             files.write("status.json", failure)
                 except (OSError, ValueError):
                     LOG.warning("DYNAMIC_SHADOW_STATUS_UNAVAILABLE")

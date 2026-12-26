@@ -52,12 +52,25 @@ class Com19031TimeAuthorityTest(unittest.TestCase):
                 self.assertTrue(iol_windows.is_late_observation_window(instant))
                 self.assertTrue(iol_windows.is_verified_late_contract_window(
                     instant, family="ACCIONES", market="BYMA", settlement="A-24HS",
+                    native_receipt=True))
+                # Historical provenance is not native IOL identity evidence.
+                self.assertFalse(iol_windows.is_verified_late_contract_window(
+                    instant, family="ACCIONES", market="BYMA", settlement="A-24HS",
                     settlement_source="PPI_FIELD"))
                 self.assertFalse(iol_windows.is_verified_late_contract_window(
                     instant, family="BONOS", market="BYMA", settlement="A-24HS",
-                    settlement_source="PPI_FIELD"))
+                    native_receipt=True))
+                self.assertFalse(iol_windows.is_verified_late_contract_window(
+                    instant, family="ACCIONES", market="BYMA", settlement="CI",
+                    native_receipt=True))
+                self.assertFalse(iol_windows.is_verified_late_contract_window(
+                    instant, family="ACCIONES", market="ROFEX", settlement="A-24HS",
+                    native_receipt=True))
                 self.assertFalse(dispatch.phase_status(instant, "intraday_ppt_senebi")[0])
         self.assertFalse(dispatch.phase_status(local(18), "late_source")[0])
+        self.assertFalse(iol_windows.is_verified_late_contract_window(
+            local(18), family="ACCIONES", market="BYMA", settlement="A-24HS",
+            native_receipt=True))
         self.assertFalse(dispatch.phase_status(local(18, 8), "postclose_snapshot")[0])
         self.assertTrue(dispatch.phase_status(local(18, 23), "postclose_snapshot")[0])
         self.assertFalse(dispatch.phase_status(local(18, 8), "intraday_ppt_senebi")[0])
