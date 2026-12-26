@@ -172,11 +172,22 @@ def test_selector_routes_dashboard_and_runtime_to_same_new_image_and_store(tmp_p
         'PAPER_V17_DB_PATH=/wrong/path.db\nDASHBOARD_ACCESS_TOKEN=fixture-not-real\n')
     monkeypatch.setattr(manager, 'env_file', lambda: {})
     dashboard = manager.dashboard_env('PRODUCTION_PAPER').read_text()
-    runtime = manager.observer_runtime_env().read_text()
+    # The deprecated observer writer may no longer create any environment.
+    from scripts.porota_rootless_host import runtime_environments
+    with pytest.raises(SystemExit) as retired:
+        manager.observer_runtime_env()
+    assert retired.value.code == 79
+    assert not (settings/'observer_runtime_v17.env').exists()
+    runtime, canonical_dashboard = runtime_environments(
+        {'PAPER_DB_PATH': '/wrong/old.db', workspace.DB_ENV: '/wrong/new.db'},
+        {'DASHBOARD_ACCESS_TOKEN': 'fixture-not-real'}, 'a'*40, 'b'*40)
     assert f'{workspace.DB_ENV}={workspace.CONTAINER_DB}' in dashboard
-    assert f'{workspace.DB_ENV}={workspace.CONTAINER_DB}' in runtime
-    assert 'PAPER_DB_PATH=' not in dashboard+runtime
-    assert '/wrong/' not in dashboard+runtime
+    assert runtime[workspace.DB_ENV] == canonical_dashboard[workspace.DB_ENV] == workspace.CONTAINER_DB
+    assert 'PAPER_DB_PATH=' not in dashboard
+    assert 'PAPER_DB_PATH' not in runtime and 'PAPER_DB_PATH' not in canonical_dashboard
+    assert '/wrong/' not in dashboard and '/wrong/' not in str((runtime, canonical_dashboard))
+    assert runtime["POROTA_RC6_MARKET_PROVIDER"] == "IOL_REST"
+    assert runtime["REAL_ORDER_CAPABILITY"] == "BLOCKED"
     assert manager.IMAGE == workspace.IMAGE != 'porota-trading-bot:16.3.5'
 
 

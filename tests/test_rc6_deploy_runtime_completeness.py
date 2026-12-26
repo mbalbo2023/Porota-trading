@@ -71,12 +71,36 @@ def test_all_verified_dashboard_modules_are_explicit_image_inputs():
     source = DOCKERFILE.read_text(encoding="utf-8")
     modules = (
         "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
-        "rc6_annual_instrument_analysis.py", "rc6_on_validation.py", "bd_ppi_readonly_guard.py",
-        "c_ppi_client.py", "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
+        "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+        "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
         "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
+        "cf_intraday_scalping.py",
     )
+    # The retired provider SDK wrappers are not active provenance roots.
+    # Keep every canonical explicit source COPY, now with final ownership.
     for module in modules:
-        assert f"COPY {module} /app/{module}" in source
+        assert f"COPY --chown=1000:1000 {module} /app/{module}" in source
+    for retired in ("bd_ppi_readonly_guard.py", "c_ppi_client.py"):
+        assert not re.search(rf"(?m)^COPY(?: +--[^ ]+)* +{retired} +/app/{retired}$", source)
+
+
+def test_final_image_app_ownership_is_set_at_copy_not_recursive_payload_copy():
+    runtime = DOCKERFILE.read_text(encoding="utf-8").rsplit("\nFROM ", 1)[1]
+    app_copies = [line for line in runtime.splitlines()
+                  if line.startswith("COPY ") and
+                  (line.split()[-1] in (".", "./", "/app") or line.split()[-1].startswith("/app/"))]
+    assert len(app_copies) == 15
+    assert all("--chown=1000:1000" in line.split() for line in app_copies)
+    assert "COPY --chown=1000:1000 . ." in app_copies
+    assert "COPY --chown=1000:1000 requirements.txt requirements.lock.txt ./" in app_copies
+    assert "COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so" in app_copies
+    assert not re.search(r"(?m)chown -R[^\n]*\s/app(?:\s|$)", runtime)
+    assert "find -P /app -xdev -type d" in runtime
+    assert "-exec chown --no-dereference 1000:1000 {} +" in runtime
+    assert 'bad="$(find -P /app -xdev' in runtime and 'test -z "$bad"' in runtime
+    assert 'test "$(id -u botuser):$(id -g botuser)" = "1000:1000"' in runtime
+    assert "chown -R botuser:botuser /home/botuser" in runtime
+    assert "USER botuser" in runtime
 
 
 def test_contract_reconciliation_reuses_the_immutable_candidate_image():

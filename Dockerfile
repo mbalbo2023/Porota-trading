@@ -82,7 +82,7 @@ WORKDIR /app
 
 # Copiar solo requirements primero (cache de capas: si cambia el codigo pero no
 # las dependencias, no se reinstala nada).
-COPY requirements.txt requirements.lock.txt ./
+COPY --chown=1000:1000 requirements.txt requirements.lock.txt ./
 
 # Copy the exact installed environment in one final layer. No apt/compiler
 # layer or pip-generated __pycache__ survives in the frozen runtime image.
@@ -117,35 +117,44 @@ PY
 
 # El .dockerignore (nuevo en v16.2) impide que este COPY meta archivos de
 # entorno, la base de datos o el indice vectorial dentro de la imagen.
-COPY . .
+COPY --chown=1000:1000 . .
 RUN --network=none python -B scripts/porota_dependency_wheelhouse.py verify && pip check
-COPY docs/evidence/rc6-fi-paper-sale-sources.json /app/docs/evidence/rc6-fi-paper-sale-sources.json
-COPY --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
+COPY --chown=1000:1000 docs/evidence/rc6-fi-paper-sale-sources.json /app/docs/evidence/rc6-fi-paper-sale-sources.json
+COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
 RUN python -c 'from rc6_shadow_runtime import persistence; assert persistence._native_json_bound is not None, "NATIVE_JSON_BOUND_REQUIRED"; n=persistence._native_json_bound; c=n.snapshot_context(); assert n.snapshot_decode(n.snapshot_encode({"actual":1},c),n.snapshot_context()) == {"actual":1}, "NATIVE_AUDIT_CODEC_REQUIRED"; b=n.snapshot_batch([1,2],n.snapshot_context()); assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2], "NATIVE_AUDIT_BATCH_REQUIRED"; q=n.snapshot_context(dict,list,True); n.snapshot_encode([1],q); assert n._snapshot_capture_counts(q)==(0,2), "NATIVE_SINGLE_VALUE_WALK_REQUIRED"'
 
 # Reassert every dashboard module verified by the RC6 deploy.  `COPY . .` is a
 # convenience layer, never the provenance authority for the live dashboard.
 # Each of these sources is copied from the immutable candidate context.
-COPY bg_paper_dashboard.py /app/bg_paper_dashboard.py
-COPY zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
-COPY da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
-COPY rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
-COPY rc6_on_validation.py /app/rc6_on_validation.py
-COPY cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
-COPY eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
-COPY rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py
-COPY rc6_family_readiness.py /app/rc6_family_readiness.py
-COPY o_dashboard.py /app/o_dashboard.py
+COPY --chown=1000:1000 bg_paper_dashboard.py /app/bg_paper_dashboard.py
+COPY --chown=1000:1000 zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
+COPY --chown=1000:1000 da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
+COPY --chown=1000:1000 rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
+COPY --chown=1000:1000 rc6_on_validation.py /app/rc6_on_validation.py
+COPY --chown=1000:1000 cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
+COPY --chown=1000:1000 eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
+COPY --chown=1000:1000 rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py
+COPY --chown=1000:1000 rc6_family_readiness.py /app/rc6_family_readiness.py
+COPY --chown=1000:1000 o_dashboard.py /app/o_dashboard.py
 # Reassert the intraday worker explicitly; the observer imports it as a child process.
-COPY cf_intraday_scalping.py /app/cf_intraday_scalping.py
+COPY --chown=1000:1000 cf_intraday_scalping.py /app/cf_intraday_scalping.py
 
 # El bot corre como usuario sin privilegios. Los directorios persistentes se
 # crean y se ceden ANTES de cambiar de usuario: si se montan volumenes sobre
 # ellos, el UID 1000 ya es el duenio y puede escribir.
-RUN useradd -m -u 1000 botuser \
+# Source files already have the final numeric ownership at COPY, so a second
+# recursive ownership layer would needlessly copy all their payload bytes.
+# Change only directories created by WORKDIR/mkdir (if needed), then verify
+# every file and directory, including symlink ownership, without following links.
+RUN groupadd -g 1000 botuser && useradd -m -u 1000 -g 1000 botuser \
+    && test "$(id -u botuser):$(id -g botuser)" = "1000:1000" \
     && mkdir -p /app/data /app/data/logs /app/data/backups /app/data/proposals /app/sre_vector_db \
        /home/botuser/.cache /home/botuser/.config \
-    && chown -R botuser:botuser /app /home/botuser
+    && chown -R botuser:botuser /home/botuser \
+    && find -P /app -xdev -type d \( ! -uid 1000 -o ! -gid 1000 \) \
+       -exec chown --no-dereference 1000:1000 {} + \
+    && bad="$(find -P /app -xdev \( ! -uid 1000 -o ! -gid 1000 \) -print -quit)" \
+    && test -z "$bad"
 USER botuser
 
 # Healthcheck sin curl y contra el puerto real configurado.
