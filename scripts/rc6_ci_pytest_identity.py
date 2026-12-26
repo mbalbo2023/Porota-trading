@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 import tempfile
@@ -23,6 +24,7 @@ from scripts.rc6_ci_shard_quorum import manifest, ShardQuorumRed, _NODEID_REASON
 
 
 PROPERTY = "rc6_nodeid_sha256"
+FAILURE_DETAIL_LIMIT = 32
 _LAST_ACTIVE_MODULE = None
 
 
@@ -66,16 +68,74 @@ def pytest_runtest_logstart(nodeid, location):
 
 
 
+def _publish_failure_record(path, receipt):
+    """Atomically keep the first typed record at an owner-only destination."""
+    staged = None
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
+            return
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=".rc6-failure-", delete=False) as output:
+            staged = Path(output.name)
+            os.chmod(staged, 0o600)
+            json.dump(receipt, output, sort_keys=True, separators=(",", ":"))
+            output.write("\n")
+        os.link(staged, path)
+    except Exception:
+        # Diagnostic capture cannot change pytest's outcome or expose data.
+        pass
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _publish_per_test_failure(directory, report, receipt):
+    """One bounded, private record per static test base (never parameters)."""
+    nodeid = getattr(report, "nodeid", None)
+    if not isinstance(nodeid, str):
+        return
+    parts = nodeid.split("[", 1)[0].split("::")
+    if len(parts) < 2:
+        return
+    base = parts[0] + "::" + parts[-1]
+    if (not re.fullmatch(
+            r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}", base)
+            or ".." in Path(parts[0]).parts):
+        return
+    try:
+        root = Path(directory)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return
+        # The sole pytest child owns this private directory. The same base,
+        # including a later parameter/phase, must not replace the first.
+        path = root / (nodeid_digest(base) + ".json")
+        if path.exists() or path.is_symlink():
+            return
+        with os.scandir(root) as entries:
+            for index, _ in enumerate(entries):
+                if index >= FAILURE_DETAIL_LIMIT - 1:
+                    return
+        _publish_failure_record(path, {**receipt, "test_base": base})
+    except (OSError, ValueError, TypeError):
+        return
+
+
 def pytest_exception_interact(node, call, report):
-    """Keep only first failed pytest phase, exception type, and safe coordinate.
+    """Keep first failed phase and bounded per-test safe coordinate records.
 
     This is source-only evidence, not an authority to skip any failing nodeid.
     Neither traceback strings nor assertion values enter the sidecar.
     """
     target = os.environ.get("RC6_CI_FAILURE_PATH", "")
-    if not (_enabled() and target and getattr(report, "failed", False)):
+    directory = os.environ.get("RC6_CI_FAILURES_DIR", "")
+    if not (_enabled() and (target or directory) and getattr(report, "failed", False)):
         return
-    staged = None
     try:
         failure = getattr(call, "excinfo", None)
         if failure is None:
@@ -139,27 +199,13 @@ def pytest_exception_interact(node, call, report):
                         except (OSError, ValueError, RuntimeError):
                             pass
                     cause_tb = cause_tb.tb_next
-        path = Path(target)
-        if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
-            return
-        with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent,
-                prefix=".rc6-failure-", delete=False) as output:
-            staged = Path(output.name)
-            os.chmod(staged, 0o600)
-            json.dump(receipt, output, sort_keys=True, separators=(",", ":"))
-            output.write("\n")
-        # First failure wins; later failures cannot overwrite attribution.
-        os.link(staged, path)
-    except (FileExistsError, Exception):
+        if target:
+            _publish_failure_record(Path(target), receipt)
+        if directory:
+            _publish_per_test_failure(directory, report, receipt)
+    except Exception:
         # This hook cannot cause an additional CI failure or print private data.
         pass
-    finally:
-        if staged is not None:
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 def pytest_internalerror(excrepr, excinfo):
     """Persist a PRIVATE sanitized pytest INTERNAL_ERROR cause, fail-closed.

@@ -333,6 +333,18 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                     if failure.failed_test_bases or failure.failed_test_bases_truncated:
                         receipt["failed_test_bases"] = failure.failed_test_bases
                         receipt["failed_test_bases_truncated"] = failure.failed_test_bases_truncated
+                    if failure.test_failure_details:
+                        receipt["pytest_failure_details"] = failure.test_failure_details
+                        for item in failure.test_failure_details:
+                            # Match the existing non-sharded failure_locations
+                            # contract; preserve typed origin/cause separately.
+                            prefix = "source" if "source_file" in item else "origin"
+                            if prefix + "_file" in item and prefix + "_line" in item:
+                                receipt["failure_locations"].append({
+                                    "nodeid": item["test_base"], "phase": item["phase"],
+                                    "path": item[prefix + "_file"],
+                                    "lineno": item[prefix + "_line"],
+                                    "exception_type": item["exception_type"]})
                     if failure.test_failure is not None:
                         detail = failure.test_failure
                         receipt["pytest_failure_phase"] = detail["phase"]

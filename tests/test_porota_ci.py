@@ -131,6 +131,42 @@ productive_scope:
         self.assertNotIn("PRIVATE_PARAMETER", json.dumps(receipt))
         self.assertEqual(json.loads(output.read_text()), receipt)
 
+    def test_governed_multiple_failures_keep_only_typed_static_locations(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        path = "tests/test_rc6_ci_parallel_runner.py"
+        one, two = path + "::test_first", path + "::test_second"
+        output = self.root / "receipt.json"
+
+        def failed(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 0, 0)
+            raise ParallelRunnerRed(
+                "SHARD_PYTEST_NONZERO", failed_test_bases=[one, two],
+                test_failure_details=[
+                    {"test_base": one, "phase": "setup", "exception_type": "ValueError",
+                     "source_file": path, "source_line": 12, "message": "PRIVATE_MESSAGE"},
+                    {"test_base": two, "phase": "call", "exception_type": "AssertionError",
+                     "source_file": path, "source_line": 23, "origin_file": "/PRIVATE.py",
+                     "origin_line": 1, "wrong_field": "PRIVATE_VALUE"},
+                    {"test_base": path + "::test_unselected", "phase": "call",
+                     "exception_type": "AssertionError", "source_file": path,
+                     "source_line": 99}])
+
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["validation_failure_phase"], "SHARD_PYTEST_NONZERO")
+        self.assertEqual(receipt["failed_test_bases"], [one, two])
+        self.assertEqual(receipt["failure_locations"], [
+            {"nodeid": one, "phase": "setup", "path": path, "lineno": 12,
+             "exception_type": "ValueError"},
+            {"nodeid": two, "phase": "call", "path": path, "lineno": 23,
+             "exception_type": "AssertionError"}])
+        self.assertEqual([row["test_base"] for row in receipt["pytest_failure_details"]],
+                         [one, two])
+        self.assertNotIn("PRIVATE", json.dumps(receipt))
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
     def test_governed_signal_with_oom_preserves_last_module_not_approval(self):
         module = importlib.import_module("scripts.porota_ci")
         from scripts.rc6_ci_parallel_runner import ParallelRunnerRed

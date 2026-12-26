@@ -731,6 +731,101 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertEqual(len([x for x in fake.calls
                               if any(a.startswith("--junitxml=") for a in x)]), 1)
 
+    def test_failed_shard_carries_multiple_selected_sanitized_details(self):
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        fake = FakePytest(require_parallel=False,
+                          nodes=[prefix + f"test_case_{i}[PRIVATE_PARAM]" for i in range(8)])
+        selected = []
+
+        def failing_case(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return result
+            ids = argv[argv.index("--") + 1:]
+            selected[:] = [value.split("[", 1)[0] for value in ids[:2]]
+            self.assertEqual(len(selected), 2)
+            path = Path(next(arg.split("=", 1)[1] for arg in argv
+                             if arg.startswith("--junitxml=")))
+            suite = ET.Element("testsuite")
+            for base in [*selected, prefix + "test_not_selected"]:
+                name = base.split("::")[1] + "[PRIVATE_PARAM]"
+                case = ET.SubElement(suite, "testcase", {
+                    "classname": "tests.test_rc6_ci_parallel_runner", "name": name})
+                ET.SubElement(case, "failure").text = "PRIVATE_ASSERTION"
+                detail = Path(env["RC6_CI_FAILURES_DIR"]) / (
+                    identity.nodeid_digest(base) + ".json")
+                detail.write_text(json.dumps({
+                    "schema": "rc6.pytest.failure.v1", "test_base": base,
+                    "phase": "call", "exception_type": "AssertionError",
+                    "source_file": "tests/test_rc6_ci_parallel_runner.py",
+                    "source_line": 27}))
+                detail.chmod(0o600)
+            ET.ElementTree(suite).write(path, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 1, "PRIVATE_OUT", "PRIVATE_ERR")
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", failing_case):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=2, max_workers=1,
+                               output_junit=Path(directory) / "combined.xml")
+        failure = caught.exception
+        self.assertEqual(failure.reason, "SHARD_PYTEST_NONZERO")
+        self.assertEqual(failure.failed_test_bases, selected)
+        self.assertEqual([d["test_base"] for d in failure.test_failure_details], selected)
+        self.assertTrue(all(d["source_line"] == 27 for d in failure.test_failure_details))
+        self.assertNotIn("PRIVATE", str(failure.test_failure_details))
+        self.assertEqual(len([x for x in fake.calls
+                              if any(a.startswith("--junitxml=") for a in x)]), 1)
+
+    def test_per_test_failure_sidecars_are_private_bounded_and_selected(self):
+        from types import SimpleNamespace
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        a, b, c = [prefix + "test_" + suffix for suffix in ("one", "two", "other")]
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            root = Path(directory) / "details"
+            root.mkdir(mode=0o700)
+            first = Path(directory) / "first.json"
+
+            def emit(base, phase, error):
+                try:
+                    raise error
+                except Exception as exc:
+                    identity.pytest_exception_interact(None,
+                        SimpleNamespace(excinfo=SimpleNamespace(type=type(exc), value=exc)),
+                        SimpleNamespace(failed=True, nodeid=base, when=phase))
+
+            with patch.dict(os.environ, {"RC6_CI_IDENTITY_PROOF": "1",
+                    "RC6_CI_FAILURE_PATH": str(first), "RC6_CI_FAILURES_DIR": str(root)}):
+                emit(a + "[PRIVATE_ACCOUNT]", "call", AssertionError("PRIVATE_MESSAGE"))
+                emit(b + "[PRIVATE_TICKER]", "setup", ValueError("PRIVATE_MESSAGE"))
+                emit(a + "[PRIVATE_DUP]", "teardown", RuntimeError("PRIVATE_MESSAGE"))
+                emit(c, "call", AssertionError("PRIVATE_MESSAGE"))
+                emit("../PRIVATE.py::test_other", "call", RuntimeError("PRIVATE_MESSAGE"))
+                for i in range(40):
+                    emit(prefix + f"test_extra_{i}", "call", RuntimeError("PRIVATE"))
+            self.assertEqual(len(list(root.iterdir())), runner.FAILED_TEST_BASE_LIMIT)
+            old = runner._verified_test_failure_sidecar(first, REPO)
+            self.assertEqual((old["phase"], old["exception_type"]), ("call", "AssertionError"))
+            details = runner._verified_test_failure_details(root, REPO, [a, b, a])
+            self.assertEqual([r["test_base"] for r in details], [a, b])
+            self.assertEqual([(r["phase"], r["exception_type"]) for r in details],
+                             [("call", "AssertionError"), ("setup", "ValueError")])
+            self.assertTrue(all(r["source_line"] > 0 for r in details))
+            self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in root.iterdir()))
+            self.assertTrue(all("PRIVATE" not in p.read_text() for p in root.iterdir()))
+            path = root / (identity.nodeid_digest(b) + ".json")
+            record = json.loads(path.read_text())
+            path.write_text(json.dumps({**record, "message": "PRIVATE_MESSAGE"}))
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
+            path.write_text(json.dumps({**record, "test_base": c}))
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
+            path.unlink()
+            path.symlink_to(first)
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
+
     def test_pytest_internalerror_quorum_reason_is_allowlisted(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:

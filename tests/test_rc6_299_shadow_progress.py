@@ -35,6 +35,13 @@ def source(tmp_path, monkeypatch, request):
     monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
     monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "dynamic-shadow"))
+    # The detached historical CLOSE bridge and the real PAPER selector must
+    # share one exact history configuration. A previous shard may leave the
+    # checkout default market_history.db (or an ambient HIST_DB_PATH). This
+    # synthetic fixture supplies no history; do not inherit another test\'s.
+    history = tmp_path / "fixture-no-history.sqlite"
+    assert not history.exists()
+    monkeypatch.setenv("HIST_DB_PATH", str(history))
     monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda database: tmp_path)
     monkeypatch.setattr("rc6_paper_selection_contract.artifact_root", lambda database: tmp_path)
     # The incremental incumbent path remains tested separately from the new

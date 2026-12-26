@@ -10,6 +10,7 @@ No time-of-day, weekday or market calendar restriction applies.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -38,6 +39,40 @@ def _safe_test_base(value):
     return (value if type(value) is str
             and re.fullmatch(r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}", value)
             and ".." not in Path(value.split("::", 1)[0]).parts else None)
+
+
+def _public_test_details(rows, bases):
+    """Keep only typed static selected identities and allowlisted coordinates."""
+    result = []
+    if type(rows) not in (list, tuple):
+        return result
+    seen = set()
+    for row in rows[:FAILED_TEST_BASE_LIMIT]:
+        if type(row) is not dict:
+            continue
+        base = _safe_test_base(row.get("test_base"))
+        kind, phase = row.get("exception_type"), row.get("phase")
+        if (base not in bases or base in seen or type(kind) is not str
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", kind)
+                or phase not in ("setup", "call", "teardown", "collect")):
+            continue
+        detail = {"test_base": base, "exception_type": kind, "phase": phase}
+        cause = row.get("cause_exception_type")
+        if type(cause) is str and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", cause):
+            detail["cause_exception_type"] = cause
+        for prefix in ("source", "origin", "cause_origin"):
+            path, line = row.get(prefix + "_file"), row.get(prefix + "_line")
+            if (type(path) is not str or not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", path)
+                    or Path(path).is_absolute() or ".." in Path(path).parts
+                    or type(line) is not int or not 1 <= line <= 10000000
+                    or (prefix == "source" and not path.startswith("tests/"))
+                    or (prefix == "origin" and path.startswith("tests/"))
+                    or (prefix == "cause_origin" and "cause_exception_type" not in detail)):
+                continue
+            detail[prefix + "_file"], detail[prefix + "_line"] = path, line
+        result.append(detail)
+        seen.add(base)
+    return result
 
 
 class ParallelRunnerRed(ValueError):
@@ -69,7 +104,7 @@ class ParallelRunnerRed(ValueError):
                  last_active_module=None, process_exit_code=None,
                  internal_error=None, failed_test_base=None,
                  failed_test_bases=(), failed_test_bases_truncated=False,
-                 test_failure=None):
+                 test_failure=None, test_failure_details=()):
         self.reason = reason if reason in self.REASONS else "UNVERIFIED"
         # No pytest nodeids/parameters, output, paths outside tracked tests.
         def safe(module):
@@ -103,6 +138,10 @@ class ParallelRunnerRed(ValueError):
         self.failed_test_base = clean[0] if clean else None
         self.failed_test_bases = clean
         self.failed_test_bases_truncated = truncated
+        # Details are optional diagnostic evidence; never change quorum/RED.
+        # The shard reader already validates each coordinate and binds it to
+        # an exact selected failed JUnit base. Preserve only known bases.
+        self.test_failure_details = _public_test_details(test_failure_details, clean)
         super().__init__("RC6_PARALLEL_RUNNER_RED")
 
 
@@ -110,7 +149,7 @@ def _red(reason="UNVERIFIED", *, failure_module=None,
          last_active_module=None, process_exit_code=None,
          internal_error=None, failed_test_base=None,
          failed_test_bases=(), failed_test_bases_truncated=False,
-         test_failure=None) -> None:
+         test_failure=None, test_failure_details=()) -> None:
     raise ParallelRunnerRed(
         reason, failure_module=failure_module,
         last_active_module=last_active_module,
@@ -119,7 +158,7 @@ def _red(reason="UNVERIFIED", *, failure_module=None,
         failed_test_base=failed_test_base,
         failed_test_bases=failed_test_bases,
         failed_test_bases_truncated=failed_test_bases_truncated,
-        test_failure=test_failure)
+        test_failure=test_failure, test_failure_details=test_failure_details)
 
 
 def _safe_pytest_module(repo: Path, source: str) -> str | None:
@@ -248,21 +287,26 @@ def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
     return bases[0] if bases else None
 
 
-def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
-    """Validate strictly first failed test metadata, never its traceback."""
+def _verified_test_failure_sidecar(path: Path, repo: Path, *,
+                                   expected_test_base=None) -> dict | None:
+    """Validate typed failed-test metadata, never its traceback."""
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or not 1 <= info.st_size <= 1024):
+                or info.st_mode & 0o077 or not 1 <= info.st_size <= (
+                    1536 if expected_test_base is not None else 1024)):
             return None
         record = json.loads(path.read_text(encoding="utf-8"))
+        permitted = {"schema", "exception_type", "phase", "source_file", "source_line",
+                     "origin_file", "origin_line", "cause_exception_type",
+                     "cause_origin_file", "cause_origin_line"}
+        if expected_test_base is not None:
+            permitted.add("test_base")
         if (type(record) is not dict
                 or record.get("schema") != "rc6.pytest.failure.v1"
-                or set(record) - {"schema", "exception_type", "phase",
-                                 "source_file", "source_line",
-                                 "origin_file", "origin_line",
-                                 "cause_exception_type",
-                                 "cause_origin_file", "cause_origin_line"}):
+                or set(record) - permitted
+                or (expected_test_base is not None and
+                    record.get("test_base") != expected_test_base)):
             return None
         kind = record.get("exception_type")
         phase = record.get("phase")
@@ -284,7 +328,8 @@ def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
                 continue
             if (type(source) is not str or
                     not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", source)
-                    or ".." in Path(source).parts or type(line) is not int
+                    or Path(source).is_absolute() or ".." in Path(source).parts
+                    or type(line) is not int
                     or not 1 <= line <= 10000000):
                 continue
             if (prefix == "source" and not source.startswith("tests/")) or (
@@ -300,6 +345,29 @@ def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
         return result
     except (OSError, ValueError, TypeError, UnicodeError):
         return None
+
+def _verified_test_failure_details(directory: Path, repo: Path, bases) -> list[dict]:
+    """Bind private per-test coordinates to the selected failed JUnit bases."""
+    try:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return []
+    except OSError:
+        return []
+    details = []
+    seen = set()
+    for value in bases[:FAILED_TEST_BASE_LIMIT]:
+        base = _safe_test_base(value)
+        if base is None or base in seen:
+            continue
+        seen.add(base)
+        path = directory / (hashlib.sha256(base.encode("utf-8")).hexdigest() + ".json")
+        detail = _verified_test_failure_sidecar(path, repo, expected_test_base=base)
+        if detail is not None:
+            details.append({"test_base": base, **detail})
+    return details
+
 
 def _failed_module_from_junit(junit_path: Path, repo: Path) -> str | None:
     """Read bounded JUnit locally, emit only safe source path, no test names."""
@@ -651,10 +719,13 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             isolated_base = runner_dir / "basetemp"
             internal_error_file = runner_dir / "internalerror.json"
             test_failure_file = runner_dir / "first-failure.json"
+            test_failures_dir = runner_dir / "failure-details"
+            test_failures_dir.mkdir(mode=0o700)
             env = {**env_base, "RC6_CI_MANIFEST_PATH": str(executed),
                    "RC6_CI_MODULE_TRACE": "1",
                    "RC6_CI_INTERNAL_ERROR_PATH": str(internal_error_file),
-                   "RC6_CI_FAILURE_PATH": str(test_failure_file)}
+                   "RC6_CI_FAILURE_PATH": str(test_failure_file),
+                   "RC6_CI_FAILURES_DIR": str(test_failures_dir)}
             scope_receipt = runner_dir / "sdk-scope.json"
             if scope is not None:
                 try:
@@ -685,12 +756,15 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                     test_failure_file, repo) if result.returncode > 0 else None)
                 failure_bases, failure_bases_truncated = _failed_test_bases_from_junit(
                     xml_path, repo, selected_nodeids=ids)
+                failure_details = (_verified_test_failure_details(
+                    test_failures_dir, repo, failure_bases)
+                    if result.returncode > 0 else [])
                 _red(reason, failure_module=failure_module,
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode, internal_error=detail,
                      failed_test_bases=failure_bases,
                      failed_test_bases_truncated=failure_bases_truncated,
-                     test_failure=test_failure)
+                     test_failure=test_failure, test_failure_details=failure_details)
             if not executed.is_file() or executed.is_symlink():
                 _red("SHARD_REPORT_INVALID",
                      last_active_module=_last_active_module_from_output(result, repo),
