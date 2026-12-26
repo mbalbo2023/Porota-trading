@@ -24,7 +24,10 @@ jobs:
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = 'a914729e7b011cca67a4e339901d60266189b13f'
           test "$(git rev-parse 'HEAD^{tree}')" = '46bec8a6f53f9deff6215146d42ff0b98c9e8f71'
-          python3 -m pip install --disable-pip-version-check -r requirements.lock.txt
+          echo '=== retired distribution import paths (source and tests) ==='
+          git grep -n -E '^[[:space:]]*(from|import)[[:space:]]+(ppi_client|ppi\.|ppi[[:space:]]|signalrcoreppi|signalrcore\.)' -- '*.py' || true
+          python3 -m venv "$RUNNER_TEMP/porota-native-fixture-venv"
+          "$RUNNER_TEMP/porota-native-fixture-venv/bin/python" -m pip install --disable-pip-version-check -r requirements.lock.txt
       - name: All named migrated fixture modules, no fail-fast, isolated network
         run: |
           set -Eeuo pipefail
@@ -32,7 +35,7 @@ jobs:
           sudo ip netns add "$ns"
           trap 'sudo ip netns del "$ns"' EXIT
           sudo ip netns exec "$ns" ip link set lo up
-          python="$(command -v python3)"
+          python="$RUNNER_TEMP/porota-native-fixture-venv/bin/python"
           sudo ip netns exec "$ns" sudo -u "$(id -un)" env -i \
             HOME="$HOME" PATH="$PATH" CI=true PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD" \
             "$python" -m pytest -q --tb=short --maxfail=0 \
