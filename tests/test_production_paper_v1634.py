@@ -587,6 +587,8 @@ def test_migracion_moneda_preserva_fills_anteriores_sin_reinterpretar_dolares(tm
         c.execute('DROP TRIGGER paper_events_notify_v17')  # Tampoco existía en 16.3.5.
         c.execute("DROP INDEX idx_snapshot_identity")
         c.execute("DROP INDEX idx_snapshot_trade_window")
+        # The old ledger never had a covering index for currency chronology.
+        c.execute("DROP INDEX idx_paper_position_risk_currency_clock")
         for table, columns in {"paper_positions": ("currency", "market", "currency_source"),
                                "market_snapshots": ("currency", "market")}.items():
             for column in columns:
@@ -598,6 +600,11 @@ def test_migracion_moneda_preserva_fills_anteriores_sin_reinterpretar_dolares(tm
     assert (p["quantity"], p["entry_cost"], p["entry_price"]) == (original["quantity"], original["entry_cost"], original["entry_price"])
     assert not PaperBroker(migrated)._close(p, replace(q, currency="USD_CCL"), "TEST")
     with migrated.connect() as c:
+        # Parent migration restores the index only after adding the currency
+        # column. Validate its complete definition after two initializations.
+        assert [row[2] for row in c.execute(
+            "PRAGMA index_info(idx_paper_position_risk_currency_clock)")] == [
+                "currency", "opened_at", "closed_at"]
         assert c.execute("SELECT currency FROM market_snapshots").fetchone()[0] == "UNKNOWN"
         assert c.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 1
 

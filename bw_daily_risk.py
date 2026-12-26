@@ -79,6 +79,11 @@ def init_schema(store):
           daily_pnl TEXT, state TEXT NOT NULL, latched_at TEXT,
           evaluated_at TEXT NOT NULL, detail TEXT NOT NULL,
           PRIMARY KEY(day,currency));
+        -- Controller clock checks the chronology of every position once per
+        -- currency. A covering index avoids walking the wide features_json
+        -- ledger pages four times. This is a parent-owned schema operation.
+        CREATE INDEX IF NOT EXISTS idx_paper_position_risk_currency_clock
+          ON paper_positions(currency,opened_at,closed_at);
         """)
 
 
@@ -106,6 +111,11 @@ def caucion_pnl(p, at, *, exclusive=False):
 class DailyRisk:
     def __init__(self, broker, limit_pct, *, soft_limit_pct=None):
         self.broker, self.store = broker, broker.store
+        # Scheduling hint only: never cache a risk result across transactions.
+        # On a WAL upgrade conflict the full projection must be recomputed
+        # under the write lock. Avoid trying that known-contended route on
+        # the very next periodic call; probe optimistically again thereafter.
+        self._periodic_locked_next = False
         self.limit_pct = decimal_value(limit_pct,'pérdida diaria %',positive=True)
         self.soft_limit_explicit = soft_limit_pct is not None
         self.soft_limit_pct = (self.limit_pct if soft_limit_pct is None else
@@ -213,13 +223,18 @@ class DailyRisk:
         at = aware_datetime(at)
         if connection is None:
             if periodic and quotes is None:
-                try:
-                    return self._evaluate_periodic_snapshot(at)
-                except SnapshotUnavailable:
-                    # First day/capital, actual new loss, custom triggers or
-                    # concurrent commits: re-evaluate from the original locked
-                    # cut once, never publish a stale plan or skip a latch.
-                    pass
+                if self._periodic_locked_next:
+                    self._periodic_locked_next = False
+                else:
+                    try:
+                        return self._evaluate_periodic_snapshot(at)
+                    except SnapshotUnavailable as exc:
+                        # First day/capital, actual new loss, custom triggers
+                        # or concurrent commits: recompute once under lock.
+                        # Only actual SQLITE_BUSY snapshot contention predicts
+                        # another redundant read; other fallbacks don't.
+                        self._periodic_locked_next = (
+                            str(exc) == "PAPER_PROJECTION_SNAPSHOT_BUSY")
             with WriterTiming("DAILY_RISK") as timing, closing(self.store.connect()) as c, c:
                 timing.before_begin()
                 c.execute('BEGIN IMMEDIATE')

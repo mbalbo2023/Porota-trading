@@ -486,6 +486,8 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
             'isolated_replay': (_matches_installed(replay, receipt) and replay.get('status') == 'PASS'
                 and _evidence_row(replay.get('multi_instrument_replay')).get('status') == 'PASS'
                 and replay.get('network') == 'NONE'
+                and replay.get('execution_location') == 'GITHUB_ACTIONS_RUNNER'
+                and _evidence_row(replay.get('fixture_storage')) == {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}
                 and type(replay.get('operational_mounts')) is int and replay['operational_mounts'] == 0
                 and type(replay.get('real_orders_sent')) is int and replay['real_orders_sent'] == 0),
             'dashboard_playwright': (dashboard_succeeded and _matches_installed(dashboard, receipt)
@@ -731,6 +733,99 @@ def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout
     return failure
 
 
+def runner_isolated_replay(release_dir, release, physical):
+    """Replay the exact physically installed image on the Actions runner.
+
+    The live Droplet supplies the independently verified installed image ID;
+    only the already verified immutable archive is loaded here. No rebuild,
+    network, operational volume or provider access is introduced. This
+    preserves the native fixture gate without competing with the 2-vCPU host.
+    """
+    from scripts.rc6_iol_installed_replay import workspace_volume
+    from scripts.porota_rootless_host import Hold
+    from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES, fixture_execution_valid
+
+    cid = None
+    volume = None
+    image = release['image_id']
+    label = 'rc6-iol-offhost-postflight-' + str(physical.get('attempt', ''))
+    base = {'source_sha': release['source_sha'], 'source_tree': release['source_tree'],
+            'image_id': image, 'attempt': physical.get('attempt'),
+            'execution_location': 'GITHUB_ACTIONS_RUNNER', 'dataset': 'SYNTHETIC_ISOLATED'}
+
+    def docker(*args, timeout=30):
+        proc = subprocess.run(['docker', *args], capture_output=True, timeout=timeout)
+        require(proc.returncode == 0, 'RUNNER_REPLAY_DOCKER_FAILED')
+        return proc.stdout
+
+    def owned():
+        row, = json.loads(docker('container', 'inspect', cid))
+        require(row.get('Id') == cid and row.get('Image') == image
+                and (row.get('Config', {}).get('Labels') or {}).get('io.porota.scope') == label,
+                'RUNNER_REPLAY_CONTAINER_IDENTITY_UNVERIFIED')
+        return row
+
+    failure = None
+    try:
+        require(physical.get('state') == 'VALIDADO_RUNTIME'
+                and physical.get('real_orders_sent') == 0
+                and _matches_installed(base, physical),
+                'RUNNER_REPLAY_INSTALLED_RELEASE_MISMATCH')
+        # execute verified the archive before transfer; check immutable
+        # archive and configuration again immediately before loading on runner.
+        from scripts.porota_release import verify_release
+        verify_release(release_dir, expected_sha=release['source_sha'],
+                       expected_tree=release['source_tree'], expected_image_id=image)
+        docker('image', 'load', '--input', str(release_dir/'porota-predeploy-image.tar.gz'), timeout=180)
+        loaded = docker('image', 'inspect', '-f', '{{.Id}}', image).decode().strip()
+        require(loaded == image, 'RUNNER_REPLAY_IMAGE_ID_UNVERIFIED')
+        cid = docker('container', 'create', '--pull', 'never', '--label', 'io.porota.scope='+label,
+                     '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                     '--user', '0:0', '--cpus', '0.75', '--memory', '512m', '--pids-limit', '96',
+                     '--mount', 'type=volume,dst=/tmp', '--env', 'TMPDIR=/tmp',
+                     '--env', 'POROTA_IOL_OFFHOST_IPC=1', '--no-healthcheck', '--entrypoint', 'python',
+                     image, '-B', '-m', 'scripts.rc6_iol_installed_replay').decode().strip()
+        require(bool(re.fullmatch(r'[a-f0-9]{64}', cid)), 'RUNNER_REPLAY_CONTAINER_ID_INVALID')
+        volume = workspace_volume(owned())
+        output = docker('container', 'start', '--attach', cid, timeout=385)
+        state = owned()['State']
+        require(state.get('OOMKilled') is False and state.get('ExitCode') == 0,
+                'RUNNER_REPLAY_FIXTURE_PROCESS_UNVERIFIED')
+        result = decode_receipt(output)
+        require(result.get('schema') == 'porota.iol.focus.v1' and
+                fixture_execution_valid(result.get('fixture_execution'), result),
+                'RUNNER_REPLAY_FIXTURE_RECEIPT_UNVERIFIED')
+        native = result.get('native_fund_paper', {})
+        if result.get('status') == 'PASS':
+            require(isinstance(native, dict) and
+                    all(type(native.get(k)) is int for k in ('collected','executed','skipped','failed'))
+                    and native['collected'] >= FCI_NATIVE_MIN_CASES
+                    and native['executed'] == native['collected'] and native['skipped'] == native['failed'] == 0
+                    and native.get('status') == 'PASS', 'RUNNER_REPLAY_NATIVE_FUND_NOT_EXERCISED')
+        result.update(base, network='NONE', operational_mounts=0, real_orders_sent=0,
+                      workspace='DISPOSABLE_CONTAINER', observed_at=datetime.now(timezone.utc).isoformat())
+    except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        failure = str(exc) if isinstance(exc, (ValueError, Hold)) and re.fullmatch(r'[A-Z_0-9]{1,96}', str(exc)) else type(exc).__name__
+        result = {**base, 'status': 'NO_VERIFICADO', 'reason': failure}
+    finally:
+        if cid and re.fullmatch(r'[a-f0-9]{64}', cid):
+            try:
+                row = owned()
+                if row['State'].get('Running') is True:
+                    docker('container', 'stop', '--time', '5', cid)
+                if volume is not None:
+                    require(workspace_volume(owned()) == volume, 'RUNNER_REPLAY_WORKSPACE_CHANGED')
+                    docker('container', 'rm', '--volumes', cid)
+                    require(volume not in docker('volume','ls','--quiet','--filter','name='+volume).decode().splitlines(),
+                            'RUNNER_REPLAY_WORKSPACE_NOT_REMOVED')
+                    result['fixture_storage'] = {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}
+                else:
+                    docker('container', 'rm', cid)
+            except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError):
+                result = {**base, 'status': 'NO_VERIFICADO', 'reason': 'RUNNER_REPLAY_CLEANUP_UNVERIFIED'}
+    return result
+
+
 def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
             shadow_maintenance_pause_sha256=None):
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
@@ -891,8 +986,7 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
                     if operation == 'deploy' and result.get('market_provider') == 'IOL_REST':
                         result['installed_inventory'] = installed_iol_postflight(ssh, stage, release, attempt,
                                                                                 'inventory', timeout=115)
-                        result['synthetic_replay'] = installed_iol_postflight(ssh, stage, release, attempt,
-                                                                              'replay', timeout=420)
+                        result['synthetic_replay'] = runner_isolated_replay(release_dir, release, result)
                     try:
                         if operation == 'deploy':
                             result['paper_opening'] = scheduler_postflight(

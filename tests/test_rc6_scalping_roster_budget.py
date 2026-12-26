@@ -18,6 +18,45 @@ from scripts import porota_rootless_jobs as host
 
 AT = datetime(2026, 12, 21, 17, tzinfo=timezone.utc)
 
+# Frozen exact _records from #319 (same projection bytes as #310). A test
+# oracle, never used by runtime. Its SHA is checked independently below.
+LEGACY_RECORDS_SOURCE = r'''def _records(out, run, table, order, *, history=None):
+    records, consumed = [], 0
+    for row in out.execute(f"SELECT * FROM {table} WHERE run_id=? ORDER BY {order} LIMIT ?", (run["id"], MAX_DETAIL)):
+        encoded = row["record"]
+        size = len(encoded.encode())
+        if consumed + size > DETAIL_BYTES:
+            break
+        value = json.loads(encoded)
+        if table == "scalping_audit_details":
+            linked = out.execute("SELECT claim_count,candidate_count,invalid_claim_count FROM scalping_audit_evaluations WHERE run_id=? AND k=?",
+                                 (run["id"], row["k"])).fetchone()
+            value["linkage_state"] = ("NOT_ASSESSED" if run["stage"] != "DONE" else
+                "UNLINKED_RETAINED_EVIDENCE" if linked is None or linked[0] == 0 and linked[1] == 1 else
+                "EXACT" if linked[0] == linked[1] == 1 and not linked[2] else "AMBIGUOUS")
+            if linked is not None:
+                # The receipt list remains bounded; the authoritative count is
+                # in the evaluation registry, not a dict that can overwrite rows.
+                value["cycle_attempt_count"] = linked[0]
+                for cycle in out.execute("""SELECT c.record FROM scalping_audit_claims j
+                    JOIN scalping_audit_cycles c ON c.run_id=j.run_id AND c.source_id=j.cycle_id
+                    WHERE j.run_id=? AND j.k=? ORDER BY c.source_id LIMIT ?""", (run["id"], row["k"], MAX_CYCLE_LINK_DETAIL)):
+                    record = json.loads(cycle[0])
+                    if record.get("evaluated_at") == value["evaluated_at"] and tuple(value["identity"]) in {tuple(k) for k in record.get("evaluated", [])}:
+                        value["cycle_attempts"].append(record["attempted_at"])
+                value["cycle_attempts_truncated"] = len(value["cycle_attempts"]) < linked[0]
+            if history and row["k"] in history:
+                value["historical_cycle_link"] = history[row["k"]]
+        else:
+            value.update(source_rowid=row["source_id"], source_sha256=row["source_sha256"])
+        size = len(_encode(value).encode())
+        if consumed + size > DETAIL_BYTES:
+            break
+        records.append(value)
+        consumed += size
+    return records, consumed
+'''
+
 
 class RosterBudgetTests(unittest.TestCase):
     def setUp(self):
@@ -216,12 +255,12 @@ class RosterBudgetTests(unittest.TestCase):
                               (frozen["run_id"],)).fetchone()
             self.assertEqual(row, (old_hash, frozen["stage"], frozen["candidate_cursor"]))
 
-    def test_exact_310_projection_source_is_unchanged_for_compatibility(self):
-        # Source projection fingerprint computed from the exact #310 blob
-        # 596615e11872d83fb381e85ba8d17cb3ea552683. AST locates all 30
-        # unchanged functions (including decorators); source bytes avoid
-        # Python-version-dependent AST serialization. A future semantic edit
-        # must reconsider/remove the one-hash compatibility allowance.
+    def test_exact_310_projection_source_preserved_except_reviewed_publication_read_plan(self):
+        # Original #310 projection fingerprint remains independently checked:
+        # only _records has an explicitly reviewed publication optimization.
+        # Pin its old and new source bytes separately and the other 29
+        # functions together. A future semantic edit still requires review of
+        # the exact compatibility allowances, not a blind fingerprint update.
         source = Path(retro.__file__).read_text()
         lines = source.splitlines(keepends=True)
         names = ('_clock', '_identity', '_number', '_comparison', '_key', '_aggregate', '_encode',
@@ -230,14 +269,86 @@ class RosterBudgetTests(unittest.TestCase):
                  '_archive_cycle_links', '_historical_links', '_records', '_census_scope', '_census_report',
                  '_report', '_prepare_publication', '_publish_report', '_compact_working', '_confirm_publication',
                  'materialize', 'materialize_until_complete')
-        parts = []
+        parts = {}
         for node in ast.parse(source).body:
             if isinstance(node, ast.FunctionDef) and node.name in names:
                 start = min([node.lineno, *[d.lineno for d in node.decorator_list]]) - 1
-                parts.append(''.join(lines[start:node.end_lineno]))
-        self.assertEqual(len(parts), len(names))
-        self.assertEqual(sha256(''.join(parts).encode()).hexdigest(),
+                parts[node.name] = ''.join(lines[start:node.end_lineno])
+        self.assertEqual(set(parts), set(names))
+        self.assertEqual(len(parts), 30)
+        self.assertEqual(sha256(LEGACY_RECORDS_SOURCE.encode()).hexdigest(),
+                         "2d4d7f5a44f2ccdcae08faf12b3a226f3f1646e2e53acb15be50e81cc0b88ee0")
+        self.assertEqual(sha256(parts["_records"].encode()).hexdigest(),
+                         "e0a8e4a96e20593495d08f72de58cf5febb3ab792e9284cc5a4db2aced2b892d")
+        self.assertEqual(sha256(''.join(v for k, v in parts.items() if k != "_records").encode()).hexdigest(),
+                         "65017dd378f88d62ed88fdbf27381a4ba9ff9d5554d317365a8f42a9b42a7c5f")
+        self.assertEqual(sha256(''.join(LEGACY_RECORDS_SOURCE if k == "_records" else v
+                                        for k, v in parts.items()).encode()).hexdigest(),
                          "7e29726a51b6c36e9dc151e4bb702f066c6a49aeef9d5bba8e7adc5cce3718a1")
+
+    def test_publication_read_plan_matches_exact_legacy_projection(self):
+        # Byte-identical successful output and exact exception class/arguments
+        # for malformed data, including fields that must NOT be checked when
+        # their clock or identity doesn't match the candidate.
+        namespace = dict(vars(retro))
+        exec(compile(LEGACY_RECORDS_SOURCE, "<exact-310-publication-oracle>", "exec"), namespace)
+        legacy = namespace["_records"]
+        at = AT.isoformat()
+        identity = ["SYNTH", "BONOS", "BYMA", "ARS", "A-24HS"]
+        good = {"evaluated_at": at, "evaluated": [identity], "attempted_at": at}
+        cases = [
+            ("valid shared witness", [good, good]),
+            ("mismatched clock skips malformed members and missing attempt",
+             [{"evaluated_at": "other", "evaluated": None}, good]),
+            ("unmatched identity skips missing attempt",
+             [{"evaluated_at": at, "evaluated": [["OTHER"]]}, good]),
+            ("matched clock malformed members", [{"evaluated_at": at, "evaluated": None}]),
+            ("matched identity missing attempt", [{"evaluated_at": at, "evaluated": [identity]}]),
+            ("malformed JSON object", ["{"]),
+            ("malformed non-object", [None]),
+            ("duplicate member", [{"evaluated_at": at, "evaluated": [identity, identity], "attempted_at": at}]),
+        ]
+
+        def outcome(fn, db, run, table="scalping_audit_details"):
+            try:
+                rows, consumed = fn(db, run, table, "source_id DESC",
+                                    history={"1": {"run_id": 7, "source_rowid": 8}})
+                return "RETURNED", retro._encode(rows), consumed
+            except (TypeError, ValueError, KeyError, AttributeError) as exc:
+                return "RAISED", type(exc), exc.args
+
+        for name, cycles in cases:
+            with self.subTest(case=name), closing(sqlite3.connect(":memory:")) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript(retro._SCHEMA)
+                for j, cycle in enumerate(cycles, 10):
+                    encoded = cycle if isinstance(cycle, str) else json.dumps(cycle)
+                    db.execute("INSERT INTO scalping_audit_cycles VALUES(?,?,?,?,?)",
+                               (1, j, at, encoded, "a"*64))
+                for i in (1, 2):
+                    key = str(i)
+                    row = {"identity": identity, "evaluated_at": at, "cycle_attempts": []}
+                    db.execute("INSERT INTO scalping_audit_details VALUES(?,?,?,?,?)",
+                               (1, i, at, key, json.dumps(row)))
+                    db.execute("INSERT INTO scalping_audit_evaluations VALUES(?,?,?,?,?,?)",
+                               (1, key, "2026-12-21", 1, len(cycles), 0))
+                    for j in range(10, 10+len(cycles)):
+                        db.execute("INSERT INTO scalping_audit_claims VALUES(?,?,?)", (1, key, j))
+                for stage in ("CYCLES", "CANDIDATES", "DONE"):
+                    run = {"id": 1, "stage": stage}
+                    self.assertEqual(outcome(retro._records, db, run), outcome(legacy, db, run))
+                # The bounded export decisions must also remain byte exact.
+                for limit, budget in ((1, 4096), (50, 100), (50, 400)):
+                    namespace["MAX_DETAIL"] = limit
+                    namespace["DETAIL_BYTES"] = budget
+                    try:
+                        with patch.object(retro, "MAX_DETAIL", limit), patch.object(retro, "DETAIL_BYTES", budget):
+                            self.assertEqual(outcome(retro._records, db, run), outcome(legacy, db, run))
+                            self.assertEqual(outcome(retro._records, db, run, "scalping_audit_cycles"),
+                                             outcome(legacy, db, run, "scalping_audit_cycles"))
+                    finally:
+                        namespace["MAX_DETAIL"] = retro.MAX_DETAIL
+                        namespace["DETAIL_BYTES"] = retro.DETAIL_BYTES
 
     def test_roster_expiration_and_diagnostic_relay_fail_closed(self):
         self.populate(4)

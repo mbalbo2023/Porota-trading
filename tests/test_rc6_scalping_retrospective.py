@@ -1048,3 +1048,45 @@ def test_unfinished_scan_never_spends_release_publication_reserve(tmp_path, monk
         assert journal.execute("SELECT stage,cycle_scanned FROM scalping_audit_runs").fetchall() == [("CYCLES", 1)]
         assert not journal.execute("SELECT 1 FROM scalping_audit_publications").fetchall()
     assert not (root / retrospective.FILENAME).exists()
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_exact_319_report_only_successor_preserves_incomplete_capture(tmp_path, monkeypatch, rows):
+    store = setup(tmp_path, monkeypatch)
+    root = tmp_path / "reports"
+    current = retrospective.PROCESSING_SHA256
+    monkeypatch.setattr(retrospective, "MAX_ROWS", rows)
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", retrospective._COMPATIBLE_REPORT_319)
+    first = body(materialize(store, root))
+    assert first["coverage"]["continuation"]["stage"] in ("CYCLES", "CANDIDATES")
+    monkeypatch.setattr(retrospective, "PROCESSING_SHA256", current)
+    final = body(retrospective.materialize_until_complete(db_path=store.path, at=AT + timedelta(minutes=2), root=root))
+    assert final["state"] == "OBSERVED"
+    assert final["coverage"]["continuation"]["run_id"] == first["coverage"]["continuation"]["run_id"]
+    assert final["processing_compatibility"]["scope"] == "PUBLICATION_READ_PLAN_ONLY"
+    assert final["processing_module_sha256"] == retrospective._COMPATIBLE_REPORT_319
+    assert final["publication_module_sha256"] == current
+    assert_accounted(final)
+
+
+def test_records_reads_shared_immutable_cycle_once(tmp_path):
+    import json
+    import sqlite3
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(retrospective._SCHEMA)
+        t = "2026-12-23T12:01:02+00:00"
+        identities = [list(KEYS[0]), list(KEYS[1])]
+        cycle = {"evaluated_at": t, "attempted_at": t, "evaluated": identities}
+        db.execute("INSERT INTO scalping_audit_cycles VALUES(?,?,?,?,?)", (1, 10, t, json.dumps(cycle), "a"*64))
+        for i, identity in enumerate(identities, 1):
+            key = str(i)
+            row = {"identity": identity, "evaluated_at": t, "cycle_attempts": []}
+            db.execute("INSERT INTO scalping_audit_details VALUES(?,?,?,?,?)", (1, i, t, key, json.dumps(row)))
+            db.execute("INSERT INTO scalping_audit_claims VALUES(?,?,?)", (1, key, 10))
+            db.execute("INSERT INTO scalping_audit_evaluations VALUES(?,?,?,?,?,?)", (1, key, "2026-12-23", 1, 1, 0))
+        seen = []
+        db.set_trace_callback(seen.append)
+        result, _ = retrospective._records(db, {"id": 1, "stage": "DONE"}, "scalping_audit_details", "source_id DESC")
+        assert len(result) == 2 and all(r["linkage_state"] == "EXACT" and r["cycle_attempts"] == [t] for r in result)
+        assert sum(q.startswith("SELECT record FROM scalping_audit_cycles") for q in seen) == 1

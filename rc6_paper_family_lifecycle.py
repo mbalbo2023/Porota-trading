@@ -1242,6 +1242,14 @@ def init_schema(store):
           ON paper_family_lifecycle(family,state,updated_at);
         CREATE INDEX IF NOT EXISTS idx_paper_family_events_family_lifecycle
           ON paper_family_lifecycle_events(family,lifecycle_id);
+        -- Risk validates each native FCI history by lifecycle_id alone (also
+        -- checking inconsistent family fields rather than hiding them). The
+        -- family-leading index cannot efficiently serve that exact lookup.
+        -- Keep all durable events and the original rowid ordering.
+        CREATE INDEX IF NOT EXISTS idx_paper_family_events_lifecycle
+          ON paper_family_lifecycle_events(lifecycle_id);
+        CREATE INDEX IF NOT EXISTS idx_paper_family_lifecycle_currency
+          ON paper_family_lifecycle(family,currency,lifecycle_id);
         CREATE TABLE IF NOT EXISTS paper_family_schema(
           schema_key TEXT PRIMARY KEY, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS paper_future_positions(
@@ -1258,6 +1266,8 @@ def init_schema(store):
           closed_at TEXT, close_reason TEXT, metadata_json TEXT NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_future_active_identity
           ON paper_future_positions(symbol,currency,market,settlement) WHERE status='ACTIVE';
+        CREATE INDEX IF NOT EXISTS idx_future_positions_currency_clock
+          ON paper_future_positions(currency,opened_at,lifecycle_id);
         CREATE TABLE IF NOT EXISTS paper_future_marks(
           event_id TEXT PRIMARY KEY,
           lifecycle_id TEXT NOT NULL REFERENCES paper_future_positions(lifecycle_id),
