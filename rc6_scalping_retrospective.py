@@ -93,7 +93,7 @@ _COMPATIBLE_COMPLETED_PROJECTION = "707b023f865c62b53d9b630a78f5beefe381000ad3aa
 _COMPLETED_PROJECTION_289 = "5faa1d113350329400431b9e5be6e75a0f9e2ec48da21103a9c54f128978d9c6"
 _COMPLETED_PROJECTION_299 = "621a62c3a41302537d1a1937ace9a5d60c008b44d36c5cfe6db324a60adcf6af"
 _COMPLETED_PROJECTION_302 = "722c9ea6655d495326e71590247a2e964b79a913b3e39cefacb926533a10baac"
-# This exact source hash is the sole partial compatibility exception. Keep
+# This exact #310 source hash permits only its CANDIDATES checkpoint. Keep
 # captured cycle claims, source coordinates, cutoff, cursor and processing hash.
 _COMPATIBLE_PROJECTION_310 = "91476b06ba06f0a144754bfa3886fc63702f8fd76b88b852a3d6f17892c615b9"
 # #319 exact predecessor: capture, accounting and checkpoint code unchanged.
@@ -704,12 +704,16 @@ def _records(out, run, table, order, *, history=None):
     @lru_cache(maxsize=32)
     def cycle_witness(source_id):
         # A single immutable frozen cycle can support many displayed rows.
-        # Retrieve and decode it once per bounded publication window, retaining
-        # only its membership and two clocks, never its full raw payload.
+        # Decode once per bounded publication window, without eagerly
+        # validating unmatched clocks or requiring a nonmatching attempt.
+        # Keep only the fields used by the unchanged projection; build the
+        # membership lazily and release its input when first needed.
         row = out.execute("SELECT record FROM scalping_audit_cycles WHERE run_id=? AND source_id=?",
                           (run["id"], source_id)).fetchone()
         record = json.loads(row[0])
-        return record.get("evaluated_at"), frozenset(tuple(k) for k in record.get("evaluated", [])), record["attempted_at"]
+        return {"evaluated_at": record.get("evaluated_at"),
+                "evaluated": record.get("evaluated", []), "members": None,
+                "attempt": {k: record[k] for k in ("attempted_at",) if k in record}}
 
     for row in out.execute(f"SELECT * FROM {table} WHERE run_id=? ORDER BY {order} LIMIT ?", (run["id"], MAX_DETAIL)):
         encoded = row["record"]
@@ -730,9 +734,13 @@ def _records(out, run, table, order, *, history=None):
                 for cycle in out.execute("""SELECT c.source_id FROM scalping_audit_claims j
                     JOIN scalping_audit_cycles c ON c.run_id=j.run_id AND c.source_id=j.cycle_id
                     WHERE j.run_id=? AND j.k=? ORDER BY c.source_id LIMIT ?""", (run["id"], row["k"], MAX_CYCLE_LINK_DETAIL)):
-                    evaluated, members, attempted = cycle_witness(cycle[0])
-                    if evaluated == value["evaluated_at"] and tuple(value["identity"]) in members:
-                        value["cycle_attempts"].append(attempted)
+                    witness = cycle_witness(cycle[0])
+                    if witness["evaluated_at"] == value["evaluated_at"]:
+                        identity = tuple(value["identity"])
+                        if witness["members"] is None:
+                            witness["members"] = frozenset(tuple(k) for k in witness.pop("evaluated"))
+                        if identity in witness["members"]:
+                            value["cycle_attempts"].append(witness["attempt"]["attempted_at"])
                 value["cycle_attempts_truncated"] = len(value["cycle_attempts"]) < linked[0]
             if history and row["k"] in history:
                 value["historical_cycle_link"] = history[row["k"]]
@@ -1030,7 +1038,7 @@ def _materialize(*, at, db_path, root, completion_deadline, publication_reserve_
                     report["processing_compatibility"] = {
                         "state": "EXACT_PROJECTION_COMPATIBLE",
                         "scope": ("PUBLICATION_READ_PLAN_ONLY" if run["processing_sha256"] == _COMPATIBLE_REPORT_319
-                                  else "ROSTER_READ_PLAN_AND_FAILURE_DIAGNOSTICS_ONLY"),
+                                  else "ROSTER_READ_PLAN_FAILURE_DIAGNOSTICS_AND_PUBLICATION_READ_PLAN"),
                         "capture_processing_module_sha256": run["processing_sha256"],
                         "publication_module_sha256": PROCESSING_SHA256,
                     }
