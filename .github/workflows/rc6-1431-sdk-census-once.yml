@@ -111,6 +111,6 @@ jobs:
                   if report.failed: print('COLLECT_RED',report.nodeid)
               def pytest_collection_finish(self,session):
                   print('COLLECT_COUNT',len(session.items))
-          rc=pytest.main(['--collect-only','-p','no:terminal','--continue-on-collection-errors',*_policy(Path.cwd())[0],'.'],plugins=[Census()])
+          rc=pytest.main(['--collect-only','-p','no:terminal','-o','addopts=','--continue-on-collection-errors',*_policy(Path.cwd())[0],'.'],plugins=[Census()])
           print('COLLECTION_ONLY_RC',rc)
           PY
