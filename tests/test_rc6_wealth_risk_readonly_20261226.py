@@ -179,3 +179,33 @@ def test_existing_portfolio_bridge_displays_nav_and_scenario_scope():
         html = views_risk.portfolio_bridge(projection)
     assert "no acredita la composición" in html
     assert "Patrimonio tras sensibilidad" in html and "evidencia incompleta" in html
+    assert "escenarios correlacionados no acreditados: faltan recibos homogéneos" in html
+    assert "escenarios correlacionados: NO_VERIFICADO" not in html
+
+
+def test_partial_future_schema_fails_closed_in_existing_portfolio_bridge():
+    import sqlite3
+    from rc6_trader_dashboard import views_risk
+    from rc6_paper_family_lifecycle import future_risk_snapshot
+    import rc6_paper_family_lifecycle as lifecycle
+
+    # Legacy/migrating storage may expose lifecycle events but not the native
+    # futures parent schema. Its native reader raises RuntimeError. Do not
+    # serve a 500, claim no futures, or offer a sensitivity using guessed zero.
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE paper_family_lifecycle_events(event_id TEXT)")
+        store = SimpleNamespace(connection=db,
+                                columns=lambda table: {"event_id"} if table=="paper_family_lifecycle_events" else set())
+        p = SimpleNamespace(store=store, now=NOW, filters={}, balances=lambda: SimpleNamespace(rows=[balance()]))
+        try:
+            future_risk_snapshot(store, "ARS", STAMP, connection=db)
+        except RuntimeError as error:
+            assert str(error) == "FUTURES_PARENT_SCHEMA_REQUIRED"
+        else:
+            raise AssertionError("missing futures table did not exercise native guard")
+        funds = {k: Decimal(0) for k in ("committed","exposure","redeeming")}
+        funds.update(stale=False, unpriced=False)
+        with patch.object(lifecycle, "fund_risk_snapshot", return_value=funds):
+            assert views_risk.exposure_breakdown(p, balance()) == {}
+            html = views_risk.portfolio_bridge(p)
+        assert "no acredita la composición" in html and "evidencia incompleta" in html
