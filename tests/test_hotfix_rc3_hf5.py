@@ -37,7 +37,7 @@ def test_configuracion_rc6_bloquea_real_y_activa_scalping_solo_paper():
     assert settings["PAPER_CAUCION_SWEEP_MODE"]=="ACTIVE_PAPER"
     assert settings["PAPER_SCALPING_RISK_PER_TRADE"]=="0.001"
     assert settings["PAPER_SCALPING_MAX_OPEN_POSITIONS"]=="1"
-    assert settings["PPI_BACKGROUND_INGEST_SECONDS"]=="7200"
+    assert not any(key.startswith(("PPI_", "POROTA_PPI_", "PAPER_PPI_")) for key in settings)
     assert settings["PAPER_NEWS_INGEST_ENABLED"]=="false"
     for currency in ("USD","USD_MEP","USD_CCL"):
         assert settings[f"PAPER_INITIAL_CAPITAL_{currency}"]=="1000"
@@ -58,3 +58,4 @@ def test_release_identity_and_safety_invariants():
     assert version.MODE == "PRODUCTION_PAPER"
     assert version.EXECUTION == "SIMULATED"
     assert version.REAL_ORDER_CAPABILITY == "BLOCKED"
+
