@@ -418,6 +418,310 @@ jobs:
                   return unknown|{'reason':'RISK_CARDINALITY_CLOCK_OR_SCHEMA_UNVERIFIED'}
               finally:
                   db.set_progress_handler(None,0)
+          def last_completed_wheel(observed, *, tz, audited_years, trading_day, current_postclose):
+              """Calendar-derived last completed real wheel; never assume a weekend is due."""
+              from datetime import timedelta
+              local=observed.astimezone(tz)
+              day=local.date()
+              for offset in range(15):
+                  candidate=day-timedelta(days=offset)
+                  if candidate.year not in audited_years:return None
+                  if trading_day(candidate) and (offset>0 or current_postclose(observed)==candidate.isoformat()):
+                      return candidate
+              return None
+
+
+          def family_audit_projection(db, *, observed, wheel, tz, expected_dataset_sha256, read_identity,
+                                      register_clock, instant_us, family_label, reason_label, clock,
+                                      seconds=2.0, vm_budget=1000000):
+              """Bounded independent inventory, historical HOLD, parent accounting and row reconciliation."""
+              import hashlib, sqlite3
+              from datetime import datetime,timedelta,timezone
+              from decimal import Decimal,InvalidOperation
+              from collections import Counter
+              base={"state":"NO_VERIFICADO","read_only":True,"provider_requests":0,"risk_replay":"NOT_RUN"}
+              families=("ACCIONES","CEDEARS","ETFS","BONOS","LETRAS","OBLIGACIONES","OPCIONES","FUTUROS","CAUCIONES","FCI")
+              exclusions=("INDICES","ACCIONES_USA","FCI_EXTERIOR","UNCLASSIFIED")
+              labels=families+exclusions
+              if wheel is None:return base|{"reason":"AUDITED_COMPLETED_SESSION_UNVERIFIED"}
+              begin=datetime.combine(wheel,datetime.min.time(),tz);end=begin+timedelta(days=1)
+              low,day_end=instant_us(begin),instant_us(end)
+              now_us=instant_us(observed)
+              high=min(day_end,now_us+1)
+              if high<=low:return base|{"reason":"COMPLETED_SESSION_DAY_BOUNDARY_UNVERIFIED"}
+              # One snapshot for all sections, separately bounded; a failed section is
+              # never zero. Short busy timeout belongs to caller's mode=ro connection.
+              real_deadline=clock()+5*seconds
+              # Split inventory physical queries without raising the original overall
+              # five-section VM or wall budget. Each query keeps its own original cap.
+              global_vm_limit=5*vm_budget
+              global_vm_steps=0
+              def safe_us(raw):
+                  try:return instant_us(raw)
+                  except (ValueError,TypeError,OverflowError):return None
+              def cutlabel(value):
+                  if value is None:return None
+                  return (datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=value)).isoformat(timespec="microseconds")
+              def family(value):
+                  label=family_label(value)
+                  return label if label in labels else "UNCLASSIFIED"
+              def key_family(key,strategy,symbol):
+                  if not all(isinstance(v,str) for v in (key,strategy,symbol)) or len(key)>1024:return "UNCLASSIFIED"
+                  parts=key.split(":",6)
+                  # Standard PAPER strategy:symbol:family:settlement:currency:market:...
+                  # Special/legacy keys are NOT assigned a guessed family.
+                  return family(parts[2]) if len(parts)==7 and parts[0]==strategy and parts[1]==symbol and all(parts[:6]) else "UNCLASSIFIED"
+              def reason(raw):
+                  value=reason_label(raw)
+                  return value if isinstance(value,str) and len(value)<=96 else "NON_PUBLIC_OR_UNCLASSIFIED_REASON"
+              def section(name,fn):
+                  nonlocal global_vm_steps
+                  deadline=min(real_deadline,clock()+seconds)
+                  steps=0
+                  def progress():
+                      nonlocal steps,global_vm_steps
+                      steps+=1000
+                      global_vm_steps+=1000
+                      return int(steps>=vm_budget or global_vm_steps>=global_vm_limit or clock()>=deadline)
+                  def checkpoint():
+                      if steps>=vm_budget or global_vm_steps>=global_vm_limit or clock()>=deadline:raise TimeoutError
+                  try:
+                      db.set_progress_handler(progress,1000);checkpoint()
+                      result=fn(checkpoint)
+                      checkpoint()
+                      return result
+                  except TimeoutError:return {"state":"NO_VERIFICADO","reason":name+"_BUDGET"}
+                  except sqlite3.OperationalError as exc:return {"state":"NO_VERIFICADO","reason":name+("_BUDGET" if getattr(exc,"sqlite_errorcode",None)==sqlite3.SQLITE_INTERRUPT else "_SCHEMA_OR_READ")}
+                  except (ValueError,TypeError,IndexError,KeyError,OverflowError,ArithmeticError,sqlite3.Error):
+                      return {"state":"NO_VERIFICADO","reason":name+"_SCHEMA_OR_CLOCK"}
+                  finally:
+                      db.set_progress_handler(None,0)
+                      # Charge the unobserved fractional progress interval conservatively.
+                      global_vm_steps+=999
+              def bounded(sql,args,limit,check):
+                  check();rows=db.execute(sql,args).fetchmany(limit+1);check()
+                  if len(rows)>limit:raise TimeoutError
+                  return rows
+              def exact_count(value):
+                  if type(value) is not int or value<0:raise ValueError("count")
+                  return value
+              def inventory():
+                  rows={f:{"catalog_variants":0,"catalog_clocked":0,"latest_catalog_at":None,"candidate_rows":0,
+                           "catalog_eligible":0,"catalog_eligible_clocked":0,"paused_explicit":0,"other_not_eligible":0,
+                           "candidate_clocked":0,"latest_readiness_at":None} for f in labels}
+
+                  def catalog_part(check):
+                      catalog=bounded("""SELECT rc6_family_bucket(instrument_type),count(*),
+                                count(CASE WHEN rc6_safe_us(last_seen_at)<=? THEN 1 END),
+                                max(CASE WHEN rc6_safe_us(last_seen_at)<=? THEN rc6_safe_us(last_seen_at) END)
+                          FROM financial_instrument_catalog GROUP BY 1""",(now_us,now_us),len(labels),check)
+                      for f,n,clocked,at in catalog:
+                          if not 0<=exact_count(clocked)<=exact_count(n):raise ValueError("count")
+                          rows[f].update(catalog_variants=n,catalog_clocked=clocked,latest_catalog_at=cutlabel(at))
+                      return {"state":"OBSERVED"}
+
+                  def candidate_part(check):
+                      # COUNT FILTER is the exact old Boolean SUM on the NOT NULL
+                      # source domain; explicit malformed NULLs remain fail-closed.
+                      # Avoid the extra CASE/SUM VM work for every one of ~17k rows.
+                      candidates=bounded("""SELECT rc6_family_bucket(instrument_type),count(*),
+                                 count(*) FILTER(WHERE can_simulate=1 AND upper(status)='AVAILABLE'),
+                                 count(*) FILTER(WHERE can_simulate=1 AND upper(status)='AVAILABLE' AND rc6_safe_us(checked_at)<=?),
+                                 count(*) FILTER(WHERE upper(status)='PAUSED_EXPLICIT'),
+                                 count(*) FILTER(WHERE rc6_safe_us(checked_at)<=?),
+                                 max(rc6_safe_us(checked_at)) FILTER(WHERE rc6_safe_us(checked_at)<=?),
+                                 count(*) FILTER(WHERE can_simulate IS NULL OR status IS NULL)
+                          FROM candidate_identity_v2 GROUP BY 1""",(now_us,now_us,now_us),len(labels),check)
+                      for f,n,eligible,eligible_clocked,paused,clocked,at,invalid in candidates:
+                          if invalid or not 0<=eligible+paused<=n or not 0<=eligible_clocked<=eligible or not 0<=clocked<=n:
+                              raise ValueError("count")
+                          rows[f].update(candidate_rows=n,catalog_eligible=eligible,catalog_eligible_clocked=eligible_clocked,
+                                         paused_explicit=paused,other_not_eligible=n-eligible-paused,candidate_clocked=clocked,
+                                         latest_readiness_at=cutlabel(at))
+                      refresh="NO_VERIFICADO";refresh_at=None
+                      if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_refresh_state'").fetchone():
+                          record=db.execute("SELECT state,checked_at FROM candidate_refresh_state WHERE id=1").fetchone()
+                          if record and record[0] in {"COMPLETE","RUNNING"} and (value:=safe_us(record[1])) is not None and value<=now_us:
+                              refresh=record[0];refresh_at=cutlabel(value)
+                      return {"state":"OBSERVED","refresh":refresh,"refresh_at":refresh_at}
+
+                  catalog=section("INVENTORY_CATALOG",catalog_part)
+                  if catalog["state"]!="OBSERVED":return catalog
+                  candidate=section("INVENTORY_CANDIDATE",candidate_part)
+                  if candidate["state"]!="OBSERVED":return candidate
+                  refresh=candidate["refresh"]
+                  return {"state":"OBSERVED_CURRENT_ROWS" if refresh=="COMPLETE" else "OBSERVED_ROWS_GENERATION_UNVERIFIED",
+                          "scope":"CURRENT_CATALOG_VARIANTS_NOT_HISTORICAL_PIT_OR_EXECUTION_READINESS",
+                          "candidate_refresh_state":refresh,"candidate_refresh_at":candidate["refresh_at"],
+                          "families":{f:rows[f] for f in families},"excluded_from_paper_execution_family_scope":{f:rows[f] for f in exclusions},
+                          "execution_readiness":"NO_VERIFICADO"}
+              def holds(check):
+                  # Use canonical indexed day prefilter with 1ms padding, then exact
+                  # half-open UTC microsecond boundaries. Reasons are known-code buckets.
+                  bounds=((begin-timedelta(milliseconds=1)).isoformat(),(end+timedelta(milliseconds=1)).isoformat(),low,high)
+                  motor=bounded("""SELECT rc6_key_family(d.decision_key,d.strategy_version,d.symbol),rc6_reason(d.reason),count(*)
+                      FROM paper_decisions d INDEXED BY idx_decision_hold_session
+                      WHERE d.source='PRODUCTION_PAPER' AND d.action='HOLD'
+                        AND julianday(d.decided_at)>=julianday(?) AND julianday(d.decided_at)<julianday(?)
+                        AND rc6_instant_us(d.decided_at)>=? AND rc6_instant_us(d.decided_at)<?
+                      GROUP BY 1,2""",bounds,512,check)
+                  # Canonical gates include all rows. Attribute only linked PAPER keys;
+                  # remaining gates are counted but explicitly unattributed.
+                  gates=bounded("""SELECT CASE WHEN d.decision_key IS NULL THEN 'UNJOINED_GATE'
+                                    WHEN d.source<>'PRODUCTION_PAPER' THEN 'NON_PAPER_LINKED_GATE'
+                                    ELSE rc6_key_family(d.decision_key,d.strategy_version,d.symbol) END,
+                             g.final_result,rc6_reason(CASE WHEN length(CAST(g.detail_json AS BLOB))<=32768 AND json_valid(g.detail_json)
+                                         THEN json_extract(g.detail_json,'$.reason_code') END),count(*)
+                      FROM trade_gate_evaluations g INDEXED BY idx_gate_hold_session
+                      LEFT JOIN paper_decisions d ON d.decision_key=g.decision_key
+                      WHERE g.final_result IN ('HOLD','BLOCKED')
+                        AND julianday(g.evaluated_at)>=julianday(?) AND julianday(g.evaluated_at)<julianday(?)
+                        AND rc6_instant_us(g.evaluated_at)>=? AND rc6_instant_us(g.evaluated_at)<?
+                      GROUP BY 1,2,3""",bounds,768,check)
+                  counts={f:{"motor_hold":0,"gate_hold":0,"gate_blocked":0,"motor_reason_counts":{},"gate_reason_counts":{}} for f in (*labels,"UNJOINED_GATE","NON_PAPER_LINKED_GATE")}
+                  for f,r,n in motor:
+                      row=counts[f];row["motor_hold"]+=exact_count(n);row["motor_reason_counts"][r]=n
+                  for f,kind,r,n in gates:
+                      row=counts[f];row["gate_"+kind.lower()]+=exact_count(n);bucket=row["gate_reason_counts"]
+                      bucket[r]=bucket.get(r,0)+n
+                  return {"state":"OBSERVED_HISTORICAL_ROWS","scope":"PERSISTED_LAST_COMPLETED_WHEEL_NO_CURRENT_LINEAGE_INFERENCE",
+                          "motor_hold_total":sum(r["motor_hold"] for r in counts.values()),
+                          "gate_hold_total":sum(r["gate_hold"] for r in counts.values()),
+                          "gate_blocked_total":sum(r["gate_blocked"] for r in counts.values()),
+                          "families":{f:counts[f] for f in families},"unattributed_or_excluded":{f:counts[f] for f in counts if f not in families},
+                          "specialized_native_motor_note":"A_ZERO_HOLD_COUNT_IS_NOT_READINESS_OR_ABSENCE_OF_NATIVE_FCI_CAUCION_FUTURES_VETO",
+                          "reason_scope":"KNOWN_PRODUCT_CODES_ONLY_OTHER_REASONS_BUCKETED"}
+              def specialized(check):
+                  # These are persisted native source/tick/attempt receipts, not a
+                  # count of all market observations or live readiness/entry authority.
+                  bounds=((begin-timedelta(milliseconds=1)).isoformat(),(end+timedelta(milliseconds=1)).isoformat(),low,high)
+                  result={}
+                  states={"HOLD","BLOCKED","READY","OPEN","CLOSED","MARKET_CLOSED","AVAILABLE","FRESH","STALE","NAV_MARKED",
+                          "SUBSCRIBE_REQUESTED","SETTLED","REDEEM_REQUESTED","REDEEMED","NO_VERIFICADO","ERROR","PLACED","SKIPPED","WAITING"}
+                  def state(value):return value if isinstance(value,str) and value in states else "OTHER_OR_UNVERIFIED_STATE"
+                  for kind,f in (("FCI_PAPER_TICK","FCI"),("A3_FUTURES_PAPER_SOURCE","FUTUROS")):
+                      rows=bounded("""SELECT CASE WHEN length(CAST(detail AS BLOB))<=32768 AND json_valid(detail) THEN json_extract(detail,'$.state') END,
+                          CASE WHEN length(CAST(detail AS BLOB))<=32768 AND json_valid(detail) THEN json_extract(detail,'$.code') END,
+                          CASE WHEN length(CAST(detail AS BLOB))<=32768 AND json_valid(detail) THEN json_extract(detail,'$.truncated_instruments') END
+                          FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE source='PRODUCTION_PAPER' AND event_type=?
+                            AND julianday(event_at)>=julianday(?) AND julianday(event_at)<julianday(?)
+                            AND rc6_instant_us(event_at)>=? AND rc6_instant_us(event_at)<? LIMIT 513""",(kind,*bounds),512,check)
+                      codes=Counter((state(a),reason(b)) for a,b,_ in rows)
+                      result[f]={"receipt_count":len(rows),"known_state_reason_counts":[[a,b,n] for (a,b),n in sorted(codes.items())],
+                                 "receipts_with_truncated_instruments":sum(type(n) is int and n>0 for _,_,n in rows),
+                                 "scope":"PERSISTED_TICK_RECEIPTS" if f=="FCI" else "SOURCE_STATE_TRANSITIONS_NOT_CONTINUOUS_READINESS"}
+                  rows=bounded("""SELECT status,code FROM paper_caucion_cash_sweep_attempts
+                      WHERE request_id=? AND rc6_instant_us(evaluated_at)>=? AND rc6_instant_us(evaluated_at)<? LIMIT 513""",
+                      ("paper-caucion-cash-sweep:"+wheel.isoformat()+":ARS:v1",low,high),512,check)
+                  counts=Counter((state(a),reason(b)) for a,b in rows)
+                  result["CAUCIONES"]={"receipt_count":len(rows),"known_state_reason_counts":[[a,b,n] for (a,b),n in sorted(counts.items())],
+                                      "scope":"DISTINCT_PERSISTED_ARS_RESULT_DIGESTS_NOT_ALL_POLL_ATTEMPTS"}
+                  return {"state":"OBSERVED_PERSISTED_NATIVE_RECEIPTS","families":result,"current_native_readiness":"NO_VERIFICADO"}
+              def accounting(check):
+                  # Native parent inventory, not a valuation or replay. Captured clocks
+                  # at the prior ART end are separate from present status.
+                  stats={f:{"spot_parent_rows":0,"spot_open_now":0,"spot_open_at_wheel_cut_parent_clocks":0,"spot_closed_during_session_parent_clocks":0} for f in labels}
+                  spot=bounded("""SELECT rc6_family_bucket(asset_class),count(*),sum(status='OPEN'),
+                            sum(rc6_instant_us(opened_at)<? AND (closed_at IS NULL OR rc6_instant_us(closed_at)>=?)),
+                            sum(CASE WHEN closed_at IS NOT NULL AND rc6_instant_us(closed_at)>=? AND rc6_instant_us(closed_at)<? THEN 1 ELSE 0 END),
+                            sum(CASE WHEN status NOT IN ('OPEN','CLOSED') OR rc6_instant_us(opened_at)>?
+                              OR (closed_at IS NOT NULL AND (rc6_instant_us(closed_at)>? OR rc6_instant_us(closed_at)<rc6_instant_us(opened_at)))
+                              OR (status='OPEN' AND closed_at IS NOT NULL) OR (status='CLOSED' AND closed_at IS NULL) THEN 1 ELSE 0 END)
+                       FROM paper_positions WHERE source='PRODUCTION_PAPER' GROUP BY 1""",(high,high,low,high,now_us,now_us),len(labels),check)
+                  bad=0
+                  for f,n,active,on_day,closed,invalid in spot:
+                      stats[f]=dict(spot_parent_rows=n,spot_open_now=active,spot_open_at_wheel_cut_parent_clocks=on_day,
+                                    spot_closed_during_session_parent_clocks=closed);bad+=invalid
+                  nonpaper=db.execute("SELECT count(*) FROM paper_positions WHERE source<>'PRODUCTION_PAPER' AND status='OPEN'").fetchone()[0]
+                  future=db.execute("""SELECT count(*),coalesce(sum(status='ACTIVE'),0),
+                            coalesce(sum(rc6_instant_us(opened_at)<? AND (closed_at IS NULL OR rc6_instant_us(closed_at)>=?)),0),
+                            coalesce(sum(CASE WHEN closed_at IS NOT NULL AND rc6_instant_us(closed_at)>=? AND rc6_instant_us(closed_at)<? THEN 1 ELSE 0 END),0),
+                            coalesce(sum(CASE WHEN status NOT IN ('ACTIVE','CLOSED') OR rc6_instant_us(opened_at)>?
+                              OR (closed_at IS NOT NULL AND (rc6_instant_us(closed_at)>? OR rc6_instant_us(closed_at)<rc6_instant_us(opened_at)))
+                              OR (status='ACTIVE' AND closed_at IS NOT NULL) OR (status='CLOSED' AND closed_at IS NULL) THEN 1 ELSE 0 END),0)
+                       FROM paper_future_positions""",(high,high,low,high,now_us,now_us)).fetchone()
+                  stats["FUTUROS"].update(future_parent_rows=future[0],future_active_now=future[1],future_open_at_wheel_cut_parent_clocks=future[2],
+                                         future_closed_during_session_parent_clocks=future[3]);bad+=future[4]
+                  fci=db.execute("""SELECT count(*),coalesce(sum(state<>'REDEEMED'),0),coalesce(sum(rc6_instant_us(updated_at)>?),0)
+                      FROM paper_family_lifecycle WHERE family='FCI'""",(now_us,)).fetchone()
+                  missing=db.execute("""SELECT count(*) FROM paper_family_lifecycle l WHERE l.family='FCI' AND NOT EXISTS
+                      (SELECT 1 FROM paper_family_lifecycle_events e WHERE e.family='FCI' AND e.lifecycle_id=l.lifecycle_id
+                      AND e.from_state IS NULL AND e.to_state IN ('SUBSCRIBE_REQUESTED','SUBSCRIBE'))""").fetchone()[0]
+                  def fci_at(cut):
+                      check()
+                      return db.execute("""SELECT count(*) FROM (SELECT lifecycle_id FROM paper_family_lifecycle_events
+                          WHERE family='FCI' AND rc6_instant_us(occurred_at)<=? GROUP BY lifecycle_id HAVING max(to_state='REDEEMED')=0)""",(cut,)).fetchone()[0]
+                  fci_now=fci_at(now_us);fci_last=fci_at(high-1)
+                  stats["FCI"].update(fci_parent_rows=fci[0],fci_active_parent_now=fci[1],fci_active_event_count_now=fci_now,
+                                      fci_active_event_count_at_wheel_cut=fci_last,fci_missing_opening_event=missing)
+                  cau=db.execute("""SELECT count(*),coalesce(sum(status='OPEN'),0),coalesce(sum(status='MATURED'),0),
+                                coalesce(sum(status='CANCELLED_ADMIN'),0) FROM paper_cauciones WHERE source='PRODUCTION_PAPER'""").fetchone()
+                  if sum(cau[1:])!=cau[0]:raise ValueError("status")
+                  stats["CAUCIONES"].update(caucion_parent_rows=cau[0],caucion_open_now=cau[1],caucion_matured_now=cau[2],
+                                            caucion_cancelled_admin_now=cau[3],caucion_pit="NOT_RECONSTRUCTED")
+                  unknown_open=sum(stats[f]["spot_open_now"] for f in exclusions)
+                  bad+=fci[2]
+                  coherent=bad==0 and missing==0 and fci_now==fci[1] and not nonpaper and not unknown_open
+                  check()
+                  return {"state":"OBSERVED_CURRENT_AND_PARENT_CLOCK_ROWS" if coherent else "OBSERVED_WITH_UNVERIFIED_CAPACITY",
+                          "families":{f:stats[f] for f in families},"other_spot_labels":{f:stats[f] for f in exclusions},
+                          "invalid_parent_clock_or_status_count":bad,"nonpaper_spot_open":nonpaper,"unattributed_spot_open":unknown_open,
+                          "fci_parent_event_count_match":fci_now==fci[1],"global_position_count_for_cap":sum(r["spot_open_now"] for r in stats.values())+future[1]+fci_now if coherent else None,
+                          "caucion_scope":"SEPARATE_CASH_PLACEMENT_EXCLUDED_FROM_SPOT_FUTURES_FCI_COUNT",
+                          "pit_scope":"PARENT_CLOCK_POSITION_COUNTS_AND_FCI_EVENT_COUNT_NOT_VALUATION_OR_FULL_LIFECYCLE_REPLAY"}
+              def patrimony(check):
+                  results=[]
+                  for currency in ("ARS","USD","USD_CCL","USD_MEP"):
+                      check()
+                      row=db.execute("""SELECT id,measured_at,cash,exposure,pending_proceeds,caucion_principal,caucion_accrued,equity
+                          FROM paper_equity_by_currency INDEXED BY idx_paper_equity_currency_latest WHERE currency=? ORDER BY id DESC LIMIT 1""",(currency,)).fetchone()
+                      if not row:
+                          results.append({"currency":currency,"state":"NO_VERIFICADO","reason":"NO_BALANCE_CUT"});continue
+                      quality=db.execute("SELECT measured_at FROM paper_valuation_quality WHERE currency=?",(currency,)).fetchone()
+                      receipt=db.execute("SELECT equity_id,futures_unrealized_pnl FROM paper_equity_reconciliation WHERE currency=?",(currency,)).fetchone()
+                      cut=safe_us(row[1]);valid=cut is not None and cut<=now_us
+                      matching=valid and quality and safe_us(quality[0])==cut and receipt and receipt[0]==row[0]
+                      try:
+                          def decimal(value):
+                              if not isinstance(value,str) or len(value)>96:raise ValueError("amount")
+                              number=Decimal(value)
+                              if not number.is_finite() or abs(number.adjusted())>32:raise ValueError("amount")
+                              return number
+                          if not matching:raise ValueError("cut")
+                          values=[decimal(v) for v in row[2:]]
+                          futures=decimal(receipt[1])
+                          state="RECONCILED_PERSISTED_ROW" if sum(values[:-1])+futures==values[-1] else "PERSISTED_ROW_DIFFERENCE"
+                          results.append({"currency":currency,"state":state,"measured_at":cutlabel(cut)})
+                      except (InvalidOperation,ArithmeticError,ValueError,TypeError):
+                          results.append({"currency":currency,"state":"NO_VERIFICADO","reason":"ROW_CLOCK_OR_COMPONENT_UNVERIFIED"})
+                  return {"state":"OBSERVED_PERSISTED_ROW_ARITHMETIC","rows":results,"scope":"EXACT_LATEST_PER_CURRENCY_ROW_COMPONENT_EQUATION_NO_REVALUATION",
+                          "wealth_consolidated_fx":"NO_VERIFICADO","external_broker_reconciliation":"NO_VERIFICADO"}
+              try:
+                  db.execute("PRAGMA query_only=ON");db.execute("PRAGMA temp_store=MEMORY")
+                  def hard_guard():
+                      nonlocal global_vm_steps
+                      global_vm_steps+=1000
+                      return int(global_vm_steps>=global_vm_limit or clock()>=real_deadline)
+                  db.set_progress_handler(hard_guard,1000);db.execute("BEGIN")
+                  dataset=read_identity(db)["dataset_id"]
+                  guard=db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+                  if hashlib.sha256(dataset.encode()).hexdigest()!=expected_dataset_sha256 or tuple(guard or ())!=("PRODUCTION_PAPER",0) or type(guard[1]) is not int:
+                      return base|{"reason":"FAMILY_AUDIT_SOURCE_OR_PAPER_UNVERIFIED"}
+                  register_clock(db)
+                  for name,n,fn in (("rc6_safe_us",1,safe_us),("rc6_family_bucket",1,family),("rc6_key_family",3,key_family),("rc6_reason",1,reason)):
+                      db.create_function(name,n,fn,deterministic=True)
+                  db.set_progress_handler(None,0)
+                  global_vm_steps+=999
+                  parts={"inventory":inventory()}
+                  parts.update({name:section(name.upper(),fn) for name,fn in (("hold_ledger",holds),("specialized_native_receipts",specialized),("accounting",accounting),("patrimony",patrimony))})
+                  if db.total_changes!=0 or db.execute("PRAGMA query_only").fetchone()[0]!=1:
+                      return base|{"reason":"FAMILY_AUDIT_READONLY_CONTRADICTION"}
+                  return base|{"state":"PARTIAL" if any(p["state"]=="NO_VERIFICADO" for p in parts.values()) else "OBSERVED_SCOPE_LIMITED",
+                               "session_art":wheel.isoformat(),"session_basis":"AUDITED_CALENDAR_LAST_COMPLETED_ART_DAY","upper_exclusive_utc":cutlabel(high),
+                               "observation_at":observed.isoformat(),"source":"SINGLE_NATIVE_READ_TRANSACTION",**parts}
+              except (ValueError,TypeError,KeyError,IndexError,sqlite3.Error):
+                  return base|{"reason":"FAMILY_AUDIT_SOURCE_OR_SCHEMA_UNVERIFIED"}
+              finally:db.set_progress_handler(None,0)
           def post_audit():
               import pwd, sqlite3, sys
               from contextlib import closing
@@ -719,6 +1023,62 @@ jobs:
                       return unverified|{'reason':'RISK_CARDINALITY_SOURCE_REPLACED'}
                   return result
               risk_cardinality=optional(risk_replay_cardinality)
+              # Review the last AUDITED wheel, not today's weekend.
+              # Separate current catalog parent rows, historical HOLD/gates,
+              # specialized source receipts and stored accounting. No provider.
+              def family_accounting_audit():
+                  from cg_paper_workspace import identity_from_connection
+                  from bs_instrument_contracts import register_exact_time_sql,utc_microseconds,family_name
+                  from rc6_family_readiness import family_role
+                  from rc6_trader_dashboard.catalog_controls import reference_family
+                  from rc6_trader_dashboard.paper_evidence import HOLD_REASONS
+                  from rc6_trader_dashboard.datasets import PAPER_FAMILY_REASONS
+                  from rc6_shadow_runtime.learning_clock import postclose_session
+                  from ak_byma_calendar import ANIOS_AUDITADOS,es_dia_habil_operativo
+                  from zoneinfo import ZoneInfo
+                  unverified={"state":"NO_VERIFICADO","read_only":True}
+                  if not sqlite_ro_prepared(dbpath):
+                      return unverified|{"reason":"FAMILY_READ_BOUNDARY_UNVERIFIED"}
+                  source_stat=dbpath.stat()
+                  if (source_stat.st_dev,source_stat.st_ino)!=(state["database"]["device"],state["database"]["inode"]):
+                      return unverified|{"reason":"FAMILY_SOURCE_UNVERIFIED"}
+                  def family_label(raw):
+                      reference=reference_family(raw)
+                      if reference:return reference
+                      _,parent=family_role(raw)
+                      try:return parent or family_name(raw)
+                      except ValueError:return "UNCLASSIFIED"
+                  known_reasons=set(HOLD_REASONS)|set(PAPER_FAMILY_REASONS)|{
+                      "FCI_NATIVE_PAPER_SUBSCRIPTION_WAITING_NAV","FCI_NATIVE_PAPER_REDEMPTION_WAITING_NAV",
+                      "FCI_NATIVE_CALENDAR_CLOSED_OR_UNKNOWN","FCI_NATIVE_SUBSCRIPTION_NOT_OPEN","FCI_NATIVE_SUBSCRIPTION_CLOSED",
+                      "FCI_NATIVE_PAPER_REDEMPTION_WAITING_WINDOW","FCI_NATIVE_INVENTORY_EMPTY","FCI_SESSION_ALREADY_COMPLETED",
+                      "FCI_ATTESTED_SETTLEMENT","FCI_PAPER_SUBSCRIPTION_RECORDED","FCI_RUNTIME_INPUT_OR_LEDGER_INVALID",
+                      "FCI_NATIVE_PAPER_NAV_MARKED","FCI_NATIVE_PAPER_SETTLED","FCI_NATIVE_PAPER_REDEEMED"}
+                  def reason_label(raw):
+                      if not isinstance(raw,str) or len(raw)>96:return "MISSING_OR_INVALID_REASON"
+                      if raw in known_reasons:return raw
+                      if re.fullmatch(r"SECTOR_CONCENTRATION_LIMIT_[A-Z0-9_]{1,64}",raw):return "SECTOR_CONCENTRATION_LIMIT"
+                      if re.fullmatch(r"Aprendiendo serie: [0-9]{1,3}/[0-9]{1,3} muestras",raw):return "SIGNAL_WARMUP"
+                      if raw=="Score paper debajo del umbral versionado":return "BASELINE_SCORE_THRESHOLD"
+                      return "NON_PUBLIC_OR_UNCLASSIFIED_REASON"
+                  observed=datetime.now(timezone.utc);tz=ZoneInfo("America/Argentina/Buenos_Aires")
+                  wheel=last_completed_wheel(observed,tz=tz,audited_years=ANIOS_AUDITADOS,
+                      trading_day=es_dia_habil_operativo,current_postclose=postclose_session)
+                  with closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=.15)) as db:
+                      result=family_audit_projection(db,observed=observed,wheel=wheel,tz=tz,
+                          expected_dataset_sha256=state["database"]["dataset_sha256"],read_identity=identity_from_connection,
+                          register_clock=register_exact_time_sql,instant_us=utc_microseconds,
+                          family_label=family_label,reason_label=reason_label,clock=time.monotonic)
+                  if not os.path.samestat(source_stat,dbpath.stat()) or not sqlite_ro_prepared(dbpath):
+                      return unverified|{"reason":"FAMILY_SOURCE_REPLACED"}
+                  count=result.get("accounting",{}).get("global_position_count_for_cap")
+                  cap=risk_config.get("derived_emergency_count") if risk_config.get("state")=="OBSERVED_CONTAINER_CONFIG" else None
+                  result["capacity_comparison"]={"state":"OBSERVED_COUNT_VS_CONFIG","global_position_count":count,
+                      "configured_or_derived_cap":cap,"remaining":max(0,cap-count),"cap_reached":count>=cap,
+                      "trade_admission":"NOT_EVALUATED"} if type(count) is int and type(cap) is int and cap>0 else {
+                          "state":"NO_VERIFICADO","reason":"CURRENT_COUNT_OR_INSTALLED_CAP_UNVERIFIED"}
+                  return result
+              family_accounting=optional(family_accounting_audit)
               # Reuse exact installed, read-only scheduler projection. No service is started.
               scheduler=optional(bounded_cadence) or {'state':'NO_VERIFICADO'}
               def retired_unit_custody():
@@ -951,7 +1311,7 @@ jobs:
                   current,_=read_release_state(user)
                   assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
               assert pids()==initial
-              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'shadow_daily_gate':parked,'cold2_custody_metadata':cold,'counterfactual_current':cf,'counterfactual_historical_coverage':cf_coverage,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'risk_replay_cardinality':risk_cardinality,'residual_unit_custody':residual_unit_custody}
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'shadow_daily_gate':parked,'cold2_custody_metadata':cold,'counterfactual_current':cf,'counterfactual_historical_coverage':cf_coverage,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'risk_replay_cardinality':risk_cardinality,'family_accounting_audit':family_accounting,'residual_unit_custody':residual_unit_custody}
           try:
               print(json.dumps(post_audit(),allow_nan=False))
           except Exception as error:
@@ -1001,6 +1361,7 @@ jobs:
           log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
           log('POST_AUDIT_RISK_ROWS',data['risk_row_receipt'])
           log('POST_AUDIT_RISK_CARDINALITY',data['risk_replay_cardinality'])
+          log('POST_AUDIT_FAMILY_ACCOUNTING',data['family_accounting_audit'])
           log('POST_AUDIT_RESIDUAL_UNIT_CUSTODY',data['residual_unit_custody'])
           PY
       - uses: actions/upload-artifact@v4
