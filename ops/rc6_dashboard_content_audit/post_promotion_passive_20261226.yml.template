@@ -181,7 +181,7 @@ jobs:
                       before.get('measured_at')==latest['measured_at']),
                   'scheduled_wait_overlap_seconds':round(overlap,6),
                   'cycle_kind':latest['cycle_kind']}
-          def parked_projection(row, *, source, tree, installed, worker_started, observed, no_session):
+          def parked_projection(row, *, source, tree, installed, worker_started, worker_namespace_pid, worker_start_ticks, observed, no_session):
               """Heartbeat is not a generation nor a learning freshness receipt."""
               from datetime import datetime
               from zoneinfo import ZoneInfo
@@ -191,6 +191,10 @@ jobs:
               if (row.get("schema")!="rc6.shadow-parked.v1" or row.get("state")!="PARKED_NOT_DUE"
                       or row.get("reason")!="NO_TRADING_SESSION" or row.get("source_sha")!=source
                       or row.get("candidate_tree_sha")!=tree or row.get("source_freshness_renewed") is not False
+                      or type(worker_namespace_pid) is not int or worker_namespace_pid<=0
+                      or type(worker_start_ticks) is not int or worker_start_ticks<=0
+                      or type(row.get("worker_pid")) is not int or row["worker_pid"]!=worker_namespace_pid
+                      or type(row.get("worker_start_ticks")) is not int or row["worker_start_ticks"]!=worker_start_ticks
                       or type(row.get("provider_requests")) is not int or row["provider_requests"]!=0
                       or type(row.get("real_orders_sent")) is not int or row["real_orders_sent"]!=0
                       or row.get("real_routes")!="NOT_CALLED"):
@@ -205,7 +209,8 @@ jobs:
               except (KeyError,ValueError,TypeError,OverflowError):return invalid
               return {"state":"PARKED_NOT_DUE","reason":"NO_TRADING_SESSION","observed_at":seen.isoformat(),
                       "session_date_ar":row["session_date_ar"],"heartbeat_age_seconds":round(age,3),
-                      "source_freshness_renewed":False,"provider_requests":0,"real_orders_sent":0,"real_routes":"NOT_CALLED"}
+                      "source_freshness_renewed":False,"provider_requests":0,"real_orders_sent":0,"real_routes":"NOT_CALLED",
+                      "worker_identity_verified":True}
 
           def parked_window(before,after,*,same_worker,resources):
               """One passive 30-s cut, never infer that a process is absent or zero cost."""
@@ -459,12 +464,22 @@ jobs:
                               "_identity":index(st),"_digest":envelope["digest"]}
                   try:
                       assert identity is not None
-                      _,birth=identity
+                      pid,birth=identity
+                      status=_bounded_file('/proc/'+str(pid)+'/status',32768)
+                      matches=[line.split()[1:] for line in status.splitlines() if line.startswith('NSpid:')]
+                      assert len(matches)==1 and matches[0] and all(value.isdecimal() for value in matches[0])
+                      namespace_pid=int(matches[0][-1])
+                      assert namespace_pid>0
+                      # Re-read the host birth ticks of this exact worker. Only
+                      # compare in-memory; never emit PIDs or process identities.
+                      raw_stat=_bounded_file('/proc/'+str(pid)+'/stat',8192)
+                      assert int(raw_stat.rsplit(') ',1)[1].split()[19])==birth
                       age=float(_bounded_file('/proc/uptime',128).split()[0])-birth/os.sysconf('SC_CLK_TCK')
                       assert age>=0
                       worker_started=observed-timedelta(seconds=age)
                       heartbeat=exact_file("postclose-parked.json",payload=True)
                       parked=parked_projection(heartbeat,source=SOURCE,tree=TREE,installed=installed,worker_started=worker_started,
+                                               worker_namespace_pid=namespace_pid,worker_start_ticks=birth,
                                                observed=observed,no_session=workload_reason(observed)=="NO_TRADING_SESSION")
                       receipts={role:exact_file(name,maximum=maximum) for role,name,maximum in (
                           ("generation","CURRENT.json",16384),("daily","postclose-session.json",16384),
