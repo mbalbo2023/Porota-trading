@@ -107,7 +107,12 @@ productive_scope:
             kwargs["progress"]("SHARD_RUNNING", 0, 0)
             raise ParallelRunnerRed(
                 "SHARD_PYTEST_NONZERO",
-                failure_module="tests/test_rc6_ci_parallel_runner.py")
+                failure_module="tests/test_rc6_ci_parallel_runner.py",
+                failed_test_bases=["tests/test_rc6_ci_parallel_runner.py::test_first",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_first",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_second",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_secret[PRIVATE_PARAMETER]"],
+                failed_test_bases_truncated=True)
 
         with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
             receipt = module._governed_serial_shard_tests(
@@ -117,6 +122,12 @@ productive_scope:
                          "SHARD_PYTEST_NONZERO")
         self.assertEqual(receipt["failed_test_module"],
                          "tests/test_rc6_ci_parallel_runner.py")
+        self.assertEqual(receipt["failed_test_base"],
+                         "tests/test_rc6_ci_parallel_runner.py::test_first")
+        self.assertEqual(receipt["failed_test_bases"],
+                         ["tests/test_rc6_ci_parallel_runner.py::test_first",
+                          "tests/test_rc6_ci_parallel_runner.py::test_second"])
+        self.assertTrue(receipt["failed_test_bases_truncated"])
         self.assertNotIn("PRIVATE_PARAMETER", json.dumps(receipt))
         self.assertEqual(json.loads(output.read_text()), receipt)
 

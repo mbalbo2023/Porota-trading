@@ -31,6 +31,15 @@ from scripts import rc6_ci_sdk_partition as sdk
 from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_parallel
 
 
+FAILED_TEST_BASE_LIMIT = 32
+
+
+def _safe_test_base(value):
+    return (value if type(value) is str
+            and re.fullmatch(r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}", value)
+            and ".." not in Path(value.split("::", 1)[0]).parts else None)
+
+
 class ParallelRunnerRed(ValueError):
     """Missing, inconsistent or unsuccessful offline pytest evidence."""
 
@@ -59,6 +68,7 @@ class ParallelRunnerRed(ValueError):
     def __init__(self, reason="UNVERIFIED", *, failure_module=None,
                  last_active_module=None, process_exit_code=None,
                  internal_error=None, failed_test_base=None,
+                 failed_test_bases=(), failed_test_bases_truncated=False,
                  test_failure=None):
         self.reason = reason if reason in self.REASONS else "UNVERIFIED"
         # No pytest nodeids/parameters, output, paths outside tracked tests.
@@ -74,18 +84,32 @@ class ParallelRunnerRed(ValueError):
             and -255 <= process_exit_code <= 255 else None)
         self.internal_error = internal_error if isinstance(internal_error, dict) else None
         self.test_failure = test_failure if isinstance(test_failure, dict) else None
-        self.failed_test_base = (
-            failed_test_base if type(failed_test_base) is str
-            and re.fullmatch(r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}",
-                             failed_test_base)
-            and ".." not in Path(failed_test_base.split("::", 1)[0]).parts
-            else None)
+        # Keep the first static identity for existing consumers; add a
+        # bounded, ordered and deduplicated list. Never accept a generator or
+        # parameter-bearing string at this public diagnostic boundary.
+        first = _safe_test_base(failed_test_base)
+        raw = failed_test_bases if type(failed_test_bases) in (tuple, list) else ()
+        clean = []
+        if first is not None:
+            clean.append(first)
+        truncated = failed_test_bases_truncated is True or len(raw) > FAILED_TEST_BASE_LIMIT
+        for value in raw[:FAILED_TEST_BASE_LIMIT]:
+            safe = _safe_test_base(value)
+            if safe is not None and safe not in clean:
+                if len(clean) == FAILED_TEST_BASE_LIMIT:
+                    truncated = True
+                    break
+                clean.append(safe)
+        self.failed_test_base = clean[0] if clean else None
+        self.failed_test_bases = clean
+        self.failed_test_bases_truncated = truncated
         super().__init__("RC6_PARALLEL_RUNNER_RED")
 
 
 def _red(reason="UNVERIFIED", *, failure_module=None,
          last_active_module=None, process_exit_code=None,
          internal_error=None, failed_test_base=None,
+         failed_test_bases=(), failed_test_bases_truncated=False,
          test_failure=None) -> None:
     raise ParallelRunnerRed(
         reason, failure_module=failure_module,
@@ -93,6 +117,8 @@ def _red(reason="UNVERIFIED", *, failure_module=None,
         process_exit_code=process_exit_code,
         internal_error=internal_error,
         failed_test_base=failed_test_base,
+        failed_test_bases=failed_test_bases,
+        failed_test_bases_truncated=failed_test_bases_truncated,
         test_failure=test_failure)
 
 
@@ -155,13 +181,31 @@ def _verified_internalerror_sidecar(path: Path, repo: Path) -> dict | None:
         return None
 
 
-def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
-    """Return only a tracked static test function name, NEVER parameter IDs."""
+def _failed_test_bases_from_junit(junit_path: Path, repo: Path, *,
+                                 selected_nodeids=None) -> tuple[list[str], bool]:
+    """Only ordered static test bases, never parameters or failure content.
+
+    When the failed shard's selected identities are available, every reported
+    base must originate there. A partial XML prefix or capped list is
+    diagnostic only; it can never certify a failed test run.
+    """
+    bases = []
+    allowed = None
+    if selected_nodeids is not None:
+        allowed = set()
+        for nodeid in selected_nodeids:
+            if type(nodeid) is not str:
+                continue
+            parts = nodeid.split("[", 1)[0].split("::")
+            if len(parts) >= 2:
+                safe = _safe_test_base(parts[0] + "::" + parts[-1])
+                if safe is not None:
+                    allowed.add(safe)
     try:
         info = junit_path.lstat()
         if (not stat.S_ISREG(info.st_mode)
                 or not 0 < info.st_size <= 64 * 1024 * 1024):
-            return None
+            return [], False
         for _, case in ET.iterparse(junit_path, events=("end",)):
             if case.tag != "testcase":
                 continue
@@ -182,12 +226,26 @@ def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
                     sources.append("/".join(parts[:count]) + ".py")
             for source in sources:
                 safe = _safe_pytest_module(repo, source)
-                if safe is not None:
-                    return safe + "::" + test_name
+                if safe is None:
+                    continue
+                test_base = safe + "::" + test_name
+                if allowed is not None and test_base not in allowed:
+                    continue
+                if test_base not in bases:
+                    if len(bases) == FAILED_TEST_BASE_LIMIT:
+                        return bases, True
+                    bases.append(test_base)
+                break
             case.clear()
     except (OSError, ValueError, TypeError, ET.ParseError):
-        return None
-    return None
+        return bases, bool(bases)
+    return bases, False
+
+
+def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
+    """Compatibility view of the first safe static identity."""
+    bases, _ = _failed_test_bases_from_junit(junit_path, repo)
+    return bases[0] if bases else None
 
 
 def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
@@ -625,10 +683,13 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                           if result.returncode == 3 else None)
                 test_failure = (_verified_test_failure_sidecar(
                     test_failure_file, repo) if result.returncode > 0 else None)
+                failure_bases, failure_bases_truncated = _failed_test_bases_from_junit(
+                    xml_path, repo, selected_nodeids=ids)
                 _red(reason, failure_module=failure_module,
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode, internal_error=detail,
-                     failed_test_base=_failed_test_base_from_junit(xml_path, repo),
+                     failed_test_bases=failure_bases,
+                     failed_test_bases_truncated=failure_bases_truncated,
                      test_failure=test_failure)
             if not executed.is_file() or executed.is_symlink():
                 _red("SHARD_REPORT_INVALID",

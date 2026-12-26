@@ -330,6 +330,9 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                         receipt["failed_test_module"] = failure.failure_module
                     if failure.failed_test_base is not None:
                         receipt["failed_test_base"] = failure.failed_test_base
+                    if failure.failed_test_bases or failure.failed_test_bases_truncated:
+                        receipt["failed_test_bases"] = failure.failed_test_bases
+                        receipt["failed_test_bases_truncated"] = failure.failed_test_bases_truncated
                     if failure.test_failure is not None:
                         detail = failure.test_failure
                         receipt["pytest_failure_phase"] = detail["phase"]

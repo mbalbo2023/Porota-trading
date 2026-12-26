@@ -656,8 +656,52 @@ class TestParallelProofRunner(unittest.TestCase):
                 '</testsuite>', encoding="utf-8")
             self.assertIsNone(runner._failed_test_base_from_junit(path, REPO))
 
+    def test_failed_junit_collects_only_unique_selected_bases_with_bound(self):
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            path = Path(directory) / "junit.xml"
+            xml = ET.Element("testsuite")
+            def failure(name, source="tests.test_rc6_ci_parallel_runner", *, tag="failure"):
+                case = ET.SubElement(xml, "testcase", classname=source, name=name)
+                ET.SubElement(case, tag).text = "PRIVATE_TRACEBACK"
+            failure("test_first[PRIVATE_ACCOUNT]")
+            failure("test_first[PRIVATE_DUPLICATE]", tag="error")
+            failure("test_unselected[PRIVATE_ACCOUNT]")
+            failure("test_unsafe/secret")
+            failure("test_unsafe", "tests...PRIVATE")
+            failure("test_second[PRIVATE_PARAMETER]", tag="error")
+            expected = [prefix + "test_first", prefix + "test_second"]
+            for i in range(runner.FAILED_TEST_BASE_LIMIT):
+                name = f"test_bound_{i}"
+                failure(name + "[PRIVATE_PARAM]")
+                expected.append(prefix + name)
+            ET.SubElement(xml, "testcase", name="test_passed",
+                          classname="tests.test_rc6_ci_parallel_runner")
+            path.write_bytes(ET.tostring(xml))
+            selected = [base + "[PRIVATE_SELECTED]" for base in expected]
+            bases, truncated = runner._failed_test_bases_from_junit(
+                path, REPO, selected_nodeids=selected)
+            self.assertEqual(bases, expected[:runner.FAILED_TEST_BASE_LIMIT])
+            self.assertTrue(truncated)
+            self.assertNotIn("PRIVATE", str(bases))
+            self.assertNotIn(prefix + "test_unselected", bases)
+            self.assertEqual(runner._failed_test_base_from_junit(path, REPO), expected[0])
+            error = runner.ParallelRunnerRed("SHARD_PYTEST_NONZERO",
+                failed_test_base=expected[0],
+                failed_test_bases=[expected[0], "PRIVATE_RAW", expected[1]+"[PRIVATE]", expected[1], *expected[2:]])
+            self.assertEqual(error.failed_test_base, expected[0])
+            self.assertEqual(error.failed_test_bases[:2], expected[:2])
+            self.assertLessEqual(len(error.failed_test_bases), runner.FAILED_TEST_BASE_LIMIT)
+            self.assertTrue(error.failed_test_bases_truncated)
+            self.assertNotIn("PRIVATE", str(error.failed_test_bases))
+            path.unlink()
+            path.symlink_to(Path(directory) / "missing")
+            self.assertEqual(runner._failed_test_bases_from_junit(path, REPO), ([],False))
+
     def test_nonzero_shard_propagates_only_sanitized_static_test_base(self):
-        fake = FakePytest(require_parallel=False)
+        base = "tests/test_rc6_ci_parallel_runner.py::test_known_issue"
+        fake = FakePytest(require_parallel=False,
+                          nodes=[base + f"[{i}]" for i in range(12)])
 
         def failing_case(argv, *, cwd, env, timeout=3600):
             result = fake(argv, cwd=cwd, env=env, timeout=timeout)
@@ -680,9 +724,9 @@ class TestParallelProofRunner(unittest.TestCase):
                                max_workers=1,
                                output_junit=Path(directory) / "combined.xml")
         self.assertEqual(caught.exception.reason, "SHARD_PYTEST_NONZERO")
-        self.assertEqual(
-            caught.exception.failed_test_base,
-            "tests/test_rc6_ci_parallel_runner.py::test_known_issue")
+        self.assertEqual(caught.exception.failed_test_base, base)
+        self.assertEqual(caught.exception.failed_test_bases, [base])
+        self.assertFalse(caught.exception.failed_test_bases_truncated)
         self.assertNotIn("PRIVATE", str(caught.exception))
         self.assertEqual(len([x for x in fake.calls
                               if any(a.startswith("--junitxml=") for a in x)]), 1)
