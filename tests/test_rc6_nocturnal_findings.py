@@ -11,7 +11,6 @@ import _version
 import ao_startup_gate as startup
 import ar_telegram_commands as commands
 import bh_paper_gemini as gemini
-import c_ppi_client as ppi
 import ck_policy_gate_hf6 as policy
 import cy_market_source_arbitration_hf6 as arbitration
 import es_policy_context_rc6 as context
@@ -33,6 +32,7 @@ def test_product_release_refuses_real_start_and_sdk_choke_points(monkeypatch, tm
     monkeypatch.setattr(startup, 'estado_actual', lambda: {'modo': startup.MODO_REAL})
     monkeypatch.setattr(startup, 'registrar_paso', lambda *a: None)
     assert startup.interceptar_orden('GGAL', 1, 100, 'COMPRA')['simulada']
+    import c_ppi_client as ppi
     wrapper = ppi.ResilientPPIClient.__new__(ppi.ResilientPPIClient)
     wrapper.client = SimpleNamespace(orders=SimpleNamespace(
         confirm=lambda *a: pytest.fail('SDK confirm'),

@@ -23,9 +23,9 @@ names=[row.split()[7] for row in rows if len(row.split())>=8 and row.split()[6]=
 assert names and all(name.startswith(("Py","_Py")) for name in names), "NATIVE_BOUND_NON_CPYTHON_API"
 PY
 
-# Stage 1: fetch only the 155 qualified official package artifacts and the
+# Stage 1: fetch only the 153 qualified operational package artifacts and the
 # exact build wheel, verifying bytes against the frozen candidate manifest.
-# Stage 2: build the only four approved sdists without network, with the
+# Stage 2: build the only two approved operational sdists without network, with the
 # identical Python patch, platform and full compiler used by the V3 trial.
 FROM python:3.12.16-trixie@sha256:44085b551578963fb7c40f6ed85800e374e9841ba873dfc7855ed2e7ba62fbff AS rc6-dependencies-wheelhouse
 WORKDIR /app
@@ -94,6 +94,7 @@ RUN python -B - <<'PY'
 from pathlib import Path
 import shutil
 import importlib.metadata
+import importlib.util
 import sys, sysconfig
 assert sys.version_info[:3] == (3, 12, 16), 'RUNTIME_PYTHON_VERSION_MISMATCH'
 assert sysconfig.get_config_var('SOABI') == 'cpython-312-x86_64-linux-gnu', 'RUNTIME_SOABI_MISMATCH'
@@ -103,6 +104,15 @@ root = Path('/usr/local/lib/python3.12/site-packages')
 assert not any(root.rglob('*.pyc')), 'RUNTIME_BYTECODE_PRESENT'
 for package in ('chromadb', 'numpy', 'pandas', 'scipy', 'pytest'):
     assert importlib.metadata.version(package), 'LOCKED_RUNTIME_PACKAGE_MISSING:'+package
+# The old transport is deliberately absent, not merely disabled by config.
+for package, module in (('ppi-client', 'ppi_client'), ('signalrcoreppi', 'signalrcore')):
+    try:
+        importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    else:
+        raise AssertionError('RETIRED_PROVIDER_DISTRIBUTION_PRESENT:' + package)
+    assert importlib.util.find_spec(module) is None, 'RETIRED_PROVIDER_IMPORTABLE:' + module
 PY
 
 # El .dockerignore (nuevo en v16.2) impide que este COPY meta archivos de
@@ -121,8 +131,6 @@ COPY zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
 COPY da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
 COPY rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
 COPY rc6_on_validation.py /app/rc6_on_validation.py
-COPY bd_ppi_readonly_guard.py /app/bd_ppi_readonly_guard.py
-COPY c_ppi_client.py /app/c_ppi_client.py
 COPY cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
 COPY eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
 COPY rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py

@@ -81,6 +81,19 @@ PAPER_CYCLES = {
     "CAUCIONES": ("PLACEMENT_AND_MATURITY_SIMULATED", (CAUCION_SWEEP + "[CURRENT_STATIC-None]",)),
     "FCI": ("NATIVE_SUBSCRIBE_NAV_REDEEM_CASH_PAPER", FCI_NATIVE_REQUIRED + (FCI_CALENDAR, FCI_SETTLEMENT)),
 }
+SPOT_MULTI_CASE = "tests/test_rc6_multi_replay_spot.py::test_iol_spot_gateway_paper_cycle"
+ACTIVE_PAPER_CYCLES = {
+    **PAPER_CYCLES,
+    "ACCIONES": ("BUY_SELL_SIMULATED", (SPOT_MULTI_CASE + "[ACCIONES-",)),
+    "CEDEARS": ("BUY_SELL_SIMULATED", (SPOT_MULTI_CASE + "[CEDEARS-",)),
+    "ETFS": ("NATIVE_MERV_MODEL_AND_SYNTHETIC_GENERIC_ETF",
+             (SPOT_MULTI_CASE + "[ETFS-", *ETF_NATIVE_REQUIRED)),
+    "OPCIONES": ("BUY_SELL_SIMULATED", (
+        "tests/test_rc6_option_paper_strategy.py::test_iol_option_replays_signal_and_immutable_fees_through_paper_fills",)),
+    "FUTUROS": ("OPEN_MARGIN_CLOSE_SIMULATED", (
+        FUTURES_VISOR + "::test_canonical_paper_entry_mark_and_exit_use_the_current_sequenced_book",)),
+}
+ACTIVE_ARCHIVE_MULTI_FAMILIES = frozenset({"FUTUROS", "OPCIONES"})
 PROVIDER_HOLDS = {"FUTUROS": "IOL_FUTURES_BOOK_UNVERIFIED",
                   "CAUCIONES": "IOL_REPO_REFERENCE_MISSING",
                   "FCI": "IOL_FUND_TERMS_AND_NAV_UNVERIFIED"}
@@ -183,7 +196,7 @@ def _selected(name, pattern):
     return name.startswith(prefix + testcase.replace("::", "."))
 
 
-def _summarize_instrument_cases(tests, elapsed):
+def _summarize_instrument_cases(tests, elapsed, *, sdk_free=False):
     families = {family: {} for family in FAMILIES}
     malformed = 0
     for name, passed in tests.items():
@@ -203,9 +216,13 @@ def _summarize_instrument_cases(tests, elapsed):
         hold = ("IOL_SPECIALIZED_ENTRY_EVIDENCE_REQUIRED" if family in IOL_SPECIALIZED
                 else "IOL_MARKET_IDENTITY_UNSUPPORTED" if family in PROVIDER_HOLDS else None)
         passed = len(instruments) >= 3 and all(case["status"] == "PASS" for case in instruments.values())
-        rows[family] = {"status": "PASS" if passed else "FAIL", "path": path,
+        deferred = sdk_free and family in ACTIVE_ARCHIVE_MULTI_FAMILIES and not instruments
+        rows[family] = {"status": "ARCHIVE_OFFHOST_QUORUM_REQUIRED" if deferred else "PASS" if passed else "FAIL", "path": path,
                         "iol_fixture_hold": hold, "instruments": instruments}
-    status = "PASS" if not malformed and all(row["status"] == "PASS" for row in rows.values()) else "FAIL"
+    status = "PASS" if not malformed and all(
+        row["status"] == "PASS" or (sdk_free and family in ACTIVE_ARCHIVE_MULTI_FAMILIES
+                                    and row["status"] == "ARCHIVE_OFFHOST_QUORUM_REQUIRED")
+        for family, row in rows.items()) else "FAIL"
     return {"status": status, "instrument_count": sum(len(items) for items in families.values()),
             "distinct_required_per_family": 3, "go_scope": "SYNTHETIC_FIXTURE",
             "clock_and_book_or_nav": "SYNTHETIC", "market_admission_effect": "NONE",
@@ -253,7 +270,7 @@ def _failure_details(entry):
     return details
 
 
-def summarize_focus(junit, exit_code, *, gateway_ipc):
+def summarize_focus(junit, exit_code, *, gateway_ipc, sdk_free=False):
     tests = {}
     elapsed = {}
     failed_cases = {}
@@ -280,8 +297,12 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
                     for pattern in patterns]
         return all(cases and all(cases) for cases in evidence)
 
+    active_domains = dict(DOMAINS)
+    if sdk_free:
+        active_domains["candles"] = tuple(x for x in DOMAINS["candles"] if x != NATIVE_REPLAY)
+        active_domains["native_gateway_scanner"] = DOMAINS["iol_gateway_scanner_exit"]
     domains = {area: "PASS" if passed_patterns(patterns) else "FAIL"
-               for area, patterns in DOMAINS.items()}
+               for area, patterns in active_domains.items()}
     native = {name: passed for name, passed in tests.items() if _selected(name, FCI_NATIVE)}
     native_skipped = sum(name in skipped for name in native)
     native_proof = {"status": "PASS" if passed_patterns(FCI_NATIVE_REQUIRED) and len(native) >= FCI_NATIVE_MIN_CASES
@@ -315,18 +336,19 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
         "scope": "SYNTHETIC_MARKET_RELEASED_PAPER_MODEL_NOT_LIVE_READINESS", "real_routes_used": [],
     }
     domains["native_fi_regular_catalog_paper"] = fi_proof["status"]
-    multi = _summarize_instrument_cases(tests, elapsed)
+    multi = _summarize_instrument_cases(tests, elapsed, sdk_free=sdk_free)
     domains["multi_instrument_paper"] = multi["status"]
     families = {}
     for family in FAMILIES:
         passed = tests.get(LAB_CLASS + f"test_iol_family_contract[{family}]") is True
-        native = passed_patterns((NATIVE_CASE + f"[{family}]",))
-        cycle, sources = PAPER_CYCLES[family]
+        native = passed if sdk_free else passed_patterns((NATIVE_CASE + f"[{family}]",))
+        cycle, sources = (ACTIVE_PAPER_CYCLES if sdk_free else PAPER_CYCLES)[family]
         cycle_passed = passed_patterns(sources)
         families[family] = {
             "fixture_test": "PASS" if passed else "FAIL",
             "fixture_source_path": ("HOLD" if family in PROVIDER_HOLDS else "OBSERVED") if passed else "UNVERIFIED",
-            "native_scanner": ("REFERENCE_HOLD" if family in {"FCI", "CAUCIONES"} else "CONTRACT_ADMITTED")
+            "native_scanner": (("IOL_REFERENCE_HOLD" if family in PROVIDER_HOLDS else "IOL_FIXTURE_OBSERVED")
+                               if sdk_free else ("REFERENCE_HOLD" if family in {"FCI", "CAUCIONES"} else "CONTRACT_ADMITTED"))
             if native else "UNVERIFIED",
             "paper_cycle": cycle if cycle_passed else "UNVERIFIED",
             "market_viability": "NOT_MEASURED_OFFHOST",
@@ -341,7 +363,8 @@ def summarize_focus(junit, exit_code, *, gateway_ipc):
     return {"schema": "porota.iol.focus.v1", "status": "PASS" if passed else "FAIL",
             "failed_cases": list(failed_cases.values()),
             "count": len(tests), "failed_or_skipped": sum(not passed for passed in tests.values()),
-            "native_gateway_transport": "AF_UNIX_PEERCRED" if gateway_ipc and passed else "IN_PROCESS",
+            "native_gateway_transport": ("RETIRED_ARCHIVE_OFFHOST_ONLY" if sdk_free else
+                                         "AF_UNIX_PEERCRED" if gateway_ipc and passed else "IN_PROCESS"),
             "iol_gateway_transport": ("AF_UNIX_PEERCRED" if gateway_ipc and
                                       domains["iol_gateway_scanner_exit"] == "PASS" else "IN_PROCESS"),
             "domains": domains, "families": families, "multi_instrument_replay": multi,
@@ -364,6 +387,9 @@ def run_focus(output):
 FIXTURE_TIMEOUT_SECONDS = 360
 _PROGRESS_SCHEMA = "porota.iol.fixture-progress.v1"
 _PROGRESS_ENV = "POROTA_RC6_FIXTURE_PROGRESS"
+_SDK_FREE_FOCUS = "POROTA_RC6_SDK_FREE_FOCUS"
+_SDK_FREE_SELECTION = "POROTA_RC6_SDK_FREE_SELECTION"
+
 _RUN_STATES = {
     "COMPLETED", "PYTEST_EXIT_NONZERO", "TIMEOUT", "PROCESS_UNAVAILABLE",
     "JUNIT_INVALID", "COLLECTION_PROGRESS_UNVERIFIED",
@@ -391,6 +417,28 @@ def _save_progress():
     except OSError:
         # Diagnostics are not an authority. Missing proof cannot produce PASS.
         return
+
+
+def pytest_configure(config):
+    if os.environ.get(_SDK_FREE_FOCUS) == "1":
+        from scripts.rc6_ci_sdk_partition import begin_scope
+        begin_scope()
+
+
+def pytest_collection_modifyitems(config, items):
+    if os.environ.get(_SDK_FREE_FOCUS) != "1":
+        return
+    from scripts import rc6_ci_sdk_partition as sdk
+    collected = [item.nodeid for item in items]
+    active, archived, digest = sdk.policy_partition(ROOT, collected, collected, require_all_rules=False)
+    out = Path(os.environ[_SDK_FREE_SELECTION])
+    record = {"schema": "rc6.iol.focus-sdk-selection.v1", "policy_sha256": digest,
+              "active": len(active), "archive": len(archived), "archive_sha256": sdk.nodeid_set_digest(archived)}
+    with out.open("x") as handle:
+        json.dump(record, handle, sort_keys=True)
+    excluded = [item for item in items if item.nodeid in archived]
+    config.hook.pytest_deselected(items=excluded)
+    items[:] = [item for item in items if item.nodeid in active]
 
 
 # These hooks are activated only by the explicit private pytest invocation.
@@ -432,6 +480,9 @@ def pytest_runtest_logreport(report):
 
 def pytest_sessionfinish(session, exitstatus):
     _save_progress()
+    if os.environ.get(_SDK_FREE_FOCUS) == "1" and int(exitstatus) == 0:
+        from scripts.rc6_ci_sdk_partition import finish_scope
+        finish_scope()
 
 
 def _valid_fixture_progress(result):
@@ -503,14 +554,23 @@ def fixture_execution_valid(execution, report):
         if state == "COMPLETED" and not complete:
             return False
         if report.get("status") == "PASS":
+            sdk_focus = report.get("sdk_focus")
+            if sdk_focus is not None:
+                selection = sdk_focus.get("selection") if isinstance(sdk_focus, dict) else None
+                if (not isinstance(selection, dict) or sdk_focus.get("scope") != "ACTIVE_SDK_ABSENT"
+                        or sdk_focus.get("archive_qualification") != "OFFHOST_GLOBAL_EXACT_QUORUM_REQUIRED"
+                        or selection.get("active") != report.get("count")
+                        or type(selection.get("archive")) is not int or selection["archive"] <= 0):
+                    return False
             return state == "COMPLETED" and complete
         return report.get("status") == "FAIL"
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return False
 
 
-def run_fixture_suite():
-    """Exercise exactly the established selection; publish typed bounded evidence."""
+def run_fixture_suite(*, sdk_free=False):
+    """Exercise exact focused selection; legacy SDK cases are separately offhost."""
+
     with tempfile.TemporaryDirectory(prefix="rc6-iol-validation-") as temporary:
         directory = Path(temporary)
         junit, progress_file = directory / "focused.xml", directory / "progress.json"
@@ -520,11 +580,18 @@ def run_fixture_suite():
                    "--basetemp", str(directory / "cases"), "--junitxml", str(junit), *selected]
         start = time.monotonic()
         code, state = None, "PROCESS_UNAVAILABLE"
+        proof = None
+        env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", **{_PROGRESS_ENV: str(progress_file)})
+        # Nested synthetic harnesses must not inherit an outer receipt path.
+        for key in (_SDK_FREE_FOCUS, _SDK_FREE_SELECTION, "RC6_CI_SDK_SCOPE", "RC6_CI_SDK_SCOPE_RECEIPT"):
+            env.pop(key, None)
+        if sdk_free:
+            from scripts import rc6_ci_sdk_partition as sdk
+            env = sdk.scope_environment(env, ROOT, "ACTIVE", directory / "sdk-scope.json")
+            env.update({_SDK_FREE_FOCUS: "1", _SDK_FREE_SELECTION: str(directory / "sdk-selection.json")})
         try:
             result = subprocess.run(command, cwd=ROOT, check=False, timeout=FIXTURE_TIMEOUT_SECONDS,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-                                             **{_PROGRESS_ENV: str(progress_file)}))
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
             code = result.returncode
             state = "COMPLETED" if code == 0 else "PYTEST_EXIT_NONZERO"
         except subprocess.TimeoutExpired:
@@ -535,13 +602,31 @@ def run_fixture_suite():
         progress = _read_fixture_progress(progress_file)
         try:
             report = summarize_focus(junit, 0 if state == "COMPLETED" else 1,
-                                     gateway_ipc=os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1")
+                                     gateway_ipc=os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1", sdk_free=sdk_free)
         except (OSError, ValueError, ElementTree.ParseError):
             if state == "COMPLETED":
                 state = "JUNIT_INVALID"
-            report = summarize_focus(directory / "absent.xml", 1, gateway_ipc=False)
+            report = summarize_focus(directory / "absent.xml", 1, gateway_ipc=False, sdk_free=sdk_free)
         if state == "COMPLETED" and not _complete_fixture_progress(progress, report["count"]):
             state = "COLLECTION_PROGRESS_UNVERIFIED"
+        if sdk_free and state == "COMPLETED":
+            try:
+                sdk.verify_scope_receipt(directory / "sdk-scope.json", "ACTIVE")
+                records = (directory / "sdk-selection.json")
+                if records.stat().st_size > 1024:
+                    raise ValueError("FOCUS_SELECTION_UNVERIFIED")
+                proof = json.loads(records.read_text())
+                if (proof.get("schema") != "rc6.iol.focus-sdk-selection.v1"
+                        or type(proof.get("active")) is not int or proof["active"] != report["count"]
+                        or type(proof.get("archive")) is not int or proof["archive"] <= 0
+                        or not all(type(proof.get(k)) is str and re.fullmatch(r"[0-9a-f]{64}", proof[k])
+                                   for k in ("archive_sha256", "policy_sha256"))):
+                    raise ValueError("FOCUS_SELECTION_UNVERIFIED")
+            except (OSError, ValueError, KeyError, TypeError):
+                state = "COLLECTION_PROGRESS_UNVERIFIED"
+        if sdk_free:
+            report["sdk_focus"] = {"scope": "ACTIVE_SDK_ABSENT",
+                "selection": proof, "archive_qualification": "OFFHOST_GLOBAL_EXACT_QUORUM_REQUIRED"}
         if state != "COMPLETED":
             report.update(status="FAIL", native_gateway_transport="IN_PROCESS",
                           iol_gateway_transport="IN_PROCESS")
@@ -641,3 +726,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

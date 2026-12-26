@@ -168,6 +168,167 @@ IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS = 14 * 86400
 NATIVE_T1_MAX_ROWS = 20_000
 
 
+# A verified reference is a bootstrap witness, never a quote or an order.
+# Preserve the original catalog rows and the old ledger. The exact native
+# projection is recomputed from the current receipt + SQLite vetoes.
+NATIVE_SPOT_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
+NATIVE_SPOT_SOURCE = "IOL_REST_ASSET + BYMA_SPOT_UNIT_CONVENTION"
+_NATIVE_SPOT_LEDGER_REASONS = frozenset({"PPI_PRIMARY_IDENTITY_NOT_VERIFIED", "PPI_FRESHNESS_STALE"})
+
+
+def native_spot_receipt(key, receipt, now, lineage):
+    from rc6_iol_market_data import TERMS, validate_asset_identity, _one_rest_lot
+
+    seen, asset = native_receipt(receipt, key[0])
+    if (receipt["method"] != "get_asset_info" or key[1] not in NATIVE_SPOT_FAMILIES
+            or key[2] != "BYMA" or key[4] not in TERMS
+            or asset.get("term") != TERMS[key[4]] or not _one_rest_lot(asset.get("units_per_lot"))
+            or not aware_datetime(lineage) <= seen <= now
+            or (now - seen).total_seconds() > IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS):
+        raise ValueError("IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED")
+    validate_asset_identity(asset, key)
+    return seen
+
+
+# Cache compact structural witnesses only for bulk scanner/scope planning.
+# No full payloads are retained. SQLite ledger, ambiguity, rejection, time,
+# and single-key exact quote admission are never served from this cache.
+from collections import OrderedDict
+import stat
+
+_NATIVE_SPOT_WITNESSES = OrderedDict()
+_NATIVE_SPOT_CACHE_LIMIT = 20_000
+
+
+def _native_bucket_token(path):
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BUCKET_BYTES:
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        pass
+    return None
+
+
+def _remember_native_witness(key, value):
+    _NATIVE_SPOT_WITNESSES[key] = value
+    _NATIVE_SPOT_WITNESSES.move_to_end(key)
+    if len(_NATIVE_SPOT_WITNESSES) > _NATIVE_SPOT_CACHE_LIMIT:
+        _NATIVE_SPOT_WITNESSES.popitem(last=False)
+
+
+def _native_raw_allowed(raw, source):
+    from rc6_contract_bridge import hard_blocked_bridge
+    origin = "IOL_COMPLEMENTARY" if source == "IOL_COMPLEMENTARY" else "PPI_PRIMARY"
+    return (isinstance(raw, dict) and raw.get("_discovery_source") == origin
+            and not raw.get("_contract_conflicts") and not hard_blocked_bridge(raw.get("_contract_bridge"))
+            and not raw.get("financial_contract_v17") and not raw.get("paper_family_contract_v1"))
+
+
+def native_spot_candidates(connection, store, now, identity=None, *, compact=False):
+    """Current native one-unit asset proof with mandatory SQLite veto checks.
+
+    Bulk planning considers new IOL hints only. Existing archived hints are
+    requalified on the single exact read without scanning historic inventory
+    a second time. Neither raw provenance nor ledger rows are rewritten.
+    Compact planning carries only hashes, never executable contract proof.
+    """
+    from rc6_performance.costs import local_etf_reference_keys
+
+    if not getattr(store, "path", None) or (identity and identity[1] not in NATIVE_SPOT_FAMILIES):
+        return {}
+    local_etfs = set(local_etf_reference_keys(now))
+    root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+    scope = "" if identity is None else "AND (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)"
+    sources = "'IOL_COMPLEMENTARY'" if identity is None else "'IOL_COMPLEMENTARY','PPI_FIELD','REQUEST_CANDIDATE'"
+    has_rejections = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='iol_catalog_receipts'").fetchone()
+    rejected_column = "r.rejected_at" if has_rejections else "NULL"
+    receipt_join = "LEFT JOIN iol_catalog_receipts r USING(ticker,instrument_type,market,currency,settlement)" if has_rejections else ""
+    rows = connection.execute(f"""SELECT f.*, p.detail AS native_ledger_detail,
+        p.can_simulate AS native_ledger_allowed, {rejected_column} AS native_rejected_at
+        FROM financial_instrument_catalog f JOIN candidate_identity_v2 p
+        USING(ticker,instrument_type,market,currency,settlement) {receipt_join}
+        WHERE f.settlement_source IN ({sources})
+          AND f.instrument_type IN ('ACCIONES','CEDEARS','ETFS')
+          AND f.market='BYMA' AND f.currency IN ('ARS','USD','USD_MEP','USD_CCL')
+          AND f.settlement IN ('INMEDIATA','A-24HS') AND f.status='AVAILABLE'
+          AND f.capability='READY_PAPER_SPOT' AND p.status='AVAILABLE'
+          AND NOT EXISTS (SELECT 1 FROM financial_instrument_catalog c
+            WHERE c.ticker=f.ticker AND c.status IN ('AVAILABLE','STALE')
+              AND c.market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+              AND c.currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+              AND (c.instrument_type<>f.instrument_type OR c.market<>f.market OR c.currency<>f.currency))
+          {scope} LIMIT ?""", (*(() if identity is None else tuple(identity)), NATIVE_T1_MAX_ROWS + 1)).fetchall()
+    if len(rows) > NATIVE_T1_MAX_ROWS:
+        return {}
+    rows.sort(key=lambda row: hashlib.sha256(row["ticker"].encode()).digest()[0])
+    result, active_bucket, token, bucket_contents = {}, None, None, None
+    for row in rows:
+        key = tuple(row[name] for name in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        reasons = set(str(row["native_ledger_detail"]).split(";"))
+        source = row["settlement_source"]
+        if source == "IOL_COMPLEMENTARY":
+            eligible = (row["native_ledger_allowed"] == 0 and reasons <= _NATIVE_SPOT_LEDGER_REASONS
+                        and "PPI_PRIMARY_IDENTITY_NOT_VERIFIED" in reasons)
+        else:
+            eligible = (row["native_ledger_allowed"] == 1 and reasons == {"READY_PAPER_SPOT"}
+                        or row["native_ledger_allowed"] == 0 and reasons and reasons <= {
+                            "PPI_FRESHNESS_STALE", "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED"})
+        if key in local_etfs or not eligible or not SYMBOL.fullmatch(key[0]):
+            continue
+        try:
+            record = dict(row)
+            metadata = record.pop("metadata_json")
+            metadata_hash = hashlib.sha256(metadata.encode()).hexdigest()
+            bucket = _bucket(root, key[0])
+            if bucket != active_bucket:
+                active_bucket, token, bucket_contents = bucket, _native_bucket_token(bucket), None
+            if token is None:
+                continue
+            cache_key = (bucket, key)
+            basis = (token, metadata_hash, source, record["last_seen_at"])
+            prior = _NATIVE_SPOT_WITNESSES.get(cache_key) if compact else None
+            if prior is not None and prior[0] == basis:
+                witness = prior[1]
+            else:
+                witness, receipt, raw = None, None, None
+                try:
+                    raw = json.loads(metadata)
+                    if not _native_raw_allowed(raw, source):
+                        raise ValueError("IOL_NATIVE_CATALOG_CONTRACT_VETO")
+                    if bucket_contents is None:
+                        bucket_contents = _load(bucket)
+                        if _native_bucket_token(bucket) != token:
+                            # Publication raced the read; fail closed this pass.
+                            bucket_contents, token = {}, None
+                            continue
+                    receipt = bucket_contents.get(key[0])
+                    cutoff = aware_datetime(receipt["received_at"]) if compact else now
+                    seen = native_spot_receipt(key, receipt, cutoff, record["last_seen_at"])
+                    witness = (seen, receipt["receipt_sha256"])
+                except ERRORS + (IOLRestError,):
+                    pass
+                if compact:
+                    _remember_native_witness(cache_key, (basis, witness))
+            if witness is None:
+                continue
+            seen, receipt_hash = witness
+            if not seen <= now or (now - seen).total_seconds() > IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS:
+                continue
+            if record["native_rejected_at"] and aware_datetime(record["native_rejected_at"]) >= seen:
+                continue
+            if compact:
+                record["raw"] = {"catalog_metadata_sha256": metadata_hash}
+                record["iol_native_spot_witness"] = {"receipt_sha256": receipt_hash, "received_at": seen.isoformat()}
+            else:
+                record["raw"] = raw
+                record["iol_native_spot_receipt"] = receipt
+            result[key] = record
+        except ERRORS + (IOLRestError,):
+            continue
+    return result
+
+
 def native_t1_reference_keys(connection, root, now, *, candidates=None,
                              max_rows=NATIVE_T1_MAX_ROWS):
     """Exact native IOL T+1 evidence for restricted reference sessions.
@@ -282,14 +443,15 @@ def cold_asset(client, *, db_path, root, cycle, now=None):
     path = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True, timeout=.2)) as db:
         db.execute("PRAGMA query_only=ON")
-        rows = db.execute(f"""SELECT i.ticker,i.instrument_type,i.market,i.currency,i.settlement
+        rows = db.execute(f"""SELECT i.ticker,i.instrument_type,i.market,i.currency,i.settlement,i.settlement_source,i.last_seen_at
             FROM financial_instrument_catalog i LEFT JOIN iol_catalog_receipts r
             USING(ticker,instrument_type,market,currency,settlement)
             WHERE i.instrument_type IN ('ACCIONES','CEDEARS','ETFS','BONOS','LETRAS','OBLIGACIONES','OPCIONES')
               AND i.status='AVAILABLE' AND i.market='BYMA' AND i.settlement IN ('INMEDIATA','A-24HS')
               AND i.currency IN ('ARS','USD','USD_MEP','USD_CCL')
-              AND i.settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE')
-              AND (julianday(?) - julianday(i.last_seen_at))*86400>?
+              AND (i.settlement_source IN ('PPI_FIELD','REQUEST_CANDIDATE') OR
+                   (i.settlement_source='IOL_COMPLEMENTARY' AND i.instrument_type IN ('ACCIONES','CEDEARS','ETFS')))
+              AND ((julianday(?) - julianday(i.last_seen_at))*86400>? OR i.settlement_source='IOL_COMPLEMENTARY')
               AND (r.asset_received_at IS NULL OR r.rejected_at>=r.asset_received_at
                    OR (julianday(?) - julianday(r.asset_received_at))*86400>?)
               AND {IOL_CATALOG_UNAMBIGUOUS}
@@ -302,11 +464,20 @@ def cold_asset(client, *, db_path, root, cycle, now=None):
         # A discovery slot does bounded local work even after most keys
         # have already been corroborated by regular collection.
         for i in range(start, start + min(len(rows), 10)):
-            key = tuple(rows[i % len(rows)])
+            row = rows[i % len(rows)]
+            key = tuple(row[:5])
             cycle["catalog_cursor"] = (i + 1) % len(rows)
             if not SYMBOL.fullmatch(key[0]):
                 continue
-            if visible(db, root, at, [key]).get(key, {}).get("state") == "FRESH":
+            if row[5] == "IOL_COMPLEMENTARY":
+                try:
+                    native_spot_receipt(key, _load(_bucket(root, key[0])).get(key[0]), at, row[6])
+                except ERRORS + (IOLRestError,):
+                    pass
+                else:
+                    if visible(db, root, at, [key]).get(key, {}).get("state") == "FRESH":
+                        continue
+            elif visible(db, root, at, [key]).get(key, {}).get("state") == "FRESH":
                 continue
             try:
                 client.call("get_asset_info", {"symbol": key[0], "market": "BCBA"})

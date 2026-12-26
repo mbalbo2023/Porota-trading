@@ -1740,3 +1740,24 @@ def test_system_runtime_status_and_order_counter_never_confuse_a_stale_receipt_f
         count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
         assert "No hay un contador entero de órdenes reales con un corte verificable." in count.get_text(" ", strip=True)
         assert count.select_one(".metric-value").get_text(strip=True) != "0"
+
+
+def test_system_trader_labels_distinguish_missing_state_clock_age_and_freshness(database, client, monkeypatch):
+    import rc6_trader_dashboard.routes as routes
+
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    with Store(database, now=NOW) as store:
+        row = Projection(store).worker_status("paper_supervisor_state", "Supervisor de salidas")
+    assert row["source"] == "paper_supervisor_state"
+    assert row["age_seconds"] is None and row["as_of"] is None
+    assert len({row[k] for k in ("state_reason", "as_of_reason", "age_seconds_reason", "freshness_reason")}) == 4
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    for title, short, technical in (("Lectura SQLite", "Disponible", "AVAILABLE"),
+                                     ("Dashboard", "Vista servida", "REQUEST_RENDERED")):
+        card = page.find("h2", string=title).parent
+        assert card.select_one(".metric-value").get_text(strip=True) == short
+        assert technical in card.get_text(" ", strip=True)
+    assert "Estado sin acreditar:" in page.get_text(" ", strip=True)
+    assert "Edad no calculable:" in page.get_text(" ", strip=True)
+    assert "Vigencia sin acreditar:" in page.get_text(" ", strip=True)
+    assert "paper_supervisor_state" in page.get_text(" ", strip=True)

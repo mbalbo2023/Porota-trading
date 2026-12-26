@@ -1,0 +1,18 @@
+{
+  "modules": {
+    "tests/test_ppi_documented_contract_v17.py": "Historical SDK contract transport and wrapper safety tests; no provider or credential.",
+    "tests/test_ppi_observed_configuration_v17.py": "Historical documented SDK configuration/catalog observation and validation; module relies on retired wrapper.",
+    "tests/test_ppi_retry_policy_v1633.py": "Historical SDK wrapper retry policy and persistent quota guards.",
+    "tests/test_ppi_sandbox_adapter_v1632.py": "Retired PPI sandbox SDK transport and headers, synthetic fixture only.",
+    "tests/test_rc6_ppi_spot_catalog_wire.py": "Retired PPI SDK native catalog discovery and replay fixture."
+  },
+  "nodeids": {
+    "tests/test_order_trace_units_v17.py::test_confirmacion_interceptada_conserva_terminos_canonicos": "Legacy wrapper confirmation intercepted before any real order; remaining common safety tests active.",
+    "tests/test_rc6_multi_replay_contracts.py::test_futures_gateway_trade_book_go_open_and_close": "Historical exact-gateway replay helper invokes SDK, while native A3 and IOL contracts remain active.",
+    "tests/test_rc6_multi_replay_spot.py::test_option_iol_hold_and_native_paper_cycle": "IOL option hold and historical exact-gateway replay helper invokes SDK.",
+    "tests/test_rc6_nocturnal_findings.py::test_product_release_refuses_real_start_and_sdk_choke_points": "Safety regression exercises retired wrapper by intercepted calls; remaining native tests active.",
+    "tests/test_rc6_ppi_gateway_family_ready.py::test_one_instrument_per_family_through_gateway_and_engine": "Uses exact legacy PPI constructor with intercepted native HTTP transport.",
+    "tests/test_ws_caucion_12_live_ppi_wiring.py::test_caucion_sdk_public_shape_cannot_substitute_request_for_native_settlement": "Uses exact legacy SDK constructor with intercepted test response."
+  },
+  "schema": 1
+}

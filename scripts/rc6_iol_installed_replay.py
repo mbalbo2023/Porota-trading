@@ -84,6 +84,8 @@ def run_host(manager, source_sha, source_tree, attempt):
             require(fixture_execution_valid(execution, result), "REPLAY_FIXTURE_EXECUTION_UNVERIFIED")
             native = result.get("native_fund_paper")
             if result["status"] == "PASS":
+                require(result.get("sdk_focus", {}).get("scope") == "ACTIVE_SDK_ABSENT",
+                        "REPLAY_ACTIVE_SDK_SCOPE_UNVERIFIED")
                 require(execution["state"] == "COMPLETED" and execution.get("pytest_exit_code") == 0,
                         "REPLAY_FIXTURE_EXECUTION_INCOMPLETE")
                 require(isinstance(native, dict)
@@ -124,8 +126,9 @@ def main():
     require(os.geteuid() == 0 and os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1" and
             not any(os.getenv(key) for key in ("PAPER_V17_DB_PATH", "PPI_API_KEY", "IOL_PASSWORD", "DO_SSH_KEY")),
             "REPLAY_ISOLATION_REQUIRED")
-    print(json.dumps(run_fixture_suite(), sort_keys=True))
+    print(json.dumps(run_fixture_suite(sdk_free=True), sort_keys=True))
 
 
 if __name__ == "__main__":
     main()
+

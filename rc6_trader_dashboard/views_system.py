@@ -59,9 +59,9 @@ def render(p, destination, tab):
         except OSError:
             storage = None
         cards = "".join((_runtime_status_card(state),
-                         metric("Lectura SQLite", "AVAILABLE" if p.store.connection else None, "mode=ro / query_only",
+                         metric("Lectura SQLite", "Disponible" if p.store.connection else None, "AVAILABLE · sólo lectura (mode=ro / query_only)",
                                 reason="DATABASE_READ_UNAVAILABLE"),
-                         metric("Dashboard", "REQUEST_RENDERED", "Esta solicitud, sin certificar host runtime"),
+                         metric("Dashboard", "Vista servida", "REQUEST_RENDERED · esta solicitud, sin certificar runtime del host"),
                          metric("Disco del volumen SQLite (GiB libres)", storage, "Medido al renderizar",
                                 kind="number", reason="El dashboard no pudo medir el volumen de observer_v17.db."),
                          metric("Imagen acreditada por Deploy V2", release.get("image_id"),

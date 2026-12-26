@@ -1201,15 +1201,15 @@ class Projection:
         row = self.store.one(table)
         stamp = row.get("heartbeat_at")
         grade = freshness(stamp, self.now, budget)
-        clock_reason = (f"{table} sin un latido verificable para este corte."
-                        if not stamp else f"{table} publicó un latido inválido o posterior al corte.")
+        clock_reason = ("Sin reloj de latido" if not stamp else "Reloj de latido inválido o posterior al corte")
         return {**row, "worker": label, "source": table, "as_of": stamp,
                 "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
                 "observed_state": row.get("state", UNKNOWN), "freshness": grade,
                 "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade,
-                "freshness_reason": clock_reason, "as_of_reason": clock_reason,
-                "age_seconds_reason": clock_reason,
-                "state_reason": clock_reason if grade == UNKNOWN else f"{table} no publicó un estado para el latido."}
+                "freshness_reason": "Vigencia sin acreditar: " + clock_reason,
+                "as_of_reason": clock_reason,
+                "age_seconds_reason": "Edad no calculable: " + clock_reason,
+                "state_reason": "Estado sin acreditar: " + clock_reason if grade == UNKNOWN else "Latido sin estado publicado"}
 
     def daily_risk_observation(self):
         risk = self.risk(offset=0)

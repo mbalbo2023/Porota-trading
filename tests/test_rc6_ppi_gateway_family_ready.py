@@ -7,7 +7,6 @@ import os
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from ppi_client.ppi import PPI
 import pytest
 import requests
 
@@ -218,6 +217,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
     reader = ProductionMarketReader("OFFHOST_KEY", "OFFHOST_SECRET", budget=budget, consumer="SCANNER")
     # Only an offline authenticated-session fixture. Every market GET still
     # crosses the project's real SDK guard and the injected HTTPAdapter.send.
+    from ppi_client.ppi import PPI
     reader._ProductionMarketReader__client = PPI(sandbox=False)
     reader._ProductionMarketReader__authenticated = True
     reader._ProductionMarketReader__guard.login_calls = 1

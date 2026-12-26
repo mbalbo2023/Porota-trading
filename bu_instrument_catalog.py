@@ -1248,6 +1248,10 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
         if include_contracts and has_ledger and (identity is None or identity[1] in FAMILIES):
             from rc6_iol_catalog_review import reviewed_candidates
             reviewed = reviewed_candidates(c, store, now, identity)
+        native_spot = {}
+        if has_ledger:
+            from rc6_iol_reference_inventory import native_spot_candidates
+            native_spot = native_spot_candidates(c, store, now, identity, compact=static_checks)
         ambiguities = _candidate_retry_ambiguities(c, instrument)
         if references and c.execute("""SELECT 1 FROM financial_instrument_catalog
                     WHERE ticker=? AND status IN ('AVAILABLE','STALE')
@@ -1333,6 +1337,9 @@ def iol_spot_catalog(store, *, now, identity=None, include_contracts=False, eod_
             result[key] = row if scanner_plan else (None if eod_keys_only else record)
             if static_checks and token is not None and len(verified) < 16384:
                 verified.add(token)
+    for key, record in native_spot.items():
+        if key not in ambiguities:
+            result[key] = None if eod_keys_only else record
     if include_contracts:
         for key, record in reviewed.items():
             result.setdefault(key, record)
@@ -1355,6 +1362,27 @@ def quote_terms(record, *, now=None, iol_live_settlement=False):
     if record is None:
         return {"currency": None, "market": None, "metadata_source": None,
                 "opening_block_reason": "Falta catálogo confirmado o la identidad es ambigua"}
+    if "iol_native_spot_receipt" in record:
+        from rc6_iol_reference_inventory import native_spot_receipt, NATIVE_SPOT_SOURCE
+        from iol_rest_readonly_rc6 import IOLRestError
+        key = tuple(record[name] for name in ("ticker", "instrument_type", "market", "currency", "settlement"))
+        reason = "IOL_NATIVE_CONTRACT_REVALIDATION_REQUIRED"
+        spec = None
+        if iol_live_settlement:
+            try:
+                checked = now or datetime.now(ZoneInfo("UTC"))
+                if (record.get("status") != "AVAILABLE" or record.get("settlement_source") not in {"IOL_COMPLEMENTARY", "PPI_FIELD", "REQUEST_CANDIDATE"}
+                        or record.get("_admission_reason")):
+                    raise ValueError("IOL_NATIVE_CATALOG_HOLD")
+                seen = native_spot_receipt(key, record["iol_native_spot_receipt"], checked, record["last_seen_at"])
+                spec = InstrumentContract(key[0], key[1], key[3], key[2], key[4], Decimal(1), Decimal(1),
+                                          NATIVE_SPOT_SOURCE)
+                reason = rc6_underlying_opening_block(key[0], key[1]) or ""
+            except (ValueError, TypeError, KeyError, IOLRestError):
+                reason = "IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED"
+        return {"currency": key[3], "market": key[2], "contract": spec,
+                "metadata_source": NATIVE_SPOT_SOURCE if spec is not None else None,
+                "opening_block_reason": reason}
     if iol_live_settlement and record.get("raw", {}).get("iol_local_etf_reference") is True:
         from rc6_etf_native_paper_model import available
         contract = InstrumentContract(record["ticker"], "ETFS", record["currency"], record["market"],
