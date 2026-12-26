@@ -10,11 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 
-import bf_production_paper_observer as scanner
 import bv_paper_runtime as runtime
 import rc6_iol_market_gateway as gateway
 from rc6_iol_trade_stream import IOLTradeStreamPool
-from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer, SharedFeedUnavailable
+from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
 from tests.test_rc6_iol_migration_offhost import GGAL, open_fixture_iol_gateway, register
 
 
@@ -78,7 +77,7 @@ def test_exit_probe_never_bypasses_pinning(tmp_path, tmp_path_factory, monkeypat
         def respond(packet, *, require_owner_identity):
             assert packet == {"op": "iol_exit_status"} and require_owner_identity is True
             if fault == "protocol":
-                raise SharedFeedUnavailable("PPI_GATEWAY_PROTOCOL_INVALID")
+                raise SharedFeedUnavailable("MARKET_GATEWAY_PROTOCOL_INVALID")
             return status
 
         monkeypatch.setattr(client, "_request", respond)
@@ -95,7 +94,7 @@ def test_only_disconnected_exit_status_rechecks_on_next_pulse(tmp_path, monkeypa
     stop = SimpleNamespace(is_set=lambda: len(waits) >= 2, wait=waits.append)
     client = gateway.IOLGatewayClient(socket_path=tmp_path / "absent.sock")
     client._pinned_owner = (os.getpid(), "a"*64)
-    client._request = Mock(side_effect=SharedFeedUnavailable("PPI_GATEWAY_UNAVAILABLE"))
+    client._request = Mock(side_effect=SharedFeedUnavailable("MARKET_GATEWAY_UNAVAILABLE"))
 
     def connect(path, *, consumer):
         assert consumer == "exit_reader"
@@ -109,12 +108,12 @@ def test_only_disconnected_exit_status_rechecks_on_next_pulse(tmp_path, monkeypa
 
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "1")
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setattr(scanner, "_market_phase", lambda: "OPEN")
     monkeypatch.setattr(gateway, "connect_iol_gateway_reader", connect)
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: sum(waits)))
     monkeypatch.setattr(runtime, "_collect_iol_exit_round", collect)
     monkeypatch.setattr(runtime, "_reader_status_write", lambda s, state, detail: statuses.append(state))
-    runtime.run_reader(store, stop)
+    # Exercise the reconnection contract independently of the actual trading calendar.
+    runtime.run_reader(store, stop, phase_fn=lambda: "OPEN")
     assert "READY" not in statuses
     assert waits == [5, 5] and attached == ([0, 5] if local_probe else [0])
     assert client._request.call_count == len(attached)
