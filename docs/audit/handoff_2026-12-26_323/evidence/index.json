@@ -1,0 +1,353 @@
+{
+  "assigned-gateway": {
+    "compressed_sha256": "6227febd0926fe1ffd100ab1e26ce6bb5d19285b273d1e525a807a5c0cd7d39b",
+    "reference_nodes": 1210,
+    "warning": "reference from #1712 corrected where known; reconcile exact final SHA"
+  },
+  "assigned-release": {
+    "compressed_sha256": "f14b8a76b290b26523dfceb11843b22ac70c4d82904b8a2908314cfa7cb74ac9",
+    "reference_nodes": 1551,
+    "warning": "reference from #1712 corrected where known; reconcile exact final SHA"
+  },
+  "assigned-shadow": {
+    "compressed_sha256": "ef84f0bc735a799b4aafdb5e757532fbcca8e49e4c76c91c04f6d06b137bc1c9",
+    "reference_nodes": 1366,
+    "warning": "reference from #1712 corrected where known; reconcile exact final SHA"
+  },
+  "cadence-patched15": {
+    "completed_nodes": 15,
+    "compressed_sha256": "3f1a1672d3d3c8c296b36d62cb40995c05d06471eee0918c8fabaffb154c311c",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "1128821335ab453eb182fde5b3ce9a983aef3b47fb50a253aa1277ab78b49361",
+    "pass": 15,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 15,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "dynamic-patched42": {
+    "completed_nodes": 42,
+    "compressed_sha256": "6087eb37080401675860961f5eb4f87f7123d63dd3ec72e09f3c702670cf5e9e",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "e1bcf521e37a2ce7d8569ce8803245ab9ea26c6801555f6eb01f43e43b41e244",
+    "pass": 42,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 42,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "exit22": {
+    "completed_nodes": 22,
+    "compressed_sha256": "ffa0bfaad0442db429fa9312934da6ec72948aabf14ea4a8ec36d13837b45945",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "d5bad03494f7b17d87bebf4f242ea93a26164565b68d1f200e11e7ffc32e0875",
+    "pass": 22,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 22,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "gateway-late-0": {
+    "completed_nodes": 303,
+    "compressed_sha256": "ce59e19d0c193dca26ea9a819721a34c8b8c581fe124366225f8752b16dd37c5",
+    "error": 0,
+    "fail": 1,
+    "junit_sha256": "cecf0c9de59fa09384650e87b811934130c847546be45d8b8793965bdd58dd58",
+    "pass": 302,
+    "scope": null,
+    "selected": 303,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "gateway-late-1": {
+    "completed_nodes": 0,
+    "compressed_sha256": "7c200f5a44c15eeec831413d0e9e7c8ee9aed7e24c44f81d76e4c383033e30ca",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 303,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "gateway-late-2": {
+    "completed_nodes": 0,
+    "compressed_sha256": "0cb9b7b6d0bd475df71cafbf93157b3666598f4ccecd85af289614cf841fd37f",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 302,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "gateway-late-3": {
+    "completed_nodes": 302,
+    "compressed_sha256": "6c2c95a39126ca68fab08c5c00e27bcbb0af057ed96a4cc2d0791087b272700a",
+    "error": 0,
+    "fail": 4,
+    "junit_sha256": "c4aeb51ff66aa79424f5a55a04e762847d4f897fd4c1515bd27648df3b0878bb",
+    "pass": 298,
+    "scope": null,
+    "selected": 302,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "gateway171": {
+    "completed_nodes": 171,
+    "compressed_sha256": "9a19081ba7242ee78da793e4fc6eb776b3edb9b02d87ff787ac91f1cf14e376f",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "62d7b8099106db857cb36df55ae2d6a8d9b1ca70ec2f0b19657868d2b9ec609f",
+    "pass": 171,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 171,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "history136": {
+    "completed_nodes": 136,
+    "compressed_sha256": "6076bca03d4a69d35138eb06e2be16e0b0300f54a1c51bf1c4ee3cdc19b699b5",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "a7753c9a492ffbabcac4b8884ef0fe29ca35e4ea0e3e8fb3dfb97745e74bd14d",
+    "pass": 136,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 136,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "iol215": {
+    "completed_nodes": 215,
+    "compressed_sha256": "fa9145e12f1fcd593df4eb405ccb6d6f6b6c8b1ac9cb6efd66eeb793adc9991b",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "60608b7162b9ad943b985e43306bdccccf824f073fe530fcc88708795c17932e",
+    "pass": 215,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 215,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "release-late-1": {
+    "completed_nodes": 0,
+    "compressed_sha256": "4cea37370fcc43b09df5bdfe8d867721d7e344977c5acada4630309abd3602e6",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 259,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "release-late-2": {
+    "completed_nodes": 259,
+    "compressed_sha256": "e0c4d4a8cd3cbe16a222727ab5b94385b1ea30a533bc4d1f4ccb5e05565daf5a",
+    "error": 0,
+    "fail": 1,
+    "junit_sha256": "9cf794f10414e17300186ebf335dd10a13d9ec35affd5c5fa4ef1849b1182961",
+    "pass": 258,
+    "scope": null,
+    "selected": 259,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "release-late-3": {
+    "completed_nodes": 259,
+    "compressed_sha256": "d264175663ad55d9584d3862e20b5a2085583038efbabc84971d59b8be89aaee",
+    "error": 0,
+    "fail": 2,
+    "junit_sha256": "6d531938e14d9b72aa55dca188a89be9853a6fc5f75269734c9d65a15b5c7c6e",
+    "pass": 257,
+    "scope": null,
+    "selected": 259,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "release-late-4": {
+    "completed_nodes": 0,
+    "compressed_sha256": "3c4bd5afb66621fe39b335ba036c0afa42ae8368deba6b1d1cce3a48f8a556fb",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 258,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "release-late-5": {
+    "completed_nodes": 0,
+    "compressed_sha256": "29c239d8f0403d873f0c70c9331aabedce72d5caf18745ba2e9056df31046115",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 258,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "release-late-6": {
+    "completed_nodes": 258,
+    "compressed_sha256": "abb6240b4ed93834fb3566c9aecfba6444cbbe9ced2f90ab0579117dc533eb78",
+    "error": 0,
+    "fail": 1,
+    "junit_sha256": "3d0ea11c5ebfb7af2b5fa8cb0f210ec6a39c84106f2f70fa6d5499e55f0a6765",
+    "pass": 257,
+    "scope": null,
+    "selected": 258,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "release374": {
+    "completed_nodes": 374,
+    "compressed_sha256": "8c59502eb2ae1156fee6ce1d4524374ea3f96511f8c77d739d68889dac4eae03",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "14f64a1ab790f69ccf21d92275ef247234fcc765972ea04c62468863ae978afd",
+    "pass": 374,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 374,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "safety200": {
+    "completed_nodes": 200,
+    "compressed_sha256": "8b50bd4ba3009e4b803063dd5c72342e96ae470d0a1e03dc33c1ddc649aa4085",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "f11fc43533662889c8dbc09e61195080f1ae070a00c7bf228d54cdd6e8c6906d",
+    "pass": 200,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 200,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "shadow-late-0": {
+    "completed_nodes": 0,
+    "compressed_sha256": "4b8f5d409816fe8701e630da3620e9433ee9aa093b4bfca0aea517c65a1c2fc4",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 204,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "shadow-late-1": {
+    "completed_nodes": 0,
+    "compressed_sha256": "238aaf62c5730ef01e304ea4fa6596f4a177b422c56a48dd81e38dbe534cfad2",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": null,
+    "pass": 0,
+    "scope": null,
+    "selected": 199,
+    "skip": 0,
+    "status": "NO_VERIFICADO"
+  },
+  "shadow-late-2": {
+    "completed_nodes": 210,
+    "compressed_sha256": "c318e8109ea891440e25cb0f54be6907eaa0f44ace1eafadcb669f7433db6f35",
+    "error": 0,
+    "fail": 1,
+    "junit_sha256": "1a0b7fac7487b31d5066aec3b95a7b1a85dc547c25013c804ca6419aad1a9c37",
+    "pass": 209,
+    "scope": null,
+    "selected": 210,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "shadow-late-3": {
+    "completed_nodes": 206,
+    "compressed_sha256": "7a377bef95f6594383a3b00723ad7d48d95fa58d766624dd69c2c83a2355431e",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "aa59db8782970c8554a3a3b1f61e049c686221d961e082237fdc512e2b34e084",
+    "pass": 206,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 206,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  },
+  "shadow242": {
+    "completed_nodes": 242,
+    "compressed_sha256": "4c9eb98a9329159d4e930ea26e1dfbc6c40bb416b1daa06b641531ee54dfd6bf",
+    "error": 0,
+    "fail": 0,
+    "junit_sha256": "8408d63f34f72efc0e1248afdb47b4ca6bcac16497223191b77af650ffa43976",
+    "pass": 242,
+    "scope": {
+      "scope": "ACTIVE",
+      "sdk": {
+        "ppi-client": "ABSENT",
+        "signalrcoreppi": "ABSENT"
+      }
+    },
+    "selected": 242,
+    "skip": 0,
+    "status": "COMPLETE_JUNIT"
+  }
+}
