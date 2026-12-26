@@ -1989,7 +1989,7 @@ class Host:
         # An explicit PAUSE is durable across releases. Its original SHA/date
         # is provenance, not permission to rearm the current release.
         from scripts.rc6_operator_paper_rearm import PAUSE_STATUS, trusted_operator_pause
-        pause = trusted_operator_pause(now=datetime.now(timezone.utc), context="host")
+        pause = trusted_operator_pause(now=datetime.now(timezone.utc), context="rootless_host")
         require(isinstance(pause, dict) and pause.get("status") == PAUSE_STATUS and
                 CID.fullmatch(str(pause.get("receipt_sha256", ""))) and
                 all(type(pause.get(k)) is int and pause[k] > 0 for k in ("operator_comment_id", "rearm_run_id")),
@@ -2316,7 +2316,7 @@ class Host:
                 current.get("deferred_incomplete_pending") is None,
                 reason)
         at = now or datetime.now(timezone.utc)
-        pause = trusted_operator_pause(now=at, context="host")
+        pause = trusted_operator_pause(now=at, context="rootless_host")
         zone = ZoneInfo("America/Argentina/Buenos_Aires")
         try:
             issued = datetime.fromisoformat(pause["issued_at_ar"])
