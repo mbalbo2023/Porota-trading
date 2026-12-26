@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: efca43f3ec1394c09b9328a298f5f149c0e65a8a
+          ref: 407981f083634e1f2406bd7421d5ec63abdc97bb
           path: installed-code
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -38,8 +38,8 @@ jobs:
           repo=mbalbo2023/Porota-trading
           product=__PRODUCT_SHA__
           test "$(gh api repos/$repo/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = "$product"
-          test "$(git -C installed-code rev-parse HEAD)" = efca43f3ec1394c09b9328a298f5f149c0e65a8a
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 107a0c0722856325bb96ea2e01d248cf9a7d0895
+          test "$(git -C installed-code rev-parse HEAD)" = 407981f083634e1f2406bd7421d5ec63abdc97bb
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = f37451c0a2f96d6753c70e0ae0886a20aedb4d1a
           test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
           test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
           run=__DEPLOY_RUN__
@@ -69,7 +69,7 @@ jobs:
           from pathlib import Path
           tmp=Path(os.environ['RUNNER_TEMP'])
           receipt=json.loads((tmp/'runtime.json').read_bytes())
-          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'efca43f3ec1394c09b9328a298f5f149c0e65a8a','source_tree':'107a0c0722856325bb96ea2e01d248cf9a7d0895','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
+          expected={'deployment_sha':'__PRODUCT_SHA__','source_sha':'407981f083634e1f2406bd7421d5ec63abdc97bb','source_tree':'f37451c0a2f96d6753c70e0ae0886a20aedb4d1a','attempt':'__DEPLOY_RUN__-1','image_id':'__IMAGE_ID__'}
           assert all(receipt[k]==v for k,v in expected.items())
           assert receipt['deployment_phases']['physical_installation']['state']=='DESPLEGADO'
           assert receipt['deployment_phases']['initial_health']['state']=='VALIDADO_RUNTIME'
@@ -80,6 +80,107 @@ jobs:
           installed_at=receipt['deployment_phases']['physical_installation']['containers_started_at']
           probe+='\nINSTALLED='+repr(installed_at)+'\n'
           probe+=r'''
+          def shadow_work_projection(row, *, source, tree, worker_namespace_pid,
+                                     worker_started, observed_at):
+              """Allowlisted, source/worker-bound diagnostic. Never a freshness proof."""
+              import math
+              from datetime import datetime
+              def number(value):
+                  try:return type(value) in (int,float) and math.isfinite(value) and value>=0
+                  except OverflowError:return False
+              def invalid(reason):
+                  return {'state':'NO_VERIFICADO','reason':reason}
+              if not isinstance(row,dict):
+                  return invalid('SHADOW_WORK_RECEIPT_ABSENT')
+              if (row.get('schema')!='rc6.shadow-closed-work.v1' or
+                      row.get('source_sha')!=source or row.get('source_tree')!=tree or
+                      row.get('diagnostic_only') is not True or row.get('source_freshness_renewed') is not False):
+                  return invalid('SHADOW_WORK_BINDING_UNVERIFIED')
+              if type(row.get('worker_pid')) is not int or row['worker_pid']!=worker_namespace_pid:
+                  return invalid('SHADOW_WORK_PROCESS_UNVERIFIED')
+              try:
+                  measured=datetime.fromisoformat(row['measured_at'])
+                  if not (worker_started<=measured<=observed_at):
+                      return invalid('SHADOW_WORK_CLOCK_UNVERIFIED')
+              except (TypeError,ValueError,KeyError):
+                  return invalid('SHADOW_WORK_CLOCK_UNVERIFIED')
+              wall=row.get('cycle_wall_seconds')
+              cpu=row.get('cycle_cpu_seconds')
+              wait=row.get('next_wait_seconds')
+              overdue=row.get('overdue_recovery')
+              if not (number(wall) and (cpu is None or number(cpu)) and
+                      number(wait) and wait<=120 and type(overdue) is bool):
+                  return invalid('SHADOW_WORK_TOTALS_UNVERIFIED')
+              stages=row.get('stages')
+              stage_names={'idle_allocator','batch_frontier','batch_frontier_after',
+                  'spot_exit_replay','legacy_family','legacy_tenure','deferred_learning',
+                  'cold_park','cold_drain_before','source_probe','source_deep','hot_cut',
+                  'cold_drain_after','cold_prune','source_after'}
+              stage_metrics=('calls','wall_seconds','cpu_seconds','block_inputs',
+                             'block_outputs','major_faults','process_peak_rss_kib')
+              stage_ints={'calls','block_inputs','block_outputs','major_faults','process_peak_rss_kib'}
+              if not isinstance(stages,dict) or not stages or not set(stages)<=stage_names:
+                  return invalid('SHADOW_WORK_STAGES_UNVERIFIED')
+              stage_projection={}
+              for name, values in stages.items():
+                  if (not isinstance(values,dict) or not all(
+                          number(values.get(k)) and (k not in stage_ints or type(values[k]) is int)
+                          for k in stage_metrics)):
+                      return invalid('SHADOW_WORK_STAGE_METRICS_UNVERIFIED')
+                  stage_projection[name]={k:values[k] for k in stage_metrics}
+              result={'state':'OBSERVED_DIAGNOSTIC','measured_at':measured.isoformat(),
+                  'cycle_wall_seconds':wall,'cycle_cpu_seconds':cpu,'next_wait_seconds':wait,
+                  'overdue_recovery':overdue,'stages':stage_projection,
+                  'worker_identity_verified':True,'source_freshness_renewed':False,
+                  'cycle_kind':'OVERDUE_RECOVERY_SCHEDULED' if overdue else 'WORK_CYCLE'}
+              if 'batch_admission' in row:
+                  admission=row['batch_admission']
+                  if (not isinstance(admission,dict) or
+                          admission.get('decision') not in {'WAIT_EXISTING_PROOF_RECONCILIATION','ARMED_AFTER_RECONCILIATION'} or
+                          admission.get('prior_proof_kind') not in {'EXACT_IDLE','EXISTING_STALLED_RETRY','EXISTING_UNVERIFIED_RETRY'} or
+                          admission.get('source_equality_proven') is not False or
+                          not number(admission.get('next_full_check_in_seconds')) or
+                          admission['next_full_check_in_seconds']>120):
+                      return invalid('SHADOW_WORK_ADMISSION_UNVERIFIED')
+                  result['batch_admission']={k:admission[k] for k in
+                      ('decision','prior_proof_kind','source_equality_proven','next_full_check_in_seconds')}
+                  result['cycle_kind']=('WAIT_EXISTING_PROOF' if
+                      admission['decision']=='WAIT_EXISTING_PROOF_RECONCILIATION' else 'RECONCILED_ARM')
+              # PIDs, paths, unrecognized keys, arbitrary reason text and raw evidence
+              # are never returned; per-stage ru_maxrss is a process lifetime peak.
+              return result
+
+          def shadow_work_window(before, after, *, before_identity, after_identity,
+                                 sample_started, sample_finished, native_closed_before,
+                                 native_closed_after):
+              """Distinguish a completed receipt from a merely scheduled recovery wait."""
+              from datetime import datetime, timedelta
+              result={'state':'NO_VERIFICADO','before':before,'after':after,
+                  'sample_started_at':sample_started.isoformat(),'sample_finished_at':sample_finished.isoformat(),
+                  'all_native_windows_closed_at_endpoints':native_closed_before is True and native_closed_after is True,
+                  'same_worker_at_endpoints':before_identity is not None and before_identity==after_identity,
+                  'wait_is_scheduled_not_proof_of_actual_sleep':True}
+              if not result['all_native_windows_closed_at_endpoints']:
+                  return {**result,'reason':'SHADOW_WORK_NATIVE_WINDOWS_UNVERIFIED'}
+              if not result['same_worker_at_endpoints']:
+                  return {**result,'reason':'SHADOW_WORK_PROCESS_CHANGED_OR_UNVERIFIED'}
+              latest=after
+              if latest.get('state')!='OBSERVED_DIAGNOSTIC':
+                  return {**result,'reason':'SHADOW_WORK_AFTER_RECEIPT_UNVERIFIED'}
+              measured=datetime.fromisoformat(latest['measured_at'])
+              if measured>sample_finished:
+                  return {**result,'reason':'SHADOW_WORK_RECEIPT_AFTER_SAMPLE'}
+              # The file records a *completed* cycle and the intended next wait, not
+              # the active stage at every instant. Do not attribute the whole physical
+              # sample to that cycle, or promise zero CPU during its planned pause.
+              scheduled_until=measured+timedelta(seconds=latest['next_wait_seconds'])
+              overlap=max(0.0,(min(sample_finished,scheduled_until)-max(sample_started,measured)).total_seconds())
+              return {**result,'state':'OBSERVED_DIAGNOSTIC_NOT_CAUSAL_ATTRIBUTION',
+                  'completion_relation':'DURING_SAMPLE' if measured>=sample_started else 'BEFORE_SAMPLE',
+                  'same_completion_receipt':(before.get('state')=='OBSERVED_DIAGNOSTIC' and
+                      before.get('measured_at')==latest['measured_at']),
+                  'scheduled_wait_overlap_seconds':round(overlap,6),
+                  'cycle_kind':latest['cycle_kind']}
           def post_audit():
               import pwd, sqlite3, sys
               from contextlib import closing
@@ -154,14 +255,74 @@ jobs:
                       assert ctr['State']['Running'] is True and ctr['Image']==IMAGE
                       result[role]=ctr['State']['Pid']
                   return result
+              from cg_paper_workspace import artifact_root
+              from rc6_shadow_runtime.learning_clock import downstream_learning_closed
+              from rc6_shadow_runtime.persistence import streamed_digest
+              from datetime import timedelta
+              artifact=artifact_root(dbpath)
+              def read_shadow_work(snapshot):
+                  identity=None
+                  try:
+                      shadow=[(pid,birth) for (pid,birth),v in snapshot.get('_processes',{}).items()
+                              if v.get('container')=='shadow' and v.get('role')=='SHADOW']
+                      assert len(shadow)==1
+                      identity=shadow[0]
+                      pid,birth=identity
+                      # Worker writes os.getpid() inside the container namespace.
+                      # Bind it to the host census without exporting either PID.
+                      status=_bounded_file('/proc/'+str(pid)+'/status',32768)
+                      matches=[line.split()[1:] for line in status.splitlines() if line.startswith('NSpid:')]
+                      assert len(matches)==1 and matches[0] and all(x.isdecimal() for x in matches[0])
+                      namespace_pid=int(matches[0][-1])
+                      assert namespace_pid>0
+                      observed_at=datetime.now(timezone.utc)
+                      uptime=float(_bounded_file('/proc/uptime',128).split()[0])
+                      age=uptime-birth/os.sysconf('SC_CLK_TCK')
+                      assert age>=0
+                      started=observed_at-timedelta(seconds=age)
+                      # Open an existing exact regular file with no writer lock,
+                      # creation, symlink following, FIFO/device IO or unbounded read.
+                      path=artifact/'dynamic-shadow'/'closed-work.json'
+                      assert not any(p.is_symlink() for p in (path,*path.parents))
+                      fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                      with os.fdopen(fd,'rb') as stream:
+                          st=os.fstat(stream.fileno()); named=path.lstat()
+                          assert stat.S_ISREG(st.st_mode) and st.st_nlink==1
+                          assert (st.st_dev,st.st_ino)==(named.st_dev,named.st_ino)
+                          assert st.st_size<=16384
+                          raw=stream.read(16385)
+                      assert len(raw)<=16384
+                      envelope=json.loads(raw)
+                      row=envelope.get('payload')
+                      assert envelope.get('digest')==streamed_digest(row)
+                      observed_at=datetime.now(timezone.utc)
+                      return shadow_work_projection(row,source=SOURCE,tree=TREE,
+                          worker_namespace_pid=namespace_pid,worker_started=started,
+                          observed_at=observed_at),identity
+                  except Exception:
+                      # No raw exception/path/account or partial metric can leak.
+                      return {'state':'NO_VERIFICADO','reason':'SHADOW_WORK_READ_UNVERIFIED'},identity
+              def native_learning_closed(at):
+                  try:return downstream_learning_closed(at) is True
+                  except Exception:return False
               guard=guarded_state()
               initial=pids()
+              sample_started=datetime.now(timezone.utc)
               before=resource_snapshot(dbpath,initial)
+              closed_before=native_learning_closed(sample_started)
+              shadow_work_before,shadow_identity_before=read_shadow_work(before)
               start=time.monotonic()
               time.sleep(max(0,30-(time.monotonic()-start)))
               after_pids=pids()
               assert after_pids==initial
               after=resource_snapshot(dbpath,after_pids)
+              sample_finished=datetime.now(timezone.utc)
+              closed_after=native_learning_closed(sample_finished)
+              shadow_work_after,shadow_identity_after=read_shadow_work(after)
+              shadow_work=shadow_work_window(shadow_work_before,shadow_work_after,
+                  before_identity=shadow_identity_before,after_identity=shadow_identity_after,
+                  sample_started=sample_started,sample_finished=sample_finished,
+                  native_closed_before=closed_before,native_closed_after=closed_after)
               resources=resource_delta(before,after)
               assert 29.9<=resources['elapsed_s']<=60
               def optional(fn):
@@ -338,8 +499,6 @@ jobs:
               env=parse_env('\n'.join(shadow_ctr['Config']['Env']))
               enabled={'true':True,'false':False}.get(env.get('POROTA_SHADOW_DEFERRED_LEARNING','false').lower())
               assert type(enabled) is bool
-              from cg_paper_workspace import artifact_root
-              artifact=artifact_root(dbpath)
               now=datetime.now(timezone.utc)
               def custody_status():
                   from scripts.rc6_deferred_deploy_continuity import observe
@@ -439,7 +598,7 @@ jobs:
                   current,_=read_release_state(user)
                   assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
               assert pids()==initial
-              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'cold2_custody_metadata':cold,'counterfactual_current':cf,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
           try:
               print(json.dumps(post_audit(),allow_nan=False))
           except Exception as error:
@@ -481,6 +640,7 @@ jobs:
               if row.get('active') in {'active','activating','failed'}:
                   log('POST_AUDIT_ACTIVE_SERVICE',{'unit':unit,**row})
           log('POST_AUDIT_CUSTODY',data['shadow_custody'])
+          log('POST_AUDIT_SHADOW_STAGES',data['shadow_work_stages'])
           log('POST_AUDIT_COLD2',data['cold2_custody_metadata'])
           log('POST_AUDIT_COUNTERFACTUAL',data['counterfactual_current'])
           log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
