@@ -129,9 +129,14 @@ def _root_owned_receipt(directory, *, with_raw=False, receipt_name=None):
         os.close(fd)
 
 
-def rootless_host_operator_directory(directory=None):
-    """Resolve only the actual SSH account's private host authority, read-only."""
-    if os.environ.get("POROTA_RUNTIME_BACKEND") != "ROOTLESS":
+def rootless_host_operator_directory(directory=None, *, explicit=False):
+    """Resolve only the actual SSH account's private host authority, read-only.
+
+    Canonical rootless host callers select their backend explicitly; the normal
+    Actions SSH command does not inherit the scheduler's backend environment.
+    This does not affect the legacy host or runtime authority selection.
+    """
+    if not explicit and os.environ.get("POROTA_RUNTIME_BACKEND") != "ROOTLESS":
         return None
     from scripts.porota_rootless_host import Identity, Hold, no_alias
     from scripts.porota_operator_intent import private_directory
@@ -151,7 +156,12 @@ def rootless_host_operator_directory(directory=None):
 
 
 def _operator_receipt(directory, context, *, with_raw=False, legacy_reader=_root_owned_receipt):
-    private = rootless_host_operator_directory(directory) if context == "host" else None
+    if context == "rootless_host":
+        private = rootless_host_operator_directory(directory, explicit=True)
+        if private is None:  # explicit authority must never fall back to legacy
+            raise ValueError("OPERATOR_ROOTLESS_DIRECTORY_REQUIRED")
+    else:
+        private = rootless_host_operator_directory(directory) if context == "host" else None
     if private is not None:
         from scripts.porota_operator_intent import private_read
         raw = private_read(private / RECEIPT_NAME)
@@ -225,7 +235,7 @@ def trusted_operator_pause(*, now, context="host", directory=None):
     never trusts an old A176 pause as proof of a new operator action. Safe for
     preopen reporting even when current release and marker are degraded.
     """
-    if context not in {"host", "runtime"} or not isinstance(now, datetime) or now.tzinfo is None:
+    if context not in {"host", "rootless_host", "runtime"} or not isinstance(now, datetime) or now.tzinfo is None:
         return None
     try:
         receipt, raw = _operator_receipt(directory, context, with_raw=True)

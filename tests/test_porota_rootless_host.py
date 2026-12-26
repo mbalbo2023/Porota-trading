@@ -82,6 +82,56 @@ class RootlessContracts(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
 
+    def test_rootless_cold2_reads_private_pause_without_scheduler_environment(self):
+        # The ordinary Actions SSH host command has no backend variable. Use
+        # the real private authority reader and only substitute the OS account
+        # home for this fixture; mock-free file validation, hash and timestamps.
+        from scripts import rc6_operator_paper_rearm as intent
+        from scripts import porota_operator_intent as storage
+        identity = host.Identity(os.getuid(), os.getgid(), "fixture", self.base)
+        now = datetime.now(ZoneInfo("America/Argentina/Buenos_Aires"))
+        directory = storage.private_directory(identity.operator)
+        receipt = {
+            "schema": intent.REARM_SCHEMA, "status": intent.PAUSE_STATUS,
+            "candidate_sha": SHA, "candidate_tree_sha": TREE,
+            "operator_comment_id": 123, "operator_github_login": "mbalbo2023",
+            "rearm_run_id": 456, "issued_at_ar": (now - timedelta(days=3)).isoformat(),
+        }
+        raw = json.dumps(receipt, sort_keys=True).encode()
+        path = directory / intent.RECEIPT_NAME
+        storage.atomic_write(path, raw)
+        with patch.object(host.Identity, "current", return_value=identity), \
+             patch.object(intent, "OPERATOR_DIR_HOST", self.base / "absent-legacy-authority"), \
+             patch.dict(os.environ, {}, clear=True):
+            # Reproduces the old branch: host context incorrectly chooses the
+            # legacy authority when imported by the non-scheduler CLI.
+            self.assertIsNone(intent.trusted_operator_pause(now=now, context="host"))
+            proof = host.Host.cold2_pause()
+            self.assertEqual(proof["receipt_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(proof["operator_comment_id"], 123)
+            self.assertEqual(proof["rearm_run_id"], 456)
+            self.assertNotIn("POROTA_RUNTIME_BACKEND", os.environ)
+            self.assertEqual(path.read_bytes(), raw)
+            # A different backend marker cannot redirect this explicit
+            # rootless-host reader or permit the legacy PAUSE as a substitute.
+            os.environ["POROTA_RUNTIME_BACKEND"] = "LEGACY"
+            self.assertEqual(host.Host.cold2_pause(), proof)
+            self.assertIsNone(intent.trusted_operator_pause(
+                now=now, context="rootless_host", directory=self.base))
+            path.chmod(0o644)
+            with self.assertRaisesRegex(host.Hold, "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED"):
+                host.Host.cold2_pause()
+            path.chmod(0o600)
+            for change in ({"status": intent.REARM_STATUS},
+                           {"operator_github_login": "someone-else"},
+                           {"issued_at_ar": (now + timedelta(days=1)).isoformat()}):
+                storage.atomic_write(path, json.dumps({**receipt, **change}).encode())
+                with self.assertRaisesRegex(host.Hold, "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED"):
+                    host.Host.cold2_pause()
+            path.unlink()
+            with self.assertRaisesRegex(host.Hold, "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED"):
+                host.Host.cold2_pause()
+
     def test_maintenance_provisional_requires_same_day_exact_pause_and_zero_inventory(self):
         continuity = importlib.import_module("scripts.rc6_deferred_deploy_continuity")
         intent = importlib.import_module("scripts.rc6_operator_paper_rearm")
