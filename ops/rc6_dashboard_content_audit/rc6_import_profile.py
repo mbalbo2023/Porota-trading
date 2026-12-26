@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import signal
 import subprocess
 import sys
@@ -29,7 +30,7 @@ TARGETS = (*DEFAULT_TARGETS, "rc6_paper_operational_selector",
            "bn_telegram_bus", "bl_candle_engine", "cf_intraday_scalping",
            "di_caucion_cash_sweep_runtime_hf6", "rc6_performance.capture",
            "rc6_futures_visor")
-SCHEMA = "rc6.import-only-profile.v1"
+SCHEMA = "rc6.import-only-profile.v2"
 MAX_CHILD_OUTPUT = 512 * 1024
 MARKER = b"RC6_IMPORT_PROFILE="
 NATIVE_THREADS = {key: "1" for key in (
@@ -45,6 +46,10 @@ SAFE_PROFILE = {
     "ALLOW_REAL_ORDERS": "false",
     "TZ": "America/Argentina/Buenos_Aires",
 }
+MAX_STACK_FRAMES = 10
+MAX_ATTEMPT_SAMPLES = 8
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_.<>-]{1,128}$")
+SAFE_SOURCE_PATH = re.compile(r"^[A-Za-z0-9_./+-]{1,220}$")
 SMAPS = ("Rss", "Pss", "Private_Clean", "Private_Dirty",
          "Private_Hugetlb", "Swap", "SwapPss")
 
@@ -116,18 +121,78 @@ def native_mapping_roots():
 
 
 class BoundedSink:
-    """Suppress target module Python output without retaining its contents."""
-    def __init__(self):
+    """Suppress target Python output; keep native fd valid for faulthandler."""
+    def __init__(self, original):
         self.characters = 0
+        self.fd = original.fileno()
+        self.encoding = original.encoding
+        self.errors = original.errors
     def write(self, text):
         self.characters += len(text)
         return len(text)
     def flush(self):
         pass
+    def fileno(self):
+        # Real stderr/stdout fd already points to bounded child's output file.
+        # Never invoke a fake fd sink: faulthandler.enable() needs a valid fd.
+        return self.fd
+    def isatty(self):
+        return False
 
 
-def side_effect_guard():
+def _safe_name(value):
+    return value if isinstance(value, str) and SAFE_NAME.fullmatch(value) else "REDACTED"
+
+
+def diagnostic_frame(frame, lineno, app_root):
+    """Emit only trusted source-relative path, module and line; never locals/args."""
+    code = frame.f_code
+    path = code.co_filename
+    root = str(app_root).rstrip("/")
+    stdlib = str(Path(os.__file__).parent).rstrip("/")
+    if path == str(Path(__file__).resolve()):
+        scope, relative = "PROFILER", "rc6_import_profile.py"
+    elif path.startswith(root+"/"):
+        scope, relative = "APP", path[len(root)+1:]
+    elif path.startswith(stdlib+"/site-packages/"):
+        scope, relative = "SITE_PACKAGE", path[len(stdlib)+15:]
+    elif path.startswith(stdlib+"/"):
+        scope, relative = "STDLIB", path[len(stdlib)+1:]
+    elif path.startswith("<frozen ") and path.endswith(">"):
+        scope, relative = "FROZEN", None
+    else:
+        scope, relative = "OTHER", None
+    if relative is not None and (not SAFE_SOURCE_PATH.fullmatch(relative) or
+                                 ".." in relative.split("/")):
+        scope, relative = "OTHER", None
+    # Unknown/foreign frames must not disclose arbitrary module/path names.
+    module = _safe_name(frame.f_globals.get("__name__")) if scope != "OTHER" else "REDACTED"
+    return {"scope": scope, "source": relative, "module": module,
+            "line": int(lineno), "function": _safe_name(code.co_name) if scope != "OTHER" else "REDACTED"}
+
+
+def diagnostic_live_stack(frame, app_root):
+    result = []
+    while frame is not None and len(result) < MAX_STACK_FRAMES:
+        result.append(diagnostic_frame(frame, frame.f_lineno, app_root))
+        frame = frame.f_back
+    return result
+
+
+def diagnostic_exception_stack(tb, app_root):
+    result = []
+    while tb is not None:
+        result.append(diagnostic_frame(tb.tb_frame, tb.tb_lineno, app_root))
+        if len(result) > MAX_STACK_FRAMES:
+            result.pop(0)
+        tb = tb.tb_next
+    return result
+
+
+def side_effect_guard(app_root):
     attempts = Counter()
+    event_counts = Counter()
+    samples = []
     network_events = {"socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
                       "socket.gethostbyaddr", "socket.getnameinfo", "socket.sendto",
                       "socket.sendmsg", "socket.bind"}
@@ -154,29 +219,37 @@ def side_effect_guard():
                 reason = "WRITABLE_OPEN_ATTEMPT"
         if reason:
             attempts[reason] += 1
-            # Do not expose raw paths, payloads, endpoints, secret data or args.
+            event_counts[event] += 1
+            if len(samples) < MAX_ATTEMPT_SAMPLES:
+                # All events are fixed allowlisted names (including writable "open").
+                # Only relative source frames; no raw args, addresses or exception text.
+                samples.append({"reason": reason, "event": event,
+                                "stack": diagnostic_live_stack(sys._getframe(1), app_root)})
             raise PermissionError(reason)
     sys.addaudithook(guard)
-    return attempts
+    return attempts, event_counts, samples
 
 
 def child(target, app_root):
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_CHILD_OUTPUT, MAX_CHILD_OUTPUT))
     # -I and -B isolate startup; the caller supplies the verified source root.
-    sys.path.insert(0, str(Path(app_root).resolve()))
+    app_root = Path(app_root).resolve()
+    sys.path.insert(0, str(app_root))
     before_names = set(sys.modules)
     before = memory()
     before_native = native_mapping_roots()
-    attempts = side_effect_guard()
-    sink = BoundedSink()
+    attempts, event_counts, attempt_samples = side_effect_guard(app_root)
+    stdout_sink, stderr_sink = BoundedSink(sys.stdout), BoundedSink(sys.stderr)
     error_type = None
+    error_frames = []
     t0 = time.monotonic_ns()
-    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+    with contextlib.redirect_stdout(stdout_sink), contextlib.redirect_stderr(stderr_sink):
         try:
             if target != "stdlib":
                 importlib.import_module(target)
         except Exception as exc:
-            error_type = type(exc).__name__
+            error_type = _safe_name(type(exc).__name__)
+            error_frames = diagnostic_exception_stack(exc.__traceback__, app_root)
     elapsed_ms = (time.monotonic_ns() - t0) / 1_000_000
     after_names = set(sys.modules)
     after = memory()
@@ -191,8 +264,12 @@ def child(target, app_root):
              "OBSERVED_IMPORT_ONLY" if measured else "NO_VERIFICADO")
     report = {
         "target": target, "state": state, "elapsed_ms": round(elapsed_ms, 3),
-        "error_type": error_type, "side_effect_attempts": dict(attempts),
-        "python_output_characters_suppressed": sink.characters,
+        "error_type": error_type, "error_frames": error_frames,
+        "side_effect_attempts": dict(attempts),
+        "side_effect_event_counts": dict(event_counts),
+        "side_effect_samples": attempt_samples,
+        "side_effect_samples_truncated": sum(attempts.values()) > len(attempt_samples),
+        "python_output_characters_suppressed": stdout_sink.characters + stderr_sink.characters,
         "modules_before": len(before_names), "modules_after": len(after_names),
         "new_module_count": len(after_names-before_names),
         "removed_module_count": len(before_names-after_names),
@@ -297,6 +374,7 @@ def main():
               "targets": targets, "runs": runs, "limitations": [
                   "Disk or wheel bytes are not RSS/PSS/USS; process role was not started.",
                   "Native library side effects can evade Python audit hook: external read-only and network-none required.",
+                  "Event stacks contain bounded validated source-relative module/code/line only, no arguments, locals, provider addresses or exception body.",
                   "Thread count changes indicate non-baseline behavior; no thread lifetime inference.",
                   "PSS is sample-time proportional sharing; no cross-process sum without same-time sample.",
                   "Import failure or side-effect block is not proof the role itself breaks in installed runtime.",
