@@ -95,14 +95,28 @@ def image_inventory(path, image_id):
         required("sha256:" + hashlib.sha256(raw_config).hexdigest() == image_id, "IMAGE_ID_MISMATCH")
         config = json.loads(raw_config)
         layers = [canonical_name(n) for n in image["Layers"]]
-        required(len(layers) == len(set(layers)) and len(layers) == len(config["rootfs"]["diff_ids"]), "IMAGE_LAYER_SCOPE")
+        diff_ids = config["rootfs"]["diff_ids"]
+        required(isinstance(diff_ids, list) and all(isinstance(v, str) and
+                 re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in diff_ids),
+                 "IMAGE_DIFF_ID_FORMAT")
+        counts = f"layers={len(layers)} unique_members={len(set(layers))} diff_ids={len(diff_ids)}"
+        required(len(layers) == len(diff_ids), "IMAGE_LAYER_SCOPE: " + counts)
+        # Docker may reference an identical immutable layer archive multiple
+        # times. It is stored once, but each reference contributes a diff ID
+        # and must be applied at its own position in rootfs/history.
+        diff_by_member = {}
+        for member, diff_id in zip(layers, diff_ids):
+            required(member in by_name, "IMAGE_LAYER_MEMBER_MISSING: " + counts)
+            required(diff_by_member.setdefault(member, diff_id) == diff_id,
+                     "IMAGE_REPEATED_LAYER_DIFF_ID_CONFLICT: " + counts)
         history = [h for h in config.get("history", []) if not h.get("empty_layer")]
-        required(len(history) == len(layers), "IMAGE_HISTORY_LAYER_SCOPE")
+        required(len(history) == len(layers),
+                 "IMAGE_HISTORY_LAYER_SCOPE: " + counts + f" history_nonempty={len(history)}")
         # Scan in archive-offset order to avoid decompressing the outer gzip
         # separately for each layer. Apply the results in canonical layer order.
         scans = {}
         members_seen = 0
-        for name in sorted(layers, key=lambda n: by_name[n].offset_data):
+        for name in sorted(set(layers), key=lambda n: by_name[n].offset_data):
             outer_member = by_name[name]
             required(outer_member.isfile(), "IMAGE_LAYER_NOT_REGULAR")
             changes = []
@@ -154,8 +168,15 @@ def image_inventory(path, image_id):
             for p in tuple(directories):
                 if p.startswith(target + "/") or (not descendants_only and p == target):
                     directories.discard(p)
+        remaining = Counter(layers)
+        seen_layer_blobs = set()
         for i, name in enumerate(layers):
-            changes = scans.pop(name)
+            reused_layer_blob = name in seen_layer_blobs
+            seen_layer_blobs.add(name)
+            changes = scans[name]
+            remaining[name] -= 1
+            if not remaining[name]:
+                scans.pop(name)
             cmd = history[i].get("created_by", "")
             label = ("RECURSIVE_CHOWN" if "chown -R" in cmd else
                      "COPY" if re.search(r"\bCOPY\b", cmd) else "OTHER")
@@ -182,6 +203,8 @@ def image_inventory(path, image_id):
                         metrics["identical_path_payload_bytes"] += row["bytes"]
                         metrics["identical_path_payload_files"] += 1
                         duplicate_per_path[p[len(APP):]] += row["bytes"]
+                        if not reused_layer_blob:
+                            metrics["identical_path_distinct_blob_bytes"] += row["bytes"]
                         if (prior.get("uid"), prior.get("gid")) != (row["uid"], row["gid"]):
                             metrics["identical_payload_owner_changed_bytes"] += row["bytes"]
                 # A known directory replacement may remove a subtree.
@@ -195,7 +218,10 @@ def image_inventory(path, image_id):
                     directories.add(str(parent))
                     parent = parent.parent
                 final[p] = row
-            layer_rows.append({"index": i, "kind": label, "archive_member_bytes": by_name[name].size, **metrics})
+            layer_rows.append({"index": i, "kind": label,
+                               "archive_member_bytes": by_name[name].size,
+                               "archive_member_unique_bytes": 0 if reused_layer_blob else by_name[name].size,
+                               "reused_layer_blob": reused_layer_blob, **metrics})
         app, deps = [], []
         for p, body in sorted(final.items()):
             prefix = scope(p)
@@ -287,11 +313,15 @@ def main():
         "site_package_dist_info": sorted({r["path"].split("/")[0] for r in deps if r["path"].split("/")[0].endswith(".dist-info")}),
         "runtime_bundle_inputs_missing_or_different": runtime_missing,
         "source_files": source, "image_app_files": app,
-        "image_layers": layers, "same_path_repeated_layer_payload_bytes": sum(duplicate_path.values()),
+        "image_layers": layers, "image_layer_reference_count": len(layers),
+        "image_unique_layer_blob_count": sum(not row["reused_layer_blob"] for row in layers),
+        "same_path_repeated_layer_payload_bytes": sum(duplicate_path.values()),
+        "same_path_distinct_layer_blob_payload_bytes": sum(row.get("identical_path_distinct_blob_bytes", 0) for row in layers),
         "same_path_repeated_layer_payload": dict(duplicate_path.most_common()),
         "identical_content_different_path_groups": duplicate_groups,
         "declared_python_reachability_counts": dict(classifications), "declared_python_reachability": reachability,
         "limitations": ["layer bytes are uncompressed member payload/logical sizes, not physical Docker disk usage",
+                        "repeated layer references are applied logically each time; archive_member_unique_bytes excludes reused blobs",
                         "hardlinks have zero payload bytes; no disk allocation inference",
                         "reachability is declared wiring, not observed process loads or removal authority",
                         "legacy evidence, conditional import paths and host policies remain protected"],
