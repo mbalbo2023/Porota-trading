@@ -167,6 +167,36 @@ productive_scope:
         self.assertNotIn("PRIVATE", json.dumps(receipt))
         self.assertEqual(json.loads(output.read_text()), receipt)
 
+    def test_governed_red_scan_progress_and_final_receipt_never_pass(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        output = self.root / "receipt.json"
+        diagnostic = {
+            "schema": "rc6.ci.red-diagnostic-scan.v1", "status": "RED",
+            "complete": False, "shard_count": 16, "attempted_shards": 1,
+            "subsets": [{"index": 0, "scope": "ACTIVE", "status": "RED",
+                         "reason": "SHARD_PYTEST_NONZERO", "completed_failed_subset": True,
+                         "failed_test_bases": ["tests/test_porota_ci.py::test_case"],
+                         "failed_test_bases_truncated": False, "test_failure_details": []}]}
+        def complete_red(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 0, 0)
+            kwargs["diagnostic_progress"](diagnostic)
+            in_progress = json.loads(output.read_text())
+            self.assertEqual(in_progress["status"], "FAIL")
+            self.assertEqual(in_progress["diagnostic_scan"], diagnostic)
+            kwargs["progress"]("SHARD_RUNNING", 1, 0)
+            self.assertEqual(json.loads(output.read_text())["diagnostic_scan"], diagnostic)
+            failure = ParallelRunnerRed("SHARD_PYTEST_NONZERO", completed_failed_subset=True)
+            failure.diagnostic_scan = {**diagnostic, "complete": True, "attempted_shards": 16}
+            raise failure
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=complete_red):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["runner_phase"], "GOVERNED_SHARD_QUORUM_REJECTED")
+        self.assertTrue(receipt["diagnostic_scan"]["complete"])
+        self.assertEqual(receipt["diagnostic_scan"]["attempted_shards"], 16)
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
     def test_governed_sessionfinish_red_carries_exact_scope_reason_not_test_failure(self):
         module = importlib.import_module("scripts.porota_ci")
         from scripts.rc6_ci_parallel_runner import ParallelRunnerRed

@@ -406,7 +406,40 @@ def test_shared_exit_lab_uses_actual_dependency_or_explicitly_reports_missing():
                for c in partial['entry_hour_cohorts'])
 
 
-def test_shadow_runner_persists_preopen_and_outside_basket_anomaly_path(wire):
+class SyntheticBenchmarkReader:
+    """Test-only reader over wire's intercepted HTTPAdapter, not retired SDK."""
+    def __init__(self, api_key, api_secret, *, budget):
+        import requests
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.metrics = dict(http_allowed=0, http_blocked=0, login_calls=0,
+                            authenticated=False)
+
+    def _request(self, method, endpoint, **kwargs):
+        response = self.session.request(method, "https://synthetic.invalid/" + endpoint,
+                                        timeout=1, **kwargs)
+        assert response.status_code == 200
+        self.metrics["http_allowed"] += 1
+        return response.json()
+
+    def login_once(self):
+        self._request("POST", "loginapi")
+        self.metrics.update(login_calls=1, authenticated=True)
+
+    def current(self, ticker, instrument_type, settlement):
+        return self._request("GET", "current", params={"ticker":ticker})
+
+    def book(self, ticker, instrument_type, settlement):
+        return self._request("GET", "book", params={"ticker":ticker})
+
+    def intraday(self, ticker, instrument_type, settlement):
+        return self._request("GET", "intraday", params={"ticker":ticker})
+
+    def close(self):
+        self.session.close()
+
+
+def _shadow_anomaly_inputs(wire):
     assets=catalog(25); target=assets[-1]
     preopen=OPEN-timedelta(minutes=10)
     bundle={'safety':{'mode':'PRODUCTION_PAPER','real_orders_sent':0,'real_routes':'NOT_CALLED'},
@@ -415,17 +448,58 @@ def test_shadow_runner_persists_preopen_and_outside_basket_anomaly_path(wire):
         'history':sum([daily(a) for a in assets[:-1]],[]),'preopen_observations':sum([quotes(a) for a in assets[:-1]],[])}
     before=run_shadow(bundle)
     from tests.test_rc6_dynamic_tradeability import profiles,intraday
-    measured=measure(wire,batches=(20,),cadence_seconds=1)
+    measured=measure(wire,batches=(20,),cadence_seconds=1,reader_factory=SyntheticBenchmarkReader)
+    # Exercise the complete benchmark receipt and the real capacity verifier.
+    # It is synthetic fixture evidence only, never a market measurement.
+    assert measured['status']=='OPEN_OBSERVATIONS_RECORDED' and measured['market_phase']=='OPEN'
+    assert measured['evidence_digest']==digest({k:v for k,v in measured.items() if k!='evidence_digest'})
+    assert measured['wire_metrics']['requests']==len(wire[1])==len(measured['observations'])+1
     at=wire[0].now()+timedelta(seconds=2)
     bundle.update(as_of=at.isoformat(),capacity_report=measured,intraday_history=profiles(target))
     bundle['observations']=[{'identity':identity(target),'source':'SHADOW_TEST_RADAR','source_at':r['observed_at'],
         'received_at':r['published_at'],'useful':True,'fields':{k:r[k] for k in ('cumulative_volume','price','trades','spread_bps')},
         'volume_unit':'SHARES'} for r in [intraday(target,'2026-10-05',25,volume=80),intraday(target,'2026-10-05',30,volume=400)]]
+    return bundle, before, identity(target)
+
+
+def _assert_shadow_anomaly(bundle, before, target):
     after=run_shadow(bundle,previous={'engines':before['engines'],'frozen':before['frozen']})
-    assert after['events']['events'][0]['promotion_candidate']
-    assert 'RVOL_ANOMALY' in after['events']['events'][0]['reason_codes']
-    assert after['engines']['SCALPING']['telemetry'][-1]['state']=='WARM'
-    assert after['frozen']==before['frozen'] and after['real_orders_sent']==0
+    event=next(e for e in after['events']['events'] if tuple(e['identity'])==target)
+    assert event['promotion_candidate'] and 'RVOL_ANOMALY' in event['reason_codes']
+    assert after['frozen']==before['frozen']
+    assert after['real_orders_sent']==0 and after['real_routes']=='NOT_CALLED'
+    scalping=after['engines']['SCALPING']
+    assert scalping['phase']=='OPEN'
+    row=next(r for r in scalping['telemetry'] if tuple(r['identity'])==target)
+    assert row['signal_result']=='NOT_READY' and row['entry_authority'] is False
+    assert row['paper_result']=='NOT_CALLED' and row['risk_result']=='NOT_CALLED'
+    return after, scalping, row
+
+
+def test_shadow_runner_persists_preopen_and_outside_basket_anomaly_path(wire):
+    bundle, before, target=_shadow_anomaly_inputs(wire)
+    after, scalping, row=_assert_shadow_anomaly(bundle,before,target)
+    assert scalping['capacity']['status']=='SHADOW_RECOMMENDATION'
+    assert scalping['capacity']['safe_limit']>0
+    assert scalping['capacity']['evidence_digest']==bundle['capacity_report']['evidence_digest']
+    assert row['state']=='WARM'
+    assert 'RVOL_ANOMALY' in row['promotion_reasons'] and row['promoted_at'] is not None
+
+
+def test_shadow_runner_anomaly_without_verified_capacity_remains_discovery(wire):
+    bundle, before, target=_shadow_anomaly_inputs(wire)
+    # A self-consistent receipt with NO_VERIFICADO status must not grant
+    # capacity even at the same valid OPEN clock where radar detected RVOL.
+    measured=bundle['capacity_report']
+    measured['status']='NO_VERIFICADO'
+    measured['evidence_digest']=digest({k:v for k,v in measured.items() if k!='evidence_digest'})
+    after, scalping, row=_assert_shadow_anomaly(bundle,before,target)
+    assert scalping['capacity']['status']=='NO_VERIFICADO'
+    assert scalping['capacity']['reason_codes']==['OPEN_READONLY_EVIDENCE_REQUIRED']
+    assert scalping['capacity']['safe_limit']==0
+    assert row['state']=='DISCOVERY' and 'SCANNER_CAPACITY' in row['rejection_reason']
+    assert target not in map(tuple,scalping['selected'])
+    assert after['aggregate_schedule']['tasks']==[]
 
 
 def test_economics_dependency_absence_is_explicit_never_an_alternate_cost_model(monkeypatch):

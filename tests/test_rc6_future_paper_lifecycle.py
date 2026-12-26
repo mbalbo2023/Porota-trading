@@ -96,7 +96,24 @@ def test_runtime_future_executor_cannot_bypass_preopen_on_direct_call(tmp_path, 
     # precedence and independently test the older missing-receipt guard on an
     # unpaused historical day; neither must authorize a PAPER opening.
     monkeypatch.setattr(gate, "OPERATOR_PAUSED_TRADE_DAYS_AR", frozenset())
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
+
+    # The executor invokes admission_status() using the actual gate clock,
+    # not occurred_at. Never let real CI date or provider env select which
+    # independent guard is exercised by a historical fixture.
+    class GateClock(datetime):
+        at = datetime.fromisoformat("2026-10-29T11:00:00-03:00")
+
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is not None
+            return cls.at.astimezone(tz)
+
+    monkeypatch.setattr(gate, "datetime", GateClock)
     with pytest.raises(ValueError, match="OPERATOR_NO_GO_PENDING_EXPLICIT_REARM"):
+        executor.open_future(dlr(), admission_guard=lambda _c: "", **request)
+    GateClock.at = datetime.fromisoformat("2026-12-26T11:00:00-03:00")
+    with pytest.raises(ValueError, match="PAPER_CURRENT_SOURCE_UNVERIFIED"):
         executor.open_future(dlr(), admission_guard=lambda _c: "", **request)
     assert gate.admission_status(now=datetime.fromisoformat("2026-10-26T11:00:00-03:00"),
                                  candidate_sha="a" * 40, receipt_path=tmp_path / "missing.json") == (

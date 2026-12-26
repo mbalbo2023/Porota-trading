@@ -21,7 +21,6 @@ from scripts import rc6_ci_release_required_guard as guard
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/porota-predeploy-v2.yml"
 SHA = "a" * 40
-PIN = "1b397b2cc5cf7645e5dfcb9abc4566a89efe8d96"
 
 
 def evidence(**changes):
@@ -137,79 +136,126 @@ def test_untrusted_candidate_script_cannot_be_release_authority():
 
 
 def test_required_job_fails_closed_even_when_artifact_gate_is_skipped():
+    # The old R162 Python helper remains tested above for historical exact CI
+    # evidence. The governed V2 workflow now binds same-job output identities
+    # directly, and explicitly distinguishes DOCUMENTATION_ONLY from release.
+    # Never regress to validating historical data or a prior artifact.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert workflow["on"]["pull_request"]["branches"] == [guard.PRODUCT]
+    assert workflow["permissions"] == {"contents": "read"}
     artifact = workflow["jobs"]["artifact-gate"]
+    assert "github.event.pull_request.draft == false" in artifact["if"]
+    assert "head.repo.full_name == github.repository" in artifact["if"]
+    assert artifact["env"]["CANDIDATE_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert artifact["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert artifact["outputs"] == {
-        "candidate_sha": "${{ steps.rc6_artifact_identity.outputs.candidate_sha }}",
-        "artifact_name": "${{ steps.rc6_artifact_identity.outputs.artifact_name }}",
-        "artifact_id": "${{ steps.rc6_predeploy_upload.outputs.artifact-id }}",
-        "artifact_digest": "${{ steps.rc6_predeploy_upload.outputs.artifact-digest }}",
+        "candidate_sha": "${{ steps.impact.outputs.head_sha }}",
+        "base_sha": "${{ steps.impact.outputs.base_sha }}",
+        "classification": "${{ steps.impact.outputs.classification }}",
+        "documentation_validated": "${{ steps.impact.outputs.documentation_validated }}",
+        "artifact_id": "${{ steps.upload.outputs.artifact-id }}",
+        "artifact_digest": "${{ steps.upload.outputs.artifact-digest }}",
     }
     steps = artifact["steps"]
-    native = next(s for s in steps if s["name"] == "Exact image native sizing and generated catalog proof")
-    cleanup = next(s for s in steps if s["name"] == "Local cleanup")
-    # This is a semantic gate: no unconditional trailing exit is needed as
-    # long as a created image or stage remains HOLD79 and the release guard
-    # rejects skipped/failed artifact evidence. Never mistake the genuine
-    # both-skipped NO_RESOURCE branch for an artifact certificate.
-    native_run = native["run"]
-    assert native_run.index("exit 79") < native_run.index("# RC6_A980_NATIVE_OWNER_BEGIN")
-    assert "root_same_uid_path_swap_unresolved" in native_run
-    cleanup_run = cleanup["run"]
-    assert cleanup["if"] == "always()"
-    assert cleanup["env"]["RC6_BUILD_OUTCOME"] == "${{ steps.rc6_build_once.outcome }}"
-    assert cleanup["env"]["RC6_EXTRACT_OUTCOME"] == "${{ steps.rc6_extract_application.outcome }}"
-    assert "NO_RESOURCE|build_not_started" in cleanup_run
-    assert "NO_RESOURCE|extract_not_started" in cleanup_run
-    assert "RETAINED|HOLD79|tag_namespace_mutable_no_delete" in cleanup_run
-    assert "RETAINED|HOLD79|pathname_swap_unresolved_no_delete" in cleanup_run
-    assert 'if [[ "$rc6_image_state" != GREEN || "$rc6_stage_state" != GREEN ]]; then' in cleanup_run
-    assert "POROTA_PREDEPLOY_LOCAL_CLEANUP=HOLD79|ownership_not_proven" in cleanup_run
-    assert "exit 79" in cleanup_run
-    assert 'docker image rm' not in cleanup_run and 'rm -rf -- "$RC6_EXTRACT_STAGE"' not in cleanup_run
-    required_evidence = next(i for i, step in enumerate(steps)
-                             if step["name"] == "Verify required published native evidence")
-    identity = next(i for i, step in enumerate(steps)
-                    if step.get("id") == "rc6_artifact_identity")
-    upload = next(i for i, step in enumerate(steps)
-                  if step.get("id") == "rc6_predeploy_upload")
-    assert required_evidence < identity < upload
-    assert "git rev-parse HEAD" in steps[identity]["run"]
-    assert "GITHUB_OUTPUT" in steps[identity]["run"]
-    assert steps[upload]["if"] == "${{ always() && steps.rc6_artifact_gate.outcome == 'success' }}"
+    def position(name):
+        return next(i for i, step in enumerate(steps) if step["name"] == name)
+    checkout = steps[position("Checkout exact candidate")]
+    assert checkout["with"]["ref"] == "${{ env.CANDIDATE_SHA }}"
+    assert checkout["with"]["persist-credentials"] == "false"
+    impact = steps[position("Classify the exact base and candidate trees")]
+    assert impact["id"] == "impact"
+    assert '--base-sha "$BASE_SHA"' in impact["run"]
+    assert '--head-sha "$CANDIDATE_SHA"' in impact["run"]
+    build, code, export, upload = (
+        position("Build candidate exactly once"),
+        position("Test code and actual PAPER HTTP behavior on the same image"),
+        position("Export and validate the immutable release"),
+        position("Upload one validated artifact"))
+    assert position("Classify the exact base and candidate trees") < build < code < export < upload
+    release_condition = "steps.impact.outputs.classification == 'APPLICATION_RELEASE'"
+    # Default success() dependency + application classification only.
+    # A skipped/red/cancelled test cannot export or upload a release.
+    for i in (build, code, export, upload):
+        assert steps[i]["if"] == release_condition
+        assert "continue-on-error" not in steps[i]
+    assert "continue-on-error" not in artifact
+    assert steps[build]["with"]["load"] == "true"
+    command = steps[code]["run"]
+    assert 'test "$code_result" -eq 0' in command
+    assert 'test "$functional_result" -eq 0' in command
+    assert '.executed == .collected' in command
+    assert """test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$code")" = '0|false'""" in command
+    # Preserve the cleanup security contract under the current lifecycle.
+    assert 'trap cleanup EXIT' in command
+    assert 'for cid in "${OWNED_CIDS[@]}"; do' in command
+    assert 'if ! owned "$cid"; then rc=1; continue; fi' in command
+    assert 'porota.ci_run' in command and '$IMAGE_ID|$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' in command
+    assert 'owned "$cid" && docker rm' in command
+    assert 'docker image rm' not in command and 'docker system prune' not in command
+    assert 'exit "$rc"' in command
+    assert steps[upload]["id"] == "upload"
     assert steps[upload]["uses"] == "actions/upload-artifact@v4"
+    assert steps[upload]["with"]["name"] == "porota-predeploy-v2-${{ env.CANDIDATE_SHA }}"
+    assert steps[upload]["with"]["if-no-files-found"] == "error"
 
     required = workflow["jobs"]["release-evidence-required"]
     assert required["needs"] == "artifact-gate"
-    assert required["if"] == (
-        "${{ always() && github.event.pull_request.base.ref == "
-        "'deploy/rc6-pr69-isolated-20260915' }}"
-    )
-    # R254 consumes exact R251 D/E evidence via the reviewed R252 main guard.
-    # Only read-only REST privileges are necessary; never grant write scope.
-    assert required["permissions"] == {
-        "actions": "read", "contents": "read", "pull-requests": "read",
-    }
+    assert required["if"] == "${{ always() }}"
     assert "continue-on-error" not in required
-    assert required["timeout-minutes"] == "30"
-    head, trusted, check = required["steps"]
-    assert head["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
-    assert head["with"]["path"] == ".rc6-release-head-inspect"
-    assert head["with"]["persist-credentials"] == "false"
-    assert trusted["with"]["ref"] == PIN
-    assert trusted["with"]["path"] == ".rc6-release-guard-trusted"
-    assert trusted["with"]["persist-credentials"] == "false"
-    assert "git -C .rc6-release-guard-trusted rev-parse HEAD" in check["run"]
-    assert "python3 -I .rc6-release-guard-trusted/scripts/rc6_ci_release_required_guard.py" in check["run"]
-    assert "--trusted-release-mode PR_CANDIDATE" in check["run"]
-    assert "python -m scripts.rc6_ci_release_required_guard" not in check["run"]
-    assert check["env"]["RC6_BRIDGE_REPOSITORY"] == "${{ github.repository }}"
-    assert check["env"]["RC6_BRIDGE_MODE"] == "PR_CANDIDATE"
-    assert check["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
-    assert check["env"]["RC6_RELEASE_PR_DRAFT"] == "${{ github.event.pull_request.draft }}"
-    for selector in ("RC6_BRIDGE_E_RUN_ID", "RC6_BRIDGE_E_RUN_ATTEMPT",
-                     "RC6_BRIDGE_E_ARTIFACT_ID", "RC6_BRIDGE_PUBLISHER_MAIN_SHA"):
-        assert check["env"][selector] == "", selector
-    assert "RC6_RELEASE_GATE_RESULT" not in check["env"]
-    assert "RC6_RELEASE_ARTIFACT_ID" not in check["env"]
-    assert "RC6_RELEASE_ARTIFACT_DIGEST" not in check["env"]
+    assert required["timeout-minutes"] == "2"
+    check, = required["steps"]
+    assert "uses" not in check and "continue-on-error" not in check
+    assert check["env"] == {
+        "RESULT": "${{ needs.artifact-gate.result }}",
+        "SOURCE_SHA": "${{ needs.artifact-gate.outputs.candidate_sha }}",
+        "EXPECTED_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_SHA": "${{ needs.artifact-gate.outputs.base_sha }}",
+        "EXPECTED_BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "CLASSIFICATION": "${{ needs.artifact-gate.outputs.classification }}",
+        "DOCUMENTATION_VALIDATED": "${{ needs.artifact-gate.outputs.documentation_validated }}",
+        "ARTIFACT_ID": "${{ needs.artifact-gate.outputs.artifact_id }}",
+        "ARTIFACT_DIGEST": "${{ needs.artifact-gate.outputs.artifact_digest }}",
+    }
+
+
+def _live_required_shell(**changes):
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    command = workflow["jobs"]["release-evidence-required"]["steps"][0]["run"]
+    env = {"PATH": os.environ["PATH"], "RESULT": "success", "SOURCE_SHA": SHA,
+           "EXPECTED_SHA": SHA, "BASE_SHA": "c"*40, "EXPECTED_BASE_SHA": "c"*40,
+           "CLASSIFICATION": "APPLICATION_RELEASE", "DOCUMENTATION_VALIDATED": "false",
+           "ARTIFACT_ID": "1234", "ARTIFACT_DIGEST": "sha256:" + "b"*64}
+    env.update(changes)
+    return subprocess.run(["bash", "--noprofile", "--norc", "-c", command],
+                          env=env, capture_output=True, text=True, timeout=5)
+
+
+@pytest.mark.parametrize("changes", [
+    {"RESULT": "failure"}, {"RESULT": "cancelled"}, {"RESULT": "skipped"},
+    {"RESULT": ""}, {"RESULT": "SUCCESS"},
+    {"SOURCE_SHA": "d"*40}, {"BASE_SHA": "d"*40},
+    {"ARTIFACT_ID": ""}, {"ARTIFACT_ID": "0"}, {"ARTIFACT_ID": "01"},
+    {"ARTIFACT_DIGEST": ""}, {"ARTIFACT_DIGEST": "sha256:" + "b"*63},
+    {"ARTIFACT_DIGEST": "sha256:" + "G"*64},
+    {"CLASSIFICATION": ""}, {"CLASSIFICATION": "UNKNOWN"},
+    {"DOCUMENTATION_VALIDATED": "true"},
+    {"CLASSIFICATION": "DOCUMENTATION_ONLY", "DOCUMENTATION_VALIDATED": "true"},
+    {"CLASSIFICATION": "DOCUMENTATION_ONLY", "DOCUMENTATION_VALIDATED": "false",
+     "ARTIFACT_ID": "", "ARTIFACT_DIGEST": ""},
+])
+def test_live_required_shell_rejects_missing_stale_or_failed_release_evidence(changes):
+    process = _live_required_shell(**changes)
+    assert process.returncode != 0
+    assert "RELEASE_VALIDATED=" not in process.stdout
+    assert "DOCUMENTATION_ONLY=validated" not in process.stdout
+
+
+def test_live_required_shell_accepts_only_correct_classification_evidence():
+    application = _live_required_shell()
+    assert application.returncode == 0
+    assert "RELEASE_VALIDATED=code+functional+immutable_bytes|host=NO_VERIFICADO" in application.stdout
+    docs = _live_required_shell(CLASSIFICATION="DOCUMENTATION_ONLY", DOCUMENTATION_VALIDATED="true",
+                                ARTIFACT_ID="", ARTIFACT_DIGEST="")
+    assert docs.returncode == 0
+    assert "DOCUMENTATION_ONLY=validated|image=NOT_BUILT|artifact=NOT_CREATED|runtime=NO_VERIFICADO" in docs.stdout
+    assert "RELEASE_VALIDATED=" not in docs.stdout

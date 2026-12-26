@@ -11,7 +11,7 @@ from be_paper_engine import PaperStore, Quote
 from rc6_iol_market_data import iol_trade_stream_key
 from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.views_trading import scalping_status
-from scripts.porota_rootless_host import runtime_environments
+from scripts.porota_rootless_host import Hold, runtime_environments
 
 
 AT = datetime(2026, 12, 4, 18, 9, tzinfo=timezone.utc)
@@ -25,8 +25,9 @@ def test_release_uses_worker_limit_even_with_legacy_config():
     observer, view = runtime_environments(config, dashboard, "a" * 40, "b" * 40, provider="IOL_REST")
     assert int(observer["PAPER_INTRADAY_BATCH_LIMIT"]) == scalping.DEFAULT_INTRADAY_BATCH_LIMIT == 40
     assert view["PAPER_INTRADAY_BATCH_LIMIT"] == "40"
-    ppi, _ = runtime_environments(config, dashboard, "a" * 40, "b" * 40, provider="PPI")
-    assert ppi["PAPER_INTRADAY_BATCH_LIMIT"] == "24"
+    # A stale PPI batch config must not reactivate the retired release path.
+    with pytest.raises(Hold, match="RELEASE_MARKET_PROVIDER_INVALID"):
+        runtime_environments(config, dashboard, "a" * 40, "b" * 40, provider="PPI")
 
 
 @pytest.mark.parametrize("older_confirmation", [False, True])

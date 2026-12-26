@@ -48,7 +48,10 @@ def pytest_configure(config):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE") and int(exitstatus) == 0:
+    # Prove SDK custody on an ordinary RED session as well as a GREEN one.
+    # An exit 1 is never promoted; the receipt merely permits the governed
+    # serial diagnostic scan to continue safely to other isolated subsets.
+    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE") and int(exitstatus) in (0, 1):
         from scripts.rc6_ci_sdk_partition import finish_scope
         try:
             finish_scope()

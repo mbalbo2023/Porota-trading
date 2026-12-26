@@ -171,7 +171,7 @@ def detect_account_permissions(ppi_client) -> dict:
     """
     import ac_db
     from datetime import date
-    from c_ppi_client import order_param_adapter
+    from rc6_legacy_order_metadata import order_param_adapter
 
     permisos = {}
     for asset_class, cfg in ALL_TYPES.items():

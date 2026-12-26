@@ -199,7 +199,8 @@ def pytest_configure(config):
             json.loads(os.environ["POROTA_CI_IDENTITY"])), "porota-receipt")
 
 
-def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, progress=None):
+def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, progress=None,
+                              diagnostic_scan=None):
     """Leave a small public FAIL receipt if source preflight or pytest dies early.
 
     Never interpret absence of pytest_sessionfinish as success, never leak the
@@ -248,6 +249,10 @@ def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, pro
         receipt["progress_stage"] = progress["stage"]
         receipt["progress_shard_index"] = progress["index"]
         receipt["progress_completed_shards"] = progress["completed"]
+    if diagnostic_scan is not None:
+        # Produced only by the serial runner's bounded, source-only diagnostic
+        # scan. This is progress, never a complete governed PASS receipt.
+        receipt["diagnostic_scan"] = diagnostic_scan
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     # Atomic replacement retains the previous valid FAIL envelope if the
@@ -298,13 +303,21 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
     os.environ["RUNNER_TEMP"] = "/var/tmp"
     before = _cgroup_oom_kills()
     latest_progress = None
+    latest_diagnostic = None
 
     def on_progress(stage, index, completed):
         nonlocal latest_progress
         latest_progress = {"stage": stage, "index": index, "completed": completed}
         _failclosed_start_receipt(
             output, identity, "GOVERNED_SHARD_IN_PROGRESS",
-            progress=latest_progress)
+            progress=latest_progress, diagnostic_scan=latest_diagnostic)
+
+    def on_diagnostic(scan):
+        nonlocal latest_diagnostic
+        latest_diagnostic = scan
+        _failclosed_start_receipt(
+            output, identity, "GOVERNED_SHARD_IN_PROGRESS",
+            progress=latest_progress, diagnostic_scan=latest_diagnostic)
 
     try:
         with tempfile.TemporaryDirectory(prefix="porota-ci-quorum-", dir="/var/tmp") as temp:
@@ -314,18 +327,21 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                     shard_count=16, max_workers=1,
                     retired_nodeids=sorted(retirement),
                     output_junit=Path(temp) / "governed-tests.xml",
-                    progress=on_progress, sdk_profiles=True)
+                    progress=on_progress, sdk_profiles=True,
+                    diagnostic_progress=on_diagnostic)
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
                     subprocess.TimeoutExpired):
                 receipt = _failclosed_start_receipt(
                     output, identity, "GOVERNED_SHARD_QUORUM_REJECTED",
-                    progress=latest_progress)
+                    progress=latest_progress, diagnostic_scan=latest_diagnostic)
                 failure = sys.exc_info()[1]
                 receipt["validation_failure_phase"] = (
                     failure.reason if isinstance(
                         failure, shard_runner.ParallelRunnerRed)
                     else "UNVERIFIED")
                 if isinstance(failure, shard_runner.ParallelRunnerRed):
+                    if failure.diagnostic_scan is not None:
+                        receipt["diagnostic_scan"] = failure.diagnostic_scan
                     if failure.failure_module is not None:
                         receipt["failed_test_module"] = failure.failure_module
                     if failure.failed_test_base is not None:

@@ -29,7 +29,8 @@ import yaml
 from rc6_audit_evidence import sqlite_scratch as scratch
 from scripts import rc6_ci_shard_quorum as shards
 from scripts import rc6_ci_sdk_partition as sdk
-from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_parallel
+from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_junit, verify_parallel
+from scripts.rc6_ci_pytest_identity import PROPERTY, nodeid_digest
 
 
 FAILED_TEST_BASE_LIMIT = 32
@@ -104,7 +105,8 @@ class ParallelRunnerRed(ValueError):
                  last_active_module=None, process_exit_code=None,
                  internal_error=None, failed_test_base=None,
                  failed_test_bases=(), failed_test_bases_truncated=False,
-                 test_failure=None, test_failure_details=()):
+                 test_failure=None, test_failure_details=(),
+                 completed_failed_subset=False):
         self.reason = reason if reason in self.REASONS else "UNVERIFIED"
         # No pytest nodeids/parameters, output, paths outside tracked tests.
         def safe(module):
@@ -142,6 +144,10 @@ class ParallelRunnerRed(ValueError):
         # The shard reader already validates each coordinate and binds it to
         # an exact selected failed JUnit base. Preserve only known bases.
         self.test_failure_details = _public_test_details(test_failure_details, clean)
+        # True only after the actual selected identities, XML and SDK custody
+        # of an entire ordinary failed subset have been checked. Not a PASS.
+        self.completed_failed_subset = completed_failed_subset is True
+        self.diagnostic_scan = None
         super().__init__("RC6_PARALLEL_RUNNER_RED")
 
 
@@ -149,7 +155,8 @@ def _red(reason="UNVERIFIED", *, failure_module=None,
          last_active_module=None, process_exit_code=None,
          internal_error=None, failed_test_base=None,
          failed_test_bases=(), failed_test_bases_truncated=False,
-         test_failure=None, test_failure_details=()) -> None:
+         test_failure=None, test_failure_details=(),
+         completed_failed_subset=False) -> None:
     raise ParallelRunnerRed(
         reason, failure_module=failure_module,
         last_active_module=last_active_module,
@@ -158,7 +165,8 @@ def _red(reason="UNVERIFIED", *, failure_module=None,
         failed_test_base=failed_test_base,
         failed_test_bases=failed_test_bases,
         failed_test_bases_truncated=failed_test_bases_truncated,
-        test_failure=test_failure, test_failure_details=test_failure_details)
+        test_failure=test_failure, test_failure_details=test_failure_details,
+        completed_failed_subset=completed_failed_subset)
 
 
 def _safe_pytest_module(repo: Path, source: str) -> str | None:
@@ -290,6 +298,49 @@ def _failed_test_bases_from_junit(junit_path: Path, repo: Path, *,
     except (OSError, ValueError, TypeError, ET.ParseError):
         return bases, bool(bases)
     return bases, False
+
+
+def _verified_completed_failed_subset(executed, xml_path, expected, scope, scope_receipt):
+    """Verify exact ordinary RED subset for diagnostic continuation, not quorum.
+
+    No partial/missing collection, unsafe XML, duplicate/missing identities,
+    unexplained nonzero or unavailable SDK scope can authorize continuation.
+    Raw JUnit, parameter values and byte paths never leave private scratch.
+    """
+    try:
+        info = executed.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128 * 1024 * 1024:
+            return False
+        actual = shards._validate_manifest(json.loads(executed.read_text(encoding="utf-8")))
+        if actual != expected:
+            return False
+        info = xml_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128 * 1024 * 1024:
+            return False
+        root = ET.parse(xml_path).getroot()
+        if root.tag not in ("testsuite", "testsuites"):
+            return False
+        cases = list(root.iter("testcase"))
+        observed = []
+        actual_red = False
+        for case in cases:
+            if case.find("skipped") is not None:
+                return False
+            values = [p.get("value") for p in case.findall("./properties/property")
+                      if p.get("name") == PROPERTY]
+            if len(values) != 1 or type(values[0]) is not str:
+                return False
+            observed.append(values[0])
+            actual_red |= (case.find("failure") is not None or case.find("error") is not None)
+        expected_hashes = sorted(nodeid_digest(n) for n in expected["nodeids"])
+        if not actual_red or sorted(observed) != expected_hashes:
+            return False
+        if scope is not None:
+            sdk.verify_scope_receipt(scope_receipt, scope)
+        return True
+    except (OSError, ValueError, TypeError, UnicodeError, ET.ParseError,
+            shards.ShardQuorumRed):
+        return False
 
 
 def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
@@ -613,7 +664,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         shard_count: int, output_junit: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
-        progress=None, sdk_profiles=False) -> dict:
+        progress=None, sdk_profiles=False, diagnostic_progress=None) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -629,7 +680,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             not isinstance(item, str) or "[" in item
             for item in retired):
         _red()
-    if progress is not None and not callable(progress):
+    if (progress is not None and not callable(progress)
+            or diagnostic_progress is not None and not callable(diagnostic_progress)):
         _red("SUBPROCESS_INVALID")
 
     def notify(stage: str, index: int = -1, completed: int = 0) -> None:
@@ -775,12 +827,20 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 failure_details = (_verified_test_failure_details(
                     test_failures_dir, repo, failure_bases)
                     if result.returncode > 0 else [])
+                completed_red = (
+                    max_workers == 1 and result.returncode == 1
+                    and reason == "SHARD_PYTEST_NONZERO"
+                    and _verified_completed_failed_subset(
+                        executed, xml_path,
+                        shards.manifest(candidate_sha, source_tree_sha, ids),
+                        scope, scope_receipt))
                 _red(reason, failure_module=failure_module,
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode, internal_error=detail,
                      failed_test_bases=failure_bases,
                      failed_test_bases_truncated=failure_bases_truncated,
-                     test_failure=test_failure, test_failure_details=failure_details)
+                     test_failure=test_failure, test_failure_details=failure_details,
+                     completed_failed_subset=completed_red)
             if not executed.is_file() or executed.is_symlink():
                 _red("SHARD_REPORT_INVALID",
                      last_active_module=_last_active_module_from_output(result, repo),
@@ -803,18 +863,68 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             return {"shard_index": i, "manifest": actual, "junit_file": xml_path,
                     "pytest_exit_code": result.returncode}
 
-        def run_one(i: int) -> dict:
+        diagnostic_rows = []
+        ordinary_failures = []
+
+        def diagnostic_scan(complete):
+            return {"schema": "rc6.ci.red-diagnostic-scan.v1",
+                    "status": "RED", "complete": complete,
+                    "shard_count": shard_count,
+                    "attempted_shards": len({row["index"] for row in diagnostic_rows}),
+                    "subsets": list(diagnostic_rows)}
+
+        def publish_red_progress():
+            if ordinary_failures and diagnostic_progress is not None:
+                diagnostic_progress(diagnostic_scan(False))
+
+        def serial_subset(i, runner_dir, ids, scope=None):
+            try:
+                result = run_subset(i, runner_dir, ids, scope)
+                # Check a successful subset before starting the next one.
+                # A RED elsewhere must not conceal corrupt SUCCESS evidence.
+                try:
+                    verify_junit(parsed, result["manifest"], result["junit_file"],
+                                 result["pytest_exit_code"], required_nodeids=ids)
+                except (OSError, ValueError, JunitQuorumRed):
+                    _red("JUNIT_QUORUM_INVALID")
+            except ParallelRunnerRed as error:
+                row = {"index": i, "scope": scope or "ALL", "status": "RED",
+                       "reason": error.reason,
+                       "completed_failed_subset": error.completed_failed_subset,
+                       "failed_test_bases": error.failed_test_bases,
+                       "failed_test_bases_truncated": error.failed_test_bases_truncated,
+                       "test_failure_details": error.test_failure_details}
+                diagnostic_rows.append(row)
+                if not error.completed_failed_subset:
+                    publish_red_progress()
+                    raise
+                # Retain bounded diagnostics, not traceback frames holding
+                # subprocess output or private execution buffers.
+                ordinary_failures.append(error.with_traceback(None))
+                publish_red_progress()
+                # Never continue from a mutated checkout even if test XML
+                # looked complete. New subset always runs a fresh pytest.
+                _verify_checkout(repo, candidate_sha, source_tree_sha)
+                return None
+            diagnostic_rows.append({"index": i, "scope": scope or "ALL", "status": "PASS"})
+            publish_red_progress()
+            return result
+
+        def run_one(i: int) -> dict | None:
             nonlocal finished_shards
             with progress_lock:
                 notify("SHARD_RUNNING", i, finished_shards)
             runner_dir = temp_dir / f"shard-{i}"
+            execute = serial_subset if max_workers == 1 else run_subset
             if sdk_profiles:
                 runner_dir.mkdir(mode=0o700)
                 pieces = []
                 for scope, allowed in (("ACTIVE", active_ids), ("ARCHIVE_FIXTURES", archive_ids)):
                     ids = [n for n in groups[i] if n in allowed]
                     if ids:
-                        pieces.append(run_subset(i, runner_dir / scope.lower(), ids, scope))
+                        pieces.append(execute(i, runner_dir / scope.lower(), ids, scope))
+                if any(piece is None for piece in pieces):
+                    return None  # RED shard: no combined XML or success receipt.
                 xml_path = runner_dir / "junit-combined.xml"
                 try:
                     actual = sdk.combine_verified_shard(parsed, groups[i], pieces, xml_path)
@@ -822,7 +932,9 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                     _red("JUNIT_QUORUM_INVALID")
                 out = {"shard_index": i, "manifest": actual, "junit_file": xml_path, "pytest_exit_code": 0}
             else:
-                out = run_subset(i, runner_dir, groups[i])
+                out = execute(i, runner_dir, groups[i])
+                if out is None:
+                    return None
             with progress_lock:
                 finished_shards += 1
                 notify("SHARD_COMPLETE", i, finished_shards)
@@ -831,12 +943,22 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         started_parallel = time.monotonic()
         receipts = []
         if max_workers == 1:
-            # A serial CI shard must complete successfully before the next
-            # is launched. Submitting all futures first can mask the initial
-            # error behind ThreadPoolExecutor.shutdown(wait=True) and the
-            # outer 2500-second deadline. Keep identical global JUnit quorum.
-            for i in range(shard_count):
-                receipts.append(run_one(i))
+            # Execute one fresh pytest child at a time. Continue only after
+            # fully accounted ordinary test REDs; integrity/infra errors
+            # still stop immediately. No failed scan can reach quorum/export.
+            try:
+                for i in range(shard_count):
+                    item = run_one(i)
+                    if item is not None:
+                        receipts.append(item)
+            except ParallelRunnerRed as error:
+                if ordinary_failures:
+                    error.diagnostic_scan = diagnostic_scan(False)
+                raise
+            if ordinary_failures:
+                error = ordinary_failures[0]
+                error.diagnostic_scan = diagnostic_scan(True)
+                raise error
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [executor.submit(run_one, i) for i in range(shard_count)]
