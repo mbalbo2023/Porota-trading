@@ -1,4 +1,4 @@
-name: "RC6 #319 current CLOSED pre-promotion evidence READ_ONLY"
+name: "RC6 #320 current CLOSED post-promotion evidence READ_ONLY"
 on:
   push:
     branches: [audit/rc6-319-resource-rca-20261223]
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 1f5ca15832af6de4e52b414533f7bce579645293
+          ref: 547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60
           path: installed-code
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -35,14 +35,14 @@ jobs:
           set -Eeuo pipefail
           umask 077
           test "$(TZ=America/Argentina/Buenos_Aires date +%F)" = 2026-12-26
-          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = a6da0970b8cda9ae9dacfeca687f25c2fabeeec2
-          test "$(git -C installed-code rev-parse HEAD)" = 1f5ca15832af6de4e52b414533f7bce579645293
-          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 68c6850bbe3d2c7e10a116ce9df730f45eabd71b
+          test "$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq .object.sha)" = 19154c5e441ed0c3517ca4796269529fbdbe0530
+          test "$(git -C installed-code rev-parse HEAD)" = 547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60
+          test "$(git -C installed-code rev-parse 'HEAD^{tree}')" = 330c0b346dcbf2bcf76e105d2f3ef7790f97ccb0
           test "$(git -C audit-probe rev-parse HEAD)" = d28adf77a6bd92944cce258e419e0694782df2d0
           test "$(git hash-object audit-probe/ops/rc6_dashboard_content_audit/cadence_probe_317_residency.py)" = 20d92a66bbcb0b435888bf1c68e2a9130a8b8483
-          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17685529727 --jq .digest)" = sha256:6c0f9ee0146e81522fb01349e573d20b68c1004edf9386bdeaca76a11e8b4ff9
-          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17685529727/zip > "$RUNNER_TEMP/runtime.zip"
-          echo "6c0f9ee0146e81522fb01349e573d20b68c1004edf9386bdeaca76a11e8b4ff9  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
+          test "$(gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17893049589 --jq .digest)" = sha256:2affe1ea6aebfa7554ff6ed395d5da21c7b2aaaee4c55af3556e2e6f40e26c09
+          gh api repos/mbalbo2023/Porota-trading/actions/artifacts/17893049589/zip > "$RUNNER_TEMP/runtime.zip"
+          echo "2affe1ea6aebfa7554ff6ed395d5da21c7b2aaaee4c55af3556e2e6f40e26c09  $RUNNER_TEMP/runtime.zip" | sha256sum --check -
           unzip -p "$RUNNER_TEMP/runtime.zip" runtime.json > "$RUNNER_TEMP/runtime.json"
       - name: Observe current resources and canonical CLOSED custody plan
         env:
@@ -57,7 +57,7 @@ jobs:
           import json,os,sys
           from pathlib import Path
           receipt=json.loads(Path(os.environ["RUNNER_TEMP"]+"/runtime.json").read_bytes())
-          expected={"deployment_sha":"a6da0970b8cda9ae9dacfeca687f25c2fabeeec2","source_sha":"1f5ca15832af6de4e52b414533f7bce579645293","source_tree":"68c6850bbe3d2c7e10a116ce9df730f45eabd71b","attempt":"51387905905-2","image_id":"sha256:fa7fcba5f4160206e1f3507bad32a448a6e3d302f28c5bbecda75f2c67bbbc31"}
+          expected={"deployment_sha":"19154c5e441ed0c3517ca4796269529fbdbe0530","source_sha":"547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60","source_tree":"330c0b346dcbf2bcf76e105d2f3ef7790f97ccb0","attempt":"51899140301-1","image_id":"sha256:b159a9b936a3674277dd57b14d0d8726e9b73e15aeea3cb2a44cff9431538442"}
           assert all(receipt[k]==v for k,v in expected.items())
           assert receipt["deployment_phases"]["physical_installation"]["state"]=="DESPLEGADO"
           assert receipt["deployment_phases"]["initial_health"]["state"]=="VALIDADO_RUNTIME"
@@ -81,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc6-319-transient-rca-${{ github.run_id }}
+          name: rc6-320-transient-rca-${{ github.run_id }}
           path: ${{ runner.temp }}/transient-rca.json
           retention-days: 30
           if-no-files-found: warn
