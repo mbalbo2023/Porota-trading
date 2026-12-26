@@ -28,7 +28,7 @@ jobs:
       - name: Checkout exact tested successor source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 09397b75adb2591c521fe05fb156f51eb061336f
+          ref: efca43f3ec1394c09b9328a298f5f149c0e65a8a
           path: candidate
           persist-credentials: false
       - name: Checkout previously executed factual EXIT replay harness
@@ -50,7 +50,7 @@ jobs:
           set -Eeuo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git -C baseline rev-parse 'HEAD^{tree}')" = b71443d3fcf45095ad6e2bd3df20f7f98e80b732
-          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = c9e2ae9a594e12d184c475fc515f3fc47252938c
+          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = 107a0c0722856325bb96ea2e01d248cf9a7d0895
           test "$(git -C historical-harness rev-parse HEAD)" = 2d1a77e2261a8a0ac84864390d42b056c9c1f815
           work="$RUNNER_TEMP/rc6-322-replay"
           mkdir -m 755 "$work"
@@ -61,7 +61,7 @@ jobs:
           python3 -B -m scripts.porota_actions_release --directory "$work/before/release" \
             --repository "$GITHUB_WORKSPACE/baseline" --candidate-sha 1cd1b943057b2f35f17ebff7d7fb11c3e6615582 --run-id 51906991239
           python3 -B -m scripts.porota_actions_release --directory "$work/after/release" \
-            --repository "$GITHUB_WORKSPACE/candidate" --candidate-sha 09397b75adb2591c521fe05fb156f51eb061336f --run-id __PREDEPLOY_RUN__
+            --repository "$GITHUB_WORKSPACE/candidate" --candidate-sha efca43f3ec1394c09b9328a298f5f149c0e65a8a --run-id __PREDEPLOY_RUN__
           jq -e '.artifact_id==17897068364 and .artifact_digest=="sha256:3f09cf0d3a299ec829197b0a358291bdc14f9265a1629fbfec78c00243d85fe7"' "$work/before/download.json" >/dev/null
           jq -e '.artifact_id==__AFTER_ARTIFACT__ and .artifact_digest=="sha256:__AFTER_DIGEST__"' "$work/after/download.json" >/dev/null
           function prior() {
@@ -344,7 +344,7 @@ jobs:
           chmod 644 "$work/input/gateway_projection.py"
           python3 -B "$aud/rc6_file_inventory.py" \
             --repo-root "$GITHUB_WORKSPACE/candidate" \
-            --sha 09397b75adb2591c521fe05fb156f51eb061336f --tree c9e2ae9a594e12d184c475fc515f3fc47252938c \
+            --sha efca43f3ec1394c09b9328a298f5f149c0e65a8a --tree 107a0c0722856325bb96ea2e01d248cf9a7d0895 \
             --image-id "$(jq -er .image_id "$work/after/download.json")" \
             --image-archive "$work/after/release/porota-predeploy-image.tar.gz" \
             --archive-sha256 "$(jq -er '.members["porota-predeploy-image.tar.gz"].sha256' "$work/after/release/release.json")" \
@@ -377,7 +377,7 @@ jobs:
             if [[ "$label" == before ]]; then
               src=1cd1b943057b2f35f17ebff7d7fb11c3e6615582; tr=b71443d3fcf45095ad6e2bd3df20f7f98e80b732
             else
-              src=09397b75adb2591c521fe05fb156f51eb061336f; tr=c9e2ae9a594e12d184c475fc515f3fc47252938c
+              src=efca43f3ec1394c09b9328a298f5f149c0e65a8a; tr=107a0c0722856325bb96ea2e01d248cf9a7d0895
             fi
             timeout 330 docker run --rm --network none --read-only --no-healthcheck \
               --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 64 --cpus 1 --memory 768m --memory-swap 768m \
