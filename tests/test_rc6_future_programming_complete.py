@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import be_paper_engine as engine
 import bv_paper_runtime as runtime
+from tests.rc6_archival_ppi_runtime_fixture import collect_archival_exit_books
 import rc6_paper_family_lifecycle as lifecycle
 from be_paper_engine import PaperBroker, PaperStore, Quote
 from bs_instrument_contracts import InstrumentContract
@@ -583,7 +584,7 @@ def test_exit_book_collector_reads_active_futures_and_restores_exact_snapshot(tm
             raise AssertionError("equity exit policy acquired FUTURES authority")
     monkeypatch.setattr(observer, "now_iso", lambda: MARK_AT)
     monkeypatch.setattr(catalog, "lookup", lambda *_args, **_kwargs: None)
-    assert runtime.collect_exit_books(Reader(), b.store, Policy(), MARK_AT) == 0
+    assert collect_archival_exit_books(Reader(), b.store, Policy(), MARK_AT, future_fixture=True) == 0
     assert calls == [("DLR/OCT26", "FUTUROS", "INMEDIATA")]
     q = b.store.latest_quote({"symbol": "DLR/OCT26", "asset_class": "FUTUROS",
                               "settlement": "INMEDIATA", "currency": "ARS", "market": "A3"})

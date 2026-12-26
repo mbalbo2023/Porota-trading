@@ -3,9 +3,9 @@ import json
 from pathlib import Path
 from shutil import disk_usage
 
-from .components import clock_text, fields, definition_list, detail, e, notice, metric
+from .components import clock, clock_text, fields, definition_list, detail, e, notice, metric
 from .datasets import artifact, config, logs
-from .projection import Page, age
+from .projection import Page, age, UNKNOWN
 from .shell import _real_order_receipt
 from .view_common import render_table, WORKERS, worker_detail, SOURCES, source_detail
 
@@ -20,6 +20,36 @@ SCHEDULER_DETAIL = fields(
 )
 
 
+def _runtime_receipt_clock(state):
+    stamped = clock(state.get("heartbeat_at"), include_year=True)
+    cut = stamped if stamped != UNKNOWN else "sin reloj verificable"
+    grade = state.get("heartbeat_freshness")
+    grade_label = {"FRESH": "latido vigente", "STALE": "latido vencido"}.get(grade, "vigencia sin acreditar")
+    return f"{cut} · {grade_label}"
+
+
+def _runtime_status_card(state):
+    published = state.get("process_state")
+    observed = published if isinstance(published, str) and published not in ("", UNKNOWN) else "sin estado publicado"
+    grade = state.get("heartbeat_freshness")
+    # A stale RUNNING is a historical receipt, never a current green verdict.
+    value = published if grade == "FRESH" else "STALE" if grade == "STALE" else None
+    return metric("Último estado publicado del runtime", value,
+                  f"observer_state · {observed} · {_runtime_receipt_clock(state)}. No acredita PID físico del host.",
+                  kind="status", reason="El latido no acredita el estado vigente del runtime.")
+
+
+def _orders_counter_card(state):
+    count = state.get("real_orders_sent")
+    # SQLite's actual integer, not a string coerced or a missing value rounded
+    # to zero. A timestamp absent or in the future cannot qualify a count.
+    known = type(count) is int and count >= 0 and state.get("heartbeat_age") is not None
+    notice = "El último contador no es cero; requiere revisión. " if known and count else ""
+    return metric("Último contador de órdenes reales · SQLite", count if known else None,
+                  f"{_runtime_receipt_clock(state)}. {notice}Contador factual; desconocido no equivale a cero. No sustituye el recibo independiente de Evidencia.",
+                  kind="count", reason="No hay un contador entero de órdenes reales con un corte verificable.")
+
+
 def render(p, destination, tab):
     if tab == "resumen":
         state = p.runtime
@@ -28,7 +58,7 @@ def render(p, destination, tab):
             storage = disk_usage(p.store.path.parent).free / 1024**3 if p.store.connection else None
         except OSError:
             storage = None
-        cards = "".join((metric("Proceso runtime", state.get("process_state"), "observer_state", kind="status"),
+        cards = "".join((_runtime_status_card(state),
                          metric("Lectura SQLite", "AVAILABLE" if p.store.connection else None, "mode=ro / query_only",
                                 reason="DATABASE_READ_UNAVAILABLE"),
                          metric("Dashboard", "REQUEST_RENDERED", "Esta solicitud, sin certificar host runtime"),
@@ -45,8 +75,7 @@ def render(p, destination, tab):
         worker_states = {row.get("worker"): row.get("state") for row in worker_page.rows}
         cards = "".join((metric("Heartbeat del observer", state.get("heartbeat_freshness"),
                                 "observer_state · reloj de proceso", kind="status"),
-                         metric("Seguridad de órdenes reales", state.get("real_orders_sent"),
-                                "Contador factual; desconocido no equivale a cero", kind="number"),
+                         _orders_counter_card(state),
                          metric("Selector operativo PAPER", worker_states.get("Selector operativo PAPER"),
                                 "Prioridad de observación; sin autoridad BUY", kind="status"),
                          metric("Aprendizaje SHADOW", worker_states.get("Aprendizaje SHADOW"),

@@ -912,17 +912,25 @@ def test_aux_does_not_reuse_stale_401_or_an_unauthorized_without_wire(harness, m
 def test_runtime_refreshes_completed_catalog_under_one_guarded_login(
         harness, tmp_path, monkeypatch):
     import bv_paper_runtime as runtime
-    import rc6_scanner_login_interlock as login_lock
     from be_paper_engine import PaperStore
     from bu_instrument_catalog import init_schema
     from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_ppi_shared_session_owner import (
+        PrimaryPPICatalogAuthority, complete_ppi_catalog_publication,
+        load_primary_ppi_catalog_snapshot,
+    )
+
+    # Live entry is retired; the sequence below exercises the retained
+    # archived owner APIs only, through harness's fake HTTP/SDK/local codec.
+    with pytest.raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
+        runtime._run_ppi_gateway_owned_loop(object(), object())
 
     store = PaperStore(str(tmp_path / "paper.sqlite"))
     init_schema(store)
     new_key = ("GGAL", "ACCIONES", "BYMA", "ARS", "INMEDIATA")
     owner = harness.make_owner(capacity=FakeExternalCapacity({
         "OWNER_AUTHENTICATE", "REST_NATIVE_ACQUIRE", "REST_AUXILIARY_ACQUIRE"}))
-    starts, reservations = [], []
+    starts = []
     searches = []
     pid = os.getpid()
     birth = ReadOnlyUnixFeedServer.process_starttime(pid)
@@ -940,14 +948,6 @@ def test_runtime_refreshes_completed_catalog_under_one_guarded_login(
             id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL, checked_at TEXT NOT NULL)""")
         connection.execute("INSERT INTO candidate_refresh_state VALUES(1,'COMPLETE','generation-1')")
         persist(connection, FIVE)
-
-    class Interlock:
-        def __init__(self, database, cooldown):
-            assert database == store.path and cooldown == 900
-
-        def reserve(self):
-            reservations.append("ALLOWED")
-            return "ALLOWED"
 
     class SocketThread:
         live = True
@@ -1049,14 +1049,56 @@ def test_runtime_refreshes_completed_catalog_under_one_guarded_login(
                         SET checked_at='generation-3'""")
             return self.is_set()
 
-    monkeypatch.setattr(login_lock, "ScannerLoginInterlock", Interlock)
-    monkeypatch.setattr(runtime, "_make_ppi_gateway_owner", lambda _store: owner)
-    monkeypatch.setattr(runtime, "_start_ppi_gateway_server", start_gateway)
     monkeypatch.setattr(ReadOnlyUnixFeedClient, "_request", local_exchange)
-    runtime._run_ppi_gateway_owned_loop(store, Stop())
+    sequence = Stop()
+    initial_publication = complete_ppi_catalog_publication(store.path)
+    assert initial_publication is not None
+
+    def close_fixture_gateway(thread):
+        # Fake SocketThread only; the historical owner must still drain its
+        # real in-process router before rebinding the archived catalog.
+        if thread is None:
+            return
+        if thread.is_alive():
+            owner.shutdown_gateway()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        owner.close_gateway()
+
+    thread = None
+    try:
+        owner.open_once()
+        thread = start_gateway(owner)
+        assert sequence.wait(5) is False  # generation-2 incomplete
+        assert complete_ppi_catalog_publication(store.path) is None
+        assert sequence.wait(5) is False  # old listener still valid, COMPLETE
+        publication = complete_ppi_catalog_publication(store.path)
+        assert publication is not None and publication != initial_publication
+        rows, keys, digest, attested = load_primary_ppi_catalog_snapshot(
+            store.path, include_diagnostic_candidates=True, expected_publication=publication)
+        assert digest != owner.status()["catalog_source_digest"]
+        assert owner.begin_gateway_catalog_refresh()
+        close_fixture_gateway(thread)
+        thread = None
+        owner.bind_refreshed_gateway_catalog(
+            catalog_authority=PrimaryPPICatalogAuthority(attested, query_keys=keys),
+            ppi_catalog_rows=rows, catalog_five_keys=keys, catalog_source_digest=digest,
+            consumer_five_keys={role: list(keys) for role in ("scanner", "exit_reader", "scalping")},
+        )
+        thread = start_gateway(owner)
+        assert sequence.wait(5) is False  # old generation denied; new authorized
+        later_publication = complete_ppi_catalog_publication(store.path)
+        assert later_publication is not None and later_publication != publication
+        _, _, same_digest, _ = load_primary_ppi_catalog_snapshot(
+            store.path, include_diagnostic_candidates=True, expected_publication=later_publication)
+        assert same_digest == digest == owner.status()["catalog_source_digest"]
+        assert sequence.wait(5) is True
+    finally:
+        close_fixture_gateway(thread)
+        if owner.status()["state"] in {"OPEN", "CATALOG_REFRESH"}:
+            owner.close()
     assert owner.status()["state"] == "CLOSED"
-    assert len(starts) == 2  # same digest did not start another listener
-    assert reservations == ["ALLOWED"]
+    assert len(starts) == 2  # same digest did not start another fixture listener
     assert harness.counts == {"clients": 1, "logins": 1, "gets": 2,
                               "connect_attempts": 0}
 

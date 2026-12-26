@@ -35,6 +35,53 @@ def _require_offhost_http_fixture(fake_send):
         raise AssertionError("ARCHIVAL_PPI_FAKE_HTTP_TRANSPORT_REQUIRED")
 
 
+def _require_issue465_fake_wire(reader, fake_send, baseline_send):
+    """Only the two historical #465 wire fixtures, never a live transport."""
+    from bd_ppi_readonly_guard import ProductionMarketReader, ReadOnlyTransportGuard
+    from types import FunctionType
+
+    if type(reader) is not ProductionMarketReader or type(fake_send) is not FunctionType:
+        raise AssertionError("ARCHIVAL_465_FAKE_READER_REQUIRED")
+    guard = ReadOnlyTransportGuard._active_guard
+    if guard is None:
+        raise AssertionError("ARCHIVAL_465_GUARD_REQUIRED")
+    guard._require_owned_hooks()
+    if guard._original_send is not fake_send:
+        raise AssertionError("ARCHIVAL_465_FAKE_SEND_REQUIRED")
+    baseline_modules = {"tests.test_rc6_ppi_capacity_benchmark", "test_rc6_ppi_capacity_benchmark"}
+    if (type(baseline_send) is not FunctionType or baseline_send.__module__ not in baseline_modules
+            or baseline_send.__qualname__ != "wire.<locals>.send"):
+        raise AssertionError("ARCHIVAL_465_BASE_FIXTURE_REQUIRED")
+    if fake_send is not baseline_send:
+        wrapped_modules = {"tests.test_issue465_budget_adversarial", "test_issue465_budget_adversarial"}
+        closure = dict(zip(fake_send.__code__.co_freevars, fake_send.__closure__ or ()))
+        original = closure.get("original_send")
+        if (fake_send.__module__ not in wrapped_modules or fake_send.__qualname__ !=
+                "test_five_real_positions_stale_scanner_current_fresh_exit_book_independent.<locals>.stale_current_send"
+                or original is None or original.cell_contents is not baseline_send):
+            raise AssertionError("ARCHIVAL_465_WRAPPED_FIXTURE_REQUIRED")
+
+
+def _require_historical_future_book_fixture(reader):
+    """Strict in-memory PPI-era futures identity fixtures before native Visor review."""
+    fixture = type(reader)
+    modules = {
+        "tests.test_rc6_a1115_ppi_identity_guard": {
+            "test_future_exit_reader_rejects_wrong_book_with_missing_catalog.<locals>.Reader",
+            "test_future_exit_reader_accepts_genuine_book_without_catalog.<locals>.Reader",
+        },
+        "tests.test_rc6_future_programming_complete": {
+            "test_exit_book_collector_reads_active_futures_and_restores_exact_snapshot.<locals>.Reader",
+        },
+    }
+    name = fixture.__module__
+    if not name.startswith("tests."):
+        name = "tests." + name
+    if (fixture.__qualname__ not in modules.get(name, set())
+            or vars(reader) or not callable(getattr(reader, "book", None))):
+        raise AssertionError("ARCHIVAL_FUTURE_IN_MEMORY_FIXTURE_REQUIRED")
+
+
 def _start_ppi_gateway_server(owner, *, fake_send):
     _require_offhost_http_fixture(fake_send)
     owner.start_gateway()
@@ -55,13 +102,21 @@ def _close_ppi_gateway_server(owner, server_thread):
     owner.close_gateway()  # refuses an in-flight wire executor
 
 
-def collect_archival_exit_books(reader, store, policy, at, *, fake_send=None, capture_once=None, should_stop=lambda: False,
+def collect_archival_exit_books(reader, store, policy, at, *, fake_send=None, capture_once=None, baseline_send=None, future_fixture=False, should_stop=lambda: False,
                        pause=lambda: None, beat=lambda: None, sale_witness=None,
                        portfolio=None, verified=None, book_expiries=None):
     """Historical replay only: original book/receipt/position traversal."""
     from rc6_ppi_gateway_reader_adapter import SharedPPIReaderAdapter
     from types import SimpleNamespace, FunctionType
-    if capture_once is not None:
+    if future_fixture:
+        if any(value is not None for value in (fake_send, capture_once, baseline_send)):
+            raise AssertionError("ARCHIVAL_FUTURE_FIXTURE_TRANSPORT_CONFLICT")
+        _require_historical_future_book_fixture(reader)
+    elif baseline_send is not None:
+        if capture_once is not None:
+            raise AssertionError("ARCHIVAL_465_FIXTURE_TRANSPORT_CONFLICT")
+        _require_issue465_fake_wire(reader, fake_send, baseline_send)
+    elif capture_once is not None:
         # Only the six signed FI cases' local historical capture is accepted;
         # an arbitrary duck-typed provider or callable cannot use this route.
         if (fake_send is not None or type(reader) is not SimpleNamespace

@@ -285,6 +285,23 @@ def test_canonical_paper_entry_mark_and_exit_use_the_current_sequenced_book(viso
     assert entry, reason
     assert store.active_future_positions()[0]["lifecycle_id"] == lifecycle
 
+    # Native A3 keeps its own exact position/contract and sequenced quote.
+    # The general IOL exit collector must never fetch that position or use
+    # a retired PPI-era futures Book adapter, even when it is the only open.
+    from bv_paper_runtime import collect_exit_books
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    from unittest.mock import patch
+    reader = IOLGatewayMarketReader(object(), consumer="exit_reader")
+    with patch.object(reader, "observe", side_effect=AssertionError("IOL_MUST_NOT_READ_A3")) as observe:
+        verified = set()
+        assert collect_exit_books(reader, store, object(), at[0].isoformat(), verified=verified) == 0
+        assert not verified and observe.call_count == 0
+    persisted = store.latest_quote({"symbol": f"DLR/{symbol}", "asset_class": "FUTUROS",
+                                    "market": "A3", "currency": "ARS", "settlement": "INMEDIATA"})
+    assert persisted.contract == CONTRACTS[f"DLR/{symbol}"]
+    assert persisted.book_at == q.book_at and persisted.bid == q.bid
+    assert persisted.metadata_source == q.metadata_source == "A3_VISOR_SEQUENCED"
+
     feed.invalidate("A3_VISOR_DISCONNECTED")
     broker.supervise_futures(at[0].isoformat())
     assert not broker._close_future(q, store.active_future_positions()[0], "EOD_PAPER")

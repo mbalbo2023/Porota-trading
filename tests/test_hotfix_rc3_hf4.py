@@ -112,15 +112,9 @@ def test_parametros_de_riesgo_rc6_siguen_congelados():
 
 
 def test_lector_refresca_latido_durante_el_recorrido(monkeypatch):
-    import types
-    import bd_ppi_readonly_guard as guard
     import bv_paper_runtime as runtime
-    fake_observer = types.SimpleNamespace(normalize_quote=lambda *a, **k: None)
-    fake_catalog = types.SimpleNamespace(lookup=lambda *a, **k: {})
-    monkeypatch.setitem(sys.modules, "bf_production_paper_observer", fake_observer)
-    monkeypatch.setattr(guard, "retry_read", lambda fn, retries=1: fn())
-    monkeypatch.setattr(guard, "session_invalid", lambda exc: False)
-    monkeypatch.setitem(sys.modules, "bu_instrument_catalog", fake_catalog)
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    reader = IOLGatewayMarketReader(object(), consumer="exit_reader")
     class Store:
         def exit_positions(self):
             return ([{"paper_id":"P1"}, {"paper_id":"P2"}], [])
@@ -128,6 +122,6 @@ def test_lector_refresca_latido_durante_el_recorrido(monkeypatch):
         def execution_error(self, position, at):
             return "OUTSIDE_WINDOW"
     beats = []
-    assert runtime.collect_exit_books(object(), Store(), Policy(), AT,
+    assert runtime.collect_exit_books(reader, Store(), Policy(), AT,
                                       beat=lambda: beats.append(1)) == 0
     assert len(beats) == 2

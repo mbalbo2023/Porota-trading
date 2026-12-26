@@ -1696,3 +1696,47 @@ def test_profit_factor_denominator_is_not_a_corrupt_ledger_and_samples_are_count
         ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
     assert ars["profit_factor"] == "NO_DEFINIDO"
     assert ars["profit_factor_reason"] == "No se calcula: hay cierres sin PnL neto válido."
+
+
+def test_system_runtime_status_and_order_counter_never_confuse_a_stale_receipt_for_current_pid(database, client, monkeypatch):
+    import rc6_trader_dashboard.routes as routes
+
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    stale = (NOW - timedelta(minutes=5)).isoformat()
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE observer_state SET process_state='RUNNING',heartbeat_at=?,real_orders_sent=0", (stale,))
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    card = page.find("h2", string="Último estado publicado del runtime").parent
+    assert card.select_one(".metric-value [data-status='STALE']")
+    assert not card.select_one(".metric-value [data-status='RUNNING']")
+    assert "RUNNING" in card.get_text(" ", strip=True)
+    assert "latido vencido" in card.get_text(" ", strip=True)
+    assert "No acredita PID físico" in card.get_text(" ", strip=True)
+
+    health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+    count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+    assert count.select_one(".metric-value").get_text(strip=True) == "0"
+    assert "05/10/2026 12:55:00 ART" in count.get_text(" ", strip=True)
+    assert "latido vencido" in count.get_text(" ", strip=True)
+    assert "No sustituye el recibo independiente" in count.get_text(" ", strip=True)
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE observer_state SET heartbeat_at=?,real_orders_sent=1", (STAMP,))
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    card = page.find("h2", string="Último estado publicado del runtime").parent
+    assert card.select_one(".metric-value [data-status='RUNNING']")
+    assert "No acredita PID físico" in card.get_text(" ", strip=True)
+    health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+    count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+    assert count.select_one(".metric-value").get_text(strip=True) == "1"
+    assert "El último contador no es cero; requiere revisión." in count.get_text(" ", strip=True)
+
+    # An invalid/future clock or non-integer record must never be shown as zero.
+    for raw, stamp in ((None, STAMP), ("0.5", STAMP), (0, "invalid"),
+                       (0, (NOW + timedelta(seconds=1)).isoformat())):
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE observer_state SET heartbeat_at=?,real_orders_sent=?", (stamp, raw))
+        health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+        count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+        assert "No hay un contador entero de órdenes reales con un corte verificable." in count.get_text(" ", strip=True)
+        assert count.select_one(".metric-value").get_text(strip=True) != "0"

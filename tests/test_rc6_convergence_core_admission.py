@@ -193,13 +193,19 @@ def test_u13_child_crash_health_is_observable_without_blocking_exit_clock(tmp_pa
         def poll(self):return self.result
         def terminate(self):self.result=0
         def wait(self,timeout):return self.result
-    process=Process();mono=[0]
+    process=Process();gateway=Process();gateway.pid=1235;mono=[0]
     monkeypatch.setattr(runtime,'now_iso',lambda:AT.isoformat())
-    children=runtime.ChildProcesses({'dynamic_shadow':['offline']},startup_grace_seconds=0,
-        spawn=lambda *a,**kw:process,clock=lambda:mono[0])
+    # The factual health receipt now requires the native IOL role. Both
+    # children remain inert fakes; never open the gateway AF_UNIX client.
+    children=runtime.ChildProcesses({'iol_gateway':['gateway-offline'],'dynamic_shadow':['shadow-offline']},
+        startup_grace_seconds=0,spawn=lambda command,**kw:gateway if command[0]=='gateway-offline' else process,
+        clock=lambda:mono[0])
+    monkeypatch.setattr(children,'_register_gateway_clients',lambda _now:None)
     children.poll();assert children.snapshot()['dynamic_shadow']['state']=='RUNNING'
     process.result=1;mono[0]=1;children.poll()
     health=runtime.publish_child_health(engine.PaperStore(str(tmp_path/'paper.sqlite')),children,recorded_at=AT.isoformat())
+    assert health['market_provider']=='IOL_REST'
+    assert health['children']['iol_gateway']['state']=='RUNNING'
     assert health['children']['dynamic_shadow']['state']=='CRASH_BACKOFF'
     assert health['children']['dynamic_shadow']['restarts']==1
     assert health['children']['dynamic_shadow']['pid'] is None
