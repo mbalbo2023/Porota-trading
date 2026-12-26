@@ -142,6 +142,35 @@ def phase_status(instant: datetime, phase: str) -> tuple[bool, str]:
     raise SourceCycleBlocked("UNKNOWN_PHASE")
 
 
+def counterfactual_release_deferral(at):
+    """A deployment is never the daily counterfactual producer.
+
+    The one existing postclose timer owns that work, even if deploy happens
+    during its window. Report the exact audited schedule rather than asserting
+    today's (or the previous rueda's) comparisons were rebuilt.
+    """
+    due, reason = phase_status(at, "postclose_snapshot")
+    if reason in {"CLOCK_MISSING_TIMEZONE", "CALENDAR_YEAR_UNVERIFIED", "CALENDAR_UNVERIFIED"}:
+        raise SourceCycleBlocked(reason)
+    day = at.astimezone(ART).date()
+    latest = None
+    for offset in range(32):
+        candidate = day - timedelta(days=offset)
+        start, _ = postclose_window(candidate)
+        if phase_status(start, "business_day")[0] and at >= start:
+            latest = candidate.isoformat()
+            break
+    if latest is None:
+        raise SourceCycleBlocked("POSTCLOSE_CALENDAR_SESSION_UNAVAILABLE")
+    window = next_postclose_window(at)
+    return {"state": "DEFERRED_NOT_DUE", "reason": "CANONICAL_POSTCLOSE_OWNER_ONLY",
+            "calendar_phase_due": due, "calendar_phase_reason": reason,
+            "latest_complete_session": latest,
+            "canonical_window_start": window[0].isoformat() if window else None,
+            "mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "source_freshness_renewed": False,
+            "analysis_performed": False}
+
+
 def _paper_zero(db: Path, *, release_database: dict | None = None) -> None:
     """Read negative PAPER evidence; do not certify DB/WAL ownership from a row.
 

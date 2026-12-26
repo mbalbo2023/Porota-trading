@@ -496,7 +496,7 @@ class Projection:
 
     @cached_property
     def shadow(self):
-        return read_shadow(self.shadow_root, self.generation_reader)
+        return read_shadow(self.shadow_root, self.generation_reader, as_of=self.now)
 
     @cached_property
     def paper_selection_root(self):
@@ -583,6 +583,20 @@ class Projection:
     def shadow_worker(self):
         # Retain independent SHADOW learning liveness, not operational freshness.
         archived = self.shadow
+        parked = archived.get("parked")
+        if archived["state"] == "SHADOW_PARKED_NOT_DUE" and parked:
+            heartbeat = parked["observed_at"]
+            return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
+                    "state": archived["state"], "as_of": heartbeat,
+                    "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": 90,
+                    "freshness": freshness(heartbeat, self.now, 90),
+                    "reason": archived.get("reason"), "real_orders_sent": parked["real_orders_sent"],
+                    "detail": {"sesión": parked["session_date_ar"], "aprendizaje_validado": False,
+                               "evidencia_mercado_renovada": False}}
+        if archived.get("reason") == "SHADOW_PARKED_RECEIPT_UNVERIFIED":
+            return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
+                    "state": UNKNOWN, "freshness": UNKNOWN, "reason": archived["reason"],
+                    "as_of": None, "age_seconds": None, "heartbeat_budget_seconds": 90}
         idle = archived.get("idle")
         if archived["state"] == "SHADOW_IDLE_MARKET_CLOSED" and idle:
             from rc6_shadow_runtime.timing import POLL_SECONDS
@@ -601,6 +615,7 @@ class Projection:
         as_of = status.get("as_of")
         return {"worker": "Aprendizaje SHADOW", "source": "CURRENT.json · committed generation",
                 "state": archived["state"], "as_of": as_of, "age_seconds": age(as_of, self.now),
+                "reason": archived.get("reason"),
                 "heartbeat_budget_seconds": budget, "freshness": ("FRESH" if self.shadow_fresh else
                     freshness(archived.get("report", {}).get("as_of"), self.now, budget)
                     if archived["state"] == "COMMITTED_COHERENT_SHADOW" else UNKNOWN)}

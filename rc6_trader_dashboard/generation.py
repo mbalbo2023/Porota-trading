@@ -4,6 +4,8 @@ There is deliberately no fallback reader for latest/checkpoint/status and no
 copy of the engine's persistence implementation in this workstream.
 """
 from importlib import import_module
+from datetime import datetime, timezone
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -12,9 +14,26 @@ AWAITING = "NO_VERIFICADO_AWAITING_RECONCILIATION"
 PAYLOAD_LIMIT = 4 * 1024 * 1024
 
 
-def read_shadow(root: Path, reader=None, *, historical=False):
+def read_shadow(root: Path, reader=None, *, historical=False, as_of=None):
     missing = {"state": AWAITING, "reason": "CANONICAL_GENERATION_READER_NOT_AVAILABLE", "report": {}}
     if reader is None:
+        # The canonical no-session liveness receipt is not a generation.
+        # Preserve retrospective access, and never read old CURRENT as live
+        # merely because the SHADOW process is correctly parked.
+        if not historical and os.getenv("POROTA_BUILD_SHA") and os.getenv("POROTA_CANDIDATE_TREE_SHA"):
+            from rc6_shadow_runtime.daily_work import read_parked, parked_expected
+            from rc6_shadow_runtime.learning_clock import workload_reason
+            at = as_of or datetime.now(timezone.utc)
+            try:
+                if parked_expected(root, at) is not None:
+                    parked = read_parked(root, os.environ["POROTA_BUILD_SHA"],
+                                         os.environ["POROTA_CANDIDATE_TREE_SHA"], at)
+                    return {"state": "SHADOW_PARKED_NOT_DUE", "reason": parked["reason"],
+                            "report": {}, "parked": parked}
+                if workload_reason(at) in {"POSTCLOSE_WINDOW_MISSED", "UNAUDITED_CALENDAR"}:
+                    return {"state": "NO_VERIFICADO", "reason": workload_reason(at), "report": {}}
+            except (OSError, ValueError, TypeError, KeyError):
+                return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED", "report": {}}
         try:
             reader = import_module("rc6_shadow_runtime.persistence").read_committed_generation
         except (ImportError, AttributeError):

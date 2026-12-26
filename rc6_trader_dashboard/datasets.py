@@ -609,7 +609,10 @@ def shadow_rows(p, kind):
         return _signal_lab_rows(p)
     cut = p.shadow
     if not p.shadow_fresh:
-        return Page("CURRENT.json · laboratorio SHADOW", state=UNKNOWN, offset=p.offset,
+        # An independently verified parked worker is not an unknown worker;
+        # its historical data remains non-current, without a fabricated total.
+        state = "PARKED_NOT_DUE" if cut.get("state") == "SHADOW_PARKED_NOT_DUE" else UNKNOWN
+        return Page("CURRENT.json · laboratorio SHADOW", state=state, offset=p.offset,
                     reason=cut.get("reason") or "SHADOW_CUT_NOT_FRESH")
     report = cut.get("report", {})
     name = {"families": "family_routing", "strategies": "family_routing",
@@ -624,9 +627,13 @@ def shadow_rows(p, kind):
     if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
         return Page("CURRENT.json · laboratorio SHADOW", offset=p.offset,
                     as_of=report.get("as_of"), reason="DATASET_NOT_PUBLISHED")
+    # Validate the complete payload above, but only decorate the visible page.
+    # The original order and total are unchanged; do not duplicate all rows for
+    # each read-only dashboard request.
     rows = [{**row, "entry_authority": False, "as_of": row.get("as_of") or report.get("as_of"),
-             "source": f"laboratorio SHADOW · {name}", "mode": "SHADOW"} for row in payload]
-    return Page("CURRENT.json · laboratorio SHADOW", rows[p.offset:p.offset+10], len(rows),
+             "source": f"laboratorio SHADOW · {name}", "mode": "SHADOW"}
+            for row in payload[p.offset:p.offset+10]]
+    return Page("CURRENT.json · laboratorio SHADOW", rows, len(payload),
                 "AVAILABLE", p.offset, report.get("as_of"), "SHADOW; entry_authority=false")
 
 

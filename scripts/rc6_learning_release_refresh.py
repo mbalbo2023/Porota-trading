@@ -13,8 +13,8 @@ import sqlite3
 import time
 
 from cg_paper_workspace import capital_profile, database_path, identity_from_connection, runtime_store
-from rc6_counterfactual_close import (COUNTERFACTUAL_FAILURE_PHASES, MAX_CLOSE_WALL_SECONDS, _error,
-                                      latest_complete_session, materialize, source_reader)
+from rc6_counterfactual_close import _error, latest_complete_session, source_reader
+from scripts.rc6_source_cycle_dispatch import counterfactual_release_deferral
 from rc6_monthly_learning import materialize as materialize_monthly
 
 SCHEMA = "rc6.learning-release-refresh.v1"
@@ -155,25 +155,19 @@ def refresh():
               "schema_migration": "NORMAL_PAPERSTORE_INIT_DB"}
     with source_reader(source) as read:
         phase = read.execute("SELECT session_state FROM observer_state WHERE id=1").fetchone()[0]
-    for key, producer in (("counterfactual", materialize), ("monthly", materialize_monthly)):
-        if phase not in {"MARKET_CLOSED", "CLOSED"}:
-            result[key] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED",
-                           "runtime_session_state": phase, "latest_complete_session": session.isoformat()}
-            result["state"] = "PARTIAL_SCOPE"
-            continue
+    # A release refresh has no authority to produce counterfactuals. The
+    # existing audited postclose timer is the only production owner (one
+    # logical daily batch); leave prior evidence and pending decisions intact.
+    result["counterfactual"] = counterfactual_release_deferral(now)
+    result["state"] = "PARTIAL_SCOPE"
+    if phase not in {"MARKET_CLOSED", "CLOSED"}:
+        result["monthly"] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED",
+                             "runtime_session_state": phase, "latest_complete_session": session.isoformat()}
+    else:
         try:
-            options = {"deadline": started + MAX_CLOSE_WALL_SECONDS} if key == "counterfactual" else {}
-            published = producer(at=now, db_path=source, session=session, **options)
-            if key == "counterfactual":
-                result[key] = {"state": "COMPLETE", **{name: published[name] for name in
-                    ("session", "rules", "revision", "manifest", "completed_at", "inspected", "decisions", "auxiliary")}}
-            else:
-                result[key] = published
+            result["monthly"] = materialize_monthly(at=now, db_path=source, session=session)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            result[key] = {"state": "BLOCKED", "reason": _error(exc)}
-            failed_phase = getattr(exc, "failure_phase", None)
-            if key == "counterfactual" and failed_phase in COUNTERFACTUAL_FAILURE_PHASES:
-                result[key]["failure_phase"] = failed_phase
+            result["monthly"] = {"state": "BLOCKED", "reason": _error(exc)}
             result["state"] = "PARTIAL"
     result["fci"] = _fci_metadata(store, now)
     from rc6_paper_retrospective import materialize as retrospective

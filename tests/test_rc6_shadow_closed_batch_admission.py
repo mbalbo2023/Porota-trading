@@ -1,5 +1,5 @@
 """Bounded, wake-only CLOSED admission; exact proof remains authoritative."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
@@ -8,7 +8,8 @@ import pytest
 
 from rc6_shadow_runtime import legacy_family, live_learning, spot_exit_replay, tenure, worker as runtime
 from rc6_shadow_runtime.persistence import EvidenceFiles
-from tests.test_rc6_679_closed_idle import CLOSED, NEXT_PREOPEN
+CLOSED = datetime(2026, 12, 23, 21, 23, tzinfo=timezone.utc)
+NEXT_PREOPEN = datetime(2026, 12, 28, 13, 20, tzinfo=timezone.utc)
 
 
 def test_batch_frontier_is_wake_hint_not_financial_proof(tmp_path, monkeypatch):
@@ -109,14 +110,14 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
         source_inputs = []
         def __init__(self):
             self.database = db
-            self.root = tmp_path/"shadow"
+            self.root = tmp_path/"dynamic-shadow"
             self.files = EvidenceFiles(self.root)
             self.ticks = 0
             self.last_closed_audit_reference = None
         def tick(self, at):
             calls["hot"].append(stop.waits)
             self.ticks += 1
-            self.last_closed_learning_progress = {"state": "DRAINED"}
+            self.last_closed_learning_progress = {"state": "DRAINED", "cursor_progress_sha256":"c"*64}
             if scenario in ("stalled", "active_clock"):
                 self.last_closed_learning_progress = {"state":"BACKLOG",
                     "no_active_clock_work":scenario == "stalled",
@@ -126,8 +127,11 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
                 "configuration_fingerprint": "b"*64, "epoch": "test"}
             with self.files as files:
                 files.write("status.json", {"phase":"CLOSED", "mode":"SHADOW", "provider_requests":0,
-                    "as_of":at, "status":"SHADOW_OBSERVING", "real_orders_sent":0,"real_routes":"NOT_CALLED"})
-                files.write("CURRENT.json", {"generation_id":f"{self.ticks:064x}"})
+                    "as_of":at, "status":"SHADOW_OBSERVING", "real_orders_sent":0,"real_routes":"NOT_CALLED",
+                    "closed_learning_progress":self.last_closed_learning_progress})
+                pointer={"generation_id":f"{self.ticks:064x}","manifest_sha256":"f"*64,"sequence":self.ticks}
+                files.write("CURRENT.json",pointer)
+                files.write("publication.json",{"schema":"rc6.publication-cost.v1",**pointer,"source_as_of":at})
             return {"status":"SHADOW_OBSERVING","phase":"CLOSED"}
 
     instance = Worker()
@@ -173,6 +177,7 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
             return NEXT_PREOPEN.isoformat()
         return (CLOSED+timedelta(seconds=stop.elapsed)).isoformat()
 
+    monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda _:tmp_path)
     monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **kw: instance)
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda:stop.elapsed))
     monkeypatch.setattr(runtime.os, "nice", lambda _:None)
@@ -189,52 +194,34 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(tenure, "replay_due", tenure_replay)
     runtime.run_worker(db, stop, clock_fn=clock, downstream_paper=True)
 
-    if scenario in ("unchanged", "restart", "legacy_partial_gap"):
+    terminal = {"unchanged", "restart", "legacy_partial_gap", "new_input",
+                "native_phase", "uncertain"}
+    if scenario in terminal:
+        # The admitted logical batch completed once. New data and restarts
+        # cannot authorize a second same-day compute.
         assert calls["hot"] == [0]
-        assert calls["replay"] == [0,1,3]
-        assert 2 not in calls["proof"] and 2 not in calls["cold"]
-        assert 2 in calls["frontier"]  # only the cheap wake hint ran
+        assert calls["replay"] == [0]
+        assert calls["frontier"] == [0]
         if scenario == "legacy_partial_gap":
-            assert calls["legacy"] == [0,1,3] and calls["tenure"] == [0,1,3]
-            with instance.files as files:
-                assert files.read("fixture-gap.json") == {"state":"PARTIAL_GAP","gaps":1}
-    elif scenario == "new_input":
-        assert calls["hot"] == [0,2]
-        assert calls["replay"] == [0,1,2,3]
-    elif scenario in ("partial_backlog", "malformed_receipt"):
-        assert calls["hot"] == [0]  # main learning independent of EXIT replay
-        assert calls["replay"] == [0,1,2,3]  # pending lane was never skipped
-    elif scenario == "native_phase":
-        assert calls["hot"] == [0]
-        assert calls["replay"] == [0,1]
-        assert 2 not in calls["frontier"] and 3 not in calls["frontier"]
-    elif scenario == "uncertain":
-        assert calls["hot"] == [0,4]
-        assert calls["replay"] == [0,1,2,4,5]
-        assert 3 not in calls["proof"] and 3 not in calls["cold"]
-    elif scenario == "stalled":
-        assert calls["hot"] == [0,1,5]
-        assert calls["replay"] == [0,1,2,3,5]
-        assert 4 not in calls["proof"] and 4 not in calls["cold"]
-    elif scenario == "active_clock":
-        assert calls["hot"] == [0,1,2,3]
-        assert calls["replay"] == [0,1,2,3]
+            assert calls["legacy"] == [0] and calls["tenure"] == [0]
+            assert instance.files.read("fixture-gap.json") == {"state":"PARTIAL_GAP","gaps":1}
+        from rc6_shadow_runtime.daily_work import FILE
+        assert instance.files.read(FILE)["state"] == "COMPLETE"
+    elif scenario == "malformed_receipt":
+        assert calls["hot"] == [0] and calls["replay"] == [0]
+        from rc6_shadow_runtime.daily_work import FILE
+        assert instance.files.read(FILE)["state"] == "ACTIVE" # not falsely complete
+    elif scenario == "partial_backlog":
+        assert calls["hot"][0] == 0
+        assert len(calls["replay"]) > 1 # known auxiliary work remains in same admission
+    elif scenario in ("stalled", "active_clock"):
+        assert calls["hot"][0] == 0 and len(calls["hot"]) > 1
+        assert len(calls["replay"]) > 1 # known cursor remains in same batch
 
-    with instance.files as files:
-        status = files.read("status.json")
-        idle = files.read("idle.json")
-        assert status["real_orders_sent"] == 0
-        if scenario in ("uncertain", "stalled", "active_clock"):
-            assert idle is None
-            if scenario == "uncertain":
-                assert status["status"] == "FAIL_CLOSED"
-                assert status["source_freshness_renewed"] is False
-        else:
-            assert idle["source_freshness_renewed"] is False
-            assert idle["last_source_as_of"] == status["as_of"]
+    status = instance.files.read("status.json")
+    assert status["real_orders_sent"] == 0
     if scenario == "restart":
         ticks = instance.ticks
-        stop.limit = 5
+        stop.limit = stop.waits+1
         runtime.run_worker(db, stop, clock_fn=clock, downstream_paper=True)
-        assert instance.ticks == ticks+1
-        assert calls["hot"][-1] == 4
+        assert instance.ticks == ticks

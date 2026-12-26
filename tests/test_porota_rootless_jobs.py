@@ -26,9 +26,13 @@ from scripts import rc6_candle_inmarket_evidence as candles
 
 def release_details(sha):
     return {"schema": "rc6.learning-release-refresh.v1", "source": "RC6_RELEASE_EVIDENCE", "release_sha": sha,
-            "state": "COMPLETE", "result": "REFRESHED", "exit_code": 0, "real_orders_sent": 0,
+            "state": "PARTIAL_SCOPE", "result": "REFRESHED", "exit_code": 0, "real_orders_sent": 0,
             "known_at": "2026-12-08T15:00:00+00:00", "session": "2026-12-04",
-            "counterfactual": {"state": "COMPLETE", "inspected": 0, "decisions": 0, "auxiliary": 0},
+            "counterfactual": {"state": "DEFERRED_NOT_DUE", "reason": "CANONICAL_POSTCLOSE_OWNER_ONLY",
+                              "calendar_phase_due": False, "calendar_phase_reason": "NON_TRADING_DAY",
+                              "latest_complete_session": "2026-12-04", "canonical_window_start": "2026-12-09T18:23:00-03:00",
+                              "mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "source_freshness_renewed": False,
+            "analysis_performed": False},
             "monthly": {"state": "COMPLETE", "revisions": {"2026-12": 1}},
             "paper_retrospective": {"state": "COMPLETE", "counts": {"positions": 0, "fills": 0}},
             "scalping": {"state": "OBSERVED", "counts": {}},
@@ -309,8 +313,7 @@ class DispatcherTests(unittest.TestCase):
     def test_release_evidence_preserves_intraday_deferred_scope_and_zero_source_availability(self):
         details = release_details(self.current["source_sha"])
         details["state"] = "PARTIAL_SCOPE"
-        for key in ("counterfactual", "monthly"):
-            details[key] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED"}
+        details["monthly"] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED"}
         self.assertTrue(jobs.learning_release_receipt_valid(details, self.current["source_sha"]))
         self.assertEqual(details["fci"]["availability"], "UNAVAILABLE")
         details["release_sha"] = "f" * 40
@@ -320,6 +323,27 @@ class DispatcherTests(unittest.TestCase):
         eod["coverage_state"] = "COMPLETE"
         with self.assertRaisesRegex(host.Hold, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED"):
             jobs.native_eod_receipt(json.dumps(eod), self.current["source_sha"])
+
+    def test_release_counterfactual_requires_exact_deferral_without_fabricated_completion(self):
+        from copy import deepcopy
+        clean = release_details(self.current["source_sha"])
+        self.assertTrue(jobs.learning_release_receipt_valid(clean, self.current["source_sha"]))
+        for field, bad in (("state", "COMPLETE"), ("reason", "MARKET_CLOSED"),
+                           ("calendar_phase_due", 0), ("calendar_phase_due", True),
+                           ("calendar_phase_reason", "VERIFIED_PPT_CLOSE"),
+                           ("latest_complete_session", "2026-12-08"),
+                           ("canonical_window_start", None), ("mode", "LIVE"),
+                           ("source_freshness_renewed", True), ("analysis_performed", True),
+                           ("real_orders_sent", False), ("real_orders_sent", 1),
+                           ("decisions", 0)):
+            details = deepcopy(clean)
+            details["counterfactual"][field] = bad
+            self.assertFalse(jobs.learning_release_receipt_valid(details, self.current["source_sha"]), field)
+        for field, bad in (("state", "COMPLETE"), ("session", "2026-12-08"),
+                           ("known_at", None), ("real_orders_sent", False)):
+            details = deepcopy(clean)
+            details[field] = bad
+            self.assertFalse(jobs.learning_release_receipt_valid(details, self.current["source_sha"]), field)
 
     def test_runtime_evidence_runs_the_verified_publisher_under_the_shared_lock(self):
         self.current["source_tree"] = "b" * 40

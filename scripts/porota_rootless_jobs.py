@@ -110,14 +110,14 @@ LEARNING_FAILURE_SCHEMA = "rc6.learning-release-failure.v1"
 LEARNING_CHILD_MAX_BYTES = 65536
 LEARNING_FAILURE_MAX_BYTES = 16384
 LEARNING_STATES = frozenset({"COMPLETE", "PARTIAL_SCOPE", "PARTIAL", "BLOCKED", "DEFERRED_ACTIVE_SESSION",
-                             "NOT_APPLICABLE", "OBSERVED", "NO_VERIFICADO", "UNAVAILABLE"})
+                             "NOT_APPLICABLE", "OBSERVED", "NO_VERIFICADO", "UNAVAILABLE", "DEFERRED_NOT_DUE"})
 LEARNING_RESULTS = frozenset({"REFRESHED", "REFRESH_PARTIAL", "BLOCKED"})
 LEARNING_DECODE_STATES = frozenset({"DECODED", "UNAVAILABLE", "OVERSIZE", "INVALID_JSON", "NOT_OBJECT",
                                     "DUPLICATE_KEY", "NONFINITE"})
 # Only local public guard codes cross this boundary. A provider message, even
 # if it happens to be uppercase, is never a diagnostic reason authority.
 LEARNING_REASON_CODES = frozenset("""
-UNCLASSIFIED_COMPONENT_REASON RUNTIME_SESSION_NOT_CLOSED
+UNCLASSIFIED_COMPONENT_REASON RUNTIME_SESSION_NOT_CLOSED CANONICAL_POSTCLOSE_OWNER_ONLY
 VALUEERROR TYPEERROR KEYERROR OSERROR FILENOTFOUNDERROR PERMISSIONERROR OVERFLOWERROR
 OPERATIONALERROR DATABASEERROR INTEGRITYERROR INVALIDOPERATION SNAPSHOTERROR
 SQLITE_BUSY SQLITE_LOCKED SQLITE_INTERRUPT SQLITE_ERROR SQLITE_CORRUPT SQLITE_NOTADB
@@ -696,15 +696,24 @@ def fund_collection_receipt(raw):
 def _learning_component_valid(key, value):
     if not isinstance(value, dict) or not isinstance(value.get("state"), str):
         return False
-    if key in {"counterfactual", "monthly"}:
+    if key == "counterfactual":
+        # Exact release-hook scope (not a closure completion receipt). Keep
+        # booleans/integers distinct and reject invented counts/publications.
+        return (set(value) == {"state", "reason", "calendar_phase_due", "calendar_phase_reason",
+                                "latest_complete_session", "canonical_window_start", "mode", "real_orders_sent",
+                                "source_freshness_renewed", "analysis_performed"}
+                and value["state"] == "DEFERRED_NOT_DUE"
+                and value["reason"] == "CANONICAL_POSTCLOSE_OWNER_ONLY"
+                and type(value["calendar_phase_due"]) is bool
+                and value["source_freshness_renewed"] is False and value["analysis_performed"] is False
+                and value["mode"] == "PRODUCTION_PAPER"
+                and type(value["real_orders_sent"]) is int and value["real_orders_sent"] == 0)
+    if key == "monthly":
         if value.get("state") not in {"COMPLETE", "DEFERRED_ACTIVE_SESSION", "NOT_APPLICABLE"}:
             return False
         if value["state"] == "DEFERRED_ACTIVE_SESSION" and value.get("reason") != "RUNTIME_SESSION_NOT_CLOSED":
             return False
-        if key == "counterfactual" and value["state"] == "COMPLETE":
-            return all(type(value.get(name)) is int and value[name] >= 0
-                       for name in ("inspected", "decisions", "auxiliary"))
-        return not (key == "monthly" and value["state"] == "COMPLETE" and
+        return not (value["state"] == "COMPLETE" and
                     (not isinstance(value.get("revisions"), dict) or
                      any(type(number) is not int or number < 1 for number in value["revisions"].values())))
     if key in {"paper_retrospective", "scalping"}:
@@ -739,6 +748,15 @@ def learning_release_receipt_checks(details, source_sha):
         "known_at": instant(row.get("known_at")) is not None,
     }
     checks.update({key: _learning_component_valid(key, row.get(key)) for key in LEARNING_COMPONENTS})
+    if checks["counterfactual"]:
+        from scripts.rc6_source_cycle_dispatch import counterfactual_release_deferral
+        try:
+            expected = counterfactual_release_deferral(instant(row.get("known_at")))
+            checks["counterfactual"] = (row.get("state") == "PARTIAL_SCOPE"
+                                        and row.get("session") == expected["latest_complete_session"]
+                                        and row["counterfactual"] == expected)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            checks["counterfactual"] = False
     return checks
 
 

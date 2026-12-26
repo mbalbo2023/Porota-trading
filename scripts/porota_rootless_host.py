@@ -1717,10 +1717,92 @@ def observe_shadow_process():
                 continue
             age = time.clock_gettime(time.CLOCK_BOOTTIME) - int(fields[19]) / os.sysconf("SC_CLK_TCK")
             started = datetime.now(timezone.utc) - timedelta(seconds=max(age, 0))
-            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING", "started_at": started.isoformat()}
+            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING",
+                    "started_at": started.isoformat(), "start_ticks": int(fields[19])}
         except (OSError, ValueError, IndexError):
             continue
     return {}
+
+
+def observe_shadow_parked(root, worker, source_sha, source_tree, *, at=None):
+    """Bound live no-session proof to the current SHADOW process, never CURRENT."""
+    from rc6_shadow_runtime.daily_work import read_parked
+    at = at or datetime.now(timezone.utc)
+    try:
+        started = datetime.fromisoformat(worker["started_at"])
+        pid = worker["pid"]
+        if (worker.get("pid_alive") is not True or worker.get("state") != "RUNNING"
+                or type(pid) is not int or pid <= 0 or started.tzinfo is None):
+            raise ValueError("SHADOW_WORKER_UNVERIFIED")
+        receipt = read_parked(root, source_sha, source_tree, at)
+        heartbeat = datetime.fromisoformat(receipt["observed_at"])
+        if (not started <= heartbeat <= at or receipt.get("worker_pid") != pid
+                or type(receipt.get("worker_start_ticks")) is not int
+                or (worker.get("start_ticks") is not None
+                    and receipt["worker_start_ticks"] != worker["start_ticks"])):
+            raise ValueError("SHADOW_PARKED_RECEIPT_NOT_FROM_CURRENT_WORKER")
+        return {**receipt, "worker_started_at": started.isoformat(), "learning_validated": False}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+
+
+def current_shadow_parked(root, source_sha, source_tree):
+    """Probe within the installed container's PID namespace; fence restart races."""
+    before = observe_shadow_process()
+    receipt = observe_shadow_parked(root, before, source_sha, source_tree)
+    after = observe_shadow_process()
+    if (receipt.get("state") != "PARKED_NOT_DUE"
+            or type(before.get("start_ticks")) is not int
+            or before.get("pid") != after.get("pid")
+            or before.get("start_ticks") != after.get("start_ticks")):
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+    return receipt
+
+
+def classify_shadow_parked(receipt, previous, *, root, source_sha, source_tree, now, started):
+    """Two advancing calendar/custody-verified heartbeats from the exact worker."""
+    from rc6_shadow_runtime.daily_work import parked_expected, read_parked
+    from co_market_sessions_hf6 import TZ
+    pending = {"status": "PENDING", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+    try:
+        observed = datetime.fromisoformat(receipt["observed_at"])
+        worker_started = datetime.fromisoformat(receipt["worker_started_at"])
+        expected_reason = parked_expected(root, now)
+        # Independently re-read the canonical bounded receipt on the host.
+        # A concurrent next heartbeat can race this comparison; retry, never
+        # accept a stale/mismatched or already expired observation.
+        canonical = read_parked(root, source_sha, source_tree, now)
+        if (expected_reason not in {"NO_TRADING_SESSION", "POSTCLOSE_NOT_DUE", "DAILY_BATCH_COMPLETE"}
+                or parked_expected(root, observed) != expected_reason
+                or any(receipt.get(key) != value for key, value in canonical.items())
+                or receipt.get("schema") != "rc6.shadow-parked.v1"
+                or receipt.get("state") != "PARKED_NOT_DUE" or receipt.get("reason") != expected_reason
+                or receipt.get("source_sha") != source_sha or receipt.get("candidate_tree_sha") != source_tree
+                or receipt.get("session_date_ar") != now.astimezone(TZ).date().isoformat()
+                or receipt.get("source_freshness_renewed") is not False
+                or receipt.get("learning_validated") is not False
+                or type(receipt.get("provider_requests")) is not int or receipt["provider_requests"] != 0
+                or type(receipt.get("real_orders_sent")) is not int or receipt["real_orders_sent"] != 0
+                or receipt.get("real_routes") != "NOT_CALLED"
+                or type(receipt.get("worker_pid")) is not int or receipt["worker_pid"] <= 0
+                or type(receipt.get("worker_start_ticks")) is not int or receipt["worker_start_ticks"] <= 0
+                or not started <= observed <= now or not worker_started <= observed
+                or not 0 <= (now - observed).total_seconds() <= 90):
+            return pending
+        if (previous is not None and all(receipt[key] == previous.get(key) for key in
+                ("session_date_ar", "reason", "worker_pid", "worker_start_ticks", "source_sha", "candidate_tree_sha"))):
+            previous_at = datetime.fromisoformat(previous["observed_at"])
+            if observed > previous_at:
+                return {"status": "READY", "acceptance_mode": "PARKED_NOT_DUE",
+                        "heartbeat_count": 2, "first_heartbeat": previous["observed_at"],
+                        "receipt": receipt, "source_freshness_renewed": False,
+                        "learning_validated": False}
+            if observed < previous_at:
+                return pending
+        return {"status": "PENDING", "reason": "SHADOW_PARKED_SECOND_HEARTBEAT_REQUIRED",
+                "receipt": receipt}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return pending
 
 
 def observe_paper_selector(database, controller):
@@ -1847,6 +1929,15 @@ if sys.argv[1] == "shadow":
     receipt["worker"] = observe_shadow_process()
 print(json.dumps(receipt))
 '''
+
+
+SHADOW_PARKED_PROBE = """import json, os
+from cg_paper_workspace import artifact_root
+from scripts.porota_rootless_host import current_shadow_parked
+root = artifact_root() / "dynamic-shadow"
+print(json.dumps(current_shadow_parked(root, os.getenv("POROTA_BUILD_SHA"),
+                                     os.getenv("POROTA_CANDIDATE_TREE_SHA"))))
+"""
 
 
 def read_performance_capture(path):
@@ -2788,6 +2879,11 @@ class Host:
         provider = document.get("market_provider", "PPI")
         isolated = document.get("shadow_isolated", False)
         deadline = clock() + budget
+        parked_first = None
+        from rc6_shadow_runtime.learning_clock import workload_reason
+        from rc6_shadow_runtime.daily_work import parked_expected
+        db = self.root / DB_RELATIVE
+        parked_root = db.parent / "artifacts" / db.name / "dynamic-shadow"
         while clock() < deadline:
             if guard:
                 guard()
@@ -2844,10 +2940,59 @@ class Host:
                     shadow = self.check_role(document, "shadow")
                     require(shadow["State"].get("Running") is True and not shadow["State"].get("OOMKilled"),
                             "SHADOW_PROCESS_STOPPED")
+                    # Audited non-trading days must prove the actual deployed
+                    # SHADOW has parked twice, without requiring an invented
+                    # fresh analytical cut. Do this before the existing
+                    # resource probes so their work is not repeated per poll.
+                    if provider == "IOL_REST":
+                        phase = workload_reason(now)
+                        try:
+                            expected_parked = parked_expected(parked_root, now)
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                            self.receipt["shadow_parked"] = {"status": "PENDING",
+                                "reason": "SHADOW_PARKED_CUSTODY_UNVERIFIED"}
+                            parked_first = None
+                            sleep(10)
+                            continue
+                        if expected_parked is not None:
+                            parked = self.docker.json("container", "exec", document["roles"]["shadow"],
+                                "python", "-B", "-c", SHADOW_PARKED_PROBE, timeout=10)
+                            parked_gate = classify_shadow_parked(parked, parked_first, root=parked_root,
+                                source_sha=document["source_sha"], source_tree=document["source_tree"],
+                                now=datetime.now(timezone.utc), started=started)
+                            self.receipt["shadow_parked"] = parked_gate
+                            if parked_gate["status"] != "READY":
+                                parked_first = parked_gate.get("receipt")
+                                sleep(10)
+                                continue
+                            evidence["shadow_parked"] = parked_gate
+                        elif phase not in {"OPEN_CAPTURE_ONLY", "POSTCLOSE_ELIGIBLE"}:
+                            # Missing completion, missed window or unaudited
+                            # calendar can never receive a false PARKED green.
+                            self.receipt["shadow_parked"] = {"status": "PENDING", "reason": phase,
+                                "source_freshness_renewed": False, "learning_validated": False}
+                            parked_first = None
+                            sleep(10)
+                            continue
+                        else:
+                            parked_first = None
+                            evidence["shadow_parked"] = {"status": "NOT_APPLICABLE", "reason": phase,
+                                "source_freshness_renewed": False, "learning_validated": False}
                     profiles = {role: self.docker.json("container", "exec", document["roles"][role],
                                                       "python", "-B", "-c", RESOURCE_PROBE, role, timeout=10)
                                 for role in runtime_roles(document)}
                     validate_resource_evidence(profiles)
+                    parked_gate = evidence.get("shadow_parked") or {}
+                    if parked_gate.get("status") == "READY":
+                        worker = profiles["shadow"]["worker"]
+                        parked = parked_gate["receipt"]
+                        if (worker.get("pid") != parked["worker_pid"]
+                                or worker.get("start_ticks") != parked["worker_start_ticks"]):
+                            self.receipt["shadow_parked"] = {"status": "PENDING",
+                                "reason": "SHADOW_WORKER_CHANGED_AFTER_PARKED_RECEIPT"}
+                            parked_first = None
+                            sleep(10)
+                            continue
                     evidence["resources"] = profiles
                 return evidence
             sleep(5)

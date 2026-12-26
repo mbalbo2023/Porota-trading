@@ -17,7 +17,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from cg_paper_workspace import artifact_root, database_path, identity_from_connection
-from rc6_counterfactual_close import materialize, source_reader, _error as learning_error
+from rc6_counterfactual_close import materialize, scheduled_due, source_reader, _error as learning_error
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_shadow_profiles import ENTRY_STRATEGIES, evaluate_profiles, frozen_profiles, profile_scope_error, deferred_status
 from rc6_postclose_source_contract import (ART, PENDING as EOD_PENDING,
@@ -251,6 +251,7 @@ def publish(**kwargs) -> dict[str, Any]:
     root = kwargs.pop("root", None)
     postclose = bool(kwargs.pop("postclose", False))
     source_at = kwargs.pop("source_at", None)
+    scheduled = bool(kwargs.pop("scheduled", False))
     snapshot_path = Path(kwargs.pop("snapshot_path", POSTCLOSE_SNAPSHOT))
     try:
         payload = build(**kwargs)
@@ -316,12 +317,17 @@ def publish(**kwargs) -> dict[str, Any]:
             payload["postclose_report_status"] = EOD_PENDING
             payload["postclose_report_reason"] = "POSTCLOSE_EOD_OR_SNAPSHOT_PENDING"
         try:
-            closure = materialize(at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red)
+            options = {"scheduled": True} if scheduled else {}
+            closure = materialize(at=at, db_path=kwargs.get("db_path"), root=root, snapshot_red=snapshot_paper_red, **options)
             payload["counterfactual_closure"] = {
                 key: closure[key] for key in ("session", "revision", "inspected", "decisions", "auxiliary",
                                                "completed_at", "manifest", "rules", "release_sha")}
             payload["counterfactual_closure"].update(state="COMPLETE", previous_session=closure.get("previous_session"),
                                                     reconciliation_error=closure.get("reconciliation_error"))
+            if scheduled:
+                payload["counterfactual_closure"]["daily_admission"] = closure["daily_admission"]
+                if closure["daily_admission"] == "PARTIAL_RETRY_DUE":
+                    payload["counterfactual_closure"]["state"] = "BLOCKED"
         except (OSError, ValueError, sqlite3.Error) as exc:
             payload["counterfactual_closure"] = {"state": "BLOCKED", "reason": learning_error(exc)}
         try:
@@ -363,7 +369,12 @@ def publish(**kwargs) -> dict[str, Any]:
 
 
 def main() -> int:
-    result = publish(postclose=True)
+    # Check before reading evidence/building reports. Do not let an ad hoc
+    # restart, late dispatch or no-wheel day produce a second learning owner.
+    if not scheduled_due(datetime.now(timezone.utc)):
+        print(json.dumps({"status": "POSTCLOSE_SCHEDULE_NOT_DUE", "read_only": True}, sort_keys=True))
+        return 2
+    result = publish(postclose=True, scheduled=True)
     status = result.get("postclose_report_status", "OK")
     print(json.dumps({"status": status,
                       "decisions": len(result["decisions"]), "counterfactual_closure": result.get("counterfactual_closure"),

@@ -1,5 +1,5 @@
 """Strict production capture plus offline verification of historical evaluator behaviour."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import time
 
@@ -30,7 +30,7 @@ class Once:
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path, monkeypatch, request):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
@@ -41,6 +41,9 @@ def source(tmp_path, monkeypatch):
     # deferred scheduler (test_rc6_deferred_activation/local_archive).
     monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING", "false")
     monkeypatch.setattr(worker.os, "nice", lambda n: 0)
+    if request.node.name == "test_production_open_captures_without_online_learning":
+        from tests import test_rc6_shadow_runtime_wiring as wiring
+        monkeypatch.setattr(wiring,"PRE",datetime(2026,12,23,13,20,tzinfo=timezone.utc))
     store, _ = make_store(tmp_path, count=2)
     return store, tmp_path / "dynamic-shadow"
 
@@ -57,6 +60,11 @@ def tick(store, at, *, legacy_offline=False):
         selection = read_paper_operational_selection(paper_root(store.path), as_of=at,
                                     expected_source_identity=ledger_source_identity(store.path))
         learning.advance_from_paper(offline, selection, clock=at.isoformat, stop=Once())
+    elif legacy_offline:
+        # Explicit detached historical evaluator: exercising its retrospective
+        # cut is not a production daily SHADOW admission.
+        if worker.session_context(at)["phase"] == "CLOSED":
+            worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=False)
     else:
         worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
     # Real dashboard read transaction is required to attest the dataset.
@@ -203,24 +211,26 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
                        "ALLOW_REAL_ORDERS": "false"}.items():
         monkeypatch.setenv(key, value)
     store, root = source
-    tick(store, PRE)
+    open_at = datetime(2026,12,23,13,30,tzinfo=timezone.utc)
+    pre_at = open_at-timedelta(minutes=10)
+    tick(store, pre_at)
     with monkeypatch.context() as local:
         local.setattr(entry_signals, "evaluate_runtime_entry_signals",
                       lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
         local.setattr(lab, "evaluate_runtime_lab",
                       lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
-        first = tick(store, OPEN)
+        first = tick(store, open_at)
         assert first.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
         assert first.live_learning == {}
         assert not (root / learning.STATE).exists() and not (root / learning.REPORT).exists()
         initial = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
         assert initial["captured"] == 1 and initial["processed"] == 0
-        insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
-        sample = tick(store, OPEN + timedelta(seconds=30))
+        insert_decision(store, native_decision(open_at + timedelta(seconds=5)))
+        sample = tick(store, open_at + timedelta(seconds=30))
         assert sample.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
         assert sample.live_learning == {}
-        insert_book(store, native_book(OPEN + timedelta(seconds=310)))
-        measured = tick(store, OPEN + timedelta(seconds=320))
+        insert_book(store, native_book(open_at + timedelta(seconds=310)))
+        measured = tick(store, open_at + timedelta(seconds=320))
         assert measured.live_learning == {}
         receipt = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
         assert receipt["captured"] == 3 and receipt["processed"] == 0
@@ -230,7 +240,7 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
         db.execute("UPDATE observer_state SET session_state='CLOSED'")
     # The CLOSED worker drains the exact captured prefix; no retroactive OPEN
     # report and no online calculation were needed to produce the result.
-    close = postclose_window(OPEN.date())[0] + timedelta(hours=1)
+    close = postclose_window(open_at.date())[0]
     closed = tick(store, close)
     assert closed.live_learning == {}
     state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]

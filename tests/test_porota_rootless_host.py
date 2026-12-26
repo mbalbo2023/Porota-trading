@@ -1082,7 +1082,11 @@ class RootlessContracts(unittest.TestCase):
 
     def test_isolated_postflight_executes_the_bounded_resource_probes(self):
         manager = host.Host(self.base, host.Identity(os.getuid(), os.getgid(), "test", self.base))
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 12, 28, 21, 24, tzinfo=timezone.utc)
+        class Clock(datetime):
+            @classmethod
+            def now(cls, _=None):
+                return now
         started = now - timedelta(seconds=2)
         children = {role: {"state": "RUNNING", "pid": number + 10, "alive": True,
                            "started_at": now.isoformat()}
@@ -1124,7 +1128,10 @@ class RootlessContracts(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, json.dumps(resources[role]))
 
         manager.docker.run = run
-        with patch.object(manager, "check_role", return_value={
+        # This test exercises the existing resource branch independently of
+        # the calendar on the CI runner; the parked branch has separate tests.
+        with patch.object(host, "datetime", Clock), \
+             patch.object(manager, "check_role", return_value={
                 "State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}}}):
             result = manager.postflight(document, started, budget=1)
         self.assertEqual(observed, [(role, 10) for role in roles])

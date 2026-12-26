@@ -1,5 +1,5 @@
 """No new downstream CLOSED analytics starts once a phase boundary is crossed."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -10,10 +10,11 @@ from tests.test_rc6_679_closed_idle import NEXT_PREOPEN
 from tests.test_rc6_shadow_runtime_wiring import OPEN
 
 
-@pytest.mark.parametrize("live_at", [NEXT_PREOPEN, OPEN])
+@pytest.mark.parametrize("live_at", [datetime(2026,12,28,13,20,tzinfo=timezone.utc),
+                                        datetime(2026,12,28,13,30,tzinfo=timezone.utc)])
 @pytest.mark.parametrize("boundary", ["deferred", "drain", "before_tick", "deep_probe"])
 def test_downstream_rechecks_phase_after_closed_work(tmp_path, monkeypatch, live_at, boundary):
-    closed = live_at.replace(hour=0, minute=0)
+    closed = datetime(2026,12,23,21,23,tzinfo=timezone.utc)
     assert runtime.session_context(closed)["phase"] == "CLOSED"
     assert runtime.session_context(live_at)["phase"] in {"PREOPEN", "OPEN"}
     # Downstream restart no longer manufactures eleven full publications:

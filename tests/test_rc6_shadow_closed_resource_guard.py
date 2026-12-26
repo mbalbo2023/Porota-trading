@@ -6,7 +6,9 @@ import pytest
 
 from rc6_shadow_runtime import live_learning, worker as runtime
 from rc6_shadow_runtime.persistence import EvidenceFiles
-from tests.test_rc6_679_closed_idle import CLOSED, NEXT_PREOPEN
+from datetime import datetime, timezone
+CLOSED = datetime(2026,12,23,21,23,tzinfo=timezone.utc)
+NEXT_PREOPEN = datetime(2026,12,28,13,20,tzinfo=timezone.utc)
 
 
 def test_overdue_recovery_reuses_existing_bounded_budgets():

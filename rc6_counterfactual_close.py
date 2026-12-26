@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS close_revisions(
  auxiliary INTEGER NOT NULL, counts TEXT NOT NULL, PRIMARY KEY(closure_id,revision)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS attempts(
  id INTEGER PRIMARY KEY CHECK(id=1), session TEXT NOT NULL, attempted_at TEXT NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS scheduled_daily_receipts(
+ dataset TEXT NOT NULL, session TEXT NOT NULL, source_dev INTEGER NOT NULL, source_inode INTEGER NOT NULL,
+ closure_id INTEGER NOT NULL, revision INTEGER NOT NULL, previous_session TEXT, previous_revision INTEGER,
+ PRIMARY KEY(session), FOREIGN KEY(closure_id,revision) REFERENCES close_revisions(closure_id,revision)) WITHOUT ROWID;
 """
 
 
@@ -755,7 +759,40 @@ def _run(source, out, at, day, deadline):
         return published
 
 
-def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False, deadline=None):
+def scheduled_due(at):
+    """Same audited postclose slot as the single daily scheduler and SHADOW."""
+    from scripts.rc6_source_cycle_dispatch import phase_status
+    from rc6_shadow_runtime.learning_clock import postclose_session
+    return (phase_status(at, "postclose_snapshot")[0]
+            and postclose_session(at) == at.astimezone(ART).date().isoformat())
+
+
+def _scheduled_identity(source, deadline):
+    before = source.stat()
+    with source_reader(source) as read:
+        budget = _ReadBudget(read, deadline)
+        read.execute("BEGIN")
+        with budget.reading("SOURCE_GUARD"):
+            dataset = identity_from_connection(read)["dataset_id"]
+            guard = read.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchone()
+        if (not guard or guard[0] != "PRODUCTION_PAPER" or type(guard[1]) is not int or guard[1] != 0
+                or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
+            raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
+    after = source.stat()
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise SnapshotError("PAPER_SOURCE_REPLACED")
+    return dataset, before.st_dev, before.st_ino
+
+
+def _scheduled_previous(day):
+    # A skipped deploy-day/holiday is not work. Reconcile the actual preceding
+    # audited rueda even if it has no existing closure (e.g. install or missed
+    # timer); never treat the mere latest successful closure as the last day.
+    previous = latest_complete_session(postclose_window(day)[0] - timedelta(microseconds=1))
+    return previous.isoformat()
+
+
+def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False, deadline=None, scheduled=False):
     wall_deadline = time.monotonic() + MAX_CLOSE_WALL_SECONDS
     deadline = min(deadline, wall_deadline) if deadline is not None else wall_deadline
     at = _clock(at)
@@ -764,6 +801,8 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             or day > at.astimezone(ART).date() or at < postclose_window(day)[0]
             or (session is None and at < postclose_window(at.astimezone(ART).date())[0])):
         raise SnapshotError("POSTCLOSE_SESSION_REQUIRED")
+    if scheduled and (session is not None or not scheduled_due(at)):
+        raise SnapshotError("POSTCLOSE_SCHEDULE_NOT_DUE")
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:
         raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
@@ -773,6 +812,39 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SnapshotError("LEARNING_WRITER_BUSY") from None
+        if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
+                or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
+                or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
+            # Keep the legacy attempt/failure publication semantics below
+            # for explicit non-scheduler calls.
+            if scheduled:
+                raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
+        scheduled_identity = _scheduled_identity(source, deadline) if scheduled else None
+        if scheduled_identity is not None:
+            dataset, dev, ino = scheduled_identity
+            receipt = out.execute("""SELECT q.*,c.rules,c.dataset AS closure_dataset,c.session AS closure_session,
+                         c.source_dev AS closure_dev,c.source_inode AS closure_ino,v.manifest,v.completed_at,v.release_sha,
+                         v.inspected,v.decisions,v.auxiliary,v.counts
+                    FROM scheduled_daily_receipts q LEFT JOIN closures c ON c.id=q.closure_id
+                    LEFT JOIN close_revisions v ON v.closure_id=q.closure_id AND v.revision=q.revision
+                   WHERE q.session=?""", (day.isoformat(),)).fetchone()
+            if receipt is not None:
+                if (receipt["dataset"], receipt["source_dev"], receipt["source_inode"]) != scheduled_identity:
+                    raise SnapshotError("PAPER_SOURCE_REPLACED")
+                if ((receipt["closure_dataset"], receipt["closure_session"],
+                     receipt["closure_dev"], receipt["closure_ino"]) != (dataset, day.isoformat(), dev, ino)
+                        or receipt["manifest"] is None or receipt["completed_at"] is None):
+                    raise SnapshotError("POSTCLOSE_DAILY_RECEIPT_UNVERIFIED")
+                if _clock(receipt["completed_at"]) > at:
+                    raise SnapshotError("LEARNING_CUT_CLOCK_ROLLBACK")
+                cut = dict(receipt)
+                cut["id"] = receipt["closure_id"]
+                cut["daily_admission"] = "ALREADY_PUBLISHED"
+                cut["reconciliation_error"] = None
+                cut["previous_session"] = ({"session": receipt["previous_session"],
+                                             "revision": receipt["previous_revision"]}
+                                            if receipt["previous_session"] is not None else None)
+                return cut  # immutable completed daily cut, no source manifest or evaluation
         def attempt(error):
             out.execute("""INSERT INTO attempts VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET
                         session=excluded.session,attempted_at=excluded.attempted_at,error=excluded.error""",
@@ -800,9 +872,12 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
             cut = run_session(day)
             problem = None
             if session is None:
-                previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?,?)
-                           AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
-                           (cut["dataset"], *RULE_VERSIONS, day.isoformat())).fetchone()
+                if scheduled:
+                    previous = (_scheduled_previous(day),)
+                else:
+                    previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?,?)
+                               AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
+                               (cut["dataset"], *RULE_VERSIONS, day.isoformat())).fetchone()
                 if previous:
                     out.execute("SAVEPOINT previous_close")
                     try:
@@ -823,6 +898,19 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                             out.execute("RELEASE previous_close")
             attempt(problem)
             cut["reconciliation_error"] = problem
+            if scheduled:
+                if (cut["dataset"], cut["source_dev"], cut["source_inode"]) != scheduled_identity:
+                    raise SnapshotError("PAPER_SOURCE_REPLACED")
+                # Publish completion atomically with both current and prior
+                # session cuts. A partial reconciliation can resume the same
+                # logical daily attempt; it never claims COMPLETE by receipt.
+                cut["daily_admission"] = "PARTIAL_RETRY_DUE" if problem else "PUBLISHED"
+                if problem is None:
+                    previous = cut.get("previous_session") or {}
+                    out.execute("""INSERT INTO scheduled_daily_receipts
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        (scheduled_identity[0], day.isoformat(), *scheduled_identity[1:],
+                         cut["id"], cut["revision"], previous.get("session"), previous.get("revision")))
             out.commit()
             return cut
         except (OSError, ValueError, sqlite3.Error) as exc:
