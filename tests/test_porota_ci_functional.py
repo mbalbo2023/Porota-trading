@@ -50,6 +50,7 @@ class FunctionalDatabaseTests(unittest.TestCase):
         configure = getattr(module, "synthetic_environment", None)
         self.assertTrue(callable(configure), "Synthetic runtime configuration is missing")
         environment = configure(Path(self.temp.name), "c" * 43)
+        self.assertEqual(environment["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
         result = subprocess.run([sys.executable, "-B", "-c",
             "import ay_dashboard_auth as auth; assert auth.validar_configuracion() == []; "
             "assert auth.token_valido('c' * 43); assert not auth.token_valido('invalid')"],

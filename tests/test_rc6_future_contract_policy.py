@@ -173,3 +173,20 @@ def test_future_paper_window_is_a3_specific_and_has_eod_buffers():
     assert policy.admission_error("2026-10-05T14:35:00-03:00", contract) == "FUTURES_EOD_NO_NEW_ENTRIES"
     assert policy.exit_due("2026-10-05T14:50:00-03:00", contract) is True
     assert policy.paper_session_state("2026-10-05T15:00:00-03:00", contract) == "OUTSIDE_FUTURES_PAPER_WINDOW"
+
+
+def test_cem_expiry_2027_is_not_session_calendar_or_new_entry_authority():
+    contract = contracts.InstrumentContract(
+        "DLR/ENE27", "FUTUROS", "ARS", "A3", "INMEDIATA",
+        Decimal("1000"), Decimal("1"), policy.VISOR_CONTRACT_SOURCE,
+        expires_at="2027-01-29T15:00:00-03:00",
+        minimum_quantity=Decimal("1"), underlying="DOLAR_A3500",
+        paper_margin_policy="CONSERVATIVE_NOTIONAL_RATE", paper_margin_rate=Decimal("1"),
+    )
+    assert policy.admission_error("2026-12-28T13:00:00-03:00", contract) == ""
+    # The CEM may still observe the regular reference window. It cannot
+    # authorize new positions before a full session calendar is audited.
+    assert policy.paper_session_state("2027-01-04T13:00:00-03:00", contract) == ""
+    assert policy.admission_error("2027-01-04T13:00:00-03:00", contract) == "FUTURES_CALENDAR_YEAR_UNVERIFIED"
+    assert policy.exit_due("2027-01-04T14:50:00-03:00", contract) is True
+    assert policy.exit_due("2027-01-29T15:00:00-03:00", contract) is True

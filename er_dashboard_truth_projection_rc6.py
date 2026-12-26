@@ -229,6 +229,21 @@ def iol_truth(*, quote_payload: dict[str, Any] | None = None,
             "families": _file_summary(family_path, "families") if family_payload is None else _family_summary(family_payload)}
 
 
+def iol_authentication_receipt(row: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Current auth only from the IOL gateway's own api_health observation."""
+    checked = row.get("checked_at")
+    try:
+        stamp = datetime.fromisoformat(str(checked).replace("Z", "+00:00"))
+        fresh = stamp.tzinfo is not None and 0 <= (now - stamp).total_seconds() <= 180
+    except (TypeError, ValueError, OverflowError):
+        fresh = False
+    if not fresh or row.get("state") not in {"VERDE", "ROJO", "AMARILLO"}:
+        return {"state": "NO_VERIFICADO", "reason": "El owner del Gateway IOL no publicó una comprobación de sesión vigente."}
+    if row["state"] == "AMARILLO":
+        return {"state": "NO_VERIFICADO", "reason": "La observación del Gateway IOL aún no acredita la vigencia de la sesión REST."}
+    return {"state": row["state"], "reason": row.get("detail")}
+
+
 def build(query: Callable[..., list[dict[str, Any]]],
           table: Callable[[str], bool], *,
           quote_payload: dict[str, Any] | None = None,
@@ -240,6 +255,19 @@ def build(query: Callable[..., list[dict[str, Any]]],
         "SELECT mode,process_state,session_state,ppi_auth,real_orders_sent,"
         "heartbeat_at,last_market_data_at,detail FROM observer_state WHERE id=1"
     ) or [{}])[0] if table("observer_state") else {}
+
+    from rc6_operational_market_profile import market_profile
+    profile = market_profile(now)
+    iol_auth_row = (query(
+        "SELECT state,checked_at,detail FROM api_health WHERE component=? LIMIT 1",
+        ("IOL_REST_AUTH",)
+    ) or [{}])[0] if profile == "IOL_REST" and table("api_health") else {}
+    current_auth = ({"provider": "IOL_REST", "source": "api_health.IOL_REST_AUTH",
+                     "checked_at": iol_auth_row.get("checked_at"),
+                     **iol_authentication_receipt(iol_auth_row, now)}
+                    if profile == "IOL_REST" else
+                    {"provider": profile, "source": "observer_state.ppi_auth" if profile == "PPI" else None,
+                     "state": str(observer.get("ppi_auth") or "UNKNOWN").upper() if profile == "PPI" else "NO_VERIFICADO"})
 
     catalog_rows = query(
         """SELECT upper(instrument_type) family,COUNT(*) total,
@@ -386,6 +414,10 @@ def build(query: Callable[..., list[dict[str, Any]]],
             "process_state": str(observer.get("process_state") or "UNKNOWN").upper(),
             "session_state": str(observer.get("session_state") or "UNKNOWN").upper(),
             "ppi_auth": str(observer.get("ppi_auth") or "UNKNOWN").upper(),
+            "ppi_auth_scope": "HISTORICAL_COMPATIBILITY_ONLY" if profile == "IOL_REST" else (
+                "CONFIGURED_LEGACY_PROFILE" if profile == "PPI" else "NO_VERIFICADO"),
+            "market_provider": profile,
+            "market_authentication": current_auth,
             "real_orders_sent": _int(observer.get("real_orders_sent")),
             "heartbeat_at": observer.get("heartbeat_at"),
             "last_market_data_at": observer.get("last_market_data_at"),

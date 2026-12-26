@@ -7,7 +7,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ao_startup_gate as gate
-import c_ppi_client as client
 
 
 @pytest.mark.parametrize('mode', [gate.MODO_SIMULACION, gate.MODO_DETENIDO])
@@ -32,6 +31,7 @@ def test_confirmacion_interceptada_conserva_terminos_canonicos(monkeypatch,quant
     monkeypatch.setattr(gate,'estado_actual',lambda:{'modo':gate.MODO_SIMULACION})
     trace=[]
     monkeypatch.setattr(gate,'registrar_paso',lambda *args:trace.append(args))
+    import c_ppi_client as client
     wrapper=client.ResilientPPIClient.__new__(client.ResilientPPIClient)
     wrapper.client=SimpleNamespace()  # cualquier acceso al SDK falla
     result=wrapper.confirm_order('TEST',100,24,'AL30D',[],instrument_type='bonos',

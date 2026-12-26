@@ -88,17 +88,7 @@ class NativeBookClockRejected(EventRejected):
                          "checked_at_utc": checked_at.isoformat()}
 
 
-class SharedFeedUnavailable(ConnectionError):
-    """Producer unavailable; consumers MUST pause rather than use stale data."""
-
-
-def _canonical_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=True, sort_keys=True,
-                      separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def _sha(value: Any) -> str:
-    return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+from rc6_readonly_unix_transport import SharedFeedUnavailable, _canonical_bytes, _sha
 
 
 def _value(raw: Any, field: str) -> str:

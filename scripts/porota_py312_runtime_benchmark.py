@@ -4,8 +4,50 @@ from __future__ import annotations
 import hashlib, json, math, resource, statistics, sys, time
 from pathlib import Path
 import importlib.metadata
+from types import SimpleNamespace
+from scripts.rc6_ci_sdk_partition import _sdk_scope_check, SDKDenyFinder
 
-def exercise():
+def iol_native_vector():
+    """Synthetic native IOL quote and depth parser; no constructor or wire."""
+    from iol_rest_readonly_rc6 import IOLRestReadOnly, IOLRestError
+    identity = ("GGAL", "BCBA", "24HS")
+    stamp = "2026-11-24T13:00:00+00:00"
+    quote = {"symbol": identity[0], "market": identity[1], "settlement_term": identity[2],
+             "last_updated": stamp, "prices": {"current": 101.0},
+             "change": {"percent": 1.5}, "volume": {"amount": 30000}, "currency": "ARS"}
+    depth = {"symbol": identity[0], "market": identity[1], "settlement_term": identity[2],
+             "last_updated": stamp, "currency": "ARS",
+             "bids": [{"price": 100.9, "size": 20}], "asks": [{"price": 101.1, "size": 15}]}
+    calls = []
+    def read(kind, *key):
+        assert key == identity
+        calls.append(kind)
+        return {"quote": quote, "depth": depth}[kind]
+    fixture = SimpleNamespace(read_market_data=read)
+    fixture._quote_depth = lambda *args: IOLRestReadOnly._quote_depth(fixture, *args)
+    matched = IOLRestReadOnly._quote(fixture, *identity)
+    assert matched == {"last": 101.0, "variation_pct": 1.5, "cash_volume": 30000,
+                       "provider_observed_at": stamp, "currency": "ARS",
+                       "provider_book_at": stamp, "bid": 100.9, "bid_size": 20,
+                       "ask": 101.1, "ask_size": 15}
+    assert calls == ["quote", "depth"]
+    depth["currency"] = "USD"
+    assert not {"bid", "ask", "bid_size", "ask_size"} & IOLRestReadOnly._quote(fixture, *identity).keys()
+    quote["symbol"] = "OTHER"
+    try:
+        IOLRestReadOnly._quote(fixture, *identity)
+    except IOLRestError as error:
+        assert str(error) == "IOL_REST_QUOTE_IDENTITY_UNVERIFIED"
+    else:
+        raise AssertionError("IOL_NATIVE_QUOTE_IDENTITY_MISMATCH_ACCEPTED")
+    assert calls == ["quote", "depth", "quote", "depth", "quote"]
+    return {"scope": "OFFHOST_SYNTHETIC_NATIVE_IOL", "cases": 3,
+            "result_sha256": hashlib.sha256(json.dumps(matched, sort_keys=True,
+                              separators=(",", ":")).encode()).hexdigest(),
+            "identity_mismatch_rejected": True, "currency_mismatch_depth_rejected": True}
+
+
+def exercise(*, archive_sdk=False):
     import numpy as np
     import pandas as pd
     import scipy
@@ -22,8 +64,10 @@ def exercise():
     import onnxruntime
     import sqlite3
     import msgpack
-    from signalrcore.protocol.messagepack_protocol import MessagePackHubProtocol
-    from ppi_client.ppi import PPI
+    if archive_sdk:
+        from signalrcore.protocol.messagepack_protocol import MessagePackHubProtocol
+        from ppi_client.ppi import PPI
+        assert MessagePackHubProtocol is not None and PPI is not None
     import d_economics as economics
     from sklearn.ensemble import IsolationForest
     import e_technical_engine as tech
@@ -34,7 +78,6 @@ def exercise():
     sample={"instrument":"AAPL","book":[[10.2,2],[10.3,5]],"value":None,"nested":{"x":True}}
     wire=msgpack.packb(sample,use_bin_type=True)
     assert msgpack.unpackb(wire,raw=False)==sample
-    assert MessagePackHubProtocol is not None and PPI is not None
     broker_wire=hashlib.sha256(wire).hexdigest()
     # Fixed isolated workload for actual technical indicators and AIOps
     # output, not merely library import.
@@ -105,12 +148,15 @@ def exercise():
       "sqlite":sqlite3.sqlite_version,"python":sys.version.split()[0],"numpy":np.__version__,"pandas":pd.__version__,
       "scipy":scipy.__version__,"sklearn":sklearn.__version__})
 
-def verify_semantics(actual, expected):
+def verify_semantics(actual, expected, *, archive_sdk=False):
     """Release gate: version, protocol, ABI, and the frozen decision vector."""
     assert actual["python"]=="3.12.16" and actual["msgpack_backend"]=="msgpack.fallback"
     for name,v in {"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
-                   "ppi-client":"1.3.0","websocket-client":"1.0.0","signalrcoreppi":"0.9.2","msgpack":"1.0.2"}.items():
+                   "websocket-client":"1.0.0","msgpack":"1.0.2"}.items():
         assert importlib.metadata.version(name)==v
+    if archive_sdk:
+        for name, v in {"ppi-client":"1.3.0", "signalrcoreppi":"0.9.2"}.items():
+            assert importlib.metadata.version(name)==v
     av,ev=actual["vector"],expected["vector"]
     for k in ("finance","native","broker_wire","aiops_labels","technical_flags"):
         assert av[k]==ev[k], f"PARITY_MISMATCH:{k}"
@@ -142,17 +188,31 @@ def performance_diagnostic(actual, base):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive-sdk", action="store_true")
+    archive_sdk = parser.parse_args().archive_sdk
+    scope = "ARCHIVE_FIXTURES" if archive_sdk else "ACTIVE"
+    _sdk_scope_check(scope)
+    if not archive_sdk:
+        sys.meta_path.insert(0, SDKDenyFinder())
     reference=json.loads((Path(__file__).resolve().parents[1]/"tests/fixtures/rc6_py312_parity.json").read_text())
-    actual=exercise()
-    delta=verify_semantics(actual,reference["modern"])
+    actual=exercise(archive_sdk=archive_sdk)
+    delta=verify_semantics(actual,reference["modern"],archive_sdk=archive_sdk)
+    iol_native = None if archive_sdk else iol_native_vector()
+    _sdk_scope_check(scope)
     base=reference["baseline_resources"]
-    receipt={"schema":"porota.python.semantic-parity.v2","status":"PASS","semantic_status":"PASS",
+    receipt={"schema":("porota.python.archive-sdk-parity.v1" if archive_sdk else "porota.python.semantic-parity.v2"),
+             "sdk_scope":("PINNED_OFFHOST_OVERLAY_ONLY" if archive_sdk else "SDK_ABSENT"),
+             "status":"PASS","semantic_status":"PASS",
              "performance_scope":"OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY","python":actual["python"],
              "numpy":actual["numpy"],"scipy":actual["scipy"],"sklearn":actual["sklearn"],
              "msgpack_backend":actual["msgpack_backend"],
              "numeric_max_abs_delta":delta,
              "resources":{k:actual.get(k) if type(actual.get(k)) in (int,float) and math.isfinite(actual[k]) else None for k in base},
              **performance_diagnostic(actual,base)}
+    if iol_native is not None:
+        receipt["iol_native_vector"] = iol_native
     print(json.dumps(receipt,sort_keys=True,allow_nan=False))
 
 if __name__=="__main__": main()

@@ -67,16 +67,88 @@ def test_exact_failed_cold_receipt_is_archived_after_quiescence_before_new_runti
     assert 'sudo -n python3 "$REPO/'+script+'"' in source
 
 
-def test_all_verified_dashboard_modules_are_explicit_image_inputs():
+def _context_payload_verifier():
     source = DOCKERFILE.read_text(encoding="utf-8")
+    command = "RUN --network=none --mount=type=bind,source=.,target=/rc6-candidate-source,ro python -B - <<'PY'\n"
+    assert source.count(command) == 1
+    code = source.split(command, 1)[1].split("\nPY\n", 1)[0]
+    scope = {"__name__": "test_context_payload"}
+    exec(compile(code, "Dockerfile-context-payload-verifier", "exec"), scope)
+    return source, scope
+
+
+def test_all_verified_dashboard_modules_are_explicit_image_inputs():
+    source, verifier = _context_payload_verifier()
     modules = (
+        "requirements.txt", "requirements.lock.txt",
+        "docs/evidence/rc6-fi-paper-sale-sources.json",
         "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
-        "rc6_annual_instrument_analysis.py", "rc6_on_validation.py", "bd_ppi_readonly_guard.py",
-        "c_ppi_client.py", "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
+        "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+        "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
         "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
+        "cf_intraday_scalping.py",
     )
-    for module in modules:
-        assert f"COPY {module} /app/{module}" in source
+    # The frozen context and the installed image bytes must independently
+    # agree for each explicit source. Do not duplicate those COPY payloads.
+    assert verifier["REQUIRED_CONTEXT_PAYLOADS"] == modules
+    assert source.index("COPY --chown=1000:1000 . .") < source.index("verify_context_payloads(Path(")
+    for module in (*modules, "bd_ppi_readonly_guard.py", "c_ppi_client.py"):
+        assert not re.search(rf"(?m)^COPY(?: +--[^ ]+)* +{re.escape(module)} +/app/{re.escape(module)}$", source)
+    assert verifier["verify_context_payloads"].__kwdefaults__["owner"] == (1000, 1000)
+
+
+def test_context_payload_verifier_rejects_tampered_missing_aliased_or_wrong_owner(tmp_path):
+    import os
+    import pytest
+
+    _, verifier = _context_payload_verifier()
+    runtime, candidate = tmp_path / "image", tmp_path / "context"
+    files = verifier["REQUIRED_CONTEXT_PAYLOADS"]
+    verify = verifier["verify_context_payloads"]
+    for root in (runtime, candidate):
+        for name in files:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(("exact:" + name).encode())
+    owner = (os.geteuid(), os.getegid())
+    verify(runtime, candidate, owner=owner)
+    with pytest.raises(ValueError, match="CONTEXT_PAYLOAD_OWNERSHIP"):
+        verify(runtime, candidate, owner=(owner[0]+1, owner[1]))
+    actual = runtime / "cf_intraday_scalping.py"
+    expected = candidate / "cf_intraday_scalping.py"
+    original = actual.read_bytes()
+    actual.write_bytes(b"x" + original[1:])  # same-size corruption
+    with pytest.raises(ValueError, match="CONTEXT_PAYLOAD_BYTES_CHANGED"):
+        verify(runtime, candidate, owner=owner)
+    actual.unlink()
+    with pytest.raises(FileNotFoundError):
+        verify(runtime, candidate, owner=owner)
+    actual.symlink_to(expected)  # identical bytes are insufficient custody
+    with pytest.raises(ValueError, match="CONTEXT_PAYLOAD_ALIAS"):
+        verify(runtime, candidate, owner=owner)
+    actual.unlink()
+    actual.write_bytes(original)
+    expected.unlink()
+    with pytest.raises(FileNotFoundError):
+        verify(runtime, candidate, owner=owner)
+
+
+def test_final_image_app_ownership_is_set_at_copy_not_recursive_payload_copy():
+    runtime = DOCKERFILE.read_text(encoding="utf-8").rsplit("\nFROM ", 1)[1]
+    app_copies = [line for line in runtime.splitlines()
+                  if line.startswith("COPY ") and
+                  (line.split()[-1] in (".", "./", "/app") or line.split()[-1].startswith("/app/"))]
+    assert len(app_copies) == 2
+    assert all("--chown=1000:1000" in line.split() for line in app_copies)
+    assert "COPY --chown=1000:1000 . ." in app_copies
+    assert "COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so" in app_copies
+    assert not re.search(r"(?m)chown -R[^\n]*\s/app(?:\s|$)", runtime)
+    assert "find -P /app -xdev -type d" in runtime
+    assert "-exec chown --no-dereference 1000:1000 {} +" in runtime
+    assert 'bad="$(find -P /app -xdev' in runtime and 'test -z "$bad"' in runtime
+    assert 'test "$(id -u botuser):$(id -g botuser)" = "1000:1000"' in runtime
+    assert "chown -R botuser:botuser /home/botuser" in runtime
+    assert "USER botuser" in runtime
 
 
 def test_contract_reconciliation_reuses_the_immutable_candidate_image():

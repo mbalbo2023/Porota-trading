@@ -24,7 +24,7 @@ from rc6_multisource_discovery import (
     FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256, canonical_family, canonical_market,
     canonical_settlement, dated_family_source_record,
 )
-from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS, OPTION_DESCRIPTION
+from rc6_byma_option_reference import BYMA_OPTION_REFERENCE_LOTS, OPTION_DESCRIPTION_HINT
 
 SCHEMA="rc6-iol-family-reference-v1"
 DEFAULT_ROOT=Path(os.getenv("POROTA_IOL_SHADOW_ROOT","/opt/porota-trading/data/market"))
@@ -1285,7 +1285,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         if canonical_family(row.get("instrument_type")) != "OPCIONES":
             continue
         description = str(row.get("description") or "").strip()
-        native = OPTION_DESCRIPTION.fullmatch(description)
+        native = OPTION_DESCRIPTION_HINT.fullmatch(description)
         alias = re.search(r"\b(?:CALL|PUT)\s+([A-Z0-9.]+)\b", description.upper())
         symbol = native["underlying"] if native else (alias[1] if alias else None)
         if symbol in underlying_catalog:
@@ -1591,3 +1591,4 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
         payload["caucion_observations"] = repo_observations
     _atomic(path,payload)
     return payload
+

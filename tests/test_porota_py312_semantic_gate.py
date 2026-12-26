@@ -13,22 +13,61 @@ ROOT=Path(__file__).resolve().parents[1]
 REFERENCE=json.loads((ROOT / "tests/fixtures/rc6_py312_parity.json").read_text())
 
 
-def qualified(monkeypatch):
+def qualified(monkeypatch, *, archive_sdk=False):
+    """Same frozen vector in both scopes; only archive verifies SDK versions."""
     expected=REFERENCE["modern"]
     actual=deepcopy(expected)
     versions={"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
-              "ppi-client":"1.3.0","websocket-client":"1.0.0","signalrcoreppi":"0.9.2","msgpack":"1.0.2"}
-    monkeypatch.setattr(benchmark.importlib.metadata,"version",lambda name:versions[name])
-    return actual,expected
+              "websocket-client":"1.0.0","msgpack":"1.0.2"}
+    if archive_sdk:
+        versions.update({"ppi-client":"1.3.0","signalrcoreppi":"0.9.2"})
+    looked_up=[]
+    def version(name):
+        looked_up.append(name)
+        return versions[name]  # Active parity fails if it attempts a retired SDK lookup.
+    monkeypatch.setattr(benchmark.importlib.metadata,"version",version)
+    return actual,expected,looked_up,versions
 
 
-def test_cross_runner_slowness_is_diagnostic_and_never_claims_live_pass(monkeypatch,capsys):
-    actual,expected=qualified(monkeypatch)
+@pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
+def test_cross_runner_slowness_is_diagnostic_and_never_claims_live_pass(monkeypatch,capsys,archive_sdk):
+    actual,expected,looked_up,_=qualified(monkeypatch,archive_sdk=archive_sdk)
     for key,value in REFERENCE["baseline_resources"].items():
         actual[key]=value*1.777
-    monkeypatch.setattr(benchmark,"exercise",lambda:actual)
+    calls=[]
+    def exercise(*,archive_sdk):
+        calls.append(archive_sdk)
+        return actual
+    monkeypatch.setattr(benchmark,"exercise",exercise)
+    scope_checks=[]
+    monkeypatch.setattr(benchmark,"_sdk_scope_check",scope_checks.append)
+    # Exercise argument flow and the guard installation without loading either
+    # archived SDK in this test. Actual package presence, wire/ABI and overlay
+    # scope remain mandatory in the two real benchmark subprocesses in CI.
+    monkeypatch.setattr(benchmark.sys,"argv",["benchmark"]+(["--archive-sdk"] if archive_sdk else []))
+    monkeypatch.setattr(benchmark.sys,"meta_path",list(benchmark.sys.meta_path))
+    original_finders=sum(isinstance(f,benchmark.SDKDenyFinder) for f in benchmark.sys.meta_path)
+    native={"scope":"OFFHOST_SYNTHETIC_NATIVE_IOL","cases":3,
+            "result_sha256":"a"*64,"identity_mismatch_rejected":True,"currency_mismatch_depth_rejected":True}
+    native_calls=[]
+    def native_vector():
+        native_calls.append(True)
+        return native
+    monkeypatch.setattr(benchmark,"iol_native_vector",native_vector)
     benchmark.main()
     result=json.loads(capsys.readouterr().out)
+    assert calls==[archive_sdk]
+    assert scope_checks==(["ARCHIVE_FIXTURES"]*2 if archive_sdk else ["ACTIVE"]*2)
+    assert sum(isinstance(f,benchmark.SDKDenyFinder) for f in benchmark.sys.meta_path)==original_finders+(0 if archive_sdk else 1)
+    assert result["schema"]==("porota.python.archive-sdk-parity.v1" if archive_sdk else "porota.python.semantic-parity.v2")
+    assert result["sdk_scope"]==("PINNED_OFFHOST_OVERLAY_ONLY" if archive_sdk else "SDK_ABSENT")
+    assert native_calls==([] if archive_sdk else [True])
+    if archive_sdk:
+        assert "iol_native_vector" not in result
+        assert {"ppi-client","signalrcoreppi"} <= set(looked_up)
+    else:
+        assert result["iol_native_vector"]==native
+        assert not {"ppi-client","signalrcoreppi"} & set(looked_up)
     assert result["status"]==result["semantic_status"]=="PASS"
     assert result["numeric_max_abs_delta"]==0
     assert result["performance_scope"]=="OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY"
@@ -39,6 +78,7 @@ def test_cross_runner_slowness_is_diagnostic_and_never_claims_live_pass(monkeypa
             "wall_median_20_iterations_seconds":1.5,"peak_rss_kib":1.15}
 
 
+@pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
 @pytest.mark.parametrize("mutate", [
     lambda x:x.update(python="3.11.16"),
     lambda x:x.update(msgpack_backend="msgpack._cmsgpack"),
@@ -49,11 +89,27 @@ def test_cross_runner_slowness_is_diagnostic_and_never_claims_live_pass(monkeypa
     lambda x:x["vector"]["numeric_values"].__setitem__(0,1e12),
     lambda x:x["vector"]["numeric_values"].pop(),
 ])
-def test_semantic_mismatch_still_blocks(monkeypatch,mutate):
-    actual,expected=qualified(monkeypatch)
+def test_semantic_mismatch_still_blocks(monkeypatch,mutate,archive_sdk):
+    actual,expected,_,_=qualified(monkeypatch,archive_sdk=archive_sdk)
     mutate(actual)
     with pytest.raises(AssertionError):
-        benchmark.verify_semantics(actual,expected)
+        benchmark.verify_semantics(actual,expected,archive_sdk=archive_sdk)
+
+
+@pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
+def test_common_version_mismatch_still_blocks(monkeypatch,archive_sdk):
+    actual,expected,_,versions=qualified(monkeypatch,archive_sdk=archive_sdk)
+    versions["msgpack"]="1.0.3"
+    with pytest.raises(AssertionError):
+        benchmark.verify_semantics(actual,expected,archive_sdk=archive_sdk)
+
+
+@pytest.mark.parametrize("dist",["ppi-client","signalrcoreppi"])
+def test_archival_sdk_pin_mismatch_still_blocks(monkeypatch,dist):
+    actual,expected,_,versions=qualified(monkeypatch,archive_sdk=True)
+    versions[dist]="0.0.0"
+    with pytest.raises(AssertionError):
+        benchmark.verify_semantics(actual,expected,archive_sdk=True)
 
 
 def test_missing_measurement_is_not_a_good_performance_result():
@@ -71,4 +127,10 @@ def test_canonical_predeploy_enforces_process_and_semantic_receipt_not_runtime_c
     assert '.semantic_status == "PASS"' in run
     assert '.runtime_performance == "NO_VERIFICADO"' in run
     assert 'porota.python.semantic-parity.v2' in run
+    assert '.sdk_scope == "SDK_ABSENT"' in run and '.iol_native_vector.cases == 3' in run
+    assert 'docker start -a "$archiveparity"' in run
+    assert 'porota.python.archive-sdk-parity.v1' in run
+    assert '.sdk_scope == "PINNED_OFFHOST_OVERLAY_ONLY"' in run
+    assert 'dst=/run/rc6-archive-sdk,readonly' in run
+    assert '-m scripts.porota_py312_runtime_benchmark --archive-sdk' in run
     assert 'scripts/porota_ci.py' in run and 'scripts/porota_ci_functional.py' in run

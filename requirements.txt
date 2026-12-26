@@ -17,26 +17,15 @@
 # evidencia GREEN del artefacto exacto; nunca actualizar por rutina.
 # ============================================================================
 
-# --- Broker de ejecucion ----------------------------------------------------
-# ppi-client 1.3.0 fue publicado en PyPI el 31/08/2026. RC6 lo promueve
-# primero sobre el baseline Wave1B ya desplegado y con credencial post-reset
-# validada read-only. La promocion requiere build resoluble, login/config/
-# marketdata GREEN, regression suite GREEN y cero ampliacion accidental de
-# superficie de ordenes.
-ppi-client==1.3.0
-
-# --- WebSocket del broker --------------------------------------------------
-# Mantener pin hasta demostrar la dependencia efectiva de ppi-client 1.3.0 en
-# CI/runtime. Si 1.3.0 cambia este contrato, la rama queda HOLD.
+# --- Transporte de mercado -------------------------------------------------
+# IOL REST es operativo. El SDK anterior está retirado del artefacto runtime;
+# sus dos entradas originales quedan únicamente en el lock de fixtures OFFHOST.
+# Mantener el pin actual de WebSocket sin ampliar el cambio de dependencias.
 websocket-client==1.0.0
 
-# --- Futuros: Matba Rofex / reMarkets -------------------------------------
-# pyRofex 0.5.0 exige websocket-client>=1.6.4 y por lo tanto NO puede convivir
-# en el mismo entorno Python con el cliente oficial de PPI. Mantener ambos en
-# requirements.txt hacia imposible el build. En esta entrega Sandbox queda
-# ROFEX_ENABLED=false y av_rofex_client.py degrada de forma cerrada si la
-# libreria no esta instalada. Para habilitar futuros se requiere aislar
-# pyRofex en un servicio separado; no se debe forzar pip ni romper PPI.
+# --- Futuros --------------------------------------------------------------
+# El visor A3 tiene su propio circuito. No agregar pyRofex ni relajar pins
+# en esta migración de retiro del SDK; una dependencia nueva necesita QA.
 
 # --- Motor de decision (IA) -------------------------------------------------
 google-genai>=1.51.0

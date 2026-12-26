@@ -30,6 +30,18 @@ def _enabled() -> bool:
     return os.environ.get("RC6_CI_IDENTITY_PROOF") == "1"
 
 
+def pytest_configure(config):
+    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE"):
+        from scripts.rc6_ci_sdk_partition import begin_scope
+        begin_scope()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE") and int(exitstatus) == 0:
+        from scripts.rc6_ci_sdk_partition import finish_scope
+        finish_scope()
+
+
 def nodeid_digest(nodeid: str) -> str:
     return hashlib.sha256(nodeid.encode("utf-8")).hexdigest()
 

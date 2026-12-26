@@ -77,26 +77,30 @@ def test_posicion_rota_no_detiene_stop_valido_ni_libera_caja(positions,kind):
 
 
 def test_lector_continua_con_posiciones_validas_y_cuenta_inconsistencias(positions,monkeypatch):
-    import bf_production_paper_observer as observer
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+
     b,good,bad=positions
-    observer._support_schema(b.store)
-    record=observer.financial_catalog.normalize_record(
-        {'ticker':'GGAL','type':'ACCIONES','market':'BYMA','currency':'Pesos'},'A-24HS',AT,'fixture')
-    with b.store.connect() as c:
-        observer.financial_catalog.persist(c,record)
     corrupt(b,bad)
-    monkeypatch.setattr(observer,'now_iso',lambda:LATER)
     calls=[]
-    class Reader:
-        def book(self,symbol,kind,settlement):
-            calls.append((symbol,kind,settlement))
-            return {'date':LATER,'bids':[{'price':90,'quantity':1000}],
-                    'offers':[{'price':91,'quantity':1000}]}
-    assert collect_exit_books(Reader(),b.store,PaperSessionPolicy(),LATER)==1
-    assert calls==[('GGAL','ACCIONES','A-24HS')]
+    # Test the traversal and ledger isolation, not a retired wire protocol.
+    # No provider client is used; the exact IOL exit adapter's observation is
+    # intercepted with the same synthetic 90/91 book and no trade authority.
+    reader=IOLGatewayMarketReader(object(),consumer="exit_reader")
+    def observe(identity,*,contract,priority,exit_only):
+        calls.append((identity,priority,exit_only))
+        return SimpleNamespace(quote=replace(quote(symbol=identity[0],price="90.5",at=LATER),
+            bid=D("90"),ask=D("91"),trade_at=None,last_kind="BOOK_MID"))
+    monkeypatch.setattr(reader,"observe",observe)
+    verified=set()
+    assert collect_exit_books(reader,b.store,PaperSessionPolicy(),LATER,verified=verified)==1
+    assert calls==[(("GGAL","ACCIONES","BYMA","ARS","A-24HS"),"EXIT_CRITICAL",True)]
+    assert verified=={good["paper_id"]}
     assert b.store.latest_quote(good).book_at==LATER
     results={v.paper_id:v for v in PositionExitSupervisor(b,clock_fn=lambda:LATER).tick()}
     assert results[good['paper_id']].state=='CLOSED'
+    assert results[bad['paper_id']].state=='WATCH_INVALID_LEDGER'
 
 
 def test_snapshot_es_solo_lectura_y_no_sustituye_lector_financiero(positions):

@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
+from rc6_operational_market_profile import current_source_scope, market_profile
 from scripts.rc6_operator_paper_rearm import (
     OPERATOR_DIR_HOST, OPERATOR_DIR_RUNTIME, evaluate_rearm,
     rootless_host_operator_directory, _validated_paper_release,
@@ -140,6 +141,9 @@ def publish_preopen(result, *, now=None, state_path=None, receipt_path=None):
     canonical_state = HOST_ROOT / "data/deploy/CURRENT_STATE_V2.json"
     private = rootless_host_operator_directory()
     iol = os.getenv("POROTA_RC6_MARKET_PROVIDER") == IOL_PROVIDER
+    if current_source_scope(now) and not iol:
+        return {"status": "NO_GO_PAPER_SCALPING", "reason": "PAPER_CURRENT_SOURCE_UNVERIFIED",
+                "new_receipt_written": False}
     scheduled_t10 = (result.get("phase") == "T_MINUS_10"
                      and now.hour == 10 and 20 <= now.minute < 30)
     if private is not None:
@@ -356,7 +360,9 @@ def publish_release_revalidation(result, *, now, expected_source_sha):
         return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_CANDIDATE_CHANGED"}
     from scripts.porota_operator_intent import private_read
 
-    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    provider = market_profile(now)
+    if current_source_scope(now) and provider != IOL_PROVIDER:
+        return {**reject, "reason": "PAPER_CURRENT_SOURCE_UNVERIFIED"}
     if provider == IOL_PROVIDER:
         if not _iol_live_session(now):
             return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"}
@@ -520,7 +526,9 @@ def paper_admission_check(*, now=None, candidate_sha=None, receipt_path=None):
     path = Path(receipt_path or (RUNTIME_V2_RECEIPT if
                 now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
                 else RUNTIME_RECEIPT))
-    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    provider = market_profile(now)
+    if current_source_scope(now) and provider != IOL_PROVIDER:
+        return PaperAdmissionCheck(False, "PAPER_CURRENT_SOURCE_UNVERIFIED")
     root_owned = path == RUNTIME_V2_RECEIPT
     live_iol = root_owned and provider == IOL_PROVIDER and now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
     if not live_iol:
@@ -673,8 +681,9 @@ def iol_market_quote_reason(quote, now):
 
 
 def _option_admission_reason(store, record, contract, now):
-    from rc6_ppi_option_contract_policy import (
-        PPI_OPTION_UNDERLYING_SETTLEMENT, current_option_contract_reason)
+    # Archived option policy for the explicitly retired historical profile.
+    from rc6_ppi_option_contract_policy import current_option_contract_reason
+    from rc6_byma_option_reference import BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
 
     with store.connect() as connection:
         underlying_rows = [dict(row) for row in connection.execute("""
@@ -690,12 +699,128 @@ def _option_admission_reason(store, record, contract, now):
             if (underlying.get("status") == "AVAILABLE"
                     and underlying.get("market") == "BYMA"
                     and underlying.get("currency") == "ARS"
-                    and underlying.get("settlement") == PPI_OPTION_UNDERLYING_SETTLEMENT
+                    and underlying.get("settlement") == BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
                     and str(json.loads(underlying.get("metadata_json") or "{}").get(
                         "_discovery_source") or "").upper() == "PPI_PRIMARY"):
                 _current_option_dependency_contract(connection, underlying, now)
         return current_option_contract_reason(
             record, underlying_rows, current_spec, checked_at=now.isoformat())
+
+
+_OPTION_OFFICIAL_SERIES_HOLD = "OPTION_EFFECTIVE_DATED_SERIES_CONTRACT_UNVERIFIED"
+
+
+def _iol_option_official_contract_reason(store, record, contract, now):
+    """Require independent, exact, effective-dated official series terms.
+
+    An IOL chain or a standard exchange lot is not proof of the current
+    adjusted strike/multiplier. Historical provider descriptions may be
+    retained for custody, but cannot certify a new IOL PAPER opening.
+    """
+    from urllib.parse import urlsplit
+    from bs_instrument_contracts import aware_datetime, contract_from_metadata
+    from cp_contract_evidence_v2_hf6 import evidence_hash
+    from rc6_contract_bridge import normalize_group
+
+    try:
+        key = contract.key
+        identity = (key[1], key[0], *key[2:])
+        if key[1:] != ("OPCIONES", "BYMA", "ARS", "INMEDIATA"):
+            return _OPTION_OFFICIAL_SERIES_HOLD
+        with store.connect() as connection:
+            # The official series may qualify any existing exact hint; an
+            # operator hold, revoked payload, or competing coordinate from
+            # current catalog state remains a veto regardless of source.
+            hints = connection.execute("""SELECT f.*,p.can_simulate AS ledger_allowed,p.status AS ledger_status,
+                p.detail AS ledger_detail FROM financial_instrument_catalog f JOIN candidate_identity_v2 p
+                USING(ticker,instrument_type,market,currency,settlement)
+                WHERE (f.ticker,f.instrument_type,f.market,f.currency,f.settlement)=(?,?,?,?,?)""", key).fetchall()
+            if len(hints) != 1 or hints[0]["status"] != "AVAILABLE":
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            hint = hints[0]
+            raw = json.loads(hint["metadata_json"])
+            from rc6_contract_bridge import hard_blocked_bridge
+            if (not isinstance(raw,dict) or raw.get("_contract_conflicts") or hard_blocked_bridge(raw.get("_contract_bridge"))
+                    or raw.get("revoked") or raw.get("adjusted_series_unverified")
+                    or any(raw.get(name) is False for name in ("operable","isActive","isTradable"))):
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            flags = str(hint["ledger_detail"]).split(";")
+            if hint["ledger_status"] == "PAUSED_EXPLICIT" and flags and flags[0] == "PAUSED_EXPLICIT:OPTION_CONTRACT_UNRESOLVED":
+                flags.pop(0)
+            elif hint["ledger_status"] != "AVAILABLE":
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            if not ((hint["ledger_allowed"] == 1 and flags == ["READY_PAPER_OPTION_LONG"])
+                    or (hint["ledger_allowed"] == 0 and flags and set(flags) <= {
+                        "PPI_PRIMARY_IDENTITY_NOT_VERIFIED","PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED","PPI_FRESHNESS_STALE",
+                        "CAPABILITY:NEEDS_OPTION_CONTRACT"})):
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            if connection.execute("""SELECT 1 FROM financial_instrument_catalog WHERE ticker=?
+                AND status IN ('AVAILABLE','STALE') AND market NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')
+                AND (instrument_type<>? OR market<>? OR currency<>?) LIMIT 1""", key[:4]).fetchone():
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            if _pending_identity_material_change(connection, identity):
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            rows = connection.execute("""SELECT c.*,s.source_ref,s.effective_at,s.evidence_json,
+                    s.snapshot_id AS verified_snapshot_id
+                FROM contract_evidence_v2_current c LEFT JOIN contract_evidence_v2_snapshots s
+                  ON s.snapshot_id=c.snapshot_id AND s.family=c.family AND s.ticker=c.ticker
+                 AND s.market=c.market AND s.currency=c.currency AND s.settlement=c.settlement
+                 AND s.source_class=c.source_class AND s.evidence_hash=c.evidence_hash
+                WHERE (c.family,c.ticker,c.market,c.currency,c.settlement)=(?,?,?,?,?)
+                  AND c.source_class IN ('BYMA_STRUCTURED_API','BYMA_OFFICIAL_DOCUMENTATION')""", identity).fetchall()
+            exact = []
+            for row in rows:
+                item = dict(row)
+                if item.pop("verified_snapshot_id") is None:
+                    continue
+                ref = urlsplit(item["source_ref"])
+                if (ref.scheme != "https" or not ref.hostname or not (
+                        ref.hostname == "byma.com.ar" or ref.hostname.endswith(".byma.com.ar"))):
+                    continue
+                data = json.loads(item.pop("evidence_json"))
+                if (not isinstance(data,dict) or evidence_hash(data) != item["evidence_hash"]
+                        or data.get("series_adjustment_state") != "VERIFIED_CURRENT_SERIES"
+                        or data.get("identity") != list(key)
+                        or aware_datetime(item["effective_at"]) > now or aware_datetime(item["observed_at"]) > now
+                        or data.get("revoked") or data.get("adjusted_series_unverified")):
+                    continue
+                underlying = data.get("underlying_identity")
+                if (not isinstance(underlying,list) or len(underlying) != 5
+                        or underlying[0] != contract.underlying or underlying[1] not in {"ACCIONES","CEDEARS"}
+                        or underlying[2:] != ["BYMA","ARS","INMEDIATA"]):
+                    continue
+                # Normalize each complete official witness by itself. Do not
+                # synthesize a series from several unrelated field fragments.
+                item["evidence"] = data
+                candidate = normalize_group([item], now=now)
+                payload = candidate.get("financial_contract_v17")
+                if candidate["contract_bridge"]["status"] != "NORMALIZED" or not payload:
+                    continue
+                spec = contract_from_metadata(key[0],key[1],payload)
+                fields = ("key","cash_multiplier","quantity_step","minimum_quantity","underlying","strike",
+                          "option_right")
+                if (any(getattr(spec,name) != getattr(contract,name) for name in fields)
+                        or aware_datetime(spec.expires_at) != aware_datetime(contract.expires_at)
+                        or aware_datetime(spec.expires_at) <= now):
+                    return _OPTION_OFFICIAL_SERIES_HOLD
+                exact.append(tuple(underlying))
+            if not exact or len(set(exact)) != 1:
+                return _OPTION_OFFICIAL_SERIES_HOLD
+            # Current catalog coordinates may veto an ambiguous underlying;
+            # its provider label is irrelevant. Live native IOL underlying
+            # trade/Book1 and same-generation checks remain in the strategy.
+            parent = exact[0]
+            available = connection.execute("""SELECT ticker,instrument_type,market,currency,settlement,status
+                FROM financial_instrument_catalog WHERE ticker=? AND status IN ('AVAILABLE','STALE')
+                AND market NOT IN ('','UNKNOWN','NO_VERIFICADO') AND currency NOT IN ('','UNKNOWN','NO_VERIFICADO')""",
+                (parent[0],)).fetchall()
+            if (not any(tuple(row[:5]) == parent and row[5] == "AVAILABLE" for row in available)
+                    or any(tuple(row[:4]) != parent[:4] for row in available)):
+                return "OPTION_CURRENT_UNDERLYING_UNVERIFIED"
+        return ""
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+        return _OPTION_OFFICIAL_SERIES_HOLD
 
 
 def _iol_spot_admission_reason(quote, store, now):
@@ -709,17 +834,26 @@ def _iol_spot_admission_reason(quote, store, now):
         return reason
     currency, market = quote.monetary_identity()
     key = (quote.symbol, quote.asset_class, market, currency, quote.settlement)
+    if quote.asset_class == "OPCIONES":
+        if quote.contract is None or quote.contract.key != key:
+            return _OPTION_OFFICIAL_SERIES_HOLD
+        return _iol_option_official_contract_reason(store, None, quote.contract, now)
     record = iol_spot_catalog(store, now=now, identity=key, include_contracts=True).get(key)
     terms = quote_terms(record, now=now, iol_live_settlement=True)
     if terms.get("opening_block_reason"):
         return terms["opening_block_reason"]
     if quote.contract is None or quote.contract != terms.get("contract"):
         return "PAPER_EXACT_CONTRACT_MISMATCH"
-    if quote.asset_class == "OPCIONES":
-        return _option_admission_reason(store, record, quote.contract, now)
     if quote.asset_class in FIXED_INCOME_FAMILIES:
-        from rc6_fixed_income_iol_evidence import iol_contract_reason
-        return iol_contract_reason(key, quote.contract)
+        from rc6_fixed_income_iol_evidence import iol_contract_reason, iol_reviewed_policy
+        if reason := iol_contract_reason(key, quote.contract):
+            return reason
+        try:
+            iol_reviewed_policy(store, key, quote.contract, now)
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            reason = str(exc)
+            return reason if re.fullmatch(r"FI_[A-Z0-9_]{1,96}", reason) else "IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED"
+        return ""
     return ""
 
 
@@ -727,7 +861,7 @@ def visor_futures_admission_guard(quote, store, *, feed):
     """Only the IOL runtime clock can supply its current reviewed A3 book."""
     from rc6_futures_visor import CONTRACTS, VisorFuturesFeed, snapshot_identity_valid
     from rc6_paper_runtime_safety import runtime_admission_context
-    from rc6_ppi_future_contract_policy import admission_error
+    from rc6_a3_future_contract_policy import admission_error
 
     if os.getenv("POROTA_RC6_MARKET_PROVIDER") != IOL_PROVIDER:
         return False, "A3_VISOR_PROFILE_REQUIRED"
@@ -783,3 +917,5 @@ def paper_admission_guard(quote, store):
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         return False, "PAPER_EXACT_CONTRACT_UNAVAILABLE"
     return True, ""
+
+

@@ -62,7 +62,8 @@ def test_u03_recovery_completion_cannot_precede_durable_start_or_survive_restart
         assert c.execute('SELECT COUNT(*) FROM ppi_intraday_points').fetchone()[0]==0
 
 
-def test_u06_full_scalping_caller_recomputes_binding_economics_and_never_falsifies_passed(tmp_path,monkeypatch):
+@pytest.mark.parametrize("global_economics_mode", ["BINDING", "SHADOW"])
+def test_u06_full_scalping_caller_recomputes_binding_economics_and_never_falsifies_passed(tmp_path,monkeypatch,global_economics_mode):
     # This unit exercises the independent economic veto with a synthetic GO.
     import rc6_paper_admission_gate as preopen_gate
     monkeypatch.setattr(preopen_gate, 'paper_admission_guard', lambda q, store: (True, ''))
@@ -71,7 +72,7 @@ def test_u06_full_scalping_caller_recomputes_binding_economics_and_never_falsifi
     monkeypatch.setenv('PAPER_SCALPING_MODE','ACTIVE_PAPER')
     def constructor(store, **kwargs):
         return engine.PaperBroker(store,**kwargs,clock_fn=lambda:AT.isoformat(),session_policy=PaperSessionPolicy(),
-            economics_mode='BINDING',ai_mode='OFF',daily_loss_pct='5',daily_soft_stop_pct='3')
+            economics_mode=global_economics_mode,ai_mode='OFF',daily_loss_pct='5',daily_soft_stop_pct='3')
     monkeypatch.setattr(runtime,'broker_from_environment',constructor)
     outcome=scalping.promote_paper_candidate(store,r,at=AT)
     assert outcome=='BLOCKED:ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT'
@@ -79,6 +80,7 @@ def test_u06_full_scalping_caller_recomputes_binding_economics_and_never_falsifi
         assert c.execute('SELECT COUNT(*) FROM paper_fills').fetchone()[0]==0
         gate=json.loads(c.execute('SELECT detail_json FROM trade_gate_evaluations').fetchone()[0])
         assert gate['economics']['passed'] is False
+        assert gate['economics_mode'] == 'BINDING'
         assert D(gate['economics']['net_reward_risk'])<D('1.20')
         assert gate['economics']['cost_contract']['authority']=='EXPLICIT_PAPER_ASSUMPTIONS'
         assert gate['signal_snapshot_key'].startswith('scalping-native:')
@@ -95,6 +97,27 @@ def test_u06_private_primitive_cannot_bypass_same_binding_gate(tmp_path):
     assert not opened and reason=='ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT'
     assert forged['economics']['passed'] is False
 
+
+
+def test_u06_shadow_broker_binds_only_scalping_economics_even_when_signal_passes(tmp_path):
+    store=engine.PaperStore(str(tmp_path/'paper.sqlite'))
+    b=engine.PaperBroker(store,economics_mode='SHADOW',stop_loss_pct='.008',target_gain_pct='.02',
+        clock_fn=lambda:AT.isoformat(),session_policy=PaperSessionPolicy(),ai_mode='OFF')
+    ordinary={}
+    assert b._economic_admission(quote(AT), ordinary) == ''
+    assert ordinary['economics_mode'] == 'SHADOW' and not ordinary['economics']['passed']
+    failed={'execution_style':'SCALPING_PAPER', 'economics':{'passed': True}}
+    assert b._economic_admission(quote(AT), failed) == 'ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT'
+    assert failed['economics_mode'] == 'BINDING' and not failed['economics']['passed']
+    # Viable synthetic economics, not a production threshold change.
+    b=engine.PaperBroker(store,economics_mode='SHADOW',stop_loss_pct='.008',target_gain_pct='.06',
+        clock_fn=lambda:AT.isoformat(),session_policy=PaperSessionPolicy(),ai_mode='OFF')
+    approved={'execution_style':'SCALPING_PAPER'}
+    assert b._economic_admission(quote(AT), approved) == ''
+    assert approved['economics_mode'] == 'BINDING' and approved['economics']['passed'] is True
+    with store.connect() as c:
+        assert c.execute('SELECT COUNT(*) FROM paper_fills').fetchone()[0]==0
+        assert c.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0]==0
 
 @pytest.mark.parametrize('currency,market',[('USD_MEP','BYMA'),('ARS','OTHER')])
 def test_u08_stop_book_survives_newer_wrong_identity_and_restart(tmp_path,currency,market):
@@ -193,13 +216,19 @@ def test_u13_child_crash_health_is_observable_without_blocking_exit_clock(tmp_pa
         def poll(self):return self.result
         def terminate(self):self.result=0
         def wait(self,timeout):return self.result
-    process=Process();mono=[0]
+    process=Process();gateway=Process();gateway.pid=1235;mono=[0]
     monkeypatch.setattr(runtime,'now_iso',lambda:AT.isoformat())
-    children=runtime.ChildProcesses({'dynamic_shadow':['offline']},startup_grace_seconds=0,
-        spawn=lambda *a,**kw:process,clock=lambda:mono[0])
+    # The factual health receipt now requires the native IOL role. Both
+    # children remain inert fakes; never open the gateway AF_UNIX client.
+    children=runtime.ChildProcesses({'iol_gateway':['gateway-offline'],'dynamic_shadow':['shadow-offline']},
+        startup_grace_seconds=0,spawn=lambda command,**kw:gateway if command[0]=='gateway-offline' else process,
+        clock=lambda:mono[0])
+    monkeypatch.setattr(children,'_register_gateway_clients',lambda _now:None)
     children.poll();assert children.snapshot()['dynamic_shadow']['state']=='RUNNING'
     process.result=1;mono[0]=1;children.poll()
     health=runtime.publish_child_health(engine.PaperStore(str(tmp_path/'paper.sqlite')),children,recorded_at=AT.isoformat())
+    assert health['market_provider']=='IOL_REST'
+    assert health['children']['iol_gateway']['state']=='RUNNING'
     assert health['children']['dynamic_shadow']['state']=='CRASH_BACKOFF'
     assert health['children']['dynamic_shadow']['restarts']==1
     assert health['children']['dynamic_shadow']['pid'] is None

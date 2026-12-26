@@ -340,9 +340,17 @@ class IOLMarketReader:
             validate_asset_identity(asset, identity)
         except IOLRestError as exc:
             if str(exc) in {"IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED"} and self.gateway_evidence:
-                from rc6_ppi_shared_feed import _sha
+                from rc6_readonly_unix_transport import _sha
                 exc.scanner_evidence.update(asset_at=asset_at.isoformat(), asset_sha256=_sha(asset))
             raise
+        # The independently admitted native one-unit spot contract must
+        # renew that exact economics on the live asset, not only on the
+        # collector's prior reference. A later contradiction vetoes the key.
+        if contract is not None:
+            from rc6_iol_reference_inventory import NATIVE_SPOT_SOURCE
+            if contract.metadata_source == NATIVE_SPOT_SOURCE and (
+                    asset.get("term") != TERMS[term] or not _one_rest_lot(asset.get("units_per_lot"))):
+                raise IOLRestError("IOL_NATIVE_SPOT_IDENTITY_OR_UNIT_UNVERIFIED")
         # Preserve the unmodified asset, quote, depth and hashes. The quote
         # emitted to the ledger always uses the exact five-part local key.
         wire_currency = asset["currency"]
@@ -450,3 +458,4 @@ class IOLMarketReader:
         if error:
             raise IOLRestError(error)
         return IOLObservation(quote, current, book)
+

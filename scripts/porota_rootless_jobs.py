@@ -283,10 +283,11 @@ def validate_lock(fd,path,uid):
     meta=os.fstat(fd); named=path.lstat()
     assert stat.S_ISREG(meta.st_mode) and meta.st_uid==uid and meta.st_nlink==1 and not meta.st_mode&0o077
     assert (meta.st_dev,meta.st_ino)==(named.st_dev,named.st_ino)
-def lock_file(path,uid,create=False):
+def lock_file(path,uid):
     assert not any(x.is_symlink() for x in (path,*path.parents))
-    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY
-    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    # SH locks need only read access. Hardened report units have a read-only
+    # home namespace; only the deploy owner may provision admission.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
         validate_lock(fd,path,uid)
         return fd
@@ -301,7 +302,7 @@ try:
     assert not any(x.is_symlink() for x in (state,*state.parents))
     meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
     stage='DEPLOY_LOCK'
-    admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)
+    admission=lock_file(state/'deploy-admission.lock',p.pw_uid)
     try:
         lock=lock_file(state/'deploy.lock',p.pw_uid)
         try:
@@ -1085,6 +1086,57 @@ def refresh_pending_fund_nav(manager, current, root, identity, *, now):
         return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_RECEIPT_INVALID"}
 
 
+def run_reference_renewal(root, identity, current, *, now, started_at, run=subprocess.run):
+    """One public reference-only claim in the existing health timer budget."""
+    from scripts.rc6_reference_renewal import SCHEMA, SOURCES, STATUS, in_window
+    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
+
+    if not in_window(now):
+        return None
+    def deferred(reason):
+        return {"schema": SCHEMA, "status": "UNAVAILABLE", "reason": reason,
+                "reference_only": True, "entry_authority": False, "real_orders_sent": 0}
+
+    # Leave the original health/revalidation deadline and termination margin
+    # intact. Never invoke another task once that shared service is exhausted.
+    if monotonic() - started_at > IOL_JOB_TIMEOUT_SECONDS[IOL_HEALTH] - IOL_JOB_MARGIN_SECONDS - 8:
+        return deferred("REFERENCE_HEALTH_BUDGET")
+    try:
+        with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
+            require(database_snapshot(root / DB_RELATIVE) == current.get("database"),
+                    "REFERENCE_RELEASE_DATABASE_IDENTITY_CHANGED")
+            source = source_directory(identity, current)
+            child = run(("/usr/bin/python3", "-B", "-m", "scripts.rc6_reference_renewal",
+                         "--root", str(root / "data/market"), "--at", now.isoformat()),
+                        cwd=source,
+                        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(source),
+                             "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"},
+                        timeout=6, check=False, capture_output=True, text=True)
+    except SourceCycleBlocked:
+        return deferred("REFERENCE_SOURCE_LOCK_UNAVAILABLE")
+    except (OSError, Hold, subprocess.TimeoutExpired):
+        return deferred("REFERENCE_CAPTURE_UNAVAILABLE")
+    prefix = "RC6_REFERENCE_RENEWAL="
+    if (child.returncode != 0 or not isinstance(child.stdout, str)
+            or len(child.stdout) > 2048 or not child.stdout.startswith(prefix)):
+        return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    try:
+        receipt = json.loads(child.stdout[len(prefix):])
+        if (not isinstance(receipt, dict) or set(receipt) != {
+                "schema", "status", "source", "target", "sha256", "reference_only",
+                "entry_authority", "real_orders_sent"}
+                or receipt["schema"] != SCHEMA or receipt["status"] not in STATUS
+                or receipt["source"] not in (None, *SOURCES)
+                or type(receipt["target"]) not in (type(None), int, str)
+                or (receipt["sha256"] is not None and not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"]))
+                or receipt["entry_authority"] is not False or receipt["reference_only"] is not True
+                or type(receipt["real_orders_sent"]) is not int or receipt["real_orders_sent"] != 0):
+            return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    except (ValueError, TypeError, RecursionError):
+        return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    return receipt
+
+
 def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, run=subprocess.run):
     from iol_rest_readonly_rc6 import SOURCE
     from scripts.rc6_source_cycle_dispatch import run_cycle
@@ -1202,6 +1254,15 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]
+            # Public evidence recovery remains independent of OAuth success.
+            # Never runs in manual REST verification or after the morning
+            # window; it cannot publish a calendar or native IOL admission.
+            if unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST":
+                reference = run_reference_renewal(root, identity, current,
+                                                  now=datetime.now(timezone.utc),
+                                                  started_at=started_at, run=run)
+                if reference is not None:
+                    job_receipt["public_reference_renewal"] = reference
             # A queued health RPC can miss its deadline while the owner
             # still has a valid session. Keep the failed receipt and exit
             # code. Only the independent, no-renew NAV job may then run.

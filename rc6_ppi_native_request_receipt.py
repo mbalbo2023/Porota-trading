@@ -41,9 +41,8 @@ _WIRE_FIELDS = {
 }
 
 
-def release_coordinates():
-    coordinates = [os.getenv("POROTA_BUILD_SHA", ""), os.getenv("POROTA_CANDIDATE_TREE_SHA", "")]
-    return coordinates if all(_SHA40.fullmatch(item) for item in coordinates) else None
+# Historical public re-export; same coordinates and validation as before.
+from rc6_release_identity import release_coordinates
 
 
 def _clock(value):

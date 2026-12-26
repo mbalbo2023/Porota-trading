@@ -510,7 +510,7 @@ class RootlessContracts(unittest.TestCase):
 
     def test_iol_preopen_observes_configured_pool_before_trading_and_preserves_registry(self):
         from rc6_iol_market_gateway import IOLGatewayClient
-        from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+        from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 
         current = {"owner_pid": 120, "authenticated": False, "wire_attempts": 0,
                    "registered_clients": {"scanner": {"pid": 121, "proc_starttime": "1000"},
@@ -605,7 +605,8 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observer["PAPER_MAX_OPEN_POSITIONS"], "5")
         self.assertEqual(observer["PAPER_V17_DB_PATH"], "/app/data/paper_v17/observer_v17.db")
         self.assertEqual(observer["REAL_ORDER_CAPABILITY"], "BLOCKED")
-        self.assertEqual(observer["POROTA_FI_HISTORICAL_PAPER_SALE"], "1")
+        self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", observer)
+        self.assertEqual(observer["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
         self.assertEqual(dashboard["DASHBOARD_OPERATION_MODE"], "PRODUCTION_PAPER")
         self.assertEqual(observer["PAPER_T1_FULL_DATE_RELEASE"], dashboard["PAPER_T1_FULL_DATE_RELEASE"])
         self.assertEqual(dashboard["PAPER_T1_FULL_DATE_RELEASE"], "true")
@@ -614,6 +615,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertNotIn("TELEGRAM_BOT_TOKEN", dashboard)
         self.assertNotIn("PYTHONPATH", dashboard)
         self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", dashboard)
+
+    def test_new_release_cannot_select_a_retired_provider(self):
+        for provider in ("PPI", "", None, "UNKNOWN"):
+            with self.subTest(provider=provider), self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+                host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "auth"}, SHA, TREE, provider=provider)
 
     def test_iol_release_mounts_only_its_minimal_readonly_secret(self):
         config = {"PPI_API_KEY": "legacy", "IOL_PASSWORD": "literal$()!", "IOL_USERNAME": "fixture",
@@ -625,6 +631,9 @@ class RootlessContracts(unittest.TestCase):
         for env in (observer, dashboard):
             self.assertEqual(env["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
             self.assertTrue(config.keys().isdisjoint(env))
+            self.assertFalse(any(key.startswith(host.RETIRED_PROVIDER_ENV_PREFIXES) for key in env))
+            self.assertEqual({k: v for k, v in env.items() if k.startswith("POROTA_ARCHIVE_HISTORY_")},
+                             host.ARCHIVE_LOCAL_HISTORY)
         attempts = self.base / "attempts"
         (attempts / "next").mkdir(parents=True, mode=0o700)
         secret = attempts / "next" / host.IOL_CREDENTIALS_FILE
@@ -645,6 +654,25 @@ class RootlessContracts(unittest.TestCase):
         item["Config"]["Env"].append("POROTA_PPI_DIRECT_REST_RECOVERY=1")
         with self.assertRaisesRegex(host.Hold, "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY"):
             validate()
+
+    def test_exact_predecessor_archive_environment_is_read_only_compatibility(self):
+        source, tree, image, attempt = host._PREDECESSOR_ARCHIVE_IDENTITY
+        identity = dict(source_sha=source, source_tree=tree, image_id=image, attempt=attempt)
+        predecessor = dict(host._PREDECESSOR_ARCHIVE_ENV)
+        current = dict(host.ARCHIVE_LOCAL_HISTORY)
+        self.assertTrue(host._validate_archive_environment(predecessor, **identity))
+        self.assertFalse(host._validate_archive_environment(current, **identity))
+        for key, value in (("source_sha", SHA), ("source_tree", TREE), ("image_id", IMAGE),
+                           ("attempt", "next")):
+            revised = dict(identity, **{key: value})
+            self.assertFalse(host._validate_archive_environment(predecessor, **revised))
+            self.assertTrue(host._validate_archive_environment(current, **revised))
+        self.assertFalse(host._validate_archive_environment(
+            dict(predecessor, PPI_API_KEY="ci-not-real"), **identity))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, PAPER_PPI_CALL_BUDGET_SECONDS="2"), **dict(identity, attempt="next")))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT="/elsewhere"), **dict(identity, attempt="next")))
 
     def test_iol_nominal_market_policy_pins_reach_only_the_observer(self):
         values = {"POROTA_FI_EVIDENCE_MANIFEST_SHA256": "a" * 64,
@@ -1181,8 +1209,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(frozen["image_tar_sha256"], "e" * 64)
         self.assertEqual(frozen["real_orders_sent_required"], 0)
         mode = json.loads((self.base / "data/operation_mode.json").read_text())
-        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["PPI_ORDERS"]),
+        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["ORDER_ROUTES"]),
                          ("PRODUCTION_PAPER", "SIMULATED", "BLOCKED"))
+        self.assertEqual(mode["apis"], {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"})
+        with self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+            host.publish_release_marker(self.base, release, validated=True, provider="PPI")
 
     def test_private_release_state_rechecks_hash_identity_policy_and_directory_custody(self):
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)
@@ -1554,7 +1585,7 @@ class DeploymentFailureTests(unittest.TestCase):
         previous["market_provider"] = manager.receipt["market_provider"] = "IOL_REST"
         def iol(item):
             env = item["Config"]["Env"]
-            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.PPI_LOCAL_HISTORY.items()]])
+            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.ARCHIVE_LOCAL_HISTORY.items()]])
             if item["Config"]["Labels"]["io.porota.role"] == "observer":
                 env.append(f"POROTA_IOL_REST_CONFIG={host.IOL_CREDENTIAL_MOUNT}")
                 item["Mounts"][-1].update(Destination=host.IOL_CREDENTIAL_MOUNT,

@@ -55,6 +55,8 @@ SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
 LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da704a54e0f0a"
 # Successful initial rootless Promote #183, product merge #1144 (642654b7).
 BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
+# Exact #322 writer-intent launcher (reader used O_RDWR in hardened units).
+WRITER_INTENT_V2_LAUNCHER_SHA256 = "05fe298d9b5a9c1a06760ab2328ba1fc69cf589158664c66ab97802db8f116c4"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -75,8 +77,35 @@ IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "paper_op
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 IOL_CREDENTIALS_FILE = "iol-rest.env"
 MARKET_PROVIDER_ENV = "POROTA_RC6_MARKET_PROVIDER"
-PPI_LOCAL_HISTORY = {"PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
-                     "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1"}
+# Immutable historical evidence location; never a live market-data selector.
+ARCHIVE_LOCAL_HISTORY = {
+    "POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
+    "POROTA_ARCHIVE_HISTORY_STORAGE_MODE": "EXTERNAL_EXACT_V1",
+}
+RETIRED_PROVIDER_ENV_PREFIXES = ("PPI_", "POROTA_PPI_", "PAPER_PPI_")
+# Sole deployed predecessor #322, receipt artifact 17910712129.  These old
+# non-secret names are recognized ONLY to identify and retire its exact CIDs.
+# They must not be generated or accepted on any new release.
+_PREDECESSOR_ARCHIVE_IDENTITY = (
+    "1cd1b943057b2f35f17ebff7d7fb11c3e6615582",
+    "b71443d3fcf45095ad6e2bd3df20f7f98e80b732",
+    "sha256:fd93135a37a5b7928654ca5d1b83f8524e42d98c31edc9538ee10b2e9070bfb3",
+    "51943299218-1",
+)
+_PREDECESSOR_ARCHIVE_ENV = {
+    "PPI_HISTORY_EVIDENCE_ROOT": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT"],
+    "PPI_HISTORY_RAW_STORAGE_MODE": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_STORAGE_MODE"],
+}
+
+
+def _validate_archive_environment(env, *, source_sha, source_tree, image_id, attempt):
+    retired = {key: value for key, value in env.items()
+               if key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    archive = {key: value for key, value in env.items()
+               if key.startswith("POROTA_ARCHIVE_HISTORY_")}
+    if (source_sha, source_tree, image_id, attempt) == _PREDECESSOR_ARCHIVE_IDENTITY:
+        return retired == _PREDECESSOR_ARCHIVE_ENV and not archive
+    return not retired and archive == ARCHIVE_LOCAL_HISTORY
 DOCKER_OPERATIONS = {
     ("image", "load"): "IMAGE_LOAD", ("image", "inspect"): "IMAGE_INSPECT",
     ("image", "ls"): "IMAGE_LS", ("image", "rm"): "IMAGE_RM",
@@ -463,9 +492,10 @@ def download_evidence(raw, release):
     return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI",
+def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="IOL_REST",
                            physical_evidence=None):
-    """Keep the existing operator rearm reader compatible and fail closed."""
+    """Write an IOL-only active release marker; keep signed archive readers compatible."""
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     directory = no_alias(root / "data/deploy")
     directory.mkdir(mode=0o755, exist_ok=True)
     frozen = {"candidate_sha": release["source_sha"], "candidate_tree_sha": release["source_tree"],
@@ -484,8 +514,7 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
                       download_receipt_sha256=download["download_receipt_sha256"])
     if validated and physical_evidence is not None:
         marker["physical_evidence"] = physical_evidence
-    if provider == "IOL_REST":
-        marker["market_provider"] = provider
+    marker["market_provider"] = provider
     if manifest is not None:
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
@@ -494,10 +523,8 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
         atomic_write(directory / name, (json.dumps(value, sort_keys=True) + "\n").encode(), private=False)
     mode = {"schema_version": 1, "mode": "PRODUCTION_PAPER" if validated else "PENDING_RUNTIME_VALIDATION",
             "engine": "PYTHON", "execution": "SIMULATED",
-            "apis": {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "PPI_ORDERS": "BLOCKED"},
+            "apis": {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"},
             "changed_at": marker["recorded_at"], "telegram_notification": "NOT_SENT"}
-    if provider == "IOL_REST":
-        mode["apis"].update(IOL_REST="MARKET_DATA_READ_ONLY", PPI_PRODUCTION="DISABLED")
     atomic_write(root / "data/operation_mode.json", (json.dumps(mode, sort_keys=True) + "\n").encode(), private=False)
 
 
@@ -554,7 +581,7 @@ def private_lock_fd(path, uid, *, create=False, existing_fd=None):
 
 
 def scheduler_launcher_plan(identity):
-    """Read-only review of installed v1/v2 launcher; exact owner and bytes."""
+    """Read-only review of installed legacy/current launcher; exact owner and bytes."""
     from scripts.porota_rootless_jobs import LAUNCHER
     path = no_alias(identity.state / SCHEDULER_LAUNCHER)
     try:
@@ -574,7 +601,7 @@ def scheduler_launcher_plan(identity):
     target = LAUNCHER.encode()
     observed = hashlib.sha256(raw).hexdigest()
     expected = hashlib.sha256(target).hexdigest()
-    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
     return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
             "expected_sha256": expected}, target
 
@@ -583,6 +610,10 @@ def install_scheduler_launcher(identity, plan):
     """Only called under deploy.lock EX after native safety gates/health."""
     observed, target = scheduler_launcher_plan(identity)
     require(observed == plan, "SCHEDULER_LAUNCHER_CHANGED")
+    # Provision the admission inode under the exclusive deployment lock.
+    # Readers must not create it in a systemd read-only mount namespace.
+    admission_fd = private_lock_fd(identity.state / DEPLOY_ADMISSION_LOCK, identity.uid, create=True)
+    os.close(admission_fd)
     updated = plan["sha256"] != plan["expected_sha256"]
     if updated:
         atomic_write(identity.state / SCHEDULER_LAUNCHER, target)
@@ -711,9 +742,10 @@ def parse_env(raw):
     return result
 
 
-def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
-    from porota_mode_manager import paper_settings, ppi_budget_observer_selectors
+def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
+    from porota_mode_manager import paper_settings
     from rc6_performance.capture import CAPTURE_ENV
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
                 "REAL_ORDERS_CONFIG")
@@ -727,43 +759,37 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                    "PAPER_T1_FULL_DATE_RELEASE": "true",
                    "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
-    require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
-    if provider == "IOL_REST":
-        from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
+    from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
 
-        common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
-        common.update(PPI_LOCAL_HISTORY)
-        common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
-        # The intraday lane still requires FORCE_CLOSE. Only supervised
-        # Equity Spot can earn one bounded continuation on its own evidence.
-        common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
-        common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
-        # Both processes consume the same release-owned PAPER allocation.
-        # Hard stop and per-trade caps stay pinned by paper_settings.
-        common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
-        common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
-        common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
-        common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
+    common = {key: value for key, value in common.items()
+              if not key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    common.update(ARCHIVE_LOCAL_HISTORY)
+    common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
+    # The intraday lane still requires FORCE_CLOSE. Only supervised
+    # Equity Spot can earn one bounded continuation on its own evidence.
+    common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
+    common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
+    # Both processes consume the same release-owned PAPER allocation.
+    # Hard stop and per-trade caps stay pinned by paper_settings.
+    common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
+    common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
+    common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
+    common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
-    if provider == "IOL_REST":
-        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
-                         CAPTURE_ENV: "1"})
-        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
-        require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
-                re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
-                "IOL_MARKET_READ_BUDGET_INVALID")
-        observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
-        for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
-            pin = config.get(name, "")
-            if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
-                observer[name] = pin
-        common[MARKET_PROVIDER_ENV] = provider
-    else:
-        observer.update(ppi_budget_observer_selectors(config))
-        observer.update({"PPI_PRODUCTION_SECRET_FILE": "/run/secrets/ppi_production.json",
-                         "POROTA_FI_HISTORICAL_PAPER_SALE": "1"})
+    observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
+                     CAPTURE_ENV: "1"})
+    reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
+    require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
+            re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
+            "IOL_MARKET_READ_BUDGET_INVALID")
+    observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
+    for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
+        pin = config.get(name, "")
+        if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
+            observer[name] = pin
+    common[MARKET_PROVIDER_ENV] = provider
     safe = {key: value for key, value in dashboard.items()
             if key.startswith(("DASHBOARD_", "COOKIE_", "SESSION_")) and
             not key.startswith(("DASHBOARD_OPERATION_MODE", "DASHBOARD_PORT", "DASHBOARD_HOST"))}
@@ -1565,8 +1591,8 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
     require(market_provider in {"PPI", "IOL_REST"} and env.get(MARKET_PROVIDER_ENV, "PPI") == market_provider,
             "RUNTIME_MARKET_PROVIDER_MISMATCH")
     if market_provider == "IOL_REST":
-        require({key: value for key, value in env.items() if key.startswith(("PPI_", "POROTA_PPI_"))}
-                == PPI_LOCAL_HISTORY and
+        require(_validate_archive_environment(env, source_sha=source_sha, source_tree=source_tree,
+                                              image_id=image_id, attempt=attempt) and
                 {"IOL_USERNAME", "IOL_PASSWORD"}.isdisjoint(env) and
                 env.get("POROTA_IOL_REST_CONFIG") == (IOL_CREDENTIAL_MOUNT if role == "observer" else None),
                 "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY")
@@ -1626,7 +1652,7 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
 
 def observe_iol_owner(database):
     from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
-    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer, SharedFeedUnavailable
+    from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
 
     try:
         owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(database), timeout_seconds=1).owner_status()
@@ -1860,15 +1886,17 @@ def read_performance_capture(path):
 
 
 RUNTIME_PROBE = '''import json,os,sqlite3
-from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
 from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture,observe_paper_selector
 provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
 controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
-guard=ReadOnlyTransportGuard()
-for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
-    try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
-    except ReadOnlyPolicyViolation: pass
-    else: raise SystemExit(21)
+if provider!='IOL_REST':
+    # Only an immutable predecessor's historical probe uses its old guard.
+    from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
+    guard=ReadOnlyTransportGuard()
+    for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
+        try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
+        except ReadOnlyPolicyViolation: pass
+        else: raise SystemExit(21)
 c=sqlite3.connect('file:/app/data/paper_v17/observer_v17.db?mode=ro',uri=True,timeout=3)
 c.row_factory=sqlite3.Row
 c.execute('PRAGMA query_only=ON')
@@ -1880,9 +1908,10 @@ if provider=='IOL_REST':
     from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
     from rc6_fixed_income_sale_authority import deployed_exit_signing_model
     result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
-    try: IOLRestReadOnly('/tmp').call('create_order',{})
-    except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
-    else: raise SystemExit(21)
+    for operation in ('create_order','confirm_order','cancel_order'):
+        try: IOLRestReadOnly('/tmp').call(operation,{})
+        except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
+        else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
     result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
     result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])
@@ -2684,7 +2713,7 @@ class Host:
                            "SERVER_TIMEZONE", "DASHBOARD_OPERATION_MODE", "EXECUTION_MODE",
                            "REAL_ORDER_CAPABILITY", "MAX_DAILY_LOSS_PCT", "POROTA_CONTRACT_EVIDENCE_MODE"}
             environments["shadow"] = {key: value for key, value in observer.items()
-                                      if key.startswith("PAPER_") or key in shadow_keys or key in PPI_LOCAL_HISTORY}
+                                      if key.startswith("PAPER_") or key in shadow_keys or key in ARCHIVE_LOCAL_HISTORY}
             observer[SHADOW_ISOLATED_ENV] = "1"
         for role, values in environments.items():
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")

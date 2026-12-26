@@ -91,8 +91,10 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
 - PAPER/SHADOW ONLY; modo esperado `PRODUCTION_PAPER / SIMULATION`.
 - Órdenes reales bloqueadas. `real_orders_sent=0` es un requisito; sólo declararlo
   medido con evidencia del runtime correspondiente.
-- PPI Watch y servicios ajenos quedan fuera del alcance, salvo autorización
-  explícita del usuario para un cambio concreto.
+- IOL REST es la única integración operativa de mercado; las fuentes propias
+  BYMA/A3/ROFEX sólo complementan con evidencia nativa válida. No iniciar,
+  autorizar ni recurrir a proveedores retirados. La procedencia histórica no
+  constituye autoridad operativa. No alterar servicios ajenos al ownership.
 - FIX-FORWARD ONLY: no rollback de runtime.
 - GitHub y GitHub Actions son el control normal. SSH/manual es break-glass;
   Codespaces no es el entorno operativo. Evitar tareas manuales rutinarias para

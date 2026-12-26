@@ -995,7 +995,7 @@ def test_universe_cards_read_the_actual_paper_cohort_schema(database):
                  for card in BeautifulSoup(html, "html.parser").select(".metric-card")}
         assert cards["Con filtros de mercado cumplidos"] == "0"
         assert cards["Elegibles por estrategia"] == "1.070"
-        assert cards["Variantes aptas en catálogo"] == "25"
+        assert cards["Aptas según el registro original de catálogo"] == "25"
         assert "999" not in cards.values()
         assert "Inventario y aptitud de catálogo por familia" in html
         assert "<dt>Ticker</dt>" not in html and "<dt>Settlement</dt>" not in html
@@ -1199,7 +1199,7 @@ def test_cauciones_have_visible_navigation_and_separate_paper_decisions(client, 
     assert "NO_ELIGIBLE_OFFER" in decisions.text
     assert "HOLD" in decisions.text and "PLACED_SIMULATED" in decisions.text
     assert len(BeautifulSoup(decisions.text, "html.parser").select(".terminal-table")) == 1
-    assert "PPI es identidad primaria" in decisions.text
+    assert "Fuente operativa no acreditada; el registro de origen no autoriza entradas PAPER." in decisions.text
 
 
 def test_caucion_decisions_show_hold_attempts_and_preserve_legacy_history(client, database):
@@ -1228,10 +1228,13 @@ def test_home_close_card_uses_the_audited_paper_clock():
 
     before = paper_close_card(datetime.fromisoformat("2026-12-09T16:35:00-03:00"))
     assert "0 h 25 min" in before and "17:00" in before
+    assert "Cierre de rueda spot BYMA (PAPER)" in before and "otras familias" in before
     closed = paper_close_card(datetime.fromisoformat("2026-12-09T17:00:00-03:00"))
-    assert "Rueda PAPER cerrada" in closed and "17:00" in closed
+    assert "Rueda spot PAPER cerrada" in closed and "17:00" in closed
+    assert "Cierre de rueda spot BYMA (PAPER)" in closed and "otras familias" in closed
     holiday = paper_close_card(datetime.fromisoformat("2026-12-08T16:35:00-03:00"))
     assert "Sin rueda" in holiday and "17:00" not in holiday
+    assert "spot BYMA" in holiday and "otras familias" in holiday
 
 
 def test_caucion_fingerprint_is_in_approved_ro_projection_and_valid_costs_render(client, database):
@@ -1566,8 +1569,13 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
         sources = {row["component"]: row for row in projection.sources().rows}
         assert sources["IOL_REST_MARKETDATA"]["role"] == "PRIMARY"
         assert sources["IOL_REST_MARKETDATA"]["provider_clock"] is None
-        assert sources["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
-        assert sources["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
+        assert "PPI_PRODUCTION_MARKETDATA" not in sources
+        historical = {row["component"]: row for row in Projection(store, {"source_archive": "1"}).sources().rows}
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["role"] == "HISTORICAL_CONTEXT"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["state"] == "OPERATIONAL_ACCESS_DISABLED"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["observed_state"] == "VERDE"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["detail"] == "captura previa"
+        assert historical["PPI_PRODUCTION_MARKETDATA"]["check_freshness"] == "NO_VERIFICADO"
         assert projection.iol_authentication["state"] == "NO_VERIFICADO"
     html, _ = build_page("/en-vivo", {}, database)
     doc = BeautifulSoup(html, "html.parser")
@@ -1576,6 +1584,13 @@ def test_iol_profile_displays_live_authority_and_ppi_historical_provenance(datab
     assert "Autenticación PPI" not in strip.get_text(" ", strip=True)
     assert any("IOL REST" in reason.get_text(" ", strip=True) and "mercado" in reason.get_text(" ", strip=True)
                for reason in strip.select(".unverified-reason"))
+    active, _ = build_page("/sistema/integraciones", {}, database)
+    archived, _ = build_page("/sistema/integraciones", {"source_archive": "1"}, database)
+    assert "PPI_PRODUCTION_MARKETDATA" not in active
+    assert "Consultar archivo histórico de integraciones" in active
+    assert "Recibos de integración · archivo histórico" in archived
+    assert "PPI_PRODUCTION_MARKETDATA" in archived
+    assert "captura previa" in archived
 
 
 def test_historical_net_per_close_is_not_a_prediction_on_dashboard_surfaces(client, database, monkeypatch):
@@ -1620,3 +1635,129 @@ def test_version_of_motor_not_independent_strategy_in_risk_and_journal(client, m
             label = dialog.find("dt", string="Versión del motor")
             assert label and label.find_next_sibling("dd").get_text(strip=True) == "S1"
             assert dialog.find("dt", string="Estrategia") is None
+
+
+def test_investment_cash_exposes_all_same_cut_equity_components(database, client):
+    from rc6_trader_dashboard.investment import _cash
+
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS paper_equity_reconciliation(
+              currency TEXT PRIMARY KEY, equity_id INTEGER, futures_unrealized_pnl TEXT);
+            CREATE TABLE IF NOT EXISTS paper_valuation_quality(
+              currency TEXT PRIMARY KEY, measured_at TEXT, state TEXT, stale_positions INTEGER);
+        """)
+        db.execute("INSERT INTO paper_equity_by_currency VALUES(1000,?,?,?,?,?,?,?,?,?,?)",
+                   (STAMP, "ARS", "100", "200", "10", "30", "2.5", "0", "0", "337.5"))
+        db.execute("INSERT OR REPLACE INTO paper_equity_reconciliation VALUES('ARS',1000,'-5')")
+        db.execute("INSERT INTO paper_equity_by_currency VALUES(1001,?,?,?,?,?,?,?,?,?,?)",
+                   (STAMP, "USD", "90", "40", "0", "0", "0", "0", "0", "130"))
+        db.execute("INSERT OR REPLACE INTO paper_equity_reconciliation VALUES('USD',999,'12345')")
+    with Store(database, now=NOW) as store:
+        html = BeautifulSoup(_cash(Projection(store)), "html.parser")
+    ars = html.find("h3", string="ARS · caja disponible PAPER").parent.get_text(" ", strip=True)
+    assert all(label in ars for label in (
+        "100,00", "Cobros pendientes · 10,00", "Exposición · 200,00",
+        "Principal en cauciones · 30,00", "Devengado de cauciones · 2,50",
+        "PnL no realizado de futuros · -5,00", "Patrimonio · 337,50", "Conciliado"))
+    usd = html.find("h3", string="USD · caja disponible PAPER").parent.get_text(" ", strip=True)
+    assert "PnL no realizado de futuros · sin cálculo" in usd
+    assert "Falta el PnL de futuros del mismo asiento de valuación." in usd
+    assert "12345" not in usd
+    pnl = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser").get_text(" ", strip=True)
+    assert "PnL por moneda · cierres PAPER · ledger de posiciones" in pnl
+    assert "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo." in pnl
+
+
+def test_profit_factor_denominator_is_not_a_corrupt_ledger_and_samples_are_counts(database, client):
+    from rc6_trader_dashboard.components import value_html
+    factor, sample = fields("profit_factor|Profit factor|number;sample_size|Muestra (trades)|count")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "NO_DEFINIDO"
+    assert ars["profit_factor_reason"] == "No definido: 0 cierres con pérdida en 2; el denominador es cero."
+    assert "no es un número finito válido" not in value_html(ars, factor)
+    assert value_html(ars, sample) == "2"
+    page = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser")
+    assert page.select_one("td[data-label='Muestra (trades)']").get_text(strip=True) == "2"
+    assert "el denominador es cero" in page.select_one("td[data-label='Profit factor']").get_text(strip=True)
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE paper_positions SET net_pnl='-0.1' WHERE paper_id='closed-0'")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "2"
+    assert "profit_factor_reason" not in ars
+    assert value_html(ars, factor) == "2,00"
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE paper_positions SET net_pnl='bad' WHERE paper_id='closed-0'")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "NO_DEFINIDO"
+    assert ars["profit_factor_reason"] == "No se calcula: hay cierres sin PnL neto válido."
+
+
+def test_system_runtime_status_and_order_counter_never_confuse_a_stale_receipt_for_current_pid(database, client, monkeypatch):
+    import rc6_trader_dashboard.routes as routes
+
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    stale = (NOW - timedelta(minutes=5)).isoformat()
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE observer_state SET process_state='RUNNING',heartbeat_at=?,real_orders_sent=0", (stale,))
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    card = page.find("h2", string="Último estado publicado del runtime").parent
+    assert card.select_one(".metric-value [data-status='STALE']")
+    assert not card.select_one(".metric-value [data-status='RUNNING']")
+    assert "RUNNING" in card.get_text(" ", strip=True)
+    assert "latido vencido" in card.get_text(" ", strip=True)
+    assert "No acredita PID físico" in card.get_text(" ", strip=True)
+
+    health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+    count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+    assert count.select_one(".metric-value").get_text(strip=True) == "0"
+    assert "05/10/2026 12:55:00 ART" in count.get_text(" ", strip=True)
+    assert "latido vencido" in count.get_text(" ", strip=True)
+    assert "No sustituye el recibo independiente" in count.get_text(" ", strip=True)
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE observer_state SET heartbeat_at=?,real_orders_sent=1", (STAMP,))
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    card = page.find("h2", string="Último estado publicado del runtime").parent
+    assert card.select_one(".metric-value [data-status='RUNNING']")
+    assert "No acredita PID físico" in card.get_text(" ", strip=True)
+    health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+    count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+    assert count.select_one(".metric-value").get_text(strip=True) == "1"
+    assert "El último contador no es cero; requiere revisión." in count.get_text(" ", strip=True)
+
+    # An invalid/future clock or non-integer record must never be shown as zero.
+    for raw, stamp in ((None, STAMP), ("0.5", STAMP), (0, "invalid"),
+                       (0, (NOW + timedelta(seconds=1)).isoformat())):
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE observer_state SET heartbeat_at=?,real_orders_sent=?", (stamp, raw))
+        health = BeautifulSoup(client.get("/sistema/salud").text, "html.parser")
+        count = health.find("h2", string="Último contador de órdenes reales · SQLite").parent
+        assert "No hay un contador entero de órdenes reales con un corte verificable." in count.get_text(" ", strip=True)
+        assert count.select_one(".metric-value").get_text(strip=True) != "0"
+
+
+def test_system_trader_labels_distinguish_missing_state_clock_age_and_freshness(database, client, monkeypatch):
+    import rc6_trader_dashboard.routes as routes
+
+    monkeypatch.setattr(routes, "Store", lambda path: Store(path, now=NOW))
+    with Store(database, now=NOW) as store:
+        row = Projection(store).worker_status("paper_supervisor_state", "Supervisor de salidas")
+    assert row["source"] == "paper_supervisor_state"
+    assert row["age_seconds"] is None and row["as_of"] is None
+    assert len({row[k] for k in ("state_reason", "as_of_reason", "age_seconds_reason", "freshness_reason")}) == 4
+    page = BeautifulSoup(client.get("/sistema").text, "html.parser")
+    for title, short, technical in (("Lectura SQLite", "Disponible", "AVAILABLE"),
+                                     ("Dashboard", "Vista servida", "REQUEST_RENDERED")):
+        card = page.find("h2", string=title).parent
+        assert card.select_one(".metric-value").get_text(strip=True) == short
+        assert technical in card.get_text(" ", strip=True)
+    assert "Estado sin acreditar:" in page.get_text(" ", strip=True)
+    assert "Edad no calculable:" in page.get_text(" ", strip=True)
+    assert "Vigencia sin acreditar:" in page.get_text(" ", strip=True)
+    assert "paper_supervisor_state" in page.get_text(" ", strip=True)

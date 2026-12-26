@@ -54,7 +54,8 @@ class DispatcherTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.identity = host.Identity(os.getuid(), os.getgid(), "porotaadmin", self.root / "home")
         host.private_dir(self.identity.state)
-        with host.user_lock(self.identity.state / "deploy.lock"):
+        with host.user_lock(self.identity.state / "deploy.lock"), \
+                host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK):
             pass
         self.current = {"source_sha": "a" * 40, "source_tree": "e" * 40, "image_id": "sha256:" + "c" * 64,
                         "roles": {"observer": "1" * 64, "dashboard": "2" * 64}}
@@ -655,6 +656,46 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["state"], "SKIPPED")
         os.close(namespace["lock"])
 
+    def test_read_only_hardening_allows_shared_launcher_locks(self):
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
+        opened = []
+        actual_open = os.open
+        def readonly_open(path, flags, *args, **kwargs):
+            if Path(path).name in ("deploy.lock", host.DEPLOY_ADMISSION_LOCK):
+                opened.append((Path(path).name, flags))
+                if flags & (os.O_ACCMODE | os.O_CREAT):
+                    raise OSError("read-only hardened namespace")
+            return actual_open(path, flags, *args, **kwargs)
+        output, namespace = io.StringIO(), {}
+        with patch.object(setup.pwd, "getpwuid", return_value=account), \
+                patch.object(os, "open", side_effect=readonly_open), \
+                redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+            exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), namespace)
+        self.assertEqual(stopped.exception.code, 1)
+        failure = json.loads(output.getvalue())
+        if os.getuid() == 0:
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertEqual(opened, [])
+            return
+        self.assertEqual(failure["failure_stage"], "CURRENT_RELEASE")
+        self.assertEqual([name for name, _ in opened],
+                         [host.DEPLOY_ADMISSION_LOCK, "deploy.lock"])
+        self.assertTrue(all((flags & os.O_ACCMODE) == os.O_RDONLY for _, flags in opened))
+        os.close(namespace["lock"])
+
+    def test_launcher_does_not_create_missing_admission(self):
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
+        path = self.identity.state / host.DEPLOY_ADMISSION_LOCK
+        path.unlink()
+        output = io.StringIO()
+        with patch.object(setup.pwd, "getpwuid", return_value=account), redirect_stdout(output), \
+                self.assertRaises(SystemExit) as stopped:
+            exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), {})
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(json.loads(output.getvalue())["failure_stage"],
+                         "IDENTITY" if os.getuid() == 0 else "DEPLOY_LOCK")
+        self.assertFalse(path.exists())
+
     def test_launcher_v2_admission_stops_before_current_and_import(self):
         account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
         output, namespace = io.StringIO(), {}
@@ -883,6 +924,31 @@ class FairAdmissionTests(unittest.TestCase):
             self.assertTrue(host.install_scheduler_launcher(self.identity, plan)["updated"])
         self.assertEqual(path.read_bytes(), target)
 
+    def test_readonly_launcher_upgrades_exact_writer_intent_v2_and_provisions_gate(self):
+        path = self.identity.state / host.SCHEDULER_LAUNCHER
+        old = jobs.LAUNCHER.replace(
+            "def lock_file(path,uid):\n    assert not any(x.is_symlink() for x in (path,*path.parents))\n"
+            "    # SH locks need only read access. Hardened report units have a read-only\n"
+            "    # home namespace; only the deploy owner may provision admission.\n"
+            "    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)",
+            "def lock_file(path,uid,create=False):\n    assert not any(x.is_symlink() for x in (path,*path.parents))\n"
+            "    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY\n"
+            "    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)"
+        ).replace("admission=lock_file(state/'deploy-admission.lock',p.pw_uid)",
+                  "admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)").encode()
+        self.assertEqual(hashlib.sha256(old).hexdigest(), host.WRITER_INTENT_V2_LAUNCHER_SHA256)
+        host.atomic_write(path, old)
+        self.assertFalse((self.identity.state / host.DEPLOY_ADMISSION_LOCK).exists())
+        plan, target = host.scheduler_launcher_plan(self.identity)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+            result = host.install_scheduler_launcher(self.identity, plan)
+        self.assertTrue(result["updated"])
+        self.assertTrue((self.identity.state / host.DEPLOY_ADMISSION_LOCK).is_file())
+        self.assertEqual(path.read_bytes(), target)
+        next_plan, _ = host.scheduler_launcher_plan(self.identity)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=True):
+            self.assertFalse(host.install_scheduler_launcher(self.identity, next_plan)["updated"])
+
     def test_v2_launcher_can_execute_predecessor_module_without_new_api(self):
         sha = "a" * 40
         state = self.identity.state
@@ -892,6 +958,8 @@ class FairAdmissionTests(unittest.TestCase):
         (base / "porota_rootless_jobs.py").write_text("def main():\n print('LEGACY_OK')\n return 0\n")
         host.write_json(state / "current.json", {"source_sha": sha})
         host.atomic_write(state / host.SCHEDULER_LAUNCHER, jobs.LAUNCHER.encode())
+        with host.user_lock(state / host.DEPLOY_ADMISSION_LOCK):
+            pass
         code = ("import os,pwd,pathlib,sys,types; "
                 "pwd.getpwuid=lambda uid:types.SimpleNamespace(pw_uid=uid,pw_dir=sys.argv[1]); "
                 "p=pathlib.Path(sys.argv[2]); exec(compile(p.read_bytes(),str(p),'exec'))")

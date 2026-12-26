@@ -141,6 +141,26 @@ jobs:
           cache-from: type=gha,scope=porota-rc6-predeploy-v2
           cache-to: type=gha,scope=porota-rc6-predeploy-v2,mode=max,timeout=2m,ignore-error=true
 
+      - name: Build isolated hash-verified archival SDK test overlay
+        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(python -c 'import platform; print(platform.python_version())')" = 3.12.16
+          python -B -m unittest discover -s tests/fixtures/archive -p verify_archive_dependency_manifest.py -v
+          # Separate from the runtime wheelhouse/build. Original archival
+          # sdists and build support are hash-pinned; installation is offline,
+          # target-only, no dependency resolution, and never into runtime.
+          root="$(mktemp -d "$RUNNER_TEMP/porota-archive-wheels-XXXXXXXX")"
+          overlay="$(mktemp -d "$RUNNER_TEMP/porota-archive-sdk-XXXXXXXX")"
+          python -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$root"
+          python -B scripts/porota_dependency_wheelhouse.py build --profile archive --root "$root"
+          python -B -m pip install --disable-pip-version-check --no-compile --target "$overlay" \
+            --no-index --no-deps --require-hashes -r "$root/hashed.lock"
+          python -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
+          chmod -R a+rX "$overlay"
+          echo "ARCHIVE_SDK_OVERLAY=$overlay" >> "$GITHUB_ENV"
+
       - name: Test code and actual PAPER HTTP behavior on the same image
         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
         shell: bash
@@ -219,7 +239,7 @@ jobs:
             replay_workspace="$(docker inspect "$replay" | python3 -B -c 'import json,sys; from scripts.rc6_iol_installed_replay import workspace_volume; print(workspace_volume(json.load(sys.stdin)[0]))')"
             timeout 385 docker start --attach "$replay" > "$STAGE/isolated-replay.json"
             cat "$STAGE/isolated-replay.json"
-            jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED" and .native_fund_paper.status == "PASS" and .native_fund_paper.collected >= 14 and .native_fund_paper.executed == .native_fund_paper.collected and .native_fund_paper.skipped == 0' "$STAGE/isolated-replay.json" >/dev/null
+            jq -e '.status == "PASS" and .iol_gateway_transport == "AF_UNIX_PEERCRED" and .native_fund_paper.status == "PASS" and .native_fund_paper.collected >= 14 and .native_fund_paper.executed == .native_fund_paper.collected and .native_fund_paper.skipped == 0 and .sdk_focus.scope == "ACTIVE_SDK_ABSENT" and .sdk_focus.selection.active == .count and .sdk_focus.selection.archive > 0 and .sdk_focus.archive_qualification == "OFFHOST_GLOBAL_EXACT_QUORUM_REQUIRED" and .native_gateway_transport == "RETIRED_ARCHIVE_OFFHOST_ONLY"' "$STAGE/isolated-replay.json" >/dev/null
           fi
           # Require exact semantic/ABI parity from the candidate image. CPU/RSS
           # against the historical offhost runner is diagnostic only; physical
@@ -235,10 +255,27 @@ jobs:
           timeout 90 docker start -a "$pyparity" > "$STAGE/python-runtime-parity.json"
           cat "$STAGE/python-runtime-parity.json"
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$pyparity")" = '0|false'
-          jq -e '.schema == "porota.python.semantic-parity.v2" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .performance_scope == "OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY" and .runtime_performance == "NO_VERIFICADO"' "$STAGE/python-runtime-parity.json" >/dev/null
+          jq -e '.schema == "porota.python.semantic-parity.v2" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .performance_scope == "OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY" and .runtime_performance == "NO_VERIFICADO" and .sdk_scope == "SDK_ABSENT" and .iol_native_vector.cases == 3 and .iol_native_vector.identity_mismatch_rejected == true and .iol_native_vector.currency_mismatch_depth_rejected == true' "$STAGE/python-runtime-parity.json" >/dev/null
+          # Preserve the same frozen historical protocol/ABI vector independently,
+          # with only the two archival SDK wheels visible in this offline phase.
+          archiveparity="$(docker create "${common[@]}" --read-only --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+            --mount "type=bind,src=$ARCHIVE_SDK_OVERLAY,dst=/run/rc6-archive-sdk,readonly" \
+            -e PYTHONPATH=/run/rc6-archive-sdk:/app -e PYTHONNOUSERSITE=1 \
+            -e PYTHONHASHSEED=0 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e TZ=UTC \
+            -e POROTA_MODE=PRODUCTION_PAPER -e POROTA_EXECUTION_MODE=SIMULATION \
+            --entrypoint /bin/sh "$IMAGE_ID" -c 'python -B -m pip check >&2 && exec python -B -m scripts.porota_py312_runtime_benchmark --archive-sdk')"
+          OWNED_CIDS+=("$archiveparity")
+          owned "$archiveparity"
+          echo "ARCHIVE_PARITY_RECEIPT=$STAGE/python-archive-parity.json" >> "$GITHUB_ENV"
+          timeout 90 docker start -a "$archiveparity" > "$STAGE/python-archive-parity.json"
+          cat "$STAGE/python-archive-parity.json"
+          test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$archiveparity")" = '0|false'
+          jq -e '.schema == "porota.python.archive-sdk-parity.v1" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .sdk_scope == "PINNED_OFFHOST_OVERLAY_ONLY"' "$STAGE/python-archive-parity.json" >/dev/null
           # Metadata omitted from the image is mounted read-only. Runtime source,
           # dependencies and the native backend are always the immutable image.
           code="$(docker create "${common[@]}" \
+            --mount "type=bind,src=$ARCHIVE_SDK_OVERLAY,dst=/run/rc6-archive-sdk,readonly" \
+            --mount "type=bind,src=$PWD/tests/fixtures/archive,dst=/app/tests/fixtures/archive,readonly" \
             --mount "type=bind,src=$PWD/.git,dst=/app/.git,readonly" \
             --mount "type=bind,src=$PWD/docs,dst=/app/docs,readonly" \
               --mount "type=bind,src=$PWD/.release,dst=/app/.release,readonly" \
@@ -284,7 +321,13 @@ jobs:
           # Preserve only summaries. Never upload raw logs, datasets or JUnit.
           cat "$STAGE/release/functional.json"
           test "$code_result" -eq 0
+          jq -e '.sdk_partition.schema == "rc6.ci.sdk-partition.v1" and .sdk_partition.active_scope_verified == "SDK_ABSENT" and .sdk_partition.archive_scope_verified == "PINNED_OFFHOST_OVERLAY_ONLY" and .sdk_partition.discovery_scope_verified == "ARCHIVE_DISCOVERY_ONLY" and .sdk_partition.active_collected_executed > 0 and .sdk_partition.archive_collected_executed > 0 and (.sdk_partition.active_collected_executed + .sdk_partition.archive_collected_executed) == .collected and .executed == .collected' "$STAGE/release/code-tests.json" >/dev/null
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$code")" = '0|false'
+          jq -e -n --slurpfile focus "$STAGE/isolated-replay.json" --slurpfile code "$STAGE/release/code-tests.json" '
+            $focus[0].sdk_focus.selection.policy_sha256 == $code[0].sdk_partition.policy_sha256 and
+            $focus[0].sdk_focus.selection.archive == $code[0].sdk_partition.focused_archive_collected_executed and
+            $focus[0].sdk_focus.selection.archive_sha256 == $code[0].sdk_partition.focused_archive_sha256
+          ' >/dev/null
           test "$functional_result" -eq 0
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$functional")" = '0|false'
 
@@ -317,6 +360,15 @@ jobs:
         with:
           name: porota-python-runtime-parity-${{ env.CANDIDATE_SHA }}
           path: ${{ env.PYTHON_PARITY_RECEIPT }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Preserve exact-image archival SDK parity receipt
+        if: always() && env.ARCHIVE_PARITY_RECEIPT != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: porota-python-archive-parity-${{ env.CANDIDATE_SHA }}
+          path: ${{ env.ARCHIVE_PARITY_RECEIPT }}
           if-no-files-found: error
           retention-days: 30
 

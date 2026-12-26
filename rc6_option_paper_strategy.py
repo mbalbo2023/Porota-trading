@@ -78,11 +78,11 @@ def underlying_opening_reason_code(reason):
 
 def iol_underlying_identity(symbol, candidates):
     """An exact immediate series has priority. T+1 can only feed a SHADOW study."""
-    from rc6_ppi_option_contract_policy import OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT
+    from rc6_byma_option_reference import OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
 
     rows = [tuple(key) for key in candidates if len(key) == 5 and key[0] == symbol
             and key[1] in OPTION_LOT_BY_UNDERLYING_FAMILY and tuple(key[2:4]) == ("BYMA", "ARS")]
-    for term in (PPI_OPTION_UNDERLYING_SETTLEMENT, "A-24HS"):
+    for term in (BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT, "A-24HS"):
         matches = [key for key in rows if key[4] == term]
         if matches:
             return matches[0] if len(matches) == 1 else None
@@ -308,3 +308,4 @@ def evaluate_option_entry(
                                     features, qty)
     except (ValueError, TypeError, OverflowError, ArithmeticError, AttributeError):
         return hold("OPTION_SIGNAL_INPUT_UNVERIFIED")
+

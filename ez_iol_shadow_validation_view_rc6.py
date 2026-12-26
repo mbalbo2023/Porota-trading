@@ -1,7 +1,7 @@
 """Cache-only IOL SHADOW quality and counterfactual fragment for RC6 /validacion.
 
 Presentation only. It reads the latest isolated IOL cache through
-observation.collect and cannot invoke IOL, change PPI data, READY/HOLD, signals,
+observation.collect and cannot invoke IOL, change historical evidence, READY/HOLD, signals,
 sizing, or any order path. Unknown or incomplete cache fields remain explicit.
 """
 from __future__ import annotations
@@ -187,13 +187,11 @@ def render(*, terminal=False, market_provider=None) -> str:
     primary_state = _text(primary_contract.get("state"), UNKNOWN).upper()
     # Feed selection comes from the installed profile, never from the optional cache.
     if market_provider == "IOL_REST":
-        context = ("IOL REST es la fuente operativa de mercado. PPI identifica la procedencia histórica "
-                   "de esta comparación. El caché SHADOW no acredita M2.")
-    elif market_provider == "PPI":
-        context = "El perfil de mercado indica PPI. El caché IOL SHADOW no acredita M2."
+        context = ("IOL REST es la fuente operativa de mercado. El contraste archivado no acredita "
+                   "una fuente operativa vigente ni M2. El caché SHADOW sólo aporta observación.")
     else:
         context = "Esta comparación no acredita la fuente de mercado instalada ni M2."
-    comparison_label = "Comparación histórica PPI/IOL" if market_provider == "IOL_REST" else "Comparación PPI/IOL"
+    comparison_label = "Contraste histórico archivado"
     cache_note = (
         "Sin caché SHADOW válido. El estado del Gateway se verifica por separado."
         if state in {"UNAVAILABLE", UNKNOWN} else
@@ -279,3 +277,4 @@ def render(*, terminal=False, market_provider=None) -> str:
         "INSUFFICIENT_EVIDENCE. Es explicación posterior; jamás reescribe la decisión histórica ni ejecuta acciones.</p>"
         "</section>"
     )
+

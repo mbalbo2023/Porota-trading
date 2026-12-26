@@ -205,7 +205,7 @@ def sale_rows_checked(db, paper_id):
                 source.get("metadata_source") != metadata or
                 aware_datetime(source["book_at"]) != aware_datetime(row["book_at"]) or
                 fee.get("paper_only") is not True or
-                fee.get("policy") != "PAPER_COST_MODEL_NOT_PPI_ACCOUNT_FEE" or
+                fee.get("policy") != _sale_fee_label(row["applied_at"], native_iol=provider == "IOL_REST") or
                 fee.get("currency") != root["currency"] or
                 fee.get("identity") != source.get("identity") or
                 fee.get("paper_id") != paper_id or
@@ -387,6 +387,79 @@ def native_partition(db, root, as_of=None):
     return p,realized
 
 
+def _sale_fee_label(at, *, native_iol):
+    from rc6_iol_public_secondary_cost_model import forward_date
+    return ("PAPER_FROZEN_BUY_COST_NOT_ACCOUNT_FEE" if native_iol and forward_date(at)
+            else "PAPER_COST_MODEL_NOT_PPI_ACCOUNT_FEE")
+
+
+def _frozen_sale_cost(store, db, root, contract, reviewed_cost, at, *, native_iol):
+    """Use reviewed current market/units authority, but the committed BUY fee.
+
+    Historical pre-cut sale execution retains its original model. The forward
+    native lane cannot reprice an existing position merely because a release
+    learned a new public tariff. Unversioned old lots remain on the preceding
+    archival compatibility schedule solely for EXIT.
+    """
+    from rc6_iol_public_secondary_cost_model import BASIS, KNOWN_AT, forward_date
+    from rc6_performance.common import identity
+    from rc6_performance.costs import VersionedPaperCostContract, paper_cost_contract
+    from datetime import timedelta
+
+    if not native_iol or not forward_date(at):
+        return reviewed_cost
+    try:
+        position = dict(root)
+        opened = aware_datetime(position["opened_at"])
+        key = contract.key
+        economics = json.loads(position["features_json"] or "{}").get("economics") or {}
+        receipt = economics.get("cost_contract")
+        row = db.execute("SELECT features_json FROM paper_learning_samples WHERE paper_id=?",
+                         (position["paper_id"],)).fetchone()
+        sample = json.loads(row[0]) if row else {}
+        sample_economics = sample.get("economics") or {}
+        if not receipt and not sample_economics.get("cost_contract"):
+            if forward_date(opened):
+                raise ValueError("forward native BUY receipt missing")
+            # No new entry can use this lane. Preserve the exact predecessor
+            # schema-1 fee convention for genuinely unversioned held lots.
+            return paper_cost_contract(key[1], key[3],
+                aware_datetime(KNOWN_AT) - timedelta(microseconds=1),
+                symbol=key[0], market=key[2], settlement=key[4])
+        if not receipt or (sample_economics and sample_economics != economics):
+            raise ValueError("position/sample economics mismatch")
+        costs = VersionedPaperCostContract.from_diagnostic(receipt)
+        if (costs.family != key[1] or costs.currency != key[3]
+                or (costs.market_data_identity is not None and costs.market_data_identity != key)
+                or (forward_date(opened) and (costs.market_data_identity != key
+                    or costs.fee_assumption_basis != BASIS or position.get("currency_source") != "IOL_REST"))
+                or costs.binding_error(opened) or costs.binding_error(at)):
+            raise ValueError("frozen cost identity or clock mismatch")
+        snapshot_key = sample.get("financial_admission_snapshot_key")
+        snapshot_sha = sample.get("financial_admission_snapshot_sha256")
+        if snapshot_key is not None or snapshot_sha is not None or forward_date(opened):
+            frozen = store.financial_admission_snapshot(db, snapshot_key, snapshot_sha,
+                                                        paper_id=position["paper_id"])
+            if (frozen["inputs_used"]["economics"] != economics
+                    or sample_economics != economics
+                    or identity(frozen["quote_used"]) != identity(position)
+                    or aware_datetime(frozen["admission_at"]) != opened):
+                raise ValueError("frozen BUY evidence mismatch")
+        buys = db.execute("SELECT quantity,price,costs,filled_at,source FROM paper_fills "
+                          "WHERE paper_id=? AND side='BUY_SIMULATED'", (position["paper_id"],)).fetchall()
+        quantity = decimal_value(position["quantity"], "original VN", positive=True)
+        price = decimal_value(position["entry_price"], "original price", positive=True)
+        cost = costs.leg_cost(price * contract.cash_multiplier * quantity, decision_at=opened)
+        if (len(buys) != 1 or tuple(decimal_value(x,"BUY evidence") for x in buys[0][:3])
+                != (quantity,price,cost) or buys[0][4] != "PRODUCTION_PAPER"
+                or aware_datetime(buys[0][3]) != opened
+                or decimal_value(position["entry_cost"],"original fee",nonnegative=True) != cost):
+            raise ValueError("immutable BUY fee mismatch")
+        return costs
+    except (ValueError, TypeError, AttributeError, KeyError, ArithmeticError) as exc:
+        raise ValueError("FI_NATIVE_SALE_FROZEN_COST_RECEIPT_INVALID") from exc
+
+
 def apply_paper_market_sale(store, broker, *, paper_id, request_id=None, nominal=None,
                             applied_at, witness=None, quote=None, book_bytes=None,
                             approved_book_sha256=None, fee_bytes=None, approved_fee_sha256=None):
@@ -402,19 +475,19 @@ def apply_paper_market_sale(store, broker, *, paper_id, request_id=None, nominal
         raise ValueError("FI_NATIVE_SALE_SIGNED_REQUEST_MISMATCH")
     request_id = intent["request_id"]
     with store.connect() as db:
-        row = db.execute("SELECT asset_class,features_json FROM paper_positions WHERE paper_id=?",
-                         (paper_id,)).fetchone()
-    if row is None:
-        raise ValueError("FI_NATIVE_SALE_OPEN_LOT_REQUIRED")
-    identity = tuple(intent["identity"])
-    symbol, family, market, currency, settlement = identity
-    contract = contract_from_metadata(symbol, family, json.loads(row["features_json"])["financial_contract"])
-    is_iol = proof["book2"]["source"] == "IOL_REST"
-    if is_iol:
-        from rc6_fixed_income_iol_evidence import iol_book_contract_units
-        iol_book_contract_units(proof["book2"], contract)
-    provider = "IOL_REST" if is_iol else "PPI"
-    policy, costs, policy_pin = market_sale_policy(store, identity, contract, applied_at, provider=provider)
+        row = db.execute("SELECT * FROM paper_positions WHERE paper_id=?", (paper_id,)).fetchone()
+        if row is None:
+            raise ValueError("FI_NATIVE_SALE_OPEN_LOT_REQUIRED")
+        identity = tuple(intent["identity"])
+        symbol, family, market, currency, settlement = identity
+        contract = contract_from_metadata(symbol, family, json.loads(row["features_json"])["financial_contract"])
+        is_iol = proof["book2"]["source"] == "IOL_REST"
+        if is_iol:
+            from rc6_fixed_income_iol_evidence import iol_book_contract_units
+            iol_book_contract_units(proof["book2"], contract)
+        provider = "IOL_REST" if is_iol else "PPI"
+        policy, reviewed_cost, policy_pin = market_sale_policy(store, identity, contract, applied_at, provider=provider)
+        costs = _frozen_sale_cost(store, db, row, contract, reviewed_cost, applied_at, native_iol=is_iol)
     if policy_pin != intent["policy_sha256"] or policy["minimum_post_ack_ms"] != intent["minimum_post_ack_ms"]:
         raise ValueError("FI_NATIVE_SALE_SIGNED_POLICY_MISMATCH")
     max_qty = contract.quantity(intent["maximum_vn"])
@@ -442,7 +515,7 @@ def apply_paper_market_sale(store, broker, *, paper_id, request_id=None, nominal
     fee_quote = {"schema": FEE_SCHEMA, "paper_only": True, "identity": list(identity),
                  "paper_id": paper_id, "nominal": str(qty), "exit_price": str(price),
                  "exit_fee": str(fee), "currency": currency, "slippage": str(broker.slippage),
-                 "policy": "PAPER_COST_MODEL_NOT_PPI_ACCOUNT_FEE"}
+                 "policy": _sale_fee_label(applied_at, native_iol=is_iol)}
     verified_book, verified_fee = _canonical(source).encode(), _canonical(fee_quote).encode()
     if (book_bytes not in (None, verified_book) or approved_book_sha256 not in (None, _hash(verified_book))
             or fee_bytes not in (None, verified_fee) or approved_fee_sha256 not in (None, _hash(verified_fee))):
@@ -452,7 +525,7 @@ def apply_paper_market_sale(store, broker, *, paper_id, request_id=None, nominal
                    "decision_receipt_sha256": proof["decision_receipt_sha256"],
                    "book1_sha256": intent["book1"]["receipt_sha256"],
                    "book2_sha256": proof["book2"]["receipt_sha256"], "policy_sha256": policy_pin,
-                   "fee_policy_sha256": policy["fee_policy_sha256"],
+                   "fee_policy_sha256": costs.diagnostic()["policy_sha256"],
                    "witness": witness}
     if "economic_policy_authority" in policy:
         causal_sale["economic_policy_authority"] = policy["economic_policy_authority"]
@@ -572,8 +645,9 @@ def _commit_reviewed_sale(store, broker, *, paper_id, request_id, nominal,
             raise ValueError("FI_NATIVE_SALE_EXECUTION_PRICE_INVALID")
         multiplier = decimal_value(quote.contract.cash_multiplier, "FI multiplier", positive=True)
         from rc6_fixed_income_sale_authority import market_sale_policy
-        _, versioned_cost, policy_pin = market_sale_policy(
+        _, reviewed_cost, policy_pin = market_sale_policy(
             store, quote.contract.key, quote.contract, at, provider="IOL_REST" if is_iol else "PPI")
+        versioned_cost = _frozen_sale_cost(store, db, root, quote.contract, reviewed_cost, at, native_iol=is_iol)
         if (policy_pin != causal_sale["policy_sha256"] or versioned_cost.diagnostic()["policy_sha256"]
                 != causal_sale["fee_policy_sha256"]):
             raise ValueError("FI_NATIVE_SALE_LOCKED_POLICY_CHANGED")
@@ -583,7 +657,7 @@ def _commit_reviewed_sale(store, broker, *, paper_id, request_id, nominal,
             "identity": [seed.symbol,seed.family,seed.market,seed.trading_currency,seed.settlement],
             "paper_id": paper_id, "nominal": str(qty), "exit_price": str(price),
             "exit_fee": str(exit_fee), "currency": seed.trading_currency,
-            "slippage": str(broker.slippage), "policy": "PAPER_COST_MODEL_NOT_PPI_ACCOUNT_FEE",
+            "slippage": str(broker.slippage), "policy": _sale_fee_label(at, native_iol=is_iol),
         }
         if fee != expected_fee:
             raise ValueError("FI_NATIVE_SALE_FEE_MODEL_RECEIPT_MISMATCH")

@@ -24,7 +24,7 @@ from iol_rest_readonly_rc6 import IOLRestError, SOURCE as REST_SOURCE
 from iol_shadow_collector_rc6 import (CollectionPolicy, _atomic_json, exact_t1_observation_phase,
                                       is_late_observation_window,
                                       is_operational_market_window,
-                                      is_verified_t1_reference_window, run_batch)
+                                      run_batch)
 import rc6_iol_family_reference as family_reference
 from rc6_iol_market_gateway import IOLGatewayReferenceClient
 from rc6_ppi_shared_feed import SharedFeedUnavailable
@@ -128,15 +128,14 @@ def _operational_universe() -> list[str]:
 
 
 def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list[str], str]:
-    """In restricted sessions, admit only exact BYMA/T+1 identities verified by PPI.
+    """Admit restricted references only from exact native IOL T+1 receipts.
 
-    BYMA COM19031 (02-Nov-2026, replacing COM19024) does not extend immediate
-    settlement, fixed income, cauciones or every future to 18:00. Its separate
-    PPT/SENEBI intraday limit is 17:30, NOT a limit on regular T+1 equities.
-    This IOL adapter requests term=t1, so broader
-    family-only catalog queries are unsafe. No emergency ticker fallback,
-    IOL reauthentication, writes to the DB or PAPER admission occur here.
+    BYMA COM19031 does not extend immediate settlement, fixed income,
+    cauciones or every future to 18:00. No fallback tickers, new OAuth grant,
+    DB writes, or PAPER entry authority are conferred here.
     """
+    from rc6_iol_reference_inventory import native_t1_reference_keys
+
     phase = exact_t1_observation_phase(now)
     if phase is None:
         return [], "NOT_LATE_WINDOW"
@@ -144,38 +143,26 @@ def _late_verified_universe_with_source(now: datetime, scope: str) -> tuple[list
         conn = sqlite3.connect(f"file:{DEFAULT_DB}?mode=ro", uri=True, timeout=2)
         try:
             conn.execute("PRAGMA query_only=ON")
-            rows = conn.execute(
-                "SELECT ticker,instrument_type,market,currency,settlement,settlement_source "
-                "FROM financial_instrument_catalog WHERE status='AVAILABLE' "
-                "AND upper(trim(market))='BYMA' AND upper(trim(settlement))='A-24HS' "
-                "AND trim(ticker)<>'' ORDER BY ticker LIMIT ?",
-                (LATE_CATALOG_MAX_ROWS + 1,),
-            ).fetchall()
+            conn.execute("BEGIN")
+            keys = native_t1_reference_keys(conn, DEFAULT_ROOT, now,
+                                            max_rows=LATE_CATALOG_MAX_ROWS)
         finally:
             conn.close()
+    except ValueError as exc:
+        if str(exc) == "LATE_CATALOG_CAPACITY_UNVERIFIED":
+            return [], str(exc)
+        return [], "LATE_EXACT_CATALOG_UNAVAILABLE"
     except (sqlite3.Error, OSError):
         return [], "LATE_EXACT_CATALOG_UNAVAILABLE"
-    if len(rows) > LATE_CATALOG_MAX_ROWS:
-        return [], "LATE_CATALOG_CAPACITY_UNVERIFIED"
-    identities: dict[str, set[tuple[str, ...]]] = {}
-    eligible = set()
-    for ticker, family, market, currency, settlement, provenance in rows:
-        symbol = str(ticker).strip().upper()
-        identity = tuple(str(value).strip().upper() for value in (family, market, currency, settlement))
-        # Check collisions across every key on the provider's symbol/market/T1
-        # route, including rows whose family or currency cannot be admitted.
-        identities.setdefault(symbol, set()).add(identity)
-        if identity[2] in {"ARS", "USD"} and is_verified_t1_reference_window(
-                now, family=family, market=market, settlement=settlement,
-                settlement_source=provenance):
-            eligible.add(symbol)
-    eligible = {symbol for symbol in eligible if len(identities[symbol]) == 1}
+    # This generic reference route supports native ARS/USD only, exactly
+    # as before. Qualified dollar venues use independent exact adapters.
+    eligible = {key[0] for key in keys if key[3] in {"ARS", "USD"}}
     key = "POROTA_IOL_EVIDENCE_UNIVERSE" if scope == "AUDIT_ALL" else "POROTA_IOL_SHADOW_UNIVERSE"
     configured = {symbol.strip().upper() for symbol in os.getenv(key, "").split(",")
                   if symbol.strip()}
     if configured:
         eligible &= configured
-    source = "PPI_EXACT_BYMA_T1_LATE_SESSION" if phase == "LATE_T1" else "PPI_EXACT_BYMA_T1_WITHOUT_SETTLEMENT"
+    source = "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION" if phase == "LATE_T1" else "IOL_NATIVE_EXACT_BYMA_T1_WITHOUT_SETTLEMENT"
     return sorted(eligible), source
 
 

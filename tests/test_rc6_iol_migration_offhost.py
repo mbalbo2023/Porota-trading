@@ -34,7 +34,7 @@ from rc6_iol_market_gateway import (
     IOLMarketGateway, iol_gateway_socket_path,
 )
 from rc6_iol_trade_stream import IOLTradeStream, TRADE_EVIDENCE, last_trade
-from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, main as verify_inmarket_candles
 from scripts.rc6_history_import_source_reported import _source_store
 from scripts.porota_actions_release import promotion_source
@@ -321,7 +321,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
 def test_runtime_parent_registers_iol_scanner_and_exit_on_owner_rotation(tmp_path, monkeypatch, iol_gateway):
     import bv_paper_runtime as runtime
     import rc6_iol_market_gateway as gateway
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     server, client, transport, _advance = iol_gateway
     monkeypatch.setattr(runtime, "database_path", lambda: tmp_path / "paper.db")
@@ -601,8 +601,16 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
     monkeypatch.setattr(observer, "now_iso", lambda: AT.isoformat())
     assert not catalog.iol_spot_catalog(store, now=AT)
     assert identity in catalog.iol_spot_catalog(store, now=AT, include_contracts=True)
-    owner = _make_iol_gateway_owner(store, tmp_path / "native" / "market.sock")
+    # The deterministic fixture is in an open BYMA session; production's
+    # wall clock can be closed and must remain dormant at startup.
+    owner = _make_iol_gateway_owner(store, tmp_path / "native" / "market.sock", at=AT)
+    assert owner.catalog_projection_mode == "FULL"
     assert identity in owner.allowed["scanner"]
+    closed = _make_iol_gateway_owner(store, tmp_path / "closed" / "market.sock",
+                                     at=AT + timedelta(days=4))
+    assert closed.catalog_projection_mode == "DORMANT_EXIT_ONLY"
+    assert not closed.allowed["scanner"]
+    assert identity in catalog.iol_spot_catalog(store, now=AT, include_contracts=True)
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, identity) as (server, client, transport, _):
         register(client, "scanner")
         evidence = {"trade_at": (transport.now - timedelta(seconds=3)).isoformat(),
@@ -1382,7 +1390,7 @@ def test_iol_same_session_trade_can_match_a_quote_when_a_new_frame_arrives_in_fl
 
 @pytest.mark.parametrize("abandon", [False, True])
 def test_iol_gateway_preserves_remaining_scanner_reads_under_collector_contention(iol_gateway, abandon):
-    from rc6_ppi_shared_feed import NATIVE_RPC_WAIT_SECONDS
+    from rc6_readonly_unix_transport import NATIVE_RPC_WAIT_SECONDS
 
     server, client, transport, advance = iol_gateway
     collector, health = _scheduled_reference_clients(server, client)
@@ -2193,6 +2201,11 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
                                                      iol_window_receipt=window_receipt)
         assert db.execute("SELECT COUNT(*) FROM ppi_intraday_points").fetchone()[0] == 0
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
+    # This fixture tests the full native receipt-to-fill path. Keep the general
+    # engine SHADOW, but provide a synthetic target that genuinely covers the
+    # exact cost contract and net reward/risk; production defaults stay intact.
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_SCALPING_TARGET_GAIN_PCT", ".06")
     supervisor = PositionExitSupervisor(runtime.broker_from_environment(store),
                                         clock_fn=lambda: transport.now.isoformat())
     supervisor.tick()
@@ -2209,6 +2222,10 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     assert scalping.promote_paper_candidate(store, record, at=transport.now) == "OPENED_SIMULATED"
     position, = store.open_positions()
     assert position["symbol"] == GGAL[0]
+    features = json.loads(position["features_json"])
+    assert features["execution_style"] == "SCALPING_PAPER"
+    assert features["economics_mode"] == "BINDING"
+    assert features["economics"]["passed"] is True
     stream_session = "b" * 64
     counter += 17
     assert len(sample(last_sample_index + 1)[GGAL]["points"]) == last_sample_index + 1
@@ -2287,7 +2304,7 @@ def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_wind
     import cf_intraday_scalping as scalping
     import rc6_iol_market_gateway as gateway
     from bl_candle_engine import init_schema
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
     from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "scalping-ws-priority.sqlite")

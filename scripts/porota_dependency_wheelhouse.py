@@ -5,6 +5,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import importlib.metadata
+import importlib.util
+from importlib.machinery import PathFinder
 import json
 import pathlib
 import platform
@@ -26,12 +28,34 @@ NAME = re.compile(r"[A-Za-z0-9_.-]+==[^\s;,=]+\Z")
 FILE = re.compile(r"[A-Za-z0-9_+.!-]+\.(?:whl|tar\.gz)\Z")
 SOURCE = {
     ("ta", "0.11.0"): ("reviewed_pure_sdist", "de86af43418420bd6b088a2ea9b95483071bf453c522a8441bc2f12bcf8493fd"),
+    ("msgpack", "1.0.2"): ("reviewed_native_sdist", "fae04496f5bc150eefad4e9571d1a76c55d021325dcd484ce45065ebbdd00984"),
+}
+# This is not a runtime dependency set: archive sources are admitted only
+# for the explicit offhost fixture profile and never enter its runtime lock.
+ARCHIVE_SOURCE = {
     ("ppi-client", "1.3.0"): ("reviewed_pure_sdist", "a930f7f4cc2531515c4e101c467126bf78d905880475b558ab1444461025d3eb"),
     ("signalrcoreppi", "0.9.2"): ("reviewed_pure_sdist", "d3968eefac13f1c55313987cd77d4633cd2518efe8b341349e8ae8becc6bd091"),
-    ("msgpack", "1.0.2"): ("reviewed_native_sdist", "fae04496f5bc150eefad4e9571d1a76c55d021325dcd484ce45065ebbdd00984"),
+}
+ARCHIVE_NAMES = frozenset(n for n, _ in ARCHIVE_SOURCE)
+ARCHIVE_PINS = dict(ARCHIVE_SOURCE.keys())
+ARCHIVE_BUILD_SUPPORT = {
+    "packaging": ("26.3", "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c"),
+    "setuptools": ("84.2.1", "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
+}
+QUALIFICATION_ANCESTOR = {
+    "artifact_id": 17481514403,
+    "artifact_sha256": "16475f93be1fbc48a27dc47dc0deef1212740c2d0be920009297ac41a7dfabd5",
+    "manifest_sha256": "24824e5197db374970f3d18346dc36dbd4a7a90ce7ab54f5089468986e42dd83",
+    "lock_sha256": "a1c8759f5160b8b2c1bb2afd48e5aa92fa89c650dc5555b718c0367eef258605",
+    "runtime_count": 155,
 }
 BUILD = ("wheel", "0.48.0", "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab")
 TARGET = "3.12.16"
+RUNTIME_COUNT = 153
+PROFILES = {"runtime": ("runtime-no-retired-sdk", RUNTIME_COUNT),
+            "archive": ("archive-sdk-fixtures", len(ARCHIVE_NAMES))}
+ARCHIVE_DIR = pathlib.Path("tests/fixtures/archive")
+SDK_MODULES = ("ppi_client", "signalrcore", "signalrcoreppi")
 
 def sha(path):
     with path.open("rb") as f:
@@ -57,19 +81,53 @@ def check_url(url, filename):
     assert not p.params and not p.query and not p.fragment
     assert p.path.startswith("/packages/") and p.path.rsplit("/", 1)[-1] == filename
 
-def manifest(lock, record_path):
+def _profile_records(d, profile):
+    assert profile in PROFILES, "UNKNOWN_DEPENDENCY_PROFILE"
+    if profile == "runtime":
+        assert "archive" not in d and "build_support" not in d, "ARCHIVE_INPUT_IN_RUNTIME"
+        return d["runtime"], {}
+    assert "runtime" not in d, "RUNTIME_INPUT_IN_ARCHIVE"
+    return d["archive"], d["build_support"]
+
+def _input_records(d, profile):
+    records, support = _profile_records(d, profile)
+    return [*records.values(), *support.values(), d["build_tool"]]
+
+def _runtime_pins(lock):
+    expected = pins(lock)
+    assert len(expected) == RUNTIME_COUNT and ARCHIVE_NAMES.isdisjoint(expected), "RUNTIME_LOCK_PROFILE_MISMATCH"
+    return expected
+
+def _archive_pins(lock):
+    expected = pins(lock)
+    assert expected == ARCHIVE_PINS, "ARCHIVE_LOCK_PROFILE_MISMATCH"
+    return expected
+
+def manifest(lock, record_path, profile="runtime"):
     d = json.loads(record_path.read_text())
     assert d["schema"] == 1 and d["target"] == "linux-amd64-cp312" and d["python"] == TARGET
-    records = d["runtime"]
-    assert d["status"] == "SHA256_VERIFIED" and len(records) == 155
-    assert {n:r["version"] for n,r in records.items()} == pins(lock)
+    assert profile in PROFILES and d["profile"] == PROFILES[profile][0], "DEPENDENCY_PROFILE_MISMATCH"
+    assert d["qualification_ancestor"] == QUALIFICATION_ANCESTOR, "QUALIFICATION_ANCESTOR_MISMATCH"
+    assert "qualification_artifact_id" not in d and "qualification_artifact_sha256" not in d
+    expected_qualification = ("DERIVED_FROM_QUALIFIED_INPUTS_REQUIRES_EXACT_IMAGE_GATE" if profile == "runtime"
+                              else "ARCHIVAL_FIXTURE_OVERLAY_FROM_QUALIFIED_INPUTS")
+    assert d["qualification"] == expected_qualification
+    records, support = _profile_records(d, profile)
+    expected = _runtime_pins(lock) if profile == "runtime" else _archive_pins(lock)
+    sources = SOURCE if profile == "runtime" else ARCHIVE_SOURCE
+    assert d["status"] == "SHA256_VERIFIED" and len(records) == PROFILES[profile][1]
+    assert {n:r["version"] for n,r in records.items()} == expected
     assert d["msgpack_backend"] == "msgpack.fallback"
     tool = d["build_tool"]
     assert (tool["name"], tool["version"], tool["sha256"]) == BUILD and tool["kind"] == "wheel"
-    assert "wheel" not in records
+    assert "wheel" not in records and "wheel" not in support
+    if profile == "archive":
+        assert set(support) == set(ARCHIVE_BUILD_SUPPORT)
+        assert {n:(r["version"],r["sha256"]) for n,r in support.items()} == ARCHIVE_BUILD_SUPPORT
+        assert all(r["kind"] == "wheel" for r in support.values())
     seen = set()
     tags = set(sys_tags())
-    for n,r in [*records.items(),(tool["name"],tool)]:
+    for n,r in [*records.items(),*support.items(),(tool["name"],tool)]:
         f, v, h, size = r["file"], r["version"], r["sha256"], r["size"]
         assert n == r["name"] and n == canonicalize_name(n)
         assert FILE.fullmatch(f) and SHA.fullmatch(h) and f not in seen
@@ -81,9 +139,9 @@ def manifest(lock, record_path):
             assert wn == n and wv == Version(v)
             assert tags.intersection(wt), f"INCOMPATIBLE_WHEEL:{f}"
         else:
-            assert f.endswith(".tar.gz") and SOURCE[(n,v)] == (r["kind"],h)
-    assert {n for n,r in records.items() if r["kind"] != "wheel"} == {n for n,_ in SOURCE}
-    assert sum(r["size"] for r in [*records.values(),tool]) == d["bytes"] <= 2*1024**3
+            assert f.endswith(".tar.gz") and sources[(n,v)] == (r["kind"],h)
+    assert {n for n,r in records.items() if r["kind"] != "wheel"} == {n for n,_ in sources}
+    assert sum(r["size"] for r in _input_records(d, profile)) == d["bytes"] <= 2*1024**3
     return d
 
 class ExactRedirect(HTTPRedirectHandler):
@@ -122,21 +180,22 @@ def check_tar(path, kind):
 def run(args):
     subprocess.run(args,check=True,timeout=300)
 
-def build(d, root):
+def build(d, root, profile="runtime"):
     downloads=root/"downloads"; wheelhouse=root/"wheels"; wheelhouse.mkdir()
-    all_files=[*d["runtime"].values(),d["build_tool"]]
+    records, support = _profile_records(d, profile)
+    all_files=_input_records(d, profile)
     for r in all_files:
         assert sha(downloads/r["file"])==r["sha256"]
     builder=root/"builder"
     run([sys.executable,"-m","venv",str(builder)])
     pip=[str(builder/"bin/python"),"-m","pip","--disable-pip-version-check","--no-cache-dir"]
     for n in ("setuptools","packaging"):
-        r=d["runtime"][n]
+        r=(records if profile == "runtime" else support)[n]
         assert r["kind"]=="wheel"
         run([*pip,"install","--no-index","--no-deps",str(downloads/r["file"])])
     run([*pip,"install","--no-index","--no-deps",str(downloads/d["build_tool"]["file"])])
     locked=[]
-    for n,r in sorted(d["runtime"].items()):
+    for n,r in sorted(records.items()):
         src=downloads/r["file"]
         if r["kind"]=="wheel":
             wheel=wheelhouse/src.name
@@ -158,39 +217,74 @@ def build(d, root):
             with zipfile.ZipFile(wheel) as archive:
                 assert not [f for f in archive.namelist() if f.endswith((".so",".pyd",".dll",".dylib"))]
         locked.append(f"{wheel} --hash=sha256:{sha(wheel)}\n")
-    assert len(list(wheelhouse.glob("*.whl")))==len(locked)==155
+    assert len(list(wheelhouse.glob("*.whl")))==len(locked)==PROFILES[profile][1]
     (root/"hashed.lock").write_text("".join(locked))
 
-def verify_runtime(lock):
-    expected=pins(lock)
+def _installed_distributions(distributions):
     actual={}
-    for m in importlib.metadata.distributions():
+    for m in distributions:
         n=canonicalize_name(m.metadata["Name"])
         assert n not in actual, f"DUPLICATE_INSTALLED_DISTRIBUTION:{n}"
         actual[n]=m.version
+    return actual
+
+def verify_runtime(lock):
+    expected=_runtime_pins(lock)
+    actual=_installed_distributions(importlib.metadata.distributions())
+    assert ARCHIVE_NAMES.isdisjoint(actual), "ARCHIVAL_SDK_INSTALLED_IN_RUNTIME"
     assert set(actual)-set(expected)<={"pip"}
     assert {n:actual.get(n) for n in expected}==expected
+    for module in SDK_MODULES:
+        assert importlib.util.find_spec(module) is None, f"ARCHIVAL_SDK_IMPORTABLE_IN_RUNTIME:{module}"
     import msgpack
     assert msgpack.Packer.__module__=="msgpack.fallback"
     assert msgpack.unpackb(msgpack.packb({"a":[1,2],"b":True},use_bin_type=True),raw=False)=={"a":[1,2],"b":True}
 
+def verify_archive(lock, overlay):
+    expected=_archive_pins(lock)
+    assert overlay.is_dir() and not overlay.is_symlink(), "INVALID_ARCHIVE_OVERLAY"
+    overlay = overlay.resolve(strict=True)
+    # Inspect only the explicit isolated target directory. Do not install,
+    # activate or import the historical packages in the runtime interpreter.
+    actual=_installed_distributions(importlib.metadata.distributions(path=[str(overlay)]))
+    assert actual==expected, "ARCHIVE_OVERLAY_DISTRIBUTIONS_MISMATCH"
+    assert not list(overlay.glob("*.pth")), "ARCHIVE_OVERLAY_PATH_INJECTION"
+    assert PathFinder.find_spec("ppi_client",[str(overlay)]) is not None, "ARCHIVE_PPI_SDK_NOT_FOUND"
+    assert any(PathFinder.find_spec(module,[str(overlay)]) is not None
+               for module in ("signalrcore","signalrcoreppi")), "ARCHIVE_SIGNALR_SDK_NOT_FOUND"
+
 def main():
     a=argparse.ArgumentParser()
     a.add_argument("stage",choices=["download","build","verify"])
-    a.add_argument("--lock",type=pathlib.Path,default=pathlib.Path("requirements.lock.txt"))
-    a.add_argument("--manifest",type=pathlib.Path,default=pathlib.Path("requirements.lock.cp312-linux-amd64.json"))
-    a.add_argument("--root",type=pathlib.Path,default=pathlib.Path("/tmp/rc6-wheelhouse"))
+    a.add_argument("--profile",choices=PROFILES,default="runtime")
+    a.add_argument("--lock",type=pathlib.Path)
+    a.add_argument("--manifest",type=pathlib.Path)
+    a.add_argument("--root",type=pathlib.Path)
+    a.add_argument("--overlay",type=pathlib.Path,help="isolate archive verification to this pip --target directory")
     args=a.parse_args()
     assert platform.machine()=="x86_64" and platform.system()=="Linux"
     assert platform.python_version()==TARGET
-    if args.stage=="verify":
-        verify_runtime(args.lock); return
-    d=manifest(args.lock,args.manifest)
+    if args.profile=="runtime":
+        assert args.overlay is None, "ARCHIVE_OVERLAY_FORBIDDEN_IN_RUNTIME"
+        lock=args.lock or pathlib.Path("requirements.lock.txt")
+        record=args.manifest or pathlib.Path("requirements.lock.cp312-linux-amd64.json")
+        root=args.root or pathlib.Path("/tmp/rc6-wheelhouse")
+        if args.stage=="verify":
+            verify_runtime(lock); return
+    else:
+        lock=args.lock or ARCHIVE_DIR/"requirements.archive.lock.txt"
+        record=args.manifest or ARCHIVE_DIR/"requirements.archive.cp312-linux-amd64.json"
+        root=args.root or pathlib.Path("/tmp/rc6-archive-wheelhouse")
+        if args.stage=="verify":
+            assert args.overlay is not None, "ARCHIVE_OVERLAY_REQUIRED"
+            manifest(lock,record,args.profile)
+            verify_archive(lock,args.overlay); return
+        assert args.overlay is None, "ARCHIVE_OVERLAY_ONLY_FOR_VERIFY"
+    d=manifest(lock,record,args.profile)
     if args.stage=="download":
-        root=args.root/"downloads";root.mkdir(parents=True)
+        downloads=root/"downloads"; downloads.mkdir(parents=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(lambda r:acquire(r,root),[*d["runtime"].values(),d["build_tool"]]))
-    else: build(d,args.root)
+            list(pool.map(lambda r:acquire(r,downloads),_input_records(d,args.profile)))
+    else: build(d,root,args.profile)
 
-if __name__=="__main__":
-    main()
+if __name__=="__main__": main()

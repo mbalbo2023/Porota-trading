@@ -7,7 +7,6 @@ import os
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from ppi_client.ppi import PPI
 import pytest
 import requests
 
@@ -17,8 +16,8 @@ import bf_production_paper_observer as observer
 import bu_instrument_catalog as catalog
 from bm_exit_supervisor import PositionExitSupervisor
 from bq_exit_policy import PaperSessionPolicy
-from bv_paper_runtime import (
-    _close_ppi_gateway_server, _start_ppi_gateway_server, collect_exit_books,
+from tests.rc6_archival_ppi_runtime_fixture import (
+    _close_ppi_gateway_server, _start_ppi_gateway_server, collect_archival_exit_books,
 )
 import cp_contract_evidence_v2_hf6 as evidence
 import cr_contract_evidence_v2_mass_hf6 as mass
@@ -218,6 +217,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
     reader = ProductionMarketReader("OFFHOST_KEY", "OFFHOST_SECRET", budget=budget, consumer="SCANNER")
     # Only an offline authenticated-session fixture. Every market GET still
     # crosses the project's real SDK guard and the injected HTTPAdapter.send.
+    from ppi_client.ppi import PPI
     reader._ProductionMarketReader__client = PPI(sandbox=False)
     reader._ProductionMarketReader__authenticated = True
     reader._ProductionMarketReader__guard.login_calls = 1
@@ -241,7 +241,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
     server_thread = None
     try:
         if os.environ.get("POROTA_IOL_OFFHOST_IPC") == "1":
-            server_thread = _start_ppi_gateway_server(gateway)
+            server_thread = _start_ppi_gateway_server(gateway, fake_send=send)
             client = ReadOnlyUnixFeedClient(socket_path=gateway_socket, timeout_seconds=5)
             assert client.owner_status()["native_router"]["running"]
             assert client.acquire_native("scanner", method="current", five_key=key,
@@ -377,7 +377,7 @@ def replay_native_family(tmp_path, monkeypatch, gateway_socket, ticker, family, 
         exit_reader = SharedPPIReaderAdapter(consumer="exit_reader", catalog_source_digest=digest, client=client)
         exit_reader.login_once()
         before_exit = len(calls)
-        assert collect_exit_books(exit_reader, store, policy, at) == 0
+        assert collect_archival_exit_books(exit_reader, store, policy, at, fake_send=send) == 0
         assert calls[before_exit:] == ["Book"]
         if family == "FUTUROS":
             broker.on_quote(store.latest_quote(position), allow_new_openings=False)

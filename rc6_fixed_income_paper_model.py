@@ -190,14 +190,14 @@ def nominal_terms(identity, contract, at, *, snapshot=None, store=None):
 def market_policy(store, identity, contract, at):
     """A released PAPER assumption replaces a missing private policy file."""
     from rc6_fixed_income_sale_authority import sale_release_anchor
-    from rc6_performance.costs import paper_cost_contract
+    from rc6_iol_public_secondary_cost_model import native_debt_review_cost
     terms = nominal_terms(identity, contract, at, store=store)
     release = sale_release_anchor(os.getenv("POROTA_BUILD_SHA"), os.getenv("POROTA_CANDIDATE_TREE_SHA"))
-    costs = paper_cost_contract(identity[1], identity[3], at, symbol=identity[0],
-                                market=identity[2], settlement=identity[4])
+    costs = native_debt_review_cost(identity, at)
     if costs.binding_error(at):
         raise ValueError("FI_MARKET_SALE_PAPER_COST_UNVERIFIED")
-    return {"minimum_post_ack_ms": 0, "fee_policy_sha256": costs.diagnostic()["policy_sha256"],
+    diagnostic = costs.diagnostic()
+    return {"minimum_post_ack_ms": 0, "fee_policy_sha256": diagnostic.get("schedule_sha256", diagnostic["policy_sha256"]),
             "economic_policy_authority": AUTHORITY, "release_sha256": release,
             "nominal_source_reference": terms["reference"],
             "nominal_source_known_at": terms["known_at"],
@@ -290,7 +290,9 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
     # It is an observed, deterministic native v1 model result, not a SHADOW
     # runtime decision. Authority is established by the exact native receipt,
     # broker risk/market admission and independent signed EXIT later.
-    opened = debt._step(case, key, terms, at, book, propose=propose)
+    from rc6_iol_public_secondary_cost_model import BASIS as CURRENT_NATIVE_COST
+    native_cost = costs if costs.fee_assumption_basis == CURRENT_NATIVE_COST else None
+    opened = debt._step(case, key, terms, at, book, propose=propose, cost_policy=native_cost)
     receipt = {"schema": EVIDENCE_SCHEMA, "model": SCHEMA, "model_policy_sha256": policy_digest(),
                "decision_at": at.isoformat(), "exit_at": (at + debt.HORIZON).isoformat(),
                "identity": list(key), "quote_sha256": quote_sha256(quote),
@@ -301,13 +303,16 @@ def strategy_inputs(store, quote, at, *, proposal_broker=None):
                "issuer_check": terms.get("issuer_check"),
                "account_tariff_verified": False, "oos_edge_verified": False,
                "projected_payments_booked": False, "paper_only": True, "real_routes_used": []}
+    cost_diagnostic = costs.diagnostic()
+    if native_cost is not None:
+        receipt["native_cost_policy_sha256"] = cost_diagnostic["policy_sha256"]
     if propose:
         receipt["quantity_proposal"] = dict(opened["detail"]["quantity_proposal"])
         from rc6_fixed_income_horizon import review_plan
         if review := review_plan(proposal_broker, quote, at):
             receipt.update(intraday_review=review, exit_at=review["deadline_at"])
     return {"paper_model": SCHEMA, "case": opened, "runtime_evidence": receipt,
-            "cost_contract": costs.diagnostic(), "source_kind": "IOL_REST"}
+            "cost_contract": cost_diagnostic, "source_kind": "IOL_REST"}
 
 
 def decide(quote, engine, at, inputs):

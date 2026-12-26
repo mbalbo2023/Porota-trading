@@ -939,7 +939,7 @@ class PaperStore:
     @staticmethod
     def _visor_trade_rows(db, q, identity, start, end, contract):
         """One bounded index walk, newest first, within this A3 subscription."""
-        from rc6_ppi_future_contract_policy import A3_TZ, PAPER_OPEN
+        from rc6_a3_future_contract_policy import A3_TZ, PAPER_OPEN
         try:
             subscribed = aware_datetime(q.a3_book_evidence["subscribed_at"])
         except (ValueError, TypeError, KeyError):
@@ -1507,7 +1507,7 @@ class PaperBroker:
         if family == "FUTUROS":
             if q.contract is None or q.contract.family != "FUTUROS":
                 return "FUTURES_CONTRACT_REQUIRED"
-            from rc6_ppi_future_contract_policy import admission_error as future_admission_error
+            from rc6_a3_future_contract_policy import admission_error as future_admission_error
             error = future_admission_error(at, q.contract)
             if error:
                 return error
@@ -1576,9 +1576,10 @@ class PaperBroker:
         if str(q.asset_class).upper() == "FUTUROS":
             return
         from rc6_performance.lineage import frozen_source, resolved_configuration
-        lineage = {**frozen_source(), **resolved_configuration(self),
+        decision_clock = native_clock(self)
+        lineage = {**frozen_source(), **resolved_configuration(self, quote=q, decision_at=decision_clock),
                    "strategy_id": "SPOT_MOMENTUM_BASELINE",
-                   "decision_at": native_clock(self), "signal_at": None,
+                   "decision_at": decision_clock, "signal_at": None,
                    "clock_mode": "NATIVE" if self.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"}
         family = str(q.asset_class).upper()
         if family in {"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}:
@@ -1708,6 +1709,32 @@ class PaperBroker:
             raise ValueError("PAPER_ETF_COST_RECEIPT_INVALID" if etf else "PAPER_IOL_COST_RECEIPT_INVALID") from exc
 
     def _position_exit_fee_reserve(self, position, price, quantity, *, at, connection=None):
+        family = family_name(position["asset_class"])
+        if family in {"BONOS", "LETRAS", "OBLIGACIONES"} and position.get("currency_source") == "IOL_REST":
+            from rc6_iol_public_secondary_cost_model import forward_date
+            if forward_date(at):
+                from bs_instrument_contracts import contract_from_metadata
+                from rc6_fixed_income_paper_market_sale import _frozen_sale_cost
+                if connection is None:
+                    with closing(self.store.connect()) as c, c:
+                        return self._position_exit_fee_reserve(position, price, quantity, at=at, connection=c)
+                # Reconciled FI partial lots carry residual quantity/entry cost.
+                # The immutable BUY receipt belongs to the original lot.
+                root = position
+                if (position.get("original_quantity") is not None
+                        and D(position["original_quantity"]) != D(position["quantity"])):
+                    root = connection.execute("SELECT * FROM paper_positions WHERE paper_id=?",
+                                              (position["paper_id"],)).fetchone()
+                    if root is None:
+                        raise ValueError("FI_NATIVE_SALE_FROZEN_COST_RECEIPT_INVALID")
+                try:
+                    contract = contract_from_metadata(root["symbol"], family,
+                        json.loads(root["features_json"])["financial_contract"])
+                except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                    raise ValueError("FI_NATIVE_SALE_FROZEN_COST_RECEIPT_INVALID") from exc
+                policy = _frozen_sale_cost(self.store, connection, root, contract, None, at, native_iol=True)
+                # The caller already converts the quoted price to cash units.
+                return policy.leg_cost(price * quantity, decision_at=at)
         terms = self._position_versioned_cost_terms(position, connection=connection)
         if terms is not None:
             return terms[0].leg_cost(price * quantity, decision_at=at)
@@ -1933,15 +1960,22 @@ class PaperBroker:
             result["temporal_contract"]["vector_selection"] = selection
         local = aware_datetime(at).astimezone(TZ)
         if q.asset_class == "FUTUROS" and q.contract is not None:
-            from rc6_ppi_future_contract_policy import PAPER_CLOSE, PAPER_EXIT_MINUTES
+            from rc6_a3_future_contract_policy import PAPER_CLOSE, PAPER_EXIT_MINUTES
             deadline = datetime.combine(local.date(), PAPER_CLOSE, TZ) - timedelta(minutes=PAPER_EXIT_MINUTES)
             result.update(eod_at=min(deadline, aware_datetime(q.contract.expires_at)).isoformat(),
                           eod_reason="EXACT_DLR_PAPER_EXIT_POLICY",
                           cash_multiplier=str(q.contract.cash_multiplier))
-            import au_fee_schedule
-            result.update(fee_rate=str(au_fee_schedule.costo_por_tramo("FUTUROS")),
-                          fee_provenance="PAPER_ESTIMATE:au_fee_schedule.costo_por_tramo:FUTUROS",
-                          cost_model_scope="PAPER_ESTIMATE_NOT_BROKER_TERMS")
+            from rc6_a3_public_fee_diagnostic import diagnostic, native_forward
+            if native_forward(q, at):
+                result.update(fee_rate=None,
+                              fee_provenance="IOL_PUBLIC_COMMISSION_COMPONENT_ONLY_A3_RIGHTS_FX_UNVERIFIED",
+                              cost_model_scope="SHADOW_PARTIAL_NO_ENTRY_AUTHORITY",
+                              fee_components=diagnostic())
+            else:
+                import au_fee_schedule
+                result.update(fee_rate=str(au_fee_schedule.costo_por_tramo("FUTUROS")),
+                              fee_provenance="PAPER_ESTIMATE:au_fee_schedule.costo_por_tramo:FUTUROS",
+                              cost_model_scope="PAPER_ESTIMATE_NOT_BROKER_TERMS")
         elif (self.session_policy is not None and getattr(self.session_policy, "close_at_eod", False)
               and callable(getattr(self.session_policy, "bounds", None))
               and isinstance(getattr(self.session_policy, "exit_minutes", None), int)):
@@ -2153,8 +2187,8 @@ class PaperBroker:
         from rc6_option_paper_strategy import UnderlyingEvidence, UnderlyingTrade, iol_underlying_identity
         from rc6_paper_admission_gate import iol_market_quote_reason
         from rc6_paper_runtime_safety import runtime_admission_context
-        from rc6_ppi_option_contract_policy import (
-            OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT)
+        from rc6_byma_option_reference import (
+            OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT)
         runtime_book, safety_error = runtime_admission_context(self.store)
         if safety_error:
             audit["status"] = "UNDERLYING_RUNTIME_UNVERIFIED"
@@ -2166,7 +2200,7 @@ class PaperBroker:
         iol_generation = q.iol_trade_evidence["gateway_generation"] if iol else None
         # Only the immediate parent can qualify for runtime admission.
         # IOL's distinct T+1 book may support a labelled SHADOW trend.
-        settlement = PPI_OPTION_UNDERLYING_SETTLEMENT if runtime_book else None
+        settlement = BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT if runtime_book else None
         observe_t1 = runtime_book and iol
         observation_only = False
         audit.update(symbol=q.contract.underlying, market="BYMA", currency="ARS",
@@ -2706,7 +2740,12 @@ class PaperBroker:
     def _economic_admission(self, q, features, *, quantity=None):
         """One truthful economic contract, used by every PAPER admission caller."""
         fixed_income_entry = self._fixed_income_entry_plan(q, features) is not None
-        mode = "BINDING" if fixed_income_entry else self.economics_mode
+        # A SCALPING signal's retrospective event range is not executable
+        # net reward/risk. Its short stop/target must pass the shared cost
+        # contract even when the general PAPER diagnostics run in SHADOW.
+        # Both the preview and the locked fill call this same authority.
+        scalping_entry = features.get("execution_style") == "SCALPING_PAPER"
+        mode = "BINDING" if fixed_income_entry or scalping_entry else self.economics_mode
         try:
             economics = (self._candidate_economics(q, features) if quantity is None else
                          self._candidate_economics(q, features, quantity=quantity))
@@ -2848,13 +2887,13 @@ class PaperBroker:
                 if any(frozen.get(name) is None or
                        frozen.get(name) != features.get(name) for name in fields):
                     return "OPTION_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
-                from rc6_ppi_option_contract_policy import (
-                    OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT)
+                from rc6_byma_option_reference import (
+                    OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT)
                 underlying = frozen["underlying_identity"]
                 if (not isinstance(underlying, list) or len(underlying) != 5
                         or q.contract is None or underlying[0] != q.contract.underlying
                         or underlying[1] not in OPTION_LOT_BY_UNDERLYING_FAMILY
-                        or underlying[2:] != ["BYMA", "ARS", PPI_OPTION_UNDERLYING_SETTLEMENT]):
+                        or underlying[2:] != ["BYMA", "ARS", BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT]):
                     return "OPTION_NATIVE_UNDERLYING_IDENTITY_MISMATCH"
             if income_plan is not None:
                 stage = "FI_SIGNAL"
@@ -3174,7 +3213,7 @@ class PaperBroker:
                 paper_id=paper_id, detail=features)
 
     def _future_cost(self, price, quantity, contract):
-        """Versioned PAPER estimate; never presented as an exact broker margin."""
+        """Pre-cut replay/held-obligation estimate; no forward native entry authority."""
         import au_fee_schedule
         rate = D(au_fee_schedule.costo_por_tramo("FUTUROS"), "-1")
         if rate < 0:
@@ -3253,7 +3292,7 @@ class PaperBroker:
             max_trade_age_seconds=self.trade_max_age_seconds)
         if error:
             return error
-        from rc6_ppi_future_contract_policy import admission_error as future_admission_error
+        from rc6_a3_future_contract_policy import admission_error as future_admission_error
         error = future_admission_error(at, q.contract)
         if error:
             return error
@@ -3382,8 +3421,11 @@ class PaperBroker:
                 or contract.paper_margin_policy != "CONSERVATIVE_NOTIONAL_RATE"
                 or contract.paper_margin_rate != D("1")):
             return False, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", None
-        if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
-            return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
+        if q.a3_book_evidence is None:
+            if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                return False, "A3_NATIVE_FUTURES_IDENTITY_UNVERIFIED", None
+            if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+                return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
         from rc6_paper_family_lifecycle import (_validate_future_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
@@ -3399,6 +3441,14 @@ class PaperBroker:
             return False, error, None
         if q.opening_block_reason:
             return False, q.opening_block_reason, None
+        from rc6_a3_public_fee_diagnostic import diagnostic, native_forward
+        if native_forward(q, at):
+            fees = diagnostic()
+            features["future_fee_observation"] = fees
+            features["economics"] = {**(features.get("economics") or {}),
+                "passed": False, "state": fees["binding_error"], "decision_effect": "BLOCK",
+                "entry_authority": False}
+            return False, fees["binding_error"], None
         if self.economics_mode == "BINDING":
             return False, "FUTURES_EXACT_COST_MODEL_REQUIRED_FOR_BINDING_ECONOMICS", None
         if self.ai_mode == "BINDING":
@@ -3686,7 +3736,7 @@ class PaperBroker:
             return "OVERNIGHT_CARRY_EXIT"
         if elapsed>=max_hold:
             return "MAX_HOLD_PAPER"
-        from rc6_ppi_future_contract_policy import exit_due
+        from rc6_a3_future_contract_policy import exit_due
         if exit_due(now,contract):
             return "EXPIRY" if utc_microseconds(now)>=utc_microseconds(contract.expires_at) else "EOD_PAPER"
         return ""
@@ -3825,22 +3875,34 @@ class PaperBroker:
         """Explicit DLR PAPER signal; equity decide() has no FUTUROS authority."""
         from rc6_performance.lineage import frozen_source, resolved_configuration
         from rc6_performance.common import digest
-        import au_fee_schedule
-        configuration = resolved_configuration(self)
+        from rc6_a3_public_fee_diagnostic import diagnostic, native_forward
+        started = native_clock(self)
+        forward_fees = native_forward(q, started or q.observed_at)
+        fee_observation = diagnostic() if forward_fees else None
+        if forward_fees:
+            fee_config = {"future_fee_rate": None, "future_fee_observation": digest(fee_observation)}
+        else:
+            import au_fee_schedule
+            fee_config = {"future_fee_rate": str(au_fee_schedule.costo_por_tramo("FUTUROS"))}
+        configuration = resolved_configuration(self, quote=q, decision_at=started)
         configuration["configuration_fingerprint"] = digest({
             "engine_configuration": configuration["configuration_fingerprint"],
             "strategy_version": "futures-dlr-paper-v1",
             **({"event_selection": VISOR_SPACING_POLICY, "history": VISOR_HISTORY_POLICY,
                 "max_snapshots": VISOR_SNAPSHOT_LIMIT, "max_events": VISOR_TRADE_LIMIT}
                if q.metadata_source == "A3_VISOR_SEQUENCED" else {}),
-            "future_fee_rate": str(au_fee_schedule.costo_por_tramo("FUTUROS")),
+            **fee_config,
             "future_policy": "EXACT_DLR_2026_CONSERVATIVE_NOTIONAL_RATE_1"})
-        configuration["configuration_scope"] = "RESOLVED_FUTURES_DLR_PAPER_ENGINE+FEE+EXACT_POLICY"
+        configuration["configuration_scope"] = (
+            "RESOLVED_FUTURES_DLR_PAPER_ENGINE+PARTIAL_NATIVE_FEE_STATUS+EXACT_POLICY"
+            if forward_fees else "RESOLVED_FUTURES_DLR_PAPER_ENGINE+FEE+EXACT_POLICY")
         lineage = {**frozen_source(), **configuration,
                    "strategy_id": "futures-dlr-paper-v1",
                    "strategy_version": "futures-dlr-paper-v1",
-                   "signal_started_at": native_clock(self)}
+                   "signal_started_at": started}
         action, score, reason, features = self._future_signal_components(q)
+        if fee_observation is not None:
+            features["future_fee_observation"] = fee_observation
         lineage.update(signal_at=native_clock(self),
                        clock_mode="NATIVE" if self.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED")
         features.update(performance_lineage=lineage, reason_code=reason)
@@ -3856,8 +3918,11 @@ class PaperBroker:
             return "HOLD", ZERO, source_error, features
         try:
             _validate_future_contract(q.contract)
-            if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
-                raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
+            if q.a3_book_evidence is None:
+                if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                    raise ValueError("A3_NATIVE_FUTURES_IDENTITY_UNVERIFIED")
+                if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+                    raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
             if q.contract.key != (q.symbol, q.asset_class, q.market, q.currency, q.settlement):
                 raise ValueError("FUTURES_QUOTE_CONTRACT_IDENTITY_MISMATCH")
             exit_evidence = {}

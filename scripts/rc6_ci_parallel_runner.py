@@ -27,6 +27,7 @@ import yaml
 
 from rc6_audit_evidence import sqlite_scratch as scratch
 from scripts import rc6_ci_shard_quorum as shards
+from scripts import rc6_ci_sdk_partition as sdk
 from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_parallel
 
 
@@ -52,7 +53,7 @@ class ParallelRunnerRed(ValueError):
         "SHARD_PYTEST_INTERNAL_ERROR",
         "SHARD_PROCESS_SIGNAL",
         "JUNIT_QUORUM_INVALID",
-        "SCRATCH_ROOT_INVALID",
+        "SCRATCH_ROOT_INVALID", "SDK_SCOPE_INVALID",
     })
 
     def __init__(self, reason="UNVERIFIED", *, failure_module=None,
@@ -475,7 +476,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         shard_count: int, output_junit: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
-        progress=None) -> dict:
+        progress=None, sdk_profiles=False) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -506,6 +507,10 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
     env_base.pop("PYTEST_ADDOPTS", None)
     env_base.pop("PYTEST_PLUGINS", None)
     env_base.pop("RC6_CI_MODULE_TRACE", None)
+    # Nested runner tests may inherit their parent's active scope. Only
+    # this invocation's explicit profiles own a new process receipt.
+    env_base.pop("RC6_CI_SDK_SCOPE", None)
+    env_base.pop("RC6_CI_SDK_SCOPE_RECEIPT", None)
     env_base["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env_base["RC6_CI_IDENTITY_PROOF"] = "1"
     env_base["RC6_CI_SOURCE_SHA"] = candidate_sha
@@ -520,11 +525,21 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         notify("COLLECTION")
         collected = temp_dir / "collected.json"
         collect_env = {**env_base, "RC6_CI_MANIFEST_PATH": str(collected)}
+        if sdk_profiles:
+            try:
+                collect_env = sdk.scope_environment(collect_env, repo, "ARCHIVE_DISCOVERY", temp_dir / "discovery-scope.json")
+            except (ValueError, OSError):
+                _red("SDK_SCOPE_INVALID")
         collect = _invoke([python, "-m", "pytest", *plugin,
                            "--collect-only", "-q", *args],
                           cwd=repo, env=collect_env)
         if collect.returncode != 0:
             _red(_collection_failure_reason(collect))
+        if sdk_profiles:
+            try:
+                sdk.verify_scope_receipt(temp_dir / "discovery-scope.json", "ARCHIVE_DISCOVERY")
+            except (ValueError, OSError):
+                _red("SDK_SCOPE_INVALID")
         if collected.is_symlink():
             _red("COLLECTION_MANIFEST_ALIAS")
         if not collected.is_file():
@@ -554,6 +569,11 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             retired_testcases = discovered_total - len(selected)
             if not selected or retired_testcases < len(retired):
                 _red("COLLECTION_INVALID")
+            if sdk_profiles:
+                try:
+                    active_ids, archive_ids, sdk_policy_sha = sdk.policy_partition(repo, parsed["nodeids"], selected)
+                except (ValueError, OSError):
+                    _red("SDK_SCOPE_INVALID")
             if retired:
                 parsed = shards.manifest(candidate_sha, source_tree_sha, selected)
             groups = shards.partition(parsed, shard_count)
@@ -566,11 +586,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         progress_lock = threading.Lock()
         finished_shards = 0
 
-        def run_one(i: int) -> dict:
-            nonlocal finished_shards
-            with progress_lock:
-                notify("SHARD_RUNNING", i, finished_shards)
-            runner_dir = temp_dir / f"shard-{i}"
+        def run_subset(i: int, runner_dir: Path, ids: list[str], scope=None) -> dict:
             runner_dir.mkdir(mode=0o700)
             executed = runner_dir / "executed.json"
             xml_path = runner_dir / "junit.xml"
@@ -581,10 +597,16 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                    "RC6_CI_MODULE_TRACE": "1",
                    "RC6_CI_INTERNAL_ERROR_PATH": str(internal_error_file),
                    "RC6_CI_FAILURE_PATH": str(test_failure_file)}
+            scope_receipt = runner_dir / "sdk-scope.json"
+            if scope is not None:
+                try:
+                    env = sdk.scope_environment(env, repo, scope, scope_receipt)
+                except (ValueError, OSError):
+                    _red("SDK_SCOPE_INVALID")
             result = _invoke([python, "-m", "pytest", *plugin, "-q",
                               "-o", "xfail_strict=true",
                               f"--junitxml={xml_path}", f"--basetemp={isolated_base}",
-                              "--", *groups[i]], cwd=repo, env=env)
+                              "--", *ids], cwd=repo, env=env)
             # Inspect the actual process outcome FIRST. A missing collection
             # receipt after SIGKILL or pytest failure must not hide the signal
             # or nonzero exit behind SHARD_REPORT_INVALID.
@@ -618,11 +640,42 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 _red("SHARD_REPORT_INVALID",
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode)
+            if scope is not None:
+                try:
+                    sdk.verify_scope_receipt(scope_receipt, scope)
+                    # The part must match its declared subset, not merely
+                    # any valid subset of globally discovered nodeids.
+                    if actual["nodeids"] != sorted(ids):
+                        _red("SDK_SCOPE_INVALID")
+                except (ValueError, OSError, KeyError):
+                    _red("SDK_SCOPE_INVALID")
+            return {"shard_index": i, "manifest": actual, "junit_file": xml_path,
+                    "pytest_exit_code": result.returncode}
+
+        def run_one(i: int) -> dict:
+            nonlocal finished_shards
+            with progress_lock:
+                notify("SHARD_RUNNING", i, finished_shards)
+            runner_dir = temp_dir / f"shard-{i}"
+            if sdk_profiles:
+                runner_dir.mkdir(mode=0o700)
+                pieces = []
+                for scope, allowed in (("ACTIVE", active_ids), ("ARCHIVE_FIXTURES", archive_ids)):
+                    ids = [n for n in groups[i] if n in allowed]
+                    if ids:
+                        pieces.append(run_subset(i, runner_dir / scope.lower(), ids, scope))
+                xml_path = runner_dir / "junit-combined.xml"
+                try:
+                    actual = sdk.combine_verified_shard(parsed, groups[i], pieces, xml_path)
+                except (OSError, ValueError, JunitQuorumRed, shards.ShardQuorumRed):
+                    _red("JUNIT_QUORUM_INVALID")
+                out = {"shard_index": i, "manifest": actual, "junit_file": xml_path, "pytest_exit_code": 0}
+            else:
+                out = run_subset(i, runner_dir, groups[i])
             with progress_lock:
                 finished_shards += 1
                 notify("SHARD_COMPLETE", i, finished_shards)
-            return {"shard_index": i, "manifest": actual, "junit_file": xml_path,
-                    "pytest_exit_code": result.returncode}
+            return out
 
         started_parallel = time.monotonic()
         receipts = []
@@ -654,6 +707,25 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         receipt["retired"] = sorted(retired)
         receipt["retired_testcases"] = retired_testcases
         receipt["execution_workers"] = max_workers
+        if sdk_profiles:
+            from scripts.rc6_iol_offhost import _fixture_selection
+            focused_archive = {n for n in archive_ids if any(sdk.selector_matches(n, selector)
+                               for selector in _fixture_selection())}
+            if not focused_archive:
+                _red("SDK_SCOPE_INVALID")
+            receipt["sdk_partition"] = {
+                "schema": "rc6.ci.sdk-partition.v1",
+                "policy_sha256": sdk_policy_sha,
+                "active_collected_executed": len(active_ids),
+                "archive_collected_executed": len(archive_ids),
+                "active_collection_sha256": shards.manifest(candidate_sha, source_tree_sha, sorted(active_ids))["collection_sha256"],
+                "archive_collection_sha256": shards.manifest(candidate_sha, source_tree_sha, sorted(archive_ids))["collection_sha256"],
+                "focused_archive_collected_executed": len(focused_archive),
+                "focused_archive_sha256": sdk.nodeid_set_digest(focused_archive),
+                "discovery_scope_verified": "ARCHIVE_DISCOVERY_ONLY",
+                "active_scope_verified": "SDK_ABSENT",
+                "archive_scope_verified": "PINNED_OFFHOST_OVERLAY_ONLY",
+            }
         return receipt
 
 

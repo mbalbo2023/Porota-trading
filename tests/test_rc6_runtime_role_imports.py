@@ -59,7 +59,6 @@ assert not source.exists()
 assert denied.isdisjoint(sys.modules)
 '''
         for role, provider in (("--dynamic-shadow-worker", "IOL_REST"),
-                               ("--dynamic-shadow-worker", "PPI"),
                                ("--paper-operational-selector", "IOL_REST")):
             with self.subTest(role=role, provider=provider), TemporaryDirectory() as tmp:
                 env = dict(os.environ, PAPER_V17_DB_PATH=str(Path(tmp) / "observer.db"))
@@ -78,7 +77,7 @@ assert denied.isdisjoint(sys.modules)
                     os.environ.pop(PROFILE_ENV, None)
                 else:
                     os.environ[PROFILE_ENV] = profile
-                if profile in (None, "PPI", "IOL_REST"):
+                if profile == "IOL_REST":
                     self.assertEqual(runtime._startup_iol_enabled(), iol_primary_enabled())
                     for value in (None, "0", "1", "true", " 1"):
                         if value is None:
@@ -88,19 +87,25 @@ assert denied.isdisjoint(sys.modules)
                         self.assertEqual(runtime._performance_enabled(runtime._startup_iol_enabled()),
                                          iol_primary_enabled() and os.getenv(CAPTURE_ENV) == "1")
                 else:
-                    for selector in (runtime._startup_iol_enabled, iol_primary_enabled):
+                    # Historical pure selector is not runtime admission. Its
+                    # old PPI/offline profile remains usable by archival tests.
+                    with self.assertRaisesRegex(ValueError, "RC6_MARKET_PROVIDER_INVALID"):
+                        runtime._startup_iol_enabled()
+                    if profile in (None, "PPI"):
+                        self.assertFalse(iol_primary_enabled())
+                    else:
                         with self.assertRaisesRegex(ValueError, "RC6_MARKET_PROVIDER_INVALID"):
-                            selector()
+                            iol_primary_enabled()
 
     def test_role_dispatch_preserves_fail_closed_guards(self):
         import bv_paper_runtime as runtime
         for provider, role, capture, error in (
             ("BAD", "--dynamic-shadow-worker", "0", "RC6_MARKET_PROVIDER_INVALID"),
-            ("PPI", "--iol-gateway-worker", "0", "RC6_WORKER_MARKET_PROVIDER_MISMATCH"),
+            ("PPI", "--iol-gateway-worker", "0", "RC6_MARKET_PROVIDER_INVALID"),
             ("IOL_REST", "--ppi-gateway-worker", "0", "RC6_WORKER_MARKET_PROVIDER_MISMATCH"),
-            ("PPI", "--paper-operational-selector", "0", "PAPER_SELECTOR_MARKET_PROVIDER"),
+            ("PPI", "--paper-operational-selector", "0", "RC6_MARKET_PROVIDER_INVALID"),
             ("IOL_REST", "--performance-worker", "0", "PERFORMANCE_SHADOW_CAPTURE_DISABLED"),
-            ("PPI", "--performance-worker", "1", "PERFORMANCE_SHADOW_CAPTURE_DISABLED"),
+            ("PPI", "--performance-worker", "1", "RC6_MARKET_PROVIDER_INVALID"),
         ):
             with self.subTest(provider=provider, role=role), patch.dict(os.environ, {
                     "POROTA_RC6_MARKET_PROVIDER": provider,

@@ -23,9 +23,9 @@ names=[row.split()[7] for row in rows if len(row.split())>=8 and row.split()[6]=
 assert names and all(name.startswith(("Py","_Py")) for name in names), "NATIVE_BOUND_NON_CPYTHON_API"
 PY
 
-# Stage 1: fetch only the 155 qualified official package artifacts and the
+# Stage 1: fetch only the 153 qualified operational package artifacts and the
 # exact build wheel, verifying bytes against the frozen candidate manifest.
-# Stage 2: build the only four approved sdists without network, with the
+# Stage 2: build the only two approved operational sdists without network, with the
 # identical Python patch, platform and full compiler used by the V3 trial.
 FROM python:3.12.16-trixie@sha256:44085b551578963fb7c40f6ed85800e374e9841ba873dfc7855ed2e7ba62fbff AS rc6-dependencies-wheelhouse
 WORKDIR /app
@@ -80,10 +80,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Copiar solo requirements primero (cache de capas: si cambia el codigo pero no
-# las dependencias, no se reinstala nada).
-COPY requirements.txt requirements.lock.txt ./
-
 # Copy the exact installed environment in one final layer. No apt/compiler
 # layer or pip-generated __pycache__ survives in the frozen runtime image.
 # Replace rather than overlay any bootstrap distributions in the pinned base.
@@ -94,6 +90,7 @@ RUN python -B - <<'PY'
 from pathlib import Path
 import shutil
 import importlib.metadata
+import importlib.util
 import sys, sysconfig
 assert sys.version_info[:3] == (3, 12, 16), 'RUNTIME_PYTHON_VERSION_MISMATCH'
 assert sysconfig.get_config_var('SOABI') == 'cpython-312-x86_64-linux-gnu', 'RUNTIME_SOABI_MISMATCH'
@@ -103,41 +100,75 @@ root = Path('/usr/local/lib/python3.12/site-packages')
 assert not any(root.rglob('*.pyc')), 'RUNTIME_BYTECODE_PRESENT'
 for package in ('chromadb', 'numpy', 'pandas', 'scipy', 'pytest'):
     assert importlib.metadata.version(package), 'LOCKED_RUNTIME_PACKAGE_MISSING:'+package
+# The old transport is deliberately absent, not merely disabled by config.
+for package, module in (('ppi-client', 'ppi_client'), ('signalrcoreppi', 'signalrcore')):
+    try:
+        importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    else:
+        raise AssertionError('RETIRED_PROVIDER_DISTRIBUTION_PRESENT:' + package)
+    assert importlib.util.find_spec(module) is None, 'RETIRED_PROVIDER_IMPORTABLE:' + module
 PY
 
 # El .dockerignore (nuevo en v16.2) impide que este COPY meta archivos de
 # entorno, la base de datos o el indice vectorial dentro de la imagen.
-COPY . .
+COPY --chown=1000:1000 . .
 RUN --network=none python -B scripts/porota_dependency_wheelhouse.py verify && pip check
-COPY docs/evidence/rc6-fi-paper-sale-sources.json /app/docs/evidence/rc6-fi-paper-sale-sources.json
-COPY --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
+COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
 RUN python -c 'from rc6_shadow_runtime import persistence; assert persistence._native_json_bound is not None, "NATIVE_JSON_BOUND_REQUIRED"; n=persistence._native_json_bound; c=n.snapshot_context(); assert n.snapshot_decode(n.snapshot_encode({"actual":1},c),n.snapshot_context()) == {"actual":1}, "NATIVE_AUDIT_CODEC_REQUIRED"; b=n.snapshot_batch([1,2],n.snapshot_context()); assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2], "NATIVE_AUDIT_BATCH_REQUIRED"; q=n.snapshot_context(dict,list,True); n.snapshot_encode([1],q); assert n._snapshot_capture_counts(q)==(0,2), "NATIVE_SINGLE_VALUE_WALK_REQUIRED"'
 
-# Reassert every dashboard module verified by the RC6 deploy.  `COPY . .` is a
-# convenience layer, never the provenance authority for the live dashboard.
-# Each of these sources is copied from the immutable candidate context.
-COPY bg_paper_dashboard.py /app/bg_paper_dashboard.py
-COPY zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
-COPY da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
-COPY rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
-COPY rc6_on_validation.py /app/rc6_on_validation.py
-COPY bd_ppi_readonly_guard.py /app/bd_ppi_readonly_guard.py
-COPY c_ppi_client.py /app/c_ppi_client.py
-COPY cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
-COPY eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
-COPY rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py
-COPY rc6_family_readiness.py /app/rc6_family_readiness.py
-COPY o_dashboard.py /app/o_dashboard.py
-# Reassert the intraday worker explicitly; the observer imports it as a child process.
-COPY cf_intraday_scalping.py /app/cf_intraday_scalping.py
+# Explicit provenance checks without a second payload copy per source.
+# BuildKit exposes the same .dockerignore-filtered checkout read-only for this
+# instruction only. Compare the installed bytes against that candidate, not a
+# manifest manufactured from the installed files themselves.
+RUN --network=none --mount=type=bind,source=.,target=/rc6-candidate-source,ro python -B - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import stat
+
+REQUIRED_CONTEXT_PAYLOADS = (
+    "requirements.txt", "requirements.lock.txt",
+    "docs/evidence/rc6-fi-paper-sale-sources.json",
+    "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
+    "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+    "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
+    "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
+    "cf_intraday_scalping.py",
+)
+
+def verify_context_payloads(runtime, candidate, *, owner=(1000, 1000)):
+    for relative in REQUIRED_CONTEXT_PAYLOADS:
+        actual, expected = runtime / relative, candidate / relative
+        for path in (actual, expected):
+            if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("CONTEXT_PAYLOAD_ALIAS:" + relative)
+        info = actual.stat()
+        if (info.st_uid, info.st_gid) != owner:
+            raise ValueError("CONTEXT_PAYLOAD_OWNERSHIP:" + relative)
+        if info.st_size != expected.stat().st_size or sha256(actual.read_bytes()).digest() != sha256(expected.read_bytes()).digest():
+            raise ValueError("CONTEXT_PAYLOAD_BYTES_CHANGED:" + relative)
+
+if __name__ == "__main__":
+    verify_context_payloads(Path("/app"), Path("/rc6-candidate-source"))
+PY
 
 # El bot corre como usuario sin privilegios. Los directorios persistentes se
 # crean y se ceden ANTES de cambiar de usuario: si se montan volumenes sobre
 # ellos, el UID 1000 ya es el duenio y puede escribir.
-RUN useradd -m -u 1000 botuser \
+# Source files already have the final numeric ownership at COPY, so a second
+# recursive ownership layer would needlessly copy all their payload bytes.
+# Change only directories created by WORKDIR/mkdir (if needed), then verify
+# every file and directory, including symlink ownership, without following links.
+RUN groupadd -g 1000 botuser && useradd -m -u 1000 -g 1000 botuser \
+    && test "$(id -u botuser):$(id -g botuser)" = "1000:1000" \
     && mkdir -p /app/data /app/data/logs /app/data/backups /app/data/proposals /app/sre_vector_db \
        /home/botuser/.cache /home/botuser/.config \
-    && chown -R botuser:botuser /app /home/botuser
+    && chown -R botuser:botuser /home/botuser \
+    && find -P /app -xdev -type d \( ! -uid 1000 -o ! -gid 1000 \) \
+       -exec chown --no-dereference 1000:1000 {} + \
+    && bad="$(find -P /app -xdev \( ! -uid 1000 -o ! -gid 1000 \) -print -quit)" \
+    && test -z "$bad"
 USER botuser
 
 # Healthcheck sin curl y contra el puerto real configurado.

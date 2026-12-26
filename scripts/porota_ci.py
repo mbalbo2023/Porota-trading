@@ -314,7 +314,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                     shard_count=16, max_workers=1,
                     retired_nodeids=sorted(retirement),
                     output_junit=Path(temp) / "governed-tests.xml",
-                    progress=on_progress)
+                    progress=on_progress, sdk_profiles=True)
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
                     subprocess.TimeoutExpired):
                 receipt = _failclosed_start_receipt(
@@ -381,8 +381,23 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         else:
             os.environ["RUNNER_TEMP"] = previous_temp
 
+    sdk_proof = proof.get("sdk_partition")
+    sdk_valid = (
+        type(sdk_proof) is dict
+        and sdk_proof.get("schema") == "rc6.ci.sdk-partition.v1"
+        and sdk_proof.get("discovery_scope_verified") == "ARCHIVE_DISCOVERY_ONLY"
+        and sdk_proof.get("active_scope_verified") == "SDK_ABSENT"
+        and sdk_proof.get("archive_scope_verified") == "PINNED_OFFHOST_OVERLAY_ONLY"
+        and all(type(sdk_proof.get(key)) is int and sdk_proof[key] > 0
+                for key in ("active_collected_executed", "archive_collected_executed", "focused_archive_collected_executed"))
+        and sdk_proof["focused_archive_collected_executed"] <= sdk_proof["archive_collected_executed"]
+        and sdk_proof["active_collected_executed"] + sdk_proof["archive_collected_executed"] == proof.get("discovered")
+        and all(type(sdk_proof.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", sdk_proof[key])
+                for key in ("policy_sha256", "active_collection_sha256", "archive_collection_sha256", "focused_archive_sha256"))
+    )
     valid = (
-        proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
+        sdk_valid
+        and proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
         and proof.get("source_sha") == identity["source_sha"]
         and proof.get("source_tree_sha") == identity["source_tree"]
         and proof.get("shards") == 16 and proof.get("execution_workers") == 1
@@ -416,6 +431,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         "globally_discovered": proof["globally_discovered"],
         "retired_testcases": proof["retired_testcases"],
         "automatic_deploy": False,
+        "sdk_partition": sdk_proof,
     }
     output.write_text(json.dumps(receipt, sort_keys=True) + "\n")
     return receipt

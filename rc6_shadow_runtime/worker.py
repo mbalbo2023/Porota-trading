@@ -5,7 +5,7 @@ bundle. A missing preopen/OPEN capacity remains an explicit closed gate.
 """
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import gc
 import hashlib
 import json
@@ -15,6 +15,7 @@ import os
 import resource
 from pathlib import Path
 import sqlite3
+import stat
 import time
 import traceback
 from types import MappingProxyType
@@ -1718,6 +1719,274 @@ def _runtime_failure_location(exc):
     return location
 
 
+# Keep the fast cadence on normal cuts. Only a measured, overdue downstream
+# CLOSED cycle gets a recovery interval. Reuse the existing retry ceiling and
+# poll slice: this never grants source freshness or any market authority.
+# Marker checks are deliberately cheaper than the authoritative CLOSED proof.
+# A match only postpones work through an existing reconciliation deadline.
+# Unknown/changed metadata can NEVER establish source equality or liveness.
+_CLOSED_WAKE_SQL_TABLES = tuple(sorted(_CLOSED_PROSPECTIVE_TAILS | {
+    "financial_instrument_catalog", "paper_positions", "paper_future_positions",
+    "paper_family_lifecycle", "ppi_intraday_contract_state",
+    "paper_spot_exit_facts", "paper_fi_capacity_capture",
+}))
+_CLOSED_WAKE_DEADLINE_SECONDS = .25
+_CLOSED_WAKE_MAX_PATHS = 128
+_CLOSED_WAKE_MAX_DEFERRED_EPOCHS = 21  # existing deferred learning MAX_EPOCHS
+_CLOSED_IDLE_RECONCILE_SECONDS = 60  # existing verified idle heartbeat cadence
+
+
+def _closed_batch_frontier(worker, as_of):
+    """Cheap, bounded wake hint, not a cut or a content equality proof.
+
+    Known append-only tails/new file revisions wake at the next poll. Mutable
+    same-row edits and in-place file changes that evade metadata MUST be
+    reconciled by the existing full proof within its bounded deadline. No
+    PAPER writes, no provider request, no source clock published.
+    """
+    at = stamp(as_of)
+    context = session_context(at)
+    if not (_settled_closed(at, context) and downstream_learning_closed(at)):
+        return None
+    deadline = time.monotonic() + _CLOSED_WAKE_DEADLINE_SECONDS
+    tokens = []
+    def add(value):
+        if time.monotonic() > deadline or len(tokens) >= _CLOSED_WAKE_MAX_PATHS:
+            raise ValueError("SHADOW_CLOSED_WAKE_BUDGET")
+        tokens.append(value)
+
+    def path_revision(path, *, directory=False):
+        path = Path(path)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            add((str(path), "ABSENT"))
+            return False
+        valid = stat.S_ISDIR(info.st_mode) if directory else (
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        if not valid:
+            raise ValueError("SHADOW_CLOSED_WAKE_PATH_UNKNOWN")
+        add((str(path), info.st_dev, info.st_ino, info.st_size,
+             info.st_mtime_ns, info.st_ctime_ns))
+        return True
+
+    def sqlite_revision(path):
+        path_revision(path)
+        path_revision(str(path) + "-wal")
+        path_revision(str(path) + "-journal")
+
+    try:
+        path = worker.database
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
+            c.execute("PRAGMA query_only=ON")
+            c.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+            c.set_progress_handler(lambda: int(time.monotonic() > deadline), 200)
+            c.execute("BEGIN")
+            safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+            if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+                return None
+            add((before.st_dev, before.st_ino, context["session"],
+                 c.execute("PRAGMA schema_version").fetchone()[0],
+                 preopen_revision.window(context, at)))
+            tables = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' LIMIT 1001")}
+            if len(tables) > 1000:
+                return None
+            if "paper_workspace" in tables:
+                identity = c.execute("SELECT id,dataset_id,namespace,origin,imported_legacy,created_at "
+                    "FROM paper_workspace LIMIT 2").fetchall()
+                if len(identity) != 1:
+                    return None
+                add(("paper_workspace", identity[0]))
+            for name in _CLOSED_WAKE_SQL_TABLES:
+                # Each literal table is reviewed. MAX(rowid) is a tail/index
+                # probe, never a row payload scan or financial watermark.
+                add((name, c.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{name}"').fetchone()[0]
+                     if name in tables else "ABSENT"))
+            # PAPER valuations append even outside the wheel. Admit economic
+            # changes, not the redundant measurement IDs/timestamps.
+            if "paper_equity_by_currency" in tables:
+                add(("equity", _closed_equity_input(c, at, 16)))
+            if "paper_daily_risk" in tables:
+                add(("risk", _closed_daily_risk_input(c, at)))
+            c.rollback()
+        after = path.lstat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            return None
+        sources = list(worker.source_inputs) + list(_capacity_protected_inputs(worker))
+        from rc6_paper_selection_contract import root
+        base = root(worker.database)
+        stem = "preopen-" + context["session"]
+        sources += [base/(stem + ".json.gz")]
+        sources += [base/f"{stem}-t{minutes}.json.gz" for minutes in preopen_revision.MILESTONES]
+        for source in sorted(set(sources), key=str):
+            path_revision(source)
+        own = Path(worker.root)
+        # Private cursor owners. Keep the writer-lock and mutable SHM
+        # bookkeeping out of the hint: only possible durable work changes.
+        for name in ("CURRENT.json", "status.json", "investment-tenure.json.gz"):
+            path_revision(own/name)
+        sqlite_revision(own/"family-execution.sqlite3")
+        tenure_root = own/"legacy-tenure-open-inputs"
+        if path_revision(tenure_root, directory=True):
+            sqlite_revision(tenure_root/"cuts.sqlite")
+            path_revision(tenure_root/"capture-gap.json")
+        for folder in ("cold-audit", "computed-custody"):
+            private = own/folder
+            if path_revision(private, directory=True) and folder == "cold-audit":
+                path_revision(private/"queue.json")
+        deferred = own.parent/"dynamic-shadow-deferred"
+        if path_revision(deferred, directory=True):
+            with os.scandir(deferred) as entries:
+                for i, item in enumerate(entries):
+                    if i >= _CLOSED_WAKE_MAX_DEFERRED_EPOCHS:
+                        return None
+                    epoch = Path(item.path)
+                    if not item.is_dir(follow_symlinks=False):
+                        return None
+                    path_revision(epoch, directory=True)
+                    sqlite_revision(epoch/"shadow-cuts.sqlite")
+        path_revision(own.parent/"dynamic-shadow-deferred-archive", directory=True)
+        if time.monotonic() > deadline:
+            return None
+        return digest(sorted(tokens, key=repr))
+    except (OSError, ValueError, sqlite3.Error, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+
+
+class _ClosedBatchAdmission:
+    """In-memory admission lease; restart and native session entry reset it."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.marker = self.until = self.kind = None
+
+    def can_wait(self, frontier, now):
+        return (self.marker is not None and frontier == self.marker
+                and self.until is not None and now < self.until)
+
+    def arm(self, before, after, *, until, now, kind):
+        # Not rolling renewal: only an actual reconciled iteration can arm.
+        self.clear()
+        if before is not None and before == after and until > now:
+            self.marker, self.until, self.kind = before, until, kind
+
+
+def _closed_cycle_overdue(elapsed, cpu_seconds):
+    # A full cycle can occupy almost an entire core even without missing its
+    # start-to-start cadence. Share at least half of the existing cadence's
+    # CPU budget with other processes during sustained CLOSED work.
+    return (elapsed >= POLL_SECONDS
+            or (cpu_seconds is not None and cpu_seconds >= POLL_SECONDS / 2))
+
+
+def _closed_recovery_delay(elapsed, requested, cpu_seconds=None):
+    if not _closed_cycle_overdue(elapsed, cpu_seconds):
+        return requested
+    # Equal elapsed recovery (or more for measured multi-core CPU) targets
+    # <= half a core across compute + recovery, but never blocks learning
+    # longer than the existing bounded uncertain-retry interval.
+    share = max(elapsed, 2 * cpu_seconds - elapsed) if cpu_seconds is not None else elapsed
+    return max(requested, min(share, CLOSED_UNCERTAIN_RETRY_SECONDS))
+
+
+def _cycle_cpu_now():
+    try:
+        return time.process_time()
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _wait_closed_recovery(stop, seconds, clock_fn):
+    # Check all native-family clocks between waits, not just BYMA spot. The
+    # durable cursor remains available; OPEN/PREOPEN capture is never delayed
+    # by the entire CLOSED recovery budget, and shutdown stays interruptible.
+    while seconds > 0 and not stop.is_set():
+        try:
+            if not downstream_learning_closed(clock_fn()):
+                break
+        except (OSError, ValueError, TypeError, AttributeError):
+            # Let the existing fail-closed worker handle a broken clock on
+            # its next pass. No extra CLOSED work was admitted here.
+            stop.wait(min(POLL_SECONDS, seconds))
+            break
+        step = min(POLL_SECONDS, seconds)
+        stop.wait(step)
+        seconds -= step
+
+
+class _ClosedCycleProfile:
+    """Bounded process-owned diagnostics, independent of committed cuts.
+
+    Stage timings include COLD and prework *outside* generation_timing. This
+    receipt is not a market observation, ledger statement or readiness proof.
+    No source payload, exception text, symbol or path is stored.
+    """
+    def __init__(self):
+        self.enabled = False
+        self.rows = {}
+        self.admission = None
+
+    @staticmethod
+    def sample():
+        try:
+            use = resource.getrusage(resource.RUSAGE_SELF)
+            return (time.monotonic(), time.process_time(), use.ru_inblock,
+                    use.ru_oublock, use.ru_majflt, use.ru_maxrss)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    @contextmanager
+    def stage(self, name):
+        before = self.sample() if self.enabled else None
+        try:
+            yield
+        finally:
+            if before is not None:
+                after = self.sample()
+                if after is not None:
+                    row = self.rows.setdefault(name, {"calls": 0, "wall_seconds": 0.0,
+                        "cpu_seconds": 0.0, "block_inputs": 0, "block_outputs": 0,
+                        "major_faults": 0, "process_peak_rss_kib": 0})
+                    row["calls"] += 1
+                    for index, key in enumerate(("wall_seconds", "cpu_seconds",
+                            "block_inputs", "block_outputs", "major_faults")):
+                        row[key] += max(0, after[index] - before[index])
+                    row["process_peak_rss_kib"] = max(row["process_peak_rss_kib"], after[5])
+
+    def call(self, name, operation, *args, **kwargs):
+        with self.stage(name):
+            return operation(*args, **kwargs)
+
+    def publish(self, worker, elapsed, delay, recovery, cpu_seconds=None):
+        if not self.enabled or not self.rows:
+            return
+        try:
+            payload = {"schema": "rc6.shadow-closed-work.v1",
+                "measured_at": datetime.now(timezone.utc).isoformat(),
+                "source_sha": os.getenv("POROTA_BUILD_SHA"),
+                "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+                "worker_pid": os.getpid(),
+                "cycle_wall_seconds": round(elapsed, 6),
+                "cycle_cpu_seconds": round(cpu_seconds, 6) if cpu_seconds is not None else None,
+                "next_wait_seconds": round(delay, 6),
+                "overdue_recovery": recovery,
+                "stages": self.rows,
+                "diagnostic_only": True,
+                "source_freshness_renewed": False}
+            if self.admission is not None:
+                payload["batch_admission"] = self.admission
+            with worker.files as files:
+                files.write("closed-work.json", payload, payload_limit=16384)
+        except Exception as exc:
+            # Optional diagnostic failure cannot invalidate or stop learning.
+            LOG.warning("SHADOW_CLOSED_WORK_PROFILE_UNAVAILABLE:%s", type(exc).__name__)
+
+
 def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     """Existing runtime owns the process/restart loop; only evidence is written."""
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
@@ -1747,11 +2016,44 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
         idle_release_pending = False
         _release_idle_heap_logged()
 
-    def wait_idle(seconds):
-        # Do not insert optional heap work into an already-overdue cadence.
+    cycle_started = None
+    cycle_cpu_started = None
+    cycle_profile = None
+
+    def wait_idle(seconds, *, recovery_allowed=True):
+        # Only downstream analytics, with every native market CLOSED and a
+        # measured cycle overdue, may recover resource headroom. Do not
+        # alter the phase-crossing 1s wait, source proof/backlog handling,
+        # legacy workers, PAPER, or the one-second OPEN capture.
+        elapsed = max(0.0, time.monotonic() - cycle_started) if cycle_started is not None else 0.0
+        cpu_seconds = None
+        recovery = False
+        if cycle_profile is not None and cycle_profile.enabled:
+            cpu_now = _cycle_cpu_now()
+            if cpu_now is not None and cycle_cpu_started is not None:
+                cpu_seconds = max(0.0, cpu_now - cycle_cpu_started)
+        if (cycle_profile is not None and cycle_profile.enabled and recovery_allowed
+                and _closed_cycle_overdue(elapsed, cpu_seconds)):
+            try:
+                current = clock_fn()
+                if (downstream_learning_closed(current)
+                        and _settled_closed(stamp(current), session_context(current))):
+                    seconds = _closed_recovery_delay(elapsed, seconds, cpu_seconds)
+                    recovery = True
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                LOG.warning("SHADOW_CLOSED_RECOVERY_CLOCK_UNAVAILABLE:%s", type(exc).__name__)
         if seconds > 0:
-            release_after_work()
-        stop.wait(seconds)
+            if cycle_profile is not None:
+                cycle_profile.call("idle_allocator", release_after_work)
+            else:
+                release_after_work()
+        if cycle_profile is not None and (recovery or "hot_cut" in cycle_profile.rows
+                or cycle_profile.admission is not None):
+            cycle_profile.publish(worker, elapsed, seconds, recovery, cpu_seconds)
+        if recovery:
+            _wait_closed_recovery(stop, seconds, clock_fn)
+        else:
+            stop.wait(seconds)
     # Legacy non-isolated workloads keep their startup cadence. The
     # downstream IOL worker is not the PAPER selector; rootless Deploy V2
     # does not require manufacturing twelve CLOSED analytics cuts.
@@ -1760,7 +2062,11 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     # In-memory only: a stalled consumer still owns its original cursor and
     # immutable report. Restart always attempts real work again.
     stalled_witness = stalled_until = None
+    batch_admission = _ClosedBatchAdmission()
     while not stop.is_set():
+        cycle_started = time.monotonic()
+        cycle_cpu_started = _cycle_cpu_now()
+        cycle_profile = _ClosedCycleProfile()
         tick_failed = False
         live_selection = False
         try:
@@ -1792,6 +2098,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
                 return True
             if live_selection and downstream_paper:
+                batch_admission.clear()
                 closed_uncertainty = None
                 stalled_witness = stalled_until = None
                 # PAPER owns scheduling and the preopen. SHADOW only captures
@@ -1810,7 +2117,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             worker._continue_legacy_cases(clock_fn())
                         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
                             LOG.warning("SHADOW_LEGACY_CASE_CAPTURE_UNAVAILABLE")
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             if live_selection:
                 tick_started = time.monotonic()
@@ -1824,6 +2131,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 wait_idle(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             if downstream_iol and not downstream_learning_closed(as_of):
+                batch_admission.clear()
                 # Other native families are still OPEN/PREOPEN. Never start a
                 # full cut, replay, COLD audit or idle proof from a spot close.
                 stalled_witness = stalled_until = None
@@ -1833,17 +2141,64 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 wait_idle(POLL_SECONDS)
                 continue
             other_native_session_wait = False
+            cycle_profile.enabled = downstream_iol and session_context(as_of)["phase"] == "CLOSED"
+            frontier = (cycle_profile.call("batch_frontier", _closed_batch_frontier,
+                                           worker, as_of) if cycle_profile.enabled else None)
+            # Every native clock was checked before reading the cheap hint.
+            # Do not use it to refresh idle.json or status.json; only a real
+            # full proof/negative retry may publish those. Any changed or
+            # unknown hint, phase transition or due reconciliation wins.
+            if cycle_profile.enabled and crossed_into_live():
+                batch_admission.clear()
+                wait_idle(1, recovery_allowed=False)
+                continue
+            if batch_admission.can_wait(frontier, time.monotonic()):
+                cycle_profile.admission = {"decision": "WAIT_EXISTING_PROOF_RECONCILIATION",
+                    "prior_proof_kind": batch_admission.kind, "source_equality_proven": False,
+                    "next_full_check_in_seconds": max(0.0, batch_admission.until-time.monotonic())}
+                wait_idle(min(POLL_SECONDS, max(0.0, batch_admission.until-time.monotonic())),
+                          recovery_allowed=False)
+                continue
+            batch_admission.clear()
+            auxiliary_terminal = frontier is not None
+
+            def arm_batch(kind, until):
+                if not auxiliary_terminal:
+                    return False
+                if crossed_into_live():
+                    return True
+                after_frontier = cycle_profile.call("batch_frontier_after", _closed_batch_frontier,
+                                                    worker, clock_fn())
+                if crossed_into_live():
+                    return True
+                now = time.monotonic()
+                batch_admission.arm(frontier, after_frontier, until=until, now=now, kind=kind)
+                if batch_admission.marker is not None:
+                    cycle_profile.admission = {"decision": "ARMED_AFTER_RECONCILIATION",
+                        "prior_proof_kind": kind, "source_equality_proven": False,
+                        "next_full_check_in_seconds": max(0.0, until-now)}
+                return False
+
             legacy_pending = False
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
                 if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
                     idle_release_pending = True
                     try:
-                        run_closed(database, as_of, clock=clock_fn)
+                        replay = cycle_profile.call("spot_exit_replay", run_closed, database, as_of, clock=clock_fn)
+                        auxiliary_terminal &= (isinstance(replay, dict) and replay.get("state") == "DRAINED"
+                            and type(replay.get("cursor")) is int and replay["cursor"] >= 0
+                            and type(replay.get("highest")) is int and replay["highest"] == replay["cursor"]
+                            and isinstance(replay.get("debt_capacity"), dict)
+                            and replay["debt_capacity"].get("state") == "DRAINED"
+                            and type(replay["debt_capacity"].get("cursor")) is int
+                            and replay["debt_capacity"]["cursor"] >= 0)
+                        del replay
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                        auxiliary_terminal = False
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
                     from . import family_execution, legacy_family, tenure
                     from rc6_paper_selection_contract import ledger_source_identity
@@ -1851,14 +2206,22 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         try:
                             dataset = ledger_source_identity(database)
                             with worker.files as files:
-                                family = legacy_family.drain(files, as_of, dataset=dataset, clock=clock_fn)
+                                family = cycle_profile.call("legacy_family", legacy_family.drain,
+                                    files, as_of, dataset=dataset, clock=clock_fn)
                                 legacy_pending = bool(family["active"])
+                                auxiliary_terminal &= (family.get("status") in ("DRAINED", "PARTIAL_GAP")
+                                    and type(family.get("backlog")) is int and family["backlog"] == 0
+                                    and family.get("active") is False)
                                 if legacy_pending or family.get("gaps"):
                                     LOG.info("SHADOW_LEGACY_FAMILY_REPLAY status=%s backlog=%s gaps=%s provider_requests=0",
                                              family["status"], family.get("backlog"), family.get("gaps"))
                                 if not crossed_into_live():
-                                    report = tenure.replay_due(files, as_of, dataset, clock=clock_fn, stop=stop)
+                                    report = cycle_profile.call("legacy_tenure", tenure.replay_due,
+                                        files, as_of, dataset, clock=clock_fn, stop=stop)
                                     legacy_pending |= bool(report.get("pending"))
+                                    auxiliary_terminal &= (report.get("status") in (
+                                        "NO_INPUT", "REPLAYED", "NO_VERIFICADO_REPLAY_GAPS")
+                                        and type(report.get("pending")) is int and report["pending"] == 0)
                                     if report.get("replayed") or report.get("pending") or report.get("status") in ("PARTIAL_GAP", "NO_VERIFICADO"):
                                         LOG.info("SHADOW_LEGACY_TENURE_REPLAY status=%s pending=%s provider_requests=0",
                                                  report.get("status"), report.get("pending"))
@@ -1866,17 +2229,21 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             # Do not mutate a family/tenure baseline on an
                             # unverified replay cut. PAPER never waits here.
                             legacy_pending = True
+                            auxiliary_terminal = False
                             LOG.warning("SHADOW_LEGACY_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                         finally:
                             # Only the pending boolean survives the durable replay.
                             family = report = None
                     if crossed_into_live():
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
+                elif downstream_iol:
+                    auxiliary_terminal = False
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     idle_release_pending = True
-                    deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
+                    deferred_close=cycle_profile.call("deferred_learning", progress_deferred_close,
+                        worker,clock=clock_fn,stop=stop)
                     try:
                         deferred_crossed = crossed_into_live()
                         if not deferred_crossed:
@@ -1885,6 +2252,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
                                 publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
                             deferred_active = bool(deferred_close.get("active"))
+                            auxiliary_terminal &= (deferred_close.get("active") is False
+                                and deferred_close.get("status") == "DEFERRED_NOT_ACTIVE")
                             if deferred_active:
                                 stalled_witness = stalled_until = None
                                 LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=CLOSED real_orders_sent=0 provider_requests=0",
@@ -1894,7 +2263,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deferred_crossed:
                         # A committed replay remains in its journal. Do not
                         # redatetime its completion as a current CLOSED cut.
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
                     if deferred_active:
                         # Active replay owns the lab cursor. Do not run an
@@ -1914,18 +2283,22 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 idle_release_pending = True
                 with worker.files as files:
                     if getattr(worker, "market_provider", None) == "IOL_REST":
-                        cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
-                    cold_audit.drain(files)
+                        cycle_profile.call("cold_park", cold_audit.park_expired,
+                            files, os.getenv("POROTA_BUILD_SHA"))
+                    prior_audit = cycle_profile.call("cold_drain_before", cold_audit.drain, files)
+                    auxiliary_terminal &= (prior_audit is None or
+                        (isinstance(prior_audit, dict) and prior_audit.get("state") == "COMPLETE"))
+                    del prior_audit
             as_of = clock_fn()
             if downstream_iol and not downstream_learning_closed(as_of):
                 # The previous sealed audit was drained, not discarded. Its
                 # completion cannot authorize a new full PREOPEN/OPEN cut.
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
                          session_context(as_of)["phase"])
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             idle_release_pending = True
-            probe = (_closed_probe(worker, as_of, prefer_deep=(
+            probe = (cycle_profile.call("source_probe", _closed_probe, worker, as_of, prefer_deep=(
                 idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
             if (bootstrap_cuts_remaining == 0 and probe is not None
@@ -1937,12 +2310,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deep_ok:
                         deep_checked = time.monotonic()
                 elif time.monotonic() - deep_checked >= 300:
-                    deep_ok = closed_input_signature(worker, as_of, deep_catalog=True) == idle_deep
+                    deep_ok = cycle_profile.call("source_deep", closed_input_signature,
+                        worker, as_of, deep_catalog=True) == idle_deep
                     if deep_ok:
                         deep_checked = time.monotonic()
                 due = time.monotonic() - idle_heartbeat >= 60
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if deep_ok:
                     try:
@@ -1956,6 +2330,10 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             idle_heartbeat = time.monotonic()
                             LOG.info("DYNAMIC_SHADOW_RUNTIME status=SHADOW_IDLE_MARKET_CLOSED phase=CLOSED "
                                      "real_orders_sent=0 provider_requests=0")
+                        if arm_batch("EXACT_IDLE", min(time.monotonic() + _CLOSED_IDLE_RECONCILE_SECONDS,
+                                idle_heartbeat + _CLOSED_IDLE_RECONCILE_SECONDS)):
+                            wait_idle(1, recovery_allowed=False)
+                            continue
                         wait_idle(POLL_SECONDS)
                         continue
                     # An unavailable successor PAPER freeze or bad current
@@ -1965,17 +2343,18 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if downstream_iol:
                         closed_uncertainty = (probe, idle_deep), time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
                         idle_baseline = idle_deep = idle_pointer = None
-            # POLL_SECONDS is a minimum start-to-start period. A slow HOT
-            # computation has already consumed that period; adding another
-            # full sleep after publication makes the previous immutable cut
-            # expire before the next one can be published on the one-vCPU
-            # host. COLD is still drained before each new source read.
+            # Preserve minimum start-to-start cadence for ordinary cuts.
+            # An overdue settled downstream CLOSED cycle gets a bounded
+            # recovery interval in wait_idle; committed evidence is never
+            # refreshed merely to hide that delay. COLD is still drained
+            # before each new source read.
             before_deep = None
             if probe is not None:
                 before_deep = (probe[1] if probe[0] == "deep" else
-                               closed_input_signature(worker, as_of, deep_catalog=True))
+                               cycle_profile.call("source_deep", closed_input_signature,
+                                   worker, as_of, deep_catalog=True))
             if crossed_into_live():
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             # PREOPEN/OPEN and the unsettled post-close interval never take
             # this retry path. A new proof always overrides it; known native
@@ -1988,10 +2367,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Same full independent source proof after two real matching
                 # committed stalled cuts; any changed proof immediately wins.
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if not publish_closed_uncertainty(worker, as_of, reason="SHADOW_CLOSED_BACKLOG_STALLED"):
                     LOG.warning("SHADOW_CLOSED_BACKLOG_STALLED_STATUS_UNVERIFIED")
+                elif arm_batch("EXISTING_STALLED_RETRY", stalled_until):
+                    wait_idle(1, recovery_allowed=False)
+                    continue
                 wait_idle(POLL_SECONDS)
                 continue
             stalled_until = None
@@ -2004,16 +2386,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Recheck the phase immediately before publishing a negative
                 # CLOSED-only status. No positive idle or source watermark.
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if not publish_closed_uncertainty(worker, as_of):
                     LOG.warning("SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED")
+                elif arm_batch("EXISTING_UNVERIFIED_RETRY", closed_uncertainty[1]):
+                    wait_idle(1, recovery_allowed=False)
+                    continue
                 idle_baseline = idle_deep = idle_pointer = None
                 wait_idle(POLL_SECONDS)
                 continue
             closed_uncertainty = None
             tick_started = time.monotonic()
-            report = worker.tick(as_of)
+            report = cycle_profile.call("hot_cut", worker.tick, as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)
             try:
                 LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=%s real_orders_sent=0 provider_requests=0",
@@ -2024,8 +2409,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 del report
                 if getattr(worker, 'defer_audit', False):
                     with worker.files as files:
-                        completed_audit = cold_audit.drain(files)
-                        cold_audit.prune_completed(files)
+                        completed_audit = cycle_profile.call("cold_drain_after", cold_audit.drain, files)
+                        cycle_profile.call("cold_prune", cold_audit.prune_completed, files)
                     after = after_deep = None
                     if probe is not None and before_deep is not None:
                         # Do not switch proof modes across the HOT/COLD cut.
@@ -2033,13 +2418,14 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         # necessary; unrelated shallow/deep digests must
                         # never satisfy the equality guard.
                         after_at = clock_fn()
-                        after_digest = closed_input_signature(
+                        after_digest = cycle_profile.call("source_after", closed_input_signature,
                             worker, after_at, deep_catalog=probe[0] == "deep")
                         if after_digest is not None:
                             after = probe[0], after_digest
                         if after == probe:
                             after_deep = (after_digest if probe[0] == "deep" else
-                                closed_input_signature(worker, after_at, deep_catalog=True))
+                                cycle_profile.call("source_deep", closed_input_signature,
+                                    worker, after_at, deep_catalog=True))
                     learning_drained = (not downstream_paper or
                         (getattr(worker, "last_closed_learning_progress", None) or {}).get("state") == "DRAINED")
                     reference = getattr(worker, "last_closed_audit_reference", None)
@@ -2093,8 +2479,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                      or (after == probe and after_deep == before_deep
                                          and (not learning_drained or not audit_complete)))):
                             closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
-                release_after_work(force=True)
+                cycle_profile.call("idle_allocator", release_after_work, force=True)
         except Exception as exc:
+            batch_admission.clear()
             tick_failed = True
             stalled_witness = stalled_until = None
             idle_baseline = idle_deep = idle_pointer = None

@@ -146,6 +146,17 @@ productive_scope:
         self.assertNotIn("failed_test_module", receipt)
         self.assertEqual(json.loads(output.read_text()), receipt)
 
+    @staticmethod
+    def _sdk_partition_fixture():
+        return {"schema": "rc6.ci.sdk-partition.v1",
+                "policy_sha256": "b" * 64, "active_collection_sha256": "c" * 64,
+                "archive_collection_sha256": "d" * 64, "focused_archive_sha256": "e" * 64,
+                "active_collected_executed": 12, "archive_collected_executed": 4,
+                "focused_archive_collected_executed": 3,
+                "discovery_scope_verified": "ARCHIVE_DISCOVERY_ONLY",
+                "active_scope_verified": "SDK_ABSENT",
+                "archive_scope_verified": "PINNED_OFFHOST_OVERLAY_ONLY"}
+
     def test_governed_wrapper_rejects_pilot_without_complete_retired_quorum(self):
         module = importlib.import_module("scripts.porota_ci")
         output = self.root / "receipt.json"
@@ -157,7 +168,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 15,
                  "globally_discovered": 17, "retired": ["test_retired.py::test_old"],
                  "retired_testcases": 1,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof):
             result = module._governed_serial_shard_tests(
                 self.root, output, self.identity,
@@ -176,7 +187,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 16,
                  "globally_discovered": 16, "retired": [],
                  "retired_testcases": 0,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof) as pilot:
             result = module._governed_serial_shard_tests(
                 self.root, output, self.identity, {})
@@ -186,6 +197,15 @@ productive_scope:
         self.assertFalse(result["automatic_deploy"])
         self.assertEqual(pilot.call_args.kwargs["max_workers"], 1)
         self.assertEqual(pilot.call_args.kwargs["shard_count"], 16)
+        self.assertIs(pilot.call_args.kwargs["sdk_profiles"], True)
+        self.assertEqual(result["sdk_partition"], proof["sdk_partition"])
+        for bad in (None, {**proof["sdk_partition"], "active_collected_executed": 11},
+                    {**proof["sdk_partition"], "focused_archive_collected_executed": 5},
+                    {**proof["sdk_partition"], "active_scope_verified": "UNVERIFIED"}):
+            with patch("scripts.rc6_ci_parallel_runner.run", return_value={**proof, "sdk_partition": bad}):
+                denied = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+            self.assertEqual(denied["status"], "FAIL")
+
 
     def test_governed_quorum_rejects_wrong_parametrized_retirement_count(self):
         module = importlib.import_module("scripts.porota_ci")
@@ -198,7 +218,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 16,
                  "globally_discovered": 19,
                  "retired": ["test_retired.py::test_old"], "retired_testcases": 1,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof):
             receipt = module._governed_serial_shard_tests(
                 self.root, output, self.identity,
@@ -380,3 +400,4 @@ raise SystemExit(0 if report['status']=='PASS' else 1)
 
 if __name__ == "__main__":
     unittest.main()
+

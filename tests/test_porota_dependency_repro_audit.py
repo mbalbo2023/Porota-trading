@@ -169,13 +169,13 @@ def test_installed_closure_detects_setuptools_dependency_from_ppi_client():
     assert result["missing_transitive_pins"] == ["setuptools"]
 
 
-def test_rc6_python311_lock_pins_ppi_and_pytest_transitives_without_ambient_tooling():
-    """Guard two Python 3.11 resolver additions, not a synthetic image receipt."""
+def test_rc6_runtime_and_archive_locks_preserve_pinned_transitives_without_ambient_tooling():
+    """The operational lock excludes the retired SDK; the exact archival overlay preserves its historical dependency proof."""
     lock_text = (Path(__file__).resolve().parents[1] / "requirements.lock.txt").read_text(
         encoding="utf-8"
     )
     rows = requirement_rows(lock_text)
-    assert len(rows) == 155
+    assert len(rows) == 153
     assert all(row["exact_pin"] for row in rows)
     requirements = [Requirement(str(row["requirement"])) for row in rows]
     pins = {
@@ -183,12 +183,26 @@ def test_rc6_python311_lock_pins_ppi_and_pytest_transitives_without_ambient_tool
         for req in requirements
     }
     assert len(pins) == len(rows)  # No duplicate distribution under an alias.
-    assert {name: pins[name] for name in ("pytest", "ppi-client", "packaging", "setuptools")} == {
-        "pytest": "9.1.1",
-        "ppi-client": "1.3.0",
-        "packaging": "26.3",
-        "setuptools": "84.2.1",
+    assert {name: pins[name] for name in ("pytest", "packaging", "setuptools")} == {
+        "pytest": "9.1.1", "packaging": "26.3", "setuptools": "84.2.1",
     }
+    archive_path = Path(__file__).resolve().parent / "fixtures/archive/requirements.archive.lock.txt"
+    archive_rows = requirement_rows(archive_path.read_text(encoding="utf-8"))
+    assert all(row["exact_pin"] for row in archive_rows)
+    archive = {canonicalize_name(req.name): next(iter(req.specifier)).version
+               for row in archive_rows for req in (Requirement(str(row["requirement"])),)}
+    assert len(archive) == len(archive_rows) == 2
+    assert archive == {"ppi-client": "1.3.0", "signalrcoreppi": "0.9.2"}
+    assert not (set(archive) & set(pins))
+    runtime_report = _inspect_report([("pytest", "9.1.1", ["packaging>=22"]),
+                                      ("packaging", "26.3", [])])
+    runtime_projection = "".join(f"{name}=={pins[name]}\n" for name in ("pytest", "packaging"))
+    runtime_result = audit_installed_closure(runtime_projection, runtime_report, image_id=_IMAGE_ID, pip_check_ok=True)
+    assert runtime_result["graph_status"] == "CONSISTENT"
+    assert runtime_result["missing_transitive_pins"] == []
+    assert runtime_result["unexpected_installed"] == []
+    # Historical proof uses the hash-pinned offhost overlay, never the runtime lock.
+    pins = {**pins, **archive}
 
     # A synthetic projection of the two observed Python 3.11 metadata edges.
     # No pip/wheel is inserted: those need independent, image-bound base evidence.

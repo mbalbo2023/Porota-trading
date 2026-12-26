@@ -1,20 +1,18 @@
-"""P0-B: factual EXIT cycles reach the existing shared-budget observer.
+"""Historical P0-B EXIT shared-PPI-budget fixture, OFFHOST only.
 
-Runs the actual PAPER reader loop against an in-memory fake transport;
-no provider GET, quota authority, trading sidecar or PPI Watch is used.
+The retired branch's round accounting is retained here so its evidence stays
+reproducible. No runtime launcher, credential, provider wire, or PPI Watch.
+The active IOL producer is independently tested by exit-round proof suites.
 """
 
-from contextlib import ExitStack
-import os
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
-from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
 
-import bv_paper_runtime as runtime
+import time
+
+from bv_paper_runtime import _sqlite_contention
 
 
 class StopAfterFirstRound:
@@ -55,48 +53,81 @@ class FakeExitReader:
         self.closed = True
 
 
+def _run_archival_fixture(reader, stop, collector, status, event, monotonic, exercise_beat):
+    """Former PPI run_reader round branch, with an exact local fake attachment.
+
+    Keep the former observation/discard/elapsed/contention conditions intact;
+    deliberately has no socket attach, transport or active provider selector.
+    """
+    if (not isinstance(reader, FakeExitReader) or type(stop) is not StopAfterFirstRound
+            or type(reader).__module__ != __name__):
+        raise AssertionError("ARCHIVAL_P0B_IN_MEMORY_FIXTURE_REQUIRED")
+    attached = False
+    try:
+        while not stop.is_set():
+            if not attached:
+                monotonic()  # historical initial reattach check
+                event("PPI_GATEWAY_ATTACHED", "consumer=exit_reader;no_sdk_login")
+                status("VERIFYING", "Lector conectado; verificando cobertura de salida")
+                attached = True
+            round_started = monotonic()
+            cadence = 5.0
+            budget_round = "NOT_OBSERVED"
+            try:
+                try:
+                    if exercise_beat:
+                        status("VERIFYING", "Recorriendo posiciones abiertas")
+                    failures = collector(stop)
+                    elapsed = monotonic() - round_started
+                    # Completed traversal only; interrupted collection cannot
+                    # report a false complete budget observation.
+                    if not stop.is_set():
+                        try:
+                            observed = reader.observe_exit_round(elapsed_seconds=elapsed,
+                                deadline_seconds=cadence, failures=failures)
+                            if isinstance(observed, dict) and observed.get("status") in {
+                                    "COMPLETE", "DEGRADED", "BASELINE_NOT_MEASURED"}:
+                                budget_round = observed["status"]
+                            else:
+                                budget_round = "NO_VERIFICADO"
+                        except Exception:
+                            budget_round = "NOT_OBSERVED"
+                finally:
+                    try:
+                        reader.discard_exit_round_scope()
+                    except Exception as exc:
+                        raise RuntimeError("EXIT_READER_SCOPE_RESET_UNVERIFIED") from exc
+            except sqlite3.OperationalError as exc:
+                if not _sqlite_contention(exc):
+                    raise
+                status("DEGRADED", "SQLite contention; reintento acotado, sin fill ni orden")
+                stop.wait(1)
+                continue
+            missed = elapsed > cadence
+            detail = (f"{failures} errores de lectura de abiertas; round_seconds={elapsed:.6f}; "
+                      f"critical_cadence_seconds={cadence}; deadline_missed={missed}; budget_round={budget_round}")
+            status("DEGRADED" if failures or missed or budget_round != "COMPLETE" else "READY", detail)
+            stop.wait(max(0.0, cadence-elapsed))
+    finally:
+        try:
+            status("STOPPED")
+        finally:
+            reader.close()
+
+
 def run_one(collector, *, reader=None, clock=None, status_result=True, stop_after=1,
             exercise_beat=False):
     stop = StopAfterFirstRound(stop_after)
     reader = reader or FakeExitReader()
     statuses, events = [], []
-    with tempfile.TemporaryDirectory(prefix="rc6-p0b-test-") as directory, ExitStack() as stack:
-        store = SimpleNamespace(path=Path(directory) / "paper.sqlite",
-                                audit_http=lambda *_: None,
-                                event=lambda *args: events.append(args))
-        # run_reader is genuine, while owner SDK and market phase are isolated.
-        # No provider GET/login, second account reader or on-wire transport.
-        guarded = ModuleType("bd_ppi_readonly_guard")
-        guarded.session_invalid = lambda exc: False
-        observer = ModuleType("bf_production_paper_observer")
-        observer._market_phase = lambda: "OPEN"
-        observer._secret = lambda: ("FAKE", "FAKE")
-        observer._support_schema = lambda store: None
-        gateway = ModuleType("rc6_ppi_gateway_reader_adapter")
-        def fake_gateway_connect(database, *, consumer):
-            assert database == store.path and consumer == "exit_reader"
-            return reader  # consumer-side reader only; owner login is not retried
-        gateway.connect_paper_gateway_reader = fake_gateway_connect
-        gateway.gateway_reader_needs_reattach = lambda exc: False
-        stack.enter_context(patch.dict(os.environ, {"POROTA_RUNTIME_SCHEMA_READY": "1"}))
-        stack.enter_context(patch.dict(sys.modules, {
-            "bd_ppi_readonly_guard": guarded,
-            "bf_production_paper_observer": observer,
-            "rc6_ppi_gateway_reader_adapter": gateway,
-        }))
-        def collect_with_heartbeat(*args, **kwargs):
-            if exercise_beat:
-                kwargs["beat"]()
-            return collector(stop)
-        stack.enter_context(patch.object(runtime, "collect_exit_books", collect_with_heartbeat))
-        stack.enter_context(patch.object(runtime, "exit_reader_cadence", lambda *a: 5.0))
-        stack.enter_context(patch.object(runtime, "_reader_status_write", lambda s, state, detail="": (
-            statuses.append((state, detail)), status_result)[1]))
-        if clock is not None:
-            ticks = iter(clock)
-            stack.enter_context(patch.object(runtime, "time", SimpleNamespace(monotonic=lambda: next(ticks))))
-
-        runtime.run_reader(store, stop)
+    with tempfile.TemporaryDirectory(prefix="rc6-p0b-archive-test-") as directory:
+        ticks = iter(clock) if clock is not None else None
+        monotonic = time.monotonic if ticks is None else lambda: next(ticks)
+        def status(state, detail=""):
+            statuses.append((state, detail))
+            return status_result
+        _run_archival_fixture(reader, stop, collector, status,
+                             lambda *args: events.append(args), monotonic, exercise_beat)
         sidecar_existed = (Path(directory) / "ppi-budget" / "global.sqlite").exists()
     return reader, statuses, events, sidecar_existed
 

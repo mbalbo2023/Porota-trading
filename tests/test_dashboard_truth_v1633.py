@@ -8,28 +8,31 @@ import bc_dashboard_v163 as dashboard_ext
 def test_manifesto_de_configuracion_solo_guarda_booleanos(tmp_path, monkeypatch):
     target = tmp_path / "presence.json"
     monkeypatch.setattr(runtime, "CONFIG_PRESENCE_PATH", str(target))
-    monkeypatch.setenv("PPI_API_SECRET", "secreto-que-no-debe-aparecer")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "secreto-que-no-debe-aparecer")
+    monkeypatch.setenv("PPI_API_SECRET", "retired-ci-not-real")
     runtime.write_config_presence()
     raw = target.read_text(encoding="utf-8")
     payload = json.loads(raw)
     assert "secreto-que-no-debe-aparecer" not in raw
-    assert payload["configured"]["PPI_API_SECRET"] is True
+    assert payload["configured"]["TELEGRAM_BOT_TOKEN"] is True
+    assert "PPI_API_SECRET" not in payload["configured"]
+    assert "retired-ci-not-real" not in raw
     assert all(isinstance(value, bool) for value in payload["configured"].values())
 
 
 def test_dashboard_lee_presencia_sin_recibir_el_secreto(tmp_path, monkeypatch):
     target = tmp_path / "presence.json"
-    target.write_text(json.dumps({"schema": 1, "configured": {"PPI_API_SECRET": True}}))
+    target.write_text(json.dumps({"schema": 1, "configured": {"TELEGRAM_BOT_TOKEN": True}}))
     monkeypatch.setattr(runtime, "CONFIG_PRESENCE_PATH", str(target))
-    monkeypatch.delenv("PPI_API_SECRET", raising=False)
-    assert dashboard_ext._safe_presence_text("PPI_API_SECRET") == "******** (configurada)"
-    assert "PPI_API_SECRET" not in dashboard_ext._safe_presence_text("PPI_API_SECRET")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    assert dashboard_ext._safe_presence_text("TELEGRAM_BOT_TOKEN") == "******** (configurada)"
+    assert "TELEGRAM_BOT_TOKEN" not in dashboard_ext._safe_presence_text("TELEGRAM_BOT_TOKEN")
 
 
 def test_manifesto_ausente_no_afirma_que_falta_una_credencial(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "CONFIG_PRESENCE_PATH", str(tmp_path / "missing.json"))
-    monkeypatch.delenv("PPI_API_SECRET", raising=False)
-    assert dashboard_ext._safe_presence_text("PPI_API_SECRET") == "ESTADO NO DISPONIBLE"
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    assert dashboard_ext._safe_presence_text("TELEGRAM_BOT_TOKEN") == "ESTADO NO DISPONIBLE"
 
 
 def test_telegram_detenido_es_gris_aunque_haya_fallos_viejos(monkeypatch):
@@ -65,3 +68,4 @@ def test_tema_moderno_se_inyecta_una_sola_vez():
     assert rendered.count("id='porota-top-nav'") == 1
     assert rendered.count("id='porota-page-shell'") == 1
     assert "min-height:44px" in rendered
+

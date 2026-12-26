@@ -216,6 +216,49 @@ def _fi_liquidity_terms(position, features, learning, body, single_gate, buys):
         return None
 
 
+def atomic_execution_motor(body, key, position):
+    """Classify only a verified atomic receipt, never the shared engine version.
+
+    The caller must already have authenticated the payload hash and the
+    position/fill relationship. Identity, native key, time and PAPER
+    authority are checked again here; missing or contradictory means unknown.
+    """
+    unknown = {"execution_motor": None, "execution_motor_reason": "NATIVE_MOTOR_UNVERIFIED"}
+    try:
+        native = body["native_decision_key"]
+        if (not isinstance(native, str) or not native or len(native) > 1000
+                or key != "PAPER_ADMISSION:" + native
+                or body["decision_key"] != key
+                or body["capture_phase"] != "ATOMIC_PAPER_ADMISSION"
+                or body["decision"]["paper_id"] != position["paper_id"]
+                or body["decision"]["final_result"] != "OPENED_SIMULATED"
+                or body["runtime"]["real_money_authorized"] is not False
+                or body["runtime"]["execution_mode"] != "PRODUCTION_PAPER_SIMULATED"
+                or position.get("source") != "PRODUCTION_PAPER"
+                or _clock(body["admission_at"]) != _clock(position["opened_at"])
+                or not all(position.get(k) and body["quote_used"][k] == position[k]
+                           for k in FI_IDENTITY)):
+            return unknown
+        style = body["inputs_used"].get("execution_style")
+        if not native.startswith("SCALPING:"):
+            if style == "SCALPING_PAPER":
+                return unknown
+            return {"execution_motor": "OTHER_NATIVE_PAPER",
+                    "execution_motor_reason": "ATOMIC_NATIVE_DECISION_MATCHED"}
+        prefix = "SCALPING:" + ":".join(position[k] for k in FI_IDENTITY) + ":"
+        if not native.startswith(prefix) or style not in (None, "SCALPING_PAPER"):
+            return unknown
+        evaluated = native[len(prefix):]
+        if _clock(evaluated) > _clock(position["opened_at"]):
+            return unknown
+        return {"execution_motor": "SCALPING_PAPER",
+                "execution_motor_reason": "ATOMIC_SCALPING_DECISION_MATCHED",
+                "execution_candidate_key": native,
+                "execution_candidate_at": evaluated}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return unknown
+
+
 def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys=()):
     """The financial receipt is linked after the position INSERT, in the same transaction."""
     from be_paper_engine import PaperStore
@@ -267,6 +310,7 @@ def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys
     result = {"state": "RECORDED_ATOMIC_ADMISSION", "reason": "LOCAL_RECEIPT_HASH_AND_IDENTITY_MATCHED",
               "atomic_admission_key": key, "atomic_admission_sha256": digest,
               "admission_at": body["admission_at"], "captured_at": body["captured_at"]}
+    result.update(atomic_execution_motor(body, key, position))
     # Only the already hash- and identity-verified atomic receipt can
     # establish its original admission mode. Never use today's engine default.
     atomic_inputs = body.get("inputs_used")
@@ -527,8 +571,32 @@ def _operation(reader, position, fills, gates, samples, originals, triggers, int
     entry["fill_state"] = row["ledger_state"]
     if valid and entry["state"] == "RECORDED_ATOMIC_ADMISSION":
         entry["correctness"] = "LOCAL_LEDGER_AND_ADMISSION_SUPPORTED"
+    # An admission key without a reconciled fill is not an execution.
+    row["execution_motor"] = entry.get("execution_motor") if valid else None
+    row["execution_motor_reason"] = (entry.get("execution_motor_reason", "NATIVE_MOTOR_UNVERIFIED")
+                                     if valid else "ENTRY_FILL_UNRECONCILED")
+    if row["execution_motor"] == "SCALPING_PAPER":
+        row["execution_candidate_key"] = entry["execution_candidate_key"]
+        row["execution_candidate_at"] = entry["execution_candidate_at"]
     row["entry_assessment"] = entry
     return row
+
+
+def _scalping_execution_summary(operations, orphan_fills):
+    """Return a verified minimum, not an inferred total for unlinked history."""
+    selected = [row for row in operations if row.get("execution_motor") == "SCALPING_PAPER"]
+    net = defaultdict(Decimal)
+    for row in selected:
+        net[row["currency"]] += _decimal(row["realized_net_pnl"])
+    unknown = sum(row.get("execution_motor") is None for row in operations)
+    return {"state": "VERIFIED_MINIMUM" if unknown or orphan_fills else "COMPLETE",
+            "scope": "RECONCILED_ATOMIC_NATIVE_ADMISSIONS_ONLY",
+            "verified_positions": len(selected),
+            "verified_closed_positions": sum(row["effective_state"] == "CLOSED" for row in selected),
+            "verified_fills": sum(len(row["fills"]) for row in selected),
+            "unknown_motor_positions": unknown,
+            "orphan_fills": len(orphan_fills),
+            "realized_net_by_currency": {unit: str(value) for unit, value in net.items()}}
 
 
 def _fi_round_trip(row, terms):
@@ -937,6 +1005,7 @@ def _build(reader, identity, at, source):
                    "valuations_per_currency": MAX_VALUATIONS_PER_CURRENCY,
                    "actionable_decisions": MAX_DECISIONS, "query_seconds": MAX_SECONDS, "json_bytes": MAX_BODY_BYTES},
         "roster": roster, "operations": operations, "orphan_fills": orphans, "specialized": specialized,
+         "scalping_execution": _scalping_execution_summary(operations, orphans),
         "legacy_gate_reason_cases": _legacy_gate_reasons(reader),
         "totals": {"reconciled_spot_positions": len(reconciled), "unreconciled_spot_positions": len(positions)-len(reconciled),
             "spot_realized_net_by_currency": {key: str(value) for key, value in net.items()},

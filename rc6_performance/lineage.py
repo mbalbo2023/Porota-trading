@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import asdict, is_dataclass
-from functools import wraps
+from functools import wraps, lru_cache
 from pathlib import Path
 
 from .common import digest, stamp
@@ -77,7 +77,21 @@ def frozen_source(root=None, metadata=None):
     return dict(result)
 
 
-def resolved_configuration(broker):
+@lru_cache(maxsize=1)
+def _native_tariff_fingerprints():
+    # Immutable release policy manifests, not current account terms or a
+    # generic historical rate table. Only digests enter the private config.
+    from rc6_iol_public_equity_cost_model import manifest as equity
+    from rc6_iol_public_secondary_cost_model import manifest as secondary
+    from rc6_etf_native_paper_model import manifest as etf
+
+    return (
+        ("local_equity", digest(equity())), ("secondary_debt_private_options", digest(secondary())),
+        ("local_merv_etf", digest(etf())),
+    )
+
+
+def resolved_configuration(broker, *, quote=None, decision_at=None):
     """Fingerprint resolved constructor settings plus private environment inputs.
 
     Only the hash leaves this function. Callback internals are explicitly opaque;
@@ -89,14 +103,30 @@ def resolved_configuration(broker):
              "signal_min_samples", "signal_window_minutes", "score_threshold", "ai_mode",
              "economics_mode", "min_net_reward_risk", "stop_loss_pct", "target_gain_pct",
              "intraday_fee_rebate")
-    import au_fee_schedule as fees
     config = {name: getattr(broker, name) for name in names}
     config['signal_temporal_safety_policy'] = 'PAPER_EVENT_COVERAGE_60S_V1'
-    config["tariff"] = {family: asdict(fees.arancel_de(family)) for family in
-                        ("ACCIONES", "CEDEARS", "ETFS", "BONOS", "OBLIGACIONES", "OPCIONES")}
-    config["tariff"].update({f"LETRAS:{currency}": asdict(fees.arancel_de("LETRAS", currency=currency))
-                              for currency in ("ARS", "USD", "USD_MEP", "USD_CCL")})
-    config["vat"] = fees.IVA_PCT
+    native_forward = False
+    if quote is not None and (getattr(quote, "metadata_source", None) in {"IOL_REST", "A3_VISOR_SEQUENCED"}
+                              or os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST"):
+        from rc6_iol_public_equity_cost_model import forward_date
+        try:
+            native_forward = forward_date(decision_at or quote.observed_at)
+        except (ValueError, TypeError, AttributeError):
+            # Invalid observation is rejected by the normal signal clock gate.
+            # Do not reintroduce a retired tariff in its diagnostic fingerprint.
+            native_forward = True
+            config["tariff_cut"] = "NO_VERIFICADO"
+    if native_forward:
+        config["tariff"] = dict(_native_tariff_fingerprints())
+        config["tariff_scope"] = "RELEASE_VERSIONED_NATIVE_PAPER_SCENARIOS_NOT_ACCOUNT_TERMS"
+    else:
+        # Earlier factual/replay snapshots keep the original fingerprint.
+        import au_fee_schedule as fees
+        config["tariff"] = {family: asdict(fees.arancel_de(family)) for family in
+                            ("ACCIONES", "CEDEARS", "ETFS", "BONOS", "OBLIGACIONES", "OPCIONES")}
+        config["tariff"].update({f"LETRAS:{currency}": asdict(fees.arancel_de("LETRAS", currency=currency))
+                                  for currency in ("ARS", "USD", "USD_MEP", "USD_CCL")})
+        config["vat"] = fees.IVA_PCT
     policy = broker.session_policy
     config["session_policy"] = asdict(policy) if is_dataclass(policy) else {
         "class": type(policy).__qualname__, "settings": getattr(policy, "__dict__", {})}
@@ -110,7 +140,8 @@ def resolved_configuration(broker):
                            for name in ("ai_gate", "context_fn")}
     safe = json.loads(json.dumps(config, sort_keys=True, default=str))
     return {"configuration_fingerprint": digest(safe),
-            "configuration_scope": "RESOLVED_SPOT_ENGINE+PAPER_ENV+TARIFF+SESSION+DAILY_RISK",
+            "configuration_scope": ("RESOLVED_SPOT_ENGINE+PAPER_ENV+NATIVE_TARIFF_SCENARIOS+SESSION+DAILY_RISK"
+                                    if native_forward else "RESOLVED_SPOT_ENGINE+PAPER_ENV+TARIFF+SESSION+DAILY_RISK"),
             "opaque_configuration": ["AI_MODEL_INTERNALS", "CALLBACK_INTERNALS"]}
 
 
@@ -126,9 +157,10 @@ def trace_spot_signal(function):
     def traced(broker, q):
         if str(q.asset_class).upper() == "FUTUROS":
             return function(broker, q)
-        context = {**frozen_source(), **resolved_configuration(broker),
+        started = native_clock(broker)
+        context = {**frozen_source(), **resolved_configuration(broker, quote=q, decision_at=started),
                    "strategy_id": "SPOT_MOMENTUM_BASELINE",
-                   "signal_started_at": native_clock(broker)}
+                   "signal_started_at": started}
         action, score, reason, features = function(broker, q)
         context["signal_at"] = native_clock(broker)
         context["clock_mode"] = "NATIVE" if broker.clock_fn else "EVENT_TIME_SIMULATION_UNVERIFIED"

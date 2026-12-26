@@ -111,10 +111,14 @@ def test_legacy_progress_and_unresolved_comparisons_never_imply_native_freshness
             "progress": {"completed": 1, "scheduled": 1, "fresh": 1}}
     monkeypatch.setattr(view.observation, "collect", lambda: data)
     html = view.render(terminal=True, market_provider="PPI")
-    assert "El perfil de mercado indica PPI" in html
+    assert "Esta comparación no acredita la fuente de mercado instalada ni M2" in html
+    assert "PPI" not in html
     assert "precio con reloj de proveedor" not in html
     assert "1 sin base comparable" in html
     data["progress"]["provider_fresh"] = 0
     html = view.render(terminal=True, market_provider="IOL_REST")
     assert "precio con reloj de proveedor ≤120 s 0/1" in html
     assert "IOL REST es la fuente operativa de mercado" in html
+    assert "Contraste histórico archivado" in html
+    assert "PPI" not in html
+

@@ -42,7 +42,7 @@ CANDIDATE_EVALUATION = {
     "CATALOG_PENDING": "Evaluación pendiente de publicación",
     "CATALOG_AMBIGUOUS": "Identidad ambigua en el registro",
 }
-PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes IOL|count;fresh_pairs|Pares frescos|count;"
+PAPER_FAMILY = fields("family|Familia;state|Estado PAPER;eligible|Variantes elegibles IOL|count;fresh_pairs|Pares frescos|count;"
                       "reason|Motivo observado del corte;catalog_check|Control de identidad")
 PAPER_FAMILY_DETAIL = (*fields("selected|Seleccionadas en el ciclo|count;catalog_variants|Variantes en catálogo|count;ready|Aptas en el registro de catálogo|count;as_of|Corte del escáner|time"),
                        *FAMILY_CATALOG_DETAIL)
@@ -290,11 +290,25 @@ FCI_TICK_SQL = """SELECT event_at,source,
     WHERE event_type='FCI_PAPER_TICK' ORDER BY julianday(event_at) DESC,id DESC LIMIT 1"""
 
 
+def _explain_withheld_caucion(page):
+    # Projection already rejected all-or-none economic proof. Do not recover
+    # masked legacy amounts or treat deliberately withheld fields as absent.
+    if page.reason == "CAUCION_COST_PROVENANCE_NOT_VERIFIED":
+        for row in page.rows:
+            for key in ("principal", "tna_percent", "interest_days", "day_count_basis",
+                        "gross_interest", "total_fees", "original_total_fees", "fee_description",
+                        "net_interest", "fee_payment", "terms", "source"):
+                row[key + "_reason"] = "Dato retenido: procedencia económica y de costos sin acreditar."
+    return page
+
+
 def caucion_detail(row):
     detail = fields("paper_id|ID PAPER;request_id|Solicitud;instrument_id|Instrumento;source|Fuente de oferta;interest_days|Días de interés|number;day_count_basis|Base días|number;gross_interest|Interés bruto|money;total_fees|Costos aplicados al neto PAPER|money;original_total_fees|Costos registrados al abrir|money;fee_description|Base de costos;net_interest|Interés neto de la colocación|money;fee_payment|Pago de gastos;terms|Términos conservados")
     if row.get("settled_at") or row.get("status") == "SETTLED":
         detail += fields("settled_at|Liquidación registrada|datetime")
         row["settled_at_reason"] = "El ledger marcó la colocación como liquidada sin publicar la fecha."
+    if row.get("fee_evidence_scope") == "CAUCION_COST_PROVENANCE_NOT_VERIFIED":
+        detail += fields("fee_evidence_scope|Código del control de procedencia económica")
     terms = row.get("terms") or {}
     model = terms.get("paper_model_evidence") if isinstance(terms, dict) else None
     if not isinstance(model, dict):
@@ -680,12 +694,15 @@ def render(p, destination, tab):
                 + "<p class='source-line'>Catálogo y contrato · <a href='/instrumentos?family=CAUCIONES'>CAUCIONES</a> "
                   "· <a href='/instrumentos?family=CAUCION'>CAUCION</a>. " +
                   ("IOL REST aporta tasa, monto y plazo. El modelo PAPER mide la vigencia con el reloj de recepción local del libro."
-                   if getattr(p, "market_provider", "PPI") == "IOL_REST" else
-                   "PPI es identidad primaria. IOL aporta referencia complementaria.") + "</p>")
+                   if getattr(p, "market_provider", None) == "IOL_REST" else
+                   "Fuente operativa no acreditada; el registro de origen no autoriza entradas PAPER.") + "</p>")
         if decisions:
             decision_page = p.cauciones(decisions=True)
             for row in decision_page.rows:
-                row["observation"] = PAPER_FAMILY_REASONS.get(row["reason"], row["reason"])
+                row["observation"] = {
+                    "NO_ELIGIBLE_OFFER": "Ninguna oferta elegible",
+                    "CANDIDATE_SELECTED": "Oferta seleccionada",
+                }.get(row["reason"], PAPER_FAMILY_REASONS.get(row["reason"], row["reason"]))
                 if row["status"] == "HOLD" and not row.get("paper_id") and not row.get("selected"):
                     row["principal_reason"] = "Sin oferta elegida en este intento."
                     row["paper_id_reason"] = "Sin colocación por decisión HOLD."
@@ -704,7 +721,7 @@ def render(p, destination, tab):
                 attempt_fields, identity=False, evidence=False,
                 note="HOLD es una decisión durable; no equivale a una colocación ni a una falla de proveedor.")
         return lead + render_table(
-            p, destination, tab, p.cauciones(), "Colocaciones caución · ledger PAPER",
+            p, destination, tab, _explain_withheld_caucion(p.cauciones()), "Colocaciones caución · ledger PAPER",
             fields("opened_at|Apertura|time;status|Estado|status;currency|Moneda;principal|Principal|money;tna_percent|TNA (%)|percent;maturity_at|Vencimiento|time"),
             caucion_detail,
             identity=False, evidence=False,

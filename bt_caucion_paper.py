@@ -243,8 +243,6 @@ class CaucionOffer:
                          or native_model and self.metadata_source.startswith(NATIVE_SOURCE_PREFIX))):
             raise ValueError("Falta provenance v2 o PPI live+policy verificable de la política PAPER de caución")
         if self.fee_authority is not None:
-            from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
-            from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
             if native_model:
                 if (self.currency != "ARS" or self.fee_authority != NATIVE_FEE_AUTHORITY
                         or self.quoted_total_fees is not None or not isinstance(self.paper_model_evidence, dict)
@@ -253,15 +251,20 @@ class CaucionOffer:
                         or self.paper_model_evidence.get("account_tariff_verified") is not False
                         or self.paper_model_evidence.get("real_routes_used") != []):
                     raise ValueError("CAUCION_IOL_PAPER_MODEL_INVALID")
-                from rc6_ppi_shared_feed import _canonical_bytes
+                from rc6_readonly_unix_transport import _canonical_bytes
                 if self.metadata_source != NATIVE_SOURCE_PREFIX + hashlib.sha256(_canonical_bytes(self.paper_model_evidence)).hexdigest():
                     raise ValueError("CAUCION_IOL_PAPER_MODEL_DIGEST_MISMATCH")
-            elif (self.currency != "ARS" or self.quoted_total_fees is not None
-                    or self.paper_fill_policy not in {"CONSERVATIVE_NOTIONAL_CAP", "LIVE_PPI_BID_PARTICIPATION_CAP"}
-                    or self.fee_authority not in {CAUCION_PAPER_FEE_AUTHORITY, PAPER_FEE_AUTHORITY_V2}
-                    or (self.fee_authority == PAPER_FEE_AUTHORITY_V2
-                        and self.paper_fill_policy != "LIVE_PPI_BID_PARTICIPATION_CAP")):
-                raise ValueError("Autoridad de costos PAPER incompatible")
+            else:
+                # Sealed historical allocations keep their tariff authority;
+                # native IOL offers never import the retired tariff module.
+                from au_fee_schedule import CAUCION_PAPER_FEE_AUTHORITY
+                from rc6_caucion_fee_model import PAPER_FEE_AUTHORITY_V2
+                if (self.currency != "ARS" or self.quoted_total_fees is not None
+                        or self.paper_fill_policy not in {"CONSERVATIVE_NOTIONAL_CAP", "LIVE_PPI_BID_PARTICIPATION_CAP"}
+                        or self.fee_authority not in {CAUCION_PAPER_FEE_AUTHORITY, PAPER_FEE_AUTHORITY_V2}
+                        or (self.fee_authority == PAPER_FEE_AUTHORITY_V2
+                            and self.paper_fill_policy != "LIVE_PPI_BID_PARTICIPATION_CAP")):
+                    raise ValueError("Autoridad de costos PAPER incompatible")
         if self.paper_model_evidence is not None and not native_model:
             raise ValueError("CAUCION_IOL_PAPER_MODEL_POLICY_REQUIRED")
         if self.currency != "ARS" and self.quoted_total_fees is None:

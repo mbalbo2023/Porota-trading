@@ -382,20 +382,21 @@ class Projection:
 
     @cached_property
     def market_provider(self):
-        value = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
-        return value if value in {"IOL_REST", "PPI"} else UNKNOWN
+        from rc6_operational_market_profile import market_profile
+        return market_profile(self.now)
+
+    @cached_property
+    def native_source_scope(self):
+        from rc6_operational_market_profile import current_source_scope
+        return self.market_provider == "IOL_REST" or current_source_scope(self.now)
 
     @cached_property
     def iol_authentication(self):
         if self.market_provider != "IOL_REST":
             return {}
+        from er_dashboard_truth_projection_rc6 import iol_authentication_receipt
         row = self.store.one("api_health", "component=?", ("IOL_REST_AUTH",))
-        fresh = freshness(row.get("checked_at"), self.now, 180)
-        if fresh != "FRESH" or row.get("state") not in {"VERDE", "ROJO", "AMARILLO"}:
-            return {"state": UNKNOWN, "reason": "El owner del Gateway IOL no publicó una comprobación de sesión vigente."}
-        if row["state"] == "AMARILLO":
-            return {"state": UNKNOWN, "reason": "La observación del Gateway IOL aún no acredita la vigencia de la sesión REST."}
-        return {"state": row["state"], "reason": row.get("detail")}
+        return iol_authentication_receipt(row, self.now)
 
     @cached_property
     def iol_scanner_sample(self):
@@ -1197,23 +1198,60 @@ class Projection:
                 row["daily_loss"] = str(max(Decimal(0), -pnl))
             else:
                 row["daily_loss_reason"] = "La valuación diaria de esta moneda no publicó un PnL medido."
-            row["latch_state"] = ("Corte diario activado" if row.get("latched_at") or row.get("state") == "LATCHED"
-                                  else "Corte diario sin activar")
+            # Keep the producer's state, but do not turn an incomplete row into
+            # certified risk or treat missing data as an inactive stop.
+            base = decimal_amount(row.get("baseline_equity"))
+            last = decimal_amount(row.get("last_equity"))
+            budget = decimal_amount(row.get("loss_budget"))
+            limit = decimal_amount(row.get("limit_pct"))
+            missing = []
+            if base is None or base <= 0:
+                missing.append("patrimonio base")
+            if last is None:
+                missing.append("patrimonio evaluado")
+            if pnl is None:
+                missing.append("PnL diario")
+            if budget is None or budget < 0:
+                missing.append("presupuesto de pérdida")
+            if limit is None or not 0 < limit <= 100:
+                missing.append("límite hard")
+            if age(row.get("evaluated_at"), self.now) is None:
+                missing.append("reloj de evaluación")
+            row["risk_basis"] = ("NO_VERIFICADO · faltan o son inválidos: " + ", ".join(missing)
+                                 if missing else "Campos base presentes · no certifica la fórmula ni el riesgo global")
+            row["risk_basis_complete"] = not missing
+            if row.get("latched_at") or row.get("state") == "LATCHED":
+                row["latch_state"] = "Corte diario activado según el registro"
+            elif row.get("state") == "READY" and not missing:
+                row["latch_state"] = "Corte diario sin activar según el registro"
+            else:
+                row["latch_state"] = "Activación no acreditada por este registro"
         return page
 
     def worker_status(self, table, label, budget=30):
         row = self.store.one(table)
         stamp = row.get("heartbeat_at")
         grade = freshness(stamp, self.now, budget)
-        clock_reason = (f"{table} sin un latido verificable para este corte."
-                        if not stamp else f"{table} publicó un latido inválido o posterior al corte.")
+        clock_reason = ("Sin reloj de latido" if not stamp else "Reloj de latido inválido o posterior al corte")
+        if table == "paper_exit_reader_state" and row.get("state") == "WAITING_MARKET" and age(stamp, self.now) is not None:
+            from co_market_sessions_hf6 import byma_paper_spot_phase
+            if byma_paper_spot_phase(self.now) != "OPEN":
+                clock_reason = ("Último estado de espera por calendario; no se renueva el latido fuera de rueda. "
+                                "Este registro no acredita que el proceso siga vivo.")
+                return {**row, "worker": label, "source": table, "as_of": stamp,
+                        "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
+                        "observed_state": row["state"], "freshness": grade,
+                        "state": "WAITING_MARKET", "reason": clock_reason,
+                        "freshness_reason": clock_reason, "as_of_reason": clock_reason,
+                        "age_seconds_reason": clock_reason, "state_reason": clock_reason}
         return {**row, "worker": label, "source": table, "as_of": stamp,
                 "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
                 "observed_state": row.get("state", UNKNOWN), "freshness": grade,
                 "state": row.get("state", UNKNOWN) if grade == "FRESH" else grade,
-                "freshness_reason": clock_reason, "as_of_reason": clock_reason,
-                "age_seconds_reason": clock_reason,
-                "state_reason": clock_reason if grade == UNKNOWN else f"{table} no publicó un estado para el latido."}
+                "freshness_reason": "Vigencia sin acreditar: " + clock_reason,
+                "as_of_reason": clock_reason,
+                "age_seconds_reason": "Edad no calculable: " + clock_reason,
+                "state_reason": "Estado sin acreditar: " + clock_reason if grade == UNKNOWN else "Latido sin estado publicado"}
 
     def daily_risk_observation(self):
         risk = self.risk(offset=0)
@@ -1232,6 +1270,8 @@ class Projection:
                                 "as_of_reason": reason, "age_seconds_reason": reason})
             status = {"STALE": " corte vencido", UNKNOWN: " reloj sin acreditar"}.get(
                 row["freshness"], recorded_state if recorded_state != UNKNOWN else " estado sin acreditar")
+            if not row.get("risk_basis_complete"):
+                status += " · cálculo sin acreditar"
             summaries.append(f"{row.get('currency') or 'Moneda sin acreditar'}:{status}")
         clocks = [line["as_of"] for line in evaluations if line["as_of"]]
         latest = max(clocks, default=None)
@@ -1332,6 +1372,10 @@ class Projection:
             return Page('market_snapshots', reason='COHORT_READ_BUDGET_OR_SCHEMA')
         latest = {}
         for row in samples:
+            # Old snapshots remain available in exact identity/history views.
+            # They must not supply a current IOL or A3 source observation.
+            if self.native_source_scope and row.get("metadata_source") not in {"IOL_REST", VISOR_SOURCE}:
+                continue
             latest.setdefault(tuple(row.get(k) for k in identity), row)
         keys = list(dict.fromkeys(tuple(row.get(k) for k in identity) for row in positions))
         focus = self.filters.get('q')
@@ -1362,6 +1406,10 @@ class Projection:
                     len(rows) if rows else None, 'OBSERVED_SAMPLE' if rows else UNKNOWN,
                     reason='' if rows else 'Falta una muestra local para estas identidades.')
 
+    @property
+    def source_archive(self):
+        return self.native_source_scope and self.filters.get("source_archive") == "1"
+
     def sources(self):
         # api_health is an observed record, not a live ping on every render.
         # Match freshness to the writer's cadence; never re-label an old
@@ -1391,13 +1439,28 @@ class Projection:
             budgets[component] = readiness_budget
         cols = self.store.columns("api_health")
         iol_profile = self.market_provider == "IOL_REST"
-        components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if iol_profile else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
+        native_scope = self.native_source_scope
+        components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if native_scope else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
         order = (f"CASE component WHEN '{components[0]}' THEN 0 "
                  f"WHEN '{components[1]}' THEN 1 ELSE 2 END,component") if "component" in cols else ""
-        # Reserve the first row for IOL. Its collector writes mounted JSON,
-        # not source_sync; read the same scoped projection as /api/dashboard/truth.
-        page = self.store.page("api_health", order=order, offset=max(0, self.offset - 1),
-                               limit=9 if self.offset == 0 else 10)
+        # Exclude retired-provider receipt rows before counting/paging the live
+        # integrations. A separate read-only archive preserves the raw source,
+        # component, observed state, detail and timestamps without granting
+        # them current health, quality or operational authority.
+        where = ""
+        if native_scope:
+            attribution = " OR ".join(f"upper(COALESCE(\"{key}\",'')) LIKE 'PPI%'"
+                                      for key in ("source", "component") if key in cols)
+            if attribution:
+                where = f"({attribution})" if self.source_archive else f"NOT ({attribution})"
+            elif self.source_archive:
+                return Page("api_health", offset=self.offset, reason="SOURCE_ATTRIBUTION_UNAVAILABLE")
+        if self.source_archive:
+            page = self.store.page("api_health", where=where, order=order, offset=self.offset, limit=10)
+        else:
+            # Reserve the first row for the independent IOL reference cache.
+            page = self.store.page("api_health", where=where, order=order, offset=max(0, self.offset - 1),
+                                   limit=9 if self.offset == 0 else 10)
         page.offset = self.offset
         for row in page.rows:
             component = str(row.get("component") or "")
@@ -1419,11 +1482,16 @@ class Projection:
             row.update(check_freshness=freshness(checked, self.now, budget),
                        data_freshness=UNKNOWN, data_quality="NO_VERIFICADO",
                        decision_effect="IDENTITY_OR_MARKET_INPUT" if primary else "OBSERVE_ONLY")
-            if iol_profile and ppi_attribution:
+            if native_scope and ppi_attribution:
                 row.update(role="HISTORICAL_CONTEXT", state="OPERATIONAL_ACCESS_DISABLED",
-                           freshness=freshness(checked, self.now, budget), decision_effect="HISTORICAL_PROVENANCE",
+                           freshness=UNKNOWN, check_freshness=UNKNOWN, decision_effect="HISTORICAL_PROVENANCE",
                            data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
-                           reason="La huella de PPI se conserva con su procedencia histórica. El perfil RC6 usa IOL REST.")
+                           check_freshness_reason="Recibo archivado; no acredita un chequeo operativo actual.",
+                           reason="Se conserva la procedencia original del recibo, sin acceso operativo.")
+                continue
+            if native_scope and not iol_profile and component in components:
+                row.update(state=UNKNOWN, freshness=UNKNOWN, decision_effect="OBSERVE_ONLY_CONFIGURATION_UNVERIFIED",
+                           reason="No existe configuración verificada de la fuente operativa actual.")
                 continue
             if iol_profile and component == "IOL_REST_MARKETDATA":
                 row.update(self.iol_scanner_sample)
@@ -1467,6 +1535,8 @@ class Projection:
                                          "La comprobación vigente carece de un estado de integración."),
                            state=(observed if component == "BYMA_INSTRUMENTS_API" and observed == "GRIS"
                                   else observed if quality == "FRESH" else UNKNOWN))
+        if self.source_archive:
+            return page
         if self.offset == 0:
             from er_dashboard_truth_projection_rc6 import iol_truth
             iol = iol_truth()
@@ -1513,8 +1583,8 @@ class Projection:
                     diagnostic += " · Ver la lista completa en Referencia por sección."
             elif not sections:
                 diagnostic += " · Sin secciones publicadas."
-            page.rows.insert(0, {"component": "IOL · caché de referencia" if iol_profile else "IOL · caché complementario",
-                                 "role": "REFERENCE / OBSERVE_ONLY" if iol_profile else "COMPLEMENT / OBSERVE_ONLY",
+            page.rows.insert(0, {"component": "IOL · caché de referencia" if native_scope else "IOL · caché complementario",
+                                 "role": "REFERENCE / OBSERVE_ONLY" if native_scope else "COMPLEMENT / OBSERVE_ONLY",
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
                                  "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
                                  "check_freshness": ("FRESH" if current else "STALE" if quote_clock and family_clock else UNKNOWN),
@@ -1529,13 +1599,14 @@ class Projection:
                                  "reference_sections": sections, "grain": "REFERENCE_CACHE",
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
-                                 "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
+                                 "reason": ("El Gateway IOL acredita la fuente operativa por separado." if iol_profile else
+                                            "Configuración de la fuente operativa sin acreditar; caché de referencia." if native_scope else None),
                                  "detail": diagnostic})
         if page.total == 0 or page.total is None:
             if self.offset == 0:
                 page.rows += [{"component": label, "role": role, "state": UNKNOWN, "scope": label,
                                "source": "api_health", "freshness": UNKNOWN} for label, role in (
-                    (("IOL REST" if iol_profile else "PPI"), "PRIMARY"), ("BYMA public", "OBSERVE_ONLY"), ("A3 / ROFEX", "OBSERVE_ONLY"))]
+                    (("IOL REST" if native_scope else "PPI"), "PRIMARY" if iol_profile or not native_scope else "OBSERVE_ONLY"), ("BYMA public", "OBSERVE_ONLY"), ("A3 / ROFEX", "OBSERVE_ONLY"))]
             page.total = None
             page.state = UNKNOWN
         else:
@@ -1699,6 +1770,13 @@ class Projection:
                 row["avg_win_reason"] = f"No aplica. Esta cohorte tiene 0 ganadoras en {n} cierres."
             if valid and not row["losses"]:
                 row["avg_loss_reason"] = f"No aplica. Esta cohorte tiene 0 perdedoras en {n} cierres."
+            if row["profit_factor"] == "NO_DEFINIDO":
+                if not valid:
+                    row["profit_factor_reason"] = "No se calcula: hay cierres sin PnL neto válido."
+                elif n and not row["losses"] and positive is not None and negative == 0:
+                    row["profit_factor_reason"] = f"No definido: 0 cierres con pérdida en {n}; el denominador es cero."
+                else:
+                    row["profit_factor_reason"] = "Falta conciliar la suma de ganancias y pérdidas de los cierres."
             if not currency_accredited:
                 for key in ("net_pnl", "gross_pnl", "costs", "expectancy", "profit_factor", "avg_win", "avg_loss"):
                     row[key] = None
