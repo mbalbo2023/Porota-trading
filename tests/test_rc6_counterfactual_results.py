@@ -41,7 +41,7 @@ def test_existing_manifest_backfills_once_without_changing_prior_evidence_or_rep
     db.commit()
     previous = list(db.execute("SELECT * FROM decision_evidence_snapshots ORDER BY decision_key"))
     with monkeypatch.context() as old:
-        old.setattr(results, "materialize_cut", lambda *a:None)
+        old.setattr(results, "materialize_cut", lambda *a, **kw:None)
         cut = close.materialize(at=NOW)
     assert results.read_page(as_of=NOW)["state"] == "NO_VERIFICADO"
     old_evidence = close.read_page(as_of=NOW,offset=0)

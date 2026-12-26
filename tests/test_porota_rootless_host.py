@@ -57,7 +57,8 @@ def container_fixture(root, operator, role, *, attempt="next", image=IMAGE, cid=
                 "Env": [f"POROTA_BUILD_SHA={SHA}", f"POROTA_CANDIDATE_TREE_SHA={TREE}",
                     "DASHBOARD_OPERATION_MODE=PRODUCTION_PAPER", "EXECUTION_MODE=SIMULATION",
                     "REAL_ORDER_CAPABILITY=BLOCKED", "PAPER_V17_DB_PATH=/app/data/paper_v17/observer_v17.db"]},
-            "Mounts": mounts, "State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}},
+            "Mounts": mounts, "State": {"Running": True, "Restarting": False, "Pid": 123, "Status": "running",
+                                        "OOMKilled": False, "Health": {"Status": "healthy"}},
             "HostConfig": {"ReadonlyRootfs": True, "Privileged": False, "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"], "NetworkMode": "private", "PidMode": "",
                 "Memory": 512 * 1024**2, "NanoCpus": 500_000_000, "PidsLimit": 128,
@@ -1423,15 +1424,14 @@ class DeploymentFailureTests(unittest.TestCase):
                         selected = [x for x in selected if x["Config"]["Labels"]["io.porota.attempt"] == "next"]
                     return "\n".join(x["Id"] for x in selected)
                 if args[:2] == ("container", "start"):
-                    self.containers[args[-1]]["State"]["Running"] = True
+                    self.containers[args[-1]]["State"].update(Running=True, Pid=123, Status="running")
                     return ""
                 if args[:2] == ("container", "update"):
                     if "--restart=no" in args:
                         self.containers[args[-1]]["HostConfig"]["RestartPolicy"] = {"Name": "no"}
                     return ""
                 if args[:2] == ("container", "stop"):
-                    self.containers[args[-1]]["State"]["Running"] = False
-                    self.containers[args[-1]]["State"]["Restarting"] = False
+                    self.containers[args[-1]]["State"].update(Running=False, Restarting=False, Pid=0, Status="exited")
                     return ""
                 if args[:2] == ("container", "rm"):
                     if failure == "cleanup" and self.containers[args[-1]]["Config"]["Labels"]["io.porota.attempt"] == "old":
@@ -1454,7 +1454,7 @@ class DeploymentFailureTests(unittest.TestCase):
                     for role in host.runtime_roles(self.receipt):
                         item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name,
                                                  shadow_isolated=self.receipt["shadow_isolated"])
-                        item["State"]["Running"] = False
+                        item["State"].update(Running=False, Pid=0, Status="created")
                         docker.containers[item["Id"]] = item
                         if failure == "partial_create" and role == "shadow":
                             raise host.Hold("FAKE_PARTIAL_CREATE")
@@ -1495,6 +1495,186 @@ class DeploymentFailureTests(unittest.TestCase):
             manager.docker.containers[cid] = item
         host.write_json(path, old)
         return old
+
+    def cold2_fixture(self, manager):
+        """Real COLD namespace + fake labelled Docker, no provider or host I/O."""
+        from scripts import rc6_cold2_quarantine as old_cold, rc6_cold2_successor as successor
+        from tests.test_rc6_cold2_quarantine import put
+        previous = self.isolated_previous(manager)
+        previous["market_provider"] = manager.receipt["market_provider"] = "IOL_REST"
+        def iol(item):
+            env = item["Config"]["Env"]
+            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.PPI_LOCAL_HISTORY.items()]])
+            if item["Config"]["Labels"]["io.porota.role"] == "observer":
+                env.append(f"POROTA_IOL_REST_CONFIG={host.IOL_CREDENTIAL_MOUNT}")
+                item["Mounts"][-1].update(Destination=host.IOL_CREDENTIAL_MOUNT,
+                    Source=str(self.identity.state / "attempts" / item["Config"]["Labels"]["io.porota.attempt"] / host.IOL_CREDENTIALS_FILE))
+        for cid in previous["roles"].values():
+            iol(manager.docker.containers[cid])
+        compose = manager.compose
+        def create(*args):
+            result = compose(*args)
+            if args[2] == "create":
+                for item in manager.docker.containers.values():
+                    if item["Config"]["Labels"]["io.porota.attempt"] == "next":
+                        iol(item)
+            return result
+        manager.compose = create
+        manager.universe_preflight = lambda *_: {"state":"VERIFIED_FIXTURE"}
+        manager.effective_mapping_probe = lambda *_: {"fake_test_mapping": True}
+        with sqlite3.connect(self.root / host.DB_RELATIVE) as conn:
+            conn.execute("ALTER TABLE observer_state ADD COLUMN session_state TEXT")
+            conn.execute("UPDATE observer_state SET session_state='MARKET_CLOSED'")
+            conn.execute("ALTER TABLE paper_family_lifecycle ADD COLUMN lifecycle_id TEXT")
+        previous["database"] = host.database_snapshot(self.root / host.DB_RELATIVE)
+        host.write_json(self.identity.state / "current.json", previous)
+        host.private_dir(self.root / "data/deploy")
+        shadow = self.root / "data/paper_v17/artifacts/observer_v17.db/dynamic-shadow"
+        shadow.mkdir(parents=True, mode=0o700)
+        source = shadow / "cold-audit"
+        source.mkdir(mode=0o700)
+        ident, cut = "9"*32, "8"*64
+        pack = source / (ident+".pack")
+        pack.write_bytes(b"immutable COLD pack"*200)
+        pack.chmod(0o600)
+        st = pack.stat()
+        manifest = {"epoch": successor.EPOCH, "snapshot_id": ident, "pack": pack.name,
+                    "pack_bytes": st.st_size, "pack_sha256": old_cold.sha(pack),
+                    "pack_identity": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns],
+                    "sealed_at":100.0, "deadline_at":130.0, "source_as_of":"2026-12-23T21:01:00+00:00",
+                    "configuration_fingerprint":"b"*64}
+        digest = old_cold.digest(manifest)
+        put(source / ("manifest-"+ident+".json"), manifest, cold=True)
+        put(source / ("receipt-"+ident+".json"), {"state":"FAILED", "epoch":successor.EPOCH,
+            "snapshot_id":ident, "manifest_sha256":digest, "error_class":"ValueError",
+            "error_code":successor.CAPACITY_FAILURE[0], "error_phase":successor.CAPACITY_FAILURE[1],
+            "failed_at":105.0}, cold=True)
+        put(source / "queue.json", {"state":"FAILED", "snapshot_id":ident, "manifest_sha256":digest}, cold=True)
+        put(shadow / "CURRENT.json", {"generation_id":cut, "file":"cut-"+cut+".json.gz"})
+        put(shadow / ("cut-"+cut+".json.gz"), {"report":{"computed_report":{
+            "schema":"rc6.computed-audit-reference.v2", "state":"PENDING", "epoch":successor.EPOCH,
+            "snapshot_id":ident, "manifest_sha256":digest, "deadline_at":manifest["deadline_at"],
+            "source_as_of":manifest["source_as_of"], "configuration_fingerprint":manifest["configuration_fingerprint"]}},
+            "status":{"real_orders_sent":0, "real_routes":"NOT_CALLED"}}, zipped=True)
+        put(shadow / "status.json", {"status":"FAIL_CLOSED", "real_orders_sent":0, "real_routes":"NOT_CALLED"})
+        return previous, source, pack, self.root / "data/deploy" / ("rc6-failed-cold-"+ident)
+
+    def test_capacity_cold2_actual_archive_after_three_role_stop_before_any_start(self):
+        from rc6_shadow_runtime import cold_audit
+        from scripts import rc6_cold2_successor as successor, rc6_operator_paper_rearm as intent
+        import co_market_sessions_hf6 as market
+        manager = self.manager(previous=True)
+        old, source, pack, archive = self.cold2_fixture(manager)
+        inode, raw = pack.stat().st_ino, pack.read_bytes()
+        pause = maintenance_pause_fixture()
+        checked = []
+        def recover(files, *, directory, before_move, should_abort=None):
+            self.assertIsNotNone(files.lock)
+            self.assertTrue(all(not manager.docker.containers[cid]["State"]["Running"] for cid in old["roles"].values()))
+            self.assertFalse(any(args[:2] == ("container", "start") for args in manager.docker.calls))
+            self.assertFalse(should_abort())
+            before_move()  # real host admission proves actual lock, PAPER db and all six owned states
+            checked.append(True)
+        # Quota recovery itself has separate retained-report fixtures. Here
+        # exercise its real boundary with real successor archive filesystem.
+        with patch.object(intent, "trusted_operator_pause", return_value=pause), \
+             patch.object(market, "byma_paper_spot_phase", return_value="CLOSED"), \
+             patch.object(cold_audit, "recover_report_capacity", side_effect=recover):
+            result = manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(checked, [True])
+        self.assertEqual(result["state"], "VALIDADO_RUNTIME")
+        self.assertNotIn("cold2_pending", result)
+        proof, = result["cold2_custody"]
+        self.assertEqual(proof["retired_roles"], ["dashboard", "observer", "shadow"])
+        self.assertEqual(proof["archive_verification"]["state"], "PRESERVED")
+        self.assertEqual(proof["paper_book"]["active_native_funds"], 0)
+        self.assertEqual(proof["operator_pause"], pause)
+        self.assertEqual((archive / pack.name).read_bytes(), raw)
+        self.assertEqual((archive / pack.name).stat().st_ino, inode)
+        self.assertFalse((source / "queue.json").exists())
+        self.assertEqual(successor.verify_rootless_custody(self.root, proof["identity"])["state"], "PRESERVED")
+        persisted = json.loads((self.identity.state / "current.json").read_text())
+        self.assertEqual(persisted["cold2_custody"], result["cold2_custody"])
+        calls = manager.docker.calls
+        stops = [i for i,x in enumerate(calls) if x[:2] == ("container","stop")]
+        starts = [i for i,x in enumerate(calls) if x[:2] == ("container","start")]
+        self.assertEqual(len(stops), 3)
+        self.assertLess(max(stops), min(starts))
+
+    def test_capacity_cold2_changed_paper_counter_aborts_before_archive_and_start(self):
+        from rc6_shadow_runtime import cold_audit
+        from scripts import rc6_operator_paper_rearm as intent
+        import co_market_sessions_hf6 as market
+        manager = self.manager(previous=True)
+        old, source, pack, archive = self.cold2_fixture(manager)
+        raw = pack.read_bytes()
+        def recover(files, *, directory, before_move, should_abort=None):
+            before_move()
+            with sqlite3.connect(self.root / host.DB_RELATIVE) as conn:
+                conn.execute("UPDATE observer_state SET real_orders_sent=1")
+            before_move()  # every destructive boundary must recheck DB safety
+        with patch.object(intent, "trusted_operator_pause", return_value=maintenance_pause_fixture()), \
+             patch.object(market, "byma_paper_spot_phase", return_value="CLOSED"), \
+             patch.object(cold_audit, "recover_report_capacity", side_effect=recover):
+            with self.assertRaisesRegex(host.Hold, "PAPER_DATABASE_SAFETY"):
+                manager.deploy(self.root, SHA, TREE, "next")
+        self.assertEqual(pack.read_bytes(), raw)
+        self.assertFalse(archive.exists())
+        self.assertTrue((source / "queue.json").exists())
+        self.assertFalse(any(args[:2] == ("container", "start") for args in manager.docker.calls))
+        current = json.loads((self.identity.state / "current.json").read_text())
+        self.assertEqual(current["state"], "NO_VERIFICADO")
+        self.assertEqual(current["cold2_pending"]["identity"]["failure_phase"], "REPORT_WRITE")
+        self.assertEqual(manager.receipt["failure_signature"], "PAPER_DATABASE_SAFETY")
+        self.assertTrue(all(not manager.docker.containers[cid]["State"]["Running"] for cid in old["roles"].values()))
+
+    def test_capacity_cold2_native_book_requires_exact_fund_events_not_flat_claim(self):
+        manager = self.manager(previous=True)
+        old, _, _, _ = self.cold2_fixture(manager)
+        manager.receipt["paper_exit_continuity"] = {"writer_reserved_through_retire":True}
+        with sqlite3.connect(self.root / host.DB_RELATIVE) as conn:
+            conn.execute("INSERT INTO paper_family_lifecycle VALUES('FCI','SUBSCRIBE_REQUESTED','f1')")
+        before = host.database_snapshot(self.root / host.DB_RELATIVE)
+        events = [{"to_state":"SUBSCRIBE_REQUESTED", "amount":"1000"}]
+        transfer = host.NativeFundTransfer(self.identity, old, manager.receipt,
+                                            (("f1", 1, host._fund_digest(events)),))
+        binding = {"fund_handoff_policy":"RC6_NATIVE_PAPER_JOURNAL_V1", "native_ledger_sha256":host._fund_digest(transfer.prefixes)}
+        with patch.object(host, "_fund_chain", return_value=({},None,events)):
+            self.assertEqual(manager.cold2_book(before, transfer, binding)["active_native_funds"], 1)
+            with self.assertRaisesRegex(host.Hold,"COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED"):
+                manager.cold2_book(before, None, {})
+        with patch.object(host, "_fund_chain", return_value=({},None,events + [{"to_state":"SETTLED"}])):
+            with self.assertRaisesRegex(host.Hold,"COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED"):
+                manager.cold2_book(before, transfer, binding)
+
+    def test_capacity_cold2_requires_actual_exclusive_deploy_lock(self):
+        manager = self.manager(previous=True)
+        with host.user_lock(self.identity.state / "deploy.lock") as fd:
+            manager.cold2_lock_held(fd)
+        fd = host.private_lock_fd(self.identity.state / "deploy.lock", self.identity.uid)
+        try:
+            with self.assertRaisesRegex(host.Hold,"COLD2_ROOTLESS_DEPLOY_LOCK_UNVERIFIED"):
+                manager.cold2_lock_held(fd)
+        finally:
+            os.close(fd)
+
+    def test_capacity_cold2_history_read_budget_holds_before_archive_io(self):
+        from scripts import rc6_cold2_successor as successor
+        manager = self.manager(previous=True)
+        old, _, _, _ = self.cold2_fixture(manager)
+        ident = manager.cold2_identity(successor.rootless_plan(self.root))
+        old["cold2_custody"] = [{"state":"QUARANTINED_FAILED", "identity":ident}]
+        with host.user_lock(self.identity.state / "deploy.lock") as fd:
+            with patch.object(host, "COLD2_HISTORY_VERIFY_MAX_BYTES", ident["pack_bytes"]-1), \
+                 patch.object(successor, "verify_rootless_custody") as verify:
+                with self.assertRaisesRegex(host.Hold,"COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET"):
+                    manager.verify_cold2_history(old, fd)
+                verify.assert_not_called()
+            with patch.object(host.time, "monotonic", side_effect=[0,host.COLD2_HISTORY_VERIFY_MAX_SECONDS]), \
+                 patch.object(successor, "verify_rootless_custody") as verify:
+                with self.assertRaisesRegex(host.Hold,"COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET"):
+                    manager.verify_cold2_history(old, fd)
+                verify.assert_not_called()
 
     def test_maintenance_late_journal_blocks_start_and_preserves_predecessor(self):
         manager = self.manager(previous=True)

@@ -301,3 +301,263 @@ def test_successor_rejects_unpaired_failure_reason(successor,error_code,error_ph
     with pytest.raises(ValueError,match='COLD2_SUCCESSOR_BINDING'):
         new.quarantine(root,admission=admitted,expected_owned_ids=EXPECTED)
     assert not archive.exists()
+
+
+def _capacity_failure(source):
+    path = source/('receipt-'+ID+'.json')
+    receipt = old.envelope(path,cold=True)
+    receipt.update(epoch=new.EPOCH,error_code=new.CAPACITY_FAILURE[0],error_phase=new.CAPACITY_FAILURE[1],
+                   failed_at=1792485190.2664664+5.819)
+    put(path,receipt,cold=True)
+    cut = source.parent/('cut-'+CUT+'.json.gz')
+    value = old.envelope(cut,zipped=True)
+    value['report']['computed_report']['epoch'] = new.EPOCH
+    put(cut,value,zipped=True)
+
+
+def _parked_history(source, *, duplicates=2):
+    ident = 'd'*32
+    pack = source/(ident+'.pack')
+    pack.write_bytes(b'parked immutable original'*512)
+    pack.chmod(0o600)
+    st = pack.stat()
+    manifest = {'epoch':new.EPOCH,'snapshot_id':ident,'pack':pack.name,
+                'pack_bytes':st.st_size,'pack_sha256':old.sha(pack),
+                'pack_identity':[st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns],
+                'sealed_at':100.0,'deadline_at':130.0}
+    digest = old.digest(manifest)
+    failure = {'state':'FAILED','epoch':new.EPOCH,'snapshot_id':ident,
+               'manifest_sha256':digest,'error_class':'ValueError',
+               'error_code':'SHADOW_COLD_DEADLINE_EXPIRED_OR_CLOCK_REGRESSED',
+               'error_phase':'REPORT_VERIFY','failed_at':130.01}
+    queue = {'state':'FAILED','snapshot_id':ident,'manifest_sha256':digest}
+    put(source/('manifest-'+ident+'.json'),manifest,cold=True)
+    put(source/('receipt-'+ident+'.json'),failure,cold=True)
+    record = {'schema':new.PARKING_SCHEMA,'queue':queue,'failure':failure}
+    paths=[pack,source/('manifest-'+ident+'.json'),source/('receipt-'+ident+'.json')]
+    for i in range(duplicates):
+        path=source.parent/('cold-expired-'+str(i)*40+'.json')
+        put(path,record)
+        paths.append(path)
+    return ident,paths
+
+
+ROOTLESS_IDS={'observer':'a'*64,'dashboard':'b'*64,'shadow':'c'*64}
+
+
+def rootless_admitted():
+    value=admitted()
+    value.update(owned_ids=ROOTLESS_IDS.copy(),critical_safety_verified=True,
+                 rootless_native_fund_handoff_verified=True,no_positions=False)
+    value.pop('critical_healthy')
+    return value
+
+
+@pytest.fixture
+def capacity_successor(successor,monkeypatch):
+    from rc6_shadow_runtime import cold_audit
+    root,source,archive,raw=successor
+    _capacity_failure(source)
+    _,paths=_parked_history(source,duplicates=4)
+    calls=[]
+    def recover(files,*,directory,before_move,should_abort):
+        assert files.lock is not None
+        assert directory.read('receipt-'+ID+'.json')['error_code']==new.CAPACITY_FAILURE[0]
+        assert directory.read('manifest-'+ID+'.json')['snapshot_id']==ID
+        assert should_abort is None or not should_abort()
+        before_move()  # The real capacity custodian revalidates each rename.
+        calls.append('report_capacity_reconciled')
+    monkeypatch.setattr(cold_audit,'recover_report_capacity',recover)
+    return root,source,archive,raw,paths,calls
+
+
+def test_rootless_capacity_archive_preserves_other_parked_bytes_and_inode(capacity_successor):
+    root,source,archive,raw,paths,calls=capacity_successor
+    before={path:(path.read_bytes(),path.stat().st_ino,path.stat().st_ctime_ns) for path in paths}
+    active_inode=(source/(ID+'.pack')).stat().st_ino
+    plan=new.rootless_plan(root)
+    assert plan['failure_code']==new.CAPACITY_FAILURE[0] and plan['parked_failed_count']==1
+    assert new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,
+                          rootless_admission=True)['state']=='QUARANTINED_FAILED'
+    assert calls==['report_capacity_reconciled']
+    assert (archive/(ID+'.pack')).stat().st_ino==active_inode
+    assert (archive/(ID+'.pack')).read_bytes()==raw
+    assert {path:(path.read_bytes(),path.stat().st_ino,path.stat().st_ctime_ns) for path in paths}==before
+    after=new.rootless_plan(root)
+    assert after['archive_complete'] and not after['queue_failed']
+    assert new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,
+                          rootless_admission=True)['state']=='ALREADY_QUARANTINED'
+    assert calls==['report_capacity_reconciled']
+    assert recovery.proven_distinct_failed_successor(_original_archive(root),CUT,ID)
+
+
+@pytest.mark.parametrize('stage',['report_capacity_reconciled','archive_manifest-'+ID+'.json',
+    'archive_receipt-'+ID+'.json','archive_queue.json','pack_moved',
+    'source_manifest-'+ID+'.json_removed','source_receipt-'+ID+'.json_removed',
+    'receipt_durable','queue_removed'])
+def test_rootless_capacity_crash_boundaries_resumable(capacity_successor,stage):
+    root,source,archive,raw,paths,calls=capacity_successor
+    before={path:path.read_bytes() for path in paths}
+    def crash(at):
+        if at==stage:raise RuntimeError('crash')
+    with pytest.raises(RuntimeError,match='crash'):
+        new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,
+                       rootless_admission=True,checkpoint=crash)
+    partial=new.rootless_plan(root)
+    assert partial['queue_failed'] or partial['archive_complete']
+    new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    assert (archive/(ID+'.pack')).read_bytes()==raw
+    assert {path:path.read_bytes() for path in paths}==before
+    assert new.rootless_plan(root)['archive_complete']
+
+
+@pytest.mark.parametrize('corruption',['no_parking','changed_parking','changed_pack','changed_receipt',
+                                     'wrong_first_receipt','late_capacity','different_phase','report_exists'])
+def test_rootless_never_unblocks_unproven_failed_capacity(capacity_successor,corruption):
+    root,source,archive,_,paths,calls=capacity_successor
+    active_receipt=source/('receipt-'+ID+'.json')
+    if corruption=='no_parking':
+        for path in paths[3:]:path.unlink()
+    elif corruption=='changed_parking':
+        record=old.envelope(paths[-1])
+        record['queue']['manifest_sha256']='0'*64
+        put(paths[-1],record)
+    elif corruption=='changed_pack':
+        paths[0].write_bytes(b'tampered')
+    elif corruption=='changed_receipt':
+        receipt=old.envelope(paths[2],cold=True);receipt['failed_at']+=1
+        put(paths[2],receipt,cold=True)
+    elif corruption=='report_exists':
+        report=source.parent/('computed-'+'a'*64+'.json.gz')
+        report.write_bytes(b'exact failed output')
+        report.chmod(0o600)
+        sealed=old.envelope(source/('manifest-'+ID+'.json'),cold=True)['sealed_at']
+        os.utime(report,(sealed+1,sealed+1))
+    else:
+        receipt=old.envelope(active_receipt,cold=True)
+        if corruption=='wrong_first_receipt':receipt['previous_receipt']={'state':'COMPLETE'}
+        elif corruption=='late_capacity':receipt['failed_at']+=30
+        elif corruption=='different_phase':receipt['error_phase']='REPORT_VERIFY'
+        put(active_receipt,receipt,cold=True)
+    with pytest.raises((ValueError,FileNotFoundError)):
+        new.rootless_plan(root)
+    with pytest.raises((ValueError,FileNotFoundError)):
+        new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    assert not archive.exists() and (source/'queue.json').exists() and not calls
+
+
+def test_rootless_capacity_rejects_legacy_and_partial_role_admission(capacity_successor):
+    root,source,archive,_,_,calls=capacity_successor
+    with pytest.raises(ValueError,match='EXPECTED_OWNED_IDS'):
+        new.quarantine(root,admission=admitted,expected_owned_ids=EXPECTED,rootless_admission=True)
+    duplicate = dict(ROOTLESS_IDS,shadow=ROOTLESS_IDS['observer'])
+    with pytest.raises(ValueError,match='EXPECTED_OWNED_IDS'):
+        new.quarantine(root,admission=lambda:{**rootless_admitted(),'owned_ids':duplicate},
+                       expected_owned_ids=duplicate,rootless_admission=True)
+    for key,value in (('rootless_native_fund_handoff_verified',False),('critical_safety_verified',False),
+                      ('owned_stopped',False),('market_closed',False),('lock_held',False),
+                      ('real_orders_sent',1),('ppi_watch_accessed',True),('owned_ids',EXPECTED)):
+        with pytest.raises(ValueError,match='COLD2_QUIESCENCE_REQUIRED'):
+            new.quarantine(root,admission=lambda:{**rootless_admitted(),key:value},
+                           expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    assert not archive.exists() and not calls and (source/'queue.json').exists()
+
+
+def test_rootless_no_capacity_target_does_not_modify_complete_or_other_failed(successor):
+    root,source,archive,_=successor
+    with pytest.raises(ValueError,match='ROOTLESS_CAPACITY_REQUIRED'):
+        new.rootless_plan(root)
+    queue=old.envelope(source/'queue.json',cold=True)
+    put(source/'queue.json',{**queue,'state':'COMPLETE'},cold=True)
+    assert new.rootless_plan(root) is None
+    assert not archive.exists()
+    (source/'queue.json').unlink()
+    assert new.rootless_plan(root) is None
+    assert not archive.exists()
+
+
+def test_rootless_archive_can_be_verified_after_current_moves_without_touching_live_state(capacity_successor):
+    root,source,archive,_,_,calls=capacity_successor
+    plan=new.rootless_plan(root)
+    new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    current='a'*64
+    put(source.parent/'CURRENT.json',{'file':'cut-'+current+'.json.gz','generation_id':current})
+    put(source.parent/('cut-'+current+'.json.gz'),{'report':{'computed_report':{}},
+         'status':{'real_orders_sent':0,'real_routes':'NOT_CALLED'}},zipped=True)
+    put(source.parent/'status.json',{'status':'SHADOW_OBSERVING','real_orders_sent':0,'real_routes':'NOT_CALLED'})
+    current_bytes=(source.parent/'CURRENT.json').read_bytes()
+    assert new.rootless_plan(root) is None
+    result=new.verify_rootless_custody(root,plan)
+    assert result['state']=='PRESERVED' and result['receipt_sha256']==plan['receipt_sha256']
+    assert (source.parent/'CURRENT.json').read_bytes()==current_bytes
+    receipt_path=archive/('receipt-'+ID+'.json')
+    tampered=old.envelope(receipt_path,cold=True)
+    tampered['failed_at']+=1
+    put(receipt_path,tampered,cold=True)
+    with pytest.raises(ValueError,match='ARCHIVE_BINDING_CHANGED'):
+        new.verify_rootless_custody(root,plan)
+
+
+def test_rootless_writer_lock_busy_or_quota_recovery_failure_never_moves_active_pack(capacity_successor,monkeypatch):
+    from rc6_shadow_runtime import cold_audit
+    from rc6_shadow_runtime.persistence import EvidenceFiles
+    root,source,archive,_,_,calls=capacity_successor
+    plan=new.rootless_plan(root)
+    with EvidenceFiles(source.parent):
+        with pytest.raises(BlockingIOError):
+            new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    def fail(*args,**kwargs):raise ValueError('SHADOW_CUSTODY_CAPACITY_REACHED')
+    monkeypatch.setattr(cold_audit,'recover_report_capacity',fail)
+    with pytest.raises(ValueError,match='SHADOW_CUSTODY_CAPACITY_REACHED'):
+        new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    assert not archive.exists() and not calls and new.rootless_plan(root)==plan
+
+
+def test_capacity_report_rename_rechecks_admission_before_any_pack_moves(capacity_successor,monkeypatch):
+    from rc6_shadow_runtime import cold_audit
+    root,source,archive,_,_,calls=capacity_successor
+    state={'market_closed':True}
+    def admission():return {**rootless_admitted(),'market_closed':state['market_closed']}
+    def lose_gate(files,*,directory,before_move,should_abort):
+        state['market_closed']=False
+        before_move()
+        pytest.fail('Capacity recovery must stop before first unauthorized rename')
+    monkeypatch.setattr(cold_audit,'recover_report_capacity',lose_gate)
+    with pytest.raises(ValueError,match='COLD2_QUIESCENCE_REQUIRED'):
+        new.quarantine(root,admission=admission,expected_owned_ids=ROOTLESS_IDS,rootless_admission=True)
+    assert not archive.exists() and not calls and (source/'queue.json').exists()
+
+
+def test_capacity_abort_callback_is_forwarded_without_pack_archive(capacity_successor,monkeypatch):
+    from rc6_shadow_runtime import cold_audit
+    root,source,archive,_,_,calls=capacity_successor
+    seen=[]
+    def cancelled():
+        seen.append('pause_market_lock_readback')
+        return True
+    def recover(files,*,directory,before_move,should_abort):
+        if should_abort():
+            raise ValueError('SHADOW_CUSTODY_CANCELLED')
+        pytest.fail('A cancellation must stop before moving computed reports')
+    monkeypatch.setattr(cold_audit,'recover_report_capacity',recover)
+    with pytest.raises(ValueError,match='SHADOW_CUSTODY_CANCELLED'):
+        new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,
+                       rootless_admission=True,should_abort=cancelled)
+    assert seen==['pause_market_lock_readback'] and not calls and not archive.exists()
+    assert (source/'queue.json').exists()
+
+
+@pytest.mark.parametrize('stage,name', [('pack_moved','manifest-'+ID+'.json'),
+    ('source_manifest-'+ID+'.json_removed','receipt-'+ID+'.json'),
+    ('receipt_durable','queue.json')])
+def test_capacity_refuses_to_unlink_changed_metadata_after_archive_checkpoint(capacity_successor,stage,name):
+    root,source,archive,_,_,calls=capacity_successor
+    def change(at):
+        if at==stage:
+            value=old.envelope(source/name,cold=True)
+            value['changed_after_custody']=True
+            put(source/name,value,cold=True)
+    with pytest.raises(ValueError,match='COLD2_SUCCESSOR_METADATA_CHANGED'):
+        new.quarantine(root,admission=rootless_admitted,expected_owned_ids=ROOTLESS_IDS,
+                       rootless_admission=True,checkpoint=change)
+    assert (source/name).exists() and (source/'queue.json').exists() and (archive/(ID+'.pack')).exists()

@@ -940,3 +940,182 @@ def test_restarted_writer_reclaims_only_abandoned_computed_report_staging(tmp_pa
         assert not staging.exists()
         assert alias.is_symlink()
         assert committed.read_bytes() == b"protected"
+
+
+def _capacity_fixture(tmp_path,monkeypatch):
+    """Real current/prior cuts, complete receipt, six unbound canonical reports."""
+    import random
+    root=tmp_path/'data/paper_v17/artifacts/observer_v17.db/dynamic-shadow'
+    files=p.EvidenceFiles(root)
+    values=lambda seed: {'random_bytes':random.Random(seed).randbytes(24000).hex()}
+    with files:
+        parked,_,_=expire_during_report(files,monkeypatch)
+        c.park_expired(files,'a'*40)
+        prior=seal(files,values(1))
+        prior_receipt=c.drain(files)
+        def cut(reference,when):
+            report={'as_of':when,'real_orders_sent':0,'real_routes':'NOT_CALLED',
+                    'computed_report':reference}
+            status={'as_of':when,'real_orders_sent':0,'real_routes':'NOT_CALLED',
+                    'configuration_fingerprint':'fixed','report_digest':p.digest(report)}
+            return files.publish_generation(report,status)
+        cut(prior,'2026-10-05T13:20:00+00:00')
+        orphans=[files.write_streamed_report(values(seed)) for seed in range(2,8)]
+        with c.Snapshot(files) as snapshot:
+            current=snapshot.seal(values(9),source_as_of='2026-10-05T13:20:30+00:00',configuration='fixed')
+        current_cut=cut(current,'2026-10-05T13:20:30+00:00')
+        # Exact staging capacity failure: previous root fits but the next
+        # canonical gzip cannot coexist. The failed receipt is durable.
+        files.maximum_bytes=files._report_capacity()['bytes']+1024
+        with pytest.raises(ValueError,match='CAPACITY_REACHED'):
+            c.drain(files)
+        with c.Directory(files) as directory:
+            current_manifest=directory.read('manifest-'+current['snapshot_id']+'.json')
+            failure=directory.read('receipt-'+current['snapshot_id']+'.json')
+            assert failure['error_code']=='SHADOW_EVIDENCE_CAPACITY_REACHED'
+            assert failure['error_phase']=='REPORT_WRITE'
+            assert failure['capacity']['byte_limit']==files.maximum_bytes
+            assert failure['capacity']['bytes']>files.maximum_bytes
+    return files,prior_receipt,orphans,current,current_cut,current_manifest,failure
+
+
+def _archive_capacity_cut(files,current,current_cut,manifest):
+    """Canonical same-inode local archive, current pointer remains revoked."""
+    import json
+    import shutil
+    source=files.root/'cold-audit'
+    ident=current['snapshot_id']
+    archive=files.root.parents[3]/'deploy'/('rc6-failed-cold-'+ident)
+    archive.mkdir(parents=True,mode=0o700)
+    for name in ('queue.json','manifest-'+ident+'.json','receipt-'+ident+'.json',ident+'.pack'):
+        os.rename(source/name,archive/name)
+    q={'schema':'rc6.issue624.cold2.successor.v1','state':'QUARANTINED_FAILED',
+       'snapshot_id':ident,'manifest_sha256':p.digest(manifest),
+       'pack_sha256':manifest['pack_sha256'],'pack_bytes':manifest['pack_bytes'],
+       'revoked_cut':current_cut['generation_id'],'old_cut_revoked':True,
+       'real_orders_sent':0,'failed_computed_report':None,
+       'manifest_file_sha256':hashlib.sha256((archive/('manifest-'+ident+'.json')).read_bytes()).hexdigest(),
+       'receipt_sha256':hashlib.sha256((archive/('receipt-'+ident+'.json')).read_bytes()).hexdigest(),
+       'queue_sha256':hashlib.sha256((archive/'queue.json').read_bytes()).hexdigest()}
+    target=archive/'quarantine.json'
+    target.write_text(json.dumps({'payload':q,'digest':p.digest(q)}))
+    target.chmod(0o600)
+    return archive
+
+
+@pytest.mark.parametrize('interrupt',['none','before_move','after_move'])
+def test_capacity_custody_preserves_unbound_reports_and_quarantined_original(tmp_path,monkeypatch,interrupt):
+    files,prior,orphans,current,cut,manifest,failure=_capacity_fixture(tmp_path,monkeypatch)
+    archive=_archive_capacity_cut(files,current,cut,manifest)
+    original={row['file']:(files.root/row['file']).read_bytes() for row in orphans}
+    original_pack=(archive/(current['snapshot_id']+'.pack')).read_bytes()
+    with files:
+        if interrupt!='none':
+            original_rename=os.rename
+            def crash_rename(src,dst,*args,**kw):
+                if isinstance(dst,str) and dst.startswith('computed-') and 'src_dir_fd' in kw:
+                    if interrupt=='after_move':original_rename(src,dst,*args,**kw)
+                    raise OSError('interrupted custody rename')
+                return original_rename(src,dst,*args,**kw)
+            with monkeypatch.context() as patch:
+                patch.setattr(os,'rename',crash_rename)
+                with pytest.raises(OSError,match='interrupted custody'):
+                    with c.Directory(files) as directory:c.recover_report_capacity(files,directory=directory)
+        with c.Directory(files) as directory:c.recover_report_capacity(files,directory=directory)
+        with c.Directory(files,custody=True) as custody:
+            entries=custody.entries()
+            intents={name[7:-5]:custody.read(name) for name,_ in entries if name.startswith('intent-')}
+            assert len(intents)==6 if interrupt!='after_move' else 1<=len(intents)<=6
+            preserved=set()
+            for key,intent in intents.items():
+                assert custody.read('complete-'+key+'.json')['state']=='PRESERVED'
+                with custody.open('computed-'+key+'.json.gz') as stream:
+                    assert stream.read()==original[intent['source_name']]
+                assert not (files.root/intent['source_name']).exists()
+                preserved.add(intent['source_name'])
+                assert c.resolve_custodied_report(files,intent['source_name'],compressed_sha256=intent['compressed_sha256']).read_bytes()==original[intent['source_name']]
+            for name in set(original)-preserved:
+                assert (files.root/name).read_bytes()==original[name]
+        assert (files.root/prior['computed_report']['file']).is_file()
+        assert (archive/(current['snapshot_id']+'.pack')).read_bytes()==original_pack
+        with pytest.raises(ValueError):c.resolve(files,current)
+        # Existing active root cap and pack cap unchanged; next fresh captured
+        # and materialized audit succeeds without relabeling FAILED.
+        fresh=seal(files,{'new_after_capacity_repair':True})
+        receipt=c.drain(files)
+        assert receipt['state']=='COMPLETE' and c.resolve(files,fresh)==receipt
+        assert files._report_capacity()['byte_limit']==files.maximum_bytes
+        with c.Directory(files) as directory,c.Directory(files,custody=True) as custody:
+            assert c._retained_pack_bytes(files,directory)==sum(info.st_size for _,info in custody.entries())+sum(info.st_size for name,info in directory.entries() if name.endswith('.pack'))
+        with c.Directory(files) as directory:c.recover_report_capacity(files,directory=directory)
+
+
+def test_capacity_custody_rejects_corrupt_archive_and_does_not_move_referenced(tmp_path,monkeypatch):
+    files,prior,orphans,current,cut,manifest,failure=_capacity_fixture(tmp_path,monkeypatch)
+    _archive_capacity_cut(files,current,cut,manifest)
+    with files:
+        with c.Directory(files) as directory:c.recover_report_capacity(files,directory=directory)
+        computed=next((files.root/'computed-custody').glob('computed-*.json.gz'))
+        with computed.open('r+b') as stream:
+            stream.write(b'X')
+        with c.Directory(files) as directory:
+            with pytest.raises(ValueError,match='CUSTODY_COMMIT_CHANGED'):
+                c.recover_report_capacity(files,directory=directory)
+        assert (files.root/prior['computed_report']['file']).is_file()
+
+
+def test_capacity_custody_refuses_cancel_or_oversized_archive_without_discard(tmp_path,monkeypatch):
+    files,prior,orphans,current,cut,manifest,failure=_capacity_fixture(tmp_path,monkeypatch)
+    _archive_capacity_cut(files,current,cut,manifest)
+    first=files.root/orphans[0]['file']
+    original=first.read_bytes()
+    with files, c.Directory(files) as directory:
+        with pytest.raises(ValueError,match='CUSTODY_CANCELLED'):
+            c.recover_report_capacity(files,directory=directory,should_abort=lambda:True)
+        assert first.read_bytes()==original
+        monkeypatch.setattr(c,'CUSTODY_LIMIT',first.stat().st_size+1024)
+        with pytest.raises(ValueError,match='CUSTODY_CAPACITY_REACHED'):
+            c.recover_report_capacity(files,directory=directory)
+        assert first.read_bytes()==original
+
+
+def test_aggregate_pack_admission_charges_all_retained_bytes(tmp_path,monkeypatch):
+    with p.EvidenceFiles(tmp_path) as files:
+        old,_,_=expire_during_report(files,monkeypatch)
+        c.park_expired(files,'a'*40)
+        with c.Directory(files) as directory:
+            existing=c._retained_pack_bytes(files,directory)
+        monkeypatch.setattr(c,'PACK_LIMIT',existing+256)
+        with pytest.raises(ValueError,match='PACK_QUOTA'):
+            seal(files,{'random':'z'*500})
+        assert (tmp_path/'cold-audit'/(old['snapshot_id']+'.pack')).is_file()
+
+
+@pytest.mark.parametrize('capability',['unsupported','oserror','available'])
+def test_failed_pack_cache_hint_is_advisory_after_first_failure(tmp_path,monkeypatch,capability):
+    with p.EvidenceFiles(tmp_path) as files:
+        ref=seal(files)
+        pack=tmp_path/'cold-audit'/(ref['snapshot_id']+'.pack')
+        original=pack.read_bytes()
+        called=[]
+        with monkeypatch.context() as patch:
+            if capability=='unsupported':
+                patch.delattr(os,'posix_fadvise',raising=False)
+            else:
+                def advise(fd,offset,length,mode):
+                    called.append((os.fstat(fd).st_ino,offset,length,mode))
+                    if capability=='oserror':raise OSError('unsupported filesystem')
+                patch.setattr(os,'posix_fadvise',advise,raising=False)
+            writer=files.write_streamed_report
+            def fail(value):
+                raise ValueError('SHADOW_EVIDENCE_CAPACITY_REACHED')
+            patch.setattr(files,'write_streamed_report',fail)
+            with pytest.raises(ValueError,match='CAPACITY_REACHED'):
+                c.drain(files)
+        assert pack.read_bytes()==original
+        with c.Directory(files) as directory:
+            failure=directory.read('receipt-'+ref['snapshot_id']+'.json')
+            assert failure['error_code']=='SHADOW_EVIDENCE_CAPACITY_REACHED'
+            assert failure['error_phase']=='REPORT_WRITE'
+        assert len(called)==(0 if capability=='unsupported' else 1)
+        if called:assert called[0][:3]==(pack.stat().st_ino,0,0)

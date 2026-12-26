@@ -29,6 +29,13 @@ NAME = re.compile(r'(?:queue\.json|(?:manifest|receipt)-[a-f0-9]{32}\.json|[a-f0
 IDENT = re.compile('[a-f0-9]{32}')
 PARKING_RECORD = re.compile(r'cold-expired-[a-f0-9]{40}\.json')
 PARKING_SCHEMA = 'rc6.cold-expired.v1'
+# Active root128/pack512/external64 limits are unchanged. Custody is private
+# same-filesystem preservation with a 64 MiB sublimit charged against the
+# existing PACK_LIMIT (not a new allowance). A full archive blocks, no purge.
+CUSTODY_LIMIT = 64 * 1024**2
+CUSTODY_NAMES = re.compile(r'(?:intent|complete)-[a-f0-9]{64}\.json|computed-[a-f0-9]{64}\.json\.gz|\.write-[a-f0-9]{32}\.tmp')
+COMPUTED_NAME = re.compile(r'computed-([a-f0-9]{64})\.json\.gz')
+CUSTODY_SCHEMA = 'rc6.cold-computed-custody.v1'
 
 
 def _native():
@@ -59,8 +66,9 @@ def _guard(root, *, memory=True):
 
 class Directory:
     """Anchor all private I/O to a checked directory fd, including rename."""
-    def __init__(self, files, *, create=False):
-        self.files, self.root = files, files.root / 'cold-audit'
+    def __init__(self, files, *, create=False, custody=False):
+        self.files, self.root = files, files.root / ('computed-custody' if custody else 'cold-audit')
+        self.allowed_names = CUSTODY_NAMES if custody else NAME
         if create:
             if files.lock is None:
                 raise ValueError('SHADOW_COLD_WRITER_REQUIRED')
@@ -81,7 +89,7 @@ class Directory:
         os.close(self.fd)
 
     def check(self, name, *, write=False):
-        if not isinstance(name, str) or NAME.fullmatch(name) is None:
+        if not isinstance(name, str) or self.allowed_names.fullmatch(name) is None:
             raise ValueError('SHADOW_COLD_BASENAME_REQUIRED')
         info = self.root.lstat()
         if (not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != self.identity
@@ -195,10 +203,12 @@ class SnapshotValue(CanonicalJSONStream):
 
 class Snapshot:
     """One cut's complete actual input, captured at original final-use sites."""
-    def __init__(self, files, *, should_abort=None):
-        if should_abort is not None and not callable(should_abort):
+    def __init__(self, files, *, should_abort=None, custody_should_abort=None):
+        if (should_abort is not None and not callable(should_abort)
+                or custody_should_abort is not None and not callable(custody_should_abort)):
             raise ValueError('SHADOW_COLD_CANCEL_CALLBACK_INVALID')
         self.should_abort = should_abort or (lambda: False)
+        self.custody_should_abort = custody_should_abort or self.should_abort
         self.files = files
         self.ident = uuid.uuid4().hex
         self.temp = '.capture-' + self.ident + '.tmp'
@@ -215,6 +225,10 @@ class Snapshot:
         self.directory = Directory(self.files, create=True)
         try:
             ensure_idle(self.files, directory=self.directory)
+            recover_report_capacity(self.files, directory=self.directory, should_abort=self.custody_should_abort)
+            self.retained_pack_bytes = _retained_pack_bytes(self.files, self.directory)
+            if self.retained_pack_bytes >= PACK_LIMIT:
+                raise ValueError('SHADOW_COLD_PACK_QUOTA')
             if shutil.disk_usage(self.files.root).free < RESERVE + (512 + 64) * 1024**2:
                 raise ValueError('SHADOW_COLD_DISK_ADMISSION_BLOCKED')
             # Anonymous until sealed: no mutable pathname can be copied or
@@ -260,7 +274,7 @@ class Snapshot:
             raise ValueError('SHADOW_COLD_FRAME_BOUND')
         frame = FRAME.pack(kind, len(raw)) + hashlib.sha256(raw).digest() + raw
         if (type(self.external_bytes) is not int or not 0 <= self.external_bytes <= 64*1024**2
-                or self.total_bytes + len(frame) > PACK_LIMIT):
+                or self.retained_pack_bytes + self.total_bytes + len(frame) > PACK_LIMIT):
             raise ValueError('SHADOW_COLD_PACK_QUOTA')
         if self.total_bytes-self.last_sync+len(frame) > 8*1024**2:
             if self.should_abort():
@@ -499,6 +513,428 @@ def _expand(directory, name, desc, segments, *, depth=0, check=None,
                 raise ValueError('SHADOW_COLD_FRAME_TYPE')
 
 
+def _retained_pack_bytes(files,directory):
+    retained = sum(info.st_size for name,info in directory.entries() if name.endswith(('.pack','.tmp')))
+    path=files.root/'computed-custody'
+    if path.exists() or path.is_symlink():
+        with Directory(files,custody=True) as custody:
+            entries=custody.entries()
+            archived=sum(info.st_size for _,info in entries)
+            if archived > min(CUSTODY_LIMIT,files.maximum_bytes):
+                raise ValueError('SHADOW_CUSTODY_CAPACITY_REACHED')
+            retained += archived
+    return retained
+
+
+def _archived_capacity_cut(files, reference, ident, check):
+    """Exactly the canonical stopped deploy archive, never arbitrary missing refs."""
+    snapshot=reference.get('snapshot_id')
+    root=files.root
+    if (not isinstance(snapshot,str) or not IDENT.fullmatch(snapshot) or
+            root.name != 'dynamic-shadow' or root.parent.name != 'observer_v17.db' or
+            root.parents[1].name != 'artifacts' or root.parents[2].name != 'paper_v17'):
+        raise ValueError('SHADOW_CUSTODY_ARCHIVED_CUT_UNVERIFIED')
+    from scripts import rc6_cold2_quarantine as archive_reader
+    deploy=root.parents[3]/'deploy'
+    archive=deploy/('rc6-failed-cold-'+snapshot)
+    for path in (deploy,archive):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError('SHADOW_CUSTODY_ARCHIVED_CUT_UNVERIFIED')
+    archive_reader.directory(archive)
+    q=archive_reader.envelope(archive/'quarantine.json')
+    metadata_paths={'manifest_file_sha256':archive/('manifest-'+snapshot+'.json'),
+                    'receipt_sha256':archive/('receipt-'+snapshot+'.json'),
+                    'queue_sha256':archive/'queue.json'}
+    m=archive_reader.envelope(metadata_paths['manifest_file_sha256'],cold=True)
+    receipt=archive_reader.envelope(metadata_paths['receipt_sha256'],cold=True)
+    queue=archive_reader.envelope(metadata_paths['queue_sha256'],cold=True)
+    for field,path in metadata_paths.items():
+        if q.get(field) != archive_reader.sha(path):
+            raise ValueError('SHADOW_CUSTODY_ARCHIVED_METADATA_CHANGED')
+    pack=archive/(snapshot+'.pack')
+    info=archive_reader.regular(pack,bound=PACK_LIMIT)
+    if (q.get('schema') != 'rc6.issue624.cold2.successor.v1' or q.get('state') != 'QUARANTINED_FAILED'
+            or q.get('snapshot_id') != snapshot or q.get('revoked_cut') != ident
+            or q.get('old_cut_revoked') is not True or type(q.get('real_orders_sent')) is not int
+            or q['real_orders_sent'] != 0 or q.get('failed_computed_report') is not None
+            or p.digest(m) != reference.get('manifest_sha256') or p.digest(m) != q.get('manifest_sha256')
+            or m.get('epoch') != EPOCH or m.get('snapshot_id') != snapshot
+            or m.get('pack') != pack.name or m.get('pack_bytes') != info.st_size
+            or m.get('deadline_at') != m.get('sealed_at',0)+DEADLINE
+            or m.get('deadline_at') != reference.get('deadline_at')
+            or m.get('source_as_of') != reference.get('source_as_of')
+            or m.get('configuration_fingerprint') != reference.get('configuration_fingerprint')
+            or m.get('pack_sha256') != q.get('pack_sha256') or q.get('pack_bytes') != info.st_size
+            or _identity(info)[:4] != m.get('pack_identity',[])[:4]
+            or receipt.get('state') != 'FAILED' or receipt.get('snapshot_id') != snapshot
+            or receipt.get('manifest_sha256') != p.digest(m)
+            or receipt.get('error_code') != 'SHADOW_EVIDENCE_CAPACITY_REACHED'
+            or receipt.get('error_phase') != 'REPORT_WRITE'
+            or not m['sealed_at'] <= receipt.get('failed_at',0) <= m['deadline_at']
+            or queue.get('state') != 'FAILED' or queue.get('snapshot_id') != snapshot
+            or queue.get('manifest_sha256') != p.digest(m)):
+        raise ValueError('SHADOW_CUSTODY_ARCHIVED_CUT_UNVERIFIED')
+    # Host archive operation already hashed every original byte. Rechecking
+    # sealed inode/mtime and full digest here occurs only when new local
+    # custody is actually required, never on normal healthy/OPEN cadence.
+    with pack.open('rb',buffering=0) as stream:
+        if _hash(stream,guard=check) != m['pack_sha256']:
+            raise ValueError('SHADOW_CUSTODY_ARCHIVED_PACK_CHANGED')
+    return receipt
+
+
+def _custody_refs(files, directory, check):
+    """Verify retained cuts and *all* receipts before considering a report unbound."""
+    refs, verify_windows = set(), []
+    cuts = sorted(files.root.glob('cut-*.json.gz'))
+    if len(cuts) > p.DASHBOARD_GENERATIONS_RETAINED + 1:
+        raise ValueError('SHADOW_CUSTODY_CUT_BOUND')
+    pointer = files.read('CURRENT.json')
+    if bool(pointer) != bool(cuts) or pointer and pointer.get('file') not in {x.name for x in cuts}:
+        raise ValueError('SHADOW_CUSTODY_CURRENT_UNVERIFIED')
+    for path in cuts:
+        check()
+        if not re.fullmatch(r'cut-[a-f0-9]{64}\.json\.gz', path.name):
+            raise ValueError('SHADOW_CUSTODY_CUT_IDENTITY')
+        # Dashboard cut publication bounds raw envelope to 4 MiB.
+        cut = p.EvidenceFiles(files.root,payload_limit=4*1024**2).read(path.name)
+        manifest = cut['manifest']
+        ident = path.name[4:-8]
+        if manifest['generation_id'] != ident:
+            raise ValueError('SHADOW_CUSTODY_CUT_IDENTITY')
+        for role in ('report','status'):
+            member = cut[role]
+            if (member['generation_id'] != ident or member['real_routes'] != 'NOT_CALLED'
+                    or type(member['real_orders_sent']) is not int or member['real_orders_sent'] != 0
+                    or member.get('source_watermark') != manifest.get('source_watermark')
+                    or member.get('as_of') != manifest.get('source_watermark',{}).get('as_of')
+                    or member.get('configuration_fingerprint') != manifest.get('configuration_fingerprint')
+                    or p.digest(member) != manifest['files'][role]['payload_digest']):
+                raise ValueError('SHADOW_CUSTODY_CUT_BINDING')
+        if path.name == pointer['file'] and (pointer['manifest_sha256'] != p.digest(manifest)
+                or pointer['generation_id'] != ident or pointer['sequence'] != manifest['sequence']):
+            raise ValueError('SHADOW_CUSTODY_CURRENT_UNVERIFIED')
+        reference = cut['report'].get('computed_report')
+        if not isinstance(reference, dict):
+            raise ValueError('SHADOW_CUSTODY_CUT_REFERENCE')
+        if reference.get('schema') == 'rc6.computed-audit-reference.v2':
+            if (reference.get('source_as_of') != cut['status']['as_of']
+                    or reference.get('configuration_fingerprint') != manifest.get('configuration_fingerprint')):
+                raise ValueError('SHADOW_CUSTODY_CUT_REFERENCE')
+            snapshot=reference.get('snapshot_id')
+            if not isinstance(snapshot,str) or not IDENT.fullmatch(snapshot):
+                raise ValueError('SHADOW_CUSTODY_CUT_RECEIPT_UNVERIFIED')
+            manifest_path='manifest-'+snapshot+'.json'
+            receipt_path='receipt-'+snapshot+'.json'
+            if directory.read(manifest_path) is None and directory.read(receipt_path) is None:
+                # CURRENT or previous retained cut can be the specifically
+                # revoked CAPACITY archive. Other missing references fail.
+                _archived_capacity_cut(files,reference,ident,check)
+            else:
+                m = _manifest(directory, reference)
+                receipt = directory.read(receipt_path)
+                if (receipt is None or receipt.get('manifest_sha256')!=p.digest(m)
+                        or receipt.get('snapshot_id') != snapshot):
+                    raise ValueError('SHADOW_CUSTODY_CUT_RECEIPT_UNVERIFIED')
+        elif (COMPUTED_NAME.fullmatch(str(reference.get('file','')))
+                and reference.get('sha256') == COMPUTED_NAME.fullmatch(reference['file']).group(1)):
+            refs.add(reference['file'])
+        else:
+            raise ValueError('SHADOW_CUSTODY_CUT_REFERENCE')
+    for name, _ in directory.entries():
+        check()
+        if not name.startswith('receipt-'):
+            continue
+        receipt = directory.read(name)
+        ident = name[8:-5]
+        if receipt.get('snapshot_id') != ident:
+            raise ValueError('SHADOW_CUSTODY_RECEIPT_IDENTITY')
+        state = receipt.get('state')
+        if state == 'ABORTED_UNPUBLISHED':
+            continue
+        if state not in ('COMPLETE','FAILED'):
+            raise ValueError('SHADOW_CUSTODY_RECEIPT_STATE')
+        # COMPLETE and FAILED receipts both remain evidence; a previous
+        # COMPLETE embedded by a failed re-verification also retains a report.
+        m = _manifest(directory, receipt)
+        for row in (receipt,receipt.get('previous_receipt',{})):
+            record = row.get('computed_report')
+            if record is not None:
+                if not COMPUTED_NAME.fullmatch(str(record.get('file',''))):
+                    raise ValueError('SHADOW_CUSTODY_RECEIPT_REFERENCE')
+                refs.add(record['file'])
+                if row.get('state') == 'COMPLETE' and state == 'COMPLETE':
+                    stream, identity = _report_identity(files, record)
+                    with stream:
+                        if identity != row.get('computed_identity'):
+                            raise ValueError('SHADOW_CUSTODY_BOUND_REPORT_CHANGED')
+        # A failed REPORT_VERIFY may not name its already written gzip.
+        # Do not move any report in that failure's original write window.
+        if (state == 'FAILED' and receipt.get('error_phase') == 'REPORT_VERIFY'):
+            failed_at = receipt.get('failed_at')
+            if type(failed_at) not in (int,float) or failed_at < m['sealed_at']:
+                raise ValueError('SHADOW_CUSTODY_FAILURE_CLOCK')
+            verify_windows.append((m['sealed_at'],failed_at+5))
+    return refs, verify_windows
+
+
+def _private_report(rootfd, name, owner):
+    fd = os.open(name, os.O_RDONLY|os.O_NOFOLLOW, dir_fd=rootfd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != owner or stat.S_IMODE(info.st_mode)&0o077:
+        os.close(fd)
+        raise ValueError('SHADOW_CUSTODY_PRIVATE_REPORT_REQUIRED')
+    return os.fdopen(fd,'rb'),info
+
+
+def _report_checksums(stream, raw_digest, check):
+    """Verify both compressed bytes and canonical content-address; bounded I/O."""
+    if not 0 < os.fstat(stream.fileno()).st_size <= CUSTODY_LIMIT:
+        raise ValueError('SHADOW_CUSTODY_REPORT_BOUND')
+    before = _identity(os.fstat(stream.fileno()))
+    compressed = _hash(stream, guard=check)
+    stream.seek(0)
+    hashed, raw_bytes = hashlib.sha256(), 0
+    with gzip.GzipFile(fileobj=stream,mode='rb') as zipped:
+        while chunk := zipped.read(BLOCK):
+            raw_bytes += len(chunk)
+            if raw_bytes > PACK_LIMIT:
+                raise ValueError('SHADOW_CUSTODY_REPORT_BOUND')
+            hashed.update(chunk)
+            check()
+    if hashed.hexdigest() != raw_digest or _identity(os.fstat(stream.fileno())) != before:
+        raise ValueError('SHADOW_CUSTODY_REPORT_HASH')
+    return compressed, raw_bytes
+
+
+def _write_immutable(directory, name, payload):
+    old = directory.read(name)
+    if old is None:
+        directory.write(name,payload)
+    elif old != payload:
+        raise ValueError('SHADOW_CUSTODY_RECORD_CHANGED')
+
+
+def _move_custody(files, custody, rootfd, intent, refs, verify_windows, check, before_move=lambda:None):
+    key = p.digest(intent)
+    source = intent['source_name']
+    target = 'computed-'+key+'.json.gz'
+    if (set(intent)!={'schema','source_name','identity','compressed_bytes','compressed_sha256','raw_bytes','raw_sha256'}
+            or intent.get('schema') != CUSTODY_SCHEMA or
+            type(intent.get('identity')) is not list or len(intent['identity'])!=5
+            or any(type(x) is not int or x<0 for x in intent['identity'])
+            or not re.fullmatch('[a-f0-9]{64}',str(intent.get('compressed_sha256','')))
+            or type(intent.get('raw_bytes')) is not int or not 0<intent['raw_bytes']<=PACK_LIMIT
+            or not COMPUTED_NAME.fullmatch(source) or
+            intent.get('raw_sha256') != COMPUTED_NAME.fullmatch(source).group(1)
+            or intent.get('identity',[None])[2] != intent.get('compressed_bytes')):
+        raise ValueError('SHADOW_CUSTODY_INTENT_BINDING')
+    completion = custody.read('complete-'+key+'.json')
+    def destination():
+        try:
+            return _private_report(custody.fd,target,custody.owner_uid)
+        except FileNotFoundError:
+            return None
+    dest = destination()
+    if completion is not None:
+        if dest is None:
+            raise ValueError('SHADOW_CUSTODY_REPORT_MISSING')
+        stream,info = dest
+        with stream:
+            if completion != {'schema':CUSTODY_SCHEMA,'intent_sha256':key,'state':'PRESERVED',
+                               'identity':_identity(info)}:
+                raise ValueError('SHADOW_CUSTODY_COMMIT_CHANGED')
+        return
+    if dest is None:
+        if source in refs:
+            raise ValueError('SHADOW_CUSTODY_REFERENCED')
+        stream,info = _private_report(rootfd,source,custody.owner_uid)
+        with stream:
+            if (_identity(info) != intent['identity'] or
+                    any(low <= info.st_mtime_ns/1e9 <= high for low,high in verify_windows)
+                    or _hash(stream,guard=check) != intent['compressed_sha256']):
+                raise ValueError('SHADOW_CUSTODY_SOURCE_CHANGED')
+        # Existing exclusive writer, private checked namespace, same-device
+        # atomic rename. No unlink or copy-delete of original report bytes.
+        check(force=True)
+        before_move()
+        check(force=True)
+        custody.check(target,write=True)
+        os.rename(source,target,src_dir_fd=rootfd,dst_dir_fd=custody.fd)
+        os.fsync(rootfd)
+        os.fsync(custody.fd)
+        dest = destination()
+    stream,info = dest
+    with stream:
+        # Rename changes ctime; original dev/inode/size/mtime and exact bytes
+        # still bind the intent. Completion captures the new physical ctime.
+        if (_identity(info)[:4] != intent['identity'][:4] or
+                _hash(stream,guard=check) != intent['compressed_sha256']):
+            raise ValueError('SHADOW_CUSTODY_DESTINATION_CHANGED')
+    check(force=True)
+    _write_immutable(custody,'complete-'+key+'.json',
+                     {'schema':CUSTODY_SCHEMA,'intent_sha256':key,
+                      'state':'PRESERVED','identity':_identity(info)})
+
+
+def recover_report_capacity(files, *, directory, should_abort=None, before_move=lambda:None):
+    """Before a new HOT capture, preserve unbound legacy reports on pressure.
+
+    No existing live limit is raised. A full archive, invalid reference, or
+    unresolved transaction fails closed before a new sealed input is created.
+    The archive is only used by COLD owners holding the existing writer lock.
+    """
+    if files.lock is None:
+        raise ValueError('SHADOW_COLD_WRITER_REQUIRED')
+    if should_abort is not None and not callable(should_abort) or not callable(before_move):
+        raise ValueError('SHADOW_CUSTODY_ABORT_CALLBACK_INVALID')
+    deadline, last_checked=time.monotonic()+DEADLINE,0.0
+    def check(force=False):
+        nonlocal last_checked
+        now=time.monotonic()
+        if now>deadline:
+            raise ValueError('SHADOW_CUSTODY_DEADLINE')
+        if force or now-last_checked >= .25:
+            if should_abort is not None and should_abort():
+                raise ValueError('SHADOW_CUSTODY_CANCELLED')
+            _guard(files.root)
+            last_checked=now
+    computed = []
+    for path in files.root.glob('computed-*.json.gz'):
+        if not COMPUTED_NAME.fullmatch(path.name):
+            raise ValueError('SHADOW_CUSTODY_COMPUTED_NAME')
+        info = path.lstat()
+        computed.append((path.name,info.st_size,info.st_mtime_ns/1e9))
+    floor = max((size for _,size,_ in computed),default=0)
+    cap = files._report_capacity(staged_entry=True)
+    pressure = cap['entries'] > cap['entry_limit'] or cap['bytes'] + floor > cap['byte_limit']
+    exists = (files.root/'computed-custody').exists() or (files.root/'computed-custody').is_symlink()
+    if not pressure and not exists:
+        return
+    # Avoid full cut/receipt scans on a healthy cadence; only pressure and
+    # actual unfinished archival intents trigger a bounded reconciliation.
+    if exists and not pressure:
+        with Directory(files,custody=True) as custody:
+            names = {n for n,_ in custody.entries()}
+            intent_keys={n[7:-5] for n in names if n.startswith('intent-')}
+            expected={kind+key+suffix for key in intent_keys for kind,suffix in
+                      (('intent-','.json'),('complete-','.json'),('computed-','.json.gz'))}
+            if names==expected:
+                for key in intent_keys:
+                    intent=custody.read('intent-'+key+'.json')
+                    if p.digest(intent)!=key:
+                        raise ValueError('SHADOW_CUSTODY_INTENT_HASH')
+                    # Already committed: metadata identity only, never reread
+                    # the report bytes on healthy operational cadences.
+                    _move_custody(files,custody,None,intent,set(),[],check)
+                return
+    check(force=True)
+    refs, windows = _custody_refs(files,directory,check)
+    rootfd = os.open(files.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        rootinfo = os.fstat(rootfd)
+        if rootinfo.st_uid != os.getuid() or stat.S_IMODE(rootinfo.st_mode)&0o022:
+            raise ValueError('SHADOW_CUSTODY_ROOT_PRIVATE_REQUIRED')
+        with Directory(files,create=True,custody=True) as custody:
+            if os.fstat(custody.fd).st_dev != rootinfo.st_dev:
+                raise ValueError('SHADOW_CUSTODY_SAME_FILESYSTEM_REQUIRED')
+            entries = custody.entries()
+            if len(entries) > 512 or sum(info.st_size for _,info in entries) > min(CUSTODY_LIMIT,files.maximum_bytes):
+                raise ValueError('SHADOW_CUSTODY_CAPACITY_REACHED')
+            intents = {}
+            for name,_ in entries:
+                if name.startswith('.write-'):
+                    # Only the abandoned staging file of this exclusive
+                    # writer; not an original report or committed record.
+                    before_move()
+                    custody.remove(name)
+                elif name.startswith('intent-') and name.endswith('.json'):
+                    intent = custody.read(name)
+                    if name != 'intent-'+p.digest(intent)+'.json':
+                        raise ValueError('SHADOW_CUSTODY_INTENT_HASH')
+                    intents[name[7:-5]] = intent
+            for name,_ in custody.entries():
+                if name.startswith('computed-') or name.startswith('complete-'):
+                    key = name.split('-',1)[1].split('.')[0]
+                    if key not in intents:
+                        raise ValueError('SHADOW_CUSTODY_ORPHAN')
+            for intent in intents.values():
+                if _retained_pack_bytes(files,directory)>PACK_LIMIT:
+                    raise ValueError('SHADOW_CUSTODY_CAPACITY_REACHED')
+                _move_custody(files,custody,rootfd,intent,refs,windows,check,before_move)
+            if pressure:
+                # Preserve all current pressure candidates, not the active
+                # generation, any direct legacy cut, or any receipt witness.
+                for name,size,mtime in computed:
+                    if name in refs or any(low <= mtime <= high for low,high in windows):
+                        continue
+                    try:
+                        stream,info = _private_report(rootfd,name,custody.owner_uid)
+                    except FileNotFoundError:
+                        continue  # A durable intent reconciled it just above.
+                    with stream:
+                        compressed, raw_bytes = _report_checksums(stream,COMPUTED_NAME.fullmatch(name).group(1),check)
+                        intent = {'schema':CUSTODY_SCHEMA,'source_name':name,
+                                  'identity':_identity(info),'compressed_bytes':info.st_size,
+                                  'compressed_sha256':compressed,'raw_bytes':raw_bytes,
+                                  'raw_sha256':COMPUTED_NAME.fullmatch(name).group(1)}
+                    entries = custody.entries()
+                    # Reserve bounded metadata staging and the moved report
+                    # before publishing the intent. No disk allocation of
+                    # report bytes occurs (same-inode move).
+                    if (len(entries)+4 > 512 or
+                            sum(item.st_size for _,item in entries)+size+4096 > min(CUSTODY_LIMIT,files.maximum_bytes)
+                            or _retained_pack_bytes(files,directory)+size+4096 > PACK_LIMIT):
+                        raise ValueError('SHADOW_CUSTODY_CAPACITY_REACHED')
+                    check(force=True)
+                    key=p.digest(intent)
+                    _write_immutable(custody,'intent-'+key+'.json',intent)
+                    _move_custody(files,custody,rootfd,intent,refs,windows,check,before_move)
+            room = files._report_capacity(staged_entry=True)
+            files._check_report_capacity({**room,'bytes':room['bytes']+floor})
+    finally:
+        os.close(rootfd)
+
+
+def resolve_custodied_report(files, name, *, compressed_sha256=None):
+    """Explicit local historical lookup, never a live health/decision endpoint.
+
+    Require exact canonical name and optional compressed hash, verify durable
+    intent/completion and both original content hashes. Ambiguity fails closed.
+    Returns only a private local path; no report payload or source clock change.
+    """
+    if (not isinstance(name,str) or COMPUTED_NAME.fullmatch(name) is None
+            or compressed_sha256 is not None and
+                (not isinstance(compressed_sha256,str) or not re.fullmatch('[a-f0-9]{64}',compressed_sha256))):
+        raise ValueError('SHADOW_CUSTODY_LOOKUP_INVALID')
+    candidates=[]
+    with Directory(files,custody=True) as custody:
+        for item,_ in custody.entries():
+            if not item.startswith('intent-'):
+                continue
+            intent=custody.read(item)
+            key=p.digest(intent)
+            if item != 'intent-'+key+'.json':
+                raise ValueError('SHADOW_CUSTODY_INTENT_HASH')
+            if intent.get('source_name')!=name or (compressed_sha256 is not None
+                    and intent.get('compressed_sha256')!=compressed_sha256):
+                continue
+            # Metadata validation on the immutable completion record.
+            if custody.read('complete-'+key+'.json') is None:
+                raise ValueError('SHADOW_CUSTODY_LOOKUP_UNCOMMITTED')
+            _move_custody(files,custody,None,intent,set(),[],lambda **kw:None)
+            candidates.append((intent,key))
+        if len(candidates)!=1:
+            raise ValueError('SHADOW_CUSTODY_LOOKUP_NOT_UNIQUE')
+        intent,key=candidates[0]
+        target='computed-'+key+'.json.gz'
+        with custody.open(target) as stream:
+            if _report_checksums(stream,COMPUTED_NAME.fullmatch(name).group(1),
+                                 lambda:_guard(files.root)) != (intent['compressed_sha256'],intent['raw_bytes']):
+                raise ValueError('SHADOW_CUSTODY_DESTINATION_CHANGED')
+        return custody.root/target
+
+
 def _manifest(directory, reference):
     ident = reference.get('snapshot_id')
     if not isinstance(ident, str) or not IDENT.fullmatch(ident):
@@ -530,6 +966,19 @@ def _pack_identity(directory, manifest):
     with directory.open(manifest['pack']) as stream:
         if _identity(os.fstat(stream.fileno())) != manifest['pack_identity']:
             raise ValueError('SHADOW_COLD_SEALED_INPUT_CHANGED')
+
+
+def _release_pack_clean_cache(directory, manifest):
+    """Advisory reclaim only for verified immutable failed pack; no global cache drop."""
+    if not hasattr(os,'posix_fadvise') or not hasattr(os,'POSIX_FADV_DONTNEED'):
+        return
+    try:
+        with directory.open(manifest['pack']) as stream:
+            if _identity(os.fstat(stream.fileno())) == manifest['pack_identity']:
+                os.posix_fadvise(stream.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+    except (OSError,ValueError):
+        # Never obscure the durable first failure or claim cache reclamation.
+        pass
 
 
 def _report_identity(files, record):
@@ -691,7 +1140,7 @@ def ensure_idle(files, *, directory=None):
         raise ValueError('SHADOW_COLD_PENDING_BACKPRESSURE')
     if queue and queue.get('state') != 'COMPLETE':
         raise ValueError('SHADOW_COLD_QUEUE_STATE')
-    if sum(info.st_size for name, info in directory.entries() if name.endswith(('.pack', '.tmp'))) > PACK_LIMIT:
+    if _retained_pack_bytes(files,directory) > PACK_LIMIT:
         raise ValueError('SHADOW_COLD_PACK_QUOTA')
 
 
@@ -820,9 +1269,23 @@ def drain(files):
                                'manifest_sha256': queue.get('manifest_sha256'),
                                'failed_at': time.time(), 'error_class': type(exc).__name__,
                                'error_code': _failure_code(exc), 'error_phase': phase[0]}
+                    capacity = getattr(exc, 'rc6_capacity', None)
+                    if (_failure_code(exc) == 'SHADOW_EVIDENCE_CAPACITY_REACHED'
+                            and isinstance(capacity, dict)
+                            and set(capacity) == {'entries','entry_limit','bytes','byte_limit','staged_bytes'}
+                            and all(type(v) is int and v >= 0 for v in capacity.values())):
+                        failure['capacity'] = capacity
                     if prior is not None:
                         failure['previous_receipt'] = prior
                     directory.write(name, failure)
+                    # A complete COLD read of a failed ~230 MiB retained pack
+                    # otherwise leaves its inactive page cache charged to
+                    # SHADOW on a small shared host. Never discard the file.
+                    if phase[0] in ('REPORT_WRITE','REPORT_VERIFY'):
+                        try:
+                            _release_pack_clean_cache(directory,_manifest(directory,queue))
+                        except (OSError,ValueError,KeyError,TypeError):
+                            pass
                 if queue.get('state') != 'FAILED':
                     directory.write('queue.json', {**queue, 'state': 'FAILED'})
         raise

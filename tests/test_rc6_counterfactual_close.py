@@ -421,3 +421,188 @@ def test_specialized_native_clocks_do_not_turn_causal_signals_into_late_quotes(s
     view = close.read_page(as_of=NOW, offset=0, limit=50)
     assert view["counts"]["INSUFFICIENT_EVIDENCE"] == 3 * len(expected)
     assert {r["decision_key"]: r["reason"] for r in view["rows"]} == expected
+
+
+def test_expired_manifest_clock_does_not_interrupt_later_profile_processing(source, monkeypatch):
+    from types import SimpleNamespace
+
+    _, db = source
+    for i in range(130):
+        add(db, f"{i:03d}")
+    db.commit()
+    clock = [0.0]
+    monkeypatch.setattr(close, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    insert = close._insert_result
+    identity = close.identity_from_connection
+    observed = []
+
+    def delayed_projection(*args):
+        result = insert(*args)
+        clock[0] = 21.0  # More than the old manifest's leaked absolute deadline.
+        return result
+
+    def identity_probe(read):
+        if clock[0]:
+            observed.append(read.execute("""WITH RECURSIVE n(x) AS
+                   (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048)
+                   SELECT SUM(x) FROM n""").fetchone()[0])
+        return identity(read)
+
+    monkeypatch.setattr(close, "_insert_result", delayed_projection)
+    monkeypatch.setattr(close, "identity_from_connection", identity_probe)
+    result = close.materialize(at=NOW)
+    assert result["decisions"] == result["inspected"] == 130
+    assert observed and all(x == 2048*2049//2 for x in observed)
+
+
+def test_manifest_budget_is_shared_and_clears_handler_before_further_work(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    monkeypatch.setattr(close, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    query = """WITH RECURSIVE n(x) AS
+        (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048) SELECT SUM(x) FROM n"""
+    with closing(sqlite3.connect(":memory:")) as read:
+        budget = close._ReadBudget(read, 75)
+        budget.start_manifest()
+        with budget.reading("SOURCE_MANIFEST_CLOCKS"):
+            clock[0] = 12
+            assert read.execute("SELECT 1").fetchone()[0] == 1
+        clock[0] = 18  # Digest/parse work spends the same manifest wall allowance.
+        assert read.execute(query).fetchone()[0] == 2048*2049//2
+        with pytest.raises(close.CloseBudgetError, match="DECISION_SESSION_READ_BUDGET") as fail:
+            with budget.reading("SOURCE_MANIFEST_HASHES"):
+                clock[0] = 21
+                read.execute(query).fetchone()
+        assert fail.value.failure_phase == "SOURCE_MANIFEST_HASHES"
+        assert read.execute(query).fetchone()[0] == 2048*2049//2
+        with budget.reading("SOURCE_IDENTITY_RECHECK"):
+            assert read.execute(query).fetchone()[0] == 2048*2049//2
+        with pytest.raises(close.CloseBudgetError, match="DECISION_SESSION_READ_BUDGET"):
+            with budget.reading("SOURCE_MANIFEST_CLOCKS"):
+                pytest.fail("A second manifest batch must not renew its deadline")
+        with pytest.raises(close.CloseBudgetError, match="DECISION_SESSION_READ_BUDGET") as query_failure:
+            with budget.reading("SOURCE_FACTUAL_FOLLOWUP"):
+                clock[0] = 42
+                read.execute(query).fetchone()
+        assert query_failure.value.failure_phase == "SOURCE_FACTUAL_FOLLOWUP"
+        clock[0] = 75
+        with pytest.raises(close.CloseBudgetError, match="COUNTERFACTUAL_PROCESSING_TIME_BUDGET"):
+            with budget.reading("SOURCE_IDENTITY_RECHECK"):
+                pytest.fail("No phase may renew the overall deadline")
+
+
+def test_processing_deadline_blocks_new_generation_and_retains_prior_evidence(source, monkeypatch):
+    from types import SimpleNamespace
+
+    _, db = source
+    add(db, "first")
+    db.commit()
+    first = close.materialize(at=NOW)
+    add(db, "second")
+    db.commit()
+    clock = [0.0]
+    monkeypatch.setattr(close, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    insert = close._insert_result
+
+    def delayed_projection(*args):
+        result = insert(*args)
+        clock[0] = close.MAX_CLOSE_WALL_SECONDS + 1
+        return result
+
+    monkeypatch.setattr(close, "_insert_result", delayed_projection)
+    with pytest.raises(close.CloseBudgetError, match="COUNTERFACTUAL_PROCESSING_TIME_BUDGET") as failure:
+        close.materialize(at=NOW+timedelta(seconds=1))
+    assert failure.value.failure_phase in close.COUNTERFACTUAL_FAILURE_PHASES
+    after = close.read_page(as_of=NOW+timedelta(seconds=1), offset=0)
+    assert after["manifest"] == first["manifest"] and after["revision"] == first["revision"]
+    assert after["total"] == 3 and "COUNTERFACTUAL_PROCESSING_TIME_BUDGET" in after["reason"]
+
+
+def test_covering_clock_pass_exactly_matches_original_manifest_digest(source):
+    from hashlib import sha256
+
+    path, db = source
+    for k in range(130):
+        add(db, f"inside-{k:03d}", FIRST + timedelta(seconds=k))
+    for key, stamp in [
+        ("outside-before", "2026-12-02T02:59:59.999999+00:00"),
+        ("outside-after", "2026-12-03T00:00:00-03:00"),
+        ("exact-start", "2026-12-02T00:00:00-03:00"),
+        ("utc-start", "2026-12-02T03:00:00+00:00"),
+        ("outside-offset", "2026-12-02T00:00:00+03:00"),
+    ]:
+        add(db, key, stamp)
+    db.commit()
+    day = NOW.astimezone(close.ART).date()
+    envelope = ((day-timedelta(days=1)).isoformat(), (day+timedelta(days=2)).isoformat())
+    digest = sha256()
+    count = 0
+    original = """SELECT decision_key,captured_at,payload_sha256 FROM decision_evidence_snapshots
+                  INDEXED BY idx_decision_evidence_captured WHERE captured_at>=? AND captured_at<?
+                  ORDER BY captured_at,decision_key"""
+    with close.source_reader(path) as read:
+        plan = read.execute("EXPLAIN QUERY PLAN "+original, envelope).fetchone()[3]
+        clock_sql = original.replace("decision_key,captured_at,payload_sha256", "decision_key,captured_at")
+        clock_plan = read.execute("EXPLAIN QUERY PLAN "+clock_sql, envelope).fetchone()[3]
+        assert "COVERING INDEX" not in plan and "COVERING INDEX" in clock_plan
+        for key, clock, fingerprint in read.execute(original, envelope):
+            if close._clock(clock).astimezone(close.ART).date() == day:
+                digest.update(json.dumps([key, clock, fingerprint], separators=(",", ":")).encode()+b"\n")
+                count += 1
+    result = close.materialize(at=NOW)
+    assert result["manifest"] == digest.hexdigest()
+    assert result["inspected"] == count == 132
+
+
+def test_factual_followup_does_not_persist_interrupted_query_as_unverified(source):
+    path, db = source
+    db.commit()
+    payload = {"quote_used": {"symbol":"GGAL", "asset_class":"ACCIONES", "market":"BYMA",
+                              "currency":"ARS", "settlement":"A-24HS"},
+               "decision":{"final_result":"OPENED_SIMULATED"}, "decision_key":"k",
+               "decision_at":FIRST.isoformat(), "runtime":{"strategy_id":"SPOT_MOMENTUM_BASELINE"}}
+    with close.source_reader(path) as read:
+        read.set_progress_handler(lambda: 1, 1)
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            close.factual_followup(read, payload, NOW, strict_interrupt=True)
+        assert failed.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+        read.set_progress_handler(None, 0)
+        read.set_progress_handler(lambda: 1, 1)
+        assert close.factual_followup(read, payload, NOW) == {"state":"PAPER_ADMISSION_UNVERIFIED"}
+        read.set_progress_handler(None, 0)
+
+
+def test_output_interrupt_auto_rollback_preserves_typed_failure_and_old_cut(source, monkeypatch):
+    from types import SimpleNamespace
+
+    path, db = source
+    add(db, "old")
+    db.commit()
+    first = close.materialize(at=NOW)
+    tomorrow = NOW + timedelta(days=1)
+    add(db, "new", FIRST+timedelta(days=1))
+    db.commit()
+    clock = [0.0]
+    monkeypatch.setattr(close, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    run = close._run
+
+    def interrupt_previous(source, out, at, day, deadline):
+        if day == NOW.astimezone(close.ART).date():
+            out.execute("CREATE TEMP TABLE synthetic_interrupt(n)")
+            clock[0] = close.MAX_CLOSE_WALL_SECONDS + 1
+            # An interrupted SQLite INSERT automatically rolls back the
+            # transaction, including both current and previous savepoints.
+            out.execute("""INSERT INTO synthetic_interrupt WITH RECURSIVE n(x) AS
+                   (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048) SELECT x FROM n""")
+        return run(source, out, at, day, deadline)
+
+    monkeypatch.setattr(close, "_run", interrupt_previous)
+    with pytest.raises(close.CloseBudgetError, match="COUNTERFACTUAL_PROCESSING_TIME_BUDGET") as failure:
+        close.materialize(at=tomorrow)
+    assert failure.value.failure_phase == "PUBLICATION"
+    assert failure.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    with closing(sqlite3.connect(close._reports(path,None)/close.DB_NAME)) as ledger:
+        assert ledger.execute("SELECT session,revision,manifest FROM closures").fetchall() == [
+                    (first["session"],first["revision"],first["manifest"])]
+        assert ledger.execute("SELECT error FROM attempts").fetchone()[0] == "COUNTERFACTUAL_PROCESSING_TIME_BUDGET"

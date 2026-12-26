@@ -13,7 +13,8 @@ import sqlite3
 import time
 
 from cg_paper_workspace import capital_profile, database_path, identity_from_connection, runtime_store
-from rc6_counterfactual_close import _error, latest_complete_session, materialize, source_reader
+from rc6_counterfactual_close import (COUNTERFACTUAL_FAILURE_PHASES, MAX_CLOSE_WALL_SECONDS, _error,
+                                      latest_complete_session, materialize, source_reader)
 from rc6_monthly_learning import materialize as materialize_monthly
 
 SCHEMA = "rc6.learning-release-refresh.v1"
@@ -161,7 +162,8 @@ def refresh():
             result["state"] = "PARTIAL_SCOPE"
             continue
         try:
-            published = producer(at=now, db_path=source, session=session)
+            options = {"deadline": started + MAX_CLOSE_WALL_SECONDS} if key == "counterfactual" else {}
+            published = producer(at=now, db_path=source, session=session, **options)
             if key == "counterfactual":
                 result[key] = {"state": "COMPLETE", **{name: published[name] for name in
                     ("session", "rules", "revision", "manifest", "completed_at", "inspected", "decisions", "auxiliary")}}
@@ -169,6 +171,9 @@ def refresh():
                 result[key] = published
         except (OSError, ValueError, sqlite3.Error) as exc:
             result[key] = {"state": "BLOCKED", "reason": _error(exc)}
+            failed_phase = getattr(exc, "failure_phase", None)
+            if key == "counterfactual" and failed_phase in COUNTERFACTUAL_FAILURE_PHASES:
+                result[key]["failure_phase"] = failed_phase
             result["state"] = "PARTIAL"
     result["fci"] = _fci_metadata(store, now)
     from rc6_paper_retrospective import materialize as retrospective

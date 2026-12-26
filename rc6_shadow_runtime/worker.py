@@ -900,7 +900,7 @@ class ShadowRuntime:
     def __init__(self, database, *, evidence_root=None, history_database=None,
                  source_roots=None, capacity_path=None, policies=None,
                  maximum_bytes=128 * 1024**2, row_limit=20000, spool_audit=False, defer_audit=False, shutdown_requested=None,
-                 paper_selection_owner=False, downstream_paper=False):
+                 paper_selection_owner=False, downstream_paper=False, custody_should_abort=None):
         if type(defer_audit) is not bool or (defer_audit and not spool_audit):
             raise ValueError('SHADOW_DEFERRED_AUDIT_MODE_INVALID')
         if shutdown_requested is not None and not callable(shutdown_requested):
@@ -911,6 +911,9 @@ class ShadowRuntime:
         self.paper_selection_owner = paper_selection_owner
         self.downstream_paper = downstream_paper
         self.shutdown_requested = shutdown_requested
+        if custody_should_abort is not None and not callable(custody_should_abort):
+            raise ValueError("SHADOW_CUSTODY_ABORT_CALLBACK_INVALID")
+        self.custody_should_abort = custody_should_abort
         self.defer_audit = defer_audit
         self.pointer_committed_monotonic = None
         self._legacy_tenure_no_due = None
@@ -1185,7 +1188,7 @@ class ShadowRuntime:
                 and not downstream_learning_closed(at)):
             raise ValueError("SHADOW_NEW_CLOSED_WORK_OUTSIDE_CLOSED")
         with self.files as files, ExitStack() as stack:
-            spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested) if self.defer_audit else AuditSpool(files))
+            spool = (stack.enter_context(cold_audit.Snapshot(files, should_abort=self.shutdown_requested, custody_should_abort=self.custody_should_abort) if self.defer_audit else AuditSpool(files))
                      if self.spool_audit and not live_selection else None)
             parts = stack.enter_context(CheckpointParts(files, checkpoint_ascii_chunks)) if spool else None
             if spool:
@@ -1767,7 +1770,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 worker = ShadowRuntime(database,
                     evidence_root=artifact_root(database) / "dynamic-shadow",
                     history_database=history if history.exists() else None, spool_audit=True, defer_audit=True, shutdown_requested=stop.is_set,
-                    downstream_paper=downstream_paper)
+                    downstream_paper=downstream_paper,
+                    custody_should_abort=lambda: stop.is_set() or (
+                        downstream_paper and not downstream_learning_closed(clock_fn())))
                 if downstream_paper and getattr(worker, "market_provider", None) == "IOL_REST":
                     bootstrap_cuts_remaining = 1
                     idle_release_pending = True

@@ -64,11 +64,12 @@ def proven_distinct_failed_successor(directory, generation, current_snapshot):
         return False
     report = evidence.get('failed_computed_report')
     pack_bytes = evidence.get('pack_bytes')
-    if (evidence.get('failure_code'), evidence.get('failure_phase')) == (
-            'SHADOW_COLD_DISK_RESERVE_BREACHED', 'REPORT_WRITE'):
-        # Admit only the actually observed cause/phase. A disk-reserve
-        # REPORT_WRITE failure cannot attest a verified computed report; the
-        # inspector still validates every other FAILED/PAPER/0 binding.
+    if (evidence.get('failure_code'), evidence.get('failure_phase')) in {
+            ('SHADOW_COLD_DISK_RESERVE_BREACHED', 'REPORT_WRITE'),
+            successor.CAPACITY_FAILURE}:
+        # Admit only actually observed cause/phase pairs. A capacity or
+        # disk-reserve REPORT_WRITE failure has no verified computed report;
+        # the inspector still validates every other FAILED/PAPER/0 binding.
         if report is not None:
             return False
     elif (not isinstance(report, dict) or
