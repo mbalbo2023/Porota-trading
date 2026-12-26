@@ -10,6 +10,7 @@ from bs_instrument_contracts import FAMILIES
 from rc6_dynamic_universe.iol_capacity import cycle_evidence, safe_iol_capacity
 from rc6_dynamic_universe.promotion import RuntimeCapacityController
 from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest, read_live_selection
+from rc6_shadow_runtime.daily_work import DailyWork
 from rc6_shadow_runtime.selection_measurements import DETAIL_ROWS, retain_live_receipt, selection_measurements
 from rc6_shadow_runtime.worker import durable_report_view, publish_closed_idle
 from rc6_trader_dashboard.datasets import open_capacity_gap, shadow_rows, family_catalog_counts
@@ -128,15 +129,25 @@ def workspace(tmp_path, monkeypatch):
         files.write("status.json", status)
         pointer = files.publish_generation(report, status)
     assert publish_closed_idle(SimpleNamespace(files=EvidenceFiles(root)), CLOSED, pointer["generation_id"])
+    # 18:20 ART is before the canonical 18:23 postclose slot. Publish
+    # genuine independent liveness, not a newly fresh SHADOW generation.
+    DailyWork(root).park(CLOSED)
     return root, database
 
 
 def test_closed_archive_and_open_selection_share_one_verified_clock_per_request(workspace):
     root, database = workspace
     with Store(database, now=CLOSED) as store:
-        inactive = Projection(store).shadow_worker()
-        assert inactive["state"] == "SHADOW_IDLE_MARKET_CLOSED" and inactive["freshness"] == "FRESH"
-        assert inactive["as_of"] == inactive["last_success_at"] == CLOSED.isoformat()
+        projection = Projection(store)
+        inactive = projection.shadow_worker()
+        assert inactive["state"] == "SHADOW_PARKED_NOT_DUE" and inactive["freshness"] == "FRESH"
+        assert inactive["reason"] == "POSTCLOSE_NOT_DUE"
+        assert datetime.fromisoformat(inactive["as_of"]) == CLOSED
+        assert inactive.get("last_success_at") is None
+        assert inactive["detail"]["aprendizaje_validado"] is False
+        assert inactive["detail"]["evidencia_mercado_renovada"] is False
+        assert projection.shadow_fresh is False
+        assert projection.shadow_history["report"]["as_of"] == CLOSED.isoformat()
     live = make_live(iol_capacity(), DETAIL_ROWS)
     publish(root, live)
     with Store(database, now=OPEN) as store:
