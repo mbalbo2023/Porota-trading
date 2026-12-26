@@ -939,7 +939,7 @@ class PaperStore:
     @staticmethod
     def _visor_trade_rows(db, q, identity, start, end, contract):
         """One bounded index walk, newest first, within this A3 subscription."""
-        from rc6_ppi_future_contract_policy import A3_TZ, PAPER_OPEN
+        from rc6_a3_future_contract_policy import A3_TZ, PAPER_OPEN
         try:
             subscribed = aware_datetime(q.a3_book_evidence["subscribed_at"])
         except (ValueError, TypeError, KeyError):
@@ -1507,7 +1507,7 @@ class PaperBroker:
         if family == "FUTUROS":
             if q.contract is None or q.contract.family != "FUTUROS":
                 return "FUTURES_CONTRACT_REQUIRED"
-            from rc6_ppi_future_contract_policy import admission_error as future_admission_error
+            from rc6_a3_future_contract_policy import admission_error as future_admission_error
             error = future_admission_error(at, q.contract)
             if error:
                 return error
@@ -1933,7 +1933,7 @@ class PaperBroker:
             result["temporal_contract"]["vector_selection"] = selection
         local = aware_datetime(at).astimezone(TZ)
         if q.asset_class == "FUTUROS" and q.contract is not None:
-            from rc6_ppi_future_contract_policy import PAPER_CLOSE, PAPER_EXIT_MINUTES
+            from rc6_a3_future_contract_policy import PAPER_CLOSE, PAPER_EXIT_MINUTES
             deadline = datetime.combine(local.date(), PAPER_CLOSE, TZ) - timedelta(minutes=PAPER_EXIT_MINUTES)
             result.update(eod_at=min(deadline, aware_datetime(q.contract.expires_at)).isoformat(),
                           eod_reason="EXACT_DLR_PAPER_EXIT_POLICY",
@@ -2153,8 +2153,8 @@ class PaperBroker:
         from rc6_option_paper_strategy import UnderlyingEvidence, UnderlyingTrade, iol_underlying_identity
         from rc6_paper_admission_gate import iol_market_quote_reason
         from rc6_paper_runtime_safety import runtime_admission_context
-        from rc6_ppi_option_contract_policy import (
-            OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT)
+        from rc6_byma_option_reference import (
+            OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT)
         runtime_book, safety_error = runtime_admission_context(self.store)
         if safety_error:
             audit["status"] = "UNDERLYING_RUNTIME_UNVERIFIED"
@@ -2166,7 +2166,7 @@ class PaperBroker:
         iol_generation = q.iol_trade_evidence["gateway_generation"] if iol else None
         # Only the immediate parent can qualify for runtime admission.
         # IOL's distinct T+1 book may support a labelled SHADOW trend.
-        settlement = PPI_OPTION_UNDERLYING_SETTLEMENT if runtime_book else None
+        settlement = BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT if runtime_book else None
         observe_t1 = runtime_book and iol
         observation_only = False
         audit.update(symbol=q.contract.underlying, market="BYMA", currency="ARS",
@@ -2848,13 +2848,13 @@ class PaperBroker:
                 if any(frozen.get(name) is None or
                        frozen.get(name) != features.get(name) for name in fields):
                     return "OPTION_NATIVE_SIGNAL_CHANGED_BEFORE_ADMISSION"
-                from rc6_ppi_option_contract_policy import (
-                    OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT)
+                from rc6_byma_option_reference import (
+                    OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT)
                 underlying = frozen["underlying_identity"]
                 if (not isinstance(underlying, list) or len(underlying) != 5
                         or q.contract is None or underlying[0] != q.contract.underlying
                         or underlying[1] not in OPTION_LOT_BY_UNDERLYING_FAMILY
-                        or underlying[2:] != ["BYMA", "ARS", PPI_OPTION_UNDERLYING_SETTLEMENT]):
+                        or underlying[2:] != ["BYMA", "ARS", BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT]):
                     return "OPTION_NATIVE_UNDERLYING_IDENTITY_MISMATCH"
             if income_plan is not None:
                 stage = "FI_SIGNAL"
@@ -3253,7 +3253,7 @@ class PaperBroker:
             max_trade_age_seconds=self.trade_max_age_seconds)
         if error:
             return error
-        from rc6_ppi_future_contract_policy import admission_error as future_admission_error
+        from rc6_a3_future_contract_policy import admission_error as future_admission_error
         error = future_admission_error(at, q.contract)
         if error:
             return error
@@ -3382,8 +3382,11 @@ class PaperBroker:
                 or contract.paper_margin_policy != "CONSERVATIVE_NOTIONAL_RATE"
                 or contract.paper_margin_rate != D("1")):
             return False, "FUTURES_EXACT_PAPER_CONTRACT_REQUIRED", None
-        if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
-            return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
+        if q.a3_book_evidence is None:
+            if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                return False, "A3_NATIVE_FUTURES_IDENTITY_UNVERIFIED", None
+            if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+                return False, "FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED", None
         from rc6_paper_family_lifecycle import (_validate_future_contract, _FutureBrokerClock,
             _FUTURE_LOCKED_BROKER_COMMIT)
         try:
@@ -3686,7 +3689,7 @@ class PaperBroker:
             return "OVERNIGHT_CARRY_EXIT"
         if elapsed>=max_hold:
             return "MAX_HOLD_PAPER"
-        from rc6_ppi_future_contract_policy import exit_due
+        from rc6_a3_future_contract_policy import exit_due
         if exit_due(now,contract):
             return "EXPIRY" if utc_microseconds(now)>=utc_microseconds(contract.expires_at) else "EOD_PAPER"
         return ""
@@ -3856,8 +3859,11 @@ class PaperBroker:
             return "HOLD", ZERO, source_error, features
         try:
             _validate_future_contract(q.contract)
-            if q.a3_book_evidence is None and not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
-                raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
+            if q.a3_book_evidence is None:
+                if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST":
+                    raise ValueError("A3_NATIVE_FUTURES_IDENTITY_UNVERIFIED")
+                if not str(q.metadata_source or "").startswith("PPI_CATALOG:"):
+                    raise ValueError("FUTURES_PPI_PRIMARY_IDENTITY_REQUIRED")
             if q.contract.key != (q.symbol, q.asset_class, q.market, q.currency, q.settlement):
                 raise ValueError("FUTURES_QUOTE_CONTRACT_IDENTITY_MISMATCH")
             exit_evidence = {}

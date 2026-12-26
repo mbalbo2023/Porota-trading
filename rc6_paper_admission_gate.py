@@ -673,8 +673,9 @@ def iol_market_quote_reason(quote, now):
 
 
 def _option_admission_reason(store, record, contract, now):
-    from rc6_ppi_option_contract_policy import (
-        PPI_OPTION_UNDERLYING_SETTLEMENT, current_option_contract_reason)
+    # Archived option policy for the explicitly retired historical profile.
+    from rc6_ppi_option_contract_policy import current_option_contract_reason
+    from rc6_byma_option_reference import BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
 
     with store.connect() as connection:
         underlying_rows = [dict(row) for row in connection.execute("""
@@ -690,7 +691,7 @@ def _option_admission_reason(store, record, contract, now):
             if (underlying.get("status") == "AVAILABLE"
                     and underlying.get("market") == "BYMA"
                     and underlying.get("currency") == "ARS"
-                    and underlying.get("settlement") == PPI_OPTION_UNDERLYING_SETTLEMENT
+                    and underlying.get("settlement") == BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
                     and str(json.loads(underlying.get("metadata_json") or "{}").get(
                         "_discovery_source") or "").upper() == "PPI_PRIMARY"):
                 _current_option_dependency_contract(connection, underlying, now)
@@ -852,7 +853,7 @@ def visor_futures_admission_guard(quote, store, *, feed):
     """Only the IOL runtime clock can supply its current reviewed A3 book."""
     from rc6_futures_visor import CONTRACTS, VisorFuturesFeed, snapshot_identity_valid
     from rc6_paper_runtime_safety import runtime_admission_context
-    from rc6_ppi_future_contract_policy import admission_error
+    from rc6_a3_future_contract_policy import admission_error
 
     if os.getenv("POROTA_RC6_MARKET_PROVIDER") != IOL_PROVIDER:
         return False, "A3_VISOR_PROFILE_REQUIRED"
@@ -908,4 +909,5 @@ def paper_admission_guard(quote, store):
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         return False, "PAPER_EXACT_CONTRACT_UNAVAILABLE"
     return True, ""
+
 

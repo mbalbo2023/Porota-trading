@@ -358,8 +358,9 @@ def _load(root):
             # after a fix. Keep its proof available for local re-evaluation.
             current = inventory._release()
             for row in stored["reviews"].values():
-                if (isinstance(row, dict) and row.get("reason") != "RECHECK_NATIVE_BOOK"
-                        and any(row.get(k) != current.get(k) for k in ("source_sha", "source_tree"))):
+                if isinstance(row, dict) and ((row.get("reason") == "RECHECK_NATIVE_BOOK"
+                        and not row.get("native_economics")) or (row.get("reason") != "RECHECK_NATIVE_BOOK"
+                        and any(row.get(k) != current.get(k) for k in ("source_sha", "source_tree")))):
                     row.update(reason="IOL_REVIEW_RELEASE_CHANGED", deferred=True)
             return stored["reviews"]
     except READ_ERRORS:
@@ -384,19 +385,9 @@ def _current_projection(connection, key, receipt, now, root, buckets, *, store=N
             # Re-run every identity, term, nominal and ledger check against
             # this actual proof. No combining clocks or fields across reads.
             receipt = latest
-    if store is not None and key[1] in DEBT:
-        try:
-            return _native_debt_project(connection, store, key, receipt, now, prior=prior, compact=compact)
-        except READ_ERRORS + (IOLRestError,):
-            # Historical paired proofs remain diagnostic read hints only.
-            # Never downgrade a native candidate or a new provider-neutral
-            # hint to archived lineage authority.
-            seed = connection.execute("""SELECT settlement_source FROM financial_instrument_catalog
-                WHERE (ticker,instrument_type,market,currency,settlement)=(?,?,?,?,?)""", key).fetchone()
-            if (isinstance(prior,dict) and prior.get("native_economics")
-                    or not seed or seed[0] != "REQUEST_CANDIDATE" or key[3] not in VENUES):
-                raise
-    return _project(connection, key, receipt, now)
+    # Active IOL never falls back to archived provider-derived economics.
+    _require(store is not None and key[1] in DEBT, "IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED")
+    return _native_debt_project(connection, store, key, receipt, now, prior=prior, compact=compact)
 
 
 def reviewed_candidates(connection, store, now, identity, *, compact=False):
@@ -408,16 +399,13 @@ def reviewed_candidates(connection, store, now, identity, *, compact=False):
     selected, buckets = {}, {}
     for label in ("|".join(identity),) if identity else references:
         row = references.get(label)
-        if not isinstance(row, dict) or row.get("reason") not in ("RECHECK_NATIVE_BOOK", "IOL_REVIEW_RELEASE_CHANGED"):
+        if (not isinstance(row, dict) or row.get("reason") not in ("RECHECK_NATIVE_BOOK", "IOL_REVIEW_RELEASE_CHANGED")
+                or not row.get("native_economics")):
             continue
         key = tuple(label.split("|"))
         try:
-            # Existing old observation hints need no repeated policy reads
-            # during scanner/EOD planning. Native publication carries a
-            # bounded compact witness, but exact BUY always re-verifies.
-            native_store = store if not compact or row.get("native_economics") else None
             selected[key] = _current_projection(connection, key, row["receipt"], now, root, buckets,
-                                                store=native_store, prior=row, compact=compact)
+                                                store=store, prior=row, compact=compact)
         except READ_ERRORS + (IOLRestError,):
             continue
     return selected
@@ -477,6 +465,10 @@ def collect_review(client, *, db_path, root, now=None):
                             try:
                                 projected = _current_projection(db, tuple(label.split("|")),
                                                                 row["receipt"], at, root, buckets, store=store, prior=row)
+                            except Hold as exc:
+                                if str(exc) == "IOL_INDEPENDENT_NOMINAL_ECONOMICS_UNVERIFIED":
+                                    reviews[label] = {**row, **release, "reason": str(exc), "deferred": False}
+                                continue
                             except READ_ERRORS + (IOLRestError,):
                                 continue
                             proof = projected["iol_contract_review"]
@@ -562,4 +554,5 @@ def catalog_review_status(connection, path, now, keys):
         except READ_ERRORS:
             continue
     return result
+
 

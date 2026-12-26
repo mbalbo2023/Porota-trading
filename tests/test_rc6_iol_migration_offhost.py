@@ -34,7 +34,7 @@ from rc6_iol_market_gateway import (
     IOLMarketGateway, iol_gateway_socket_path,
 )
 from rc6_iol_trade_stream import IOLTradeStream, TRADE_EVIDENCE, last_trade
-from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, main as verify_inmarket_candles
 from scripts.rc6_history_import_source_reported import _source_store
 from scripts.porota_actions_release import promotion_source
@@ -321,7 +321,7 @@ def test_iol_workers_observe_samples_and_hold_unqualified_cauciones(tmp_path, mo
 def test_runtime_parent_registers_iol_scanner_and_exit_on_owner_rotation(tmp_path, monkeypatch, iol_gateway):
     import bv_paper_runtime as runtime
     import rc6_iol_market_gateway as gateway
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     server, client, transport, _advance = iol_gateway
     monkeypatch.setattr(runtime, "database_path", lambda: tmp_path / "paper.db")
@@ -1390,7 +1390,7 @@ def test_iol_same_session_trade_can_match_a_quote_when_a_new_frame_arrives_in_fl
 
 @pytest.mark.parametrize("abandon", [False, True])
 def test_iol_gateway_preserves_remaining_scanner_reads_under_collector_contention(iol_gateway, abandon):
-    from rc6_ppi_shared_feed import NATIVE_RPC_WAIT_SECONDS
+    from rc6_readonly_unix_transport import NATIVE_RPC_WAIT_SECONDS
 
     server, client, transport, advance = iol_gateway
     collector, health = _scheduled_reference_clients(server, client)
@@ -2295,7 +2295,7 @@ def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_wind
     import cf_intraday_scalping as scalping
     import rc6_iol_market_gateway as gateway
     from bl_candle_engine import init_schema
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
     from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "scalping-ws-priority.sqlite")

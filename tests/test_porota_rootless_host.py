@@ -510,7 +510,7 @@ class RootlessContracts(unittest.TestCase):
 
     def test_iol_preopen_observes_configured_pool_before_trading_and_preserves_registry(self):
         from rc6_iol_market_gateway import IOLGatewayClient
-        from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+        from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 
         current = {"owner_pid": 120, "authenticated": False, "wire_attempts": 0,
                    "registered_clients": {"scanner": {"pid": 121, "proc_starttime": "1000"},
@@ -668,7 +668,7 @@ class RootlessContracts(unittest.TestCase):
             self.assertFalse(host._validate_archive_environment(predecessor, **revised))
             self.assertTrue(host._validate_archive_environment(current, **revised))
         self.assertFalse(host._validate_archive_environment(
-            dict(predecessor, PPI_API_KEY="no"), **identity))
+            dict(predecessor, PPI_API_KEY="ci-not-real"), **identity))
         self.assertFalse(host._validate_archive_environment(
             dict(current, PAPER_PPI_CALL_BUDGET_SECONDS="2"), **dict(identity, attempt="next")))
         self.assertFalse(host._validate_archive_environment(

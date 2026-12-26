@@ -16,16 +16,12 @@ from zoneinfo import ZoneInfo
 
 
 BYMA_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
-OPTION_DESCRIPTION = re.compile(
-    r"^Opción (?P<side>compra|venta) (?P<underlying>[A-Z0-9.]+) "
-    r"AR\$ (?P<strike>[0-9]+(?:\.[0-9]+)?) Vto\. "
-    r"(?P<expiry>[0-9]{2}/[0-9]{2}/[0-9]{4})$"
+# Historical interface aliases: keep exact archive imports and source refs.
+from rc6_byma_option_reference import (
+    OPTION_DESCRIPTION_HINT as OPTION_DESCRIPTION,
+    OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_REFERENCE_LOTS,
+    BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT as PPI_OPTION_UNDERLYING_SETTLEMENT,
 )
-OPTION_LOT_BY_UNDERLYING_FAMILY = {"ACCIONES": "100", "CEDEARS": "10"}
-# BYMA also lists public-debt options. The standard size is discovery data;
-# the reviewed PPI admission policy above has its own, narrower scope.
-BYMA_OPTION_REFERENCE_LOTS = {**OPTION_LOT_BY_UNDERLYING_FAMILY, "BONOS": "1000"}
-PPI_OPTION_UNDERLYING_SETTLEMENT = "INMEDIATA"
 OPTION_DERIVED_SOURCE_REF = (
     "PPI_SEARCH_INSTRUMENT_DESCRIPTION+BYMA_OPTION_CONTRACT_2026+"
     "POROTA_PAPER_ONE_CONTRACT_POLICY:v1"
@@ -234,3 +230,4 @@ def standard_long_option_evidence(row, underlying_families):
             "UNIQUE_CURRENT_PPI_UNDERLYING+BYMA_STANDARD_LOT"
         ),
     }
+

@@ -58,7 +58,7 @@ def _native_asset_currency(asset, identity):
 def create_iol_book(identity, *, asset, asset_at, depth, depth_at, depth_monotonic_ns,
                     generation, consumer, depth_sha256):
     """Capture provider fields at the authenticated IOL Gateway boundary."""
-    from rc6_ppi_shared_feed import _sha, _canonical_bytes
+    from rc6_readonly_unix_transport import _sha, _canonical_bytes
 
     book = {"schema": BOOK_SCHEMA, "source": PROVIDER, "consumer": consumer,
             "identity": list(identity), "session_fingerprint": generation,
@@ -94,7 +94,7 @@ def iol_native_book_fields(book, identity):
     """Verify captured identity, frame digest, venue clock and two-sided depth."""
     from rc6_iol_market_data import MARKETS, TERMS, _best_level, _capture
     from rc6_multisource_discovery import canonical_family
-    from rc6_ppi_shared_feed import _sha, _canonical_bytes
+    from rc6_readonly_unix_transport import _sha, _canonical_bytes
     from iol_rest_readonly_rc6 import IOLRestError
 
     if (not isinstance(book, dict) or book.get("schema") != BOOK_SCHEMA

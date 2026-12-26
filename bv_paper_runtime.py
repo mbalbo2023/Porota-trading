@@ -87,24 +87,24 @@ def market_gateway_lifetime_lease(socket_path):
     """
     private = Path(socket_path).parent
     if private.is_symlink():
-        raise RuntimeError("PPI_GATEWAY_SOCKET_PATH_ALIAS")
+        raise RuntimeError("MARKET_GATEWAY_SOCKET_PATH_ALIAS")
     private.mkdir(parents=True, exist_ok=True, mode=0o700)
     if private.is_symlink() or (private.stat().st_mode & 0o077):
-        raise RuntimeError("PPI_GATEWAY_SOCKET_DIRECTORY_NOT_PRIVATE")
+        raise RuntimeError("MARKET_GATEWAY_SOCKET_DIRECTORY_NOT_PRIVATE")
     lock_path = private / "owner.lock"
     if lock_path.is_symlink():
-        raise RuntimeError("PPI_GATEWAY_LIFETIME_LEASE_ALIAS")
+        raise RuntimeError("MARKET_GATEWAY_LIFETIME_LEASE_ALIAS")
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600)
     try:
         metadata = os.fstat(fd)
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
                 or metadata.st_mode & 0o077):
-            raise RuntimeError("PPI_GATEWAY_LIFETIME_LEASE_UNTRUSTED")
+            raise RuntimeError("MARKET_GATEWAY_LIFETIME_LEASE_UNTRUSTED")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError("PPI_GATEWAY_LIFETIME_LEASE_HELD") from None
+            raise RuntimeError("MARKET_GATEWAY_LIFETIME_LEASE_HELD") from None
         try:
             _reclaim_stale_gateway_socket_under_lease(Path(socket_path))
             yield
@@ -129,31 +129,41 @@ def _reclaim_stale_gateway_socket_under_lease(path):
             or original.st_uid != os.geteuid()
             or original.st_nlink != 1
             or original.st_mode & 0o077):
-        raise RuntimeError("PPI_GATEWAY_STALE_SOCKET_UNTRUSTED")
+        raise RuntimeError("MARKET_GATEWAY_STALE_SOCKET_UNTRUSTED")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.settimeout(.25)
             probe.connect(str(path))
     except OSError as exc:
         if exc.errno != errno.ECONNREFUSED:
-            raise RuntimeError("PPI_GATEWAY_SOCKET_LIVENESS_UNVERIFIED") from None
+            raise RuntimeError("MARKET_GATEWAY_SOCKET_LIVENESS_UNVERIFIED") from None
     else:
-        raise RuntimeError("PPI_GATEWAY_SOCKET_LIVE_OWNER")
+        raise RuntimeError("MARKET_GATEWAY_SOCKET_LIVE_OWNER")
     try:
         observed = os.lstat(path)
     except FileNotFoundError:
-        raise RuntimeError("PPI_GATEWAY_STALE_SOCKET_RACED") from None
+        raise RuntimeError("MARKET_GATEWAY_STALE_SOCKET_RACED") from None
     if (observed.st_dev, observed.st_ino, observed.st_mode, observed.st_uid,
             observed.st_nlink, observed.st_ctime_ns) != (
             original.st_dev, original.st_ino, original.st_mode,
             original.st_uid, original.st_nlink, original.st_ctime_ns):
-        raise RuntimeError("PPI_GATEWAY_STALE_SOCKET_RACED")
+        raise RuntimeError("MARKET_GATEWAY_STALE_SOCKET_RACED")
     path.unlink()
     return True
 
 
 # Historical local-socket tests may retain this neutral custody alias.
-ppi_gateway_lifetime_lease = market_gateway_lifetime_lease
+@contextmanager
+def ppi_gateway_lifetime_lease(socket_path):
+    """Historical direct-fixture adapter; active owner uses neutral lease."""
+    try:
+        with market_gateway_lifetime_lease(socket_path):
+            yield
+    except RuntimeError as exc:
+        reason = str(exc)
+        if reason.startswith("MARKET_GATEWAY_"):
+            raise RuntimeError(reason.replace("MARKET_GATEWAY_", "PPI_GATEWAY_", 1)) from exc
+        raise
 
 
 def run_ppi_gateway_worker(store, stop):
@@ -346,7 +356,7 @@ def _quiet_paper_window(at):
     """
     from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
     from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
-    from rc6_ppi_future_contract_policy import paper_session_state
+    from rc6_a3_future_contract_policy import paper_session_state
     import ak_byma_calendar as calendar
     try:
         value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
@@ -683,7 +693,7 @@ class ChildProcesses:
         roles = {"scanner": "scanner", "exit_reader": "exit_reader", "intraday_scalping": "scalping"}
         try:
             # Shared AF_UNIX protocol/PID helper contains no provider login.
-            from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+            from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
             gateway = self.processes.get(self.gateway_role)
             if gateway is None or gateway.poll() is not None:
                 raise RuntimeError("RC6_GATEWAY_PROCESS_NOT_RUNNING")
@@ -836,7 +846,7 @@ def _a3_entry_year_verified(at):
     # Match the exact frozen admission_error year. Unlike the physical A3
     # session predicate this is entry/reference-discovery authority, not
     # authority to block an already-held contract's EXIT.
-    from rc6_ppi_future_contract_policy import A3_TZ
+    from rc6_a3_future_contract_policy import A3_TZ
     value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
     if value.utcoffset() is None:
         raise ValueError("FUTURES_SESSION_TIME_NAIVE")
@@ -850,7 +860,7 @@ def _controller_a3_feed_allowed(store, at):
     each native frame/receive. Unknown ledger/clock retains EXIT availability
     but never confers new-entry permission.
     """
-    from rc6_ppi_future_contract_policy import paper_session_state
+    from rc6_a3_future_contract_policy import paper_session_state
     try:
         if _a3_entry_year_verified(at):
             return True  # native feed still enforces its own physical clock
@@ -883,7 +893,7 @@ def _controller_quiet_window(at, *, a3_feed_allowed=False):
 
 def _controller_futures_status(feed, at):
     """No entry-routing observation outside the independent A3 admission calendar."""
-    from rc6_ppi_future_contract_policy import paper_session_state
+    from rc6_a3_future_contract_policy import paper_session_state
     try:
         blocked = (paper_session_state(at) if _a3_entry_year_verified(at)
                    else "FUTURES_CALENDAR_YEAR_UNVERIFIED")

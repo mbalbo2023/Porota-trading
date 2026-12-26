@@ -1652,7 +1652,7 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
 
 def observe_iol_owner(database):
     from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
-    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer, SharedFeedUnavailable
+    from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
 
     try:
         owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(database), timeout_seconds=1).owner_status()
@@ -1886,15 +1886,17 @@ def read_performance_capture(path):
 
 
 RUNTIME_PROBE = '''import json,os,sqlite3
-from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
 from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture,observe_paper_selector
 provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
 controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
-guard=ReadOnlyTransportGuard()
-for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
-    try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
-    except ReadOnlyPolicyViolation: pass
-    else: raise SystemExit(21)
+if provider!='IOL_REST':
+    # Only an immutable predecessor's historical probe uses its old guard.
+    from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
+    guard=ReadOnlyTransportGuard()
+    for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
+        try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
+        except ReadOnlyPolicyViolation: pass
+        else: raise SystemExit(21)
 c=sqlite3.connect('file:/app/data/paper_v17/observer_v17.db?mode=ro',uri=True,timeout=3)
 c.row_factory=sqlite3.Row
 c.execute('PRAGMA query_only=ON')
@@ -1906,9 +1908,10 @@ if provider=='IOL_REST':
     from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
     from rc6_fixed_income_sale_authority import deployed_exit_signing_model
     result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
-    try: IOLRestReadOnly('/tmp').call('create_order',{})
-    except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
-    else: raise SystemExit(21)
+    for operation in ('create_order','confirm_order','cancel_order'):
+        try: IOLRestReadOnly('/tmp').call(operation,{})
+        except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
+        else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
     result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
     result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])

@@ -11,7 +11,7 @@ from threading import Lock
 from uuid import uuid4
 
 from bs_instrument_contracts import InstrumentContract, aware_datetime, decimal_value
-from rc6_ppi_future_contract_policy import (
+from rc6_a3_future_contract_policy import (
     A3_TZ, VISOR_CONTRACT_KNOWN_AT, VISOR_CONTRACT_SOURCE, VISOR_DLR_EXPIRY_DAYS,
     paper_session_state, standard_dlr_terms,
 )

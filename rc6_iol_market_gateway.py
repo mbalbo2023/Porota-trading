@@ -28,7 +28,7 @@ from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
 from rc6_fixed_income_iol_evidence import (MAX_BOOK_AGE_SECONDS, create_iol_book, iol_contract_reason,
                                           iol_quote_book_fields)
-from rc6_ppi_option_contract_policy import BYMA_OPTION_REFERENCE_LOTS
+from rc6_byma_option_reference import BYMA_OPTION_REFERENCE_LOTS
 from rc6_iol_market_data import (
     IOLMarketReader, MARKETS, SPOT, TERMS, iol_trade_stream_key, read_iol_market_payload, validate_asset_identity,
 )
@@ -37,7 +37,7 @@ from rc6_iol_trade_stream import (
     trade_match_diagnostic,
 )
 from rc6_iol_daily_bar import normalization_diagnostic, valid_normalization_diagnostic
-from rc6_ppi_shared_feed import (
+from rc6_readonly_unix_transport import (
     NATIVE_RPC_WAIT_SECONDS, ReadOnlyUnixFeedClient, ReadOnlyUnixFeedServer,
     SharedFeedUnavailable, _canonical_bytes, _sha,
 )
@@ -497,7 +497,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         rest.wire_observer = self._record_wire
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._generation = token_hex(32)
-        super().__init__(None, socket_path=socket_path, supervisor_pid=supervisor_pid,
+        super().__init__(socket_path=socket_path, supervisor_pid=supervisor_pid,
                          native_acquirer=self._capture, owner_status=partial(self._status, include_coverage=True))
 
     @property
@@ -1915,7 +1915,7 @@ class IOLGatewayClient(ReadOnlyUnixFeedClient):
         try:
             status = self._checked_owner_status("iol_exit_status")
         except SharedFeedUnavailable as exc:
-            if str(exc) == "PPI_GATEWAY_UNAVAILABLE":
+            if str(exc) == "MARKET_GATEWAY_UNAVAILABLE":
                 raise IOLExitStatusUnavailable("IOL_EXIT_STATUS_IPC_UNAVAILABLE") from exc
             raise
         pid = os.getpid()

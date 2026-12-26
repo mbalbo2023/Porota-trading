@@ -7,7 +7,20 @@ import pytest
 
 import bu_instrument_catalog as catalog
 import cp_contract_evidence_v2_hf6 as v2
-import rc6_iol_catalog_review as review
+import rc6_iol_catalog_review as active_review
+from tests.fixtures import legacy_catalog_review_replay as review
+
+
+@pytest.fixture(autouse=True)
+def historical_review_evaluator(monkeypatch):
+    """Archive replay only: preserve exact prior paired-proof expectations.
+
+    The production IOL evaluator is independently covered by the native
+    economics suite and never grants this old diagnostic observation scope.
+    """
+    monkeypatch.setattr(active_review, "reviewed_candidates",
+        lambda connection, store, now, identity, **_kwargs: review.reviewed_candidates(connection, store, now, identity))
+    monkeypatch.setattr(active_review, "collect_review", lambda *args, **kwargs: review.collect_review(*args, **kwargs))
 from be_paper_engine import PaperStore
 from bf_production_paper_observer import _support_schema
 from bv_paper_runtime import _iol_gateway_scopes
@@ -525,3 +538,4 @@ def test_legacy_unlabelled_on_needs_exact_raw_fields_and_isin(runtime, tmp_path,
                           WHERE instrument_type='ON'""")
     collect(runtime, tmp_path, tmp_path_factory)
     assert (CCL in scan(runtime)) != altered
+

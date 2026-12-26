@@ -29,8 +29,6 @@ from time import perf_counter, process_time
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from bd_ppi_readonly_guard import (ProductionMarketReader, ReadOnlyPolicyViolation,
-                                   retry_read, session_invalid, classify_read_error)
 from be_paper_engine import D, PaperBroker, PaperStore, Quote, now_iso
 import bi_operational_services as operations
 import bu_instrument_catalog as financial_catalog
@@ -39,23 +37,67 @@ from am_us_equity_calendar_rc6 import cedear_opening_gate
 from rc6_multisource_discovery import (
     ppi_query_plan, complementary_discovery, canonical_family, canonical_market,
 )
-from rc6_ppi_global_budget import (
-    PAPER_DIRECT_WIRE_BACKPRESSURE,
-    assert_native_ppi_response_identity, native_ppi_response_settlement,
-)
 from rc6_paper_admission_gate import paper_admission_guard
 from rc6_scanner_login_interlock import ScannerLoginInterlock
 from rc6_scanner_storage_guard import scanner_with_storage_quarantine
-from rc6_ppi_scanner_provenance import ScannerPrimaryRecorder, FILENAME as PPI_SCANNER_RECEIPT_FILENAME
 from co_market_sessions_hf6 import byma_eod_publication_floor
 from scripts.rc6_history_cutoff_repair_once import CUTOFF as HISTORY_CUTOFF
+
+
+# Historical compatibility only. The deployed IOL runtime does not call these
+# functions. Keep replay/import callers working without eagerly loading the
+# retired provider SDK-bearing modules.
+def retry_read(*args, **kwargs):
+    from bd_ppi_readonly_guard import retry_read as archived
+    return archived(*args, **kwargs)
+
+
+def session_invalid(error):
+    from bd_ppi_readonly_guard import session_invalid as archived
+    return archived(error)
+
+
+def classify_read_error(error):
+    from bd_ppi_readonly_guard import classify_read_error as archived
+    return archived(error)
+
+
+def assert_native_ppi_response_identity(*args, **kwargs):
+    from rc6_ppi_global_budget import assert_native_ppi_response_identity as archived
+    return archived(*args, **kwargs)
+
+
+def native_ppi_response_settlement(*args, **kwargs):
+    from rc6_ppi_global_budget import native_ppi_response_settlement as archived
+    return archived(*args, **kwargs)
+
+
+def __getattr__(name):
+    # Old unit/replay fixtures patch these exact imports explicitly. They are
+    # not part of the IOL scanner's imports or route selection.
+    if name in {"ProductionMarketReader", "ReadOnlyPolicyViolation"}:
+        from bd_ppi_readonly_guard import ProductionMarketReader, ReadOnlyPolicyViolation
+        return {"ProductionMarketReader": ProductionMarketReader, "ReadOnlyPolicyViolation": ReadOnlyPolicyViolation}[name]
+    if name in {"ScannerPrimaryRecorder", "PPI_SCANNER_RECEIPT_FILENAME"}:
+        from rc6_ppi_scanner_provenance import ScannerPrimaryRecorder, FILENAME
+        return ScannerPrimaryRecorder if name == "ScannerPrimaryRecorder" else FILENAME
+    raise AttributeError(name)
+
+
+def _archived_setting(name, default):
+    # The exact deployed provider is explicit; archived tests may still
+    # exercise their historical configuration without accessing any SDK.
+    return default if os.getenv("POROTA_RC6_MARKET_PROVIDER") == "IOL_REST" else os.getenv(name, default)
+
+
+PAPER_DIRECT_WIRE_BACKPRESSURE = frozenset({"PPI_DIRECT_PROVIDER_429_BREAKER", "PPI_DIRECT_SINGLE_WIRE_BUSY"})
 
 
 TZ = ZoneInfo(os.getenv("SERVER_TIMEZONE", "America/Argentina/Buenos_Aires"))
 from cg_paper_workspace import database_path, runtime_store
 
 DB_PATH = str(database_path())
-SECRET_PATH = os.getenv("PPI_PRODUCTION_SECRET_FILE", "/run/secrets/ppi_production.json")
+SECRET_PATH = _archived_setting("PPI_PRODUCTION_SECRET_FILE", "/run/secrets/ppi_production.json")
 INTERVAL = max(15, int(os.getenv("PAPER_OBSERVER_INTERVAL_SECONDS", "60")))
 IOL_CONTINUOUS_DISPATCH_SECONDS = 30
 COMMAND_POLL_SECONDS = max(3, int(os.getenv("PAPER_COMMAND_POLL_SECONDS", "5")))
@@ -69,10 +111,10 @@ PUBLIC_CAPTURE_PATH = Path(os.getenv(
 ))
 PUBLIC_CAPTURE_MAX_BYTES = 16 * 1024 * 1024
 PUBLIC_CAPTURE_MAX_AGE_SECONDS = max(1800, 3 * PUBLIC_STRUCTURED_CAPTURE_SECONDS)
-LOGIN_COOLDOWN_SECONDS = max(300, int(os.getenv("PPI_LOGIN_COOLDOWN_SECONDS", "900")))
+LOGIN_COOLDOWN_SECONDS = max(300, int(_archived_setting("PPI_LOGIN_COOLDOWN_SECONDS", "900")))
 GATEWAY_LOCAL_ATTACH_RETRY_SECONDS = 15  # socket IPC only, never another broker login
 BACKGROUND_INGEST_SECONDS = max(
-    3600, int(os.getenv("PPI_BACKGROUND_INGEST_SECONDS", "21600"))
+    3600, int(_archived_setting("PPI_BACKGROUND_INGEST_SECONDS", "21600"))
 )
 READINESS_CHECK_SECONDS = max(
     60, int(os.getenv("PAPER_READINESS_CHECK_SECONDS", "300"))
@@ -92,11 +134,11 @@ COMPLEMENTARY_CONTRACT_TTL_SECONDS = max(
     300, int(os.getenv("PAPER_COMPLEMENTARY_CONTRACT_TTL_SECONDS", "86400"))
 )
 ACTIVE_SYMBOL_LIMIT = max(3, min(int(os.getenv("PAPER_ACTIVE_SYMBOL_LIMIT", "20")), 60))
-PPI_CALL_BUDGET_SECONDS = max(0.1, float(os.getenv("PAPER_PPI_CALL_BUDGET_SECONDS", "2")))
+PPI_CALL_BUDGET_SECONDS = max(0.1, float(_archived_setting("PAPER_PPI_CALL_BUDGET_SECONDS", "2")))
 SIGNAL_MIN_SAMPLES = max(3, int(os.getenv("PAPER_SIGNAL_MIN_SAMPLES", "6")))
 SIGNAL_WINDOW_MINUTES = max(15, int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES", "90")))
-HISTORY_BATCH_LIMIT = max(5, min(int(os.getenv("PPI_HISTORY_BATCH_LIMIT", "40")), 100))
-CATALOG_QUERY_SLEEP_SECONDS = max(0.0, float(os.getenv("PPI_CATALOG_QUERY_SLEEP_SECONDS", "0.05")))
+HISTORY_BATCH_LIMIT = max(5, min(int(_archived_setting("PPI_HISTORY_BATCH_LIMIT", "40")), 100))
+CATALOG_QUERY_SLEEP_SECONDS = max(0.0, float(_archived_setting("PPI_CATALOG_QUERY_SLEEP_SECONDS", "0.05")))
 CATALOG_DEFERRED_STATUS = "DEFERRED_PROVIDER"
 CATALOG_GATEWAY_DEFERRED_STATUS = "DEFERRED_GATEWAY_REATTACH"
 CATALOG_PROVIDER_BACKPRESSURE = PAPER_DIRECT_WIRE_BACKPRESSURE | {
@@ -523,7 +565,7 @@ def _read_iol_scanner_quote(reader, store, *, request, identity, priority, catal
     # Test comparators and specialized observations can retain their legacy
     # catalog path. The installed IOL spot profile uses its exact venue terms.
     from rc6_iol_market_gateway import IOLGatewayMarketReader, iol_primary_enabled
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
     live_spot = iol_primary_enabled() and identity[1] in EQUITY_FAMILIES | FIXED_INCOME_FAMILIES | {"OPCIONES"}
     metadata = None
     if not catalog_read_error:
@@ -2715,8 +2757,8 @@ def _iol_batch_service(metrics, previous, checked_at, wire_seconds, calls, catal
 def _iol_option_dependencies(catalog, exact, priorities):
     """Find exact ARS underlying reads for fresh option candidates in this lot."""
     from rc6_option_paper_strategy import iol_underlying_identity
-    from rc6_ppi_option_contract_policy import (
-        OPTION_LOT_BY_UNDERLYING_FAMILY, PPI_OPTION_UNDERLYING_SETTLEMENT,
+    from rc6_byma_option_reference import (
+        OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT,
     )
 
     dependencies = {}
@@ -2731,7 +2773,7 @@ def _iol_option_dependencies(catalog, exact, priorities):
         # A T+1 dependency can use an existing observation slot only. It
         # cannot replace the immediate settlement in the option contract.
         parents = [(underlying, family, "BYMA", "ARS", term)
-                   for term in (PPI_OPTION_UNDERLYING_SETTLEMENT, "A-24HS")
+                   for term in (BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT, "A-24HS")
                    for family in OPTION_LOT_BY_UNDERLYING_FAMILY
                    if exact.get((underlying, family, term)) == (underlying, family, "BYMA", "ARS", term)]
         parent = iol_underlying_identity(underlying, parents)
@@ -3059,7 +3101,7 @@ def _advance_iol_discovery(reader, coverage, *, active_plan=None, recent_rows=No
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe.iol_coverage import current_trade_receipts, follow_fresh_discovery, stream_batches
     from rc6_iol_market_gateway import PREPARE_TRADES_LIMIT
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
     from rc6_iol_intraday import FRESH_SECONDS
 
     states = {}
@@ -3149,7 +3191,7 @@ def _refresh_iol_trade_before_dispatch(reader, identity, state, trade_at, now):
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe.iol_coverage import current_trade_receipts
     from rc6_iol_intraday import FRESH_SECONDS
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     if trade_at is not None and (now - trade_at).total_seconds() > FRESH_SECONDS:
         state = "TRADE_OUTSIDE_WINDOW"
@@ -3167,7 +3209,7 @@ def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
     """Wait locally for a new eligible business within the scheduled scan window."""
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_iol_market_gateway import PREPARE_TRADES_LIMIT, TRADE_ACTIVITY_WAIT_MS
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     cadence = plan.get("cadence_seconds", INTERVAL)
     deadline = dispatch_started + cadence
@@ -4724,8 +4766,10 @@ def run():
     quotes = {}
     # Diagnostic evidence only: reuse the scanner's existing current+book
     # result. PRODUCTION_PAPER remains an execution mode, not PPI provenance.
-    scanner_primary = None if iol else ScannerPrimaryRecorder(
-        Path(os.getenv("DATA_DIR", "/app/data")) / "market" / PPI_SCANNER_RECEIPT_FILENAME)
+    scanner_primary = None
+    if not iol:
+        from rc6_ppi_scanner_provenance import ScannerPrimaryRecorder, FILENAME
+        scanner_primary = ScannerPrimaryRecorder(Path(os.getenv("DATA_DIR", "/app/data")) / "market" / FILENAME)
     last_public_check = 0.0
     last_direct_rest_probe = 0.0
     direct_probe_family_cursor = 0
@@ -4948,7 +4992,7 @@ def run():
                         raise
                 else:
                     from iol_rest_readonly_rc6 import IOLRestError
-                    from rc6_ppi_shared_feed import SharedFeedUnavailable
+                    from rc6_readonly_unix_transport import SharedFeedUnavailable
                     from rc6_iol_intraday import FRESH_SECONDS
 
                     cutoff = datetime.now(timezone.utc) - timedelta(seconds=FRESH_SECONDS)
@@ -5190,12 +5234,13 @@ def run():
                         iol_health_samples.append((q, scope_identity))
                     failure_phase = "STATE_WRITE"
                     store.state(last_market_data_at=q.observed_at)
-                except ReadOnlyPolicyViolation as exc:
-                    if iol:
-                        dispatch.record(request_key, now_iso(), failure_phase, "HTTP_BLOCKED")
-                    store.event("HTTP_BLOCKED", str(exc))
-                    store.state(process_state="DEGRADED", detail="La barrera bloqueo una ruta no permitida.")
                 except Exception as exc:
+                    if not iol:
+                        from bd_ppi_readonly_guard import ReadOnlyPolicyViolation
+                        if isinstance(exc, ReadOnlyPolicyViolation):
+                            store.event("HTTP_BLOCKED", str(exc))
+                            store.state(process_state="DEGRADED", detail="La barrera bloqueo una ruta no permitida.")
+                            continue
                     cycle_failures += 1
                     read_error = _record_scanner_failure(
                         store, symbol, exc, iol=iol, phase=failure_phase, identity=failure_identity,
@@ -5203,8 +5248,8 @@ def run():
                     if iol:
                         dispatch.record(request_key, now_iso(), failure_phase, read_error,
                                         source_evidence=getattr(exc, "scanner_evidence", None))
-                    if (session_invalid(exc) or _scanner_gateway_reader_lost(exc)
-                            or iol and iol_gateway_reader_needs_reattach(exc)):
+                    if (iol_gateway_reader_needs_reattach(exc) if iol else
+                            session_invalid(exc) or _scanner_gateway_reader_lost(exc)):
                         cycle_session_invalid = True
                         if iol:
                             dispatch.abort_reason = read_error

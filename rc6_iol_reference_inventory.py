@@ -18,7 +18,7 @@ import sqlite3
 from bs_instrument_contracts import aware_datetime
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE, SYMBOL
 from rc6_market_publication import publish_market_json
-from rc6_ppi_shared_feed import _sha
+from rc6_readonly_unix_transport import _sha
 
 # Match the scanner's one allowed wire alias. A native USD primary or a
 # second venue continues to veto the key, including a STALE contradictory row.

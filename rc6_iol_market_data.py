@@ -340,7 +340,7 @@ class IOLMarketReader:
             validate_asset_identity(asset, identity)
         except IOLRestError as exc:
             if str(exc) in {"IOL_ASSET_DOLLAR_VENUE_UNVERIFIED", "IOL_LOCAL_ETF_UNIT_UNVERIFIED"} and self.gateway_evidence:
-                from rc6_ppi_shared_feed import _sha
+                from rc6_readonly_unix_transport import _sha
                 exc.scanner_evidence.update(asset_at=asset_at.isoformat(), asset_sha256=_sha(asset))
             raise
         # The independently admitted native one-unit spot contract must
