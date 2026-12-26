@@ -183,3 +183,41 @@ def test_gateway_reference_inventory_reads_positional_tuples_without_mutating_ro
     assert cuts and cuts[0] > len(actual[0])
     assert actual == expected and actual_daily == expected_daily
     assert DEBT in actual[2]
+
+
+def test_verified_quiet_key_projection_matches_full_scope_and_not_active(database):
+    """Quiet gateway reduces raw-row residency, not native/reference identities."""
+    import pytest
+    from datetime import datetime
+    from rc6_sector_coverage import StreamCandidateHints
+
+    reader = _Reader(database)
+    positions = [dict(zip(FIELDS, DEBT)), dict(zip(FIELDS, DEBT))]
+    store = SimpleNamespace(path=database, connect=reader.connect,
+                            exit_positions=lambda: (positions, []))
+
+    def compare(at):
+        full_daily, quiet_daily = set(), set()
+        full_hints, quiet_hints = StreamCandidateHints(), StreamCandidateHints()
+        full = _iol_gateway_scopes(store, now=at, daily_only=full_daily, hints=full_hints)
+        quiet = _iol_gateway_scopes(store, now=at, daily_only=quiet_daily, hints=quiet_hints,
+                                    quiet_keys_only=True)
+        assert quiet == full and quiet_daily == full_daily
+        assert quiet_hints.candidates == full_hints.candidates == frozenset()
+        assert quiet[1] == (DEBT, DEBT)
+        return quiet
+
+    with closing(sqlite3.connect(database)) as db, db:
+        _mixed_catalog(db, divisor=100)
+        db.execute("UPDATE financial_instrument_catalog SET settlement_source='PPI_FIELD' WHERE ticker=?",
+                   (DEBT[0],))
+    first = compare(NOW)
+    assert DEBT in first[0]["scanner"] and DEBT in first[2] and DEBT in first[3]
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE candidate_identity_v2 SET status='PAUSED_EXPLICIT', detail='OPERATOR_PAUSED' WHERE ticker=?",
+                   (DEBT[0],))
+    after = compare(NOW + timedelta(seconds=15))
+    assert DEBT not in after[0]["scanner"] and DEBT in after[1]
+    for active in ("2026-12-14T10:15:00-03:00", "2026-12-14T17:30:00-03:00"):
+        with pytest.raises(ValueError, match="IOL_GATEWAY_QUIET_KEYS_OUTSIDE_CLOSED"):
+            _iol_gateway_scopes(store, now=datetime.fromisoformat(active), quiet_keys_only=True)

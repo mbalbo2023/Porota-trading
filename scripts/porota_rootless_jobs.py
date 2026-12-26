@@ -283,10 +283,11 @@ def validate_lock(fd,path,uid):
     meta=os.fstat(fd); named=path.lstat()
     assert stat.S_ISREG(meta.st_mode) and meta.st_uid==uid and meta.st_nlink==1 and not meta.st_mode&0o077
     assert (meta.st_dev,meta.st_ino)==(named.st_dev,named.st_ino)
-def lock_file(path,uid,create=False):
+def lock_file(path,uid):
     assert not any(x.is_symlink() for x in (path,*path.parents))
-    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY
-    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    # SH locks need only read access. Hardened report units have a read-only
+    # home namespace; only the deploy owner may provision admission.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
         validate_lock(fd,path,uid)
         return fd
@@ -301,7 +302,7 @@ try:
     assert not any(x.is_symlink() for x in (state,*state.parents))
     meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
     stage='DEPLOY_LOCK'
-    admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)
+    admission=lock_file(state/'deploy-admission.lock',p.pw_uid)
     try:
         lock=lock_file(state/'deploy.lock',p.pw_uid)
         try:

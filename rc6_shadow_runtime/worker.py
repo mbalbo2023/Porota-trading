@@ -5,7 +5,7 @@ bundle. A missing preopen/OPEN capacity remains an explicit closed gate.
 """
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import gc
 import hashlib
 import json
@@ -1718,6 +1718,117 @@ def _runtime_failure_location(exc):
     return location
 
 
+# Keep the fast cadence on normal cuts. Only a measured, overdue downstream
+# CLOSED cycle gets a recovery interval. Reuse the existing retry ceiling and
+# poll slice: this never grants source freshness or any market authority.
+def _closed_cycle_overdue(elapsed, cpu_seconds):
+    # A full cycle can occupy almost an entire core even without missing its
+    # start-to-start cadence. Share at least half of the existing cadence's
+    # CPU budget with other processes during sustained CLOSED work.
+    return (elapsed >= POLL_SECONDS
+            or (cpu_seconds is not None and cpu_seconds >= POLL_SECONDS / 2))
+
+
+def _closed_recovery_delay(elapsed, requested, cpu_seconds=None):
+    if not _closed_cycle_overdue(elapsed, cpu_seconds):
+        return requested
+    # Equal elapsed recovery (or more for measured multi-core CPU) targets
+    # <= half a core across compute + recovery, but never blocks learning
+    # longer than the existing bounded uncertain-retry interval.
+    share = max(elapsed, 2 * cpu_seconds - elapsed) if cpu_seconds is not None else elapsed
+    return max(requested, min(share, CLOSED_UNCERTAIN_RETRY_SECONDS))
+
+
+def _cycle_cpu_now():
+    try:
+        return time.process_time()
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _wait_closed_recovery(stop, seconds, clock_fn):
+    # Check all native-family clocks between waits, not just BYMA spot. The
+    # durable cursor remains available; OPEN/PREOPEN capture is never delayed
+    # by the entire CLOSED recovery budget, and shutdown stays interruptible.
+    while seconds > 0 and not stop.is_set():
+        try:
+            if not downstream_learning_closed(clock_fn()):
+                break
+        except (OSError, ValueError, TypeError, AttributeError):
+            # Let the existing fail-closed worker handle a broken clock on
+            # its next pass. No extra CLOSED work was admitted here.
+            stop.wait(min(POLL_SECONDS, seconds))
+            break
+        step = min(POLL_SECONDS, seconds)
+        stop.wait(step)
+        seconds -= step
+
+
+class _ClosedCycleProfile:
+    """Bounded process-owned diagnostics, independent of committed cuts.
+
+    Stage timings include COLD and prework *outside* generation_timing. This
+    receipt is not a market observation, ledger statement or readiness proof.
+    No source payload, exception text, symbol or path is stored.
+    """
+    def __init__(self):
+        self.enabled = False
+        self.rows = {}
+
+    @staticmethod
+    def sample():
+        try:
+            use = resource.getrusage(resource.RUSAGE_SELF)
+            return (time.monotonic(), time.process_time(), use.ru_inblock,
+                    use.ru_oublock, use.ru_majflt, use.ru_maxrss)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    @contextmanager
+    def stage(self, name):
+        before = self.sample() if self.enabled else None
+        try:
+            yield
+        finally:
+            if before is not None:
+                after = self.sample()
+                if after is not None:
+                    row = self.rows.setdefault(name, {"calls": 0, "wall_seconds": 0.0,
+                        "cpu_seconds": 0.0, "block_inputs": 0, "block_outputs": 0,
+                        "major_faults": 0, "process_peak_rss_kib": 0})
+                    row["calls"] += 1
+                    for index, key in enumerate(("wall_seconds", "cpu_seconds",
+                            "block_inputs", "block_outputs", "major_faults")):
+                        row[key] += max(0, after[index] - before[index])
+                    row["process_peak_rss_kib"] = max(row["process_peak_rss_kib"], after[5])
+
+    def call(self, name, operation, *args, **kwargs):
+        with self.stage(name):
+            return operation(*args, **kwargs)
+
+    def publish(self, worker, elapsed, delay, recovery, cpu_seconds=None):
+        if not self.enabled or not self.rows:
+            return
+        try:
+            payload = {"schema": "rc6.shadow-closed-work.v1",
+                "measured_at": datetime.now(timezone.utc).isoformat(),
+                "source_sha": os.getenv("POROTA_BUILD_SHA"),
+                "source_tree": os.getenv("POROTA_CANDIDATE_TREE_SHA"),
+                "worker_pid": os.getpid(),
+                "cycle_wall_seconds": round(elapsed, 6),
+                "cycle_cpu_seconds": round(cpu_seconds, 6) if cpu_seconds is not None else None,
+                "next_wait_seconds": round(delay, 6),
+                "overdue_recovery": recovery,
+                "stages": self.rows,
+                "diagnostic_only": True,
+                "source_freshness_renewed": False}
+            with worker.files as files:
+                files.write("closed-work.json", payload, payload_limit=16384)
+        except Exception as exc:
+            # Optional diagnostic failure cannot invalidate or stop learning.
+            LOG.warning("SHADOW_CLOSED_WORK_PROFILE_UNAVAILABLE:%s", type(exc).__name__)
+
+
 def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     """Existing runtime owns the process/restart loop; only evidence is written."""
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
@@ -1747,11 +1858,43 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
         idle_release_pending = False
         _release_idle_heap_logged()
 
-    def wait_idle(seconds):
-        # Do not insert optional heap work into an already-overdue cadence.
+    cycle_started = None
+    cycle_cpu_started = None
+    cycle_profile = None
+
+    def wait_idle(seconds, *, recovery_allowed=True):
+        # Only downstream analytics, with every native market CLOSED and a
+        # measured cycle overdue, may recover resource headroom. Do not
+        # alter the phase-crossing 1s wait, source proof/backlog handling,
+        # legacy workers, PAPER, or the one-second OPEN capture.
+        elapsed = max(0.0, time.monotonic() - cycle_started) if cycle_started is not None else 0.0
+        cpu_seconds = None
+        recovery = False
+        if cycle_profile is not None and cycle_profile.enabled:
+            cpu_now = _cycle_cpu_now()
+            if cpu_now is not None and cycle_cpu_started is not None:
+                cpu_seconds = max(0.0, cpu_now - cycle_cpu_started)
+        if (cycle_profile is not None and cycle_profile.enabled and recovery_allowed
+                and _closed_cycle_overdue(elapsed, cpu_seconds)):
+            try:
+                current = clock_fn()
+                if (downstream_learning_closed(current)
+                        and _settled_closed(stamp(current), session_context(current))):
+                    seconds = _closed_recovery_delay(elapsed, seconds, cpu_seconds)
+                    recovery = True
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                LOG.warning("SHADOW_CLOSED_RECOVERY_CLOCK_UNAVAILABLE:%s", type(exc).__name__)
         if seconds > 0:
-            release_after_work()
-        stop.wait(seconds)
+            if cycle_profile is not None:
+                cycle_profile.call("idle_allocator", release_after_work)
+            else:
+                release_after_work()
+        if cycle_profile is not None and (recovery or "hot_cut" in cycle_profile.rows):
+            cycle_profile.publish(worker, elapsed, seconds, recovery, cpu_seconds)
+        if recovery:
+            _wait_closed_recovery(stop, seconds, clock_fn)
+        else:
+            stop.wait(seconds)
     # Legacy non-isolated workloads keep their startup cadence. The
     # downstream IOL worker is not the PAPER selector; rootless Deploy V2
     # does not require manufacturing twelve CLOSED analytics cuts.
@@ -1761,6 +1904,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     # immutable report. Restart always attempts real work again.
     stalled_witness = stalled_until = None
     while not stop.is_set():
+        cycle_started = time.monotonic()
+        cycle_cpu_started = _cycle_cpu_now()
+        cycle_profile = _ClosedCycleProfile()
         tick_failed = False
         live_selection = False
         try:
@@ -1810,7 +1956,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             worker._continue_legacy_cases(clock_fn())
                         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
                             LOG.warning("SHADOW_LEGACY_CASE_CAPTURE_UNAVAILABLE")
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             if live_selection:
                 tick_started = time.monotonic()
@@ -1833,17 +1979,18 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 wait_idle(POLL_SECONDS)
                 continue
             other_native_session_wait = False
+            cycle_profile.enabled = downstream_iol and session_context(as_of)["phase"] == "CLOSED"
             legacy_pending = False
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
                 if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
                     idle_release_pending = True
                     try:
-                        run_closed(database, as_of, clock=clock_fn)
+                        cycle_profile.call("spot_exit_replay", run_closed, database, as_of, clock=clock_fn)
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
                     from . import family_execution, legacy_family, tenure
                     from rc6_paper_selection_contract import ledger_source_identity
@@ -1851,13 +1998,15 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         try:
                             dataset = ledger_source_identity(database)
                             with worker.files as files:
-                                family = legacy_family.drain(files, as_of, dataset=dataset, clock=clock_fn)
+                                family = cycle_profile.call("legacy_family", legacy_family.drain,
+                                    files, as_of, dataset=dataset, clock=clock_fn)
                                 legacy_pending = bool(family["active"])
                                 if legacy_pending or family.get("gaps"):
                                     LOG.info("SHADOW_LEGACY_FAMILY_REPLAY status=%s backlog=%s gaps=%s provider_requests=0",
                                              family["status"], family.get("backlog"), family.get("gaps"))
                                 if not crossed_into_live():
-                                    report = tenure.replay_due(files, as_of, dataset, clock=clock_fn, stop=stop)
+                                    report = cycle_profile.call("legacy_tenure", tenure.replay_due,
+                                        files, as_of, dataset, clock=clock_fn, stop=stop)
                                     legacy_pending |= bool(report.get("pending"))
                                     if report.get("replayed") or report.get("pending") or report.get("status") in ("PARTIAL_GAP", "NO_VERIFICADO"):
                                         LOG.info("SHADOW_LEGACY_TENURE_REPLAY status=%s pending=%s provider_requests=0",
@@ -1871,12 +2020,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             # Only the pending boolean survives the durable replay.
                             family = report = None
                     if crossed_into_live():
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     idle_release_pending = True
-                    deferred_close=progress_deferred_close(worker,clock=clock_fn,stop=stop)
+                    deferred_close=cycle_profile.call("deferred_learning", progress_deferred_close,
+                        worker,clock=clock_fn,stop=stop)
                     try:
                         deferred_crossed = crossed_into_live()
                         if not deferred_crossed:
@@ -1894,7 +2044,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deferred_crossed:
                         # A committed replay remains in its journal. Do not
                         # redatetime its completion as a current CLOSED cut.
-                        wait_idle(1)
+                        wait_idle(1, recovery_allowed=False)
                         continue
                     if deferred_active:
                         # Active replay owns the lab cursor. Do not run an
@@ -1914,18 +2064,19 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 idle_release_pending = True
                 with worker.files as files:
                     if getattr(worker, "market_provider", None) == "IOL_REST":
-                        cold_audit.park_expired(files, os.getenv("POROTA_BUILD_SHA"))
-                    cold_audit.drain(files)
+                        cycle_profile.call("cold_park", cold_audit.park_expired,
+                            files, os.getenv("POROTA_BUILD_SHA"))
+                    cycle_profile.call("cold_drain_before", cold_audit.drain, files)
             as_of = clock_fn()
             if downstream_iol and not downstream_learning_closed(as_of):
                 # The previous sealed audit was drained, not discarded. Its
                 # completion cannot authorize a new full PREOPEN/OPEN cut.
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0",
                          session_context(as_of)["phase"])
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             idle_release_pending = True
-            probe = (_closed_probe(worker, as_of, prefer_deep=(
+            probe = (cycle_profile.call("source_probe", _closed_probe, worker, as_of, prefer_deep=(
                 idle_baseline is not None and idle_baseline[0] == "deep")) if
                      hasattr(worker, "source_inputs") and bootstrap_cuts_remaining <= 1 else None)
             if (bootstrap_cuts_remaining == 0 and probe is not None
@@ -1937,12 +2088,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if deep_ok:
                         deep_checked = time.monotonic()
                 elif time.monotonic() - deep_checked >= 300:
-                    deep_ok = closed_input_signature(worker, as_of, deep_catalog=True) == idle_deep
+                    deep_ok = cycle_profile.call("source_deep", closed_input_signature,
+                        worker, as_of, deep_catalog=True) == idle_deep
                     if deep_ok:
                         deep_checked = time.monotonic()
                 due = time.monotonic() - idle_heartbeat >= 60
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if deep_ok:
                     try:
@@ -1965,17 +2117,18 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if downstream_iol:
                         closed_uncertainty = (probe, idle_deep), time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
                         idle_baseline = idle_deep = idle_pointer = None
-            # POLL_SECONDS is a minimum start-to-start period. A slow HOT
-            # computation has already consumed that period; adding another
-            # full sleep after publication makes the previous immutable cut
-            # expire before the next one can be published on the one-vCPU
-            # host. COLD is still drained before each new source read.
+            # Preserve minimum start-to-start cadence for ordinary cuts.
+            # An overdue settled downstream CLOSED cycle gets a bounded
+            # recovery interval in wait_idle; committed evidence is never
+            # refreshed merely to hide that delay. COLD is still drained
+            # before each new source read.
             before_deep = None
             if probe is not None:
                 before_deep = (probe[1] if probe[0] == "deep" else
-                               closed_input_signature(worker, as_of, deep_catalog=True))
+                               cycle_profile.call("source_deep", closed_input_signature,
+                                   worker, as_of, deep_catalog=True))
             if crossed_into_live():
-                wait_idle(1)
+                wait_idle(1, recovery_allowed=False)
                 continue
             # PREOPEN/OPEN and the unsettled post-close interval never take
             # this retry path. A new proof always overrides it; known native
@@ -1988,7 +2141,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Same full independent source proof after two real matching
                 # committed stalled cuts; any changed proof immediately wins.
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if not publish_closed_uncertainty(worker, as_of, reason="SHADOW_CLOSED_BACKLOG_STALLED"):
                     LOG.warning("SHADOW_CLOSED_BACKLOG_STALLED_STATUS_UNVERIFIED")
@@ -2004,7 +2157,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 # Recheck the phase immediately before publishing a negative
                 # CLOSED-only status. No positive idle or source watermark.
                 if crossed_into_live():
-                    wait_idle(1)
+                    wait_idle(1, recovery_allowed=False)
                     continue
                 if not publish_closed_uncertainty(worker, as_of):
                     LOG.warning("SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED")
@@ -2013,7 +2166,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 continue
             closed_uncertainty = None
             tick_started = time.monotonic()
-            report = worker.tick(as_of)
+            report = cycle_profile.call("hot_cut", worker.tick, as_of)
             bootstrap_cuts_remaining = max(0, bootstrap_cuts_remaining - 1)
             try:
                 LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=%s real_orders_sent=0 provider_requests=0",
@@ -2024,8 +2177,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 del report
                 if getattr(worker, 'defer_audit', False):
                     with worker.files as files:
-                        completed_audit = cold_audit.drain(files)
-                        cold_audit.prune_completed(files)
+                        completed_audit = cycle_profile.call("cold_drain_after", cold_audit.drain, files)
+                        cycle_profile.call("cold_prune", cold_audit.prune_completed, files)
                     after = after_deep = None
                     if probe is not None and before_deep is not None:
                         # Do not switch proof modes across the HOT/COLD cut.
@@ -2033,13 +2186,14 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         # necessary; unrelated shallow/deep digests must
                         # never satisfy the equality guard.
                         after_at = clock_fn()
-                        after_digest = closed_input_signature(
+                        after_digest = cycle_profile.call("source_after", closed_input_signature,
                             worker, after_at, deep_catalog=probe[0] == "deep")
                         if after_digest is not None:
                             after = probe[0], after_digest
                         if after == probe:
                             after_deep = (after_digest if probe[0] == "deep" else
-                                closed_input_signature(worker, after_at, deep_catalog=True))
+                                cycle_profile.call("source_deep", closed_input_signature,
+                                    worker, after_at, deep_catalog=True))
                     learning_drained = (not downstream_paper or
                         (getattr(worker, "last_closed_learning_progress", None) or {}).get("state") == "DRAINED")
                     reference = getattr(worker, "last_closed_audit_reference", None)
@@ -2093,7 +2247,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                      or (after == probe and after_deep == before_deep
                                          and (not learning_drained or not audit_complete)))):
                             closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
-                release_after_work(force=True)
+                cycle_profile.call("idle_allocator", release_after_work, force=True)
         except Exception as exc:
             tick_failed = True
             stalled_witness = stalled_until = None

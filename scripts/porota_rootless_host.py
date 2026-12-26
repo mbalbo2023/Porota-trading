@@ -55,6 +55,8 @@ SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
 LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da704a54e0f0a"
 # Successful initial rootless Promote #183, product merge #1144 (642654b7).
 BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
+# Exact #322 writer-intent launcher (reader used O_RDWR in hardened units).
+WRITER_INTENT_V2_LAUNCHER_SHA256 = "05fe298d9b5a9c1a06760ab2328ba1fc69cf589158664c66ab97802db8f116c4"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -554,7 +556,7 @@ def private_lock_fd(path, uid, *, create=False, existing_fd=None):
 
 
 def scheduler_launcher_plan(identity):
-    """Read-only review of installed v1/v2 launcher; exact owner and bytes."""
+    """Read-only review of installed legacy/current launcher; exact owner and bytes."""
     from scripts.porota_rootless_jobs import LAUNCHER
     path = no_alias(identity.state / SCHEDULER_LAUNCHER)
     try:
@@ -574,7 +576,7 @@ def scheduler_launcher_plan(identity):
     target = LAUNCHER.encode()
     observed = hashlib.sha256(raw).hexdigest()
     expected = hashlib.sha256(target).hexdigest()
-    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
     return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
             "expected_sha256": expected}, target
 
@@ -583,6 +585,10 @@ def install_scheduler_launcher(identity, plan):
     """Only called under deploy.lock EX after native safety gates/health."""
     observed, target = scheduler_launcher_plan(identity)
     require(observed == plan, "SCHEDULER_LAUNCHER_CHANGED")
+    # Provision the admission inode under the exclusive deployment lock.
+    # Readers must not create it in a systemd read-only mount namespace.
+    admission_fd = private_lock_fd(identity.state / DEPLOY_ADMISSION_LOCK, identity.uid, create=True)
+    os.close(admission_fd)
     updated = plan["sha256"] != plan["expected_sha256"]
     if updated:
         atomic_write(identity.state / SCHEDULER_LAUNCHER, target)

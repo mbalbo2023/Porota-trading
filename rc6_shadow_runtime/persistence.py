@@ -539,7 +539,13 @@ class EvidenceFiles:
             raise ValueError("SHADOW_OUTPUT_MUST_BE_SEPARATE")
         return target
 
-    def read(self, name, *, compact_preopen=False, compact_checkpoint=False):
+    def read(self, name, *, compact_preopen=False, compact_checkpoint=False,
+             with_verified_preopen_digest=False):
+        # The receipt is inseparable from the compact reader's fresh
+        # envelope verification. Existing callers still receive only payload.
+        if (type(with_verified_preopen_digest) is not bool or
+                (with_verified_preopen_digest and compact_preopen is not True)):
+            raise ValueError("SHADOW_PREOPEN_DIGEST_RECEIPT_ROLE_REQUIRED")
         if type(compact_checkpoint) is not bool or (compact_checkpoint and name != 'checkpoint.json.gz'):
             raise ValueError('SHADOW_COMPACT_CHECKPOINT_ROLE_REQUIRED')
         path = self.path(name)
@@ -569,9 +575,11 @@ class EvidenceFiles:
                     yield decoder.decode(b'', final=True)
             with opener(path, 'rb') as stream:
                 envelope = _JSONBlocks(text_chunks(stream), decode).read()
-            if envelope.get('digest') != streamed_digest(envelope.get('payload')):
+            verified_digest = streamed_digest(envelope.get('payload'))
+            if envelope.get('digest') != verified_digest:
                 raise ValueError('SHADOW_EVIDENCE_DIGEST_MISMATCH')
-            return envelope['payload']
+            payload = envelope['payload']
+            return (payload, verified_digest) if with_verified_preopen_digest else payload
         with opener(path, "rb") as stream:
             raw = stream.read(self.payload_limit + 1)
         if len(raw) > self.payload_limit:

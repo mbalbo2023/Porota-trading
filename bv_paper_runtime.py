@@ -252,7 +252,7 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
     return scan_keys, reference_keys, verified_t1
 
 
-def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None):
+def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None, quiet_keys_only=False):
     from datetime import datetime, timezone
     from bu_instrument_catalog import iol_spot_catalog
     from rc6_iol_market_gateway import iol_gateway_identities
@@ -260,16 +260,23 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None):
     # Scope/hints consume exact keys and only materialize the current rows they
     # inspect. Keep all SQL, clock, identity and review guards fresh every
     # refresh; reuse only the existing verified static row-digest cache.
-    inventory = iol_spot_catalog(store, now=now, include_contracts=True, scanner_plan=True)
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    closed = byma_paper_spot_phase(now) == "CLOSED"
+    if quiet_keys_only and not _quiet_paper_window(now):
+        raise ValueError("IOL_GATEWAY_QUIET_KEYS_OUTSIDE_CLOSED")
+    # Known-quiet CLOSED hints use only keys. The existing daily-key projection applies
+    # the same identity/clock/review checks without keeping serialized row
+    # objects alive during the reference and EXIT projection.
+    inventory = iol_spot_catalog(store, now=now, include_contracts=True,
+                                 scanner_plan=not quiet_keys_only, eod_keys_only=quiet_keys_only)
     scan_keys, reference_keys, verified_t1 = iol_reference_inventory(
         store, now=now, daily_only=daily_only, spot_catalog=inventory)
     if hints is not None:
-        from co_market_sessions_hf6 import byma_paper_spot_phase
         # The trade pool cannot subscribe outside spot OPEN. PREOPEN still
         # prepares its next live hints; CLOSED does not need a repeat of the
         # advisory sector/contract census. Keep native scope refresh intact
         # for dated references, exact late T1 reads and existing EXIT keys.
-        if byma_paper_spot_phase(now) == "CLOSED":
+        if closed:
             hints.clear()
         else:
             try:
@@ -296,7 +303,9 @@ def _make_iol_gateway_owner(store, socket_path, *, hints=None):
     from rc6_sector_coverage import StreamCandidateHints
     hints = hints if hints is not None else StreamCandidateHints()
     daily = set()
-    allowed, opened, references, verified_t1 = _iol_gateway_scopes(store, daily_only=daily, hints=hints)
+    at = datetime.now(timezone.utc)
+    allowed, opened, references, verified_t1 = _iol_gateway_scopes(
+        store, now=at, daily_only=daily, hints=hints, quiet_keys_only=_quiet_paper_window(at))
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
     setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
@@ -321,6 +330,115 @@ def _make_iol_gateway_owner(store, socket_path, *, hints=None):
                             live_candidates=hints.candidates)
 
 
+# These are scheduler cadences, not market/freshness policy. Never extend
+# the operational 15s catalogue refresh or the 5s OPEN supervision clock.
+_IOL_SCOPE_ACTIVE_SECONDS = 15
+_IOL_SCOPE_QUIET_SECONDS = 60
+_PAPER_QUIET_SUPERVISION_SECONDS = 15
+_PAPER_QUIET_MARK_SECONDS = 60
+
+
+def _quiet_paper_window(at):
+    """Only a known, entirely non-executable market phase may yield CPU.
+
+    Respect PREOPEN, the BYMA late/limited T+1 collector and the independent
+    A3 DLR session. A missing/invalid calendar or clock keeps fast service;
+    this function never confers a trading authorization. Daily references,
+    including FCI, still have a separate demand path in any phase.
+    """
+    from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
+    from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
+    from rc6_ppi_future_contract_policy import paper_session_state
+    import ak_byma_calendar as calendar
+    try:
+        value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+        if value.tzinfo is None or value.utcoffset() is None:
+            return False
+        if value.astimezone(TZ).year not in calendar.ANIOS_AUDITADOS:
+            return False
+        return (byma_paper_spot_phase(value) == "CLOSED"
+                and not is_operational_market_window(value)
+                and exact_t1_observation_phase(value) is None
+                and bool(paper_session_state(value)))
+    except (ValueError, TypeError, OSError, OverflowError, KeyError):
+        return False
+
+
+def _release_quiet_heap():
+    """One best-effort allocator trim on a real idle transition, not on each loop."""
+    try:
+        import ctypes
+        # No object/cache deletion; release only allocator-free pages. On
+        # platforms without glibc nothing changes and health is unaffected.
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        trim(0)
+    except (AttributeError, OSError, TypeError):
+        pass
+
+
+class _IOLScopeCadence:
+    """Serializes periodic and demand-driven *full* verified scope refresh.
+
+    Quiet polling can be slower when nothing requests market data. A valid
+    demand still revalidates the original exact scope at most 15s after the
+    last completed projection, and immediately on any active/quiet boundary.
+    Failure leaves the scope LAST_VERIFIED and must never authorize a read.
+    """
+    def __init__(self, owner, refresh, *, clock=time.monotonic,
+                 wall_clock=lambda: datetime.now(timezone.utc), quiet=_quiet_paper_window):
+        self.owner, self.refresh = owner, refresh
+        self.clock, self.wall_clock, self.quiet = clock, wall_clock, quiet
+        self.lock = threading.Lock()
+        self.last_success = self.last_attempt = clock()
+        self.last_quiet = quiet(wall_clock())
+        self.failed = False
+        self.trim_pending = self.last_quiet
+
+    def ensure(self, *, demand=False):
+        # Never acquire a catalogue-refresh lock on a normal active native
+        # request: the previous runtime allowed reads while the periodic
+        # catalogue refresh ran independently. Only a quiet-to-active
+        # boundary, quiet demand or a failed refresh needs revalidation.
+        if demand and self.last_quiet is False and not self.failed and not self.quiet(self.wall_clock()):
+            return True
+        with self.lock:
+            now, at = self.clock(), self.wall_clock()
+            quiet = self.quiet(at)
+            transition = quiet != self.last_quiet
+            self.trim_pending = quiet and (self.trim_pending or transition)
+            seconds = _IOL_SCOPE_QUIET_SECONDS if quiet and not demand else _IOL_SCOPE_ACTIVE_SECONDS
+            # An unsuccessful query must not permit repeated unbounded retries
+            # on every caller, nor return success on a retained scope.
+            if self.failed and not transition and now - self.last_attempt < (1 if demand else 15):
+                return False
+            if not (transition or self.failed or now - self.last_success >= seconds):
+                if self.trim_pending and not demand:
+                    _release_quiet_heap()
+                    self.trim_pending = False
+                return True
+            self.last_attempt = now
+            try:
+                self.refresh(at)
+            except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+                self.owner.note_scope_refresh_failed()
+                self.failed = True
+                self.last_quiet = quiet
+                self.last_attempt = self.clock()
+                LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",
+                            getattr(exc, "sqlite_errorname", type(exc).__name__))
+                return False
+            self.failed = False
+            self.last_success = self.clock()
+            self.last_quiet = quiet
+            # No repeated trim on every quiet catalogue refresh.
+            if self.trim_pending and not demand:
+                _release_quiet_heap()
+                self.trim_pending = False
+            return True
+
+
 def run_iol_gateway_worker(store, stop):
     from rc6_iol_market_gateway import iol_gateway_socket_path
     from rc6_sector_coverage import StreamCandidateHints
@@ -329,6 +447,16 @@ def run_iol_gateway_worker(store, stop):
     with ppi_gateway_lifetime_lease(socket_path):
         hints = StreamCandidateHints()
         owner = _make_iol_gateway_owner(store, socket_path, hints=hints)
+        def refresh(at):
+            daily = set()
+            allowed, opened, references, verified_t1 = _iol_gateway_scopes(
+                store, now=at, daily_only=daily, hints=hints, quiet_keys_only=_quiet_paper_window(at))
+            owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
+                                verified_t1=verified_t1, daily_only=daily,
+                                live_candidates=hints.candidates)
+
+        cadence = _IOLScopeCadence(owner, refresh)
+        owner.scope_refresh_on_demand = lambda: cadence.ensure(demand=True)
         owner.start()
         trade_stop = threading.Event()
         trade_reader = threading.Thread(target=owner.trade_stream.run, args=(trade_stop,),
@@ -338,23 +466,10 @@ def run_iol_gateway_worker(store, stop):
                                   name="iol-owner-unix-server")
         server.start()
         try:
-            next_scope_refresh = time.monotonic() + 15
             while not stop.wait(1):
                 if not server.is_alive():
                     raise RuntimeError("IOL_GATEWAY_SERVER_THREAD_EXITED")
-                if time.monotonic() >= next_scope_refresh:
-                    try:
-                        daily = set()
-                        allowed, opened, references, verified_t1 = _iol_gateway_scopes(
-                            store, daily_only=daily, hints=hints)
-                        owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
-                                            verified_t1=verified_t1, daily_only=daily,
-                                            live_candidates=hints.candidates)
-                    except sqlite3.Error as exc:
-                        owner.note_scope_refresh_failed()
-                        LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",
-                                    getattr(exc, "sqlite_errorname", type(exc).__name__))
-                    next_scope_refresh = time.monotonic() + 15
+                cadence.ensure()
         finally:
             trade_stop.set()
             if server.is_alive():
@@ -713,15 +828,22 @@ class ChildProcesses:
 
 def publish_child_health(store, children, *, recorded_at):
     """Atomic allowlisted child health; generation evidence is checked separately."""
-    metadata = {}
-    try:
-        path = ROOT / "POROTA_SOURCE_PROVENANCE.json"
-        if path.is_file() and not path.is_symlink() and path.stat().st_size < 32 * 1024**2:
-            metadata = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
-    sha = os.getenv("POROTA_BUILD_SHA") or metadata.get("candidate_sha") or metadata.get("source_sha")
-    tree = os.getenv("POROTA_CANDIDATE_TREE_SHA") or metadata.get("candidate_tree_sha") or metadata.get("source_tree_sha")
+    # Source pins supplied by the verified release are authoritative. Do not
+    # reread/parse the potentially large provenance document every heartbeat
+    # when both pins already exist. The fallback still has its original
+    # bounds and invalid/missing pins still fail the health contract.
+    sha = os.getenv("POROTA_BUILD_SHA")
+    tree = os.getenv("POROTA_CANDIDATE_TREE_SHA")
+    if not sha or not tree:
+        metadata = {}
+        try:
+            path = ROOT / "POROTA_SOURCE_PROVENANCE.json"
+            if path.is_file() and not path.is_symlink() and path.stat().st_size < 32 * 1024**2:
+                metadata = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        sha = sha or metadata.get("candidate_sha") or metadata.get("source_sha")
+        tree = tree or metadata.get("candidate_tree_sha") or metadata.get("source_tree_sha")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         sha = None
     if not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree):
@@ -791,7 +913,8 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
         future_thread.start()
     processed_futures = {}
     last_futures_status = None
-    last_valuation = 0.0
+    last_valuation = None
+    last_supervision = last_quiet = None
     last_timing = None
     try:
         while not stop.is_set():
@@ -806,48 +929,61 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                 # Missing/stale health evidence fails the deploy gate, while
                 # local IO failure must not interrupt existing-position exits.
                 LOG.warning("RUNTIME_CHILD_HEALTH_PUBLICATION_FAILED")
+            quiet = (future_feed is not None and _quiet_paper_window(clock_fn()))
+            transition = quiet != last_quiet
+            supervision_due = (not quiet or transition or last_supervision is None
+                               or cycle_started - last_supervision >= _PAPER_QUIET_SUPERVISION_SECONDS)
+            mark_seconds = _PAPER_QUIET_MARK_SECONDS if quiet else 30
             try:
-                with timing.stage("spot_supervisor"):
-                    supervisor.tick()
-                if future_feed is not None:
-                    with timing.stage("future_feed"):
-                        try:
-                            active = None
-                            state, quotes = future_feed.observation(clock_fn())
-                            status = (state, tuple(sorted(quotes)))
-                            if status != last_futures_status and _best_effort_runtime_event(
-                                store, "A3_FUTURES_PAPER_SOURCE",
-                                json.dumps({"state": state, "observed_contracts": status[1]}, sort_keys=True),
-                            ):
-                                last_futures_status = status
-                            for symbol, quote in quotes.items():
-                                evidence = quote.a3_book_evidence
-                                observation = (evidence["session"], evidence["sequence"])
-                                if processed_futures.get(symbol) == observation:
-                                    continue
-                                if active is None:
-                                    # No new observation => no entry-routing
-                                    # scope read. The exit supervisor below
-                                    # still obtains its own fresh active book
-                                    # and runs every round, even if paused.
-                                    active = {position["symbol"] for position in store.active_future_positions()}
-                                store.add_quote(quote)
-                                if symbol not in active:
-                                    broker.on_quote(quote)
-                                processed_futures[symbol] = observation
-                        except (OSError, ValueError, sqlite3.Error) as exc:
-                            _best_effort_runtime_event(store, "A3_FUTURES_PAPER_TICK_FAILED",
-                                                       type(exc).__name__)
-                with timing.stage("future_supervisor"):
-                    broker.supervise_futures(clock_fn())
-                if time.monotonic() - last_valuation >= 30:
+                if supervision_due:
+                    with timing.stage("spot_supervisor"):
+                        supervisor.tick()
+                    if future_feed is not None:
+                        with timing.stage("future_feed"):
+                            try:
+                                active = None
+                                state, quotes = future_feed.observation(clock_fn())
+                                status = (state, tuple(sorted(quotes)))
+                                if status != last_futures_status and _best_effort_runtime_event(
+                                    store, "A3_FUTURES_PAPER_SOURCE",
+                                    json.dumps({"state": state, "observed_contracts": status[1]}, sort_keys=True),
+                                ):
+                                    last_futures_status = status
+                                for symbol, quote in quotes.items():
+                                    evidence = quote.a3_book_evidence
+                                    observation = (evidence["session"], evidence["sequence"])
+                                    if processed_futures.get(symbol) == observation:
+                                        continue
+                                    if active is None:
+                                        # No new observation => no entry-routing
+                                        # scope read. The exit supervisor below
+                                        # still obtains its own fresh active book
+                                        # and runs every round, even if paused.
+                                        active = {position["symbol"] for position in store.active_future_positions()}
+                                    store.add_quote(quote)
+                                    if symbol not in active:
+                                        broker.on_quote(quote)
+                                    processed_futures[symbol] = observation
+                            except (OSError, ValueError, sqlite3.Error) as exc:
+                                _best_effort_runtime_event(store, "A3_FUTURES_PAPER_TICK_FAILED",
+                                                           type(exc).__name__)
+                    with timing.stage("future_supervisor"):
+                        broker.supervise_futures(clock_fn())
+                    last_supervision = cycle_started
+                if (transition or last_valuation is None
+                        or time.monotonic() - last_valuation >= mark_seconds):
                     with timing.stage("equity_mark"):
                         broker.mark_equity({}, as_of=clock_fn(), periodic=True)
                     last_valuation = time.monotonic()
+                if transition and quiet:
+                    _release_quiet_heap()
+                last_quiet = quiet
             except Exception as exc:
+                # Retry failed full supervision on the next normal 5s clock.
+                last_supervision = None
                 _best_effort_supervisor_heartbeat(
                     supervisor, clock_fn(), "DEGRADED", type(exc).__name__)
-            if last_timing is None or cycle_started - last_timing >= 60:
+            if supervision_due and (last_timing is None or cycle_started - last_timing >= 60):
                 emit_controller_timing(now_iso(), timing, getattr(supervisor, "last_cycle_timing", {}))
                 last_timing = cycle_started
             # A cadence is a start-to-start target, not an extra sleep after

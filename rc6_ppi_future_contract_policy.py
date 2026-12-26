@@ -333,6 +333,11 @@ def admission_error(at, contract):
     value = at if isinstance(at, datetime) else datetime.fromisoformat(
         str(at).replace("Z", "+00:00"))
     local = value.astimezone(A3_TZ)
+    # CEM expiry dates are not a session calendar. Until the next full
+    # BCRA/A3 year is reviewed, block new entries without blocking reference
+    # observations or the existing-position exit/expiry path.
+    if local.year != 2026:
+        return "FUTURES_CALENDAR_YEAR_UNVERIFIED"
     cutoff_minutes = PAPER_CLOSE.hour * 60 + PAPER_CLOSE.minute - PAPER_NO_ENTRY_MINUTES
     if local.hour * 60 + local.minute >= cutoff_minutes:
         return "FUTURES_EOD_NO_NEW_ENTRIES"

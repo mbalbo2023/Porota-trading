@@ -464,6 +464,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._pending_daily_asset = None
         self._reference_repo_terms = {}
         self._scope = None
+        # Configured only by the runtime's verified catalogue owner. Test
+        # gateways that supply their own explicit scopes retain their original
+        # behavior. The callback cannot grant authority or widen role scope.
+        self.scope_refresh_on_demand = None
         self._scope_lock = Lock()
         self._live_candidates = frozenset()
         self._last_scanner_attempts = {}
@@ -590,6 +594,16 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         sync = getattr(self.trade_stream, "sync_catalog", None)
         if callable(sync):
             sync(self._scope.stream_identities)
+
+    def _require_fresh_scope(self, *, existing_exit=False):
+        if existing_exit:
+            # EXIT never waits for this extra refresh. Preserve the original
+            # exact-key LAST_VERIFIED fallback and the existing independent
+            # provider book/clock/role proofs. No new scope can be inferred.
+            return
+        refresh = getattr(self, "scope_refresh_on_demand", None)
+        if refresh is not None and refresh() is not True:
+            raise IOLRestError("IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED")
 
     def note_scope_refresh_failed(self):
         with self._scope_lock:
@@ -1118,15 +1132,23 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
     def _capture(self, *, endpoint, identity, priority, consumer, peer_pid, arguments=None, allow_renew=True,
                  prior_fi_book=None):
         reference = arguments is not None
-        scope = self._scope
         if reference:
             if not self._reference_permitted(peer_pid):
                 return self._response("IOL_GATEWAY_UNREGISTERED_CLIENT")
         else:
             if not self._role_permitted(consumer, peer_pid):
                 return self._response("IOL_GATEWAY_UNREGISTERED_CLIENT")
-            if identity not in scope.allowed[consumer]:
-                return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+        # Native router queue wait cannot turn a previously verified quiet
+        # scope into unconditional read authority. Recheck immediately before
+        # any wire work without holding the scope lock across the callback.
+        try:
+            if not (reference and consumer == "health" and endpoint == "authenticate"):
+                self._require_fresh_scope(existing_exit=not reference and consumer == "exit_reader")
+        except IOLRestError as exc:
+            return self._response(str(exc))
+        scope = self._scope
+        if not reference and identity not in scope.allowed[consumer]:
+            return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         governor = self._rest.governor
         before = self._rest.wire_attempts
         oauth_before = self._rest.oauth_attempts
@@ -1404,6 +1426,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if request["session_generation"] != self._generation:
             return self._response("IOL_FI_BOOK2_SESSION_CHANGED")
         try:
+            self._require_fresh_scope(existing_exit=True)
+        except IOLRestError as exc:
+            return self._response(str(exc))
+        try:
             identity = _identity(request["identity"])
             cutoff_at = aware_datetime(request["cutoff_at"])
             cutoff_ns, book1_sha = request["cutoff_monotonic_ns"], request["book1_receipt_sha256"]
@@ -1436,6 +1462,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             raise IOLRestError("IOL_GATEWAY_UNREGISTERED_CLIENT")
         if request["session_generation"] != self._generation:
             raise IOLRestError("IOL_GATEWAY_OWNER_CHANGED")
+        self._require_fresh_scope()
 
     def _trade_request(self, request, peer_pid):
         self._validate_trade_request(request, peer_pid, SUBSCRIPTION_FIELDS)
@@ -1685,6 +1712,8 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         consumer, method = request["consumer"], request["method"]
         try:
             arguments = _reference_arguments(consumer, method, request["arguments"])
+            if not (consumer == "health" and method == "authenticate"):
+                self._require_fresh_scope()
         except IOLRestError as exc:
             return self._response(str(exc))
         return self._demand(endpoint=method, identity=None, priority="DISCOVERY", consumer=consumer,
@@ -1788,6 +1817,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             identity = _identity(request["identity"])
         except ValueError:
             return self._response("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
+        try:
+            self._require_fresh_scope(existing_exit=role == "exit_reader")
+        except IOLRestError as exc:
+            return self._response(str(exc))
         if identity not in self.allowed[role]:
             return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         if "prior_fi_book" in request and (
