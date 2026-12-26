@@ -34,7 +34,6 @@ def source(tmp_path, monkeypatch, request):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
-    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "dynamic-shadow"))
     # The detached historical CLOSE bridge and the real PAPER selector must
     # share one exact history configuration. A previous shard may leave the
     # checkout default market_history.db (or an ambient HIST_DB_PATH). This
@@ -42,8 +41,6 @@ def source(tmp_path, monkeypatch, request):
     history = tmp_path / "fixture-no-history.sqlite"
     assert not history.exists()
     monkeypatch.setenv("HIST_DB_PATH", str(history))
-    monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda database: tmp_path)
-    monkeypatch.setattr("rc6_paper_selection_contract.artifact_root", lambda database: tmp_path)
     # The incremental incumbent path remains tested separately from the new
     # deferred scheduler (test_rc6_deferred_activation/local_archive).
     monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING", "false")
@@ -52,7 +49,11 @@ def source(tmp_path, monkeypatch, request):
         from tests import test_rc6_shadow_runtime_wiring as wiring
         monkeypatch.setattr(wiring,"PRE",datetime(2026,12,23,13,20,tzinfo=timezone.utc))
     store, _ = make_store(tmp_path, count=2)
-    return store, tmp_path / "dynamic-shadow"
+    # Use the actual dataset-scoped root. Monkeypatching the shared resolver
+    # while a lazy import captures it can leak this fixture into later tests.
+    root = paper_root(store.path).parent / "dynamic-shadow"
+    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(root))
+    return store, root
 
 
 def tick(store, at, *, legacy_offline=False):
@@ -265,3 +266,13 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
     state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]
     assert state["registered"] == 1 and state["retired"] == 1
     assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
+    # The real postclose lazily imports the replay module. A patched global
+    # artifact_root captured at import time would subsequently route every
+    # dataset to this fixture's replay database, despite monkeypatch teardown.
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime.spot_exit_replay import _path
+    independent = tmp_path / "independent.sqlite"
+    assert _path(store.path) == artifact_root(store.path) / "shadow-spot-exit" / "replay.sqlite"
+    assert _path(independent) == artifact_root(independent) / "shadow-spot-exit" / "replay.sqlite"
+    assert _path(store.path) != _path(independent)
+    assert not _path(independent).exists()

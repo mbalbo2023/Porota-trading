@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from cg_paper_workspace import artifact_root
 from rc6_shadow_runtime import legacy_family, live_learning, spot_exit_replay, tenure, worker as runtime
 from rc6_shadow_runtime.persistence import EvidenceFiles
 CLOSED = datetime(2026, 12, 23, 21, 23, tzinfo=timezone.utc)
@@ -110,7 +111,7 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
         source_inputs = []
         def __init__(self):
             self.database = db
-            self.root = tmp_path/"dynamic-shadow"
+            self.root = artifact_root(db)/"dynamic-shadow"
             self.files = EvidenceFiles(self.root)
             self.ticks = 0
             self.last_closed_audit_reference = None
@@ -136,7 +137,7 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
 
     instance = Worker()
     if scenario == "legacy_partial_gap":
-        instance.root.mkdir()
+        instance.root.mkdir(parents=True)
         instance.files.path("family-execution.sqlite3").touch()
         with instance.files as files:
             files.write("fixture-gap.json", {"state":"PARTIAL_GAP","gaps":1})
@@ -177,7 +178,6 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
             return NEXT_PREOPEN.isoformat()
         return (CLOSED+timedelta(seconds=stop.elapsed)).isoformat()
 
-    monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda _:tmp_path)
     monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **kw: instance)
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda:stop.elapsed))
     monkeypatch.setattr(runtime.os, "nice", lambda _:None)
