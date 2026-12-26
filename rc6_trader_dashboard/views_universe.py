@@ -60,9 +60,9 @@ def render(p, destination, tab):
         p.filters.setdefault("channel", "PAPER_OPERATIONAL_SELECTION")
         counts = p.counts()
         total = counts.get("catalog_candidates")
-        catalog = metric("Variantes aptas en catálogo", counts.get("READY"),
+        catalog = metric("Aptas según el registro original de catálogo", counts.get("READY"),
                          (f"{number(total, 0)} variantes del registro de aptitud" if type(total) is int else "Registro de aptitud del catálogo") +
-                         " · catálogo completo, no admisión PAPER",
+                         " · no acredita confirmación IOL, ni admisión PAPER",
                          kind="count")
         columns = (*FAMILY_CATALOG[:2], *fields("ledger_rows|Variantes con evaluación de catálogo|count"),
                    *FAMILY_CATALOG[2:])

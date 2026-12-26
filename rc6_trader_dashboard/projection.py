@@ -1720,6 +1720,13 @@ class Projection:
                 row["avg_win_reason"] = f"No aplica. Esta cohorte tiene 0 ganadoras en {n} cierres."
             if valid and not row["losses"]:
                 row["avg_loss_reason"] = f"No aplica. Esta cohorte tiene 0 perdedoras en {n} cierres."
+            if row["profit_factor"] == "NO_DEFINIDO":
+                if not valid:
+                    row["profit_factor_reason"] = "No se calcula: hay cierres sin PnL neto válido."
+                elif n and not row["losses"] and positive is not None and negative == 0:
+                    row["profit_factor_reason"] = f"No definido: 0 cierres con pérdida en {n}; el denominador es cero."
+                else:
+                    row["profit_factor_reason"] = "Falta conciliar la suma de ganancias y pérdidas de los cierres."
             if not currency_accredited:
                 for key in ("net_pnl", "gross_pnl", "costs", "expectancy", "profit_factor", "avg_win", "avg_loss"):
                     row[key] = None

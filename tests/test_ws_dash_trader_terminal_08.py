@@ -995,7 +995,7 @@ def test_universe_cards_read_the_actual_paper_cohort_schema(database):
                  for card in BeautifulSoup(html, "html.parser").select(".metric-card")}
         assert cards["Con filtros de mercado cumplidos"] == "0"
         assert cards["Elegibles por estrategia"] == "1.070"
-        assert cards["Variantes aptas en catálogo"] == "25"
+        assert cards["Aptas según el registro original de catálogo"] == "25"
         assert "999" not in cards.values()
         assert "Inventario y aptitud de catálogo por familia" in html
         assert "<dt>Ticker</dt>" not in html and "<dt>Settlement</dt>" not in html
@@ -1199,7 +1199,7 @@ def test_cauciones_have_visible_navigation_and_separate_paper_decisions(client, 
     assert "NO_ELIGIBLE_OFFER" in decisions.text
     assert "HOLD" in decisions.text and "PLACED_SIMULATED" in decisions.text
     assert len(BeautifulSoup(decisions.text, "html.parser").select(".terminal-table")) == 1
-    assert "PPI es identidad primaria" in decisions.text
+    assert "Fuente operativa no acreditada; el registro de origen no autoriza entradas PAPER." in decisions.text
 
 
 def test_caucion_decisions_show_hold_attempts_and_preserve_legacy_history(client, database):
@@ -1667,3 +1667,32 @@ def test_investment_cash_exposes_all_same_cut_equity_components(database, client
     pnl = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser").get_text(" ", strip=True)
     assert "PnL por moneda · cierres PAPER · ledger de posiciones" in pnl
     assert "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo." in pnl
+
+
+def test_profit_factor_denominator_is_not_a_corrupt_ledger_and_samples_are_counts(database, client):
+    from rc6_trader_dashboard.components import value_html
+    factor, sample = fields("profit_factor|Profit factor|number;sample_size|Muestra (trades)|count")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "NO_DEFINIDO"
+    assert ars["profit_factor_reason"] == "No definido: 0 cierres con pérdida en 2; el denominador es cero."
+    assert "no es un número finito válido" not in value_html(ars, factor)
+    assert value_html(ars, sample) == "2"
+    page = BeautifulSoup(client.get("/riesgo/pnl").text, "html.parser")
+    assert page.select_one("td[data-label='Muestra (trades)']").get_text(strip=True) == "2"
+    assert "el denominador es cero" in page.select_one("td[data-label='Profit factor']").get_text(strip=True)
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE paper_positions SET net_pnl='-0.1' WHERE paper_id='closed-0'")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "2"
+    assert "profit_factor_reason" not in ars
+    assert value_html(ars, factor) == "2,00"
+
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE paper_positions SET net_pnl='bad' WHERE paper_id='closed-0'")
+    with Store(database, now=NOW) as store:
+        ars = next(r for r in Projection(store).performance().rows if r["currency"] == "ARS")
+    assert ars["profit_factor"] == "NO_DEFINIDO"
+    assert ars["profit_factor_reason"] == "No se calcula: hay cierres sin PnL neto válido."
