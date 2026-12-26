@@ -67,3 +67,9 @@ def test_debt_review_queue_does_not_consume_equity_discovery_slots():
                 ("FIXDEBT", "BONOS", "BYMA", "USD_MEP", "A-24HS", "STALE", "NEEDS_NOMINAL_UNITS", "REQUEST_CANDIDATE")]
         db.executemany("INSERT INTO financial_instrument_catalog VALUES (?,?,?,?,?,?,?,?)", rows)
         assert review._excluded(db) == {"FIXDEBT|BONOS|BYMA|USD_MEP|A-24HS": ("STALE", "NEEDS_NOMINAL_UNITS")}
+
+
+def test_catalog_review_preserves_public_dashboard_exports():
+    import rc6_iol_reference_inventory as inventory
+    assert review.family_catalog_assessments is inventory.family_catalog_assessments
+    assert review.IOL_CATALOG_UNAMBIGUOUS == inventory.IOL_CATALOG_UNAMBIGUOUS

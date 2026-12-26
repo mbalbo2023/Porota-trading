@@ -20,7 +20,10 @@ from bs_instrument_contracts import aware_datetime
 from iol_rest_readonly_rc6 import IOLRestError, SOURCE, SYMBOL
 from rc6_contract_reconciliation_guard import IDENTITY_FIELDS
 import rc6_iol_reference_inventory as inventory
-from rc6_iol_reference_inventory import native_receipt, visible
+# Public dashboard read-model exports; not local dead imports.
+from rc6_iol_reference_inventory import (
+    IOL_CATALOG_UNAMBIGUOUS, family_catalog_assessments, native_receipt, visible,
+)
 
 BA = ZoneInfo("America/Argentina/Buenos_Aires")
 FILE = "iol_catalog_review_latest.json"
