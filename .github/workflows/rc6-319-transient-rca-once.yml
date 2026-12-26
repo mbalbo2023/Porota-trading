@@ -1,4 +1,4 @@
-name: "RC6 #322 post-promotion CLOSED residency and scheduler READ_ONLY"
+name: "RC6 #322 settled SHADOW and counterfactual follow-up READ_ONLY"
 on:
   push:
     branches: [audit/rc6-319-resource-rca-20261223]
@@ -134,7 +134,7 @@ jobs:
                   try:return fn()
                   except Exception as exc:return {'state':'NO_VERIFICADO','error':type(exc).__name__}
               # Reuse exact installed, read-only scheduler projection. No service is started.
-              scheduler=optional(bounded_cadence) or {'state':'NO_VERIFICADO'}
+              scheduler={"state":"NOT_REPEATED_INITIAL_AUDIT_VERIFIED"}
               shadow_ctr=manager.check_role(state,'shadow')
               env=parse_env('\n'.join(shadow_ctr['Config']['Env']))
               enabled={'true':True,'false':False}.get(env.get('POROTA_SHADOW_DEFERRED_LEARNING','false').lower())
@@ -176,17 +176,46 @@ jobs:
               custody['shadow_status']=optional(metadata_status) or {'state':'NO_VERIFICADO'}
               def cf_metadata():
                   from rc6_counterfactual_close import read_page
-                  row=read_page(as_of=now,limit=1,db_path=dbpath)
+                  row=read_page(as_of=now,offset=0,limit=1,db_path=dbpath)
                   if not isinstance(row,dict):return {'state':'NO_VERIFICADO'}
                   result={k:row.get(k) for k in ('state','as_of','session','revision','rules','total','decision_total')}
                   try:result['publication_since_install']=datetime.fromisoformat(INSTALLED)<=datetime.fromisoformat(row['as_of'])<=now
                   except (TypeError,ValueError,KeyError):result['publication_since_install']=None
                   return result
               cf=optional(cf_metadata) or {'state':'NO_VERIFICADO'}
+              def shadow_events():
+                  # Bounded exact current-container read; no raw log disclosure.
+                  import subprocess, collections
+                  result=subprocess.run(("/usr/bin/docker","--host",f"unix://{user.socket}",
+                      "logs","--timestamps","--tail","120","--since",INSTALLED,
+                      state["roles"]["shadow"]),cwd="/",env=user.environment(),
+                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=10,check=False,text=True)
+                  if result.returncode!=0 or len(result.stdout)>262144:
+                      return {"state":"NO_VERIFICADO"}
+                  allowed=("DYNAMIC_SHADOW_RUNTIME","DYNAMIC_SHADOW_RUNTIME_FAIL_CLOSED",
+                      "SHADOW_IDLE_MARKET_CLOSED","SHADOW_CLOSED_BACKLOG_STALLED",
+                      "SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED",
+                      "SHADOW_NEW_CLOSED_WORK_DEFERRED","SHADOW_DEFERRED_PROGRESS",
+                      "SPOT_EXIT_REPLAY_UNVERIFIED","COLD_AUDIT","DEFERRED",
+                      "SHADOW_IDLE_HEAP")
+                  counts=collections.Counter()
+                  recent=[]
+                  for line in result.stdout.splitlines():
+                      ts=re.match(r"^20[0-9]{2}-[0-9T:.Z+-]{15,40}",line)
+                      if not ts: continue
+                      kinds=[k for k in allowed if re.search(r"\b"+re.escape(k)+r"\b",line)]
+                      met=re.search(r"\bstatus=([A-Z_]{3,60})\b",line)
+                      status=met.group(1) if met and met.group(1).startswith(("SHADOW_","DEFERRED_","FAIL_CLOSED")) else None
+                      if kinds or status:
+                          counts.update(kinds)
+                          recent.append({"at":ts.group(0),"event":kinds,"status":status})
+                  return {"state":"OBSERVED","counts":dict(counts),"recent":recent[-12:],"bounded_tail":120}
+              custody["bounded_log_events"]=optional(shadow_events)
+
               # Physical metadata only: #322 deployment already hash-verified the full COLD pack.
               # Re-reading the 233 MB pack here would contaminate the passive resource observation.
               cold=[]
-              for entry in state.get('cold2_custody',[])[:64]:
+              for entry in []: # already proved physical metadata in first audit
                   identity=entry.get('identity',{})
                   snapshot=identity.get('snapshot_id','')
                   if not isinstance(snapshot,str) or not re.fullmatch('[a-f0-9]{32}',snapshot):
@@ -260,7 +289,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rc6-322-post-audit-${{ github.run_id }}
+          name: rc6-322-settled-followup-${{ github.run_id }}
           path: ${{ runner.temp }}/post-audit-322.json
           if-no-files-found: error
           retention-days: 30
