@@ -137,7 +137,9 @@ def test_native_reader_failure_only_reports_allowlisted_literal_code(tmp_path):
 
 
 def idle_fixture(tmp_path):
-    from tests.test_rc6_679_closed_idle import CLOSED
+    # Synthetic semantic idle replay in the current actual postclose slot:
+    # Oct5's old 17:23 slot conflicts with still-open A3; 18:05 was missed.
+    CLOSED = datetime(2026, 12, 23, 21, 23, tzinfo=timezone.utc)
     from tests.test_rc6_shadow_runtime_wiring import make_store
     from rc6_shadow_runtime.worker import ShadowRuntime, publish_closed_idle
     store, _ = make_store(tmp_path, count=1)
@@ -176,7 +178,7 @@ def test_real_closed_idle_cut_has_separate_progressive_acceptance(tmp_path):
     ({'source_freshness_renewed':True},'GENERATION_IDLE_INCONSISTENT'),
     ({'real_orders_sent':1},'GENERATION_IDLE_INCONSISTENT'),
     ({'last_generation_id':'0'*64},'GENERATION_IDLE_INCONSISTENT'),
-    ({'heartbeat_at':(AT+timedelta(days=3)).isoformat()},'GENERATION_IDLE_CLOCK_UNVERIFIED'),
+    ({'heartbeat_at':datetime(2026,12,24,14,30,tzinfo=timezone.utc).isoformat()},'GENERATION_IDLE_CLOCK_UNVERIFIED'),
     ({'heartbeat_at':AT.isoformat()},'GENERATION_IDLE_CLOCK_UNVERIFIED'),
 ])
 def test_idle_receipt_rejects_forgery_future_stale_and_unsafe(tmp_path, change, reason):
@@ -297,6 +299,12 @@ def test_a72_host_incident_provenance_and_full_gate_transition(tmp_path):
         return collect(worker.root,SHA,TREE,timeout=130,clock=lambda:elapsed[0],
                        wait=wait,now=lambda:observed+timedelta(seconds=elapsed[0]),
                        allow_closed_idle=allow)
+    # Preserve the historical incident's exact legacy idle evidence. The
+    # new daily deployment policy no longer accepts that evidence as parked
+    # liveness on the incident's genuine audited Sunday.
+    historical=closed_idle_receipt(worker.root,HEALTH,SHA,TREE,observed)
+    assert historical['source_as_of']==event['source_as_of']
+    assert historical['source_freshness_renewed'] is False
     # The previous deployment gate saw only a revoked current generation.
     previous=collect(worker.root,SHA,TREE,timeout=4,clock=lambda:elapsed[0],
                      wait=lambda n:elapsed.__setitem__(0,elapsed[0]+n),
@@ -304,5 +312,12 @@ def test_a72_host_incident_provenance_and_full_gate_transition(tmp_path):
     assert previous['status']=='RED' and previous['error_reason']==event['failure_code']
     elapsed[0]=0
     recovered=collect_incident(True)
-    assert recovered['status']=='GREEN' and recovered['acceptance_mode']=='CLOSED_IDLE', recovered
-    assert recovered['generations']==[] and recovered['source_freshness_renewed'] is False
+    assert recovered['status']=='RED' and recovered['error_reason']=='GENERATION_PARKED_RECEIPT_UNVERIFIED', recovered
+    assert recovered['generations']==[]
+    # The legacy heartbeat still advances and is independently verifiable;
+    # that historical fact is not a new daily/parked acceptance on Sunday.
+    replay=closed_idle_receipt(worker.root,HEALTH,SHA,TREE,
+                               observed+timedelta(seconds=elapsed[0]))
+    assert replay['heartbeat_at']==later.isoformat()
+    assert replay['source_as_of']==event['source_as_of']
+    assert replay['source_freshness_renewed'] is False

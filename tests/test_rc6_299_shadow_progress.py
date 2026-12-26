@@ -6,7 +6,7 @@ import time
 import pytest
 
 from rc6_shadow_runtime import live_learning as learning, worker
-from rc6_shadow_runtime.persistence import EvidenceFiles
+from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
 from rc6_paper_selection_contract import root as paper_root, ledger_source_identity
 from rc6_paper_selection_reader import read_paper_operational_selection
 from rc6_paper_operational_selector import run_worker as paper_tick
@@ -64,12 +64,24 @@ def tick(store, at, *, legacy_offline=False):
         # Explicit detached historical evaluator: exercising its retrospective
         # cut is not a production daily SHADOW admission.
         if worker.session_context(at)["phase"] == "CLOSED":
-            worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=False)
+            if worker.postclose_session(at) is not None:
+                # Direct retrospective unit cut: preserve the exact PAPER
+                # owner binding in resume_at_close, without invoking the
+                # production daily admission loop on this historical clock.
+                root = paper_root(store.path).parent / "dynamic-shadow"
+                detached = worker.ShadowRuntime(store.path, evidence_root=root,
+                                                downstream_paper=True, spool_audit=True)
+                detached.tick(at)
+            else:
+                worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=False)
     else:
         worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
     # Real dashboard read transaction is required to attest the dataset.
     with Store(store.path, now=at) as read_store:
-        projection = Projection(read_store)
+        # Offline historical cuts do not claim runtime DAILY/PARKED status.
+        # Keep the production projection and calendar guards untouched.
+        projection = Projection(read_store,
+                                generation_reader=read_committed_generation if legacy_offline else None)
         _ = projection.paper_selection, projection.live_learning
     read_store.connection = None
     return projection

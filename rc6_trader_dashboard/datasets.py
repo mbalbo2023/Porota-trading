@@ -652,6 +652,7 @@ def selection_rows(p, kind):
     if not isinstance(report, dict) or not report:
         return Page(source_scope, state=UNKNOWN, offset=p.offset, reason="PAPER_SELECTION_PLAN_UNAVAILABLE")
     rows = []
+    candidates = []
     measures = report.get("selection_measurements") or {}
     measured_plans = measures.get("plans") or {}
     if kind in {"opportunities", "discovery", "tradeability", "exclusions", "events", "capacity"}:
@@ -774,89 +775,120 @@ def selection_rows(p, kind):
                 if not isinstance(identity, (tuple, list)) or len(identity) != 5:
                     continue
                 # Planner identity order is ticker/family/market/currency/settlement.
-                symbol, family, market, currency, settlement = identity
-                row = {**raw, "symbol": symbol, "family": family, "market": market, "currency": currency,
-                       "settlement": settlement, "identity": json.dumps(identity, separators=(",", ":")),
-                       "engine": engine, "entry_authority": False, "mode": "PRODUCTION_PAPER",
-                       "as_of": raw.get("strategy_source_at") or raw.get("last_useful_observation_at"),
-                       "signal": raw.get("signal_result", "NO_EVAL"), "economics": raw.get("economics_result", "NO_EVAL"),
-                       "risk": raw.get("risk_result", "NOT_CALLED"), "warmup": raw.get("warmup_progress"),
-                       "tradeability": raw.get("tradeability_score"), "reason": " · ".join(raw.get("rejection_reason", [])),
-                       "freshness": freshness(raw.get("strategy_source_at") or raw.get("last_useful_observation_at"), p.now),
-                       "generation_id": cut["pointer"]["generation_id"], "configuration_fingerprint": cut["manifest"]["configuration_fingerprint"]}
-                reasons = [str(value) for value in raw.get("rejection_reason", []) if value] if isinstance(raw.get("rejection_reason"), list) else []
-                row["reason_summary"] = " · ".join(reasons[:2]) + (f" · +{len(reasons) - 2} motivos (ver detalle)" if len(reasons) > 2 else "")
-                priority = raw.get("exit_priority", tuple(identity) in opened_keys)
-                row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
-                                        "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
-                row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan PAPER carece de una medición OPEN para asignar nuevos cupos.",
-                    "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
-                    raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
-                    else "El plan registró un descarte por capacidad sin detallar el submotivo.")
-                explained = [row["capacity_effect"] if code == "SCANNER_CAPACITY" else
-                             SELECTION_REASONS.get(code, "La fuente registró el motivo " + code + ".") for code in reasons]
-                row["reason_detail"] = " ".join(explained) or row["priority_kind"]
-                row["reason_display"] = " · ".join(explained[:2]) + (
-                    f" · +{len(reasons)-2} motivos en detalle" if len(reasons) > 2 else "")
-                if not reasons:
-                    row["reason_display"] = row["priority_kind"]
-                elif priority:
-                    row["reason_display"] = row["priority_kind"] + " · " + row["reason_display"]
-                row["preopen_digest"] = plan.get("preopen_digest")
-                row["capacity_open_limit"] = None if capacity_gap else capacity.get("safe_limit")
-                row["capacity_open_limit_reason"] = capacity_gap
+                # Type-check every structurally eligible row before filtering,
+                # including off-page evidence. Previously full decoration
+                # would raise on malformed renderer fields. An invalid hidden
+                # row must not turn into a trustworthy count or empty page.
+                reasons = raw.get("rejection_reason", [])
                 components = raw.get("rank_components") or {}
-                depth = components.get("depth_paper_multiple") or {}
-                if depth.get("status") == "VERIFIED_INPUT":
-                    row["rank_depth"] = {k: depth[k] for k in ("p50", "p95", "unit", "samples") if k in depth}
-                row["rank_depth_reason"] = "El ranking previo a la apertura no publicó profundidad verificada."
-                row["capacity_clock"] = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
-                row["tradeability_reason"] = "La evaluación previa de esta variante no publicó un puntaje de aptitud de mercado."
-                row["as_of"] = row["as_of"] or report.get("as_of")
+                depth = components.get("depth_paper_multiple") or {} if isinstance(components, dict) else None
+                rank = raw.get("rank")
+                if (any(not isinstance(part, str) or not part for part in identity)
+                        or not isinstance(reasons, (list, tuple)) or any(not isinstance(code, str) for code in reasons)
+                        or not isinstance(components, dict) or not isinstance(depth, dict)
+                        or raw.get("state") is not None and not isinstance(raw.get("state"), str)
+                        or rank is not None and type(rank) not in (int, float)
+                        or raw.get("capacity_rejection") is not None and not isinstance(raw.get("capacity_rejection"), str)):
+                    return Page(source_scope, state=UNKNOWN, offset=p.offset, as_of=report.get("as_of"),
+                                reason="Telemetría de selección PAPER inválida · campos de detalle no verificables; no se acredita el total.")
+                symbol, family, market, currency, settlement = identity
                 if kind == "exclusions" and not raw.get("rejection_reason"):
                     continue
-                if kind == "events":
-                    if not raw.get("promoted_at") and not raw.get("demoted_at"):
-                        continue
-                    row["as_of"] = max(str(raw.get("promoted_at") or ""), str(raw.get("demoted_at") or ""))
-                if p.filters.get("state") and row.get("state") != p.filters["state"]:
+                if kind == "events" and not raw.get("promoted_at") and not raw.get("demoted_at"):
                     continue
-                if any(p.filters.get(k) and str(row.get(k, "")).upper() != str(p.filters[k]).upper() for k in ("family", "currency", "market", "strategy", "settlement")):
+                if p.filters.get("state") and raw.get("state") != p.filters["state"]:
+                    continue
+                if any(p.filters.get(k) and str(value).upper() != str(p.filters[k]).upper()
+                       for k, value in (("family", family), ("currency", currency), ("market", market),
+                                        ("strategy", raw.get("strategy", "")), ("settlement", settlement))):
                     continue
                 if p.filters.get("q") and p.filters["q"].upper() not in symbol.upper():
                     continue
-                rows.append(row)
+                candidates.append((raw, identity, engine, plan, capacity, capacity_gap, opened_keys))
         if kind == "events":
-            rows.sort(key=lambda row: row.get("as_of") or "", reverse=True)
-        elif kind not in {"capacity"}:
-            rows.sort(key=lambda row: ({"HOT": 0, "WARM": 1, "DISCOVERY": 2}.get(row.get("state"), 3), row.get("rank") or 10**9, row.get("symbol", "")))
+            candidates.sort(key=lambda item: max(str(item[0].get("promoted_at") or ""),
+                                                str(item[0].get("demoted_at") or "")), reverse=True)
+        elif kind != "capacity":
+            candidates.sort(key=lambda item: ({"HOT": 0, "WARM": 1, "DISCOVERY": 2}.get(item[0].get("state"), 3),
+                                               item[0].get("rank") or 10**9, item[1][0]))
+    if kind == "capacity":
+        total_rows = len(rows)
+        rows = rows[p.offset:p.offset+10]
+    else:
+        # Sort the lightweight references and count matches, not enriched
+        # row copies. Only materialize the ten visible detail rows. The
+        # source plan was already validated and remains unmodified.
+        total_rows = len(candidates)
+        for raw, identity, engine, plan, capacity, capacity_gap, opened_keys in candidates[p.offset:p.offset+10]:
+            symbol, family, market, currency, settlement = identity
+            row = {**raw, "symbol": symbol, "family": family, "market": market, "currency": currency,
+                   "settlement": settlement, "identity": json.dumps(identity, separators=(",", ":")),
+                   "engine": engine, "entry_authority": False, "mode": "PRODUCTION_PAPER",
+                   "as_of": raw.get("strategy_source_at") or raw.get("last_useful_observation_at"),
+                   "signal": raw.get("signal_result", "NO_EVAL"), "economics": raw.get("economics_result", "NO_EVAL"),
+                   "risk": raw.get("risk_result", "NOT_CALLED"), "warmup": raw.get("warmup_progress"),
+                   "tradeability": raw.get("tradeability_score"), "reason": " · ".join(raw.get("rejection_reason", [])),
+                   "freshness": freshness(raw.get("strategy_source_at") or raw.get("last_useful_observation_at"), p.now),
+                   "generation_id": cut["pointer"]["generation_id"], "configuration_fingerprint": cut["manifest"]["configuration_fingerprint"]}
+            reasons = [str(value) for value in raw.get("rejection_reason", []) if value] if isinstance(raw.get("rejection_reason"), list) else []
+            row["reason_summary"] = " · ".join(reasons[:2]) + (f" · +{len(reasons) - 2} motivos (ver detalle)" if len(reasons) > 2 else "")
+            priority = raw.get("exit_priority", tuple(identity) in opened_keys)
+            row["priority_kind"] = ("Supervisión de salida de una posición abierta" if priority else
+                                    "Cupo prospectivo HOT" if raw.get("prospective_hot") else "Observación de estrategia")
+            row["capacity_effect"] = {"NO_OPEN_RECOMMENDATION": "El plan PAPER carece de una medición OPEN para asignar nuevos cupos.",
+                "SHARED_BUDGET_EXHAUSTED": "El presupuesto compartido se agotó antes de asignar este turno."}.get(
+                raw.get("capacity_rejection"), "No se registró rechazo de capacidad." if "SCANNER_CAPACITY" not in reasons
+                else "El plan registró un descarte por capacidad sin detallar el submotivo.")
+            explained = [row["capacity_effect"] if code == "SCANNER_CAPACITY" else
+                         SELECTION_REASONS.get(code, "La fuente registró el motivo " + code + ".") for code in reasons]
+            row["reason_detail"] = " ".join(explained) or row["priority_kind"]
+            row["reason_display"] = " · ".join(explained[:2]) + (
+                f" · +{len(reasons)-2} motivos en detalle" if len(reasons) > 2 else "")
+            if not reasons:
+                row["reason_display"] = row["priority_kind"]
+            elif priority:
+                row["reason_display"] = row["priority_kind"] + " · " + row["reason_display"]
+            row["preopen_digest"] = plan.get("preopen_digest")
+            row["capacity_open_limit"] = None if capacity_gap else capacity.get("safe_limit")
+            row["capacity_open_limit_reason"] = capacity_gap
+            components = raw.get("rank_components") or {}
+            depth = components.get("depth_paper_multiple") or {}
+            if depth.get("status") == "VERIFIED_INPUT":
+                row["rank_depth"] = {k: depth[k] for k in ("p50", "p95", "unit", "samples") if k in depth}
+            row["rank_depth_reason"] = "El ranking previo a la apertura no publicó profundidad verificada."
+            row["capacity_clock"] = capacity.get("generated_at") if capacity.get("source") == "IOL_REST" else capacity.get("validated_as_of")
+            row["tradeability_reason"] = "La evaluación previa de esta variante no publicó un puntaje de aptitud de mercado."
+            row["as_of"] = row["as_of"] or report.get("as_of")
+            if kind == "events":
+                row["as_of"] = max(str(raw.get("promoted_at") or ""), str(raw.get("demoted_at") or ""))
+            rows.append(row)
     if kind == "exclusions":
         complete = bool(measured_plans) and not measures.get("missing_plans") and all(type(m.get("with_reasons")) is int for m in measured_plans.values())
         if complete:
             total = sum(m["with_reasons"] for m in measured_plans.values())
             assessed = sum(m["evaluated"] for m in measured_plans.values())
             reason = (f"{total} evaluaciones con motivos sobre {assessed} filas de plan; "
-                      f"{len(rows)} detalles accesibles en la muestra. Una variante puede figurar en dos planes.")
+                      f"{total_rows} detalles accesibles en la muestra. Una variante puede figurar en dos planes.")
         else:
             missing = measures.get("missing_plans")
             reason = ("Falta la telemetría de " + ", ".join(missing) + ". Los detalles pertenecen a los planes publicados."
                       if missing else "El corte anterior sólo guardó la muestra seleccionada. Se desconoce el total de exclusiones.")
-        return Page(source_scope, rows[p.offset:p.offset+10], len(rows) if complete or rows else None,
-                    "AVAILABLE" if complete or rows else UNKNOWN, p.offset, report.get("as_of"), reason)
+        return Page(source_scope, rows, total_rows if complete or total_rows else None,
+                    "AVAILABLE" if complete or total_rows else UNKNOWN, p.offset, report.get("as_of"), reason)
     if kind in {"opportunities", "discovery", "tradeability"} and measured_plans:
         counts = ", ".join(f"{engine} {m['retained']}/{m['evaluated']}" for engine, m in measured_plans.items())
         note = f"Detalle retenido / variantes evaluadas por plan · {counts}."
         if measures.get("missing_plans"):
             note += " Falta la telemetría de " + ", ".join(measures["missing_plans"]) + "."
-        return Page(source_scope, rows[p.offset:p.offset+10], len(rows), "AVAILABLE", p.offset, report.get("as_of"), note)
-    if kind == "events" and not rows:
+        return Page(source_scope, rows, total_rows, "AVAILABLE", p.offset, report.get("as_of"), note)
+    if kind == "events" and not total_rows:
         measured = bool(measured_plans) and not measures.get("missing_plans") and all(
             isinstance(m.get("event_examples"), list) for m in measured_plans.values())
         return Page(source_scope, total=0 if measured else None, state="AVAILABLE" if measured else UNKNOWN,
                     as_of=report.get("as_of"), reason="" if measured else "La selección sólo conserva una muestra de eventos.")
     return Page(source_scope,
-                rows[p.offset:p.offset + 10], len(rows) if rows else None,
-                "AVAILABLE" if rows else UNKNOWN,
+                rows, total_rows if total_rows else None,
+                "AVAILABLE" if total_rows else UNKNOWN,
                 p.offset, report.get("as_of"), "PAPER_OPERATIONAL_SELECTION; prioridad de observación; entry_authority=false")
 
 
