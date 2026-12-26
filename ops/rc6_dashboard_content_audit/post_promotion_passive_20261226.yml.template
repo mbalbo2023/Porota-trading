@@ -311,6 +311,113 @@ jobs:
                   return result|{"reason":"CF_COVERAGE_CLOCK_OR_SCHEMA_UNVERIFIED"}
               finally:
                   native.set_progress_handler(None,0);report.set_progress_handler(None,0)
+          def risk_cardinality_projection(db, *, observed, expected_dataset_sha256, read_identity,
+                                          register_clock, instant_us, deadline, clock, max_vm_steps=1000000):
+              """Count only the rows relevant to risk replay; do not replay or read detail payloads."""
+              import hashlib, sqlite3
+              from datetime import datetime, timezone
+              unknown={'state':'NO_VERIFICADO','risk_replay':'NOT_RUN','causality':'NO_VERIFICADO'}
+              calls=0
+              def progress():
+                  nonlocal calls
+                  calls+=1000
+                  return int(calls>=max_vm_steps or clock()>=deadline)
+              def check():
+                  if calls>=max_vm_steps or clock()>=deadline:raise TimeoutError
+              def one(sql,args=()):
+                  check()
+                  row=db.execute(sql,args).fetchone()
+                  check()
+                  return row
+              def aggregate(sql,args,names):
+                  row=one(sql,args)
+                  if row is None or len(row)!=len(names) or any(type(n) is not int or n<0 for n in row):
+                      raise ValueError('invalid aggregate')
+                  return dict(zip(names,row))
+              try:
+                  # temp_store MEMORY prevents spill files; settings are connection-local.
+                  db.execute('PRAGMA query_only=ON')
+                  db.execute('PRAGMA temp_store=MEMORY')
+                  db.set_progress_handler(progress,1000)
+                  db.execute('BEGIN')
+                  dataset=read_identity(db)['dataset_id']
+                  if hashlib.sha256(dataset.encode()).hexdigest()!=expected_dataset_sha256:
+                      return unknown|{'reason':'RISK_CARDINALITY_DATASET_UNVERIFIED'}
+                  guard=one('SELECT mode,real_orders_sent FROM observer_state WHERE id=1')
+                  if tuple(guard or ())!=('PRODUCTION_PAPER',0) or type(guard[1]) is not int:
+                      return unknown|{'reason':'RISK_CARDINALITY_PAPER_GUARD_UNVERIFIED'}
+                  register_clock(db)
+                  # Explicit INDEXED BY on deployed schema prevents accidental whole-ledger
+                  # table scans/auto-index creation if a required migration is absent.
+                  result=[]
+                  for currency in ('ARS','USD','USD_CCL','USD_MEP'):
+                      balance=one("""SELECT id,measured_at FROM paper_equity_by_currency
+                          INDEXED BY idx_paper_equity_currency_latest WHERE currency=? ORDER BY id DESC LIMIT 1""",(currency,))
+                      if balance is None:
+                          result.append({'currency':currency,'state':'NO_VERIFICADO','reason':'NO_BALANCE_CUT'});continue
+                      balance_id,stamp=balance
+                      cut=instant_us(stamp)
+                      if type(cut) is not int or cut>instant_us(observed):
+                          result.append({'currency':currency,'state':'NO_VERIFICADO','reason':'BALANCE_CLOCK_UNVERIFIED'});continue
+                      at=datetime.fromisoformat(stamp.replace('Z','+00:00')).astimezone(timezone.utc).isoformat(timespec='microseconds')
+                      quality=one('SELECT measured_at FROM paper_valuation_quality WHERE currency=?',(currency,))
+                      reconciliation=one('SELECT equity_id FROM paper_equity_reconciliation WHERE currency=?',(currency,))
+                      positions=aggregate("""SELECT count(*),coalesce(sum(status='ACTIVE'),0),coalesce(sum(status='CLOSED'),0),
+                          coalesce(sum(rc6_instant_us(opened_at)<=?),0) FROM paper_future_positions
+                          INDEXED BY idx_future_positions_currency_clock WHERE currency=?""",(cut,currency),
+                          ('retained_rows','current_active_rows','current_closed_rows','opened_by_cut_rows'))
+                      if positions['current_active_rows']+positions['current_closed_rows']!=positions['retained_rows']:
+                          raise ValueError('invalid current status')
+                      future_projection=aggregate("""SELECT count(*),coalesce(sum(n),0),coalesce(max(n),0),
+                          coalesce(sum(m),0),coalesce(max(m),0) FROM (
+                          SELECT (SELECT count(*) FROM paper_family_lifecycle_events e INDEXED BY idx_paper_family_events_lifecycle
+                                    WHERE e.lifecycle_id=p.lifecycle_id AND rc6_instant_us(e.occurred_at)<=?) AS n,
+                                 (SELECT count(*) FROM paper_future_marks m INDEXED BY idx_future_marks_asof
+                                    WHERE m.lifecycle_id=p.lifecycle_id AND rc6_instant_us(m.observed_at)<=?) AS m
+                          FROM paper_future_positions p INDEXED BY idx_future_positions_currency_clock
+                          WHERE p.currency=? AND rc6_instant_us(p.opened_at)<=?)""",(cut,cut,currency,cut),
+                          ('positions_at_open_cut','events_visible_by_cut','max_events_per_position','mark_candidates_by_cut','max_marks_per_position'))
+                      if future_projection['positions_at_open_cut']!=positions['opened_by_cut_rows']:
+                          raise ValueError('inconsistent cutoff')
+                      family_counts={}
+                      for family in ('FCI','FUTUROS'):
+                          # Exactly the FCI risk / FUTUROS cash-effect family join and
+                          # inclusive timestamp predicate. Current state is NOT replayed.
+                          family_counts[family]=aggregate("""SELECT count(*),coalesce(sum(n>0),0),coalesce(sum(n),0),coalesce(max(n),0)
+                              FROM (SELECT (SELECT count(*) FROM paper_family_lifecycle_events e
+                                    INDEXED BY idx_paper_family_events_family_lifecycle
+                                    WHERE e.family=l.family AND e.lifecycle_id=l.lifecycle_id AND rc6_instant_us(e.occurred_at)<=?) AS n
+                              FROM paper_family_lifecycle l INDEXED BY idx_paper_family_lifecycle_currency
+                              WHERE l.family=? AND l.currency=?)""",(cut,family,currency),
+                              ('retained_lifecycles','lifecycles_with_visible_events','visible_events','max_events_per_lifecycle'))
+                      unmatched=aggregate("""SELECT coalesce(sum(n>0),0),coalesce(sum(n),0) FROM (
+                          SELECT (SELECT count(*) FROM paper_family_lifecycle_events e INDEXED BY idx_paper_family_events_family_lifecycle
+                             WHERE e.family=l.family AND e.lifecycle_id=l.lifecycle_id AND rc6_instant_us(e.occurred_at)<=?) AS n
+                          FROM paper_family_lifecycle l INDEXED BY idx_paper_family_lifecycle_currency
+                          WHERE l.family='FUTUROS' AND l.currency=? AND NOT EXISTS (
+                              SELECT 1 FROM paper_future_positions p WHERE p.lifecycle_id=l.lifecycle_id))""",(cut,currency),
+                          ('lifecycles_with_visible_events_no_position','visible_events_no_position'))
+                      result.append({'currency':currency,'state':'OBSERVED_CARDINALITY','balance_measured_at':at,
+                                     'valuation_clock_matches':quality is not None and instant_us(quality[0])==cut,
+                                     'reconciliation_id_matches':reconciliation is not None and reconciliation[0]==balance_id,
+                                     'future_positions':positions,'future_position_projection':future_projection,
+                                     'fci_risk_primary_event_join':family_counts['FCI'],
+                                     'future_cash_effect_primary_event_join':family_counts['FUTUROS']|unmatched})
+                  check()
+                  if db.total_changes!=0 or one('PRAGMA query_only')[0]!=1:
+                      return unknown|{'reason':'RISK_CARDINALITY_READONLY_CONTRADICTION'}
+                  return unknown|{'state':'OBSERVED_CARDINALITY' if all(r['state']=='OBSERVED_CARDINALITY' for r in result) else 'PARTIAL_CARDINALITY',
+                                  'rows':result,'source':'LATEST_BALANCE_BY_CURRENCY_ID','snapshot':'SINGLE_READ_TRANSACTION',
+                                  'scope':'PRIMARY_RISK_REPLAY_INPUT_CARDINALITY_ONLY','valuation_or_risk_correctness':'NO_VERIFICADO',
+                                  'secondary_native_validation_work':'NOT_MEASURED','vm_step_budget':max_vm_steps}
+              except TimeoutError:
+                  return unknown|{'reason':'RISK_CARDINALITY_BUDGET_UNVERIFIED'}
+              except sqlite3.OperationalError as exc:
+                  return unknown|{'reason':'RISK_CARDINALITY_BUDGET_UNVERIFIED' if getattr(exc,'sqlite_errorcode',None)==sqlite3.SQLITE_INTERRUPT else 'RISK_CARDINALITY_SCHEMA_OR_READ_UNVERIFIED'}
+              except (ValueError,TypeError,KeyError,IndexError,OverflowError,sqlite3.Error):
+                  return unknown|{'reason':'RISK_CARDINALITY_CLOCK_OR_SCHEMA_UNVERIFIED'}
+              finally:
+                  db.set_progress_handler(None,0)
           def post_audit():
               import pwd, sqlite3, sys
               from contextlib import closing
@@ -590,6 +697,28 @@ jobs:
                       report.append({'currency':currency,'source_state':status if status in {'READY','STALE','STALE_MARKS','LATCHED','HOLD','UNVERIFIED','NO_VERIFICADO','CONFIG_CHANGED','BASELINE_UNAVAILABLE','NO_CAPITAL','MARGIN_DEFICIT','INVALID_LEDGER','CLOCK_ROLLBACK'} else 'OTHER_RECORDED_STATE','basis_fields_present':not missing,'missing':missing,'latch_recorded':bool(latch) or status=='LATCHED','evaluated_at':evaluated if causal else None})
                   return {'state':'OBSERVED_RETAINED_ROWS','last_day':day,'current_session_evaluation':day==datetime.now(timezone.utc).astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date().isoformat(),'rows':report,'aggregate_wealth':'NO_VERIFICADO'}
               risk_rows=optional(risk_row_receipt)
+              # Count only exact risk replay input sets AFTER both resource endpoints.
+              # No risk reconstruction, JSON payloads, amounts, symbols, account or IDs emitted.
+              def risk_replay_cardinality():
+                  from cg_paper_workspace import identity_from_connection
+                  from bs_instrument_contracts import register_exact_time_sql,utc_microseconds
+                  unverified={'state':'NO_VERIFICADO','risk_replay':'NOT_RUN','causality':'NO_VERIFICADO'}
+                  if not sqlite_ro_prepared(dbpath):
+                      return unverified|{'reason':'RISK_CARDINALITY_READ_BOUNDARY_UNVERIFIED'}
+                  source_stat=dbpath.stat()
+                  if (source_stat.st_dev,source_stat.st_ino)!=(state['database']['device'],state['database']['inode']):
+                      return unverified|{'reason':'RISK_CARDINALITY_SOURCE_UNVERIFIED'}
+                  observed=datetime.now(timezone.utc)
+                  deadline=time.monotonic()+2.0
+                  with closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True,timeout=.15)) as db:
+                      result=risk_cardinality_projection(db,observed=observed,
+                          expected_dataset_sha256=state['database']['dataset_sha256'],read_identity=identity_from_connection,
+                          register_clock=register_exact_time_sql,instant_us=utc_microseconds,
+                          deadline=deadline,clock=time.monotonic)
+                  if not os.path.samestat(source_stat,dbpath.stat()) or not sqlite_ro_prepared(dbpath):
+                      return unverified|{'reason':'RISK_CARDINALITY_SOURCE_REPLACED'}
+                  return result
+              risk_cardinality=optional(risk_replay_cardinality)
               # Reuse exact installed, read-only scheduler projection. No service is started.
               scheduler=optional(bounded_cadence) or {'state':'NO_VERIFICADO'}
               def retired_unit_custody():
@@ -822,7 +951,7 @@ jobs:
                   current,_=read_release_state(user)
                   assert current==state and sqlite_ro_prepared(dbpath) and database_snapshot(dbpath)==state['database']
               assert pids()==initial
-              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'shadow_daily_gate':parked,'cold2_custody_metadata':cold,'counterfactual_current':cf,'counterfactual_historical_coverage':cf_coverage,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'residual_unit_custody':residual_unit_custody}
+              return {'state':'OBSERVED','read_only':True,'provider_requests':0,'host_mutations':0,'real_orders_sent':0,'source_sha':SOURCE,'source_tree':TREE,'deployment_sha':PRODUCT,'attempt':ATTEMPT,'image_id':IMAGE,'cut_at_utc':datetime.now(timezone.utc).isoformat(),'safety':guard,'resources':resources,'scheduler':scheduler,'shadow_custody':custody,'shadow_work_stages':shadow_work,'shadow_daily_gate':parked,'cold2_custody_metadata':cold,'counterfactual_current':cf,'counterfactual_historical_coverage':cf_coverage,'risk_policy_config':risk_config,'risk_row_receipt':risk_rows,'risk_replay_cardinality':risk_cardinality,'residual_unit_custody':residual_unit_custody}
           try:
               print(json.dumps(post_audit(),allow_nan=False))
           except Exception as error:
@@ -871,6 +1000,7 @@ jobs:
           log('POST_AUDIT_COUNTERFACTUAL_COVERAGE',data['counterfactual_historical_coverage'])
           log('POST_AUDIT_RISK_CONFIG',data['risk_policy_config'])
           log('POST_AUDIT_RISK_ROWS',data['risk_row_receipt'])
+          log('POST_AUDIT_RISK_CARDINALITY',data['risk_replay_cardinality'])
           log('POST_AUDIT_RESIDUAL_UNIT_CUSTODY',data['residual_unit_custody'])
           PY
       - uses: actions/upload-artifact@v4
