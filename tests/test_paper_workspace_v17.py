@@ -250,7 +250,11 @@ def test_offline_candle_worker_uses_new_store_and_stops_cleanly(tmp_path):
     old = tmp_path/'observer_production.db'
     old.write_bytes(b'LEGACY FIXTURE UNTOUCHED')
     path = tmp_path/'v17'/'paper.db'
-    env = dict(os.environ, PAPER_DB_PATH=str(old), PAPER_V17_DB_PATH=str(path))
+    env = dict(os.environ, PAPER_DB_PATH=str(old), PAPER_V17_DB_PATH=str(path),
+               POROTA_RC6_MARKET_PROVIDER="IOL_REST")
+    # Independent offline worker must not inherit the parent's schema-ready
+    # flag for a different database. No provider transport is opened here.
+    env.pop("POROTA_RUNTIME_SCHEMA_READY", None)
     child = subprocess.Popen([sys.executable, 'bv_paper_runtime.py', '--candle-worker'],
                     cwd=Path(__file__).resolve().parents[1], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

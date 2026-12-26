@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
+from rc6_operational_market_profile import current_source_scope, market_profile
 from scripts.rc6_operator_paper_rearm import (
     OPERATOR_DIR_HOST, OPERATOR_DIR_RUNTIME, evaluate_rearm,
     rootless_host_operator_directory, _validated_paper_release,
@@ -140,6 +141,9 @@ def publish_preopen(result, *, now=None, state_path=None, receipt_path=None):
     canonical_state = HOST_ROOT / "data/deploy/CURRENT_STATE_V2.json"
     private = rootless_host_operator_directory()
     iol = os.getenv("POROTA_RC6_MARKET_PROVIDER") == IOL_PROVIDER
+    if current_source_scope(now) and not iol:
+        return {"status": "NO_GO_PAPER_SCALPING", "reason": "PAPER_CURRENT_SOURCE_UNVERIFIED",
+                "new_receipt_written": False}
     scheduled_t10 = (result.get("phase") == "T_MINUS_10"
                      and now.hour == 10 and 20 <= now.minute < 30)
     if private is not None:
@@ -356,7 +360,9 @@ def publish_release_revalidation(result, *, now, expected_source_sha):
         return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_CANDIDATE_CHANGED"}
     from scripts.porota_operator_intent import private_read
 
-    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    provider = market_profile(now)
+    if current_source_scope(now) and provider != IOL_PROVIDER:
+        return {**reject, "reason": "PAPER_CURRENT_SOURCE_UNVERIFIED"}
     if provider == IOL_PROVIDER:
         if not _iol_live_session(now):
             return {**reject, "reason": "PAPER_RELEASE_REVALIDATION_OUTSIDE_SESSION"}
@@ -520,7 +526,9 @@ def paper_admission_check(*, now=None, candidate_sha=None, receipt_path=None):
     path = Path(receipt_path or (RUNTIME_V2_RECEIPT if
                 now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
                 else RUNTIME_RECEIPT))
-    provider = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    provider = market_profile(now)
+    if current_source_scope(now) and provider != IOL_PROVIDER:
+        return PaperAdmissionCheck(False, "PAPER_CURRENT_SOURCE_UNVERIFIED")
     root_owned = path == RUNTIME_V2_RECEIPT
     live_iol = root_owned and provider == IOL_PROVIDER and now.date().isoformat() >= NO_GO_UNTIL_EXPLICIT_REARM_FROM_AR
     if not live_iol:

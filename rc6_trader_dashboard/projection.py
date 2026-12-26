@@ -382,8 +382,13 @@ class Projection:
 
     @cached_property
     def market_provider(self):
-        value = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
-        return value if value in {"IOL_REST", "PPI"} else UNKNOWN
+        from rc6_operational_market_profile import market_profile
+        return market_profile(self.now)
+
+    @cached_property
+    def native_source_scope(self):
+        from rc6_operational_market_profile import current_source_scope
+        return self.market_provider == "IOL_REST" or current_source_scope(self.now)
 
     @cached_property
     def iol_authentication(self):
@@ -1228,6 +1233,17 @@ class Projection:
         stamp = row.get("heartbeat_at")
         grade = freshness(stamp, self.now, budget)
         clock_reason = ("Sin reloj de latido" if not stamp else "Reloj de latido inválido o posterior al corte")
+        if table == "paper_exit_reader_state" and row.get("state") == "WAITING_MARKET" and age(stamp, self.now) is not None:
+            from co_market_sessions_hf6 import byma_paper_spot_phase
+            if byma_paper_spot_phase(self.now) != "OPEN":
+                clock_reason = ("Último estado de espera por calendario; no se renueva el latido fuera de rueda. "
+                                "Este registro no acredita que el proceso siga vivo.")
+                return {**row, "worker": label, "source": table, "as_of": stamp,
+                        "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
+                        "observed_state": row["state"], "freshness": grade,
+                        "state": "WAITING_MARKET", "reason": clock_reason,
+                        "freshness_reason": clock_reason, "as_of_reason": clock_reason,
+                        "age_seconds_reason": clock_reason, "state_reason": clock_reason}
         return {**row, "worker": label, "source": table, "as_of": stamp,
                 "age_seconds": age(stamp, self.now), "heartbeat_budget_seconds": budget,
                 "observed_state": row.get("state", UNKNOWN), "freshness": grade,
@@ -1358,7 +1374,7 @@ class Projection:
         for row in samples:
             # Old snapshots remain available in exact identity/history views.
             # They must not supply a current IOL or A3 source observation.
-            if self.market_provider == "IOL_REST" and row.get("metadata_source") not in {"IOL_REST", VISOR_SOURCE}:
+            if self.native_source_scope and row.get("metadata_source") not in {"IOL_REST", VISOR_SOURCE}:
                 continue
             latest.setdefault(tuple(row.get(k) for k in identity), row)
         keys = list(dict.fromkeys(tuple(row.get(k) for k in identity) for row in positions))
@@ -1392,7 +1408,7 @@ class Projection:
 
     @property
     def source_archive(self):
-        return self.market_provider == "IOL_REST" and self.filters.get("source_archive") == "1"
+        return self.native_source_scope and self.filters.get("source_archive") == "1"
 
     def sources(self):
         # api_health is an observed record, not a live ping on every render.
@@ -1423,7 +1439,8 @@ class Projection:
             budgets[component] = readiness_budget
         cols = self.store.columns("api_health")
         iol_profile = self.market_provider == "IOL_REST"
-        components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if iol_profile else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
+        native_scope = self.native_source_scope
+        components = ("IOL_REST_MARKETDATA", "IOL_REST_AUTH") if native_scope else ("PPI_PRODUCTION_MARKETDATA", "PPI_PRODUCTION_AUTH")
         order = (f"CASE component WHEN '{components[0]}' THEN 0 "
                  f"WHEN '{components[1]}' THEN 1 ELSE 2 END,component") if "component" in cols else ""
         # Exclude retired-provider receipt rows before counting/paging the live
@@ -1431,7 +1448,7 @@ class Projection:
         # component, observed state, detail and timestamps without granting
         # them current health, quality or operational authority.
         where = ""
-        if iol_profile:
+        if native_scope:
             attribution = " OR ".join(f"upper(COALESCE(\"{key}\",'')) LIKE 'PPI%'"
                                       for key in ("source", "component") if key in cols)
             if attribution:
@@ -1465,12 +1482,16 @@ class Projection:
             row.update(check_freshness=freshness(checked, self.now, budget),
                        data_freshness=UNKNOWN, data_quality="NO_VERIFICADO",
                        decision_effect="IDENTITY_OR_MARKET_INPUT" if primary else "OBSERVE_ONLY")
-            if iol_profile and ppi_attribution:
+            if native_scope and ppi_attribution:
                 row.update(role="HISTORICAL_CONTEXT", state="OPERATIONAL_ACCESS_DISABLED",
                            freshness=UNKNOWN, check_freshness=UNKNOWN, decision_effect="HISTORICAL_PROVENANCE",
                            data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
                            check_freshness_reason="Recibo archivado; no acredita un chequeo operativo actual.",
                            reason="Se conserva la procedencia original del recibo, sin acceso operativo.")
+                continue
+            if native_scope and not iol_profile and component in components:
+                row.update(state=UNKNOWN, freshness=UNKNOWN, decision_effect="OBSERVE_ONLY_CONFIGURATION_UNVERIFIED",
+                           reason="No existe configuración verificada de la fuente operativa actual.")
                 continue
             if iol_profile and component == "IOL_REST_MARKETDATA":
                 row.update(self.iol_scanner_sample)
@@ -1562,8 +1583,8 @@ class Projection:
                     diagnostic += " · Ver la lista completa en Referencia por sección."
             elif not sections:
                 diagnostic += " · Sin secciones publicadas."
-            page.rows.insert(0, {"component": "IOL · caché de referencia" if iol_profile else "IOL · caché complementario",
-                                 "role": "REFERENCE / OBSERVE_ONLY" if iol_profile else "COMPLEMENT / OBSERVE_ONLY",
+            page.rows.insert(0, {"component": "IOL · caché de referencia" if native_scope else "IOL · caché complementario",
+                                 "role": "REFERENCE / OBSERVE_ONLY" if native_scope else "COMPLEMENT / OBSERVE_ONLY",
                                  "state": state, "observed_state": quotes.get("state") or UNKNOWN,
                                  "freshness": "FRESH" if current else "STALE" if quote_clock or family_clock else UNKNOWN,
                                  "check_freshness": ("FRESH" if current else "STALE" if quote_clock and family_clock else UNKNOWN),
@@ -1578,13 +1599,14 @@ class Projection:
                                  "reference_sections": sections, "grain": "REFERENCE_CACHE",
                                  "lkg": families.get("last_known_good_at"), "scope": "IOL quotes + families (por sección)",
                                  "source": iol["source"], "decision_effect": "OBSERVE_ONLY",
-                                 "reason": "El Gateway IOL acredita la fuente operativa por separado." if iol_profile else None,
+                                 "reason": ("El Gateway IOL acredita la fuente operativa por separado." if iol_profile else
+                                            "Configuración de la fuente operativa sin acreditar; caché de referencia." if native_scope else None),
                                  "detail": diagnostic})
         if page.total == 0 or page.total is None:
             if self.offset == 0:
                 page.rows += [{"component": label, "role": role, "state": UNKNOWN, "scope": label,
                                "source": "api_health", "freshness": UNKNOWN} for label, role in (
-                    (("IOL REST" if iol_profile else "PPI"), "PRIMARY"), ("BYMA public", "OBSERVE_ONLY"), ("A3 / ROFEX", "OBSERVE_ONLY"))]
+                    (("IOL REST" if native_scope else "PPI"), "PRIMARY" if iol_profile or not native_scope else "OBSERVE_ONLY"), ("BYMA public", "OBSERVE_ONLY"), ("A3 / ROFEX", "OBSERVE_ONLY"))]
             page.total = None
             page.state = UNKNOWN
         else:

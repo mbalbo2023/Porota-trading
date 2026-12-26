@@ -80,10 +80,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Copiar solo requirements primero (cache de capas: si cambia el codigo pero no
-# las dependencias, no se reinstala nada).
-COPY --chown=1000:1000 requirements.txt requirements.lock.txt ./
-
 # Copy the exact installed environment in one final layer. No apt/compiler
 # layer or pip-generated __pycache__ survives in the frozen runtime image.
 # Replace rather than overlay any bootstrap distributions in the pinned base.
@@ -119,25 +115,43 @@ PY
 # entorno, la base de datos o el indice vectorial dentro de la imagen.
 COPY --chown=1000:1000 . .
 RUN --network=none python -B scripts/porota_dependency_wheelhouse.py verify && pip check
-COPY --chown=1000:1000 docs/evidence/rc6-fi-paper-sale-sources.json /app/docs/evidence/rc6-fi-paper-sale-sources.json
 COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
 RUN python -c 'from rc6_shadow_runtime import persistence; assert persistence._native_json_bound is not None, "NATIVE_JSON_BOUND_REQUIRED"; n=persistence._native_json_bound; c=n.snapshot_context(); assert n.snapshot_decode(n.snapshot_encode({"actual":1},c),n.snapshot_context()) == {"actual":1}, "NATIVE_AUDIT_CODEC_REQUIRED"; b=n.snapshot_batch([1,2],n.snapshot_context()); assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2], "NATIVE_AUDIT_BATCH_REQUIRED"; q=n.snapshot_context(dict,list,True); n.snapshot_encode([1],q); assert n._snapshot_capture_counts(q)==(0,2), "NATIVE_SINGLE_VALUE_WALK_REQUIRED"'
 
-# Reassert every dashboard module verified by the RC6 deploy.  `COPY . .` is a
-# convenience layer, never the provenance authority for the live dashboard.
-# Each of these sources is copied from the immutable candidate context.
-COPY --chown=1000:1000 bg_paper_dashboard.py /app/bg_paper_dashboard.py
-COPY --chown=1000:1000 zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
-COPY --chown=1000:1000 da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
-COPY --chown=1000:1000 rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
-COPY --chown=1000:1000 rc6_on_validation.py /app/rc6_on_validation.py
-COPY --chown=1000:1000 cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
-COPY --chown=1000:1000 eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
-COPY --chown=1000:1000 rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py
-COPY --chown=1000:1000 rc6_family_readiness.py /app/rc6_family_readiness.py
-COPY --chown=1000:1000 o_dashboard.py /app/o_dashboard.py
-# Reassert the intraday worker explicitly; the observer imports it as a child process.
-COPY --chown=1000:1000 cf_intraday_scalping.py /app/cf_intraday_scalping.py
+# Explicit provenance checks without a second payload copy per source.
+# BuildKit exposes the same .dockerignore-filtered checkout read-only for this
+# instruction only. Compare the installed bytes against that candidate, not a
+# manifest manufactured from the installed files themselves.
+RUN --network=none --mount=type=bind,source=.,target=/rc6-candidate-source,ro python -B - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import stat
+
+REQUIRED_CONTEXT_PAYLOADS = (
+    "requirements.txt", "requirements.lock.txt",
+    "docs/evidence/rc6-fi-paper-sale-sources.json",
+    "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
+    "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+    "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
+    "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
+    "cf_intraday_scalping.py",
+)
+
+def verify_context_payloads(runtime, candidate, *, owner=(1000, 1000)):
+    for relative in REQUIRED_CONTEXT_PAYLOADS:
+        actual, expected = runtime / relative, candidate / relative
+        for path in (actual, expected):
+            if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("CONTEXT_PAYLOAD_ALIAS:" + relative)
+        info = actual.stat()
+        if (info.st_uid, info.st_gid) != owner:
+            raise ValueError("CONTEXT_PAYLOAD_OWNERSHIP:" + relative)
+        if info.st_size != expected.stat().st_size or sha256(actual.read_bytes()).digest() != sha256(expected.read_bytes()).digest():
+            raise ValueError("CONTEXT_PAYLOAD_BYTES_CHANGED:" + relative)
+
+if __name__ == "__main__":
+    verify_context_payloads(Path("/app"), Path("/rc6-candidate-source"))
+PY
 
 # El bot corre como usuario sin privilegios. Los directorios persistentes se
 # crean y se ceden ANTES de cambiar de usuario: si se montan volumenes sobre

@@ -223,7 +223,7 @@ def iol_entry_market_evidence(quote, identity, at):
 def iol_reviewed_policy(store, identity, contract, at):
     """Require reviewed IOL price and VN depth units for the exact variant."""
     from rc6_fixed_income_sale_authority import sale_release_anchor
-    from rc6_performance.costs import paper_cost_contract
+    from rc6_iol_public_secondary_cost_model import native_debt_review_cost
 
     reason = iol_contract_reason(identity, contract)
     if reason:
@@ -264,10 +264,10 @@ def iol_reviewed_policy(store, identity, contract, at):
     for key in ("cash_multiplier", "minimum_quantity", "quantity_step"):
         if decimal_value(source.get(key), key, positive=True) != getattr(contract, key):
             raise ValueError("FI_IOL_PRICE_OR_DEPTH_CONTRACT_CONFLICT")
-    costs = paper_cost_contract(identity[1], identity[3], at, symbol=identity[0],
-                                market=identity[2], settlement=identity[4])
+    costs = native_debt_review_cost(identity, at)
     if costs.binding_error(at):
         raise ValueError("FI_MARKET_SALE_PAPER_COST_UNVERIFIED")
-    row = {"minimum_post_ack_ms": 0, "fee_policy_sha256": costs.diagnostic()["policy_sha256"],
+    diagnostic = costs.diagnostic()
+    row = {"minimum_post_ack_ms": 0, "fee_policy_sha256": diagnostic.get("schedule_sha256", diagnostic["policy_sha256"]),
            "economic_policy_authority": ECONOMICS_AUTHORITY, "release_sha256": release}
     return row, costs, pin

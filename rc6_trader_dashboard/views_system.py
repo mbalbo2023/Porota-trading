@@ -93,7 +93,7 @@ def render(p, destination, tab):
                                     note="Recibos conservados con procedencia, reloj y estado observado originales. "
                                          "No constituyen salud actual ni acreditan acceso, cotización o admisión PAPER."))
         archive = ("<p><a class='text-link' href='/sistema/integraciones?source_archive=1'>Consultar archivo histórico de integraciones</a></p>"
-                   if getattr(p, "market_provider", None) == "IOL_REST" else "")
+                   if getattr(p, "native_source_scope", getattr(p, "market_provider", None) == "IOL_REST") else "")
         return render_table(p, destination, tab, p.sources(), "Salud de integración · sin autoridad BUY", SOURCES,
                             source_detail, identity=False, evidence=False,
                             note="El estado vigente depende de la frescura y del alcance del chequeo. El último estado registrado se conserva como texto del recibo, no como veredicto actual. Un chequeo de integración no acredita cotización ni admisión PAPER.") + archive

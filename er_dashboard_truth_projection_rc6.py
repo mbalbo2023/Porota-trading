@@ -256,8 +256,8 @@ def build(query: Callable[..., list[dict[str, Any]]],
         "heartbeat_at,last_market_data_at,detail FROM observer_state WHERE id=1"
     ) or [{}])[0] if table("observer_state") else {}
 
-    profile = os.getenv("POROTA_RC6_MARKET_PROVIDER", "PPI")
-    profile = profile if profile in {"PPI", "IOL_REST"} else "NO_VERIFICADO"
+    from rc6_operational_market_profile import market_profile
+    profile = market_profile(now)
     iol_auth_row = (query(
         "SELECT state,checked_at,detail FROM api_health WHERE component=? LIMIT 1",
         ("IOL_REST_AUTH",)

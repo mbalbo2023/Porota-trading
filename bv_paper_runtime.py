@@ -1432,51 +1432,94 @@ def _collect_iol_exit_round(reader, store, policy, at, stop, *, beat, deadline_s
     return ("READY" if ready else "DEGRADED"), detail, elapsed
 
 
-def run_reader(store, stop):
+def _exit_reader_market_phase():
+    # The canonical child can remain calendar-only before OPEN. Honor any
+    # explicit legacy-runtime session override through the original authority.
+    defaults = {"MARKET_OPEN_HOUR": "10", "MARKET_OPEN_MINUTE": "30",
+                "MARKET_CLOSE_HOUR": "17", "MARKET_CLOSE_MINUTE": "0",
+                "PAPER_PREOPEN_MINUTES": "15"}
+    if any(os.getenv(key, value) != value for key, value in defaults.items()):
+        from bf_production_paper_observer import _market_phase
+        return _market_phase()
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    return byma_paper_spot_phase()
+
+
+def run_reader(store, stop, *, phase_fn=None, store_factory=None):
     # Native IOL access only in this child; no direct provider credential.
     _startup_iol_enabled()
-    from bf_production_paper_observer import _support_schema, _market_phase
-    from rc6_iol_market_gateway import (
-        EXIT_POLL_SECONDS, IOLExitStatusUnavailable, connect_iol_gateway_reader,
-        iol_gateway_reader_needs_reattach,
-    )
-    from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
+    phase_fn = phase_fn or _exit_reader_market_phase
     if os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() != "1":
+        from bf_production_paper_observer import _support_schema
+        if store_factory is not None:
+            raise ValueError("EXIT_READER_DEFERRED_SCHEMA_REQUIRED")
         _support_schema(store)
-    policy = _role_component("PaperSessionPolicy")()
-    sale_witness = exit_reader_witness_from_environment(store)
+    active_store = None if store_factory else store
     reader, next_login = None, 0.0
+    waiting_phase = None
+    policy = sale_witness = None
+    loaded = False
 
     def status(state, detail=""):
         return _reader_status_write(store, state, detail)
 
     try:
         while not stop.is_set():
-            if _market_phase() != "OPEN":
-                status("WAITING_MARKET")
-                stop.wait(5)
+            phase = phase_fn()
+            if phase != "OPEN":
+                # No repeated SQLite heartbeat writes or retained gateway
+                # reader in closed/holiday windows. A transition receipt is
+                # not a promise of process liveness; the parent supervises it.
+                if reader is not None:
+                    reader.close()
+                    reader = None
+                    next_login = 0.0
+                if loaded:
+                    policy = sale_witness = None
+                    if store_factory is not None:
+                        active_store = None
+                    loaded = False
+                    _release_quiet_heap()
+                if waiting_phase != phase and status(
+                        "WAITING_MARKET", "Calendario: " + str(phase) + "; heartbeat de transición; sin lecturas"):
+                    waiting_phase = phase
+                # Preopen retains the existing opening detection bound.
+                # CLOSED wakes at most one minute late into the 15m warmup.
+                stop.wait(5 if phase == "PREOPEN" else 60)
                 continue
+            waiting_phase = None
+            if not loaded:
+                from rc6_iol_market_gateway import (
+                    EXIT_POLL_SECONDS, IOLExitStatusUnavailable, connect_iol_gateway_reader,
+                    iol_gateway_reader_needs_reattach,
+                )
+                from rc6_fixed_income_sale_witness import exit_reader_witness_from_environment
+                if active_store is None:
+                    active_store = store_factory()
+                policy = _role_component("PaperSessionPolicy")()
+                sale_witness = exit_reader_witness_from_environment(active_store)
+                loaded = True
             if reader is None:
                 if time.monotonic() < next_login:
                     status("GATEWAY_ATTACH_RETRY")
                     stop.wait(5)
                     continue
                 try:
-                    reader = connect_iol_gateway_reader(store.path, consumer="exit_reader")
-                    store.event("IOL_GATEWAY_ATTACHED", "consumer=exit_reader;no_sdk_login")
+                    reader = connect_iol_gateway_reader(active_store.path, consumer="exit_reader")
+                    active_store.event("IOL_GATEWAY_ATTACHED", "consumer=exit_reader;no_sdk_login")
                     status("VERIFYING", "Lector conectado; verificando cobertura de salida")
                 except Exception as exc:
                     if reader:
                         reader.close()
                     reader = None
                     next_login = time.monotonic() + 15  # local AF_UNIX only
-                    store.event("EXIT_READER_GATEWAY_ATTACH_ERROR", type(exc).__name__)
+                    active_store.event("EXIT_READER_GATEWAY_ATTACH_ERROR", type(exc).__name__)
                     status("ERROR", type(exc).__name__)
                     continue
             try:
                 cadence = EXIT_POLL_SECONDS
                 state, detail, elapsed = _collect_iol_exit_round(
-                    reader, store, policy, now_iso(), stop, beat=lambda: None,
+                    reader, active_store, policy, now_iso(), stop, beat=lambda: None,
                     deadline_seconds=cadence, sale_witness=sale_witness)
                 status(state, detail)
                 stop.wait(max(0.0, cadence - elapsed))
@@ -1490,7 +1533,7 @@ def run_reader(store, stop):
             except Exception as exc:
                 if not (_iol_auth_invalid(exc) or iol_gateway_reader_needs_reattach(exc)):
                     raise
-                _best_effort_runtime_event(store, "EXIT_READER_GATEWAY_REATTACH", type(exc).__name__)
+                _best_effort_runtime_event(active_store, "EXIT_READER_GATEWAY_REATTACH", type(exc).__name__)
                 status("ERROR", "Gateway ausente, rotado o auth inválida; reconexión local")
                 reader.close()
                 reader = None
@@ -1544,6 +1587,15 @@ def main(argv=None):
     # y deben abrir SQLite sin ejecutar DDL ni reconstruir índices: al borrar
     # esa marca cada worker volvía a tomar el lock y demoraba al scanner.
     inherited_schema = os.getenv("POROTA_RUNTIME_SCHEMA_READY", "").strip() == "1"
+    if argv == ["--exit-reader"] and inherited_schema:
+        # CLOSED startup needs only the verified database path and transition
+        # status writer. Do not import PaperStore/engine before a real session.
+        from types import SimpleNamespace
+        path = str(database_path())
+        os.environ[DB_ENV] = path
+        run_reader(SimpleNamespace(path=path), stop,
+                   store_factory=lambda: _role_component("PaperStore")(path))
+        return 0
     if argv and inherited_schema:
         # El padre ya verificó identidad, capital y esquema. Evitamos el lock
         # de inicialización y las lecturas WAL concurrentes en cada hijo.
