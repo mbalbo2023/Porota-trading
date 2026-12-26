@@ -209,13 +209,29 @@ def test_verified_quiet_key_projection_matches_full_scope_and_not_active(databas
 
     with closing(sqlite3.connect(database)) as db, db:
         _mixed_catalog(db, divisor=100)
+    original = compare(NOW)
+    assert DEBT in original[0]["scanner"] and DEBT in original[2] and DEBT not in original[3]
+    with closing(sqlite3.connect(database)) as db, db:
+        # Source-label changes alone are not a PPI attestation. Preserve the
+        # scanner's fail-closed guard while comparing both projections.
         db.execute("UPDATE financial_instrument_catalog SET settlement_source='PPI_FIELD' WHERE ticker=?",
+                   (DEBT[0],))
+    source_only = compare(NOW)
+    assert DEBT not in source_only[0]["scanner"] and DEBT in source_only[2]
+    with closing(sqlite3.connect(database)) as db, db:
+        # Complete the actual five-coordinate provider observation and publish
+        # a matching available ledger rather than merely changing a label.
+        db.execute("""UPDATE financial_instrument_catalog
+                      SET metadata_json=json_set(metadata_json,'$.settlement',?)
+                      WHERE ticker=?""", (DEBT[4], DEBT[0]))
+        db.execute("UPDATE candidate_identity_v2 SET can_simulate=1, detail='READY_PAPER_SPOT' WHERE ticker=?",
                    (DEBT[0],))
     first = compare(NOW)
     assert DEBT in first[0]["scanner"] and DEBT in first[2] and DEBT in first[3]
     with closing(sqlite3.connect(database)) as db, db:
-        db.execute("UPDATE candidate_identity_v2 SET status='PAUSED_EXPLICIT', detail='OPERATOR_PAUSED' WHERE ticker=?",
-                   (DEBT[0],))
+        db.execute("""UPDATE candidate_identity_v2
+                      SET can_simulate=0, status='PAUSED_EXPLICIT', detail='OPERATOR_PAUSED'
+                      WHERE ticker=?""", (DEBT[0],))
     after = compare(NOW + timedelta(seconds=15))
     assert DEBT not in after[0]["scanner"] and DEBT in after[1]
     for active in ("2026-12-14T10:15:00-03:00", "2026-12-14T17:30:00-03:00"):

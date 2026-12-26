@@ -135,9 +135,12 @@ def parse_snapshot(frame, at):
 class VisorFuturesFeed:
     """One connection, with a live trade anchor and a fence for each snapshot."""
 
-    def __init__(self, *, book_seconds, trade_seconds):
+    def __init__(self, *, book_seconds, trade_seconds, session_allowed=None):
         self.book_seconds = book_seconds
         self.trade_seconds = trade_seconds
+        # The controller owns the optional calendar/held-EXIT gate. In the
+        # hot receive path this is only an in-process Event, never a DB read.
+        self.session_allowed = session_allowed if session_allowed is not None else lambda: True
         self.lock = Lock()
         self.session = None
         self.subscribed_at = None
@@ -305,6 +308,10 @@ class VisorFuturesFeed:
             "replace": False,
         })
         while not stop.is_set():
+            if not self.session_allowed():
+                self.invalidate("FUTURES_CALENDAR_YEAR_UNVERIFIED_NO_ACTIVE_EXIT")
+                stop.wait(5)
+                continue
             if paper_session_state(datetime.now(timezone.utc)):
                 self.invalidate("OUTSIDE_FUTURES_PAPER_WINDOW")
                 stop.wait(5)
@@ -312,13 +319,18 @@ class VisorFuturesFeed:
             disconnected = "A3_VISOR_DISCONNECTED"
             try:
                 with connect(SOCKET, origin=ORIGIN, open_timeout=5, close_timeout=2, max_size=1048576) as socket:
+                    if not self.session_allowed():
+                        continue
                     self.start_session(datetime.now(timezone.utc))
                     socket.send(request)
-                    while not stop.is_set() and not paper_session_state(datetime.now(timezone.utc)):
+                    while (not stop.is_set() and self.session_allowed()
+                           and not paper_session_state(datetime.now(timezone.utc))):
                         try:
                             raw = socket.recv(timeout=1)
                         except TimeoutError:
                             continue
+                        if not self.session_allowed():
+                            break
                         if not isinstance(raw, str):
                             raise ValueError("A3_VISOR_UNEXPECTED_FRAME_TYPE")
                         at = datetime.now(timezone.utc)

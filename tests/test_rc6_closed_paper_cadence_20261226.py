@@ -34,7 +34,7 @@ CLOCK_CASES = [
 def _check_scope_cadence(monkeypatch):
     clock = [0]
     quiet = [True]
-    refreshes, failures, trims = [], [], []
+    refreshes, retires, failures, trims = [], [], [], []
     fail = [False]
 
     def refresh(at):
@@ -42,36 +42,70 @@ def _check_scope_cadence(monkeypatch):
         if fail[0]:
             raise sqlite3.OperationalError("fixture scope unavailable")
 
+    def retire(at):
+        retires.append(at)
+
     owner = SimpleNamespace(note_scope_refresh_failed=lambda: failures.append(clock[0]))
     monkeypatch.setattr(runtime, "_release_quiet_heap", lambda: trims.append(clock[0]))
-    cadence = runtime._IOLScopeCadence(owner, refresh, clock=lambda: clock[0],
+    cadence = runtime._IOLScopeCadence(owner, refresh, retire, clock=lambda: clock[0],
         wall_clock=lambda: clock[0], quiet=lambda _: quiet[0])
 
     def advance(at, demand=False):
         clock[0] = at
         return cadence.ensure(demand=demand)
 
-    assert advance(1) is True and trims == [1]  # once on entering idle
-    assert advance(15) is True and not refreshes
-    assert advance(15, True) is True and refreshes == [15]
-    assert advance(16, True) is True and refreshes == [15]  # same valid cut
-    assert advance(74) is True and refreshes == [15]
-    assert advance(75) is True and refreshes == [15, 75]
+    assert advance(1) is True and trims == [1]
+    for at in range(2, 3600):
+        assert advance(at) is True
+    assert refreshes == retires == []  # an entire idle hour, no catalogue query
+    assert advance(3600, True) is True and refreshes == [3600]
+    assert advance(3614, True) is True and refreshes == [3600]
+    assert advance(3615, True) is True and refreshes == [3600, 3615]
+    assert advance(3674) is True and not retires
+    assert advance(3675) is True and retires == [3675]
+    assert advance(3700) is True and refreshes == [3600, 3615]
     fail[0] = True
-    assert advance(90, True) is False
-    assert failures == [90]
-    assert advance(90.5, True) is False and refreshes == [15, 75, 90]
+    assert advance(3701, True) is False
+    assert failures == [3701]
+    assert advance(3701.5, True) is False and refreshes[-1] == 3701
+    assert advance(3720) is False and refreshes[-1] == 3701  # no speculative retries
     fail[0] = False
-    assert advance(91, True) is True and refreshes[-1] == 91
+    assert advance(3721, True) is True and refreshes[-1] == 3721
     quiet[0] = False
-    assert advance(92, True) is True and refreshes[-1] == 92  # active boundary cannot use quiet cut
-    # Preserve the active native fast-path while the periodic refresh owns
-    # the catalogue lock: EXIT/OPEN demand never waits for an extra sweep.
-    assert advance(107, True) is True and refreshes[-1] == 92
-    assert advance(107) is True and refreshes[-1] == 107
+    assert advance(3722, True) is True and refreshes[-1] == 3722
+    assert advance(3737, True) is True and refreshes[-1] == 3722
+    assert advance(3737) is True and refreshes[-1] == 3737
     quiet[0] = True
-    assert advance(108) is True and refreshes[-1] == 108
-    assert trims == [1, 108]
+    assert advance(3738) is True and retires == [3675, 3738]
+    assert trims == [1, 3675, 3738]
+
+
+def _check_calendar_first_gateway(monkeypatch):
+    for raw, idle in (
+        ("2026-12-25T11:00:00-03:00", True),
+        ("2026-12-26T11:00:00-03:00", True),
+        ("2026-12-28T10:00:00-03:00", True),  # A3 not an IOL scope grant
+        ("2026-12-28T10:15:00-03:00", False),
+        ("2026-12-28T10:30:00-03:00", False),
+        ("2026-12-28T17:30:00-03:00", False),
+        ("2026-12-28T18:01:00-03:00", True),
+        ("2026-12-31T11:00:00-03:00", True),
+        ("2027-01-04T11:00:00-03:00", True),
+        ("2026-12-28T11:00:00", True),
+        ("malformed", True),
+    ):
+        assert runtime._iol_scope_idle(raw) is idle, raw
+    # Closed bootstrap/retirement use held-key projection alone, even if the
+    # whole universe is inaccessible. Never invent scanner/reference authority.
+    key = ("GD30", "BONOS", "BYMA", "ARS", "A-24HS")
+    def forbid(*args, **kwargs):
+        raise AssertionError("closed scope queried full catalogue")
+    monkeypatch.setattr(runtime, "_iol_gateway_scopes", forbid)
+    monkeypatch.setattr(runtime, "_iol_gateway_exit_keys", lambda _: (key, key))
+    hints = SimpleNamespace(clear=lambda: None)
+    assert runtime._iol_gateway_dormant_scopes(object(), hints=hints) == (
+        {"scanner": (), "exit_reader": ()}, (key, key), (), ())
+
 
 
 def _exercise_clock(monkeypatch, *, stop_at=75, fail_first=False):
@@ -197,6 +231,10 @@ class ClosedPaperCadenceTest(unittest.TestCase):
         for at, quiet in CLOCK_CASES:
             with self.subTest(at=at):
                 self.assertIs(runtime._quiet_paper_window(at), quiet)
+
+    def test_gateway_calendar_first_and_dormant_scope(self):
+        with ExitStack() as stack:
+            _check_calendar_first_gateway(_Patches(stack))
 
     def test_scope_quiet_refresh_and_valid_native_demand_preserve_15s_freshness(self):
         with ExitStack() as stack:

@@ -15,6 +15,7 @@ import os
 import resource
 from pathlib import Path
 import sqlite3
+import stat
 import time
 import traceback
 from types import MappingProxyType
@@ -1721,6 +1722,160 @@ def _runtime_failure_location(exc):
 # Keep the fast cadence on normal cuts. Only a measured, overdue downstream
 # CLOSED cycle gets a recovery interval. Reuse the existing retry ceiling and
 # poll slice: this never grants source freshness or any market authority.
+# Marker checks are deliberately cheaper than the authoritative CLOSED proof.
+# A match only postpones work through an existing reconciliation deadline.
+# Unknown/changed metadata can NEVER establish source equality or liveness.
+_CLOSED_WAKE_SQL_TABLES = tuple(sorted(_CLOSED_PROSPECTIVE_TAILS | {
+    "financial_instrument_catalog", "paper_positions", "paper_future_positions",
+    "paper_family_lifecycle", "ppi_intraday_contract_state",
+    "paper_spot_exit_facts", "paper_fi_capacity_capture",
+}))
+_CLOSED_WAKE_DEADLINE_SECONDS = .25
+_CLOSED_WAKE_MAX_PATHS = 128
+_CLOSED_WAKE_MAX_DEFERRED_EPOCHS = 21  # existing deferred learning MAX_EPOCHS
+_CLOSED_IDLE_RECONCILE_SECONDS = 60  # existing verified idle heartbeat cadence
+
+
+def _closed_batch_frontier(worker, as_of):
+    """Cheap, bounded wake hint, not a cut or a content equality proof.
+
+    Known append-only tails/new file revisions wake at the next poll. Mutable
+    same-row edits and in-place file changes that evade metadata MUST be
+    reconciled by the existing full proof within its bounded deadline. No
+    PAPER writes, no provider request, no source clock published.
+    """
+    at = stamp(as_of)
+    context = session_context(at)
+    if not (_settled_closed(at, context) and downstream_learning_closed(at)):
+        return None
+    deadline = time.monotonic() + _CLOSED_WAKE_DEADLINE_SECONDS
+    tokens = []
+    def add(value):
+        if time.monotonic() > deadline or len(tokens) >= _CLOSED_WAKE_MAX_PATHS:
+            raise ValueError("SHADOW_CLOSED_WAKE_BUDGET")
+        tokens.append(value)
+
+    def path_revision(path, *, directory=False):
+        path = Path(path)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            add((str(path), "ABSENT"))
+            return False
+        valid = stat.S_ISDIR(info.st_mode) if directory else (
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        if not valid:
+            raise ValueError("SHADOW_CLOSED_WAKE_PATH_UNKNOWN")
+        add((str(path), info.st_dev, info.st_ino, info.st_size,
+             info.st_mtime_ns, info.st_ctime_ns))
+        return True
+
+    def sqlite_revision(path):
+        path_revision(path)
+        path_revision(str(path) + "-wal")
+        path_revision(str(path) + "-journal")
+
+    try:
+        path = worker.database
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as c:
+            c.execute("PRAGMA query_only=ON")
+            c.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+            c.set_progress_handler(lambda: int(time.monotonic() > deadline), 200)
+            c.execute("BEGIN")
+            safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
+            if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+                return None
+            add((before.st_dev, before.st_ino, context["session"],
+                 c.execute("PRAGMA schema_version").fetchone()[0],
+                 preopen_revision.window(context, at)))
+            tables = {row[0] for row in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' LIMIT 1001")}
+            if len(tables) > 1000:
+                return None
+            if "paper_workspace" in tables:
+                identity = c.execute("SELECT id,dataset_id,namespace,origin,imported_legacy,created_at "
+                    "FROM paper_workspace LIMIT 2").fetchall()
+                if len(identity) != 1:
+                    return None
+                add(("paper_workspace", identity[0]))
+            for name in _CLOSED_WAKE_SQL_TABLES:
+                # Each literal table is reviewed. MAX(rowid) is a tail/index
+                # probe, never a row payload scan or financial watermark.
+                add((name, c.execute(f'SELECT COALESCE(MAX(rowid),0) FROM "{name}"').fetchone()[0]
+                     if name in tables else "ABSENT"))
+            # PAPER valuations append even outside the wheel. Admit economic
+            # changes, not the redundant measurement IDs/timestamps.
+            if "paper_equity_by_currency" in tables:
+                add(("equity", _closed_equity_input(c, at, 16)))
+            if "paper_daily_risk" in tables:
+                add(("risk", _closed_daily_risk_input(c, at)))
+            c.rollback()
+        after = path.lstat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            return None
+        sources = list(worker.source_inputs) + list(_capacity_protected_inputs(worker))
+        from rc6_paper_selection_contract import root
+        base = root(worker.database)
+        stem = "preopen-" + context["session"]
+        sources += [base/(stem + ".json.gz")]
+        sources += [base/f"{stem}-t{minutes}.json.gz" for minutes in preopen_revision.MILESTONES]
+        for source in sorted(set(sources), key=str):
+            path_revision(source)
+        own = Path(worker.root)
+        # Private cursor owners. Keep the writer-lock and mutable SHM
+        # bookkeeping out of the hint: only possible durable work changes.
+        for name in ("CURRENT.json", "status.json", "investment-tenure.json.gz"):
+            path_revision(own/name)
+        sqlite_revision(own/"family-execution.sqlite3")
+        tenure_root = own/"legacy-tenure-open-inputs"
+        if path_revision(tenure_root, directory=True):
+            sqlite_revision(tenure_root/"cuts.sqlite")
+            path_revision(tenure_root/"capture-gap.json")
+        for folder in ("cold-audit", "computed-custody"):
+            private = own/folder
+            if path_revision(private, directory=True) and folder == "cold-audit":
+                path_revision(private/"queue.json")
+        deferred = own.parent/"dynamic-shadow-deferred"
+        if path_revision(deferred, directory=True):
+            with os.scandir(deferred) as entries:
+                for i, item in enumerate(entries):
+                    if i >= _CLOSED_WAKE_MAX_DEFERRED_EPOCHS:
+                        return None
+                    epoch = Path(item.path)
+                    if not item.is_dir(follow_symlinks=False):
+                        return None
+                    path_revision(epoch, directory=True)
+                    sqlite_revision(epoch/"shadow-cuts.sqlite")
+        path_revision(own.parent/"dynamic-shadow-deferred-archive", directory=True)
+        if time.monotonic() > deadline:
+            return None
+        return digest(sorted(tokens, key=repr))
+    except (OSError, ValueError, sqlite3.Error, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+
+
+class _ClosedBatchAdmission:
+    """In-memory admission lease; restart and native session entry reset it."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.marker = self.until = self.kind = None
+
+    def can_wait(self, frontier, now):
+        return (self.marker is not None and frontier == self.marker
+                and self.until is not None and now < self.until)
+
+    def arm(self, before, after, *, until, now, kind):
+        # Not rolling renewal: only an actual reconciled iteration can arm.
+        self.clear()
+        if before is not None and before == after and until > now:
+            self.marker, self.until, self.kind = before, until, kind
+
+
 def _closed_cycle_overdue(elapsed, cpu_seconds):
     # A full cycle can occupy almost an entire core even without missing its
     # start-to-start cadence. Share at least half of the existing cadence's
@@ -1774,6 +1929,7 @@ class _ClosedCycleProfile:
     def __init__(self):
         self.enabled = False
         self.rows = {}
+        self.admission = None
 
     @staticmethod
     def sample():
@@ -1822,6 +1978,8 @@ class _ClosedCycleProfile:
                 "stages": self.rows,
                 "diagnostic_only": True,
                 "source_freshness_renewed": False}
+            if self.admission is not None:
+                payload["batch_admission"] = self.admission
             with worker.files as files:
                 files.write("closed-work.json", payload, payload_limit=16384)
         except Exception as exc:
@@ -1889,7 +2047,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 cycle_profile.call("idle_allocator", release_after_work)
             else:
                 release_after_work()
-        if cycle_profile is not None and (recovery or "hot_cut" in cycle_profile.rows):
+        if cycle_profile is not None and (recovery or "hot_cut" in cycle_profile.rows
+                or cycle_profile.admission is not None):
             cycle_profile.publish(worker, elapsed, seconds, recovery, cpu_seconds)
         if recovery:
             _wait_closed_recovery(stop, seconds, clock_fn)
@@ -1903,6 +2062,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     # In-memory only: a stalled consumer still owns its original cursor and
     # immutable report. Restart always attempts real work again.
     stalled_witness = stalled_until = None
+    batch_admission = _ClosedBatchAdmission()
     while not stop.is_set():
         cycle_started = time.monotonic()
         cycle_cpu_started = _cycle_cpu_now()
@@ -1938,6 +2098,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
                 return True
             if live_selection and downstream_paper:
+                batch_admission.clear()
                 closed_uncertainty = None
                 stalled_witness = stalled_until = None
                 # PAPER owns scheduling and the preopen. SHADOW only captures
@@ -1970,6 +2131,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 wait_idle(max(0, POLL_SECONDS - (time.monotonic() - tick_started)))
                 continue
             if downstream_iol and not downstream_learning_closed(as_of):
+                batch_admission.clear()
                 # Other native families are still OPEN/PREOPEN. Never start a
                 # full cut, replay, COLD audit or idle proof from a spot close.
                 stalled_witness = stalled_until = None
@@ -1980,14 +2142,60 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 continue
             other_native_session_wait = False
             cycle_profile.enabled = downstream_iol and session_context(as_of)["phase"] == "CLOSED"
+            frontier = (cycle_profile.call("batch_frontier", _closed_batch_frontier,
+                                           worker, as_of) if cycle_profile.enabled else None)
+            # Every native clock was checked before reading the cheap hint.
+            # Do not use it to refresh idle.json or status.json; only a real
+            # full proof/negative retry may publish those. Any changed or
+            # unknown hint, phase transition or due reconciliation wins.
+            if cycle_profile.enabled and crossed_into_live():
+                batch_admission.clear()
+                wait_idle(1, recovery_allowed=False)
+                continue
+            if batch_admission.can_wait(frontier, time.monotonic()):
+                cycle_profile.admission = {"decision": "WAIT_EXISTING_PROOF_RECONCILIATION",
+                    "prior_proof_kind": batch_admission.kind, "source_equality_proven": False,
+                    "next_full_check_in_seconds": max(0.0, batch_admission.until-time.monotonic())}
+                wait_idle(min(POLL_SECONDS, max(0.0, batch_admission.until-time.monotonic())),
+                          recovery_allowed=False)
+                continue
+            batch_admission.clear()
+            auxiliary_terminal = frontier is not None
+
+            def arm_batch(kind, until):
+                if not auxiliary_terminal:
+                    return False
+                if crossed_into_live():
+                    return True
+                after_frontier = cycle_profile.call("batch_frontier_after", _closed_batch_frontier,
+                                                    worker, clock_fn())
+                if crossed_into_live():
+                    return True
+                now = time.monotonic()
+                batch_admission.arm(frontier, after_frontier, until=until, now=now, kind=kind)
+                if batch_admission.marker is not None:
+                    cycle_profile.admission = {"decision": "ARMED_AFTER_RECONCILIATION",
+                        "prior_proof_kind": kind, "source_equality_proven": False,
+                        "next_full_check_in_seconds": max(0.0, until-now)}
+                return False
+
             legacy_pending = False
             if downstream_paper and session_context(as_of)["phase"] == "CLOSED":
                 if downstream_iol and Path(database).is_file():
                     from .spot_exit_replay import run_closed
                     idle_release_pending = True
                     try:
-                        cycle_profile.call("spot_exit_replay", run_closed, database, as_of, clock=clock_fn)
+                        replay = cycle_profile.call("spot_exit_replay", run_closed, database, as_of, clock=clock_fn)
+                        auxiliary_terminal &= (isinstance(replay, dict) and replay.get("state") == "DRAINED"
+                            and type(replay.get("cursor")) is int and replay["cursor"] >= 0
+                            and type(replay.get("highest")) is int and replay["highest"] == replay["cursor"]
+                            and isinstance(replay.get("debt_capacity"), dict)
+                            and replay["debt_capacity"].get("state") == "DRAINED"
+                            and type(replay["debt_capacity"].get("cursor")) is int
+                            and replay["debt_capacity"]["cursor"] >= 0)
+                        del replay
                     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                        auxiliary_terminal = False
                         LOG.warning("SPOT_EXIT_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                     if crossed_into_live():
                         wait_idle(1, recovery_allowed=False)
@@ -2001,6 +2209,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                 family = cycle_profile.call("legacy_family", legacy_family.drain,
                                     files, as_of, dataset=dataset, clock=clock_fn)
                                 legacy_pending = bool(family["active"])
+                                auxiliary_terminal &= (family.get("status") in ("DRAINED", "PARTIAL_GAP")
+                                    and type(family.get("backlog")) is int and family["backlog"] == 0
+                                    and family.get("active") is False)
                                 if legacy_pending or family.get("gaps"):
                                     LOG.info("SHADOW_LEGACY_FAMILY_REPLAY status=%s backlog=%s gaps=%s provider_requests=0",
                                              family["status"], family.get("backlog"), family.get("gaps"))
@@ -2008,6 +2219,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                     report = cycle_profile.call("legacy_tenure", tenure.replay_due,
                                         files, as_of, dataset, clock=clock_fn, stop=stop)
                                     legacy_pending |= bool(report.get("pending"))
+                                    auxiliary_terminal &= (report.get("status") in (
+                                        "NO_INPUT", "REPLAYED", "NO_VERIFICADO_REPLAY_GAPS")
+                                        and type(report.get("pending")) is int and report["pending"] == 0)
                                     if report.get("replayed") or report.get("pending") or report.get("status") in ("PARTIAL_GAP", "NO_VERIFICADO"):
                                         LOG.info("SHADOW_LEGACY_TENURE_REPLAY status=%s pending=%s provider_requests=0",
                                                  report.get("status"), report.get("pending"))
@@ -2015,6 +2229,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             # Do not mutate a family/tenure baseline on an
                             # unverified replay cut. PAPER never waits here.
                             legacy_pending = True
+                            auxiliary_terminal = False
                             LOG.warning("SHADOW_LEGACY_REPLAY_UNVERIFIED:%s", type(exc).__name__)
                         finally:
                             # Only the pending boolean survives the durable replay.
@@ -2022,6 +2237,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if crossed_into_live():
                         wait_idle(1, recovery_allowed=False)
                         continue
+                elif downstream_iol:
+                    auxiliary_terminal = False
                 from .live_learning import _deferred_root_exists,progress_deferred_close,publish_deferred_status
                 if _deferred_root_exists(worker):
                     idle_release_pending = True
@@ -2035,6 +2252,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             if deferred_close.get("status")!="DEFERRED_NOT_ACTIVE":
                                 publish_deferred_status(worker,deferred_close,clock=clock_fn,phase="CLOSED")
                             deferred_active = bool(deferred_close.get("active"))
+                            auxiliary_terminal &= (deferred_close.get("active") is False
+                                and deferred_close.get("status") == "DEFERRED_NOT_ACTIVE")
                             if deferred_active:
                                 stalled_witness = stalled_until = None
                                 LOG.info("DYNAMIC_SHADOW_RUNTIME status=%s phase=CLOSED real_orders_sent=0 provider_requests=0",
@@ -2066,7 +2285,10 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     if getattr(worker, "market_provider", None) == "IOL_REST":
                         cycle_profile.call("cold_park", cold_audit.park_expired,
                             files, os.getenv("POROTA_BUILD_SHA"))
-                    cycle_profile.call("cold_drain_before", cold_audit.drain, files)
+                    prior_audit = cycle_profile.call("cold_drain_before", cold_audit.drain, files)
+                    auxiliary_terminal &= (prior_audit is None or
+                        (isinstance(prior_audit, dict) and prior_audit.get("state") == "COMPLETE"))
+                    del prior_audit
             as_of = clock_fn()
             if downstream_iol and not downstream_learning_closed(as_of):
                 # The previous sealed audit was drained, not discarded. Its
@@ -2108,6 +2330,10 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             idle_heartbeat = time.monotonic()
                             LOG.info("DYNAMIC_SHADOW_RUNTIME status=SHADOW_IDLE_MARKET_CLOSED phase=CLOSED "
                                      "real_orders_sent=0 provider_requests=0")
+                        if arm_batch("EXACT_IDLE", min(time.monotonic() + _CLOSED_IDLE_RECONCILE_SECONDS,
+                                idle_heartbeat + _CLOSED_IDLE_RECONCILE_SECONDS)):
+                            wait_idle(1, recovery_allowed=False)
+                            continue
                         wait_idle(POLL_SECONDS)
                         continue
                     # An unavailable successor PAPER freeze or bad current
@@ -2145,6 +2371,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     continue
                 if not publish_closed_uncertainty(worker, as_of, reason="SHADOW_CLOSED_BACKLOG_STALLED"):
                     LOG.warning("SHADOW_CLOSED_BACKLOG_STALLED_STATUS_UNVERIFIED")
+                elif arm_batch("EXISTING_STALLED_RETRY", stalled_until):
+                    wait_idle(1, recovery_allowed=False)
+                    continue
                 wait_idle(POLL_SECONDS)
                 continue
             stalled_until = None
@@ -2161,6 +2390,9 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     continue
                 if not publish_closed_uncertainty(worker, as_of):
                     LOG.warning("SHADOW_CLOSED_INPUT_PROOF_RETRY_STATUS_UNVERIFIED")
+                elif arm_batch("EXISTING_UNVERIFIED_RETRY", closed_uncertainty[1]):
+                    wait_idle(1, recovery_allowed=False)
+                    continue
                 idle_baseline = idle_deep = idle_pointer = None
                 wait_idle(POLL_SECONDS)
                 continue
@@ -2249,6 +2481,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
                 cycle_profile.call("idle_allocator", release_after_work, force=True)
         except Exception as exc:
+            batch_admission.clear()
             tick_failed = True
             stalled_witness = stalled_until = None
             idle_baseline = idle_deep = idle_pointer = None

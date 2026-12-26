@@ -476,6 +476,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._assets = {}
         # Separate from equity receipts. FI must never discount the wire plan.
         self._fi_exit_assets = {}
+        self._fi_assets = {}
         self._scanner_asset_reuses = 0
         self._exit_asset_reuses = 0
         self._scanner_wire = None
@@ -491,7 +492,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         self._peer_closed_max_ms = {}
         self._ipc_cost = {}  # fixed operation vocabulary, no request bodies
         self._wire_consumer = None
-        self._fi_assets = {}
         self._fi_exit_books = deque(maxlen=SALE_BOOK_RETENTION)
         self._fi_exit_books_lock = Lock()
         rest.wire_observer = self._record_wire
@@ -535,6 +535,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             with self._scope_lock:
                 if previous.state != "CURRENT":
                     self._scope = replace(previous, state="CURRENT")
+                    self._retire_scope_receipts()
                 # A ranking refresh must not invalidate in-flight EXIT and daily reads.
                 self._live_candidates = live_candidates
                 self._sync_trade_catalog()
@@ -566,8 +567,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                                         exit_round_calls, planned_exit_calls, opened, opened_digest, revision,
                                         daily_only, dict(daily_symbols))
             self._live_candidates = live_candidates
-            self._assets.clear()
-            self._fi_exit_assets.clear()
+            self._retire_scope_receipts()
             if previous is not None and self.trade_stream is not None:
                 retired = {key for key, identity in previous.stream_identities.items()
                            if stream_identities.get(key) != identity}
@@ -605,11 +605,59 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if refresh is not None and refresh() is not True:
             raise IOLRestError("IOL_GATEWAY_CATALOG_SCOPE_UNVERIFIED")
 
+    @staticmethod
+    def _reference_scope_required(consumer, method):
+        # Explicit finite allowlist of scope-free operations. Their separate
+        # native identity, term/valuation, OAuth and wire guards still apply.
+        # A new/unrecognised route must not silently bypass scope validation.
+        return (consumer, method) not in {
+            ("health", "authenticate"),
+            ("collector", "get_fci_asset_info"),
+            ("collector", "get_fci_daily_closes"),
+            ("collector", "get_caucion_terms"),
+            ("collector", "get_caucion_rate"),
+        }
+
+    def _scope_demand_precheck(self, consumer, method, arguments, *, refresh=True):
+        # Standalone gateways retain the original explicit provided scopes.
+        # Real runtime with a lazy catalogue owner may attempt rehydration
+        # only after role, generation and request shape checks, in an eligible
+        # calendar window. This check grants no read authority: the exact
+        # scope and wire guards still execute at native start.
+        if getattr(self, "scope_refresh_on_demand", None) is None or consumer == "exit_reader":
+            return
+        if arguments is None and method == "stream":
+            # Stream control is valid during verified PREOPEN too; the
+            # transport's own active predicate still defers subscriptions.
+            from co_market_sessions_hf6 import byma_paper_spot_phase
+            if byma_paper_spot_phase(self._clock()) not in {"PREOPEN", "OPEN"}:
+                raise IOLRestError("IOL_GATEWAY_MARKET_WINDOW_CLOSED", failure_class="WIRE_WINDOW")
+        else:
+            self._require_read_window(consumer, method, arguments, precheck_only=True)
+        if refresh and (arguments is None or self._reference_scope_required(consumer, method)):
+            self._require_fresh_scope()
+
+    def _retire_scope_receipts(self):
+        # Caller holds _scope_lock and has changed the scope pointer. Never
+        # retain an old complete catalogue in the bounded daily/EXIT caches.
+        # An independent fresh FI asset may still bind its later native
+        # depth; remove its scope-only reuse candidate, not the raw receipt.
+        # A previously reused asset, however, must fail closed on retirement.
+        self._pending_daily_asset = None
+        self._assets.clear()
+        self._fi_exit_assets.clear()
+        for consumer, entry in tuple(self._fi_assets.items()):
+            candidate = entry[3]
+            if candidate is not None:
+                if candidate.book_sha256:
+                    self._fi_assets.pop(consumer, None)
+                else:
+                    self._fi_assets[consumer] = (*entry[:3], None)
+
     def note_scope_refresh_failed(self):
         with self._scope_lock:
             self._scope = replace(self._scope, state="LAST_VERIFIED")
-            self._assets.clear()
-            self._fi_exit_assets.clear()
+            self._retire_scope_receipts()
 
     def _exit_wire_plan(self, scope):
         """Fund every depth read and a full cold round. Credit only unexpired EXIT metadata."""
@@ -709,6 +757,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 "wire_attempts": self._rest.governor.calls_total,
                 "rate_limited_attempts": self._rest.governor.calls_429,
                 "catalog_scope_state": scope.state, "catalog_scope_revision": scope.revision,
+                **({"catalog_projection_mode": self.catalog_projection_mode}
+                   if getattr(self, "catalog_projection_mode", None) in
+                   {"DORMANT_EXIT_ONLY", "FULL"} else {}),
                 "planned_exit_calls_per_minute": scope.planned_exit_calls,
                 "exit_wire_plan": {"scope_sha256": scope.opened_digest, "position_count": len(scope.opened),
                                    "uncached_calls": scope.planned_exit_calls, "protected_calls": planned},
@@ -782,15 +833,20 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 and self._supervisor_starttime is not None
                 and self.process_starttime(self._supervisor_pid) == self._supervisor_starttime)
 
-    def _require_read_window(self, consumer, method, arguments, oauth=False):
-        """Re-evaluate the owner's clock and exact current scope at each native start."""
+    def _require_read_window(self, consumer, method, arguments, oauth=False, *, precheck_only=False):
+        """Re-evaluate the owner's clock and exact current scope at each native start.
+
+        Private precheck_only is for scheduler admission before catalogue
+        refresh. It is never used by the native wire guard or as a scope proof.
+        """
         now = self._clock()
         if consumer == "collector" and method == "get_daily_eod_reference":
             from rc6_iol_daily_eod import latest_complete_session
-            scope = self._scope
-            keys = scope.daily_symbols.get((arguments["symbol"], arguments["market"]), ())
-            if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
-                raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
+            if not precheck_only:
+                scope = self._scope
+                keys = scope.daily_symbols.get((arguments["symbol"], arguments["market"]), ())
+                if scope.state != "CURRENT" or len({(key[1], key[3]) for key in keys}) != 1:
+                    raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
             try:
                 complete = latest_complete_session(now, arguments["market"])
             except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -825,6 +881,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if oauth:
             raise IOLRestError("IOL_REST_AUTH_ON_HOLD", failure_class="WIRE_WINDOW")
         if method in {"get_asset_quote", "get_asset_depth", "get_asset_info"} and arguments.get("term", "T1") == "T1":
+            if precheck_only:
+                # Eligible method/window only. The unique, provider-attested
+                # T+1 key is still required at the actual native wire start.
+                return
             scope = self._scope
             keys = [key for key in scope.reference_symbols.get((arguments["symbol"], arguments["market"]), ())
                     if key[4] == "A-24HS"]
@@ -924,9 +984,10 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             try:
                 raw = daily_read("BARS", read_session_envelope, self._rest, symbol, market, session)
             except CircuitOpenError as exc:
-                if partial and scope is self._scope and partial.expires_at > governor.clock():
-                    self._pending_daily_asset = (scope, key, partial)
-                    exc.daily_asset_pending = True
+                with self._scope_lock:
+                    if partial and scope is self._scope and partial.expires_at > governor.clock():
+                        self._pending_daily_asset = (scope, key, partial)
+                        exc.daily_asset_pending = True
                 raise
             if scope is not self._scope:
                 raise IOLRestError("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
@@ -1142,8 +1203,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         # scope into unconditional read authority. Recheck immediately before
         # any wire work without holding the scope lock across the callback.
         try:
-            if not (reference and consumer == "health" and endpoint == "authenticate"):
-                self._require_fresh_scope(existing_exit=not reference and consumer == "exit_reader")
+            self._scope_demand_precheck(consumer, endpoint, arguments)
         except IOLRestError as exc:
             return self._response(str(exc))
         scope = self._scope
@@ -1327,7 +1387,12 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
                 if nominal_exit:
                     candidate = asset or self._fi_exit_candidate(
                         scope, identity, peer_pid, payload, received, received_tick)
-                self._fi_assets[consumer] = (identity, payload, received.isoformat(), candidate)
+                with self._scope_lock:
+                    if candidate is not None and candidate.scope is not self._scope:
+                        if candidate.book_sha256:
+                            raise IOLRestError("IOL_FI_EXIT_ASSET_EXPIRED")
+                        candidate = None
+                    self._fi_assets[consumer] = (identity, payload, received.isoformat(), candidate)
             if fixed_income and endpoint == "depth":
                 asset_entry = self._fi_assets.pop(consumer, None)
                 if asset_entry is None or asset_entry[0] != identity:
@@ -1462,7 +1527,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             raise IOLRestError("IOL_GATEWAY_UNREGISTERED_CLIENT")
         if request["session_generation"] != self._generation:
             raise IOLRestError("IOL_GATEWAY_OWNER_CHANGED")
-        self._require_fresh_scope()
 
     def _trade_request(self, request, peer_pid):
         self._validate_trade_request(request, peer_pid, SUBSCRIPTION_FIELDS)
@@ -1470,9 +1534,11 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         if not isinstance(items, list) or not 0 < len(items) <= PREPARE_TRADES_LIMIT:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
         try:
-            return tuple(map(_identity, items))
+            identities = tuple(map(_identity, items))
         except ValueError as exc:
             raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED") from exc
+        self._scope_demand_precheck(request["consumer"], "stream", None)
+        return identities
 
     def _prepare_trades(self, identities):
         with self._scope_lock:
@@ -1521,6 +1587,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         ceiling = MAX_TRADES if request["consumer"] == "scalping" else RECENT_SCANNER_LIMIT
         if type(limit) is not int or not 0 < limit <= ceiling:
             raise IOLRestError("IOL_GATEWAY_SUBSCRIPTION_LIMIT")
+        self._scope_demand_precheck(request["consumer"], "stream", None)
         recent = getattr(self.trade_stream, "recent_trades", None)
         observations = {}
         native_spans = set()
@@ -1645,6 +1712,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             identity = _identity(request["identity"])
         except ValueError as exc:
             raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED") from exc
+        self._scope_demand_precheck(request["consumer"], "stream", None)
         with self._scope_lock:
             scope = self._scope
             transport = scope.stream_keys.get(identity)
@@ -1668,6 +1736,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             identities = tuple(dict.fromkeys(map(_identity, items)))
         except ValueError as exc:
             raise IOLRestError("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED") from exc
+        self._scope_demand_precheck(request["consumer"], "stream", None)
         waiter = getattr(self.trade_stream, "wait_trade_activity", None)
         if not callable(waiter):
             return self._response("IOL_TRADE_STREAM_NOT_READY")
@@ -1712,8 +1781,9 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         consumer, method = request["consumer"], request["method"]
         try:
             arguments = _reference_arguments(consumer, method, request["arguments"])
-            if not (consumer == "health" and method == "authenticate"):
-                self._require_fresh_scope()
+            # A queued reference can expire or become ineligible. Recheck
+            # calendar now; defer the single scope refresh to native capture.
+            self._scope_demand_precheck(consumer, method, arguments, refresh=False)
         except IOLRestError as exc:
             return self._response(str(exc))
         return self._demand(endpoint=method, identity=None, priority="DISCOVERY", consumer=consumer,
@@ -1817,17 +1887,17 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             identity = _identity(request["identity"])
         except ValueError:
             return self._response("IOL_GATEWAY_EXACT_IDENTITY_REQUIRED")
-        try:
-            self._require_fresh_scope(existing_exit=role == "exit_reader")
-        except IOLRestError as exc:
-            return self._response(str(exc))
-        if identity not in self.allowed[role]:
-            return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         if "prior_fi_book" in request and (
                 endpoint != "asset" or not _nominal_exit(role, priority, identity)
                 or type(request["prior_fi_book"]) is not str
                 or not re.fullmatch("[a-f0-9]{64}", request["prior_fi_book"])):
             return self._response("IOL_GATEWAY_REQUEST_DENIED")
+        try:
+            self._scope_demand_precheck(role, endpoint, None)
+        except IOLRestError as exc:
+            return self._response(str(exc))
+        if identity not in self.allowed[role]:
+            return self._response("IOL_GATEWAY_IDENTITY_SCOPE_DENIED")
         return self._demand(endpoint=endpoint, identity=identity, priority=priority,
                             consumer=role, peer_pid=peer_pid, prior_fi_book=request.get("prior_fi_book"))
 

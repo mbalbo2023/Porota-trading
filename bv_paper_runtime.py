@@ -262,7 +262,7 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None, quiet_k
     # refresh; reuse only the existing verified static row-digest cache.
     from co_market_sessions_hf6 import byma_paper_spot_phase
     closed = byma_paper_spot_phase(now) == "CLOSED"
-    if quiet_keys_only and not _quiet_paper_window(now):
+    if quiet_keys_only and not _iol_scope_idle(now):
         raise ValueError("IOL_GATEWAY_QUIET_KEYS_OUTSIDE_CLOSED")
     # Known-quiet CLOSED hints use only keys. The existing daily-key projection applies
     # the same identity/clock/review checks without keeping serialized row
@@ -285,15 +285,49 @@ def _iol_gateway_scopes(store, *, now=None, daily_only=None, hints=None, quiet_k
                 # A scheduling hint cannot invalidate the independent EXIT scope.
                 hints.clear()
                 LOG.warning("IOL_STREAM_CANDIDATE_HINTS_UNVERIFIED: %s", type(exc).__name__)
-    opened, _ = store.exit_positions()
-    # A repeated exact key still consumes a traversal for each position.
-    exit_keys = tuple(key for position in opened for key in iol_gateway_identities((
-        (position['symbol'], position['asset_class'], position['market'],
-         position['currency'], position['settlement']),)))
+    exit_keys = _iol_gateway_exit_keys(store)
     return {"scanner": scan_keys, "exit_reader": scan_keys}, exit_keys, reference_keys, verified_t1
 
 
-def _make_iol_gateway_owner(store, socket_path, *, hints=None):
+def _iol_gateway_exit_keys(store):
+    from rc6_iol_market_gateway import iol_gateway_identities
+    opened, _ = store.exit_positions()
+    return tuple(key for position in opened for key in iol_gateway_identities((
+        (position['symbol'], position['asset_class'], position['market'],
+         position['currency'], position['settlement']),)))
+
+
+def _iol_gateway_dormant_scopes(store, *, hints=None):
+    # Do not enumerate candidate identities, contracts or reference reviews
+    # solely because an IPC owner was started while the market is closed.
+    # Independently retain held exact EXIT identities and the wire reserve;
+    # accepted dated reference demand can hydrate its complete scope later.
+    if hints is not None:
+        hints.clear()
+    return {"scanner": (), "exit_reader": ()}, _iol_gateway_exit_keys(store), (), ()
+
+
+def _iol_scope_idle(at):
+    """IOL scope admission, not the global PAPER/settlement calendar.
+
+    An unknown or naive clock cannot justify speculative catalogue work.
+    BYMA PREOPEN (including its warmup), OPEN and audited exact late T1
+    are the only automatic full-scope windows. A3 has its own gateway/feed.
+    """
+    from co_market_sessions_hf6 import byma_paper_spot_phase
+    from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
+    try:
+        value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+        if value.tzinfo is None or value.utcoffset() is None:
+            return True
+        return not (byma_paper_spot_phase(value) in {"PREOPEN", "OPEN"}
+                    or is_operational_market_window(value)
+                    or exact_t1_observation_phase(value) is not None)
+    except (ValueError, TypeError, OSError, OverflowError, KeyError):
+        return True
+
+
+def _make_iol_gateway_owner(store, socket_path, *, hints=None, at=None):
     from co_market_sessions_hf6 import byma_paper_spot_open
     from iol_rest_readonly_rc6 import IOLRestReadOnly
     from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
@@ -303,9 +337,13 @@ def _make_iol_gateway_owner(store, socket_path, *, hints=None):
     from rc6_sector_coverage import StreamCandidateHints
     hints = hints if hints is not None else StreamCandidateHints()
     daily = set()
-    at = datetime.now(timezone.utc)
-    allowed, opened, references, verified_t1 = _iol_gateway_scopes(
-        store, now=at, daily_only=daily, hints=hints, quiet_keys_only=_quiet_paper_window(at))
+    at = at or datetime.now(timezone.utc)
+    dormant = _iol_scope_idle(at)
+    if dormant:
+        allowed, opened, references, verified_t1 = _iol_gateway_dormant_scopes(store, hints=hints)
+    else:
+        allowed, opened, references, verified_t1 = _iol_gateway_scopes(
+            store, now=at, daily_only=daily, hints=hints)
     config = os.getenv("POROTA_IOL_REST_CONFIG")
     credentials = {"config": config} if config else {}
     setting = os.getenv("POROTA_IOL_READS_PER_MINUTE", "AUTO")
@@ -323,17 +361,19 @@ def _make_iol_gateway_owner(store, socket_path, *, hints=None):
     stream = IOLTradeStreamPool(rest.stream_bearer, active=byma_paper_spot_open)
     # Preserve the measured busy-minute reference share within the same budget.
     collector_slots = 20 if initial_rate >= 120 else 0
-    return IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
+    owner = IOLMarketGateway(rest, allowed=allowed, opened=opened, socket_path=socket_path,
                             supervisor_pid=os.getppid(), trade_stream=stream,
                             scheduled_references=True, reference_allowed=references, verified_t1=verified_t1,
                             collector_slots_per_minute=collector_slots, daily_only=daily,
                             live_candidates=hints.candidates)
+    owner.catalog_projection_mode = "DORMANT_EXIT_ONLY" if dormant else "FULL"
+    return owner
 
 
 # These are scheduler cadences, not market/freshness policy. Never extend
 # the operational 15s catalogue refresh or the 5s OPEN supervision clock.
 _IOL_SCOPE_ACTIVE_SECONDS = 15
-_IOL_SCOPE_QUIET_SECONDS = 60
+_IOL_SCOPE_IDLE_RETIRE_SECONDS = 60
 _PAPER_QUIET_SUPERVISION_SECONDS = 15
 _PAPER_QUIET_MARK_SECONDS = 60
 
@@ -379,61 +419,75 @@ def _release_quiet_heap():
 
 
 class _IOLScopeCadence:
-    """Serializes periodic and demand-driven *full* verified scope refresh.
+    """Calendar-first scope owner; no periodic full census outside IOL windows.
 
-    Quiet polling can be slower when nothing requests market data. A valid
-    demand still revalidates the original exact scope at most 15s after the
-    last completed projection, and immediately on any active/quiet boundary.
-    Failure leaves the scope LAST_VERIFIED and must never authorize a read.
+    Valid scope-dependent reference demands can hydrate a compact full scope
+    and retain the original <=15s refresh deadline while actually working.
+    After the batch is idle, retire it once, retaining exact existing EXIT
+    keys. Unknown calendar never creates an automatic census. Active
+    requests preserve their independent native fast path.
     """
-    def __init__(self, owner, refresh, *, clock=time.monotonic,
-                 wall_clock=lambda: datetime.now(timezone.utc), quiet=_quiet_paper_window):
-        self.owner, self.refresh = owner, refresh
+    def __init__(self, owner, refresh, retire, *, clock=time.monotonic,
+                 wall_clock=lambda: datetime.now(timezone.utc), quiet=_iol_scope_idle,
+                 initial_quiet=None):
+        self.owner, self.refresh, self.retire = owner, refresh, retire
         self.clock, self.wall_clock, self.quiet = clock, wall_clock, quiet
         self.lock = threading.Lock()
-        self.last_success = self.last_attempt = clock()
-        self.last_quiet = quiet(wall_clock())
+        self.last_success = self.last_attempt = self.last_demand = clock()
+        self.last_quiet = quiet(wall_clock()) if initial_quiet is None else initial_quiet
+        self.hydrated = not self.last_quiet
         self.failed = False
         self.trim_pending = self.last_quiet
 
     def ensure(self, *, demand=False):
-        # Never acquire a catalogue-refresh lock on a normal active native
-        # request: the previous runtime allowed reads while the periodic
-        # catalogue refresh ran independently. Only a quiet-to-active
-        # boundary, quiet demand or a failed refresh needs revalidation.
         if demand and self.last_quiet is False and not self.failed and not self.quiet(self.wall_clock()):
             return True
         with self.lock:
             now, at = self.clock(), self.wall_clock()
             quiet = self.quiet(at)
             transition = quiet != self.last_quiet
+            if demand:
+                self.last_demand = now
             self.trim_pending = quiet and (self.trim_pending or transition)
-            seconds = _IOL_SCOPE_QUIET_SECONDS if quiet and not demand else _IOL_SCOPE_ACTIVE_SECONDS
-            # An unsuccessful query must not permit repeated unbounded retries
-            # on every caller, nor return success on a retained scope.
-            if self.failed and not transition and now - self.last_attempt < (1 if demand else 15):
-                return False
-            if not (transition or self.failed or now - self.last_success >= seconds):
-                if self.trim_pending and not demand:
-                    _release_quiet_heap()
-                    self.trim_pending = False
-                return True
+            if quiet and not demand:
+                # Health polling has no authority to rebuild a full catalogue.
+                # Retry only a failed *retirement* at a bounded cadence, or
+                # retire an expired demand cut. No DB query when dormant.
+                retire = (transition or (self.hydrated
+                          and now - self.last_demand >= _IOL_SCOPE_IDLE_RETIRE_SECONDS))
+                if not retire or (self.failed and not transition
+                                  and now - self.last_attempt < _IOL_SCOPE_ACTIVE_SECONDS):
+                    if self.trim_pending and not self.hydrated:
+                        _release_quiet_heap()
+                        self.trim_pending = False
+                    return not self.failed
+                action = self.retire
+            else:
+                if self.failed and not transition and now - self.last_attempt < (1 if demand else 15):
+                    return False
+                if not (transition or not self.hydrated or self.failed
+                        or now - self.last_success >= _IOL_SCOPE_ACTIVE_SECONDS):
+                    return True
+                action = self.refresh
             self.last_attempt = now
             try:
-                self.refresh(at)
+                action(at)
             except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
                 self.owner.note_scope_refresh_failed()
                 self.failed = True
                 self.last_quiet = quiet
                 self.last_attempt = self.clock()
+                # If retirement failed, retain hydrated=True so the next
+                # bounded idle poll may retire the old scope; native windows
+                # still block access. A failed lazy load cannot authorize reads.
                 LOG.warning("IOL_GATEWAY_CATALOG_REFRESH_FAILED: %s",
                             getattr(exc, "sqlite_errorname", type(exc).__name__))
                 return False
             self.failed = False
             self.last_success = self.clock()
             self.last_quiet = quiet
-            # No repeated trim on every quiet catalogue refresh.
-            if self.trim_pending and not demand:
+            self.hydrated = action is self.refresh
+            if not self.hydrated:
                 _release_quiet_heap()
                 self.trim_pending = False
             return True
@@ -446,16 +500,25 @@ def run_iol_gateway_worker(store, stop):
     socket_path = iol_gateway_socket_path(store.path)
     with ppi_gateway_lifetime_lease(socket_path):
         hints = StreamCandidateHints()
-        owner = _make_iol_gateway_owner(store, socket_path, hints=hints)
+        initial_at = datetime.now(timezone.utc)
+        owner = _make_iol_gateway_owner(store, socket_path, hints=hints, at=initial_at)
         def refresh(at):
             daily = set()
             allowed, opened, references, verified_t1 = _iol_gateway_scopes(
-                store, now=at, daily_only=daily, hints=hints, quiet_keys_only=_quiet_paper_window(at))
+                store, now=at, daily_only=daily, hints=hints, quiet_keys_only=_iol_scope_idle(at))
             owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
                                 verified_t1=verified_t1, daily_only=daily,
                                 live_candidates=hints.candidates)
+            owner.catalog_projection_mode = "FULL"
 
-        cadence = _IOLScopeCadence(owner, refresh)
+        def retire(at):
+            allowed, opened, references, verified_t1 = _iol_gateway_dormant_scopes(store, hints=hints)
+            owner.refresh_scope(allowed, opened=opened, reference_allowed=references,
+                                verified_t1=verified_t1, daily_only=(),
+                                live_candidates=())
+            owner.catalog_projection_mode = "DORMANT_EXIT_ONLY"
+
+        cadence = _IOLScopeCadence(owner, refresh, retire, initial_quiet=_iol_scope_idle(initial_at))
         owner.scope_refresh_on_demand = lambda: cadence.ensure(demand=True)
         owner.start()
         trade_stop = threading.Event()
@@ -887,6 +950,276 @@ def publish_child_health(store, children, *, recorded_at):
     return payload
 
 
+# A quiet valuation may be skipped only for an exactly sampled, bounded simple
+# ledger. This is not evidence of entry readiness and is never an input to risk,
+# execution or settlement. More complex ledgers retain full periodic valuation.
+_PAPER_QUIET_MARK_WATCHDOG_SECONDS = 300
+_PAPER_QUIET_MARK_ROWS = 8192
+_PAPER_QUIET_MARK_BYTES = 16 * 1024 * 1024
+_PAPER_QUIET_CUT_SECONDS = 0.5
+_PAPER_QUIET_CUT_BUSY_MS = 250
+# All rows, including history: ordinary spot fills/receivables, caucion
+# positions/receipts/restated fees, and FCI lifecycle/immutable cash/NAV events.
+# Do not inspect the market universe or unrelated heartbeats/decisions.
+_PAPER_QUIET_MARK_TABLES = (
+    ("paper_workspace", "id", ("created_at",), False),
+    ("paper_positions", "paper_id", ("opened_at", "closed_at"), True),
+    ("paper_fills", "id", ("filled_at",), True),
+    ("paper_spot_sales", "fill_id", ("available_at",), True),
+    ("paper_sale_receivables", "paper_id", ("available_at",), True),
+    ("paper_cauciones", "paper_id", ("opened_at", "maturity_at", "settled_at"), True),
+    ("paper_caucion_admin_cancellations", "paper_id", ("cancelled_at",), True),
+    ("paper_caucion_fee_restatements", "paper_id", ("known_at_utc",), False),
+    ("paper_caucion_fee_restatement_origin", "id", (), False),
+    ("paper_family_lifecycle", "lifecycle_id", ("updated_at",), True),
+    ("paper_family_lifecycle_events", "rowid", ("occurred_at",), True),
+)
+# These projections may read held market books or additional native/terminal
+# proof. Never assume that a signature of the simple ledger covers them.
+_PAPER_QUIET_MARK_COMPLEX = {
+    "paper_admin_cancellations", "paper_fi_lots", "paper_fi_economic_events",
+    "paper_fi_cash_entries", "paper_fi_native_sales", "paper_fi_admin_cancellations",
+    "paper_fi_native_exits", "paper_future_positions", "paper_future_marks",
+}
+
+
+def _a3_entry_year_verified(at):
+    # Match the exact frozen admission_error year. Unlike the physical A3
+    # session predicate this is entry/reference-discovery authority, not
+    # authority to block an already-held contract's EXIT.
+    from rc6_ppi_future_contract_policy import A3_TZ
+    value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+    if value.utcoffset() is None:
+        raise ValueError("FUTURES_SESSION_TIME_NAIVE")
+    return value.astimezone(A3_TZ).year == 2026
+
+
+def _controller_a3_feed_allowed(store, at):
+    """Known calendar or actual held EXIT during a possible A3 physical session.
+
+    Use one indexed, read-only holding check on the controller clock, not on
+    each native frame/receive. Unknown ledger/clock retains EXIT availability
+    but never confers new-entry permission.
+    """
+    from rc6_ppi_future_contract_policy import paper_session_state
+    try:
+        if _a3_entry_year_verified(at):
+            return True  # native feed still enforces its own physical clock
+        if paper_session_state(at):
+            return False
+        with closing(store.connect()) as c:
+            return c.execute("""SELECT 1 FROM paper_future_positions
+                WHERE status='ACTIVE' LIMIT 1""").fetchone() is not None
+    except (sqlite3.Error, ValueError, TypeError, OSError, AttributeError, OverflowError):
+        return True  # fail-conservative for existing EXIT obligations
+
+
+def _controller_quiet_window(at, *, a3_feed_allowed=False):
+    """The calendar gates speculative work, not existing cash/EXIT duties."""
+    if _quiet_paper_window(at):
+        return True
+    from co_market_sessions_hf6 import TZ
+    import ak_byma_calendar as calendar
+    try:
+        value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+        if value.utcoffset() is None:
+            return False  # invalid clock: retain original supervision cadence
+        # An unaudited calendar is not an OPEN reason. In a possible A3
+        # physical session with held (or uncertain) EXIT state retain 5s.
+        return (value.astimezone(TZ).year not in calendar.ANIOS_AUDITADOS
+                and not _a3_entry_year_verified(value) and not a3_feed_allowed)
+    except (ValueError, TypeError, OSError, OverflowError, KeyError):
+        return False
+
+
+def _controller_futures_status(feed, at):
+    """No entry-routing observation outside the independent A3 admission calendar."""
+    from rc6_ppi_future_contract_policy import paper_session_state
+    try:
+        blocked = (paper_session_state(at) if _a3_entry_year_verified(at)
+                   else "FUTURES_CALENDAR_YEAR_UNVERIFIED")
+    except (ValueError, TypeError, OSError, OverflowError):
+        blocked = "FUTURES_SESSION_CLOCK_UNVERIFIED"
+    # Existing held contracts use broker.supervise_futures independently.
+    return (blocked, {}) if blocked else feed.observation(at)
+
+
+def _quiet_mark_clock(at):
+    from co_market_sessions_hf6 import (TZ, BYMA_EOD_FLOOR_EFFECTIVE_DATE,
+        BYMA_PAPER_SPOT_CLOSE, BYMA_T1_EQUITY_SOURCE)
+    from ak_byma_calendar import es_dia_habil_operativo
+    from datetime import timedelta
+    point = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+    if point.utcoffset() is None:
+        raise ValueError("PAPER_MARK_CLOCK_UNVERIFIED")
+    local = point.astimezone(TZ)
+    # Preserve the actual 2-minute close sampling window of
+    # rc6_monthly_learning.record_equity_close; not the EOD publication floor.
+    day = local.date()
+    close = datetime.combine(day, BYMA_T1_EQUITY_SOURCE.regular_close
+        if day >= BYMA_EOD_FLOOR_EFFECTIVE_DATE else BYMA_PAPER_SPOT_CLOSE, TZ)
+    closing_window = es_dia_habil_operativo(day) and close <= local <= close + timedelta(minutes=2)
+    return point, day, closing_window
+
+
+def _paper_quiet_valuation_cut(store, at):
+    """One read-only capped financial cut; None means do the normal full mark.
+
+    Not a substitute for reconciliation. Only retained after a successful full
+    mark, sampled *before* it to avoid losing a concurrent economic commit.
+    Clocked rows contribute an explicit next deadline as well as their values.
+    Active spot/futures, native FI, cancellation proof, unknown schema or an
+    oversized ledger retain the previous conservative periodic projection.
+    """
+    import hashlib
+    deadline_monotonic = time.monotonic() + _PAPER_QUIET_CUT_SECONDS
+    def time_exhausted():
+        return time.monotonic() >= deadline_monotonic
+    try:
+        instant, day, _ = _quiet_mark_clock(at)
+        revision = hashlib.sha256(day.isoformat().encode("ascii"))
+        next_due = None
+        remaining = _PAPER_QUIET_MARK_ROWS
+        remaining_bytes = _PAPER_QUIET_MARK_BYTES
+        with closing(store.connect()) as c, c:
+            # Verified PaperStore connection plus a local query-only fence;
+            # SQLite operations and the incremental digest share a deadline.
+            # OS I/O itself is not interruptible by SQLite, so check again
+            # immediately after any returned row/statement as well.
+            c.execute("PRAGMA query_only=ON")
+            c.execute(f"PRAGMA busy_timeout={_PAPER_QUIET_CUT_BUSY_MS}")
+            c.set_progress_handler(lambda: int(time_exhausted()), 1000)
+            if time_exhausted():
+                raise TimeoutError("PAPER_QUIET_CAUSAL_CUT_TIMEOUT")
+            c.execute("BEGIN")
+            names = {r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if any(table not in names for table, _, _, required in _PAPER_QUIET_MARK_TABLES
+                   if required):
+                return None
+            # A missing required specialized base table is not an empty ledger.
+            required_complex = {"paper_fi_lots", "paper_fi_economic_events",
+                "paper_fi_cash_entries", "paper_future_positions", "paper_future_marks"}
+            if not required_complex <= names:
+                return None
+            for table in sorted(_PAPER_QUIET_MARK_COMPLEX & names):
+                if time_exhausted():
+                    raise TimeoutError("PAPER_QUIET_CAUSAL_CUT_TIMEOUT")
+                if c.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return None
+            # Spot quality can age or change due to an exact held book. Native
+            # FI and cancellation history has independent receipt dependencies.
+            # Keep those on the full mark path rather than hashing the feed.
+            if c.execute("SELECT 1 FROM paper_positions LIMIT 1 OFFSET ?",
+                         (_PAPER_QUIET_MARK_ROWS,)).fetchone():
+                return None
+            if c.execute("""SELECT 1 FROM paper_positions
+                WHERE status IS NOT 'CLOSED' OR asset_class IN
+                ('BONOS','LETRAS','OBLIGACIONES','ON') LIMIT 1""").fetchone():
+                return None
+            for table, ordering, clocks, _ in _PAPER_QUIET_MARK_TABLES:
+                if time_exhausted():
+                    raise TimeoutError("PAPER_QUIET_CAUSAL_CUT_TIMEOUT")
+                if table not in names:
+                    revision.update((table + ":ABSENT\n").encode("ascii"))
+                    continue
+                # Fixed table and order identifiers; never interpolate user data.
+                cursor = c.execute(f"SELECT * FROM {table} ORDER BY {ordering} LIMIT ?",
+                                   (remaining + 1,))
+                fields = tuple(col[0] for col in cursor.description)
+                if any(field not in fields for field in clocks):
+                    return None
+                revision.update(repr((table, fields)).encode("utf-8"))
+                for row in cursor:
+                    if time_exhausted():
+                        raise TimeoutError("PAPER_QUIET_CAUSAL_CUT_TIMEOUT")
+                    remaining -= 1
+                    if remaining < 0:
+                        return None
+                    raw = repr(tuple(row)).encode("utf-8")
+                    remaining_bytes -= len(raw)
+                    if remaining_bytes < 0:
+                        return None
+                    revision.update(len(raw).to_bytes(8, "big"))
+                    revision.update(raw)
+                    for field in clocks:
+                        value = row[fields.index(field)]
+                        if value is None:
+                            continue
+                        deadline = datetime.fromisoformat(str(value))
+                        if deadline.utcoffset() is None:
+                            return None
+                        passed = deadline <= instant
+                        revision.update(b"1" if passed else b"0")
+                        if not passed and (next_due is None or deadline < next_due):
+                            next_due = deadline
+                    if table == "paper_positions":
+                        closed_at = row[fields.index("closed_at")]
+                        if not closed_at or datetime.fromisoformat(str(closed_at)) > instant:
+                            return None  # PIT-open despite current CLOSED status
+                    if table == "paper_family_lifecycle" and row[fields.index("family")] == "FUTUROS":
+                        return None
+        if time_exhausted():
+            raise TimeoutError("PAPER_QUIET_CAUSAL_CUT_TIMEOUT")
+        return revision.digest(), next_due
+    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        if time_exhausted():
+            LOG.warning("PAPER_QUIET_CAUSAL_CUT_TIMEOUT; full reconciliation fallback")
+        return None
+
+
+class _PaperQuietValuation:
+    """A bounded causal scheduler; never advances its successful checkpoint on failure."""
+
+    def __init__(self):
+        self.last_mark = self.last_probe = self.last_wall = None
+        self.last_day = None
+        self.revision = None
+        self.next_due = None
+
+    def due(self, store, at, now, *, quiet, transition):
+        try:
+            point, day, closing_window = _quiet_mark_clock(at)
+        except (ValueError, TypeError, OverflowError):
+            # Retain the original full periodic behavior; no proof to skip.
+            point, day, closing_window = None, None, False
+        rolled_back = point is not None and self.last_wall is not None and point < self.last_wall
+        self.last_wall = point
+        boundary = day != self.last_day or rolled_back
+        self.last_day = day
+        age = float("inf") if self.last_mark is None else now - self.last_mark
+        if not quiet or closing_window or point is None:
+            self.revision = self.next_due = self.last_probe = None
+            return (transition or boundary or age >= 30), None
+        deadline = self.next_due is not None and self.next_due <= point
+        probe_due = (transition or boundary or deadline or self.last_probe is None
+                     or now - self.last_probe >= _PAPER_QUIET_MARK_SECONDS
+                     or age >= _PAPER_QUIET_MARK_WATCHDOG_SECONDS)
+        if not probe_due:
+            return False, None
+        self.last_probe = now
+        cut = _paper_quiet_valuation_cut(store, point)
+        self.next_due = cut[1] if cut else None
+        # No supported proof means no new optimization. A successful mark at
+        # least every previous 60s remains mandatory in complex/unknown ledgers.
+        changed = cut is not None and cut[0] != self.revision
+        due = (transition or boundary or self.last_mark is None or
+               changed or cut is None
+               or age >= _PAPER_QUIET_MARK_WATCHDOG_SECONDS)
+        return due, cut
+
+    def marked(self, now, cut):
+        self.last_mark = now
+        self.revision = cut[0] if cut else None
+        self.next_due = cut[1] if cut else None
+
+    def failed(self):
+        # Do not consume the input revision or hold off a retry after failure.
+        self.last_probe = None
+        self.revision = None
+        self.last_mark = None
+
+
 def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
     from rc6_performance.controller_timing import ControllerTiming, emit_controller_timing
 
@@ -899,13 +1232,17 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
         max_hold_minutes=int(os.getenv("PAPER_MAX_HOLD_MINUTES", "360")), telemetry=None)
     future_feed = None
     future_thread = None
+    future_authorized = threading.Event()
     if getattr(children, "gateway_role", None) == "iol_gateway":
         from functools import partial
         from rc6_futures_visor import VisorFuturesFeed
         from rc6_paper_admission_gate import visor_futures_admission_guard
 
+        if _controller_a3_feed_allowed(store, clock_fn()):
+            future_authorized.set()
         future_feed = VisorFuturesFeed(book_seconds=broker.quote_max_age_seconds,
-                                      trade_seconds=broker.trade_max_age_seconds)
+                                      trade_seconds=broker.trade_max_age_seconds,
+                                      session_allowed=future_authorized.is_set)
         broker.a3_future_feed = future_feed
         broker.admission_guard = partial(visor_futures_admission_guard, feed=future_feed)
         future_thread = threading.Thread(target=future_feed.serve, args=(stop,), daemon=True,
@@ -913,7 +1250,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
         future_thread.start()
     processed_futures = {}
     last_futures_status = None
-    last_valuation = None
+    valuation = _PaperQuietValuation()
     last_supervision = last_quiet = None
     last_timing = None
     try:
@@ -929,11 +1266,18 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                 # Missing/stale health evidence fails the deploy gate, while
                 # local IO failure must not interrupt existing-position exits.
                 LOG.warning("RUNTIME_CHILD_HEALTH_PUBLICATION_FAILED")
-            quiet = (future_feed is not None and _quiet_paper_window(clock_fn()))
+            calendar_at = clock_fn()
+            if future_feed is not None:
+                a3_feed_allowed = _controller_a3_feed_allowed(store, calendar_at)
+                if a3_feed_allowed:
+                    future_authorized.set()
+                else:
+                    future_authorized.clear()
+            quiet = (future_feed is not None and
+                     _controller_quiet_window(calendar_at, a3_feed_allowed=a3_feed_allowed))
             transition = quiet != last_quiet
             supervision_due = (not quiet or transition or last_supervision is None
                                or cycle_started - last_supervision >= _PAPER_QUIET_SUPERVISION_SECONDS)
-            mark_seconds = _PAPER_QUIET_MARK_SECONDS if quiet else 30
             try:
                 if supervision_due:
                     with timing.stage("spot_supervisor"):
@@ -942,7 +1286,7 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                         with timing.stage("future_feed"):
                             try:
                                 active = None
-                                state, quotes = future_feed.observation(clock_fn())
+                                state, quotes = _controller_futures_status(future_feed, clock_fn())
                                 status = (state, tuple(sorted(quotes)))
                                 if status != last_futures_status and _best_effort_runtime_event(
                                     store, "A3_FUTURES_PAPER_SOURCE",
@@ -970,17 +1314,21 @@ def run_clock(store, children, stop, *, clock_fn=now_iso, interval=5):
                     with timing.stage("future_supervisor"):
                         broker.supervise_futures(clock_fn())
                     last_supervision = cycle_started
-                if (transition or last_valuation is None
-                        or time.monotonic() - last_valuation >= mark_seconds):
+                mark_at = clock_fn()
+                with timing.stage("equity_cause"):
+                    mark_due, cut = valuation.due(
+                        store, mark_at, time.monotonic(), quiet=quiet, transition=transition)
+                if mark_due:
                     with timing.stage("equity_mark"):
                         broker.mark_equity({}, as_of=clock_fn(), periodic=True)
-                    last_valuation = time.monotonic()
+                    valuation.marked(time.monotonic(), cut)
                 if transition and quiet:
                     _release_quiet_heap()
                 last_quiet = quiet
             except Exception as exc:
                 # Retry failed full supervision on the next normal 5s clock.
                 last_supervision = None
+                valuation.failed()
                 _best_effort_supervisor_heartbeat(
                     supervisor, clock_fn(), "DEGRADED", type(exc).__name__)
             if supervision_due and (last_timing is None or cycle_started - last_timing >= 60):
