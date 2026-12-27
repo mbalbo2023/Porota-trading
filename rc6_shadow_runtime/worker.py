@@ -18,7 +18,7 @@ import sqlite3
 import stat
 import time
 import traceback
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
 from rc6_observation_clock import session_context
@@ -2062,12 +2062,32 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
     daily_session = None
     park_key = None
     park_at = None
+
+    def release_parked_runtime():
+        nonlocal worker, paper_publication, last_legacy_continuation
+        nonlocal idle_baseline, idle_deep, idle_pointer, closed_uncertainty
+        nonlocal stalled_witness, stalled_until, downstream_iol
+        if worker is None:
+            return
+        # Drop owned analytical state, not the durable source/journal/checkpoint.
+        # The allocator must run after that object is no longer referenced.
+        worker = None
+        paper_publication = _PaperPublicationCursor()
+        last_legacy_continuation = None
+        idle_baseline = idle_deep = idle_pointer = None
+        closed_uncertainty = None
+        stalled_witness = stalled_until = None
+        batch_admission.clear()
+        release_after_work(force=True)
+        downstream_iol = False
+
     while not stop.is_set():
         cycle_started = time.monotonic()
         cycle_cpu_started = _cycle_cpu_now()
         cycle_profile = _ClosedCycleProfile()
         tick_failed = False
         live_selection = False
+        finished_unowned_batch = False
         try:
             as_of = clock_fn()
             if downstream_paper:
@@ -2081,19 +2101,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                 if daily_session is None and reason in {"POSTCLOSE_ELIGIBLE", "POSTCLOSE_WINDOW_MISSED"}:
                     daily.owned = None
                 if daily_session is None and reason != "OPEN_CAPTURE_ONLY":
-                    if worker is not None:
-                        # Drop owned analytical state on parking, including the
-                        # OPEN capture adapter. Durable native input, journals
-                        # and checkpoint remain on disk for the next session.
-                        worker = None
-                        paper_publication = _PaperPublicationCursor()
-                        last_legacy_continuation = None
-                        idle_baseline = idle_deep = idle_pointer = None
-                        closed_uncertainty = None
-                        stalled_witness = stalled_until = None
-                        batch_admission.clear()
-                        release_after_work(force=True)
-                        downstream_iol = False
+                    release_parked_runtime()
                     key = (reason, stamp(as_of).astimezone(TZ).date())
                     now_mono = time.monotonic()
                     if park_key != key or park_at is None or now_mono-park_at >= 60:
@@ -2483,6 +2491,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                         # revision is retained for the next actual close; no
                         # idle-signature change may start a second batch.
                         daily.complete(daily_session, clock_fn(), progress_witness, completed_audit)
+                        finished_unowned_batch = True
                     elif daily_session is not None and not crossed_into_live():
                         if audit_complete and progress_witness.get("state") == "BACKLOG":
                             # Restart only from a committed PENDING witness.
@@ -2493,6 +2502,7 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             # No verified outstanding cursor: do not blindly
                             # start another full cut after an uncertain attempt.
                             daily.owned = None
+                            finished_unowned_batch = True
                     token = progress_witness.get("cursor_progress_sha256")
                     if (settled_downstream and audit_complete and probe is not None and after == probe
                             and before_deep is not None and after_deep == before_deep
@@ -2537,6 +2547,22 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                                      or (after == probe and after_deep == before_deep
                                          and (not learning_drained or not audit_complete)))):
                             closed_uncertainty = proof, time.monotonic() + CLOSED_UNCERTAIN_RETRY_SECONDS
+                if finished_unowned_batch:
+                    # No analytical batch is allowed to start again. Do not
+                    # retain the runtime through normal/overdue recovery sleep.
+                    # A small evidence handle suffices for the terminal profile;
+                    # the next iteration records parking before its first wait.
+                    diagnostics = SimpleNamespace(files=worker.files)
+                    cycle_profile.call("idle_allocator", release_parked_runtime)
+                    elapsed = max(0.0, time.monotonic() - cycle_started)
+                    cpu_now = _cycle_cpu_now()
+                    cpu_seconds = (max(0.0, cpu_now - cycle_cpu_started)
+                                   if cpu_now is not None and cycle_cpu_started is not None else None)
+                    # The terminal cycle schedules an immediate calendar
+                    # redispatch (no wait). A new phase may require OPEN
+                    # capture or a different parking receipt before sleeping.
+                    cycle_profile.publish(diagnostics, elapsed, 0, False, cpu_seconds)
+                    continue
                 cycle_profile.call("idle_allocator", release_after_work, force=True)
         except Exception as exc:
             if daily is not None:

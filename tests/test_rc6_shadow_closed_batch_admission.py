@@ -225,3 +225,130 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
         stop.limit = stop.waits+1
         runtime.run_worker(db, stop, clock_fn=clock, downstream_paper=True)
         assert instance.ticks == ticks
+
+
+@pytest.mark.parametrize(("terminal", "boundary"), [
+    (True, None), (False, None), (True, "PREOPEN"), (True, "OPEN"),
+], ids=["complete", "ambiguous-no-cursor", "next-preopen", "next-open"])
+def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, monkeypatch, terminal, boundary):
+    """A completed/ambiguous logical batch must relinquish the analytical object before sleeping."""
+    import weakref
+    from rc6_shadow_runtime.daily_work import FILE, PARKED
+    db = tmp_path / "paper.db"
+    db.touch()
+    root = artifact_root(db) / "dynamic-shadow"
+    evidence = EvidenceFiles(root)
+    live_refs = []
+    trims = []
+    calls = []
+    elapsed = [100.0]
+    crossed_after_release = [False]
+    captures = []
+
+    class Worker:
+        market_provider = "IOL_REST"
+        defer_audit = True
+        source_inputs = []
+        pointer_committed_monotonic = None
+
+        def __init__(self):
+            self.files = EvidenceFiles(root)
+            self.root = root
+            self.database = db
+            self.last_closed_audit_reference = None
+            live_refs.append(weakref.ref(self))
+
+        def _continue_legacy_cases(self, at):
+            captures.append(at)
+
+        def tick(self, at):
+            calls.append(at)
+            self.last_closed_learning_progress = {"state": "DRAINED", "cursor_progress_sha256": "c" * 64}
+            self.last_closed_audit_reference = {"state": "PENDING", "snapshot_id": "1",
+                "manifest_sha256": "a" * 64, "source_as_of": at,
+                "configuration_fingerprint": "b" * 64, "epoch": "test"}
+            pointer = {"generation_id": "1" * 64, "manifest_sha256": "f" * 64, "sequence": 1}
+            with self.files as files:
+                files.write("status.json", {"phase": "CLOSED", "mode": "SHADOW",
+                    "provider_requests": 0, "as_of": at, "status": "SHADOW_OBSERVING",
+                    "real_orders_sent": 0, "real_routes": "NOT_CALLED",
+                    "closed_learning_progress": self.last_closed_learning_progress})
+                files.write("CURRENT.json", pointer)
+                files.write("publication.json", {"schema": "rc6.publication-cost.v1",
+                    **pointer, "source_as_of": at})
+            # A measured overdue cycle would otherwise schedule extended recovery.
+            elapsed[0] += 45
+            self.pointer_committed_monotonic = elapsed[0]
+            return {"status": "SHADOW_OBSERVING", "phase": "CLOSED"}
+
+    class Stop:
+        waits = 0
+        def is_set(self):
+            return self.waits >= 1
+        def wait(self, seconds):
+            self.waits += 1
+            receipt = evidence.read(FILE)
+            assert receipt["state"] == ("COMPLETE" if terminal else "ACTIVE")
+            assert live_refs[0]() is None, "unowned analytical worker held across sleep"
+            assert any(trims), "heap release must occur after relinquishing worker"
+            parked = evidence.read(PARKED)
+            if boundary == "OPEN":
+                # A new legitimate capture adapter may exist, but not the
+                # prior analytical runtime or its old daily admission.
+                assert len(live_refs) == 2 and live_refs[1]() is not None
+                assert parked is None and seconds == 1
+                assert len(captures) == 1
+            else:
+                assert len(live_refs) == 1 and captures == []
+                assert parked["reason"] == ("POSTCLOSE_NOT_DUE" if boundary else
+                    "DAILY_BATCH_COMPLETE" if terminal else "DAILY_BATCH_DEFERRED")
+                assert parked["source_freshness_renewed"] is False
+                expected_date = "2026-12-28" if boundary else "2026-12-23"
+                assert parked["session_date_ar"] == expected_date
+            profile = evidence.read("closed-work.json")
+            assert profile["overdue_recovery"] is False and profile["next_wait_seconds"] == 0
+            assert "idle_allocator" in profile["stages"]
+            elapsed[0] += seconds
+
+    def drain(*_):
+        current = live_refs[-1]()
+        ref = current.last_closed_audit_reference
+        return {**ref, "state": "COMPLETE"} if ref is not None else None
+
+    def replay(*args, **kwargs):
+        return {"state": "DRAINED", "cursor": 1, "highest": 1,
+                "debt_capacity": {"state": "DRAINED", **({"cursor": 1} if terminal else {})}}
+
+    def trim():
+        released = live_refs[-1]() is None
+        trims.append(released)
+        # Move directly across calendar phases after the completed object's
+        # release, before the next park decision, without sleep or real clock.
+        if released and boundary:
+            crossed_after_release[0] = True
+        return {}
+
+    def clock():
+        if crossed_after_release[0]:
+            at = NEXT_PREOPEN if boundary == "PREOPEN" else NEXT_PREOPEN + timedelta(minutes=40)
+        else:
+            at = CLOSED + timedelta(seconds=elapsed[0])
+        return at.isoformat()
+
+    monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **kw: Worker())
+    monkeypatch.setattr(runtime._PaperPublicationCursor, "capture", lambda *a, **kw: False)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed[0],
+                                                        process_time=lambda: elapsed[0]))
+    monkeypatch.setattr(runtime.os, "nice", lambda _: None)
+    monkeypatch.setattr(runtime, "release_idle_heap", trim)
+    monkeypatch.setattr(runtime, "_closed_batch_frontier", lambda *_: "stable")
+    monkeypatch.setattr(runtime, "closed_input_signature", lambda *a, deep_catalog=False, **kw: "deep" if deep_catalog else "shallow")
+    monkeypatch.setattr(runtime.cold_audit, "park_expired", lambda *a: None)
+    monkeypatch.setattr(runtime.cold_audit, "drain", drain)
+    monkeypatch.setattr(runtime.cold_audit, "prune_completed", lambda *a: None)
+    monkeypatch.setattr(spot_exit_replay, "run_closed", replay)
+    monkeypatch.setattr(live_learning, "_deferred_root_exists", lambda *_: False)
+
+    runtime.run_worker(db, Stop(), clock_fn=clock, downstream_paper=True)
+    assert len(calls) == 1
+    assert evidence.read("status.json")["as_of"] == calls[0]

@@ -398,3 +398,53 @@ and 2 skips (SQLite spill environment and stdlib provenance checks rejecting
 `__getattr__`); these tests passed on the actual hosted 3.11.18 run before
 this change. No guard was relaxed, no tests removed. Do not conflate the local
 interpreter/filesystem with the required control execution environment.
+
+### Stage 3 terminal source product RED — complete diagnostic, distinct contracts
+
+Run 52099260220 / job 161096164992, source f50e4279/tree a1651bf, emitted a
+complete bounded typed receipt: 16/16 shards, 24 subsets, 22 PASS and 2 RED,
+three named failing tests, no truncation. [Exact receipt and RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8119283290).
+No release artifact or runtime; the aggregate is RED. The improved diagnostics
+work: do not repeatedly trigger CI or Predeploy with unresolved failures.
+
+LESSON_ID RC6-CI-20261227-SCAN-POLICY-ORDER: shard 0 test
+`test_el_barrido_de_secretos_cubre_todo_el_arbol` (line 719) reproduced RED
+on exact locked 3.12.16. Its minimal temporary git repository legitimately
+lacks required pinned fixture exception policy; scanner produces a policy
+finding and the actual synthetic sensitive assignment. The assertion
+incorrectly assumed the latter was first. FIX/GUARD: verify exact both
+findings, redacted metadata, all tracked extensions and explicit standalone
+raw detector; no scanner/policy bytes changed, no exceptions added. 67
+adjacent tests PASS, 3 exact historically retired selectors deselected as
+existing policy requires; full tracked source scan GREEN (2,010 text files,
+13 reviewed canaries, four binary/large). The root cause is not a leaked
+credential.
+
+LESSON_ID RC6-CI-20261227-VOLUME-UID: shard 13
+`test_collector_pack_uses_only_fixed_regular_uid1000_files` and
+`test_cli_pack_inspect_attest_verify_entire_offhost_chain` RED at pack.
+Both reproduce in the exact source with real isolated user mapping 1001:1001:
+`PACK_UID_INVALID` (in-process exception; CLI exits 79). Both pass under
+actual local 1000:1000. Hosted source workflow inherited generic runner UID
+rather than the required collector identity; exact hosted numeric UID was
+not logged, do not invent it. Preserve literal UID/GID 1000, file identity,
+read-only volume and privacy checks; adapt source-offhost test environment
+rather than accepting arbitrary owners/mocking the successful pack or
+skipping tests. Runtime volume ownership remains NO_VERIFICADO.
+
+LESSON_ID RC6-RESOURCE-20261227-SHADOW-BATCH-RELEASE: exact source run_worker
+retained an analytical runtime across the first normal/overdue wait after
+committed COMPLETE or an ambiguous attempt without proven cursor. Two
+actual weakref regressions reproduced RED. FIX: drop the owned analytical
+runtime and transient cursors before allocator trim and re-dispatch to the
+actual clock; preserve durable receipts and pending BACKLOG ownership. New
+regressions also prove completion→PREOPEN/OPEN re-evaluates clock, no stale
+parking or old batch activation; no rewrite of source freshness. 49 tests +
+2 subtests PASS in isolated patch; physical RSS/PSS/CPU are NO_VERIFICADO.
+A sleeping Python object and physical systemd process residency are distinct.
+
+Combined local Stage 4+source scanner+SHADOW resource+volume UID1000 focused
+suite: 140 testcase elements +98 subtests (238 tests), zero fail/error/skip,
+3 already-retired exact selectors in existing policy (no added exclusions),
+JUnit SHA256 `367aecb96e9fbcd795f4956b9fb3cea1162789eb58257b9aa3a3c30f650d117d`.
+This is focused source evidence, not a new hosted CI or release gate.

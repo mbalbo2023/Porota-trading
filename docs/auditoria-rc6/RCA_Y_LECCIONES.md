@@ -145,3 +145,21 @@ conservados; pruebas negativas de mutación y cambio de geometría del AST.
 Verificación local cruzada 3.12/3.13: mismo digest. Entorno hosted 3.11
 pendiente de revalidar. [RCA detallado](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md#source-ci-stage-3--interpreter-independent-selector-attestation).
 HOLD: CI-only, sin Predeploy ni autoridad de release.
+
+### RC6-CI-20261227-SCAN-POLICY-ORDER, VOLUME-UID y SHADOW-BATCH-RELEASE
+
+Source CI 52099260220, diagnóstico completo 16/16 shards, 22/24 subsets PASS,
+3 fallas nominadas en dos subsets. [Recibo tipado y RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8119283290).
+- Un test de scanner no debe depender del orden de hallazgos; ausencia de
+  política y detección del secreto sintético deben acreditarse independientemente.
+  Regresión negativa completa, no cambios a scanner ni política.
+- UID/GID de la suite que ejercita custodia física deben reproducir contrato
+  1000:1000; 1001:1001 rechaza correctamente ambos casos (PAYLOAD no publicado,
+  CLI 79). No relajar el guard ni saltar los casos. El número de UID hosted
+  original no quedó publicado; validación de identidad debe ser explícita.
+- La finalización de un lote SHADOW debe liberar el objeto analítico antes de
+  dormir; probar weakref y trim después de soltar, reloj cruzando PREOPEN/OPEN,
+  custodia pendiente y no renovación de frescura. Ahorro físico NO_VERIFICADO.
+
+HOLD: todas las regresiones se integran en el candidato CI-only en conjunto;
+ningún Predeploy hasta convergencia y estabilización.
