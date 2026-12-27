@@ -290,3 +290,11 @@ def test_actual_aggregate_shell_rejects_red_cancelled_and_skipped():
                                 "INFRA_RESULT": infra, "PRODUCT_RESULT": product,
                                 "PRODUCT_SCOPE": scope}, capture_output=True, text=True)
         assert (result.returncode == 0) == expected
+
+
+def test_source_product_cannot_drop_explicit_locale_policy(repo):
+    def mutate(doc):
+        step = doc["jobs"]["product-source"]["steps"][3]
+        step["run"] = step["run"].replace("LC_ALL=C.UTF-8 LANG=C.UTF-8", "")
+    edit(repo, "ci.yml", mutate)
+    check_red(repo, "CI_SOURCE_PRODUCT_REQUIRED")

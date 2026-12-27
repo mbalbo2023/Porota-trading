@@ -145,6 +145,7 @@ jobs:
               RUNNER_TEMP="$scratch" TMPDIR="$scratch"
               GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=mbalbo2023/Porota-trading
               PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHASHSEED=0 TZ=UTC
+              LC_ALL=C.UTF-8 LANG=C.UTF-8
               OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
               XDG_CACHE_HOME="$scratch/home/cache" XDG_CONFIG_HOME="$scratch/home/config"
               XDG_RUNTIME_DIR="$scratch/home/runtime" MPLCONFIGDIR="$scratch/home/cache"

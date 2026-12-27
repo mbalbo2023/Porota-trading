@@ -266,3 +266,19 @@ fixture SHA256 `c38c4e47973eed05bbb64dd26adb9d08e61a4478b98259f2107dea0ca1e634d5
 This change is local candidate preparation, not runtime validation; IOL native
 identity and orders routes untouched. Physical publication success and timer
 behavior still require the later authorized audit.
+
+## Source-only CI — locale de arranque del intérprete (PR #1455)
+
+ERROR: la fase `product-source` quedó RED en `SOURCE_PRODUCT_ENV_SCOPE_DENIED`
+después de verificar los 153 paquetes operativos y el overlay archival. RCA:
+el launcher `env -i` no fijaba locale; un proceso CPython 3.12.16 nuevo,
+ejecutado con el mismo array `envargs` de CI, reprodujo exactamente la
+aparición de `LC_CTYPE` no autorizada (coerción de locale PEP 538).
+FIX/GUARD: fijar `LC_ALL=C.UTF-8` y `LANG=C.UTF-8` explícitos; exigir ambos
+valores y conservar la allowlist exacta (sin autorizar `LC_*` ni credenciales).
+El test ejecuta un proceso CPython limpio con el launcher real extraído del
+workflow, verifica que no aparezcan claves extra y exige RED al retirar los
+pines, cambiar el locale o inyectar `LC_CTYPE`. Catálogo y digest de workflow
+reconciliados. Este arreglo no relaja UID/capabilities, aislamiento de red,
+custodia de dependencias ni quórum; no autoriza Predeploy, imagen, artifact,
+Deploy o verificación física.

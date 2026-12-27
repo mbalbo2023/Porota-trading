@@ -58,6 +58,11 @@ def check_env(env):
             "SOURCE_PRODUCT_PAPER_SCOPE_REQUIRED")
     require(env.get("PYTHONNOUSERSITE") == env.get("PYTHONDONTWRITEBYTECODE") == "1",
             "SOURCE_PRODUCT_PYTHON_SCOPE_REQUIRED")
+    # CPython may otherwise inject LC_CTYPE during PEP 538 startup locale
+    # coercion, defeating an otherwise exact env-i allowlist. Pin both
+    # locale inputs; arbitrary LC_* variables are still denied.
+    require(env.get("LC_ALL") == env.get("LANG") == "C.UTF-8",
+            "SOURCE_PRODUCT_LOCALE_POLICY_REQUIRED")
     require(Path(env.get("HOME", "")).is_absolute() and bool(env.get("PATH")),
             "SOURCE_PRODUCT_ENV_SCOPE_DENIED")
 

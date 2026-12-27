@@ -86,7 +86,7 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "6a0dc40a306843ceedfed13a2948a02c1662e23d845b432fde1f58441676d826"
+COMPACT_RETAINED_PINS_SHA256 = "8e706523db881e5d581456223b7e2c5cf8186a0868bbabf1c9992ece6cdf6719"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "product-source", "application"},
@@ -367,6 +367,7 @@ def _compact_role(role, doc):
                 and source[2].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
                 and source[3].get("name") == "Execute exact source product quorum in isolated hosted runner"
                 and source[3].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
+                and "LC_ALL=C.UTF-8 LANG=C.UTF-8" in source[3].get("run", "")
                 and all("continue-on-error" not in row for row in source),
                 "CI_SOURCE_PRODUCT_REQUIRED")
         require(application[0].get("name") == "Require infrastructure and source regression success"
