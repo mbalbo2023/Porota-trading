@@ -1,0 +1,289 @@
+"""One-time baseline #322 bridge; source-only, no host/remote requests."""
+from copy import deepcopy
+import base64
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import os
+
+from scripts import rc6_main_transition_guard as g
+
+def field(body, name):
+    matches = [line.split(": ", 1)[1] for line in body.splitlines() if line.startswith(name + ": ")]
+    if len(matches) != 1:
+        raise ValueError("MISSING_OR_DUPLICATE")
+    return matches[0]
+
+def fixture():
+    base_sha, head_sha = "b" * 40, "h" * 40
+    # Valid hex only; fake API responses have exact SHA/canonical keys.
+    head_sha = "c" * 40
+    bt, ht = "d" * 40, "e" * 40
+    base = {path: ("100644", "a" * 40) for path in g.MAIN_OVERLAP}
+    base["main_only.py"] = ("100644", "a" * 40)
+    product = {path: ("100644", "b" * 40) for path in g.MAIN_OVERLAP}
+    product.update({path: ("100644", "c" * 40) for path in
+                    ("entrypoint.py", "requirements.txt", "be_paper_engine.py")})
+    product.update({f"fixture{i}.py": ("100644", "c" * 40) for i in range(310)})
+    blobs = {}
+    def add_blob(tree, path, raw):
+        sha = g.git_blob_sha(raw)
+        blobs[sha] = raw
+        tree[path] = ("100644", sha)
+    for path, (source, job) in g.BRIDGE_JOBS.items():
+        add_blob(base if source == "base" else product, path,
+                 f"jobs:\n  {job}:\n    if: >-\n      original valid guard\n    runs-on: ubuntu-latest\n".encode())
+    add_blob(product, g.POLICY_PATH, b"policy: 1\ndeployment:\n  strategy: FIX_FORWARD_ONLY\n")
+    head = g.expected_entries(base, product, blobs.__getitem__)
+    count, digest = g.transition_diff(base, head)
+    url = "https://github.com/mbalbo2023/Porota-trading/issues/980#issuecomment-1"
+    fields = {
+        "Workstream ID": g.WORKSTREAM, "Owner declaration URL": url,
+        "Work branch": g.BRANCH, "Base SHA": base_sha, "Scope paths": g.MARKER,
+        "Bridge head SHA": head_sha, "Bridge tree SHA": ht,
+        "Bridge change count": str(count), "Bridge change SHA256": digest,
+        "Physical artifact SHA256": g.ZIP_SHA,
+    }
+    body = "\n".join(f"{k}: {v}" for k, v in fields.items())
+    pr = {"pull_request": {
+        "head": {"ref": g.BRANCH, "sha": head_sha, "repo": {"full_name": g.REPO}},
+        "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": g.REPO}},
+        "draft": True, "state": "open", "body": body,
+    }}
+    receipt = {"id": 1, "html_url": url, "issue_url": "api/issues/980",
+               "user": {"login": g.OWNER, "id": 77},
+               "body": body + "\nOwnership status: ACTIVE\nWRITE_OWNER"}
+    api = {"/git/blobs/" + sha: {"sha": sha, "size": len(raw), "encoding": "base64",
+                                 "content": base64.b64encode(raw).decode()}
+           for sha, raw in blobs.items()}
+    for sha, tree, parents, entries in (
+            (base_sha, bt, [], base), (g.PRODUCT, g.PRODUCT_TREE, [], product),
+            (head_sha, ht, [base_sha, g.PRODUCT], head)):
+        api["/git/commits/" + sha] = {"sha": sha, "tree": {"sha": tree},
+                                     "parents": [{"sha": p} for p in parents]}
+        api["/git/trees/" + tree + "?recursive=1"] = {
+            "sha": tree, "truncated": False,
+            "tree": [{"path": p, "mode": m, "sha": s, "type": "blob"}
+                     for p, (m, s) in entries.items()]}
+    return pr, receipt, api
+
+class BridgeTests(unittest.TestCase):
+    def test_exact_draft_source_bridge_and_owner(self):
+        event, owner, api = fixture()
+        self.assertEqual(g.validate_source(event, api.__getitem__, field)[0], 318)
+        g.validate_owner(event, owner, [owner], field)
+        event["pull_request"]["draft"] = False
+        self.assertEqual(g.validate_source(event, api.__getitem__, field)[0], 318)
+
+    def test_reject_wrong_parent_product_overlay_replay_fork_and_truncated_tree(self):
+        for attack in ("parent", "product", "main", "replay", "fork", "truncate", "wrong_diff"):
+            event, owner, api = fixture()
+            head = api["/git/commits/" + "c" * 40]
+            headtree = api["/git/trees/" + "e" * 40 + "?recursive=1"]
+            basetree = api["/git/trees/" + "d" * 40 + "?recursive=1"]
+            if attack == "parent":
+                head["parents"].reverse()
+            elif attack == "product":
+                next(x for x in headtree["tree"] if x["path"] == "be_paper_engine.py")["sha"] = "f" * 40
+            elif attack == "main":
+                next(x for x in headtree["tree"] if x["path"] == "main_only.py")["sha"] = "f" * 40
+            elif attack == "replay":
+                basetree["tree"].append({"path": "requirements.txt", "mode": "100644", "sha": "f" * 40, "type": "blob"})
+            elif attack == "fork":
+                event["pull_request"]["head"]["repo"]["full_name"] = "fork/repo"
+            elif attack == "truncate":
+                headtree["truncated"] = True
+            else:
+                event["pull_request"]["body"] += "\nBridge change SHA256: " + "f" * 64
+            with self.subTest(attack=attack), self.assertRaises(ValueError):
+                g.validate_source(event, api.__getitem__, field)
+
+    def test_current_base_product_ref_and_pr_state_cannot_move(self):
+        event, _, api = fixture()
+        current = deepcopy(event["pull_request"])
+        api["/git/ref/heads/main"] = {"ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": current["base"]["sha"]}}
+        api["/git/ref/heads/" + g.PRODUCT_REF] = {"ref": "refs/heads/" + g.PRODUCT_REF,
+            "object": {"type": "commit", "sha": g.PRODUCT}}
+        g.verify_current_refs(event, current, api.__getitem__)
+        for key, value in (("body", "edited"), ("draft", False), ("state", "closed")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                g.verify_current_refs(event, dict(current, **{key: value}), api.__getitem__)
+        api["/git/ref/heads/" + g.PRODUCT_REF]["object"]["sha"] = "e" * 40
+        with self.assertRaisesRegex(ValueError, "CURRENT_REF_MOVED"):
+            g.verify_current_refs(event, current, api.__getitem__)
+
+    def test_every_bridge_activation_job_is_false_and_policy_has_only_exact_hold_fields(self):
+        original = b"x: 1\ndeployment:\n  strategy: FIX_FORWARD_ONLY\n"
+        held = g.hold_policy(original)
+        self.assertEqual(held.replace(
+            b"  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n", b""), original)
+        with self.assertRaises(ValueError):
+            g.hold_policy(held)
+        for _, (_, job) in g.BRIDGE_JOBS.items():
+            raw = (f"jobs:\n  {job}:\n    name: Existing\n    if: >-\n"
+                   "      unchanged predicate\n    runs-on: ubuntu-latest\n").encode()
+            value = g.hold_workflow(raw, job)
+            self.assertIn(b"    if: false\n", value)
+            self.assertEqual(value.replace(b"    if: false\n",
+                                           b"    if: >-\n      unchanged predicate\n"), raw)
+        event, _, api = fixture()
+        for path in (g.POLICY_PATH, *g.BRIDGE_JOBS):
+            altered = deepcopy(api)
+            headtree = altered["/git/trees/" + "e" * 40 + "?recursive=1"]
+            next(x for x in headtree["tree"] if x["path"] == path)["sha"] = "f" * 40
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "OVERLAY_MISMATCH"):
+                g.validate_source(event, altered.__getitem__, field)
+
+    def test_untrusted_or_changed_owner_and_active_competitor_fail(self):
+        event, receipt, _ = fixture()
+        competitor = dict(receipt, id=2, body="Workstream ID: OTHER\nOwnership status: ACTIVE")
+        for comments in ([], [receipt, competitor], [receipt, dict(receipt, id=2)]):
+            with self.subTest(comments=len(comments)), self.assertRaises(ValueError):
+                g.validate_owner(event, receipt, comments, field)
+        altered = deepcopy(receipt)
+        altered["body"] = altered["body"].replace(g.ZIP_SHA, "f" * 64)
+        with self.assertRaises(ValueError):
+            g.validate_owner(event, altered, [altered], field)
+
+    def test_exact_successful_deploy_run_and_attempt(self):
+        run = {"id": g.RUN, "run_number": 322, "run_attempt": 1,
+               "workflow_id": 367852515, "name": "Porota Deploy V2 Promote",
+               "event": "workflow_dispatch", "head_sha": g.PRODUCT,
+               "head_branch": g.PRODUCT_REF, "status": "completed", "conclusion": "success"}
+        g.validate_runtime_run(run)
+        for k, bad in (("run_attempt", 2), ("conclusion", "cancelled"), ("head_sha", "0" * 40),
+                       ("event", "pull_request"), ("run_number", 323)):
+            with self.subTest(key=k), self.assertRaisesRegex(ValueError, "PHYSICAL_RUN_IDENTITY"):
+                g.validate_runtime_run(dict(run, **{k: bad}))
+
+    def test_immutable_physical_artifact_metadata_and_zip_rejection(self):
+        artifact = {"id": g.RUNTIME_ARTIFACT, "name": f"porota-runtime-{g.RUN}-1",
+                    "expired": False, "digest": "sha256:" + g.ZIP_SHA, "size_in_bytes": 803036,
+                    "workflow_run": {"id": g.RUN, "head_sha": g.PRODUCT,
+                                     "head_branch": g.PRODUCT_REF,
+                                     "repository_id": 1338680554, "head_repository_id": 1338680554}}
+        g.validate_artifact_metadata(artifact)
+        for k, bad in (("expired", True), ("id", 123), ("digest", "sha256:" + "f" * 64)):
+            with self.subTest(key=k), self.assertRaises(ValueError):
+                g.validate_artifact_metadata(dict(artifact, **{k: bad}))
+        with self.assertRaisesRegex(ValueError, "PHYSICAL_ZIP_DIGEST"):
+            g.validate_physical_zip(b"not the exact artifact")
+
+    def test_normal_guard_budget_and_transition_global_exclusivity_are_preserved(self):
+        from test_rc6_main_pr_governance import guard, event, receipt, FILES, BODY
+        validate = guard()["validate_lease"]
+        normal = receipt(issue="980")
+        normal.update(id=10, body=BODY + "\nOwnership status: ACTIVE\nWRITE_OWNER")
+        bridge = dict(normal, id=11, body="Workstream ID: " + g.WORKSTREAM +
+                      "\nOwnership status: ACTIVE\nWRITE_OWNER\nScope paths: " + g.MARKER)
+        with self.assertRaisesRegex(ValueError, "OVERLAPPING_ACTIVE_TRANSITION_LEASE"):
+            validate(event(), normal, [normal, bridge], FILES)
+        with self.assertRaisesRegex(ValueError, "BUDGET"):
+            invalid = event()
+            invalid["pull_request"]["changed_files"] = 301
+            guard()["changed_paths"](invalid, lambda _: [])
+
+class SourceBridgeControlTests(unittest.TestCase):
+    def test_legacy_operations_held_before_secrets_and_rescue(self):
+        import yaml
+        from scripts import rc6_main_legacy_hold as hold
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        base = "a" * 40
+        with patch.object(hold.subprocess, "check_output", side_effect=[
+            base + "\n", "entrypoint.py\nrequirements.txt\n",
+        ] * 6):
+            for operation in sorted(hold.SUPPORTED):
+                result = hold.authorize(root, operation, "refs/heads/main", "mbalbo2023",
+                                        "mbalbo2023", base)
+                self.assertEqual(result, "HOLD_LEGACY_CONTROL_SOURCE_ONLY_BRIDGE")
+        for operation, ref, actor, trigger in (
+            ("deploy", "refs/heads/main", g.OWNER, g.OWNER),
+            ("inspect", "refs/heads/other", g.OWNER, g.OWNER),
+            ("inspect", "refs/heads/main", "attacker", g.OWNER),
+            ("inspect", "refs/heads/main", g.OWNER, "attacker"),
+        ):
+            with self.subTest(operation=operation, ref=ref, actor=actor, trigger=trigger):
+                with patch.object(hold.subprocess, "check_output") as git:
+                    self.assertEqual(hold.authorize(root, operation, ref, actor, trigger, base),
+                                     "HOLD_LEGACY_CONTROL_IDENTITY")
+                    git.assert_not_called()
+        for paths, result in (("", "LEGACY_CONTROL_ADMITTED"),
+                              ("requirements.txt\n", "HOLD_LEGACY_CONTROL_PARTIAL_APPLICATION")):
+            with patch.object(hold.subprocess, "check_output", side_effect=[base + "\n", paths]):
+                self.assertEqual(hold.authorize(root, "cold_recover", "refs/heads/main",
+                                                g.OWNER, g.OWNER, base), result)
+        with patch.object(hold.subprocess, "check_output", return_value="f" * 40 + "\n"):
+            self.assertEqual(hold.authorize(root, "inspect", "refs/heads/main",
+                                            g.OWNER, g.OWNER, base), "HOLD_LEGACY_CONTROL_SOURCE")
+        workflow = yaml.load((root / ".github/workflows/porota-rootless-host.yml").read_text(),
+                             Loader=yaml.BaseLoader)
+        steps = workflow["jobs"]["host"]["steps"]
+        admission = next(i for i, s in enumerate(steps) if s.get("id") == "legacy_admission")
+        privileged = [i for i, s in enumerate(steps) if any(
+            "secrets." in str(v) for v in s.get("env", {}).values())]
+        self.assertTrue(privileged and admission < min(privileged))
+        rescue = next(s for s in steps if s["name"].startswith("Resolve uncertain"))
+        self.assertIn("steps.legacy_admission.outputs.allowed == 'true'", rescue["if"])
+        self.assertIn("steps.host_operation.outcome == 'failure'", rescue["if"])
+
+    def test_exact_inventory_covers_94_and_rejects_missing_or_duplicate(self):
+        import json
+        from scripts import rc6_main_ci_scope as scope
+        from unittest.mock import patch
+        root = Path(__file__).resolve().parents[1]
+        manifest = json.loads((root / ".github/control-ci-scopes.json").read_text())
+        old_paths = manifest["current_control"] + manifest["historical_control"]
+        self.assertEqual(len(set(old_paths)), 94)
+        self.assertEqual(len(manifest["historical_control"]), 4)
+        with tempfile.TemporaryDirectory() as scratch:
+            active = Path(scratch) / "active"
+            old = Path(scratch) / "old"
+            for path in old_paths + manifest["added_current_control"]:
+                for base in (active, old):
+                    target = base / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch()
+            mf = active / ".github/control-ci-scopes.json"
+            mf.parent.mkdir()
+            mf.write_text(json.dumps(manifest))
+            def git(_, *args):
+                if args == ("rev-parse", "HEAD"):
+                    return scope._HISTORICAL_MAIN
+                if args == ("rev-parse", "HEAD^{tree}"):
+                    return scope._HISTORICAL_TREE
+                if args[0] == "status":
+                    return ""
+                return "\n".join(old_paths)
+            with patch.object(scope, "classify", return_value="CONTROL_PLANE_ONLY"), \
+                 patch.object(scope, "_git_output", side_effect=git):
+                current, history = scope.control_scope_inventory(active, old)
+                self.assertEqual(len(current), 91)
+                self.assertEqual(set(history), scope._HISTORICAL_ONLY)
+                for bad in (dict(manifest, current_control=manifest["current_control"][:-1]),
+                            dict(manifest, historical_control=manifest["historical_control"] * 2),
+                            dict(manifest, added_current_control=[])):
+                    mf.write_text(json.dumps(bad))
+                    with self.assertRaisesRegex(ValueError, "SCOPE_INVENTORY_UNVERIFIED"):
+                        scope.control_scope_inventory(active, old)
+
+
+    def test_partition_custody_first_and_both_attempted_with_no_false_green(self):
+        from scripts import rc6_main_ci_scope as scope
+        from unittest.mock import patch
+        root, history = Path("/active"), Path("/history")
+        for first, second in ((1, 2), (scope.ScopeError("RED"), 2), (1, scope.ScopeError("RED"))):
+            with self.subTest(first=type(first), second=type(second)):
+                with patch.object(scope, "classify", return_value="APPLICATION"), \
+                     patch.object(scope, "control_scope_inventory", return_value=(["current"], ["historical"])), \
+                     patch.object(scope, "_run_control_suite", side_effect=[first, second]) as run:
+                    if isinstance(first, int) and isinstance(second, int):
+                        self.assertEqual(scope.run_control_tests(root, history), 3)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "CI_CONTROL_PARTITION_FAILED"):
+                            scope.run_control_tests(root, history)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[0].args, (history, ["historical"]))
+                    self.assertEqual(run.call_args_list[1].args, (root, ["current"]))

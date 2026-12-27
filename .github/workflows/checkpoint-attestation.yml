@@ -4,6 +4,7 @@ on:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
+  actions: read
   issues: read
   pull-requests: read
 jobs:
@@ -21,7 +22,13 @@ jobs:
       - name: Test main PR metadata guard fixtures
         if: github.event.pull_request.base.ref == 'main'
         working-directory: trusted-base
-        run: python3 -m unittest discover -s tests -p 'test_rc6_main_pr_governance.py'
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test_rc6_main_pr_governance.py'
+          if test -f scripts/rc6_main_transition_guard.py; then
+            test -f tests/test_rc6_main_transition_guard.py
+            python3 -m unittest discover -s tests -p 'test_rc6_main_transition_guard.py'
+          fi
       - name: Require current main PR workstream declaration
         if: github.event.pull_request.base.ref == 'main'
         shell: bash
@@ -33,6 +40,7 @@ jobs:
           import json
           import os
           import re
+          import sys
           import urllib.request
           from datetime import datetime, timezone
           from pathlib import Path
@@ -222,6 +230,8 @@ jobs:
                   text = decision.get("body") or ""
                   if identity == workstream or field(text, "Ownership status") != "ACTIVE":
                       continue
+                  if field(text, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
+                      raise ValueError("MAIN_PR_OVERLAPPING_ACTIVE_TRANSITION_LEASE")
                   paths = scope_paths(field(text, "Scope paths"))
                   if "WRITE_OWNER" not in text:
                       raise ValueError("MAIN_PR_LEDGER_ACTIVE_SCOPE_INVALID")
@@ -245,14 +255,31 @@ jobs:
               number = event["pull_request"].get("number")
               if type(number) is not int or number < 1:
                   raise ValueError("MAIN_PR_NUMBER_INVALID")
-              changed = changed_paths(event, lambda page: fetch_json(
-                  api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),
-                  token, 6 * 1024 * 1024))
-              workstream = validate(event, receipt, changed)
               comments = owner_comments(lambda page: fetch_json(
                   api + "/issues/980/comments?per_page=100&page=" + str(page), token, 6 * 1024 * 1024))
-              validate_lease(event, receipt, comments, changed)
+              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
+                  # The bridge is evaluated ONLY by trusted-base code and
+                  # bounded authenticated Git trees, never PR-proposed code.
+                  sys.path.insert(0, str(Path("trusted-base").resolve()))
+                  from scripts import rc6_main_transition_guard as bridge
+                  bridge.validate_source(event, lambda path: fetch_json(api + path, token, 6 * 1024 * 1024), field)
+                  bridge.validate_owner(event, receipt, comments, field)
+                  bridge.validate_runtime_run(fetch_json(
+                      api + "/actions/runs/" + str(bridge.RUN) + "/attempts/1", token, 1024 * 1024))
+                  bridge.validate_artifact_metadata(fetch_json(
+                      api + "/actions/artifacts/" + str(bridge.RUNTIME_ARTIFACT), token, 1024 * 1024))
+                  bridge.validate_physical_zip(bridge.download_physical_zip(token))
+                  workstream = bridge.WORKSTREAM
+                  print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")
+              else:
+                  changed = changed_paths(event, lambda page: fetch_json(
+                      api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),
+                      token, 6 * 1024 * 1024))
+                  workstream = validate(event, receipt, changed)
+                  validate_lease(event, receipt, comments, changed)
               current = fetch_json(api + "/pulls/" + str(number), token, 1024 * 1024)
+              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
+                  bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))
               if any(current[side]["sha"] != event["pull_request"][side]["sha"] for side in ("base", "head")):
                   raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")
               print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)

@@ -1,0 +1,139 @@
+# RC6 main source-only baseline #322 transition proposal — 2026-12-26
+
+**Local development only. Do not publish or merge before review of the complete
+prep. No GitHub mutations, Predeploy, deploy, host action, security-setting
+change or PPI Watch modification.**
+
+## Custody
+
+* Trusted main base `5116bd6a51f06c34d5d238bc8ab5fae019e026ee`, tree
+  `303f21ea304929bf3fdae3e903a46b1ecbe157f9`. Actual main CI #1388
+  (run 51188337026) both required checks GREEN.
+* Bridge product parent `f7cdd37b0c8d73d7ad56a4572742714acb1141d3`,
+  tree `b71443d3fcf45095ad6e2bd3df20f7f98e80b732`, equal to physical
+  source `1cd1b943057b2f35f17ebff7d7fb11c3e6615582` tree. Not #1718 RED.
+  Preserve #1431 and DevOps fixes separately for later PR to main.
+* Deploy #322 run 51943299218 attempt 1. Physical
+  [artifact 17910712129](https://github.com/mbalbo2023/Porota-trading/actions/runs/51943299218/artifacts/17910712129)
+  ZIP SHA256 `f1c5334eebebf3902d7003c3a32275c0b75749b204557340de94580eb7de394f`
+  (803036 bytes). Local ZIP matched authenticated metadata. Inner digests
+  differ from ZIP: download `da801d7e41a8b1621619c0f9be8b0251cae3a6c872d94c3582f0c12736b3aee2`,
+  runtime `11926d666ca77b4ff34382d36d09d7a12adec7876ba50aa94ff4b3b7252b970e`,
+  dashboard `cb6cdf327eed22e82f77828534b7faecf307bd3a87fda13510eb222b7c0a1655`.
+  Historical runtime VALIDADO_RUNTIME COMPLETE PAPER/SIMULATION, zero real
+  orders, SHADOW isolated, PPI Watch/BOCA untouched. Verified read-only
+  dashboard receipt. Release artifact 17897068364 from Predeploy run
+  51906991239 attempt 1 / `sha256:3f09cf0d3a299ec829197b0a358291bdc14f9265a1629fbfec78c00243d85fe7`.
+  Historical receipt is not a new runtime check or deployment authorization.
+
+## Order and source contract
+
+1. Existing trusted-base checkpoint-attestation enforces MAX_FILES=300,
+   GitHub PR file pagination, exact scope and active #980 lease. DRAFT does
+   not bypass it. This small prep PR must pass the existing trusted-base
+   guard unchanged; no bypass/protection changes. Re-read actual HEAD.
+2. Only after prep is reviewed/merged, assemble deterministic two-parent
+   bridge (`[current main, f7cdd37b]`) as a **DRAFT** PR
+   `transition/rc6-baseline322-main` targeting main, workstream
+   `RC6_MAIN_BASELINE322_BRIDGE_V1`. Product has 1689 product-only paths;
+   main has 227 main-only paths; 25 paths overlap. The guard requires
+   exact product mode/blob on all product paths, retaining main-only
+   paths and ten exact explicit main control-plane overlay paths:
+   CI, promote, rootless host workflow, AGENTS, SECURITY, gitignore,
+   main OFFHOST R252/R251 evidence-verifier scripts and their tests.
+   Product host/runtime modules remain unchanged (rc6_preopen and
+   iol_rest_readonly import porota_rootless_host). Preserve current main
+   Market Watch/watchdog/canary read-only workflows (PPI/PPI Watch retired;
+   historical #322 ppi_watch_touched flag is receipt history only).
+   Exact five deterministic transformations: the product policy receives
+   only deployment.release_authority_state=SOURCE_BRIDGE_HOLD and
+   deployment.canonical_release_ref=null. The primary jobs in main Promote,
+   rearm, rootless host and artifact-gate have literal if:false; all other
+   workflow bytes preserved. Authenticate parent blob bytes and Git object
+   identities before computing each new blob. No old-main policy overlay,
+   new image or host provenance claim. Other legacy main workflows remain
+   subject to the separate active workflow/catalog audit; no global
+   credential revocation is inferred.
+3. The trusted-base transition guard verifies exact two commit parents,
+   complete Git trees, exact deterministic blob+mode diff count+SHA256,
+   current global-exclusive #980 owner lease (no competing active lease),
+   PR body and current refs. Existing ordinary scoped guard remains.
+   Transition is consumed once main contains application. It authenticates
+   #322 run/attempt, raw ZIP and per-receipt hashes plus PAPER/0. Redirect
+   download does not forward bearer token. Missing/expired/drifted
+   receipt is HOLD. Reconcile current ownership again before merge.
+4. Bridge targets main, while existing Predeploy filters old product
+   branch. No Predeploy by bridge, no artifact/build/runtime from this
+   source-only gate. DRAFT cannot merge. Only merge commit preserving both
+   parents, not squash/rebase, upon separate review.
+5. Main Promote remains disabled/held until candidate with the separately
+   proposed canonical-ref policy and custody gate passes full Predeploy.
+   A changed main guard cannot revoke old-ref workflow historical reruns
+   with repo-level SSH credentials. A protected old-ref tombstone at HEAD
+   is insufficient to revoke those credentials. Independent authorized
+   credential/route exclusivity is required; no security/host changes in
+   this prep. **No CONFIGURED_MAIN or sole promotion route claim.** No
+   automatic deploy, duplicate authority or rollback.
+
+## Main-control CI separation and RCA
+
+The current `test-control` path discovers all main control tests but
+rejects APPLICATION, and control pins cannot represent product suite.
+Preserve established check names, secret scan, Python 3.11 and dependency
+pins, JUnit nonempty/no-skip gate and existing timeout. In control-only
+mode retain complete discovery. In application mode scope manifest
+partitions all 94 baseline test paths against exact historical Git
+tree: 90 current control files (+ transition test) and 4 historical
+host/control contracts, both executed after inventory custody. Historical
+checkout executes first; current tests cannot mutate it before its result.
+Both partitions attempted on RED without false GREEN. Historical checkout exact 5116bd6
+is source-only; reports expressly do not prove current host capability.
+Product test copies are handled by the separate full artifact Predeploy.
+Current tests have independent explicit configuration, rather than being
+silently governed by product pytest settings. Missing/altered path or
+legacy source invalidates the gate.
+
+The immutable product host code lacks old main rootless
+config_parent_repair/cold_inspect/cold_recover/cold_resume. Explicit
+transient HOLD on **all six** rootless host operations including inspect
+and prepare when application appears in main, before *any* SSH credentials.
+The separate source-bridge literal job hold blocks rootless execution. Existing exact main ref/owner actor
+constraints remain, and a HOLD cannot trigger COLD rescue
+(`failure()` now additionally requires positive admission and failure
+of the actual host-operation step). Control-only pre-bridge main retains existing operation/owner checks;
+no host action run, and no successor asserted.
+Legacy four tests remain in exact historical control checkout.
+Do not reactivate old unsupported host procedures.
+
+Initial local synthetic bridge (before two OFFHOST overlay additions):
+local head fa557aeb23909f28913545b1dd87cb31cb9bce02 / tree
+a76f2e62e10d5a1169d6a4759bbc20d6be3625be; parents local prep 81e1a75b
+and exact f7cdd37b. Current main credential scan PASS, compile PASS;
+94-module union: 200 fail, 2419 pass, 2 skips, 2636 subtests pass in
+327.84s. 159 top-level failure paths included R252 94, R321 17,
+R340 15, Genesis authority 15, R326 6, config_parent_repair 4,
+Genesis transaction 3, Genesis actions 2, R281 1, observer fixture 1,
+legacy required release guard 1. Remaining failures were subtests.
+Main R252/R251 verifiers are superset versus old product evidence
+verifiers. Applying only two exact main scripts + tests and running
+affected modules plus both product guard suites: 605 pass, 441 subtests
+pass; 12 fail (4 legacy host operation in current product, 6 R326
+STDLIB_DEPENDENCY_UNVERIFIED, 1 real SQLite spill environment, 1 old
+product test requiring obsolete workflow output IDs, a known separate
+DevOps contract test repair). No runtime module overlay to hide them.
+
+All 94 main modules + guard in local sandbox before final CI changes:
+2663 pass, 2765 subtests pass, 7 failures (same R326 and SQLite spill
+as overlay), 2 real AF_UNIX skips, 195.68s. Exact 120s CI wrapper timed
+out locally; do not change that bound on this evidence. Local Python
+3.12 / cryptography 50.0.1 differs from GitHub 3.11 / 50.0.2.
+No new skips or suppressed failures. Existing main #1388 GREEN does
+not prove this prep. Hosted validation required before adoption.
+
+The guard separately proves exact local Git object diff and actual
+historical physical ZIP, with adversarial tests for parent/ref, fork,
+truncated/mutated tree, wrong owner, competing lease, stale PR/refs,
+wrong artifact/run, replay, and ordinary <300 path governance. CI scope
+and legacy HOLD fixtures prove no inventory omission, no host access on
+unsupported operation, no rescue from a HOLD. Current physically installed
+#322 remains unchanged.

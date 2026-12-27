@@ -220,13 +220,75 @@ def classify(root: Path) -> str:
     return "CONTROL_PLANE_ONLY"
 
 
-def run_control_tests(root: Path) -> int:
+_HISTORICAL_MAIN = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+_HISTORICAL_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
+_HISTORICAL_ONLY = frozenset({
+    "tests/test_porota_actions_host.py",
+    "tests/test_porota_rootless_setup.py",
+    "tests/test_rc6_preopen_config_parent_repair.py",
+    "tests/test_rc6_rootless_cold_recovery.py",
+})
+
+
+def _git_output(root, *args):
+    try:
+        return subprocess.run(["git", *args], cwd=root, timeout=10, check=True,
+                              capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise ScopeError("CI_CONTROL_HISTORICAL_GIT_UNVERIFIED") from None
+
+
+def control_scope_inventory(root, historical_root):
+    root, historical_root = Path(root).resolve(), Path(historical_root).resolve()
+    if root == historical_root or classify(historical_root) != "CONTROL_PLANE_ONLY":
+        raise ScopeError("CI_CONTROL_HISTORICAL_WRONG_SOURCE")
+    if (_git_output(historical_root, "rev-parse", "HEAD").strip() != _HISTORICAL_MAIN
+            or _git_output(historical_root, "rev-parse", "HEAD^{tree}").strip() != _HISTORICAL_TREE
+            or _git_output(historical_root, "status", "--porcelain", "--untracked-files=all").strip()):
+        raise ScopeError("CI_CONTROL_HISTORICAL_SOURCE_UNVERIFIED")
+    expected = set(_git_output(historical_root, "ls-tree", "-r", "--name-only",
+                               _HISTORICAL_MAIN, "tests").splitlines())
+    try:
+        manifest = root / ".github/control-ci-scopes.json"
+        if manifest.is_symlink() or manifest.stat().st_size > 16384:
+            raise ValueError
+        value = json.loads(manifest.read_text())
+        if (set(value) != {"schema", "baseline_commit", "baseline_tree", "current_control",
+                           "historical_control", "added_current_control"}
+                or value["schema"] != 1 or value["baseline_commit"] != _HISTORICAL_MAIN
+                or value["baseline_tree"] != _HISTORICAL_TREE or len(expected) != 94):
+            raise ValueError
+        current, historical, added = (value[k] for k in
+                                    ("current_control", "historical_control", "added_current_control"))
+        for paths in (current, historical, added):
+            if (not isinstance(paths, list) or not paths
+                    or any(not isinstance(p, str) or not re.fullmatch(r"tests/test_[A-Za-z0-9_]+[.]py", p)
+                           for p in paths) or len(paths) != len(set(paths))):
+                raise ValueError
+        if (set(historical) != _HISTORICAL_ONLY or set(current) != expected - _HISTORICAL_ONLY
+                or set(added) & expected or "tests/test_rc6_main_transition_guard.py" not in added):
+            raise ValueError
+        for path in current + added + historical:
+            if not (root / path).is_file() or (root / path).is_symlink():
+                raise ValueError
+        for path in historical:
+            if not (historical_root / path).is_file() or (historical_root / path).is_symlink():
+                raise ValueError
+    except (OSError, TypeError, ValueError, KeyError):
+        raise ScopeError("CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED") from None
+    return current + added, historical
+
+
+def _run_control_suite(root, paths, *, isolated=False):
     root = Path(root)
-    if classify(root) != "CONTROL_PLANE_ONLY":
-        raise ScopeError("CI_CONTROL_TESTS_WRONG_SCOPE")
-    tests = root / "tests"
-    if not tests.is_dir():
+    if not (root / "tests").is_dir():
         raise ScopeError("CI_CONTROL_TESTS_MISSING")
+    extra = []
+    if isolated:
+        config = root / ".github/control-ci-pytest.ini"
+        if not config.is_file() or config.is_symlink():
+            raise ScopeError("CI_CONTROL_CONFIG_MISSING")
+        extra = ["-c", str(config), "--noconftest"]
     # pytest includes unittest.TestCase *and* pytest-style functions. JUnit
     # gives an exact collected/executed denominator even when pytest exits 0
     # after skipping every test. Keep the XML in the runner's temp directory.
@@ -235,7 +297,7 @@ def run_control_tests(root: Path) -> int:
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                 "--junitxml=" + str(report), "tests"],
+                 "--junitxml=" + str(report), *extra, *paths],
                 cwd=root, timeout=120, check=False)
         except subprocess.TimeoutExpired:
             raise ScopeError("CI_CONTROL_TESTS_TIMEOUT") from None
@@ -265,14 +327,47 @@ def run_control_tests(root: Path) -> int:
         return count
 
 
+def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
+    root = Path(root)
+    if classify(root) == "CONTROL_PLANE_ONLY":
+        return _run_control_suite(root, ["tests"])
+    if historical_root is None:
+        raise ScopeError("CI_CONTROL_TESTS_WRONG_SCOPE")
+    current, historical = control_scope_inventory(root, historical_root)
+    # Historical controls execute only in the exact reviewed old-main checkout.
+    # They are not evidence of current application/host capability.
+    # Execute historical checkout first; candidate tests cannot mutate the
+    # historical source before its verified test result. Both independently
+    # admitted partitions are attempted even on RED, without granting GREEN.
+    count = 0
+    failed = False
+    for name, suite_root, paths, isolated in (
+            ("HISTORICAL_CONTROL_TESTS", historical_root, historical, False),
+            ("CURRENT_CONTROL_PLANE_TESTS", root, current, True)):
+        try:
+            ran = _run_control_suite(suite_root, paths, isolated=isolated)
+        except ScopeError:
+            failed = True
+            print(f"{name}=RED|host=NO_VERIFICADO")
+        else:
+            count += ran
+            print(f"{name}=GREEN|ran={ran}|skipped=0|host=NO_VERIFICADO")
+    if failed:
+        raise ScopeError("CI_CONTROL_PARTITION_FAILED")
+    return count
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["classify"]:
         print(classify(Path.cwd()))
         return 0
     if argv == ["test-control"]:
-        count = run_control_tests(Path.cwd())
-        print(f"CONTROL_PLANE_TESTS=GREEN|ran={count}|skipped=0|product_tests=NOT_APPLICABLE")
+        historical = os.environ.get("RC6_CONTROL_HISTORICAL_ROOT")
+        count = run_control_tests(Path.cwd(), Path(historical) if historical else None)
+        label = ("NOT_APPLICABLE" if classify(Path.cwd()) == "CONTROL_PLANE_ONLY"
+                 else "NOT_RUN_BY_CONTROL_CI")
+        print(f"CONTROL_PLANE_TESTS=GREEN|ran={count}|skipped=0|product_tests={label}")
         return 0
     if argv == ["validate-control-deps"]:
         count = validate_control_deps(Path.cwd())

@@ -65,6 +65,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout immutable historical control tests for application-tree transition
+        uses: actions/checkout@v4
+        with:
+          ref: 5116bd6a51f06c34d5d238bc8ab5fae019e026ee
+          path: tmp/rc6-control-history
+          persist-credentials: false
+
       - name: Setup control-plane Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -82,9 +89,12 @@ jobs:
         run: python -m compileall -q scripts
 
       - name: Run discovered control-plane tests
+        env:
+          RC6_CONTROL_HISTORICAL_ROOT: ${{ github.workspace }}/tmp/rc6-control-history
         run: python -m scripts.rc6_main_ci_scope test-control
 
       - name: Record scope of this result
         run: |
           echo 'CONTROL_PLANE_TESTS=EXECUTED|application_build=NOT_APPLICABLE|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Application-tree transition: historical controls separately tested; no host or product readiness proven.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Release images are built and tested by Predeploy on the application candidate.' >> "$GITHUB_STEP_SUMMARY"
