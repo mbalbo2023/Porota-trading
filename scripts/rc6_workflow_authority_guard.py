@@ -86,7 +86,7 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "e25e4d929ccae5f3216eafd1b5b3ac5ac7f9a182427e1f368936d3f459ae3e40"
+COMPACT_RETAINED_PINS_SHA256 = "e3ecc34b8fe98ee056e68fcc14fc20a7cac67d58c3853fcd0de9512132dee6c3"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},

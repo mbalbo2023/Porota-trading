@@ -1019,12 +1019,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 18,
-      "declared_selector_sha256": "88d9f20cfd7cea6216a632a4dccf1abc577a52298a0f87779859b09b478156e9",
+      "declared_selector_count": 21,
+      "declared_selector_sha256": "1481e2df3d1ff247428e59a3677a2fb75c57f2ca6e2abe3b098713ccb0c500a3",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_pr_governance.py",
-      "source_blob": "68cbd7d06045a1a38ef864cb25326b98c3af854f",
-      "source_sha256": "03102d1b30b7dc8911e0b549e63a916b862529e8ea3851c67ed63b6da7cf65bb",
+      "source_blob": "b8a85531fed1936359e44ac29c2c103425531f83",
+      "source_sha256": "8e8ecddccbe63d79724ed5daacbf11e30650de25c33179d7fecba00b1d0c00c8",
       "whole_historical": false
     },
     {

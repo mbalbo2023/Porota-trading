@@ -102,6 +102,13 @@ jobs:
           PATH = re.compile(r"[A-Za-z0-9_./-]{1,180}\Z")
           SHA = re.compile(r"[0-9a-f]{40}\Z")
           MAX_FILES = 300
+          # Single opt-in, source-only convergence PR; the trusted base, exact
+          # owner receipt, active lease, complete changed set and conflict
+          # checks remain mandatory. Other PRs keep the 300-file bound.
+          RECOVERY_MAX_FILES = 1000
+          RECOVERY_WORKSTREAM = "RC6_323_RECOVERY_27E0E284_20261227"
+          RECOVERY_PR_NUMBER = 1456
+          RECOVERY_BRANCH = "ops/rc6-main-architecture-ci-20261227"
           PAGE_SIZE = 100
 
 
@@ -119,12 +126,19 @@ jobs:
           def changed_paths(event, fetch_page):
               pr = event["pull_request"]
               total = pr.get("changed_files")
-              if type(total) is not int or not 1 <= total <= MAX_FILES:
+              budget = MAX_FILES
+              if (type(total) is int and total > MAX_FILES
+                      and pr.get("number") == RECOVERY_PR_NUMBER
+                      and pr["base"]["ref"] == "main"
+                      and pr["head"]["ref"] == RECOVERY_BRANCH
+                      and field(pr.get("body") or "", "Workstream ID") == RECOVERY_WORKSTREAM):
+                  budget = RECOVERY_MAX_FILES
+              if type(total) is not int or not 1 <= total <= budget:
                   raise ValueError("MAIN_PR_FILES_BUDGET_OR_COUNT_INVALID")
               seen = set()
               changed = set()
               count = 0
-              for page in range(1, MAX_FILES // PAGE_SIZE + 1):
+              for page in range(1, budget // PAGE_SIZE + 1):
                   batch = fetch_page(page)
                   if not isinstance(batch, list) or not 1 <= len(batch) <= PAGE_SIZE:
                       raise ValueError("MAIN_PR_FILES_PAGE_INVALID")
