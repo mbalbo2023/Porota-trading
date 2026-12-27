@@ -1,0 +1,104 @@
+{
+  "schema": "rc6.local.shadow299-input-storage-rca.v1",
+  "state": "BASELINE_REPRODUCED_INVOCATION_CUSTODY_VERIFIED",
+  "baseline": "d0911f446675160323b03c0e1f294a86f0902c27",
+  "candidate": "6c6ed4c75c04c882ab3a0419bed48bfc094dd779",
+  "disk_reserve_bytes": 2147483648,
+  "cases": [
+    {
+      "ref": "baseline",
+      "storage": "tmpfs",
+      "free_bytes": 1470218240
+    },
+    {
+      "ref": "baseline",
+      "storage": "ext4",
+      "free_bytes": 9293950976
+    },
+    {
+      "ref": "candidate",
+      "storage": "tmpfs",
+      "free_bytes": 1468067840
+    },
+    {
+      "ref": "candidate",
+      "storage": "ext4",
+      "free_bytes": 9246797824
+    }
+  ],
+  "files": {
+    "rc6-299-existing-governed-guards.xml": {
+      "sha256": "f2f723e90f86cd1ac52e49070e5db71e908c662755632a69cd5bacdc6d12777e",
+      "bytes": 751,
+      "counts": {
+        "tests": "3",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0",
+        "time": "0.763"
+      }
+    },
+    "rc6-299-rc6_shadow299_baseline-ext4.log": {
+      "sha256": "ec9c9617ebeca15c4d6029f1ade84e722f2c58a4cf735b30eb11244f35a549d8",
+      "bytes": 99
+    },
+    "rc6-299-rc6_shadow299_baseline-ext4.xml": {
+      "sha256": "b6adfe82a0a3d18475e5f3cee1254cf2f7140c15096ae3a2c670df76382a0359",
+      "bytes": 524,
+      "counts": {
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0",
+        "time": "17.038"
+      }
+    },
+    "rc6-299-rc6_shadow299_baseline-tmpfs.log": {
+      "sha256": "0f1fe5406f3c2b4e4de14052d5bb8b191756c225b236f9b23b284564ccb5a0a6",
+      "bytes": 4121
+    },
+    "rc6-299-rc6_shadow299_baseline-tmpfs.xml": {
+      "sha256": "04b6f05e6483d05d7e549ca1bb5777e0493d99f8d74713b788f0f81ba5aa1b21",
+      "bytes": 3587,
+      "counts": {
+        "tests": "2",
+        "failures": "2",
+        "errors": "0",
+        "skipped": "0",
+        "time": "8.415"
+      }
+    },
+    "rc6-299-rc6_shadow299_rca-ext4.log": {
+      "sha256": "db7d9faf2e942cd19901409fe3e3a544ba65632fd57e468d9fed9a1a10c2a5ea",
+      "bytes": 99
+    },
+    "rc6-299-rc6_shadow299_rca-ext4.xml": {
+      "sha256": "bafd61f6c58dcaeafcaeb2acb9a7cc3f4b090835ac94024978730094fa9dbb8a",
+      "bytes": 523,
+      "counts": {
+        "tests": "2",
+        "failures": "0",
+        "errors": "0",
+        "skipped": "0",
+        "time": "11.272"
+      }
+    },
+    "rc6-299-rc6_shadow299_rca-tmpfs.log": {
+      "sha256": "b8df9d39f453fda78f5f63ad21baadf02eef63cc9de60a35e5c5d306cf9c017c",
+      "bytes": 4102
+    },
+    "rc6-299-rc6_shadow299_rca-tmpfs.xml": {
+      "sha256": "17dda42e575914c5d75d71b1378c2dd4279f6c90d7a151fb57083a7eb1673ca5",
+      "bytes": 3568,
+      "counts": {
+        "tests": "2",
+        "failures": "2",
+        "errors": "0",
+        "skipped": "0",
+        "time": "10.039"
+      }
+    }
+  },
+  "no_product_or_test_changes": true,
+  "host_runtime_verified": false
+}
