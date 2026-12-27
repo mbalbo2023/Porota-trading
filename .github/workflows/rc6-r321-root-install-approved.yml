@@ -83,7 +83,7 @@ jobs:
           python3 -m scripts.rc6_r321_root_install_actions --check-offhost
 
   probe_files_only:
-    if: ${{ inputs.operation == 'PROBE_FILES_ONLY' && github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}
+    if: false
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -185,7 +185,7 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
   genesis_controller:
-    if: ${{ (inputs.operation == 'PREPARE_ENV' || inputs.operation == 'APPLY_GENESIS') && github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}
+    if: false
     permissions:
       actions: read
       contents: read

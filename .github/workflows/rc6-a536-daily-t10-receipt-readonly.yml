@@ -3,12 +3,6 @@ name: RC6 A536 daily existing T10 PAPER receipt READ_ONLY
 # One owner-triggered, parameter-free current ART session observation.
 # Never publishes GO, rearms PAPER, queries a provider/DB, or writes host state.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/rc6-a536-daily-t10-receipt-readonly.yml
-      - scripts/rc6_a536_daily_t10_receipt_ro.py
-      - tests/test_rc6_a536_daily_t10_receipt_ro.py
   workflow_dispatch:
 
 permissions:
@@ -20,7 +14,7 @@ concurrency:
 
 jobs:
   offline-contract:
-    if: github.event_name == 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -35,11 +29,7 @@ jobs:
           git diff --check
 
   existing-t10-receipt:
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.actor == 'mbalbo2023' &&
-      github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

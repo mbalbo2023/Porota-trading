@@ -1,0 +1,36 @@
+# RC6 — Administrative close of an untouched native PAPER fixed-income lot
+
+## Evidence and root cause (22 December 2026)
+
+- Physical predecessor Deploy #314: source `9140671332ee4199d6aa773f6b9924c7ab8b2ad8`, tree `04ee296f90b8462c69c26b823b82b8b6f306b96e`.
+- Bounded query-only physical inspection: Actions run 51161132452, artifact 17590756347, ZIP SHA256 `47b5fcf8064fec53d0cab8e868fd0a10dfecf6bb2c221c76b8e658105d404508`, cut 20:25:10 UTC. Real orders, provider requests and host mutations all zero. One outstanding native ON (OBLIGACIONES), exit pending market closed; original intent cause is not EOD; FI sidecar present. The existing planner reported zero eligible, one rejected. Two separate native FCI positions remain (NAV_MARKED and SUBSCRIBE_REQUESTED), to be preserved by native transfer; not candidates for cancellation.
+- A second independent physical support census: Actions run 51163466933, artifact 17590109598, ZIP SHA256 `7e4c2bcaba3a0c1b2dadad514b358300661b37818fd76e875c84c8a52f3cc4d3`, cut 20:36:09 UTC, exact #314. Single ON: seed=1, BUY=1, intent=1 (MAX_HOLD_PAPER, EXIT_PENDING_MARKET_CLOSED), learning sample=1 with no label, trigger=0, economic event=0, cash entry=0, native sale=0, native maturity=0, spot allocation=0, receivable=0, sale witness=0, generic admin receipt=0. Exact opaque target SHA256 `f9427b1f6962b718eec7e4f99ca6d6308c3251ccf549c4d44e0eb5145d43fc47`. No real orders, provider requests, or host mutations. Candidate planner not yet evaluated in this census.
+- Independent exact candidate planner read-only physical proof: run 51164126779, artifact 17591792010, ZIP SHA256 `ee1b1a7f4c9272f060f970dcacf48f11e7f03e6caad1d690236f81f0033f7b10`, cut 20:39:22 UTC. Planner module SHA256 `c03baac3953e90976ec92d8cae031d4e3d05ff156f2106578fa31790a8a5f8aa`, target unchanged, plan SHA256 `473cbe2ad827413a8240903cf9283054c600fd3dddf5f1b5bc5f1677fc184f8e`, plan state ELIGIBLE. Zero orders/provider requests/host mutations. The same plan digest is mandatory at actual writer handoff.
+- The preexisting spot administrative planner requires EOD and rejects any FI sidecar. Correct fail-closed guard: a generic spot void would orphan the FI seed or economic cash movements. FI ledger replay previously did not recognize administrative cancellation as a valid terminal state. The running predecessor's canonical Deploy V2 handoff blocks any open non-FCI liability; its stopped-owner fix-forward pathway is not an operator cancellation authority.
+- The operator authorized a single explicit PAPER administrative close with no fictitious sale, price, realized PnL, label, or real order. Ownership issue #980 comment 7966613836; continuity issue #1093 comment 7966476255. Scope is a single integrated candidate in PR #1422. This document records the design and observed predecessor evidence, not deployment success.
+
+## Corrective contract
+
+1. A dedicated native FI administrative eligibility plan is read-only and fail-closed. It proves an exact original simulated ON buy, immutable native seed and economic contract; rejects sales, partial allocations, cash receipts, economic events, active sale witnesses, labels, unrelated exposures, and uncertain evidence. Preserve the original exit cause and timing rather than relabeling it as end-of-day.
+2. A distinct immutable administrative receipt binds the exact candidate, predecessor, operator approval, selected lot and original eligibility digest. Append administrative evidence only. Keep the original BUY and native lot seed. After cancellation no active exposure, realized result, cash payout, receivable or sale exists; no cross-currency credit. Removing the original PAPER cash reservation exactly once is not a market settlement or trading profit.
+3. Point-in-time readers preserve an intact opening before the administrative cutoff and omit current exposure at and after the cutoff. Audit, daily-risk, portfolio and other users must consume the validated canonical projections rather than blindly treating any closed timestamp as a realized sale. No mutation to historical economics or learning labels.
+4. Canonical Deploy V2 authority is explicit and restricted to a single candidate with host identity and operator approval. The normal handoff still rejects open positions by default. With authorized exact plan, repeat the read-only plan before cutover and verify it under BEGIN IMMEDIATE, retain the writer reservation through retirement of the verified running predecessor, then apply and validate the one administrative change atomically. Preserve native FCI transfer and reject an artificially stopped predecessor. Do not rollback a runtime or introduce a scheduled execution mechanism.
+5. Physical promotion, after successful exact artifact build/test, must verify the administrative receipt, unchanged original seed/BUY, zero sale or realized PnL, native FCI continuity, safety flags, runtime ownership, image manifest, and dashboard/SQL reconciliation. A code change or workflow status does not certify runtime.
+
+## Permanent regression criteria
+
+- Valid untouched native ON, non-EOD original intent, preserved seed/digest and prior-cut history; zero economic cash and PnL after cutoff; exact release authorization.
+- Deny missing or mismatched authorization, plan hash, receipts, witness, economic movement, partial sale, real mode/order count, non-PAPER/non-ON lot, multiple open or unrelated exposure, nonclosed market, changes between preflight and cutover, or invalid predecessor. Default path unchanged.
+- Tamper and replay detection, transaction recovery without duplicated reservation credit, FCI historical prefix preservation; no simulated SELL or learning label manufactured.
+- Read-only physical evidence must distinguish exact eligibility from mere existence of an FI sidecar. If the actual lot is not eligible, leave it intact and record the reason; never coerce the ledger.
+- Audit of the full combined candidate and postdeploy runtime is mandatory. Runtime validation remains NO_VERIFICADO until the exact physical receipts are available.
+
+## Local evidence before exact-artifact CI
+
+- Integrated FI cash, risk, portfolio, history, evidence and generic administrative regression: 121/121 PASS (local Python 3.12, not a production image certificate).
+- Rootless/Actions promotion, exact approved plan, actual synthetic ledger and rejection/recovery regressions: 111 PASS plus 128 subtests.
+- Exact frozen release CI, physical promotion and postdeployment verification remain separate gates.
+
+### Independent pre-promotion timing RCA
+
+The SQL progress deadline previously included time spent by external Docker role inspection, risking SQLITE_INTERRUPT immediately after predecessor retirement even if the actual SQL was fast. The final candidate pauses the same 3-second SQL deadline only for bounded, non-SQL Docker inspection; the writer reservation and per-command/absolute host timeout remain intact. It rechecks CLOSED before actual cancellation. A deterministic regression adds 4 seconds per role inspection and verifies success; a separate 3.01-second SQL timeout still produces SQLITE_INTERRUPT and atomic rollback. This is a preemptive code-review risk, not a claim that it occurred physically. The independently observed physical eligibility digest remains valid because the planner source did not change.

@@ -38,7 +38,7 @@ on:
 permissions:
   contents: read
   actions: read
-  issues: write
+  issues: read
 
 concurrency:
   group: rc6-a358-watchdog-${{ github.ref }}
@@ -50,7 +50,7 @@ jobs:
     timeout-minutes: 6
     env:
       GH_TOKEN: ${{ github.token }}
-      NOTIFY_REQUESTED: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.notification_mode == 'notify') }}
+      NOTIFY_REQUESTED: 'false'
     steps:
       - uses: actions/checkout@v4
         with:

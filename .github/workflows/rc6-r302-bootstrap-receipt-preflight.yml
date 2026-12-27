@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   physical_files_only:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

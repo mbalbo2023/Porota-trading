@@ -1,0 +1,79 @@
+{
+  "schema": "rc6.iol-fund-channel-redemption.v1",
+  "source_url": "https://iol.invertironline.com/mercado/cotizaciones/argentina/fondos",
+  "known_at": "2026-12-05T17:22:28+00:00",
+  "funds": {
+    "ADBAICA": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "ADBARFA": {
+      "currency": "ARS",
+      "business_days": 0
+    },
+    "ADCGLOA": {
+      "currency": "USD",
+      "business_days": 2
+    },
+    "ADCUSAD": {
+      "currency": "USD",
+      "business_days": 0
+    },
+    "ADRDOLA": {
+      "currency": "ARS",
+      "business_days": 0
+    },
+    "CNXPOPA": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "CONIOLA": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "CONRETO": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "IOLCAMA": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "IOLDOLD": {
+      "currency": "USD",
+      "business_days": 1
+    },
+    "IOLPORA": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PCOMAGB": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PRCPPEB": {
+      "currency": "ARS",
+      "business_days": 0
+    },
+    "PRFAHOB": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PRMCAPB": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PRPLPEB": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PRREMIB": {
+      "currency": "ARS",
+      "business_days": 1
+    },
+    "PRTAVAB": {
+      "currency": "ARS",
+      "business_days": 1
+    }
+  }
+}

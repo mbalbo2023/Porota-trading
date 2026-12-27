@@ -1,0 +1,67 @@
+# ============================================================================
+# .dockerignore — Porota Trading v16.2
+# ============================================================================
+# No existía. El `COPY . .` del Dockerfile metía dentro de la imagen todo lo
+# que hubiera en el directorio: archivos de entorno con credenciales, la base
+# de datos operativa y el índice vectorial. Una imagen con secretos adentro se
+# distribuye, se cachea y se sube a un registry sin que nadie lo note.
+.env
+.env.*
+!.env.example
+Secret.txt
+ACCESO_DASHBOARD_DROPLET.txt
+
+data/
+sre_vector_db/
+model_cache/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+.git/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+venv/
+.venv/
+docs/*
+!docs/evidence/
+docs/evidence/*
+!docs/evidence/rc6-fi-paper-sale-sources.json
+!docs/audit/
+docs/audit/*
+!docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json
+!docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json
+!docs/audit/ws14_iol_mcp_sanitized_evidence.json
+*.pdf
+.secrets
+data/observer
+porota_production_paper_v1634.sh
+
+porota_dashboard_hotfix_v1634.sh
+porota_hotfix_integral_v1634.sh
+data/reports
+data/backups
+porota_production_paper_v1635.sh
+
+:memory:*
+*.ses
+*.bak
+*.pre-hf6*
+**/*.bak
+**/*.pre-hf6*
+
+# Marcadores de releases anteriores e inventarios históricos de RC4.
+.release/DEPLOY_RC5_PAPER_2026-09-05.txt
+.release/RC6_DEPLOY3_FINAL_TRIGGER_20260906.txt
+.release/RC6_FINAL_GATE_TRIGGER_20260906.txt
+.release/RC6_FINAL_GATE_TRIGGER_V2_20260906.txt
+RC4_CONTROL_MANIFEST.json
+RC4_MODULE_INVENTORY_STATUS.txt
+RC4_PACKAGE_MANIFEST.json
+RC4_SCRIPT_INVENTORY_STATUS.txt
+RC4_TEST_FILE_MATRIX.tsv

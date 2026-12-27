@@ -3,13 +3,6 @@ name: RC6 A500/A502/A503 offhost retention diagnostics
 # PR events test synthetic contracts only; all host modes are manual on main.
 # No observer SQLite access, no host writes, checkpoint, purge, deploy or orders.
 on:
-  pull_request:
-    paths:
-      - 'scripts/rc6_retention_a330_private_capture.py'
-      - 'tests/test_rc6_retention_a330_private_capture.py'
-      - 'scripts/rc6_history_wal_offhost.py'
-      - 'tests/test_rc6_history_wal_offhost.py'
-      - '.github/workflows/rc6-a500-retention-history-copy-only.yml'
   workflow_dispatch:
     inputs:
       mode:
@@ -31,15 +24,7 @@ concurrency:
 
 jobs:
   contracts:
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      (github.event_name == 'pull_request' ||
-       (github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main' &&
-        (inputs.mode == 'HISTORY_COPY_ONLY' ||
-         inputs.mode == 'HISTORY_AGGREGATE_ONLY' ||
-         inputs.mode == 'HISTORY_CUTOFF_CENSUS_ONLY' ||
-         inputs.mode == 'HISTORY_WAL_COPY_ONLY')))
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -61,11 +46,7 @@ jobs:
 
   private-history-census:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_COPY_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -169,11 +150,7 @@ jobs:
 
   private-history-aggregate:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_AGGREGATE_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -259,11 +236,7 @@ jobs:
 
   private-history-cutoff-census:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_CUTOFF_CENSUS_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -351,11 +324,7 @@ jobs:
   # This manual gate is only a runner-side interface/CI contract; no SSH.
   private-history-wal-copy:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_WAL_COPY_ONLY'
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false

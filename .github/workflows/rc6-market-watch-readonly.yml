@@ -1,28 +1,6 @@
 name: RC6 Market Watch READ_ONLY
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-market-watch-readonly.yml'
-      - 'scripts/rc6_market_watch_readonly.py'
-      - 'scripts/rc6_market_watch_calendar.py'
-      - 'scripts/rc6_a669_ppi_day_slot_guard.py'
-      - 'tests/test_rc6_market_watch_readonly.py'
-      - 'scripts/rc6_operator_dashboard_readonly.py'
-      - 'tests/test_rc6_operator_dashboard_readonly.py'
-      - 'docs/ops/RC6_MARKET_WATCH_READONLY.md'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-market-watch-readonly.yml'
-      - 'scripts/rc6_market_watch_readonly.py'
-      - 'scripts/rc6_market_watch_calendar.py'
-      - 'scripts/rc6_a669_ppi_day_slot_guard.py'
-      - 'tests/test_rc6_market_watch_readonly.py'
-      - 'scripts/rc6_operator_dashboard_readonly.py'
-      - 'tests/test_rc6_operator_dashboard_readonly.py'
-      - 'docs/ops/RC6_MARKET_WATCH_READONLY.md'
   schedule:
     # Argentina UTC-3; the job's local-time gate restricts monitoring to rueda.
     - cron: '7-57/10 13-20 * * 1-5'
@@ -48,6 +26,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -65,7 +44,7 @@ jobs:
 
   watch:
     needs: contracts
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     env:

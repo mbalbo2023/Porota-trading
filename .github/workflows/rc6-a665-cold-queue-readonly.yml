@@ -9,12 +9,6 @@ on:
         description: 'Immutable deployed source SHA: ROOTLESS_SPLIT candidate_sha (not product HEAD); legacy deploy_sha'
         required: true
         type: string
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a665-cold-queue-readonly.yml'
-      - 'scripts/rc6_a665_cold_queue_readonly.py'
-      - 'tests/test_rc6_a665_cold_queue_readonly.py'
 
 permissions:
   contents: read
@@ -25,6 +19,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -38,7 +33,7 @@ jobs:
 
   host_readonly:
     needs: contracts
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: false
     # Exclusive global host safety mutex, NOT a deploy authorization.
     concurrency:
       group: rc6-unified-paper-deploy

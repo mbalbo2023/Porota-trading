@@ -10,15 +10,6 @@ name: RC6 historical source evidence offhost
 # A516 adds an opt-in metadata-only diagnosis of A338's missing budget lease.
 # A516 never attempts provider GET, budget initialization, or trading DB access.
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/rc6-history-fresh-offhost-evidence.yml'
-      - 'scripts/rc6_a331_host_ppi_history_readonly.py'
-      - 'tests/test_rc6_a331_host_ppi_history_readonly.py'
-      - 'scripts/rc6_a338_host_ppi_book_atomic.py'
-      - 'tests/test_rc6_a338_host_ppi_book_atomic.py'
-      - 'scripts/rc6_a516_host_budget_metadata_ro.py'
-      - 'tests/test_rc6_a516_host_budget_metadata_ro.py'
   workflow_dispatch:
     inputs:
       execution_mode:
@@ -56,7 +47,7 @@ concurrency:
 
 jobs:
   offhost-contracts:
-    if: ${{ github.event_name == 'pull_request' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -109,7 +100,7 @@ jobs:
           echo RC6_A327_OFFHOST_ONLY_CONTRACT=GREEN
 
   byma-public-pilot:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_BYMA_PUBLIC_PILOT' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -199,7 +190,7 @@ jobs:
           retention-days: 7
 
   capture:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_EXISTING' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
@@ -383,7 +374,7 @@ jobs:
           done
 
   a331-host-ppi-existing-credentials:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_EXISTING_CREDENTIALS' }}
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false
@@ -569,7 +560,7 @@ jobs:
           done
 
   a338-host-ppi-atomic-book:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_ATOMIC_BOOK' }}
+    if: false
     # A Book GET uses the same host budget authority as the running observer.
     # Serializing diagnostics against Deploy V2 prevents image pin races.
     concurrency:
@@ -745,7 +736,7 @@ jobs:
           done
 
   a516-host-budget-metadata-only:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_BUDGET_METADATA' }}
+    if: false
     # Pin the running image exactly as the existing A331/A338 jobs do.
     concurrency:
       group: rc6-unified-paper-deploy

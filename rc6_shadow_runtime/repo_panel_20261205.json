@@ -1,0 +1,15 @@
+{
+  "source": "IOL_PUBLIC_CAUCIONES_PANEL",
+  "url": "https://iol.invertironline.com/mercado/cotizaciones/argentina/cauciones/todas",
+  "captured_at": "2026-12-05T16:13:10.829275+00:00",
+  "response_sha256": "bcbeb96cc77ac9667e23bdb5a90112172904fc24db85274cbc2cd82ff7aa0eba",
+  "row": {
+    "plazo_dias": 6,
+    "moneda": "PESOS",
+    "monto_contado": "19363321955.00",
+    "monto_futuro": "19443048856.20",
+    "fecha_vencimiento": null,
+    "tasa_tomadora_pct": "13.30",
+    "fecha_hora_local": "2026-12-04T16:59:59"
+  }
+}

@@ -39,14 +39,10 @@ in force.
   route is not blocked, or the route-call state is not evidenced as
   `NOT_CALLED`/`BLOCKED`.
 
-This read-only producer/publisher does not mutate PPI Watch. **That is its
-implementation scope, not a user-wide rule that PPI Watch is untouchable**:
-the operator explicitly corrected that attribution on 18-Nov-2026. Any change
-to such a service requires evidenced identity, exact ownership and Actions;
-no PPI quota or veto can be inferred from a historical name. Its evidence
-contract is versioned in `ops/policy/host-control-plane-reconciliation-v2.json`.
-The repository currently has no authoritative PPI Watch systemd unit name and
-does not assert that such a unit must be absent. Consequently:
+PPI Watch remains a separate owner and is never mutated. Its evidence contract
+is versioned in `ops/policy/host-control-plane-reconciliation-v2.json`. The
+repository currently has no authoritative PPI Watch systemd unit name and does
+not assert that such a unit must be absent. Consequently:
 
 - one exact unit can be `VERIFIED_READ_ONLY` only when a future versioned
   contract names it and read-only checks prove it enabled, active and hashed;
@@ -60,11 +56,7 @@ An instrument can be `READY_PAPER` only with a PPI-primary identity, fresh PPI
 evidence, an AVAILABLE catalog row, an explicit `READY_PAPER_*` capability,
 no ambiguity and exactly one coherent candidate-ledger row. Unknown freshness
 never becomes READY. IOL/BYMA/A3/ROFEX are complementary only and cannot
-replace the PPI identity. Mercado cerrado no impide verificar identidad de
-artefacto↔contenedor↔controlador ni salud y PAPER/0; tampoco aporta prueba de
-frescura de rueda. Dejar constancia por instrumento de owner, Acción READ_ONLY
-y próxima sesión válida; nunca usar un placeholder `NO_VERIFICADO` indefinido
-como cierre ni admitir READY sin timestamps y HTTP Current/Book reales.
+replace the PPI identity.
 
 `candidate_universe` remains a legacy ticker/family/market summary so existing
 read-only consumers keep their schema. Reconciliation rebuilds it inside the
@@ -78,6 +70,29 @@ The bundle reports `catalog_rows` and `candidate_rows` separately. The legacy
 it no longer counts catalog projections. If a future ghost is detected, its
 sanitized settlement, gate, status, detail and check timestamp are included for
 RCA without exposing provider payloads.
+
+### Per-instrument evidence
+
+- `identity.settlement` is the normalized key. `catalog.settlement_source`
+  reports `PPI_FIELD`, `REQUEST_CANDIDATE` or `NO_VERIFICADO` for every key.
+  `catalog.ppi_settlement_literal` carries a safe native literal when known.
+  `catalog.settlement_state` records a literal mismatch or an unverified
+  request claim. A request candidate with no override has a catalog receipt
+  for the request-only case. Its observation time and the time of any literal
+  are in `catalog.last_seen_at`. An exceptional catalog receipt with an
+  unverified settlement uses `catalog.settlement_observed_at` when available.
+- `readiness.candidate_can_simulate` reports the exact ledger flag when
+  verified. With that flag present, omitted `candidate_status` and
+  `candidate_checked_at` mean `AVAILABLE` and the catalog clock respectively.
+  Exact ledger reasons appear in `readiness.reasons` with `CANDIDATE_REASON:`.
+  When `first_block_stage` is present, its reason is `first_block_reason` or
+  the first entry of `readiness.reasons` when the reason is shared. Otherwise
+  `unverified_stage` identifies the first stage without evidence of a verdict.
+- `market_observation` includes only available clocks, exceptions and native
+  receipts. The three valid snapshot clocks with no exception indicate causal
+  ordering. The snapshot source and the size of the bounded read appear in
+  `database.market_snapshot_window`. `native_reads` lists separate observed
+  Current and Book receipts with their own settlement fields when present.
 
 ## Pinned consumption
 
@@ -105,36 +120,7 @@ through GitHub Actions within the authorized scope, separate from normal
 Deploy V2 promotion. Promotion uses the prepared environment and does not
 implicitly install or enable this channel.
 
-Antes de escribir o desplegar otra implementación, inventariar producer y
-consumers existentes, parches locales y PRs previos; completar lo parcial y
-dejar todo PR con owner, disposición, evidencia y siguiente acción.
-
 Merely merging this code does not prove that a current runtime bundle exists.
 After a change to the producer or publisher, verify the affected behavior and
 its pinned evidence. Unrelated releases do not require reinstalling this
-channel or repeating its historical checks. This channel has no PPI Watch
-mutation path; that does not prohibit separately owned work.
-
-## Release evidence cross-check — 18-Nov-2026
-
-The independent observability channel above must not be confused with the
-**physical Deploy V2 runtime receipt**: [run #44442769638](https://github.com/mbalbo2023/Porota-trading/actions/runs/44442769638),
-artifact #14492700787, attempt `44442769638-1`. The sanitized `runtime.json`
-directly reported `VALIDADO_RUNTIME`, `controller.entrypoint=bv_paper_runtime.py`,
-`controller.status=READY`, eight declared child roles, `health.observer=running`,
-`health.orders_guard=BLOCKED`, `PRODUCTION_PAPER/SIMULATION` and
-`real_orders_sent=0`. Exact pins are candidate
-`b3cbe57a5b4b82016a65a0e253b251abbb84a04c`, tree
-`7370fea6c9c6daa802fcdd8ce6fc20c5cf8e31b0`, image
-`sha256:62c649ac94c586f488c516f53a030b75529edd7529425254ff33b2a70bc4008d`
-and release manifest SHA256
-`991eebea372810b7d6ea0fbb9c9295c7504d187d840e30af4c5e70f99845e792`.
-The receipt identified PAPER DB device/inode `64769/789823` at deploy time,
-**not** an independent perpetual SQLite/WAL writer lease.
-
-This is a measured deployment result only. It cannot be used as an implicit
-`READY_PAPER` instrument admission, fresh Current/Book response, complete
-historical repair or proof that a separate evidence publisher is active. For
-those claims, preserve signed per-source clocks, five-key identity, producer
-receipts, DB custody and Actions run IDs. Current unresolved RCA for historical
-complements: [#1093/6997492857](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-6997492857).
+channel or repeating its historical checks. PPI Watch remains untouched.

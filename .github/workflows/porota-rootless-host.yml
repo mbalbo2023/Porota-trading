@@ -19,9 +19,7 @@ concurrency:
 
 jobs:
   host:
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' &&
-      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:

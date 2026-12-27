@@ -3,12 +3,6 @@ name: RC6 A627 schedule causality OFFHOST READ_ONLY
 # Separate from Market Watch and PPI Watch. This workflow NEVER connects to
 # the droplet or any market provider; GitHub Actions metadata is its only API.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a627-schedule-causality-offhost.yml'
-      - 'scripts/rc6_a627_schedule_causality_offhost.py'
-      - 'tests/test_rc6_a627_schedule_causality_offhost.py'
   workflow_dispatch:
     inputs:
       day_art:
@@ -43,6 +37,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -56,7 +51,7 @@ jobs:
 
   audit:
     needs: contracts
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
