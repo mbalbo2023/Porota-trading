@@ -106,12 +106,19 @@ def _blob(root, sha):
 
 
 def selectors(path, data):
-    """Exact declared test functions/methods, not assumed pytest expansion."""
+    """Exact declared test identities and source spans, independent of AST ABI.
+
+    Python 3.12 adds empty type_params to FunctionDef/ClassDef; hashing
+    ast.dump() made the very same source compare differently on 3.11.
+    Hash complete original source lines (including decorators), not the
+    interpreter-specific AST serialization. Parse the control grammar.
+    """
     try:
-        tree = ast.parse(data, filename=path)
+        tree = ast.parse(data, filename=path, feature_version=(3, 11))
     except (SyntaxError, ValueError, TypeError):
         raise PartitionHold("DUAL_SUITE_TEST_DEFINITION_UNVERIFIED") from None
     names = {}
+    lines = data.splitlines(keepends=True)
     def visit(nodes, prefix):
         for node in nodes:
             if isinstance(node, ast.ClassDef):
@@ -119,7 +126,12 @@ def selectors(path, data):
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
                 key = path + "::" + prefix + node.name
                 _require(key not in names, "DUAL_SUITE_DUPLICATE_TEST_DEFINITION")
-                names[key] = digest(ast.dump(node, include_attributes=False).encode())
+                first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                last = node.end_lineno
+                _require(isinstance(first, int) and isinstance(last, int)
+                         and 1 <= first <= last <= len(lines),
+                         "DUAL_SUITE_TEST_SPAN_UNVERIFIED")
+                names[key] = digest(b"".join(lines[first - 1:last]))
     visit(tree.body, "")
     return names
 
@@ -221,7 +233,8 @@ def _source_bound_plan(root):
     for name, expected in scope._RESTORED_PRODUCT_BLOBS.items():
         _require(scope._git_blob_sha(_read_regular(root, name)) == expected,
                  "DUAL_SUITE_RESTORED_PRODUCT_BLOB_DRIFT")
-    return {"schema": "rc6.dual-suite-plan.v3", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
+    return {"schema": "rc6.dual-suite-plan.v4", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
+            "selector_fingerprint": "PY311_GRAMMAR_EXACT_SOURCE_SPAN_V1",
             "historical_commit": HISTORY, "historical_tree": HISTORY_TREE,
             "product_commit": PRODUCT, "product_tree": PRODUCT_TREE,
             "compact_github_commit": COMPACT, "compact_tree": COMPACT_TREE,

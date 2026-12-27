@@ -357,3 +357,44 @@ attach earlier test results to reconstructed bytes without re-verification.
 
 No Predeploy/Deploy/host change from these source repairs. Release remains
 HOLD pending exact CI, independent receipt issuer and remote exclusivity.
+
+### Source CI Stage 3 — interpreter-independent selector attestation
+
+LESSON_ID RC6-CI-20261227-AST-ABI: independent hosted control job 161096164968
+(run 52099260220, tested `f50e42790600344978dc09c54156595017716fcc`, tree
+`a1651bfef6be66a9da3dc29ed8bdb6021981e3f9`) revealed an actual named failure:
+`SourceBridgeControlTests::test_dual_suite_source_plan_rejects_stale_or_hidden_current_product`,
+`DUAL_SUITE_PLAN_MISMATCH` in `verify_source`. Historical control GREEN
+(2,066 checks); current control 1 failed, 1,956 passed, 95 historical nodes
+intentionally deselected, 1,636 subtests passed. The independent monitoring
+plane exposed a defect previously hidden by the dependent product job.
+
+RCA: manifest v3 used `ast.dump(node)` from Python 3.12.16 to hash selectors;
+hosted control is Python 3.11.18. Python 3.12 adds `type_params` even when
+empty. Locally simulated the 3.11 AST field geometry on the unchanged v3
+source: all 97/97 source byte hashes and declared selector identities matched,
+97/97 selector inventory digests changed when removing that field; exact
+3.11 interpreter execution is not locally available. The named hosted
+mismatch and this deterministic model establish the compatibility defect.
+
+FIX/GUARD: plan v4 uses Python 3.11-compatible syntax parsing for static
+selector identity and hashes the exact original source lines of each
+function/method, including decorators, instead of the interpreter-specific
+AST representation. Invalid grammar or span fails closed, source-file bytes
+remain independently bound, and prior partition/retirement/overlap pins
+remain unchanged. REGRESION: simulated AST ABI variation, CRLF, nested class
+method, decorator/body mutation, unsupported generic syntax and exact
+regeneration. Both installed CPython 3.12.16 and 3.13.5 verify the identical
+plan, including simulated 3.11 field geometry. No claim of hosted GREEN until
+run on exact corrective source. No source-job cancellation, no re-trigger
+until independent product job's terminal evidence is recovered. No
+Predeploy, no Promote, no host changes.
+
+Local exact modified transition-test module: 22 cases + 96 subtests, zero
+fail/error/skip; JUnit SHA256
+`a93a313683b9623b527d4276d74d1b03d2341ebd13f42f9bb0fd0eca6168e9a0`.
+Full current-control attempt under local 3.12.16 was *not* GREEN: 7 failures
+and 2 skips (SQLite spill environment and stdlib provenance checks rejecting
+`__getattr__`); these tests passed on the actual hosted 3.11.18 run before
+this change. No guard was relaxed, no tests removed. Do not conflate the local
+interpreter/filesystem with the required control execution environment.

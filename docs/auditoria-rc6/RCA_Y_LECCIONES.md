@@ -131,3 +131,17 @@ Corte observado el 22/11/2026. Base desplegada `223725e2860b295533d480d6ad24aee4
 - Revisar todos los `OnCalendar=` y `OnUnitActiveSec=` efectivos. Mantener la fecha del recibo junto con la del servicio. Los timers de cada fuente pueden resolver feriados dentro del job.
 - Aplicar `ERROR → RCA → FIX → GUARD → TEST → EVIDENCIA` con el SHA y la época correspondientes. Infra, proveedor y ruedas dejan indicadores distintos.
 - Revisar dependencias por ruta real, imports relativos, `python -m`, shell, Action y activación por systemd antes de ordenar una limpieza.
+
+### RC6-CI-20261227-AST-ABI — la huella del código no depende del intérprete
+
+ERROR/RCA: [source CI 52099260220](https://github.com/mbalbo2023/Porota-trading/actions/runs/52099260220),
+control job 161096164968, `DUAL_SUITE_PLAN_MISMATCH`, test identificado.
+Python 3.11.18 vs 3.12.16: las huellas de `ast.dump()` cambian por `type_params`
+aunque no cambie el código ni los selectores (97/97 en reproducción de la
+geometría AST). No confundir diferencias de entorno con cambios de fuente.
+FIX/GUARD/REGRESION: schema v4, gramática 3.11, hash del rango de bytes de
+cada declaración incluidos decoradores, hash de fichero completo y política
+conservados; pruebas negativas de mutación y cambio de geometría del AST.
+Verificación local cruzada 3.12/3.13: mismo digest. Entorno hosted 3.11
+pendiente de revalidar. [RCA detallado](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md#source-ci-stage-3--interpreter-independent-selector-attestation).
+HOLD: CI-only, sin Predeploy ni autoridad de release.

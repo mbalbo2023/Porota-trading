@@ -334,13 +334,14 @@
   ],
   "product_tree": "b71443d3fcf45095ad6e2bd3df20f7f98e80b732",
   "release_receipt_trust": "PENDING_TRUSTED_EXACT_PREDEPLOY_ISSUER",
-  "schema": "rc6.dual-suite-plan.v3",
+  "schema": "rc6.dual-suite-plan.v4",
+  "selector_fingerprint": "PY311_GRAMMAR_EXACT_SOURCE_SPAN_V1",
   "source_collection_partition_applied": true,
   "source_inventory": [
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 31,
-      "declared_selector_sha256": "274e39bfb8ec8e6897cbb22df3239e57ed3cd3cfca0311133fb89e37f63acf6d",
+      "declared_selector_sha256": "6caa1ced50e167ca945cf84e44f48d541e09fbcf33026f47cdef77289236b956",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_actions_host.py",
       "source_blob": "e9285910750fcbd1733b4f4a16ec78281523ad52",
@@ -350,7 +351,7 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 17,
-      "declared_selector_sha256": "c8a14c7655b9ff6f39f7e27fb15c48f1b62b93d555140a4adc238b8da1dfe2cc",
+      "declared_selector_sha256": "3077c479eb5dc36302c209d2c722db30e2ad1ff163f4423a2a221ef6bba63f6a",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_docs_authority.py",
       "source_blob": "a6cfd9058e8402ba841754745a7e20b52488ee15",
@@ -360,7 +361,7 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 39,
-      "declared_selector_sha256": "94070d7e8e7d3488007eede1ec7c297e641d20166810482821baec803f9bf2d4",
+      "declared_selector_sha256": "76d746060dc25935ebd5f1786e0602ea48ecea27e63cf4f78b841e3605d00042",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_rootless_setup.py",
       "source_blob": "276ae23306b7f9463d31d2e901837951432dfb26",
@@ -370,7 +371,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 14,
-      "declared_selector_sha256": "638690404913e879fff78915b8eafa10bc2a3dbff8b914c6c6df707f2f5db9ee",
+      "declared_selector_sha256": "70bb9122a95ca56ab9b58d377cddf0e96c8f763804a7de4bbaa18eb6866b348b",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a302_monday_open_readonly.py",
       "source_blob": "cecde1624945cba0ffc852f0f6c9ee73cd3162b4",
@@ -380,7 +381,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "d3cb08324ef207c24a7945f1899340e8ee70cad39ea0d4dc834c4668eb2d2f6d",
+      "declared_selector_sha256": "82d2017cfeec235a9b79c546dca9e87d622b735fb9ef72a8affe13de079dd603",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a311_history_pit_replay.py",
       "source_blob": "b14c74d6d293f93e5d143eb2229ce9a423ce98ff",
@@ -390,7 +391,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 26,
-      "declared_selector_sha256": "aa6908fbe6c29fb0520daa4fdfc02e93d44f507678bed0ad199e496221a7c25f",
+      "declared_selector_sha256": "43630a3f04cc509594b46d2043e4b15c16cc48976b40ce6a8881b64a1f63b3bd",
       "historical_exact_nodes": [
         "tests/test_rc6_a331_host_ppi_history_readonly.py::TestA331HostHistoryReadonly::test_action_is_manual_main_only_and_legacy_runner_path_remains"
       ],
@@ -402,7 +403,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 17,
-      "declared_selector_sha256": "3f6044ecbd5cac4e7ecf792057881ed97272742b69bb5a98bb8d3aca2d9aca8d",
+      "declared_selector_sha256": "15d72b312507fe0b7ebdab847d4df809ad0ca21591c8e0f2688f5463bd4d039d",
       "historical_exact_nodes": [
         "tests/test_rc6_a338_host_ppi_book_atomic.py::TestA338BookAtomic::test_action_keeps_history_and_book_separate_manual_only"
       ],
@@ -414,7 +415,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 17,
-      "declared_selector_sha256": "e27aa8c6372f41435e1cb9c6ea83a955f28c357c094058216d31860255a6456e",
+      "declared_selector_sha256": "77e05c3e5d6e3dec003bfcb32a2a0174762dc602f5f6aac822f9c74f0ecf4e0c",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a341_external_sensor_verify.py",
       "source_blob": "ff1cfe2b9db8561c8c13c30dce715f128e88b21f",
@@ -424,7 +425,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 4,
-      "declared_selector_sha256": "8d1eb20b3df12af912576c859d0ac2d8a24c131f70aa40dd13be00ba51747616",
+      "declared_selector_sha256": "2d02bc1a3b08e1ad6f5aecd7ce05b35d9bfb0b0198bb436248adaaf4d27ca9b1",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a352_source_pit_attestation_boundaries.py",
       "source_blob": "e163b1dc1f6aaa9cdc88b53d0e69efbef4eafbe3",
@@ -434,7 +435,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 6,
-      "declared_selector_sha256": "f888614d817a8553c66085a255c18072d5965200ef5fb0cdd9398569dcc7b3a5",
+      "declared_selector_sha256": "bd0119d690c9dedabd1b088694caab5eb0e55b11d3fc9f6c959689810034d59a",
       "historical_exact_nodes": [
         "tests/test_rc6_a359_cron_equivalence.py::CronReRegistration::test_exactly_two_schedule_expressions",
         "tests/test_rc6_a359_cron_equivalence.py::CronReRegistration::test_expanded_minutes_identical_to_original",
@@ -451,7 +452,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 7,
-      "declared_selector_sha256": "05be236c32f9b3a18b635aae110b4f00411e27076944b8e5ea622ff7c09138f2",
+      "declared_selector_sha256": "6830a6357f0288aba02e3c7b5196047427402fdee5474491725716780946bda2",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a360_schedule_due_clock.py",
       "source_blob": "7e1bc05362085d5d260a805fdee5173d177ce39f",
@@ -461,7 +462,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 14,
-      "declared_selector_sha256": "d123b1a2632303da3812f6dff997a885a7cf1eb68f015d11ecfa4861493e218d",
+      "declared_selector_sha256": "892bbbd6bcbe0435eda1f4efba192f6da7b2cd4d4a43753c6a5fdce8741e6c70",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a374_family_receipt_gaps.py",
       "source_blob": "f9e10b64df27e94115d8ea843b070162e7b4169f",
@@ -471,7 +472,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 6,
-      "declared_selector_sha256": "9042f2383b67f6db65235482373d64db1a7f41458496d56ff96948e6c35451f2",
+      "declared_selector_sha256": "cd187cf80c5ed38b103f9836055eb33b5e32c78bbce6ccceae5ba34aec280dfa",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a375_perf_capacity_stat.py",
       "source_blob": "d237f0c4aa287c26dfd21459fce580ed7af8bce0",
@@ -481,7 +482,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "797eb9cd0f65c7e6f0e741c5bf52b92dca0a33a24be0d1ec91d672870e1f7c07",
+      "declared_selector_sha256": "e0137188e0c54c051b1ccc79820c780df97ea14356856f23c3df2cf2ca1add99",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a385_ten_family_snapshot_readonly.py",
       "source_blob": "ec1c2fd0005fc77eae8f6c4dce685ef12547edf3",
@@ -491,7 +492,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 8,
-      "declared_selector_sha256": "ef0c1d051b449ca94241c05eb0ecbf5e51326f8526beb7860e72803ad757fae6",
+      "declared_selector_sha256": "403c35e015497cf8ca32c18de6174afa65954a050776008a514cf4a296b87710",
       "historical_exact_nodes": [
         "tests/test_rc6_a386_schedule_canary.py::ScheduleCanaryTest::test_workflow_is_isolated_and_safe"
       ],
@@ -503,7 +504,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 6,
-      "declared_selector_sha256": "4fd363d0d0ca84241585b643221ba2ea4028a957b7a1d5d7d3cade3c8f16cb30",
+      "declared_selector_sha256": "f8e98ae223d8798d7086b9d83d795a57263be856399e36ead6021992fa1712ed",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a408_source_cache_headers_readonly.py",
       "source_blob": "24f66c5231df095e425fb4a79da5ba94fba93c4a",
@@ -513,7 +514,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "112290b9a9f34ae5a0c19357ef8d0ab7166e0e4d688cdda4458ac5631e6ffd19",
+      "declared_selector_sha256": "a9b8ccb580003d38af79fa3c1e81025fb2403e736cce12fab47f4991ab2e298a",
       "historical_exact_nodes": [
         "tests/test_rc6_a410_byma_catalog_join_readonly.py::A410JoinContracts::test_host_action_stays_on_main_and_never_on_pr"
       ],
@@ -525,7 +526,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 32,
-      "declared_selector_sha256": "fd02b65c6bfb47ed0716fe19afa714f94d631d2401a6474843da89f192b6b2fc",
+      "declared_selector_sha256": "91de09a238260470b8c3355789f56e5831cf3961c1554fb8a54b9c8ae5a1ee36",
       "historical_exact_nodes": [
         "tests/test_rc6_a420_primary_source_layout_ro.py::A420ReadOnlyLayoutTests::test_runner_sanitizer_rejects_access_ok_without_verified_reader_identity",
         "tests/test_rc6_a420_primary_source_layout_ro.py::A551ExistingFamilyAggregateTests::test_workflow_no_new_schedule_and_fixed_host_family_probe",
@@ -539,7 +540,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 47,
-      "declared_selector_sha256": "5d13ff8dee46718e936640211b88e9d5dc27538aa944e9e57647a3bf47338efa",
+      "declared_selector_sha256": "5c1b3e5e970c5b124deee89d3515a2a7e575d50ff525aece15a88625707809ee",
       "historical_exact_nodes": [
         "tests/test_rc6_a491_retention_host_metadata_ro.py::WorkflowSafetyTests::test_a498_is_separate_postmerge_receipt_and_does_not_enable_mutation",
         "tests/test_rc6_a491_retention_host_metadata_ro.py::WorkflowSafetyTests::test_exact_three_owned_paths_and_no_schedule",
@@ -553,7 +554,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 54,
-      "declared_selector_sha256": "32c3811854b2bdfa8234698d4f3dbafca6688cf2db308f613ae1528f97ec16df",
+      "declared_selector_sha256": "8474bbbb1c9ad83ece332a62612f6e388d14fed28b206ebf7b0ddb967b6584a2",
       "historical_exact_nodes": [
         "tests/test_rc6_a504_systemd_cadence_ro.py::A504MetadataTests::test_failing_sanitizer_executes_exact_raw_cleanup_without_touching_other_artifacts",
         "tests/test_rc6_a504_systemd_cadence_ro.py::A504MetadataTests::test_workflow_uses_existing_nonrecurring_host_job_and_pr_is_offhost"
@@ -566,7 +567,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 23,
-      "declared_selector_sha256": "24edb15cd7a9a9c5557b75a4659f89a734646bd75d9e47b3d8e5cc319caf40f4",
+      "declared_selector_sha256": "22f098bdb0bce29065bb19ffc2e2cb45e809005c6521b91efb849e8415af31f2",
       "historical_exact_nodes": [
         "tests/test_rc6_a516_host_budget_metadata_ro.py::A516BudgetMetadataTests::test_existing_action_requires_explicit_main_dispatch_and_immutable_image"
       ],
@@ -578,7 +579,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 13,
-      "declared_selector_sha256": "4916193797e058974a99870d398ad2c21bd84af251e60e574ab494b5ef2f9b3c",
+      "declared_selector_sha256": "e69ba59d9c4244964cedfcf40593f3b1c8ed08f4cb4e6258adba349bf53173fc",
       "historical_exact_nodes": [
         "tests/test_rc6_a532_source_stage_journal_ro.py::A532OffhostTests::test_workflow_contract_no_new_schedule_host_only_after_main_merge"
       ],
@@ -590,7 +591,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 14,
-      "declared_selector_sha256": "a00f6a9e9e11ddaa22113f0a0dfa3c5713acebb8a655372af8217ccbf2f738ec",
+      "declared_selector_sha256": "8bd25657f93741f97b5c42a80425e08e94bfcedcbfcd730517fcac54c8d1dd37",
       "historical_exact_nodes": [
         "tests/test_rc6_a536_daily_t10_receipt_ro.py::HostReadSafetyTests::test_workflow_is_parameter_free_manual_only_and_host_gated"
       ],
@@ -602,7 +603,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 24,
-      "declared_selector_sha256": "281564281a458e604c6fabdb8acc898ca613d7d6bf5b9132ce113623c18c6b3b",
+      "declared_selector_sha256": "c22b5a4823a1466ee4dd7edeb63788ba23ea02e8149baab5cd00b4c0909d2126",
       "historical_exact_nodes": [
         "tests/test_rc6_a617_ppi_origin_selector_readonly.py::HostReadOnlyA617Tests::test_workflow_namespace_and_sanitizer_guards",
         "tests/test_rc6_a617_ppi_origin_selector_readonly.py::test_host_workflow_requires_private_ro_namespace_and_sanitizer_failclose"
@@ -615,7 +616,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 15,
-      "declared_selector_sha256": "88630cff9814103db85649e3386579d6c7bbe30451178c0cfae94eba403fd973",
+      "declared_selector_sha256": "4562166a6d4fafa04c7d11b2b009116052381e81d520fc77869570d03b61f83a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a626_consolidated_readonly.py",
       "source_blob": "b127024dd94d85108c706c7e69229aa4e65eb72d",
@@ -625,7 +626,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 33,
-      "declared_selector_sha256": "0c547aeeff0e8999291f845aa4c5b8d7a77e2bc1686f23b4ab14f1237de05057",
+      "declared_selector_sha256": "1b5e886b3d43ffa1d02e30e9f696cb6428ca51bf6cd023ff0e926e9d15485570",
       "historical_exact_nodes": [
         "tests/test_rc6_a626_host_contract_aggregates.py::test_workflow_extended_terms_is_manual_opt_in_only",
         "tests/test_rc6_a626_host_contract_aggregates.py::test_workflow_host_never_runs_on_pull_request"
@@ -638,7 +639,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "9904d56953f08a3c33ef8c018210704c00360c54909035fed5a760b966db1a74",
+      "declared_selector_sha256": "5abd6dda3407bab5436cea54ca5f727b033d9467fc5d1d712174af49c025dbed",
       "historical_exact_nodes": [
         "tests/test_rc6_a627_schedule_causality_offhost.py::ScheduleCausalityTest::test_a617_one_day_host_ro_probe_gate_and_utc_art_slots",
         "tests/test_rc6_a627_schedule_causality_offhost.py::ScheduleCausalityTest::test_independent_manual_fallback_action_no_host_or_provider"
@@ -651,7 +652,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 99,
-      "declared_selector_sha256": "84e6415e88bbe8e0cf846b0a9fdab41454556b78998c9ea3fd7220d38ffe0726",
+      "declared_selector_sha256": "47c03e0eb6519ae5ca83adabdd9a5151eca341e9c4bed63a1b63309a09461786",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a630_host_ppi_current_book.py",
       "source_blob": "8c51bfe7bd42289d91318253624dbf50bdbd7873",
@@ -661,7 +662,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 15,
-      "declared_selector_sha256": "0277377d9aa1187fbfdc8f9a61205d05e30ac969ead0c367c18a0f9fb3709bef",
+      "declared_selector_sha256": "5ed8747bb09f83bbe1e73cc1678cdb797e32022842b4d69234bd7dbb0b5124e6",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a652_catalog_eod_readonly.py",
       "source_blob": "00ac80a2bbcd65ad0eecb3e769abe12f9312dad4",
@@ -671,7 +672,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 34,
-      "declared_selector_sha256": "04e4e0f4ac0f1fcb0a7413aa84b006ba48e49d4b9916edf8ed058f6853c0d5d6",
+      "declared_selector_sha256": "fdebc9e634ee9ff369d18734c9b5b9e6678f2415eb06d7a2dfc7752b0cfaa1bc",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a652_watch_budget_micro_readonly.py",
       "source_blob": "540a2f7368f20253664c1d987ad41cba69cbc372",
@@ -681,7 +682,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 50,
-      "declared_selector_sha256": "04f5a8ae9e035ad06827022111981b6051aad854dbf07fb860812d4c4e64a51a",
+      "declared_selector_sha256": "437d89f5dfc8649908dbf1b607920bafa3505a628e3bbbd2afa61d644368a744",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a655_gap_gate_histogram_readonly.py",
       "source_blob": "b9773b4c529ba82729e74960254c34143b6d2794",
@@ -691,7 +692,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 6,
-      "declared_selector_sha256": "1c962dd8feafa22cd43766ba33ecb4e8ed6655443d7471432826b36209539278",
+      "declared_selector_sha256": "ca54870129ecf8b74b10a3e7c9369d8b9a388e19892f661dd8d60a98fc6f0a93",
       "historical_exact_nodes": [
         "tests/test_rc6_a657_a617_schedule_gate.py::TestA617BoundedNativeSchedule::test_all_three_exact_observation_slots_accept_bounded_jitter",
         "tests/test_rc6_a657_a617_schedule_gate.py::TestA617BoundedNativeSchedule::test_before_slot_and_one_second_after_grace_are_denied",
@@ -708,7 +709,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 49,
-      "declared_selector_sha256": "4dba395595fe2db1b7201d5d07009dc67405f4485e1027c134b1342bb3e6ad20",
+      "declared_selector_sha256": "eb7c25f1c834c8793606eec5487bd8e0f01d177f1550970630f282fe6d575e0d",
       "historical_exact_nodes": [
         "tests/test_rc6_a665_cold_queue_readonly.py::ColdQueueReadOnly::test_cold_space_workflow_sanitizes_integer_and_boolean_evidence",
         "tests/test_rc6_a665_cold_queue_readonly.py::ColdQueueReadOnly::test_runner_has_exact_static_error_labels_and_never_exposes_raw_receipt",
@@ -725,7 +726,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 12,
-      "declared_selector_sha256": "aad4d2b420958b1b0631c7b71be3130df4452c0edf8145a19543c8acb5f761b4",
+      "declared_selector_sha256": "bb723ad5d0a62a729af176c9b14f066cf96506fac7d8fe1690926a8194d95b03",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a668_nonoption_native_fivekey_readonly.py",
       "source_blob": "741a92f4524e2dee8543eeeea167b2c6736c111d",
@@ -735,7 +736,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 36,
-      "declared_selector_sha256": "af5326eee8d7230403d6d611a923c647bb8a8ed7deebb05c6cea04125196f11a",
+      "declared_selector_sha256": "3eeafb0b8f465de9beede25c788827ecf1ca0cd934ce73e9bcfae8bc60bd3342",
       "historical_exact_nodes": [
         "tests/test_rc6_a669_ppi_day_slot_guard.py::A669GuardTests::test_issuer_release_pins_come_only_from_promote_artifact_not_env",
         "tests/test_rc6_a669_ppi_day_slot_guard.py::A669GuardTests::test_local_pilot_requires_manual_workflow_dispatch_and_is_off_by_default",
@@ -754,7 +755,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "214361f7b394d2558fcd0dbc808314155b0143bbd21db06bf9a56bf5b5fbf8d5",
+      "declared_selector_sha256": "ece3f0b120f6134d1cf854be25fe9e914c695037d6d0f8bc8dc0fe0cc02124a9",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a715_watchdog_bounded_pagination.py",
       "source_blob": "d6e5cf6f6c881affa18293ac9c080e3201fbdd89",
@@ -764,7 +765,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 30,
-      "declared_selector_sha256": "85a22ddfc5f0945a813b5c480d0549559ebbe87e69ac0a1a6debb45103c16c00",
+      "declared_selector_sha256": "367f715ee7b762d3d7a4dbedd247c770947c7d0e08343979cb518791b82aa4db",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a724_postfailed_physical_ro.py",
       "source_blob": "5e40cfe41b34a97e59203ef517f65c5989afa125",
@@ -774,7 +775,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "a00e57b0d47af53be0446776772a32ea0d2a6beb6d04ee2726d815abe5a74377",
+      "declared_selector_sha256": "e41c657693637b5348e4e841f0a463296086ca698904e51a9f71f4ed1379f017",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a725_weekend_offhost.py",
       "source_blob": "1a8e6c3d0f747f929fea4332e29a88e40a1049a0",
@@ -784,7 +785,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 44,
-      "declared_selector_sha256": "e7a6a45159aae2cc8ef326390c4346a67ef94e8164a31b789d71ad6066fc30bb",
+      "declared_selector_sha256": "6c26e1cccf53811c770619ca64a34db501efbcc262ba3ff25dc9261d8099332a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a726_postfailure_deep_ro.py",
       "source_blob": "6d60c6dd7eb662e27fbfdb67efcbaf0aa12e90a6",
@@ -794,7 +795,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 34,
-      "declared_selector_sha256": "eba78b5ef8b1e1aa897c90095e30d8da92d2b69ed3aa78c95b2dbd66ea97600c",
+      "declared_selector_sha256": "a91ab02d2dedd6fa04b1d7f185d0084660b69264a7669cb03e6090e8469afb38",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a727_candidate_image_gc.py",
       "source_blob": "6cd6ee53c3ca3620ee65f30e29f1dbd4d4319ed3",
@@ -804,7 +805,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 52,
-      "declared_selector_sha256": "d9765bfac9a33a6be7ae5b83fbe63ab0ec29efc712dfe72e224b92bd97b003de",
+      "declared_selector_sha256": "8a65ed91a9a4ae8c7ea449b9d8b35b7764c0d1e5edfa2570c706de114ef10f88",
       "historical_exact_nodes": [
         "tests/test_rc6_a729_db_backup_inventory_ro.py::ArchiveProvenanceReadOnlyTests::test_archive_action_is_opt_in_and_host_data_mount_os_ro",
         "tests/test_rc6_a729_db_backup_inventory_ro.py::HistoricalSourceLocatorTests::test_source_locator_workflow_manual_ro_and_two_existing_modes_stable"
@@ -817,7 +818,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 20,
-      "declared_selector_sha256": "e34af8848ddd5e8316530408d51a89514286bc70814209d6331706051df3ae52",
+      "declared_selector_sha256": "7dfbfb6b78e944458d4474317a8ce5ec8d211962c031fe400a565e4688d048d8",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_a730_cold_recovery_readonly.py",
       "source_blob": "4e6a72d98c8dbf066f789516482c52244f2f9311",
@@ -827,7 +828,7 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "e2d00de4c98b6bae810c24fb10e86ceaa46c79ce6a0d538bbab7471d781898d7",
+      "declared_selector_sha256": "10222ed84f1ad1462190a61e0f45751bb2f997b99765597fbd907cbabdec32f0",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ci_release_required_guard.py",
       "source_blob": "023baa3fab1dac9e6b2660d75a8a41da9fe064e1",
@@ -837,7 +838,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 21,
-      "declared_selector_sha256": "0df26f3e0f8e35ab7d187704e8bad6e2ea66bd6069eefdc89d83904f5b7a0147",
+      "declared_selector_sha256": "575ca311c77a9fcada13902080fe7acc9269b87f9d68062eeabd0e22d06e4ac5",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_control_actions.py",
       "source_blob": "ac8df7a3caa3b0f2e5ca36274d4a422bddf935a2",
@@ -847,7 +848,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 15,
-      "declared_selector_sha256": "bd25c8ca48e50e9e0417f1d248bb16dff638d4dc208a183ed134ef9f13a987ad",
+      "declared_selector_sha256": "bcdee23f715fae543be877ee30743f6f4b2f93ff03bbb16056826843cab0bd21",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_control_authority.py",
       "source_blob": "db3cd25ec3f86dccbee7bc76489f8c59d72cb342",
@@ -857,7 +858,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "d2ccd564dfab3dddc67a5225ae3585c6727cc438df06e9eb83dd944d4c6f6ea2",
+      "declared_selector_sha256": "c83ced641f98a0b73540d58118015971e6d11b0f92c822201a4008be694c8b35",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_custodian.py",
       "source_blob": "28d0307dd7ae96c80efca60c792a4d8710f84418",
@@ -867,7 +868,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 3,
-      "declared_selector_sha256": "9774204052887ad857a2b1991464531cc13320cf12e5cf0636b6f4bd3d5326b2",
+      "declared_selector_sha256": "6c25815859613950feddac2e1c510c806e30c09540aeb8f4dec47b885923a1bc",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_custodian_package.py",
       "source_blob": "5ffebe6f097aeb01aaa1bbf93d970185d890e2fb",
@@ -877,7 +878,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 14,
-      "declared_selector_sha256": "ec08cad5ae44b86a8a7140e551473be4b7f867e78d9ac0f075b523d2af3e477e",
+      "declared_selector_sha256": "3bc191cdcc52b3b589af8aacec0ec640f0efe4a7b7a508ce9ccb42bd1c95b392",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_host_identity.py",
       "source_blob": "b32916285a20afc89131aee2d08ecbe63db72aaf",
@@ -887,7 +888,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 9,
-      "declared_selector_sha256": "61fd6f5e3a50bd8aa1254f119a0918c4effa72ec1063145a8b3ec64c2a1c1b9e",
+      "declared_selector_sha256": "27762deded55b179c84b86a45e25423cd061429d78280013c4bd9e9212c5894d",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_host_install.py",
       "source_blob": "4634547ec9948f75a94aa5131b6e7ab8895c423a",
@@ -897,7 +898,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 8,
-      "declared_selector_sha256": "91e68ac0f761c1e23b77a5b8cdf9d6c16b5d3996cc5050298f3813b347862c0d",
+      "declared_selector_sha256": "7a2f1bbe959beec350065333b35eaa4dc63f41a1431acdf10241bd35ed596c2a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_host_transaction.py",
       "source_blob": "c57ce06f96b096b0b39c931d2bc6c9c1ae5fc90e",
@@ -907,7 +908,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 25,
-      "declared_selector_sha256": "2c44d967648f5fed3165b9133fc06ae0d5022266f75f274fb217566be857edb6",
+      "declared_selector_sha256": "29bb21ddf50bf45e7ee472ca719843720a4cb9994d6a91ea458d07dc69bd30e5",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_launcher_authority.py",
       "source_blob": "395436237db6def15aae2a449d5da09e6935ae9c",
@@ -917,7 +918,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 20,
-      "declared_selector_sha256": "b337795c4e489e0fc779a703f9249a4384500d3724ddace0a9f826772c4bd619",
+      "declared_selector_sha256": "ea9a7032d040155969500a1d0f09eef3c32b86be578adc19cfbdfc08ce53261d",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_genesis_launcher_bootstrap.py",
       "source_blob": "ed40b5e1d455d6f2621911cbf7cccf47e699eb28",
@@ -927,7 +928,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 23,
-      "declared_selector_sha256": "0af6d93bbbad83d62c70bffc1b37bd2910c0a3fca221cc4ee20eb8705cf11ea2",
+      "declared_selector_sha256": "918413edea273aca14788a856442de90831a4428d0c72a30d8ad3dec224a919b",
       "historical_exact_nodes": [
         "tests/test_rc6_history_wal_offhost.py::HistoryWalTransportTests::test_control_plane_mode_is_manual_main_only_with_deploy_mutex",
         "tests/test_rc6_history_wal_offhost.py::HistoryWalTransportTests::test_new_capture_uses_current_deployed_source_not_stale_a500_pin"
@@ -940,7 +941,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 20,
-      "declared_selector_sha256": "a8e1d505a49d047932045a9399ba20e889193fd6d00dc3d7f7c6ea12d56db6a9",
+      "declared_selector_sha256": "af9fcafc3b24a62438ad0458ea528196c45448992800ff1619975f8631048b1a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_host_preflight_readonly.py",
       "source_blob": "ba3f8772ebf0812c40efadbf3f2ae2c37727925f",
@@ -950,7 +951,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 9,
-      "declared_selector_sha256": "d3bbc9492f1fbbb7e27e269d2669145ff81215dcd4fd3e8335dc377d47f8e0b7",
+      "declared_selector_sha256": "e46cc7a46237843ad2b19721eae0636cd46ea986999ff30b618fedb0d548adbe",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_host_rootowned_installer_cli.py",
       "source_blob": "4460d8c6da7d774cff25a3a5c3489ab8f0da3ae5",
@@ -960,7 +961,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 20,
-      "declared_selector_sha256": "4f00c404a5c41806c92f7d780c1a878ded69e10206d9f81cfc4c753bb5887052",
+      "declared_selector_sha256": "4612de69f97e50d4cca06005e78ad21130a11044a44fe1f2171c455f519e2339",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_host_rootowned_installer_contract.py",
       "source_blob": "11c80cc7da720d62555884b1c185734f886b641e",
@@ -970,7 +971,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 7,
-      "declared_selector_sha256": "2d58c911c32e99c105af716eeebc2495154924bd22217f3e4d49581db32fb1b6",
+      "declared_selector_sha256": "9f925e04ffb024c2c2ebdfd889947f90002d78bc8902f4d717edb29c057aec44",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_legacy_promotion_guard.py",
       "source_blob": "c12d09c5d3d79ce9bf5cbeeb008fcf57e85c48ae",
@@ -980,7 +981,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 40,
-      "declared_selector_sha256": "91110a71ad2e939481afaed96cc05bb815ba06a84331bc4aa66d4ef06abbb672",
+      "declared_selector_sha256": "2da719c3ff48b1eda0516d9ba94de698a750660fd7c84d2790fb1c54c5ed6d6d",
       "historical_exact_nodes": [
         "tests/test_rc6_linger_runtime_inventory_readonly.py::LingerInventoryReadOnlyTests::test_active_and_dependency_parse_failures_have_fixed_sanitized_categories",
         "tests/test_rc6_linger_runtime_inventory_readonly.py::LingerInventoryReadOnlyTests::test_bus_changed_between_user_queries_blocks_remaining_calls",
@@ -1009,7 +1010,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 27,
-      "declared_selector_sha256": "af18ffca6761121988a2db2563b2906b889bbbd6adb1b23e3c76631784b0a32b",
+      "declared_selector_sha256": "f290a24ae56ab7adf46e28142e6c08ff1a835ec7dc33118c34595a9705de71e4",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_ci_scope.py",
       "source_blob": "b9f456b15fe5b46e6f3799b8e45f82255060ccc5",
@@ -1019,7 +1020,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "96cb076ef66b69e350c020384b823bbf43b25d52be84766c8f891a6456f4c15e",
+      "declared_selector_sha256": "88d9f20cfd7cea6216a632a4dccf1abc577a52298a0f87779859b09b478156e9",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_pr_governance.py",
       "source_blob": "68cbd7d06045a1a38ef864cb25326b98c3af854f",
@@ -1028,18 +1029,18 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 21,
-      "declared_selector_sha256": "358c6d7b0f7b9db14f5feae7500986f315e0faa4c9bfcda00a0dab3c7e2d4754",
+      "declared_selector_count": 22,
+      "declared_selector_sha256": "55c15dbb0ded02b75175e78ad9737e8170f99765f9af7a84f4f754e2527ad325",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "663415d767b591c37464d09f02e453d4dd811072",
-      "source_sha256": "a108e4aba3adb2f46c250c6e5052a0aaeeeca30a3a19beec561b77d7f0475ba0",
+      "source_blob": "74a7a26ffb278a9cba26f5258041afdb6eaf9378",
+      "source_sha256": "951aea978f3ee1a1666f977a7c736293ec5ef4bb4237e40665a2f4f8a68caf4f",
       "whole_historical": false
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 144,
-      "declared_selector_sha256": "bfeec8e2cb79dd76b0891e6a4d418df3ee7af682730eea2cb5b96a46f269c02f",
+      "declared_selector_sha256": "ada092df605b815dd6aa128c6bc384d1e5a5fe24189fc86f9c06dd091c97c797",
       "historical_exact_nodes": [
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_actions_monitor_drops_sudo_and_push_is_non_delivering",
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_closing_while_workflow_runs_preserves_evidence_and_keeps_delivery_pending",
@@ -1054,7 +1055,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 57,
-      "declared_selector_sha256": "46d1ebce74f9180f4e4bc30d6a65646d13ee33b8e6753ed2eaaae04d9c194d31",
+      "declared_selector_sha256": "65f474e2e5d0bb71f472da01599d013a69010e777915be894163811f8ccc5365",
       "historical_exact_nodes": [
         "tests/test_rc6_observer_online_custody_once.py::ActionsBoundaryContracts::test_failed_receipt_still_runs_runner_only_cleanup_after_check",
         "tests/test_rc6_observer_online_custody_once.py::ActionsBoundaryContracts::test_pr_runs_only_tests_and_writer_requires_manual_main_owner",
@@ -1068,7 +1069,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 22,
-      "declared_selector_sha256": "da7bf6a3e429e620f3471b2e5c064e9b46041792f71bbb87a1c0cc6179f41a08",
+      "declared_selector_sha256": "6459a01d12ee9dbdb130c38a3de6049dba3faf8c47dbaafc1dd14f98897f6cda",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_operator_dashboard_readonly.py",
       "source_blob": "0f92386a9c3ecacb5ff4e43020cd3110db69ada5",
@@ -1078,7 +1079,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 16,
-      "declared_selector_sha256": "a4363d8ddcb1fb2bc75c420e50f24769ef9af08e4769a06b6b409f11bc55665a",
+      "declared_selector_sha256": "24e0f6c3225e4ec3e449b264040150f4116655d05714455784cd9e3e01d9561e",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_preopen_config_parent_repair.py",
       "source_blob": "97fc209e1c34c8b97ba3464d76954d5d943cc4d1",
@@ -1088,7 +1089,7 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 32,
-      "declared_selector_sha256": "6df84cd4974a4476d31056ffdd27a0689b780af50924161d3b01a719c031e77e",
+      "declared_selector_sha256": "06b7719a53c989939297ffd65e6d77b33b7b59d98bcad071acb249b8c9752e19",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r163_artifact_byte_verifier.py",
       "source_blob": "36b27608e0b6a0d9d8849f87db96bc4a717193d1",
@@ -1098,7 +1099,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 69,
-      "declared_selector_sha256": "84bf34d030b044e25a5cbfa019d61e6e1f7b7f558b6eb7ad7aac5448f9b689ef",
+      "declared_selector_sha256": "dcb0ecdc35b4fc6bda710a0cfae555f67aefeac4349d44eee239f55cea6e1232",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r163_trusted_postrun_byte_audit.py",
       "source_blob": "36dd1dd6598d15afafb1e5e81787f19942cab9e9",
@@ -1108,7 +1109,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 5,
-      "declared_selector_sha256": "19e961682102c8774b8dcfda7c6198c76d3041cbb4e32a634a14a3bc9aeb680b",
+      "declared_selector_sha256": "e19207937f034660a42443b77ee7cee21ab20ada303bf6a72018bd6050b2e70a",
       "historical_exact_nodes": [
         "tests/test_rc6_r1_docker_capacity_readonly.py::PorotaOnlyHoldContract::test_gate_omission_and_exit_zero_mutants_expose_ssh_stderr",
         "tests/test_rc6_r1_docker_capacity_readonly.py::PorotaOnlyHoldContract::test_mode_matrix_is_categorical_before_host_access",
@@ -1124,7 +1125,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "2c1c6599e282aa121f3af3d7a3f06b7011d8fb59dc555c173b6f3f6650de0836",
+      "declared_selector_sha256": "25178a973ac3cdb613af54a52d579e133feab91f6090485be91111dd3ee92681",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r1_ppi_scanner_host_metadata_ro.py",
       "source_blob": "e4d02f1800194ec9155d005e8d52073f8346f7c6",
@@ -1134,7 +1135,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 37,
-      "declared_selector_sha256": "d050202bddfff0882fdfddf376572a7cfbd07963244744892bcbe5d36fc66965",
+      "declared_selector_sha256": "0b457c5be16b05f6ee414960d52b082724ab057517da3b91e3e7eb49772b5ebf",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r252_trusted_receipt_bridge.py",
       "source_blob": "87794670a503f76f0a516bc54fc0fe4c6be3a21f",
@@ -1144,7 +1145,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 15,
-      "declared_selector_sha256": "73965e6c7e34c99f37c595afb98fcd5db82f676608f3d40077911db8f8b2da8d",
+      "declared_selector_sha256": "02dd3d24f581ad60838a0e3e8785a9b19ac6c81c603bd1be5a92c7400e510b13",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r281_trusted_deploy_controller.py",
       "source_blob": "161854fdf965520fcefe707f25d0fe02d80f840f",
@@ -1154,7 +1155,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 60,
-      "declared_selector_sha256": "e08dfcc3cecbe5c62cce826f9954eba6943fb83585820834fdd798befd5ec8b0",
+      "declared_selector_sha256": "18f59b4758a979b5bc9d4437ac7a2e052728766f992aacf2363e03e27df117f2",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r295_host_bootstrap_guard.py",
       "source_blob": "399726858fc4f1d4714cef50e35bdd3ace432a88",
@@ -1164,7 +1165,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 15,
-      "declared_selector_sha256": "8473db3722eeb2ae208769ca38bac6d49138cb671368bebec2ead151e408205b",
+      "declared_selector_sha256": "352b64202f257219a4d636b9bd2db4e43bcf641154e6d90c4bb498faa871322c",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r302_bootstrap_receipt_preflight.py",
       "source_blob": "fe8dcc0bc11aadb803f4e2ccb77961902066f1b1",
@@ -1174,7 +1175,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 13,
-      "declared_selector_sha256": "fa70ee19918b384d46a04376319a47e90c13bf2239dfde7b3053942b783ae322",
+      "declared_selector_sha256": "2759135bd0734c315b9ac1d47ec602b9f5daf852c29037ed66237093a88c0cc8",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r304_root_install_manifest_freeze.py",
       "source_blob": "efb73f5e168f19a06b099a34a9145775b770c0c1",
@@ -1184,7 +1185,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 16,
-      "declared_selector_sha256": "f41824a849c43f6a8302a8b8266be19903ef9c142d0d4cda723e830d79a0c465",
+      "declared_selector_sha256": "ac83d1b65ccbbf8e9083438f82362fd49ff05d4866adf4431d6918d84d92713a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r305_manifest_witness_offhost.py",
       "source_blob": "e48152cd21e062f2338cb62024c9f632464cb4f0",
@@ -1194,7 +1195,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 23,
-      "declared_selector_sha256": "47e84f79cbb0f4a3f3aa60bde7fb155a32d9f92e5f394758945e2cb1a7835491",
+      "declared_selector_sha256": "cda38080634437bfad053a7acd8fffc55bb69abcc5965800f474a3d77ebab1a4",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r305_root_pin_transition_guard.py",
       "source_blob": "68b9096a47d47b1ea3be75516f79baeb8c30c697",
@@ -1204,7 +1205,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 10,
-      "declared_selector_sha256": "2c5877064ad90ac5db2b8a3909c0f5e89035c6c36d49e7ff345efa3c72581187",
+      "declared_selector_sha256": "4b6bb50bcdb7216f5ea0bc39bc4cbfa1f69f00dae86f7b8dc587a60c12706498",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r308_root_launch_profile_freeze.py",
       "source_blob": "02d280ed02192f2164375d9c303d1d886e6baef4",
@@ -1214,7 +1215,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 25,
-      "declared_selector_sha256": "fb55583987d4cb34439ddc8bc3dd2167798c7f59d5d61228dc9aa8bc7e5539ae",
+      "declared_selector_sha256": "eb2e5029922615920d04ab294890bae1a7a3418ac9ed493fcac8e5a0b627c03d",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r309_bounded_mux_host.py",
       "source_blob": "ac4c136f811a6d3a20477faa30a2cfb2929acd69",
@@ -1224,7 +1225,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 44,
-      "declared_selector_sha256": "d85a12f9e4cd39b30ee1a9f9bb5a2e1a8c4216f5eab8b7fce479605581449ab7",
+      "declared_selector_sha256": "db36b5dc1d6b70572073c566f67827f55244b648ddeb9e2a5541dfec5adc1a9a",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r321_root_install_actions.py",
       "source_blob": "be35c8d8455448951766e2c34864934c9110b8f0",
@@ -1234,7 +1235,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 21,
-      "declared_selector_sha256": "57004934e54baf0edf33c84a932050cb5c53d9d2d048f4f043e2af05b81dc2c3",
+      "declared_selector_sha256": "9847caa6e809849a73acaf34b1f5338ba5bdb5bfaef9035cbebf16869e4e83e8",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r326_root_bundle_provenance.py",
       "source_blob": "fa49df65666ab4133d67ddc3181624740d304d4d",
@@ -1244,7 +1245,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 13,
-      "declared_selector_sha256": "ac3c4b07159f53bbca1e8fabfe8dc087955a2f581262680b5c45393278ab6e55",
+      "declared_selector_sha256": "17477043dee12b8eabc854b458dfcf6b87b8361dbadd0581967f7a00491ede2e",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r334_root_env_genesis.py",
       "source_blob": "4670c6fce69cbb2e786f92b0caeb539e6fdb9ad7",
@@ -1254,7 +1255,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 16,
-      "declared_selector_sha256": "da97abfec86e619b3b7e9db8a5c764ac6052419b61d44ba828de6d60d5ea1920",
+      "declared_selector_sha256": "405a38b8ac224307ef1df4843acf7d6531d251fd530b4b93df4bd41c7814d65c",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r337_root_env_seal.py",
       "source_blob": "ef3cfec77f41bc83e1b79d66515503c40a831e24",
@@ -1264,7 +1265,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 20,
-      "declared_selector_sha256": "c783c2bbdc29b4954398f8c3417fcdc8ae87182dbd666eb870af89e6dab06ccb",
+      "declared_selector_sha256": "60d45889b981c2913d4c834883627888d4672e06ee74b00a36ec85416b16d743",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_r340_trusted_root_env_controller.py",
       "source_blob": "9f6b356e866ed9e69b9f7b188b971ee5382e0150",
@@ -1274,7 +1275,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 24,
-      "declared_selector_sha256": "64451ef47e1f02309b0a6cb4c858a870c6b42da9d0b4df68ce5a4f2eb8cc43f5",
+      "declared_selector_sha256": "145a65a976e14232c98de2e19b08e878484617b4287ce16c75fc937ce8c46bd8",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_retention_a319_offhost.py",
       "source_blob": "8f5fa593551dda4cde70ca1e935117bd2ea18b22",
@@ -1284,7 +1285,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 57,
-      "declared_selector_sha256": "0d6fb6b8ff9b38e2defa495d54e390688c24a65d11aa8454cb43d169a8d115c8",
+      "declared_selector_sha256": "29d2cd561f2c453a0595f1f99a4713bdbcb6692c374ff279617a9a1aed7999ee",
       "historical_exact_nodes": [
         "tests/test_rc6_retention_a330_private_capture.py::SyntheticPrivateCapture::test_a500_new_workflow_manual_host_only_and_pr_contracts_only",
         "tests/test_rc6_retention_a330_private_capture.py::SyntheticPrivateCapture::test_a502_all_workflow_shell_blocks_parse_even_when_host_jobs_skip",
@@ -1301,7 +1302,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 18,
-      "declared_selector_sha256": "5f47c4d8bbcedb863463c027d7862957d260cbc4f5f72e239effc388ca7afc14",
+      "declared_selector_sha256": "8d47188f30066678898b191ca072317b581c035704f51dc7050315623fa494b9",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_root_install_new_files_only.py",
       "source_blob": "3ad53feff75f84a65ac5aca2211e56a512166ddc",
@@ -1311,7 +1312,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 40,
-      "declared_selector_sha256": "a02f4ff293e908d3980db3e3d95f044e93b95a85cd70e628f297c7d554b709f1",
+      "declared_selector_sha256": "75b50f2a950631796c77051c2eb9806a868f18d1d6be0812d0c381cb1b7acd74",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_rootless_cold_recovery.py",
       "source_blob": "7e33b44c1a3b16aee8e878357b850083ef37c8b6",
@@ -1321,7 +1322,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 46,
-      "declared_selector_sha256": "bd55db460dd7e636a7d58a63c61d4fcb907f01dc5f6be1b887df0c21cfdd994f",
+      "declared_selector_sha256": "a4e8d3240cf1b6ba65503684bf631a36e46e3f898e76a90c83c419e79f41524f",
       "historical_exact_nodes": [
         "tests/test_rc6_rootless_metadata_readonly.py::CurrentLoginWorkflowTests::test_current_login_secrets_only_after_trust_gate_and_pinned_checkout",
         "tests/test_rc6_rootless_metadata_readonly.py::CurrentLoginWorkflowTests::test_explicit_opt_in_skips_entire_legacy_rootful_and_dedicated_host_job",
@@ -1340,7 +1341,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 53,
-      "declared_selector_sha256": "aa8c81092e2b37f9477d7d864c39889f1c3ae7eb5ee653e2f85d5534a16cd47b",
+      "declared_selector_sha256": "4776466d29615b0641cd121a9ebbe8744c7186e33b541cac41ad35532e170247",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_schedule_watchdog.py",
       "source_blob": "6958cd5c8c29e189edae99fe93956d563d8b8797",
@@ -1350,7 +1351,7 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 32,
-      "declared_selector_sha256": "717451e4e4df65d8c0f26375a6a014d33d36fce015a72f4b79e35a32edc79aa6",
+      "declared_selector_sha256": "0f6f92afe285a17785ae624bcfe008c07e080680ec63b7b56231097391b7c5dc",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
       "source_blob": "31e922e10e6a59b0f23310f57ff9be2e5cf147b8",
@@ -1360,7 +1361,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 4,
-      "declared_selector_sha256": "54468bd71e9838fc6a958aaaa80139b844852e93dc8734fd4bdea64150f1fdce",
+      "declared_selector_sha256": "1f4ddccea062643b25a1c5aa6082e7dacc3e6e90c732dc163d239a893ecaea86",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_h5_custodian.py",
       "source_blob": "9a26845908a5508c1d9ae2fb21c6cd775d9ff570",
@@ -1370,7 +1371,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 9,
-      "declared_selector_sha256": "e5695d8ec6440e7a37408c0ee3b846587e8370f45f3a2803e33c081539f71755",
+      "declared_selector_sha256": "df7ccd4c8d40e5b7a423a84a85c8f78521dac1b604cb8e5233ead0915c0cb0b1",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_h5_oracle.py",
       "source_blob": "5a3679c2116d69853625789900e86a33bcaed0f2",
@@ -1380,7 +1381,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 5,
-      "declared_selector_sha256": "8776ab63679bafd8d4656a64c7ab81d03cc3c50121868dea2f097b8af5d6c3dd",
+      "declared_selector_sha256": "93108fffa0aa5ec7dc160ce4770198b764b3ce64a5098b7057bd1ca572f89242",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_oci_inner.py",
       "source_blob": "2951e25ddb1b97de5fa3aad0e1bef1501a29d6d4",
@@ -1390,7 +1391,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 8,
-      "declared_selector_sha256": "787a03da9b4f8efeaa23d4ceaa3da64514707ad23f01503adea1a51b0b6bf4ad",
+      "declared_selector_sha256": "073a6296300bfc6e4461d8858ee018929c9b45e336c170e39b0195f5669058bf",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_oci_supervisor.py",
       "source_blob": "851813941316c16a7544eab54bb567807e5db6b0",
@@ -1400,7 +1401,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 3,
-      "declared_selector_sha256": "462d64f1fe0db0141766904f04cb4e7a455d6f7c1a4c48ce8948c9a9e742e44b",
+      "declared_selector_sha256": "8b128bac331f67b814bd82dd5e28dcebc5ea6f27a51d50322deb0a7affa67c08",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_trusted_main_entry.py",
       "source_blob": "c928e5aaddd41823d650e17104d9652eec85bbc1",
@@ -1410,7 +1411,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 4,
-      "declared_selector_sha256": "24759f7f4626060ec4f64cc64a4f571597912fe731dd488dc047f2ec52cf9af0",
+      "declared_selector_sha256": "bb1fff98322eb5a2506adbcf47692893de7010a5c1d48887427ac224c47e4bee",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_trusted_plugin_loader.py",
       "source_blob": "b782932c5d0ade7f663705fa1207d2184b3e1d48",
@@ -1420,7 +1421,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 7,
-      "declared_selector_sha256": "4ff0571c22d68f38db72da93e0b94f996db53e46f6ac0b4a6ce6f9d30fa21da4",
+      "declared_selector_sha256": "aaa8d04ddc5d42c6f387558391baba4a1ff927cdc59a7a437cf8777d4128d781",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_ws12_trusted_receipt.py",
       "source_blob": "2f5263af17adcdb2050af41f948cd3cc9cbb6ffd",

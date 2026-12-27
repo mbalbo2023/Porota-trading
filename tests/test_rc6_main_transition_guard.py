@@ -540,6 +540,38 @@ class SourceBridgeControlTests(unittest.TestCase):
             with self.assertRaisesRegex(dual.PartitionHold, "EXCLUSIONS_ACTIVATED_OR_DRIFT"):
                 dual.verify_source(fixture)
 
+    def test_selector_fingerprint_independent_of_parser_abi_and_preserves_bytes(self):
+        import ast
+        from scripts import rc6_dual_suite_plan as dual
+        path = "tests/test_example.py"
+        source = (b"class TestOuter:\r\n"
+                  b"    @decorate(1)\r\n"
+                  b"    async def test_case(self):\r\n"
+                  b"        assert 1 == 1\r\n"
+                  b"def test_top():\r\n"
+                  b"    pass\r\n")
+        expected = {path + "::TestOuter::test_case": dual.digest(b"".join(source.splitlines(True)[1:4])),
+                    path + "::test_top": dual.digest(b"".join(source.splitlines(True)[4:6]))}
+        self.assertEqual(dual.selectors(path, source), expected)
+        # Reproduce the CPython 3.11 AST field geometry on newer interpreters.
+        # Adding/removing a non-semantic empty AST field must never change a
+        # source attestation; no substitution of the source bytes is permitted.
+        for node_type in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            original = node_type._fields
+            other = tuple(key for key in original if key != "type_params")
+            if other == original:
+                other += ("type_params",)
+            with patch.object(node_type, "_fields", other):
+                self.assertEqual(dual.selectors(path, source), expected)
+        for changed in (source.replace(b"decorate(1)", b"decorate(2)"),
+                        source.replace(b"1 == 1", b"1 == 2")):
+            result = dual.selectors(path, changed)
+            self.assertEqual(result.keys(), expected.keys())
+            self.assertNotEqual(result[path + "::TestOuter::test_case"], expected[path + "::TestOuter::test_case"])
+            self.assertEqual(result[path + "::test_top"], expected[path + "::test_top"])
+        with self.assertRaisesRegex(dual.PartitionHold, "TEST_DEFINITION_UNVERIFIED"):
+            dual.selectors(path, b"def test_generic[T](): pass\n")
+
     def test_dual_suite_repin_uses_durable_origins_and_preserves_partition(self):
         from scripts import rc6_dual_suite_plan as dual
         root = Path(__file__).resolve().parents[1]
