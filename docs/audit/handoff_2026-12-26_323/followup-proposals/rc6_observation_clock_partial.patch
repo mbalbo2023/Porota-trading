@@ -1,0 +1,204 @@
+diff --git a/ops/policy/rc6-architecture-import-debt-v1.json b/ops/policy/rc6-architecture-import-debt-v1.json
+index 2aed00de..2e181742 100644
+--- a/ops/policy/rc6-architecture-import-debt-v1.json
++++ b/ops/policy/rc6-architecture-import-debt-v1.json
+@@ -45,7 +45,7 @@
+       "id": "ARCH-OWN-005",
+       "owner": "OBSERVATION_SELECTION",
+       "reason": "Current mixed selection shared package; not an independent PAPER owner claim.",
+-      "patterns": ["rc6_dynamic_universe/*", "src/porota/capabilities/selection/*"]
++      "patterns": ["rc6_dynamic_universe/*", "src/porota/capabilities/selection/*", "rc6_observation_clock.py"]
+     },
+     {
+       "id": "ARCH-OWN-006",
+@@ -1367,11 +1367,6 @@
+       "edge": ["rc6_lelink_paper_maturity.py", "rc6_lelink_terms_shadow.py"],
+       "reason": "Existing direct static PAPER-to-SHADOW dependency in the pinned tree; review authority and extract or isolate without altering economics."
+     },
+-    {
+-      "id": "ARCH-PAPER-SHADOW-010",
+-      "edge": ["rc6_paper_operational_selector.py", "rc6_shadow_runtime/timing.py"],
+-      "reason": "PAPER selector currently instantiates ShadowRuntime with paper_selection_owner=True; behavioral owner guards exist, but extraction of the common selection computation remains architectural debt."
+-    },
+     {
+       "id": "ARCH-PAPER-SHADOW-011",
+       "edge": ["rc6_paper_operational_selector.py", "rc6_shadow_runtime/worker.py"],
+diff --git a/rc6_observation_clock.py b/rc6_observation_clock.py
+new file mode 100644
+index 00000000..b8a3253e
+--- /dev/null
++++ b/rc6_observation_clock.py
+@@ -0,0 +1,35 @@
++"""Shared audited observation clock; no engine, I/O or decision authority."""
++from datetime import datetime, timedelta, timezone
++
++import ak_byma_calendar as calendar
++from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_OPEN,
++    BYMA_PAPER_SPOT_CLOSE, byma_paper_spot_phase)
++from rc6_dynamic_universe.common import stamp
++
++POLL_SECONDS = 30
++
++
++def session_context(as_of):
++    """Existing audited BYMA calendar, never a synthetic weekday calendar."""
++    at = stamp(as_of)
++    local = at.astimezone(TZ)
++    day = local.date()
++    if local.time().replace(tzinfo=None) >= BYMA_PAPER_SPOT_CLOSE:
++        day += timedelta(days=1)
++    for _ in range(370):
++        if calendar.es_dia_habil_operativo(day):
++            break
++        day += timedelta(days=1)
++    else:
++        raise ValueError("AUDITED_CALENDAR_UNAVAILABLE")
++    previous = day - timedelta(days=1)
++    for _ in range(370):
++        if calendar.es_dia_habil_operativo(previous):
++            break
++        previous -= timedelta(days=1)
++    else:
++        raise ValueError("AUDITED_PREVIOUS_SESSION_UNAVAILABLE")
++    return {"session": day.isoformat(),
++        "opening": datetime.combine(day, BYMA_PAPER_SPOT_OPEN, TZ).astimezone(timezone.utc),
++        "cutoff": datetime.combine(previous, BYMA_PAPER_SPOT_CLOSE, TZ).astimezone(timezone.utc),
++        "phase": byma_paper_spot_phase(at)}
+diff --git a/rc6_paper_operational_selector.py b/rc6_paper_operational_selector.py
+index 85b7d4a8..eb5304ac 100644
+--- a/rc6_paper_operational_selector.py
++++ b/rc6_paper_operational_selector.py
+@@ -11,8 +11,8 @@ from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, failure, root, led
+ from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDULE_ERRORS
+ from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
+ from co_market_sessions_hf6 import TZ
+-from rc6_shadow_runtime.worker import ShadowRuntime, session_context
+-from rc6_shadow_runtime.timing import POLL_SECONDS
++from rc6_observation_clock import session_context, POLL_SECONDS
++from rc6_shadow_runtime.worker import ShadowRuntime
+ 
+ LOG = logging.getLogger("paper_operational_selector")
+ 
+diff --git a/rc6_shadow_runtime/timing.py b/rc6_shadow_runtime/timing.py
+index 4d5e2401..f6ca6db7 100644
+--- a/rc6_shadow_runtime/timing.py
++++ b/rc6_shadow_runtime/timing.py
+@@ -1,7 +1,7 @@
+ """Generation liveness budget; never changes quote or entry freshness gates."""
+ import math
+ 
+-POLL_SECONDS = 30
++from rc6_observation_clock import POLL_SECONDS
+ SOURCE_MAX_AGE_SECONDS = 120  # Existing runtime useful-observation ceiling.
+ PUBLICATION_HISTORY_FILE = 'publication-history.json'
+ PUBLICATION_HISTORY_SCHEMA = 'rc6.publication-history.v1'
+diff --git a/rc6_shadow_runtime/worker.py b/rc6_shadow_runtime/worker.py
+index 10148f70..949fb0c2 100644
+--- a/rc6_shadow_runtime/worker.py
++++ b/rc6_shadow_runtime/worker.py
+@@ -20,9 +20,8 @@ import time
+ import traceback
+ from types import MappingProxyType
+ 
+-import ak_byma_calendar as calendar
+-from co_market_sessions_hf6 import (TZ, BYMA_PAPER_SPOT_OPEN,
+-    BYMA_PAPER_SPOT_CLOSE, byma_paper_spot_phase)
++from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
++from rc6_observation_clock import session_context
+ from rc6_dynamic_universe.common import digest, stamp
+ from rc6_dynamic_universe.live import run_shadow
+ from rc6_dynamic_universe.runtime import read_runtime
+@@ -457,32 +456,6 @@ def release_idle_heap():
+             'rss_after_kib': rss(), 'elapsed_seconds': round(time.monotonic()-started, 6)}
+ 
+ 
+-def session_context(as_of):
+-    """Existing audited BYMA calendar, never a synthetic weekday calendar."""
+-    at = stamp(as_of)
+-    local = at.astimezone(TZ)
+-    day = local.date()
+-    if local.time().replace(tzinfo=None) >= BYMA_PAPER_SPOT_CLOSE:
+-        day += timedelta(days=1)
+-    for _ in range(370):
+-        if calendar.es_dia_habil_operativo(day):
+-            break
+-        day += timedelta(days=1)
+-    else:
+-        raise ValueError("AUDITED_CALENDAR_UNAVAILABLE")
+-    previous = day - timedelta(days=1)
+-    for _ in range(370):
+-        if calendar.es_dia_habil_operativo(previous):
+-            break
+-        previous -= timedelta(days=1)
+-    else:
+-        raise ValueError("AUDITED_PREVIOUS_SESSION_UNAVAILABLE")
+-    return {"session": day.isoformat(),
+-        "opening": datetime.combine(day, BYMA_PAPER_SPOT_OPEN, TZ).astimezone(timezone.utc),
+-        "cutoff": datetime.combine(previous, BYMA_PAPER_SPOT_CLOSE, TZ).astimezone(timezone.utc),
+-        "phase": byma_paper_spot_phase(at)}
+-
+-
+ def _json_input(path, *, limit=8 * 1024**2):
+     path = Path(path)
+     if not path.exists():
+diff --git a/tests/test_rc6_observation_clock.py b/tests/test_rc6_observation_clock.py
+new file mode 100644
+index 00000000..abb27d8f
+--- /dev/null
++++ b/tests/test_rc6_observation_clock.py
+@@ -0,0 +1,55 @@
++"""Audit clock and cadence parity independent of any SHADOW implementation."""
++from datetime import datetime
++from pathlib import Path
++import subprocess
++import sys
++
++import pytest
++
++from rc6_observation_clock import POLL_SECONDS, session_context
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++@pytest.mark.parametrize(("at", "phase", "day", "cutoff"), [
++    ("2026-12-23T13:14:59Z", "CLOSED", "2026-12-23", "2026-12-22T20:00:00+00:00"),
++    ("2026-12-23T13:15:00Z", "PREOPEN", "2026-12-23", "2026-12-22T20:00:00+00:00"),
++    ("2026-12-23T13:30:00Z", "OPEN", "2026-12-23", "2026-12-22T20:00:00+00:00"),
++    ("2026-12-23T19:59:59Z", "OPEN", "2026-12-23", "2026-12-22T20:00:00+00:00"),
++    ("2026-12-23T20:00:00Z", "CLOSED", "2026-12-28", "2026-12-23T20:00:00+00:00"),
++    ("2026-12-25T14:00:00Z", "CLOSED", "2026-12-28", "2026-12-23T20:00:00+00:00"),
++    ("2026-12-26T14:00:00Z", "CLOSED", "2026-12-28", "2026-12-23T20:00:00+00:00"),
++])
++def test_shared_clock_preserves_exact_phase_opening_and_prior_operational_close(at, phase, day, cutoff):
++    result = session_context(at)
++    assert result == {"phase": phase, "session": day,
++                      "opening": datetime.fromisoformat(day+"T13:30:00+00:00"),
++                      "cutoff": datetime.fromisoformat(cutoff)}
++
++
++def test_shared_clock_is_fail_closed_for_naive_or_unaudited_time():
++    with pytest.raises(ValueError, match="AWARE_TIMESTAMP_REQUIRED"):
++        session_context("2026-12-23T13:30:00")
++    with pytest.raises(ValueError, match="CALENDAR"):
++        session_context("2027-01-01T12:00:00Z")
++
++
++def test_clock_is_importable_with_all_shadow_imports_denied_and_old_exports_keep_identity():
++    # Child process proves an engine is not imported just to calculate a clock.
++    child = """
++import sys
++from importlib.abc import MetaPathFinder
++class DenyShadow(MetaPathFinder):
++    def find_spec(self, fullname, path, target=None):
++        if fullname.startswith('rc6_shadow_runtime'):
++            raise RuntimeError('SHADOW_NOT_ALLOWED_IN_OBSERVATION_CLOCK')
++sys.meta_path.insert(0, DenyShadow())
++from rc6_observation_clock import session_context, POLL_SECONDS
++assert POLL_SECONDS == 30
++assert session_context('2026-12-25T14:00:00Z')['session'] == '2026-12-28'
++assert not any(k.startswith('rc6_shadow_runtime') for k in sys.modules)
++"""
++    subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT, check=True)
++    from rc6_shadow_runtime.worker import session_context as old_clock
++    from rc6_shadow_runtime.timing import POLL_SECONDS as old_cadence
++    assert old_clock is session_context and old_cadence == POLL_SECONDS == 30
