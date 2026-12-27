@@ -53,3 +53,21 @@ assert not any(k.startswith('rc6_shadow_runtime') for k in sys.modules)
     from rc6_shadow_runtime.worker import session_context as old_clock
     from rc6_shadow_runtime.timing import POLL_SECONDS as old_cadence
     assert old_clock is session_context and old_cadence == POLL_SECONDS == 30
+
+
+@pytest.mark.parametrize("at,expected", [
+    ("2026-12-30T16:59:59-03:00", None),
+    ("2026-12-30T17:00:00-03:00", "2026-12-30"),
+    ("2026-12-30T23:59:59-03:00", "2026-12-30"),
+    ("2026-12-31T18:23:00-03:00", None),
+    ("2027-01-01T18:23:00-03:00", None),
+    ("2027-01-04T18:23:00-03:00", None),
+])
+def test_completed_session_does_not_manufacture_next_session(at, expected):
+    from rc6_observation_clock import completed_session_today
+    assert completed_session_today(at) == expected
+    if at != "2026-12-30T16:59:59-03:00":
+        with pytest.raises(ValueError, match="AUDITED_CALENDAR_UNAVAILABLE"):
+            session_context(at)
+    else:
+        assert session_context(at)["session"] == "2026-12-30"

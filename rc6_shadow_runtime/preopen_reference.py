@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 import re
 from time import monotonic
 
-from cg_paper_workspace import checked_path
+from rc6_workspace_identity_contract import checked_path
 import rc6_iol_daily_eod as eod
 from rc6_dynamic_universe.common import digest, identity, stamp
 from rc6_dynamic_universe.tradeability import EQUITY_FAMILIES

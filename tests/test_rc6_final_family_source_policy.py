@@ -545,3 +545,72 @@ def test_legacy_strict_selection_cannot_promote_non_price_values(invalid_price):
     json.dumps(consolidated, allow_nan=False)
     if isinstance(invalid_price, float):
         assert consolidated["source_candidates"]["PPI"][0]["last"]["status"] == "NO_VERIFICADO_NON_FINITE_NUMBER"
+
+
+def test_source_authority_neutral_contract_matches_frozen_receipts_and_consumers():
+    """Receipts frozen on exact 81b96f57; no provider transport or new authority."""
+    from datetime import datetime, timezone
+    from rc6_dynamic_universe.common import digest
+    import rc6_source_authority_contract as contract
+    import rc6_shadow_runtime.source_authority as legacy
+    import rc6_family_readiness as readiness
+    import rc6_ppi_iol_reconciliation_rc6 as reconciliation
+    import rc6_source_consolidation as consolidation
+    import rc6_shadow_runtime.families as shadow_families
+    from tests.test_rc6_source_consolidation import _quote, AS_OF
+    from tests.test_rc6_family_readiness import _ypfd_report, _verified_comparison
+
+    for name in ("VERSION", "PRIMARY_SOURCES", "NATIVE_TIMES", "RECEIPT_TIMES",
+                 "MAX_FIELD_EVIDENCE", "source_rank", "authority",
+                 "native_time", "receipt_time", "resolve_field"):
+        assert getattr(contract, name) is getattr(legacy, name)
+    assert readiness.source_rank is contract.source_rank
+    assert reconciliation.source_rank is contract.source_rank
+    assert consolidation.resolve_field is contract.resolve_field
+    assert shadow_families.resolve_field is contract.resolve_field
+
+    at = datetime(2026, 10, 29, 15, 0, 2, tzinfo=timezone.utc)
+    def c(value, source, seconds=0, **kw):
+        return dict(value=value, source=source, source_at=(at+timedelta(seconds=seconds)).isoformat(),
+                    received_at=(at+timedelta(seconds=seconds)).isoformat(), **kw)
+
+    cases = (
+        ([c(100, "PPI", -30), c(None, "PPI", valid=False), c(101, "IOL")], {},
+         "79d704444de0b849e6e195467a045218a38e9f908772c7dd71528c72dfc00f19"),
+        ([c(100, "PPI"), c(110, "PPI")], {},
+         "428f1daea729d492a93b115cf00561fe3931b795b432ef1ed1e34f7fa1b76708"),
+        ([c(100, "PPI+IOL"), c(102, "PPI", 1), c(99, "BYMA", -5)], {},
+         "b1c11580a55d781869841748d5d7cd4810e9286c35c117f6895832f67548dcfc"),
+        ([{"value": 100, "source": "PPI", "source_at": None, "received_at": at.isoformat()},
+          c(101, "IOL")], {"static": True},
+         "89cb4cf0879e420296013d20f643fd17324defb9ffa53fab32e83f015a0d1e6a"),
+        ([c(i, "PPI") for i in range(21)] + [c(100, "BYMA", 1)], {},
+         "ce42cb64610353ff4abc16f472f26aa64a7d0dc9f772ccf0eebc823fded98258"),
+    )
+    for rows, kwargs, expected in cases:
+        before = deepcopy(rows)
+        result = contract.resolve_field(rows, as_of=at, **kwargs)
+        assert digest(result) == expected
+        assert result["entry_authority"] is False and result["provider_state"] == "NO_VERIFICADO"
+        assert rows == before
+
+    ranks = ["PPI", "PPI_MARKETDATA_CURRENT", "PPI+IOL", "PPI+BYMA",
+             "UNVERIFIED_PPI_HYPOTHESIS", "IOL_REST", "BYMA_PUBLIC", None]
+    claims = {"ranks": [(x, contract.source_rank(x), contract.authority(x)) for x in ranks],
+              "native": contract.native_time({"captured_at": at.isoformat(), "source_at": None, "trade_at": "native"}),
+              "receipt": contract.receipt_time({"captured_at": "receipt", "trade_at": "native"})}
+    assert digest(claims) == "f9945d9bb26a4df0e160d28f8c6416f5028e75a4ef618abac9be8ac5b1fe5f09"
+    for doc, expected in (
+        (consolidate([_quote()], [_quote(last=101, volume=200)], as_of=AS_OF),
+         "a2d056a3264e22a9ccada6993ea63f3ec1ebc752ab355ae84b4a2e1063dfe83f"),
+        (consolidate([_quote()], [_quote(last=70)], as_of=AS_OF),
+         "3c9751836e93a7688ef8cdc0e874c0b3eb10a94018f60b051fe3538e88712350"),
+        (reconcile(_quote(bid=99, ask=101, source="PPI"), _quote(last=101, source="IOL"), now=at),
+         "23fbcc3d20d312642863544fbd07a9d5b8ed17aaf7fe9102e3867c373c91c9c3"),
+        (reconcile(_quote(source_at=(at-timedelta(seconds=121)).isoformat(), source="PPI"),
+                   _quote(source="IOL"), now=at),
+         "1d0d3eeb944271865ad3880ccec17973ccf979d1d82e0b5282e3de5aa1902124"),
+        (_ypfd_report(_verified_comparison()),
+         "038eceb07907ca0194847f4d1f0465a8d286ff6dd4e84770e7df8f3825a2a8b3"),
+    ):
+        assert digest(doc) == expected

@@ -124,6 +124,27 @@ MAIN_CURRENT = (
     r"\b(?:promover|promote)\s+(?:ahora |now )?(?:desde|from)\s+main\b",
 )
 
+# HOLD-specific positive authority claims only; conditional post-cutover
+# procedure remains valid. Dated history, quoted examples and retired
+# documents never become current instructions by containing these words.
+HOLD_OPERATIONS_CURRENT = (
+    r"\bsource_bridge_hold\s+(?:permite|autoriza|allows|authorizes)\s+(?:ejecutar |disparar |run |dispatch )?(?:predeploy|promote|deploy v2|paper rearm|rearm|rootless host|market watch|mantenimiento host)\b",
+    r"\b(?:predeploy(?: v2)?|promote(?: v2)?|deploy v2|paper rearm|market watch|mantenimiento host)\s+(?:esta|queda|is)\s+(?:habilitad[oa]|autorizad[oa]|enabled|authorized)\s+(?:durante|en|under|during|in)\s+(?:el |the )?source_bridge_hold\b",
+    r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:ejecutar|disparar|run|dispatch)\s+(?:el |the )?(?:predeploy(?: v2)?|promote(?: v2)?|deploy v2|paper rearm|market watch|mantenimiento host)\s+(?:ahora|now|durante source_bridge_hold|during source_bridge_hold)\b",
+)
+HOLD_REMOTE_CURRENT = (
+    r"\bsource_bridge_hold\s+(?:revoca|inhabilita|deshabilita|revokes|disables)\s+(?:las? |los |the )?(?:rutas|credenciales|permisos|workflows|routes|credentials|permissions)\s+(?:remot[ao]s?|historic[ao]s?|remote|historical)\b",
+)
+SOURCE_RETIREMENT_CURRENT = (
+    r"\b(?:retiro|compactacion) de fuente\s+(?:acredita|certifica|garantiza)\s+(?:el |la )?(?:retiro fisico|ausencia fisica|deshabilitacion remota|revocacion de secretos)\b",
+)
+REPO_SOURCE_LINK = re.compile(
+    r"^https?://(?:(?:www\.)?github\.com/mbalbo2023/Porota-trading/(?:blob|tree|raw)/|"
+    r"raw\.githubusercontent\.com/mbalbo2023/Porota-trading/)([^/#?]*)", re.I)
+SOURCE_SUFFIXES = frozenset({".py", ".sh", ".yaml", ".yml", ".json", ".toml",
+                             ".service", ".timer"})
+
+
 
 class AuthorityError(ValueError):
     pass
@@ -250,8 +271,12 @@ def _paragraphs(text):
 
 def contradictions(text: str, branch_state: str):
     rules = dict(CONTRADICTIONS)
+    rules["SOURCE_RETIREMENT_PHYSICAL_UNVERIFIED"] = SOURCE_RETIREMENT_CURRENT
     if branch_state in {"PENDING_CUTOVER", "SOURCE_BRIDGE_HOLD"}:
         rules["MAIN_CUTOVER_NOT_CONFIGURED"] = MAIN_CURRENT
+    if branch_state == "SOURCE_BRIDGE_HOLD":
+        rules["SOURCE_HOLD_OPERATION_NOT_AUTHORIZED"] = HOLD_OPERATIONS_CURRENT
+        rules["SOURCE_HOLD_REMOTE_EXCLUSIVITY_UNVERIFIED"] = HOLD_REMOTE_CURRENT
     for line, paragraph in _paragraphs(text):
         # Sentence boundaries retain negative context: e.g. "No efectuar
         # rollback" is not the same assertion as "Efectuar rollback".
@@ -339,18 +364,28 @@ def verify(root: Path) -> dict:
                          _resolve_link(path, link) == INDEX for link in links
                          if not link.startswith("/")), "DOC_AUTHORITY_BACKLINK_MISSING:" + path)
         if path in active:
-            # Retired workflow paths cannot masquerade as live source links.
-            # Immutable https history links and historical indexes are not
-            # current local workflow references.
+            # Current source links must resolve to tracked files; an
+            # external source permalink to this repo must pin an exact SHA.
+            # Historical indexes are not active links or release authority.
             for link in re.findall(r"\[[^\]\n]+\]\(([^)\n]+)\)", text):
+                remote = REPO_SOURCE_LINK.match(link)
+                if remote:
+                    _require(link.lower().startswith("https://") and
+                             re.fullmatch(r"[0-9a-f]{40}", remote.group(1)) is not None,
+                             "DOC_AUTHORITY_MOVING_SOURCE_LINK:" + path)
+                    continue
                 target = link.split("#", 1)[0]
                 if not re.fullmatch(r"[A-Za-z0-9_./-]+", target) or target.startswith("/"):
                     continue
                 resolved = _resolve_link(path, target)
-                if resolved.startswith(".github/workflows/"):
+                workflow = resolved.startswith(".github/workflows/")
+                if workflow or PurePosixPath(resolved).suffix.lower() in SOURCE_SUFFIXES:
+                    parts = PurePosixPath(resolved).parts
                     _require(resolved in tracked_paths and (root / resolved).is_file()
-                             and not (root / resolved).is_symlink(),
-                             "DOC_AUTHORITY_WORKFLOW_LINK_MISSING:" + path + ":" + resolved)
+                             and not any((root / PurePosixPath(*parts[:i])).is_symlink()
+                                         for i in range(1, len(parts) + 1)),
+                             ("DOC_AUTHORITY_WORKFLOW_LINK_MISSING:" if workflow
+                              else "DOC_AUTHORITY_SOURCE_LINK_MISSING:") + path + ":" + resolved)
         errors = list(contradictions(text, state)) if path in active else []
         if errors:
             line, rule = errors[0]

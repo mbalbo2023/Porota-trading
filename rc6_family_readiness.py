@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Iterable, Mapping
 from rc6_multisource_discovery import canonical_market, canonical_settlement
-from rc6_shadow_runtime.source_authority import source_rank
+from rc6_source_authority_contract import source_rank
 
 # All of these states are simulation-ready. They never authorize real money.
 READY_STATES = frozenset({

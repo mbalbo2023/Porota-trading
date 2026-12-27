@@ -224,3 +224,22 @@ def test_receipt_replay_rejects_missing_or_changed_obligation_and_wrong_exit_sou
     with pytest.raises(ValueError, match="FI_SHADOW_EXIT_BOOK_SOURCE_UNVERIFIED"):
         replay_shadow_exit(plan, seed, [correct], **{**args,
             "exit_book_source_kind": "PPI_FROM_IOL"})
+
+
+def test_single_neutral_scenario_model_requires_the_exact_shared_quote_type():
+    from types import SimpleNamespace
+    import be_paper_engine as paper
+    import rc6_fixed_income_strategy_shadow as shadow
+    import rc6_fixed_income_scenario_model as neutral
+    from rc6_fixed_income_scenario_contract import ContractProof as Proof, ProjectedFlow as Flow, RiskLimits as Limits
+    from rc6_market_quote_contract import Quote as CanonicalQuote
+
+    assert paper.Quote is CanonicalQuote
+    assert shadow.ContractProof is Proof and shadow.ProjectedFlow is Flow and shadow.RiskLimits is Limits
+    assert shadow.evaluate_shadow is neutral.evaluate_shadow
+    quote, proof, limits = setup("BONOS", "SYNTHETIC_BOND_ARS")
+    result = assess(quote, proof, limits, [flow()])
+    assert result.status == "SHADOW_HYPOTHESIS" and result.entry_authority is False
+    # Exact quote identity remains binding, not structural/duck typing.
+    with pytest.raises(ValueError, match="FI_SHADOW_QUOTE_AND_CONTRACT_REQUIRED"):
+        assess(SimpleNamespace(**vars(quote)), proof, limits, [flow()])

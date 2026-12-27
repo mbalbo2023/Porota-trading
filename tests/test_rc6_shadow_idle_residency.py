@@ -80,7 +80,8 @@ class ShadowIdleResidencyTests(unittest.TestCase):
                     if now[0] == 61:
                         publication.write_text('second token (changed size)')
 
-            with patch.object(runtime, 'ShadowRuntime', return_value=instance), \
+            with patch.object(runtime, 'ShadowRuntime', side_effect=AssertionError('analytic OPEN construction forbidden')), \
+                 patch.object(runtime, 'OpenCapture', return_value=instance), \
                  patch.object(runtime.os, 'nice'), \
                  patch.object(runtime.time, 'monotonic', side_effect=lambda: now[0]), \
                  patch.object(runtime, 'release_idle_heap', side_effect=trim), \
@@ -191,6 +192,102 @@ class ShadowIdleResidencyTests(unittest.TestCase):
                 self.assertEqual(waits, [1 if crossed else runtime.POLL_SECONDS])
                 self.assertEqual(publications, [] if crossed else [closed_at])
                 self.assertEqual(trims, [True])
+
+
+def test_open_capture_binding_preserves_every_protected_input(tmp_path, monkeypatch):
+    import pytest
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime.worker import OpenCapture
+    from tests.test_rc6_shadow_runtime_wiring import make_store
+
+    store, _ = make_store(tmp_path, count=0)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(tmp_path / "source-iol.json"))
+    root = artifact_root(store.path) / "dynamic-shadow"
+    history = tmp_path / "history.sqlite"
+    history.touch()
+    monkeypatch.setenv("POROTA_CAPACITY_SHADOW_PATH", str(root / "latest.json.gz"))
+    monkeypatch.setenv("POROTA_CAPACITY_REPORT_PATH", str(tmp_path / "capacity.json"))
+    analytical = runtime.ShadowRuntime(store.path, evidence_root=root,
+                                       history_database=history, downstream_paper=True)
+    capture = OpenCapture(store.path, evidence_root=root, history_database=history)
+    assert capture.database == analytical.database
+    assert capture.root == analytical.root
+    assert capture.source_paths == analytical.source_paths
+    assert capture.files.protected == analytical.files.protected
+    assert history in capture.files.protected
+    assert Path(store.path) in capture.files.protected
+    assert tmp_path / "source-iol.json" in capture.files.protected
+    assert tmp_path / "capacity.json" in capture.files.protected
+    assert root / "latest.json.gz" not in capture.files.protected
+    assert capture.files.maximum_bytes == analytical.files.maximum_bytes
+    assert capture.files.payload_limit == analytical.files.payload_limit
+    for analytical_authority in ("tick", "capacity_controller", "configuration",
+                                 "paper_owner_configuration", "publication_history",
+                                 "_paper_open_freeze_cache"):
+        assert not hasattr(capture, analytical_authority)
+    # An input path under the output root (even the special owned latest if
+    # reused by another input role) cannot be made writable by this adapter.
+    monkeypatch.setenv("POROTA_CAPACITY_REPORT_PATH", str(root / "latest.json.gz"))
+    with pytest.raises(ValueError, match="SHADOW_OUTPUT_MUST_BE_SEPARATE"):
+        OpenCapture(store.path, evidence_root=root, history_database=history)
+    monkeypatch.setenv("POROTA_CAPACITY_REPORT_PATH", str(tmp_path / "capacity.json"))
+    with pytest.raises(ValueError, match="PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID"):
+        OpenCapture(store.path, evidence_root=contract.root(store.path), history_database=history)
+    for provider in ("PPI", ""):
+        monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", provider)
+        with pytest.raises(ValueError, match="PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID"):
+            OpenCapture(store.path, evidence_root=root, history_database=history)
+
+
+def test_open_capture_owner_released_on_park(tmp_path, monkeypatch):
+    import pytest
+    clock = [OPEN]
+    refs, called, waits = [], [], []
+    class Capture:
+        market_provider = "IOL_REST"
+        def _continue_legacy_cases(self, at):
+            called.append(at)
+    def factory(*args, **kwargs):
+        owner = Capture()
+        refs.append(weakref.ref(owner))
+        return owner
+    class Stop:
+        def is_set(self):
+            return len(waits) == 2
+        def wait(self, seconds):
+            waits.append(seconds)
+            if len(waits) == 1:
+                assert refs[0]() is not None
+                clock[0] = datetime(2026, 10, 10, 15, 0, tzinfo=timezone.utc)
+            else:
+                assert refs[0]() is None
+    monkeypatch.setattr(runtime, "OpenCapture", factory)
+    monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **k: pytest.fail("analytics not due"))
+    monkeypatch.setattr(runtime._PaperPublicationCursor, "capture", lambda *a, **k: False)
+    monkeypatch.setattr(runtime, "release_idle_heap", lambda: {})
+    monkeypatch.setattr(runtime.os, "nice", lambda *_: None)
+    runtime.run_worker(tmp_path / "paper.db", Stop(), clock_fn=lambda: clock[0], downstream_paper=True)
+    assert called == [OPEN] and waits == [1, runtime.POLL_SECONDS]
+    assert len(refs) == 1 and refs[0]() is None
+
+
+def test_open_capture_construction_cannot_cross_to_analytics(tmp_path, monkeypatch):
+    import pytest
+    # The first clock admits OPEN; by the recheck the native phase closed.
+    clock = iter((OPEN, OPEN + timedelta(hours=8)))
+    waits = []
+    monkeypatch.setattr(runtime, "OpenCapture", lambda *a, **k: SimpleNamespace(market_provider="IOL_REST"))
+    monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **k: pytest.fail("analytics not admitted"))
+    monkeypatch.setattr(runtime._PaperPublicationCursor, "capture", lambda *a, **k: pytest.fail("late capture"))
+    monkeypatch.setattr(runtime, "release_idle_heap", lambda: {})
+    monkeypatch.setattr(runtime.os, "nice", lambda *_: None)
+    class Stop:
+        def is_set(self): return bool(waits)
+        def wait(self, seconds): waits.append(seconds)
+    runtime.run_worker(tmp_path / "paper.db", Stop(), clock_fn=lambda: next(clock), downstream_paper=True)
+    assert waits == [1]
 
 
 if __name__ == '__main__':

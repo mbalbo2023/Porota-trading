@@ -8,7 +8,7 @@ import re
 import sqlite3
 from contextlib import closing
 
-from cg_paper_workspace import artifact_root
+from rc6_workspace_identity_contract import artifact_root_for_path
 from rc6_dynamic_universe.common import digest, stamp
 
 DIRECTORY = "paper-operational-selection"
@@ -23,7 +23,7 @@ PAYLOAD_LIMIT = 4 * 1024**2
 
 
 def root(database):
-    path = artifact_root(database) / DIRECTORY
+    path = artifact_root_for_path(database) / DIRECTORY
     if any(member.is_symlink() for member in (path, *path.parents)):
         raise ValueError("PAPER_SELECTION_ROOT_ALIAS")
     return path
@@ -31,7 +31,7 @@ def root(database):
 
 def ledger_source_identity(database):
     """Canonical current PAPER identity, read-only with bounded lock wait."""
-    from cg_paper_workspace import checked_path, identity_from_connection
+    from rc6_workspace_identity_contract import checked_path, identity_from_connection
     path = checked_path(database)
     before = path.stat()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as db:

@@ -105,3 +105,29 @@ def test_predeploy_runs_inside_exact_isolated_image_before_export():
                  '--base-sha "$BASE_SHA" --candidate-sha "$CANDIDATE_SHA"', '.cases == 186',
                  '.real_orders_sent == 0', 'docker start -a "$decisions"', 'set -Eeuo pipefail'):
         assert part in body
+
+
+def test_optional_cost_diagnostic_failure_does_not_change_paper_admission(tmp_path, monkeypatch):
+    import rc6_published_cost_diagnostics as diagnostic
+
+    for name in tuple(os.environ):
+        if name.startswith(("PAPER_", "POROTA_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("PAPER_SPOT_CARRY_POLICY", replay.CARRY)
+    case = replay.sample()[TXAR]
+    control = tmp_path / "control"
+    fault = tmp_path / "diagnostic_fault"
+    control.mkdir()
+    fault.mkdir()
+    expected = replay.execute(case, control)
+    attempted = []
+
+    def fail_diagnostic(*args, **kwargs):
+        attempted.append(True)
+        raise RuntimeError("optional diagnostic failed")
+
+    monkeypatch.setattr(diagnostic, "published_cost_diagnostic", fail_diagnostic)
+    actual = replay.execute(case, fault)
+    assert attempted
+    assert expected["verdict"] == actual["verdict"] == "BUY_SIMULATED"
+    assert actual == expected  # economics, admission gates, exact fill and cash

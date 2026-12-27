@@ -268,7 +268,8 @@ def test_same_token_retries_unknown_and_started_then_consumes_once(paper,monkeyp
     fake=Mock(market_provider="IOL_REST")
     monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING","true")
     monkeypatch.setattr(mod.os,"nice",lambda *_:None)
-    monkeypatch.setattr(mod,"ShadowRuntime",lambda *a,**k:fake)
+    monkeypatch.setattr(mod,"ShadowRuntime",lambda *a,**k:pytest.fail("analytic OPEN construction forbidden"))
+    monkeypatch.setattr(mod,"OpenCapture",lambda *a,**k:fake)
     monkeypatch.setattr(reader,"read_paper_operational_selection",read)
     monkeypatch.setattr(ll,"advance_from_paper",advance)
     monkeypatch.setattr(ll,"publish_deferred_status",receipt)
@@ -281,3 +282,38 @@ def test_same_token_retries_unknown_and_started_then_consumes_once(paper,monkeyp
     assert read.call_count==3
     assert advance.call_count==receipt.call_count==1
     assert advance.call_args.args[1]==valid
+
+
+def test_last_audited_close_seals_after_selector_restart_without_next_session(tmp_path, monkeypatch):
+    import rc6_paper_operational_selector as producer
+    from datetime import datetime
+    at = datetime.fromisoformat("2026-12-30T16:59:00-03:00")
+    closed = datetime.fromisoformat("2026-12-30T17:00:00-03:00")
+    session = at.date().isoformat()
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
+    monkeypatch.setattr(producer.os, "nice", lambda _: None)
+    store, _ = make_store(tmp_path, count=1)
+    namespace, source = root(store.path), ledger_source_identity(store.path)
+    owner = ShadowRuntime(store.path, evidence_root=namespace, source_roots=[], paper_selection_owner=True)
+    owner.tick(datetime.fromisoformat("2026-12-30T10:20:00-03:00"), live_selection=True)
+    with Ledger(namespace, session, source) as ledger:
+        attempt = ledger.begin(at)
+        report = owner.tick(at, live_selection=True, planned_attempt=attempt)
+        terminal = ledger.commit(attempt, report)
+    assert planned_session_seal(namespace, session)["state"] == "NO_VERIFICADO"
+    before = Path(store.path).read_bytes()
+
+    class Once:
+        done = False
+        def is_set(self): return self.done
+        def wait(self, _): self.done = True
+
+    monkeypatch.setattr(producer, "ShadowRuntime", lambda *a, **k: pytest.fail("unaudited next session must not start runtime"))
+    producer.run_worker(store.path, Once(), clock_fn=lambda: closed)
+    sealed = planned_session_seal(namespace, session, expected_source_identity=source)
+    assert sealed["state"] == "SEALED" and sealed["complete"] is True
+    assert sealed["final_terminal_sha"] == terminal["terminal_sha"]
+    assert owner.files.read(FILE)["status"] == "FAIL_CLOSED"
+    assert Path(store.path).read_bytes() == before

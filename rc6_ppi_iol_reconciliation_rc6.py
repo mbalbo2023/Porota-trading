@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 from typing import Any
-from rc6_shadow_runtime.source_authority import (VERSION as AUTHORITY_VERSION, authority, native_time, receipt_time, source_rank)
+from rc6_source_authority_contract import (VERSION as AUTHORITY_VERSION, authority, native_time, receipt_time, source_rank)
 from rc6_dynamic_universe.sources import FAMILIES, MARKETS, TERMS, _canonical_identity
 
 SCHEMA_VERSION = 2

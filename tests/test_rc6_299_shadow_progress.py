@@ -235,6 +235,10 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
     pre_at = open_at-timedelta(minutes=10)
     tick(store, pre_at)
     with monkeypatch.context() as local:
+        # The PAPER selector holds its independent imported owner. The
+        # downstream OPEN follower must use only the causal capture adapter.
+        local.setattr(worker, "ShadowRuntime",
+                      lambda *a, **kw: pytest.fail("analytics instantiated during OPEN"))
         local.setattr(entry_signals, "evaluate_runtime_entry_signals",
                       lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
         local.setattr(lab, "evaluate_runtime_lab",
@@ -256,6 +260,8 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
         assert receipt["captured"] == 3 and receipt["processed"] == 0
         assert receipt["backlog"] == 3 and receipt["entry_authority"] is False
         assert receipt["real_orders_sent"] == receipt["provider_requests"] == 0
+        assert receipt["source_identity"] == ledger_source_identity(store.path)
+        assert receipt["source_sha"] == "a" * 40 and receipt["source_tree"] == "b" * 40
     with sqlite3.connect(store.path) as db:
         db.execute("UPDATE observer_state SET session_state='CLOSED'")
     # The CLOSED worker drains the exact captured prefix; no retroactive OPEN

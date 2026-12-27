@@ -9,6 +9,20 @@ from rc6_dynamic_universe.common import stamp
 POLL_SECONDS = 30
 
 
+def completed_session_today(as_of):
+    """Actual audited same-day close, independent of future-session coverage.
+
+    No retrospective guess across holidays or unaudited dates; callers must
+    additionally prove their own postclose window and producer custody.
+    """
+    local = stamp(as_of).astimezone(TZ)
+    if (local.year not in calendar.ANIOS_AUDITADOS
+            or not calendar.es_dia_habil_operativo(local.date())
+            or local.time().replace(tzinfo=None) < BYMA_PAPER_SPOT_CLOSE):
+        return None
+    return local.date().isoformat()
+
+
 def session_context(as_of):
     """Existing audited BYMA calendar, never a synthetic weekday calendar."""
     at = stamp(as_of)

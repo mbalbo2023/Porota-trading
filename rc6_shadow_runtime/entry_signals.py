@@ -18,6 +18,7 @@ from statistics import stdev
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from rc6_native_entry_evidence import NATIVE_INPUT_SCHEMA, native_entry_snapshot, _json
 from rc6_paper_family_lifecycle import FUTURE_QUOTE_PROOF_SCHEMA
 from rc6_performance.common import canonical, digest, identity, number, stamp
 from rc6_performance.costs import (FeeModel, VersionedPaperCostContract, expected_round_trip_cost,
@@ -26,7 +27,6 @@ from rc6_performance.metrics import auc, distribution
 from rc6_performance.shadow import evaluate_same_snapshot, forward_labels, usable_book
 
 SCHEMA = "rc6.runtime-entry-signals.v1"
-NATIVE_INPUT_SCHEMA = "rc6.native-entry-signal-input.v1"
 REGISTRY_SCHEMA = "rc6.entry-preregistration.v1"
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 # Bounded WAL reads share a busy PAPER host. Keep a hard deadline while
@@ -67,32 +67,6 @@ POSITION_COLUMNS = {
         "status", "closed_at", "close_reason", "metadata_json"),
     "paper_family_lifecycle": ("lifecycle_id", "family", "instrument", "currency", "state", "updated_at", "ledger_total"),
 }
-
-
-def _json(value):
-    return json.loads(canonical(value))
-
-
-def native_entry_snapshot(*, decision_key, quote, action, score, reason, strategy_id,
-                          strategy_version, signal_at, decision_at, configuration_fingerprint,
-                          entry_signal_inputs, economics=None, git_sha=None):
-    """Pure telemetry builder for an existing native writer, never a writer.
-
-    The caller supplies the exact in-memory price vector, quote and native
-    clocks used by its unchanged evaluator. No DB read or clock is performed.
-    """
-    return _json({"schema": "rc6.decision-inputs.v1", "decision_key": decision_key,
-        "captured_at": quote.get("observed_at"), "signal_at": signal_at, "decision_at": decision_at,
-        "intent_at": None, "entry_fill_committed_at": None,
-        "quote_used": quote,
-        "decision": {"symbol": quote.get("symbol"), "action": action, "score": score, "reason": reason, "reason_code": reason,
-            "technical_gate": "APPROVE" if action in {"BUY", "BUY_CANDIDATE"} else "NOT_CANDIDATE",
-            "patrimonial_gate": "NOT_EVALUATED", "final_result": "OBSERVED_NATIVE_SIGNAL", "paper_id": None},
-        "runtime": {"strategy_id": strategy_id, "strategy_version": strategy_version, "clock_mode": "NATIVE",
-            "signal_at": signal_at, "decision_at": decision_at, "configuration_fingerprint": configuration_fingerprint,
-            "git_sha": git_sha, "execution_mode": "PRODUCTION_PAPER_SIMULATED", "real_money_authorized": False},
-        "inputs_used": {"entry_signal_inputs": entry_signal_inputs, "economics": economics,
-            "candidate": {"action": action, "score": score}, "reason_code": reason}})
 
 
 def _fingerprint(checkpoint):

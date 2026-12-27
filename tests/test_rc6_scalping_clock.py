@@ -170,8 +170,17 @@ def test_native_snapshot_hash_covers_deferred_config_and_fixed_cost_veto(tmp_pat
                  "spread_fraction": "0.0005"}
     def no_replay(*args, **kwargs):
         raise AssertionError("SCALPING attempted synchronous SHADOW computation")
+    import builtins
+    real_import = builtins.__import__
+
+    def without_prospective_reader(name, *args, **kwargs):
+        if name == "rc6_shadow_runtime" or name.startswith("rc6_shadow_runtime."):
+            raise AssertionError("native writer attempted to load the SHADOW reader")
+        return real_import(name, *args, **kwargs)
+
     with monkeypatch.context() as m, store.connect() as db:
         m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
+        m.setattr(builtins, "__import__", without_prospective_reader)
         scalping._record_native_entry_snapshot(db, record, points, quote, {}, action="HOLD",
             score=Decimal("0.80"), reason="ECONOMICS_BINDING_RANGE_BELOW_COST", economics=economics,
             evaluated=scalping._stamp(AT))

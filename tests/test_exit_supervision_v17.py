@@ -184,7 +184,7 @@ def test_stop_sin_profundidad_no_se_olvida_cuando_recupera_precio(position):
 @pytest.mark.parametrize("liquid", [True, False])
 @pytest.mark.parametrize("fault", ["event", "calculation"])
 def test_take_profit_shadow_failure_cannot_veto_exit(position, monkeypatch, source, liquid, fault):
-    import rc6_cost_settlement_takeprofit_shadow as diagnostic
+    import rc6_published_cost_diagnostics as diagnostic
 
     broker, opened, _ = position
     at = "2026-08-28T11:01:00-03:00"

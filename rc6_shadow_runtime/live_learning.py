@@ -534,7 +534,7 @@ def _deferred_close_guard(worker,journal,clock,stop):
     from datetime import date
     from pathlib import Path
     from scripts.rc6_source_cycle_dispatch import postclose_window,phase_status
-    from .worker import session_context
+    from rc6_observation_clock import completed_session_today
     from .learning_clock import downstream_learning_closed
     from rc6_paper_selection_contract import ledger_source_identity
     binding=journal.meta["binding"]
@@ -542,12 +542,11 @@ def _deferred_close_guard(worker,journal,clock,stop):
         now=stamp(clock())
         day=date.fromisoformat(binding["session"])
         start,_=postclose_window(day)
-        context=session_context(now)
-        # Unlike the external EOD source refresh, pure replay may use the
-        # entire verified following CLOSED interval; never cross PREOPEN.
+        # Replay belongs to the actual audited same-day close, independent
+        # of a next-session freeze. The market-wide gate still applies.
         if (stop.is_set() or not _deferred_environment(journal) or not phase_status(start,"business_day")[0]
-                or now<start or context["phase"]!="CLOSED" or not downstream_learning_closed(now)
-                or context["cutoff"].astimezone(start.tzinfo).date()!=day
+                or now<start or not downstream_learning_closed(now)
+                or completed_session_today(now)!=day.isoformat()
                 or Path(worker.database).resolve(strict=True) not in journal.protected
                 or ledger_source_identity(worker.database)!=binding["source_identity"]):
             return False

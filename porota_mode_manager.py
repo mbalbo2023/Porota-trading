@@ -33,6 +33,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 from cg_paper_workspace import DB_ENV, CONTAINER_DB, IMAGE
 from scripts.rc6_operator_paper_rearm import OPERATOR_DIR_HOST
+from rc6_runtime_default_contract import PAPER_DEFAULTS
 
 
 ROOT = Path(__file__).resolve().parent
@@ -58,56 +59,6 @@ def operator_readonly_mount():
             observed.st_mode & 0o022 or observed.st_mode & 0o555 != 0o555):
         raise RuntimeError("PAPER_OPERATOR_DIRECTORY_UNTRUSTED")
     return ("--mount", f"type=bind,source={root},target=/app/operator,readonly")
-PAPER_DEFAULTS = {
-    "PAPER_INITIAL_CAPITAL_ARS": "1000000", "PAPER_INITIAL_CAPITAL_USD": "1000",
-    "PAPER_INITIAL_CAPITAL_USD_MEP": "1000", "PAPER_INITIAL_CAPITAL_USD_CCL": "1000",
-    "PAPER_RISK_PER_TRADE": "0.002", "PAPER_MAX_OPEN_POSITIONS": "5", "PAPER_EMERGENCY_MAX_OPEN_POSITIONS": "AUTO",
-    "PAPER_MAX_POSITION_PCT": "0.25", "PAPER_MAX_TOTAL_EXPOSURE_PCT": "0.60",
-    "PAPER_MAX_HOLD_MINUTES": "360", "PAPER_ACTIVE_SYMBOL_LIMIT": "20",
-    "PAPER_FOCUS_MINIMUM_FOR_OPENINGS": "4",
-    "PAPER_READINESS_CHECK_SECONDS": "300",
-    # RC6: el freno blando deja de abrir; el límite duro recién entonces
-    # ordena liquidar. El operador autorizó ampliar el duro a 2,5%.
-    "PAPER_DAILY_SOFT_STOP_PCT": "1.5",
-    "MAX_DAILY_LOSS_PCT": "2.5",
-    "PAPER_SIGNAL_MIN_SAMPLES": "6", "PAPER_SIGNAL_WINDOW_MINUTES": "90",
-    "PAPER_SCORE_THRESHOLD": "0.62", "PAPER_BOOK_MAX_AGE_SECONDS": "120",
-    "PAPER_TRADE_MAX_AGE_SECONDS": "900", "PAPER_AI_GATE_MODE": "OFF",
-    "PAPER_ECONOMIC_GATE_MODE": "SHADOW",
-    # Decisiones explícitas del operador para RC6. Expectancy y régimen conservan
-    # su autoridad observacional; concentración sectorial es BINDING para nuevas entradas.
-    "PAPER_EXPECTANCY_POLICY": "OBSERVATION_ONLY",
-    "PAPER_MARKET_REGIME_POLICY": "ALERT_ONLY",
-    "PAPER_SECTOR_CONCENTRATION_POLICY": "BINDING",
-    "PAPER_MAX_POSITIONS_PER_SECTOR": "2",
-    "PAPER_MIN_NET_REWARD_RISK": "1.20",
-    "PAPER_STOP_LOSS_PCT": "0.02", "PAPER_TARGET_GAIN_PCT": "0.05",
-    "PAPER_INTRADAY_FEE_REBATE": "true",
-    "PAPER_NEWS_INGEST_ENABLED": "false",
-    # Foco configurable. AAPLD/AAPLC agregan identidades MEP/CCL sin quitar
-    # conserva las identidades de foco validadas; catálogo, libro y portones siguen
-    # siendo obligatorios antes de cualquier fill PAPER.
-    "PAPER_FOCUS_SYMBOLS": (
-        "GGAL:ACCIONES:A-24HS,YPFD:ACCIONES:A-24HS,"
-        "PAMP:ACCIONES:A-24HS,BMA:ACCIONES:A-24HS,"
-        "BBAR:ACCIONES:A-24HS,SUPV:ACCIONES:A-24HS,"
-        "CEPU:ACCIONES:A-24HS,AAPL:CEDEARS:A-24HS,"
-        "AAPLD:CEDEARS:A-24HS,AAPLC:CEDEARS:A-24HS"
-    ),
-    "PAPER_SCALPING_MODE": "ACTIVE_PAPER",
-    "PAPER_INTRADAY_SCAN_SECONDS": "180", "PAPER_INTRADAY_BATCH_LIMIT": "24",
-    "PAPER_SCALPING_MIN_NET_MARGIN": "0.005",
-    "PAPER_SCALPING_MAX_SPREAD": "0.005",
-    "PAPER_SCALPING_SCORE_THRESHOLD": "0.68",
-    "PAPER_SCALPING_RISK_PER_TRADE": "0.001",
-    "PAPER_SCALPING_MAX_OPEN_POSITIONS": "1",
-    "PAPER_SCALPING_MAX_HOLD_MINUTES": "30",
-    "PAPER_SCALPING_STOP_LOSS_PCT": "0.008",
-    "PAPER_SCALPING_TARGET_GAIN_PCT": "0.02",
-    "PAPER_CAUCION_SWEEP_MODE": "ACTIVE_PAPER",
-    "PAPER_CAUCION_SWEEP_START_MINUTES_BEFORE_CLOSE": "30",
-    "PAPER_CAUCION_SWEEP_CUTOFF_MINUTES_BEFORE_CLOSE": "5",
-}
 RC6_FROZEN_PAPER_SETTINGS = {
     # Resultado de la rueda 31/08: estas barreras no pueden heredarse de un
     # .env viejo porque volvería a abrir con economía negativa o riesgo obsoleto.

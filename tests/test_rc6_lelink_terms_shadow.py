@@ -185,3 +185,15 @@ def test_malformed_external_evidence_is_rejected_without_type_errors():
     fixing = a3500(date(2026, 9, 10), "1450", datetime(2026, 9, 10, 19, tzinfo=UTC))
     with pytest.raises(TermsEvidenceError, match="A3500_PROVENANCE_OR_UNIT_UNKNOWN"):
         subscription(fixing=replace(fixing, evidence_id=None))
+
+
+def test_legacy_issuer_evidence_and_calculations_share_the_neutral_contract():
+    import rc6_lelink_issuer_terms as neutral
+    import rc6_lelink_terms_shadow as legacy
+    import rc6_lelink_paper_maturity as paper
+
+    for name in legacy.__all__:
+        assert getattr(legacy, name) is getattr(neutral, name)
+    assert paper.maturity_amortization is neutral.maturity_amortization
+    assert isinstance(paper._MATURITY_CALENDAR, legacy.BusinessCalendarEvidence)
+    assert legacy.TermsEvidenceError is neutral.TermsEvidenceError

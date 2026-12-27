@@ -17,7 +17,7 @@ from typing import Any
 from urllib.request import BaseHandler, Request, build_opener, urlopen
 
 from rc6_dynamic_universe.common import digest, stamp
-from rc6_shadow_runtime.source_authority import (VERSION as AUTHORITY_VERSION, native_time, receipt_time, resolve_field, source_rank)
+from rc6_source_authority_contract import (VERSION as AUTHORITY_VERSION, native_time, receipt_time, resolve_field, source_rank)
 
 SCHEMA = "rc6-consolidated-source-evidence-v1"
 MAX_BYTES = 2_000_000

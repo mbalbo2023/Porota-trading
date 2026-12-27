@@ -232,6 +232,15 @@ def test_actual_closed_loop_batch_admission(tmp_path, monkeypatch, scenario):
 ], ids=["complete", "ambiguous-no-cursor", "next-preopen", "next-open"])
 def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, monkeypatch, terminal, boundary):
     """A completed/ambiguous logical batch must relinquish the analytical object before sleeping."""
+    _assert_unowned_downstream_release(tmp_path, monkeypatch, terminal, boundary)
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["complete", "ambiguous-no-cursor"])
+def test_phase_scoped_batch_exits_without_wait_or_resident_heartbeat(tmp_path, monkeypatch, terminal):
+    _assert_unowned_downstream_release(tmp_path, monkeypatch, terminal, None, scoped=True)
+
+
+def _assert_unowned_downstream_release(tmp_path, monkeypatch, terminal, boundary, *, scoped=False):
     import weakref
     from rc6_shadow_runtime.daily_work import FILE, PARKED
     db = tmp_path / "paper.db"
@@ -239,6 +248,7 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
     root = artifact_root(db) / "dynamic-shadow"
     evidence = EvidenceFiles(root)
     live_refs = []
+    constructed = []
     trims = []
     calls = []
     elapsed = [100.0]
@@ -257,9 +267,7 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
             self.database = db
             self.last_closed_audit_reference = None
             live_refs.append(weakref.ref(self))
-
-        def _continue_legacy_cases(self, at):
-            captures.append(at)
+            constructed.append("ANALYTICS")
 
         def tick(self, at):
             calls.append(at)
@@ -281,11 +289,23 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
             self.pointer_committed_monotonic = elapsed[0]
             return {"status": "SHADOW_OBSERVING", "phase": "CLOSED"}
 
+    class Capture:
+        market_provider = "IOL_REST"
+
+        def __init__(self):
+            live_refs.append(weakref.ref(self))
+            constructed.append("CAPTURE")
+
+        def _continue_legacy_cases(self, at):
+            captures.append(at)
+
     class Stop:
         waits = 0
         def is_set(self):
             return self.waits >= 1
         def wait(self, seconds):
+            if scoped:
+                pytest.fail("a scoped terminal owner must return, not park or sleep")
             self.waits += 1
             receipt = evidence.read(FILE)
             assert receipt["state"] == ("COMPLETE" if terminal else "ACTIVE")
@@ -296,10 +316,12 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
                 # A new legitimate capture adapter may exist, but not the
                 # prior analytical runtime or its old daily admission.
                 assert len(live_refs) == 2 and live_refs[1]() is not None
+                assert constructed == ["ANALYTICS", "CAPTURE"]
                 assert parked is None and seconds == 1
                 assert len(captures) == 1
             else:
                 assert len(live_refs) == 1 and captures == []
+                assert constructed == ["ANALYTICS"]
                 assert parked["reason"] == ("POSTCLOSE_NOT_DUE" if boundary else
                     "DAILY_BATCH_COMPLETE" if terminal else "DAILY_BATCH_DEFERRED")
                 assert parked["source_freshness_renewed"] is False
@@ -336,6 +358,7 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
         return at.isoformat()
 
     monkeypatch.setattr(runtime, "ShadowRuntime", lambda *a, **kw: Worker())
+    monkeypatch.setattr(runtime, "OpenCapture", lambda *a, **kw: Capture())
     monkeypatch.setattr(runtime._PaperPublicationCursor, "capture", lambda *a, **kw: False)
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed[0],
                                                         process_time=lambda: elapsed[0]))
@@ -349,6 +372,14 @@ def test_unowned_downstream_runtime_released_before_first_idle_wait(tmp_path, mo
     monkeypatch.setattr(spot_exit_replay, "run_closed", replay)
     monkeypatch.setattr(live_learning, "_deferred_root_exists", lambda *_: False)
 
-    runtime.run_worker(db, Stop(), clock_fn=clock, downstream_paper=True)
+    from rc6_shadow_runtime.learning_clock import PhaseRunScope, PhaseRunExit
+    scope=PhaseRunScope("2026-12-23","POSTCLOSE_BATCH") if scoped else None
+    outcome=runtime.run_worker(db, Stop(), clock_fn=clock, downstream_paper=True, phase_scope=scope)
     assert len(calls) == 1
     assert evidence.read("status.json")["as_of"] == calls[0]
+    if scoped:
+        assert outcome is PhaseRunExit.BATCH_OWNER_RELEASED
+        assert evidence.read(FILE)["state"] == ("COMPLETE" if terminal else "ACTIVE")
+        assert evidence.read(PARKED) is None
+        assert live_refs[0]() is None and any(trims)
+        assert constructed == ["ANALYTICS"] and not captures

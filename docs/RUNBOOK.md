@@ -32,7 +32,17 @@ ownership vigente, ejecutarla por su workflow: no crear una rama o un PR para
 disparar una inspección, pausa o despliegue. Un job histórico en HOLD no está
 disponible; no circunvalarlo mediante otro ref o SSH.
 Las ramas aíslan cambios de código; los frentes paralelos se integran en un
-único candidato y se retiran después de conservar sus commits.
+único candidato. Integrar no autoriza borrar una rama. Antes de proponer su
+archivo, comprobar SHA exacto y ancla retenida, protección, PR abiertos y
+cerrados, Actions/artefactos, ownership y referencias. Preservar ramas REVIEW,
+con evidencia única o de un owner activo; no retirar por edad o nombre.
+El clasificador [read-only de ramas](../scripts/rc6_branch_hygiene_readonly.py)
+requiere el snapshot de heads y PR abiertos congruente con el SHA exacto de
+main, un DAG local completo y búsqueda literal conservadora en los árboles
+de main y candidato. Sus resultados son lotes de revisión, no permisos de
+borrado; `DELETE_SAFE=0` incluso para ancestría comprobada y ninguna referencia
+textual encontrada. Verificar consumidores externos y custodia antes de toda
+decisión, y volver a comprobar el SHA del ref antes de ejecutarla.
 
 ## 2. Cambiar y comprobar
 

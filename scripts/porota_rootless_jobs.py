@@ -233,6 +233,30 @@ INTROSPECTION = "porota-introspection-rc6.service"
 IOL_COLLECTOR = "porota-iol-shadow-collector-rc6.service"
 IOL_HEALTH = "porota-iol-oauth-health-rc6.service"
 IOL_JOBS = frozenset({IOL_COLLECTOR, IOL_HEALTH})
+# The legacy host ExecCondition is not release-bound. Recheck its exact phase
+# contract in the private, current-release dispatcher under the deploy fence.
+# POSTCLOSE already has its own phase and cumulative-deadline guard.
+SCHEDULED_PHASES = {
+    "porota-candle-integrity-rc6.service": "business_day",
+    "porota-full-db-integrity-rc6.service": "db_postclose",
+    INMARKET: "open",
+}
+
+
+def scheduled_phase_denial(unit, at):
+    phase = SCHEDULED_PHASES.get(unit)
+    if phase is None:
+        return None
+    from scripts.rc6_source_cycle_dispatch import phase_status
+    allowed, reason = phase_status(at, phase)
+    if allowed:
+        return None
+    known_not_due = reason in {"NON_TRADING_DAY", "OUTSIDE_DB_POSTCLOSE",
+                               "OUTSIDE_COLLECTOR_WINDOW"}
+    return {"phase": phase, "reason": reason,
+            "state": "NOT_DUE" if known_not_due else "BLOQUEADO",
+            "exit_code": 0 if known_not_due else 2,
+            "commands": [], "real_orders_sent": 0}
 # Existing systemd TimeoutStartSec limits. Leave margin for launch and DB postflight.
 IOL_JOB_TIMEOUT_SECONDS = {IOL_COLLECTOR: 210, IOL_HEALTH: 60}
 IOL_JOB_MARGIN_SECONDS = 5
@@ -1243,6 +1267,13 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
     require(unit in ADAPTED_SERVICES | IOL_JOBS and (not verify_rest or unit == IOL_HEALTH)
             and (not revalidate_paper_gate or unit == PREOPEN), "SCHEDULER_UNIT_SCOPE")
     with scheduler_lock(identity):
+        phase_denial = (scheduled_phase_denial(unit, datetime.now(timezone.utc))
+                        if unit in SCHEDULED_PHASES else None)
+        if phase_denial is not None:
+            current, _ = read_release_state(identity)
+            return {"schema": "porota.rootless.job.v1", "unit": unit,
+                    "source_sha": current["source_sha"], "image_id": current["image_id"],
+                    **phase_denial}
         if unit in {INTROSPECTION, PUBLISH}:
             phase = byma_paper_spot_phase(datetime.now(timezone.utc))
             if phase != "OPEN":

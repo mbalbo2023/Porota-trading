@@ -203,8 +203,8 @@ class RuntimeCapacityController:
     def protected_paths(self):
         paths = self.input_paths
         if self.database is not None:
-            from cg_paper_workspace import artifact_root
-            paths += [artifact_root(self.database) / "ppi-budget/global.sqlite"]
+            from rc6_workspace_identity_contract import artifact_root_for_path
+            paths += [artifact_root_for_path(self.database) / "ppi-budget/global.sqlite"]
         return paths
 
     @staticmethod
@@ -263,8 +263,8 @@ class RuntimeCapacityController:
             return self.shadow
         path = self.environ.get("POROTA_CAPACITY_SHADOW_PATH")
         if not path and self.database is not None:
-            from cg_paper_workspace import artifact_root
-            path = artifact_root(self.database) / "dynamic-shadow/latest.json.gz"
+            from rc6_workspace_identity_contract import artifact_root_for_path
+            path = artifact_root_for_path(self.database) / "dynamic-shadow/latest.json.gz"
         value = read_json(path, compressed=str(path).endswith(".gz"), limit=64 * 1024**2) if path else {}
         if "payload" in value:
             if value.get("digest") != digest(value["payload"]):

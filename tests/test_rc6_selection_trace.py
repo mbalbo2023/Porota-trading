@@ -252,3 +252,41 @@ def test_default_catalogue_ceiling_uses_one_roster_and_bounded_pattern_vectors(t
     payload = EvidenceFiles(path.parent).read(trace.FILE)
     assert len(payload["identities"]) == 20000
     assert len(payload["plans"]["SCALPING"]["patterns"]) == 4
+
+
+def test_measurement_kernel_matches_frozen_source_bytes_and_legacy_binding():
+    """Goldens from exact pre-extraction 3c89150d; never generated here."""
+    from copy import deepcopy
+    from rc6_dynamic_universe import selection_measurement_contract as kernel
+
+    # One computation; historical imports keep the same callable, and receipt
+    # retention/trace remain independently owned by their original modules.
+    assert kernel.selection_measurements is selection_measurements.selection_measurements
+    assert kernel.DETAIL_ROWS == selection_measurements.DETAIL_ROWS
+    assert kernel.FIELDS == selection_measurements.FIELDS
+    assert kernel.SAMPLE_FIELDS == selection_measurements.SAMPLE_FIELDS
+    assert kernel._sample is selection_measurements._sample
+    report, live = _cut()
+    assert digest(live) == "031825fd87f9408347ada74a6ecff28a6f66f544c15f981ef42ebaa70055b4e3"
+    assert digest(live["selection_measurements"]) == "e5a24e1f09c315785ce931ac1e884fffa15fb6ade07132aca191b84d82d31b1e"
+
+    row = report["engines"]["SCALPING"]["telemetry"][1]
+    row.update(pipeline={"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True},
+               signal_shadow={"status": "OBSERVED_NATIVE_SIGNAL", "action": "BUY_CANDIDATE"},
+               revisit_seconds=30, achieved_revisit_seconds=31, promoted_at=report["as_of"])
+    row = report["engines"]["EQUITY_SPOT"]["telemetry"][2]
+    row.update(state="WARM", pipeline={"STRATEGY_ELIGIBLE": True}, demoted_at=report["as_of"])
+    missing = deepcopy(report)
+    missing["engines"].pop("SCALPING")
+    empty = {"as_of": report["as_of"], "engines": {}}
+    for item, expected, missing_plans in (
+        (report, "98dec6e748f7dcac75c7303fb6c722e7f811c0036a280b05db79ecb19e36b986", []),
+        (missing, "85cccd55b58561183592038ff50769e300600f765c1dcd5278d5d0a071282028", ["SCALPING"]),
+        (empty, "42e1ad3d8ef02d35b57b80399a355ab709af6c9af6e4b43cf0c07433b0900d06", ["EQUITY_SPOT", "SCALPING"]),
+    ):
+        before = deepcopy(item)
+        result = kernel.selection_measurements(item)
+        assert digest(result) == expected
+        assert result["missing_plans"] == missing_plans
+        assert result["entry_authority"] is False
+        assert item == before

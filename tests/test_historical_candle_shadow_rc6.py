@@ -54,3 +54,14 @@ def test_take_profit_diagnostic_does_not_change_execution():
     assert Decimal(result["net_pnl_after_published_costs"]) == Decimal("48")
     assert result["published_costs_note"]["effect"] == "PERSONAL_TAXES_OUT_OF_SCOPE"
     assert "net_pnl_known" not in result
+
+
+def test_legacy_cost_diagnostics_reexport_the_single_neutral_calculator():
+    import rc6_published_cost_diagnostics as neutral
+
+    for name in ("published_cost_diagnostic", "net_take_profit", "settlement_diagnostic"):
+        assert getattr(costs, name) is getattr(neutral, name)
+    assert neutral.settlement_diagnostic("A-24HS", None, "PENDING_CONFIRMATION", None) == {
+        "state": "PENDING_CONFIRMATION", "available_at": None,
+        "basis": "PENDING_CONFIRMATION", "effect": "FAIL_CLOSED",
+    }

@@ -830,7 +830,7 @@ def _owner_budget(cycle, metrics):
 
 def read_paper_selection(store, metrics, *, as_of, budget=None):
     """Recheck the published plan and actual funded capacity at dispatch."""
-    from cg_paper_workspace import artifact_root, checked_path
+    from rc6_workspace_identity_contract import artifact_root_for_path, checked_path
     from rc6_paper_selection_reader import (DIRECTORY, STATE, paper_selection_source_identity,
                                              read_paper_operational_selection)
 
@@ -858,7 +858,7 @@ def read_paper_selection(store, metrics, *, as_of, budget=None):
             current = paper_capacity(cycles, metrics, live_budget, as_of=at)
             if current["status"] != CAPACITY_STATUS:
                 return current, {}
-            published = read_paper_operational_selection(artifact_root(path) / DIRECTORY, as_of=at,
+            published = read_paper_operational_selection(artifact_root_for_path(path) / DIRECTORY, as_of=at,
                                                          expected_source_identity=source_identity)
             if published["state"] != STATE:
                 return hold(published["reason"])

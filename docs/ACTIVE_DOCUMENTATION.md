@@ -30,12 +30,19 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   alcance operativo; conservar origen/campos históricos y no reactivarlos.
   Market Watch READ_ONLY de GitHub era un monitor distinto, no PPI Watch.
   La compactación de fuente no acredita retiro físico, deshabilitación
-  remota ni ausencia de procesos.
+  remota ni ausencia de procesos. El código/entrypoints históricos PPI aún
+  conservados para fixtures, evidencia y compatibilidad no son rutas
+  operativas autorizadas: no ejecutarlos. No inferir desaparición de todas
+  las rutas directas del código ni borrar fixtures sin auditar consumidores.
 - Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
   Este árbol de convergencia sólo conserva código e historias. Ningún ref
   de release se admite en esta configuración: policy `canonical_release_ref: null`,
   jobs canónicos y rutas de host/observación de mercado bloqueados literalmente.
-  El filtro histórico de PR no concede autoridad. El futuro corte coordinado a
+  En el catálogo de siete workflows, el campo histórico `operating_workflows`
+  clasifica cuatro roles de release/mantenimiento/rearm; no dice que ejecuten
+  ni concede autoridad. Sus jobs operativos están en HOLD; CI, attestation y
+  canario conservan únicamente sus contratos offhost. El filtro histórico de
+  PR no concede autoridad. El futuro corte coordinado a
   main requiere CI de ingeniería limpia, custodia, revisión de protección y
   exclusividad remota de rutas/credenciales, además de ambos refs concordantes.
   HOLD en source no revoca rutas de refs antiguos, ejecuciones históricas

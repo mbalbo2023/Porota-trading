@@ -33,6 +33,7 @@ def test_calendar_gate_before_worker_initialization(tmp_path, monkeypatch, at, r
     monkeypatch.setenv("POROTA_BUILD_SHA",SHA)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
     monkeypatch.setattr(worker, "ShadowRuntime", lambda *a, **k: pytest.fail("heavy worker started"))
+    monkeypatch.setattr(worker, "OpenCapture", lambda *a, **k: pytest.fail("capture started outside OPEN"))
     monkeypatch.setattr(worker.os, "nice", lambda *a: None)
     class Stop:
         waits = 0
@@ -141,3 +142,150 @@ def test_historical_source_window_conflict_never_relaxes_a3():
     assert postclose_session(start) is None
     assert postclose_session(end-timedelta(seconds=1)) is None
     assert workload_reason(end+timedelta(hours=1)) == "POSTCLOSE_WINDOW_MISSED"
+
+
+@pytest.mark.parametrize("at,lane", [
+    ("2026-12-28T10:29:59-03:00", None),
+    ("2026-12-28T10:30:00-03:00", "OPEN_CAPTURE"),
+    ("2026-12-28T16:59:59-03:00", "OPEN_CAPTURE"),
+    ("2026-12-28T17:00:00-03:00", None),
+    ("2026-12-28T18:22:59-03:00", None),
+    ("2026-12-28T18:23:00-03:00", "POSTCLOSE_BATCH"),
+    ("2026-12-28T18:29:59-03:00", "POSTCLOSE_BATCH"),
+    ("2026-12-28T18:31:00-03:00", None),
+    ("2026-12-30T18:23:00-03:00", "POSTCLOSE_BATCH"),
+    ("2026-12-31T18:23:00-03:00", None),
+    (SATURDAY, None),
+    ("2027-01-04T10:30:00-03:00", None),
+    ("2027-01-04T18:23:00-03:00", None),
+])
+def test_fresh_phase_scope_uses_same_native_authority_without_future_session(at, lane):
+    from rc6_shadow_runtime.learning_clock import fresh_phase_run_scope, phase_run_scope_permits
+    scope = fresh_phase_run_scope(at)
+    assert (scope.lane if scope else None) == lane
+    if scope:
+        assert scope.session == datetime.fromisoformat(at).date().isoformat()
+        assert phase_run_scope_permits(scope, at)
+
+
+def test_phase_scope_is_bound_to_exact_lane_and_session():
+    from rc6_shadow_runtime.learning_clock import PhaseRunScope, phase_run_scope_permits
+    with pytest.raises(ValueError, match="SHADOW_PHASE_RUN_SCOPE_INVALID"):
+        PhaseRunScope("20261228", "OPEN_CAPTURE")
+    with pytest.raises(ValueError, match="SHADOW_PHASE_RUN_SCOPE_INVALID"):
+        PhaseRunScope("2026-12-28", "BOTH")
+    capture = PhaseRunScope("2026-12-28", "OPEN_CAPTURE")
+    batch = PhaseRunScope("2026-12-28", "POSTCLOSE_BATCH")
+    assert not phase_run_scope_permits(capture, "2026-12-28T18:23:00-03:00")
+    assert not phase_run_scope_permits(capture, "2026-12-29T10:30:00-03:00")
+    assert not phase_run_scope_permits(batch, "2026-12-28T10:30:00-03:00")
+    assert not phase_run_scope_permits(batch, "2026-12-29T18:23:00-03:00")
+    assert phase_run_scope_permits(batch, "2026-12-28T18:31:00-03:00") # existing owner only
+    for invalid_owner in (False, 1):
+        with pytest.raises(ValueError, match="SHADOW_PHASE_RUN_SCOPE_INVALID"):
+            worker.run_worker(None, None, downstream_paper=invalid_owner, phase_scope=capture)
+
+
+@pytest.mark.parametrize("at", [SATURDAY, "2026-12-28T18:22:59-03:00",
+                                "2026-12-31T18:23:00-03:00", "2027-01-04T18:23:00-03:00"])
+def test_phase_scoped_process_exits_in_real_subprocess_without_heartbeat(tmp_path, at):
+    # A real subprocess, no simulated process/GC release. The production
+    # Compose command remains unchanged: this tests only a future entrypoint
+    # returning when the calendar denies its requested sole lane.
+    import subprocess, sys
+    script = r"""
+import socket, sys
+from threading import Event
+from rc6_shadow_runtime import worker
+from rc6_shadow_runtime.learning_clock import PhaseRunScope, PhaseRunExit
+def denied(*a, **k): raise AssertionError("UNAUTHORIZED_IO_OR_RUNTIME")
+socket.socket.connect=denied
+socket.socket.connect_ex=denied
+worker.ShadowRuntime=denied
+worker.OpenCapture=denied
+worker.DailyWork=denied
+worker.os.nice=lambda _:None
+class Stop(Event):
+    def wait(self, seconds=None): raise AssertionError("resident process wait")
+at, db=sys.argv[1:]
+scope=PhaseRunScope(at[:10], "POSTCLOSE_BATCH")
+assert worker.run_worker(db, Stop(), clock_fn=lambda:at,
+                         downstream_paper=True, phase_scope=scope) is PhaseRunExit.OUTSIDE_SCOPE
+"""
+    proc = subprocess.Popen([sys.executable, "-B", "-c", script, at, str(tmp_path/"observer_v17.db")],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        stdout, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 0, (stdout, stderr)
+        assert proc.poll() == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert not list(tmp_path.iterdir())
+
+
+def test_fresh_launcher_does_not_import_analytical_worker():
+    import subprocess, sys
+    script = r"""
+import sys
+from importlib.abc import MetaPathFinder
+class NoWorker(MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "rc6_shadow_runtime.worker":
+            raise AssertionError("analytical worker imported by launch guard")
+sys.meta_path.insert(0, NoWorker())
+from rc6_shadow_runtime.learning_clock import fresh_phase_run_scope
+assert fresh_phase_run_scope("2026-12-30T18:23:00-03:00").lane == "POSTCLOSE_BATCH"
+assert fresh_phase_run_scope("2027-01-04T18:23:00-03:00") is None
+assert "rc6_shadow_runtime.worker" not in sys.modules
+"""
+    subprocess.run([sys.executable,"-B","-c",script],check=True,timeout=30)
+
+
+def test_late_one_shot_cannot_admit_new_daily_batch_or_fake_parking(tmp_path, monkeypatch):
+    from rc6_shadow_runtime.learning_clock import PhaseRunScope, PhaseRunExit
+    at = "2026-12-30T18:31:00-03:00"
+    db = tmp_path/"observer_v17.db"
+    db.touch()
+    monkeypatch.setattr(worker.os,"nice",lambda _:None)
+    monkeypatch.setattr(worker,"ShadowRuntime",lambda *a,**k:pytest.fail("late fresh batch"))
+    monkeypatch.setattr(worker,"OpenCapture",lambda *a,**k:pytest.fail("wrong lane"))
+    class Stop:
+        def is_set(self): return False
+        def wait(self, seconds): pytest.fail("resident wait")
+    assert worker.run_worker(db, Stop(), clock_fn=lambda:at, downstream_paper=True,
+            phase_scope=PhaseRunScope("2026-12-30","POSTCLOSE_BATCH")) is PhaseRunExit.DAILY_NOT_ADMITTED
+    own = DailyWork(artifact_root(db)/"dynamic-shadow")
+    for name in (FILE,PARKED,"CURRENT.json","status.json"):
+        assert not own.files.path(name).exists()
+
+
+def test_open_scope_releases_process_at_close_with_no_analytic_owner(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from rc6_shadow_runtime.learning_clock import PhaseRunScope, PhaseRunExit
+    db = tmp_path/"observer_v17.db"
+    db.touch()
+    at = [datetime.fromisoformat("2026-12-30T16:59:59-03:00")]
+    captured, legacy = [], []
+    monkeypatch.setattr(worker.os,"nice",lambda _:None)
+    monkeypatch.setattr(worker,"ShadowRuntime",lambda *a,**k:pytest.fail("analytic owner during OPEN"))
+    monkeypatch.setattr(worker,"OpenCapture",lambda *a,**k:
+        SimpleNamespace(market_provider="IOL_REST",_continue_legacy_cases=lambda ts:legacy.append(ts)))
+    monkeypatch.setattr(worker,"release_idle_heap",lambda:{})
+    def capture(self, owner, database, ts, clock, stop):
+        captured.append(ts)
+        return True
+    monkeypatch.setattr(worker._PaperPublicationCursor, "capture", capture)
+    class Stop:
+        def is_set(self): return False
+        def wait(self, seconds):
+            assert seconds == 1
+            at[0] += timedelta(seconds=1)
+    assert worker.run_worker(db,Stop(),clock_fn=lambda:at[0],downstream_paper=True,
+            phase_scope=PhaseRunScope("2026-12-30","OPEN_CAPTURE")) is PhaseRunExit.OUTSIDE_SCOPE
+    assert len(captured)==len(legacy)==1
+    assert captured[0].isoformat()=="2026-12-30T16:59:59-03:00"
+    own=DailyWork(artifact_root(db)/"dynamic-shadow")
+    for name in (FILE,PARKED,"CURRENT.json","status.json"):
+        assert not own.files.path(name).exists()

@@ -547,7 +547,7 @@ class PositionExitSupervisor:
                     "entry_authority": False}
             else:
                 try:
-                    import rc6_cost_settlement_takeprofit_shadow as shadow_costs
+                    import rc6_published_cost_diagnostics as shadow_costs
                     features = json.loads(p.get("features_json") or "{}")
                     factor = Decimal(str(features.get("contract_cash_multiplier", "1")))
                     diagnostic = shadow_costs.net_take_profit(

@@ -189,3 +189,76 @@ def test_iol_live_read_keeps_ready_identities_and_fresh_snapshot_window(tmp_path
     assert live["catalog"] == archive["catalog"] and len(live["catalog"]) == 2
     assert [row["source_at"] for row in archive["observations"]] == [recent.isoformat(), older.isoformat()]
     assert [row["source_at"] for row in live["observations"]] == [recent.isoformat()]
+
+
+def _snapshot_read_fixture(tmp_path):
+    from dataclasses import replace
+    from bs_instrument_contracts import InstrumentContract
+    from tests.test_rc6_shadow_runtime_wiring import make_store, quote
+    from decimal import Decimal
+    store, assets = make_store(tmp_path, count=2)
+    asset = assets[0]
+    at = NOW - timedelta(seconds=12)
+    contract = InstrumentContract(asset["ticker"], asset["instrument_type"], "ARS", "BYMA",
+                                  asset["settlement"], Decimal(1), Decimal(1), "FIXTURE")
+    usable = replace(quote(asset, at), metadata_source="IOL_REST", contract=contract,
+                     iol_trade_evidence={"identity": list(contract.key), "receipt": "fixture"},
+                     iol_native_rest_book={"synthetic": True})
+    store.add_quote(usable)
+    # Most recent response supersedes even a previously usable book; a
+    # different currency must never be chosen as fallback for this identity.
+    withdrawn = replace(usable, observed_at=(NOW-timedelta(seconds=1)).isoformat(),
+                        bid=Decimal(0), ask=Decimal(0), bid_size=Decimal(0),
+                        ask_size=Decimal(0), opening_block_reason="FIXTURE_WITHDRAWN")
+    store.add_quote(withdrawn)
+    store.add_quote(replace(usable, currency="USD", contract=replace(contract, currency="USD")))
+    return store, dict(symbol=asset["ticker"], asset_class=asset["instrument_type"],
+                       settlement=asset["settlement"], currency="ARS", market="BYMA")
+
+
+def _frozen_snapshot_read_result(store, identity, latest_quote_row, quote_from_snapshot):
+    from contextlib import closing
+    from dataclasses import asdict
+    from pathlib import Path
+    import sqlite3
+    from rc6_dynamic_universe.runtime import read_runtime
+
+    with closing(sqlite3.connect(Path(store.path).as_uri()+"?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        row = latest_quote_row(db, identity)
+        assert row["id"] == 2
+        quote = quote_from_snapshot(row)
+        assert quote.opening_block_reason == "FIXTURE_WITHDRAWN"
+        assert quote.currency == "ARS" and quote.bid == quote.ask == 0
+        assert quote.iol_trade_evidence["receipt"] == "fixture"
+        assert latest_quote_row(db, {**identity, "market": "UNKNOWN"}) is None
+        assert latest_quote_row(db, {**identity, "currency": "EUR"}) is None
+        assert quote_from_snapshot(None) is None
+        return {"row_id": row["id"], "quote": asdict(quote),
+                "live_read": read_runtime(store.path, as_of=NOW, market_provider="IOL_REST",
+                                          live_selection=True, query_budget_seconds=2.0)}
+
+
+def test_snapshot_read_port_preserves_frozen_quote_and_observation_receipt(tmp_path):
+    from be_paper_engine import PaperStore
+    from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
+    from rc6_dynamic_universe.common import digest
+    import sqlite3
+    from pathlib import Path
+    import pytest
+
+    store, identity = _snapshot_read_fixture(tmp_path)
+    # Complete fixture writes before comparing the source bytes.
+    with sqlite3.connect(store.path) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = Path(store.path).read_bytes()
+    assert PaperStore.latest_quote_row is latest_quote_row
+    assert PaperStore.quote_from_snapshot is quote_from_snapshot
+    result = _frozen_snapshot_read_result(store, identity, latest_quote_row, quote_from_snapshot)
+    assert digest(result) == "0009a26346ddda8131f7e3869ed72b60f62386834eb2ced6abc201cb4194e6bc"
+    assert len(result["live_read"]["observations"]) > 0
+    assert result["live_read"]["safety"]["real_orders_sent"] == 0
+    assert Path(store.path).read_bytes() == before
+    with pytest.raises((KeyError, TypeError)):
+        quote_from_snapshot({"contract_json": None})

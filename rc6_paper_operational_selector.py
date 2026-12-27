@@ -11,8 +11,8 @@ from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, failure, root, led
 from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDULE_ERRORS
 from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
 from co_market_sessions_hf6 import TZ
-from rc6_observation_clock import session_context, POLL_SECONDS
-from rc6_shadow_runtime.worker import ShadowRuntime
+from rc6_observation_clock import completed_session_today, session_context, POLL_SECONDS
+from rc6_shadow_runtime.worker import ShadowRuntime, bind_evidence
 
 LOG = logging.getLogger("paper_operational_selector")
 
@@ -79,12 +79,23 @@ def run_worker(database, stop, *, clock_fn=None):
     sealed_session = None
     while not stop.is_set():
         start = time.monotonic()
+        context = None
         try:
             at = stamp(clock_fn())
-            context = session_context(at)
-            # Seal the prior actual trading session before publishing a
-            # CLOSED/PREOPEN report, which would overwrite its last OPEN cut.
-            prior_session = context["cutoff"].astimezone(TZ).date().isoformat()
+            try:
+                context = session_context(at)
+            except ValueError as error:
+                if str(error) != "AUDITED_CALENDAR_UNAVAILABLE":
+                    raise
+                # The end of audited coverage does not annul today's real
+                # close, but cannot authorize a synthetic next-session freeze.
+                prior_session = completed_session_today(at)
+                if prior_session is None:
+                    raise
+            else:
+                prior_session = context["cutoff"].astimezone(TZ).date().isoformat()
+            # Seal the actual trading session before publishing a CLOSED/
+            # PREOPEN or FAIL_CLOSED report over its last OPEN cut.
             if prior_session != sealed_session:
                 try:
                     if ledger_exists(root(database),prior_session):
@@ -93,6 +104,8 @@ def run_worker(database, stop, *, clock_fn=None):
                     sealed_session = prior_session
                 except SCHEDULE_ERRORS:
                     LOG.warning("PAPER_PLANNED_SEAL_UNAVAILABLE")
+            if context is None:
+                raise ValueError("AUDITED_CALENDAR_UNAVAILABLE")
             # One next-session provisional freeze after the close; every
             # PREOPEN/OPEN cut remains at the original native cadence. The
             # native preopen resolver owns immutable morning reviews.
@@ -162,9 +175,18 @@ def run_worker(database, stop, *, clock_fn=None):
             # The current publisher revokes stale authority on a failed cut
             # exactly as before; no old SHADOW report can substitute for it.
             LOG.warning("PAPER_OPERATIONAL_SELECTOR_FAIL_CLOSED:%s", type(error).__name__)
-            if worker is not None:
+            if worker is not None or (context is None and isinstance(error, ValueError)
+                                      and str(error) == "AUDITED_CALENDAR_UNAVAILABLE"):
                 try:
-                    with worker.files as files:
+                    # On restart there may be no analytical owner yet. Use the
+                    # same protected publication binding, not a successor cut.
+                    if worker is None:
+                        history = Path(os.getenv("HIST_DB_PATH", str(Path(os.getenv("DATA_DIR", "data")) / "market_history.db")))
+                        files_owner = bind_evidence(database, evidence_root=root(database),
+                            history_database=history if history.exists() else None, paper_selection_owner=True)
+                    else:
+                        files_owner = worker
+                    with files_owner.files as files:
                         files.write(FILE, failure(clock_fn(), source_sha=os.getenv("POROTA_BUILD_SHA"),
                             source_tree=os.getenv("POROTA_CANDIDATE_TREE_SHA"), last_success_at=previous_success),
                             payload_limit=PAYLOAD_LIMIT)

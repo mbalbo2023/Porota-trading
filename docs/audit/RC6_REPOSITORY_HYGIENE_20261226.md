@@ -150,3 +150,9 @@ preserva 170 retirados. Pendientes conservan estado explícito.
 | `docs/auditoria-rc6/rueda-2026-12-04/droplet.md` | — | Sí | MAIN exclusivo/revisar custodia |
 | `docs/auditoria-rc6/rueda-2026-12-04/operaciones.md` | — | Sí | MAIN exclusivo/revisar custodia |
 | `docs/history/README.md` | Sí | Sí | VIGENTE/revisar |
+
+## Actualización 27/12 — fuente main y protección del entorno de producción
+
+[PR #1455](https://github.com/mbalbo2023/Porota-trading/pull/1455) MERGED a `main` en `d53f34648ca5a295f104b424c3d7f89b8d1edf05`: GitHub compare del head verde al merge ahead=1, behind=0, files=[]; policy y workflows leídos desde main conservan `SOURCE_BRIDGE_HOLD`/ref nulo/roles bloqueados. CI de fuente post-merge [52106392832](https://github.com/mbalbo2023/Porota-trading/actions/runs/52106392832) iniciada automáticamente; no release. Main exige PR, tres contexts up-to-date, sin bypass administrativo, sin force-push/delete. Los rulesets adicionales observados no cubren main. La fuente canónica no es todavía autoridad de release.
+
+Con confirmación específica del propietario se restringió el entorno `production` (ID 20448749821) a **una sola rama main, cero tags**, y se deshabilitó bypass administrativo. Antes admitía cualquier rama/tag y bypass. Se verificó persistencia tras recargar la configuración; [registro y límites](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8120004958). No se alteraron secretos, llaves, permisos Actions, reglas de ramas ni Droplet. El entorno sigue sin secrets propios, reviewers o temporizador; las credenciales de alcance repositorio y prerrequisitos de revocación física/no sesiones anteriores son P0 no resueltos. No presentar este ajuste como autoridad exclusiva ni GO.

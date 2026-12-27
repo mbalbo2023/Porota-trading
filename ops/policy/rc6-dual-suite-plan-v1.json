@@ -350,12 +350,12 @@
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 17,
-      "declared_selector_sha256": "3077c479eb5dc36302c209d2c722db30e2ad1ff163f4423a2a221ef6bba63f6a",
+      "declared_selector_count": 21,
+      "declared_selector_sha256": "bc09a0db350eb1109d4d092eb99e8ba99ee9a0ffab973114e29493c961ba434b",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_docs_authority.py",
-      "source_blob": "a6cfd9058e8402ba841754745a7e20b52488ee15",
-      "source_sha256": "78f29b497d48440ef0ccd8a58dc96c52caf17914acad19ab0ec483ec2d67d875",
+      "source_blob": "b385fe3bb7ee5b9c9654b47a2ce32964c217d8ef",
+      "source_sha256": "196fc7866d2e85bac5a21c9764a4a5457a365884c43c01f0d37fbd1a11022f19",
       "whole_historical": false
     },
     {

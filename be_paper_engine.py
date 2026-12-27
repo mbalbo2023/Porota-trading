@@ -29,6 +29,8 @@ from bt_caucion_paper import (CaucionBook, init_schema as init_financial_schema,
 import cc_spot_liquidity as spot_liquidity
 import cd_spot_ledger as spot_ledger
 from rc6_operator_family_hold import paper_entry_hold_reason
+from rc6_market_quote_contract import D, Quote
+from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
 from rc6_performance.lineage import trace_spot_signal, mark as mark_lineage, native_clock
 from rc6_performance.writer_timing import WriterTiming
 
@@ -158,95 +160,8 @@ def _withheld_exit_shadow(q, at):
             "missing_inputs": missing}
 
 
-def D(value, default="0") -> Decimal:
-    try:
-        result = Decimal(str(value))
-        return result if result.is_finite() else Decimal(default)
-    except Exception:
-        return Decimal(default)
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-
-@dataclass(frozen=True)
-class Quote:
-    symbol: str
-    asset_class: str
-    settlement: str
-    last: Decimal
-    bid: Decimal
-    ask: Decimal
-    bid_size: Decimal
-    ask_size: Decimal
-    observed_at: str
-    contract: Optional[InstrumentContract] = None
-    currency: Optional[str] = None
-    market: Optional[str] = None
-    metadata_source: Optional[str] = None
-    opening_block_reason: str = ""
-    book_at: Optional[str] = None
-    trade_at: Optional[str] = None
-    last_kind: str = "UNKNOWN"
-    # Optional diagnostic SHA from a freshly CAPTURED native PPI Book1 event.
-    # Not a PPI signature or an admission authority.
-    ppi_book1_event_sha256: Optional[str] = None
-    ppi_native_rest_book: Optional[dict] = None
-    iol_trade_evidence: Optional[dict] = None
-    iol_native_rest_book: Optional[dict] = None
-    a3_book_evidence: Optional[dict] = None
-
-    def time_error(self, as_of, *, require_trade=False, max_age_seconds=120,
-                   max_trade_age_seconds=None):
-        """Validate native clocks or a separately qualified sequenced snapshot.
-
-        Un libro fresco sirve para salir aunque el último negocio sea antiguo.
-        Para una entrada por señal, también se exige último negocio fresco.
-        """
-        try:
-            at = utc_microseconds(as_of)
-            received = utc_microseconds(self.observed_at)
-            if not 0 <= at - received <= D(max_age_seconds) * 1_000_000:
-                return "RECEIPT_STALE_OR_FUTURE"
-            if self.metadata_source == "A3_VISOR_SEQUENCED":
-                from porota_mode_manager import PAPER_DEFAULTS
-                from rc6_futures_visor import book_clock_error
-
-                error = book_clock_error(
-                    vars(self), as_of, book_seconds=max_age_seconds,
-                    trade_seconds=(max_trade_age_seconds if max_trade_age_seconds is not None
-                                   else int(PAPER_DEFAULTS["PAPER_TRADE_MAX_AGE_SECONDS"])),
-                )
-                if error:
-                    return error
-            fields = [(self.book_at, "BOOK", max_age_seconds)]
-            if require_trade:
-                if self.last_kind != "TRADE":
-                    return "LAST_IS_NOT_A_TRADE"
-                fields.append((self.trade_at, "TRADE",
-                               max_age_seconds if max_trade_age_seconds is None
-                               else max_trade_age_seconds))
-            for value, label, allowed_age in fields:
-                if not value:
-                    return label + "_TIME_MISSING"
-                source_at = utc_microseconds(value)
-                if source_at > received or source_at > at:
-                    return label + "_TIME_FUTURE"
-                if at - source_at > D(allowed_age) * 1_000_000:
-                    return label + "_STALE"
-        except (ValueError, TypeError):
-            return "INVALID_OR_NAIVE_TIMESTAMP"
-        return ""
-
-    def monetary_identity(self):
-        currency = cash_currency(self.currency)
-        market = str(self.market or "").strip().upper()
-        if not market or market == "UNKNOWN":
-            raise ValueError("Falta mercado confirmado de la cotización")
-        if self.contract and (self.contract.currency != currency or self.contract.market != market):
-            raise ValueError("Moneda/mercado de la cotización contradice el contrato")
-        return currency, market
 
 
 def _evidence_safe(value, *, field_name=""):
@@ -888,34 +803,8 @@ class PaperStore:
                           (now_iso(), SOURCE, "IOL_EXIT_BOOK_PERSISTED", paper_id,
                            json.dumps(receipt, separators=(",", ":"), allow_nan=False)))
 
-    @staticmethod
-    def latest_quote_row(connection, position):
-        identity = tuple(position.get(k) for k in
-                         ("symbol", "asset_class", "settlement", "currency", "market"))
-        if any(not value or value == "UNKNOWN" for value in identity):
-            return None
-        # La última respuesta recibida gana: una respuesta vacía/no válida no
-        # permite rescatar silenciosamente una punta anterior que ya desapareció.
-        return connection.execute("""SELECT * FROM market_snapshots WHERE symbol=? AND asset_class=?
-              AND settlement=? AND currency=? AND market=? ORDER BY id DESC LIMIT 1""",
-              identity).fetchone()
-
-    @staticmethod
-    def quote_from_snapshot(row):
-        if not row:
-            return None
-        values = dict(row)
-        spec = json.loads(values["contract_json"]) if values["contract_json"] else None
-        return Quote(**{k: values[k] for k in ("symbol", "asset_class", "settlement", "observed_at", "currency", "market",
-                                             "book_at", "trade_at", "last_kind", "metadata_source", "opening_block_reason")},
-                     **{k: D(values[k]) for k in ("last", "bid", "ask", "bid_size", "ask_size")},
-                     contract=InstrumentContract(**spec) if spec is not None else None,
-                     ppi_native_rest_book=json.loads(values["ppi_native_rest_book"])
-                     if values.get("ppi_native_rest_book") else None,
-                     iol_trade_evidence=json.loads(values["iol_trade_evidence"])
-                     if values.get("iol_trade_evidence") else None,
-                     iol_native_rest_book=json.loads(values["iol_native_rest_book"])
-                     if values.get("iol_native_rest_book") else None)
+    latest_quote_row = staticmethod(latest_quote_row)
+    quote_from_snapshot = staticmethod(quote_from_snapshot)
 
     def latest_quote(self, position):
         with closing(self.connect()) as c, c:
@@ -2042,7 +1931,7 @@ class PaperBroker:
 
     def _visor_selection_clocks(self, values, q, at):
         """Bind every candidate to the same reviewed DLR book and causal revision."""
-        from rc6_futures_visor import CONTRACTS, SOURCE as visor_source
+        from rc6_a3_book_contract import CONTRACTS, SOURCE as visor_source
 
         if (q.metadata_source != visor_source or not q.contract or q.contract != CONTRACTS.get(q.symbol)
                 or self._future_market_source_error(q, at)
@@ -3080,7 +2969,7 @@ class PaperBroker:
         breakeven = net_loss / (net_loss + max(ZERO, net_reward)) if net_loss > 0 else D(1)
         passed = not cost_error and net_reward > 0 and ratio >= self.min_net_reward_risk
         try:
-            import rc6_cost_settlement_takeprofit_shadow as shadow_costs
+            import rc6_published_cost_diagnostics as shadow_costs
             tax_shadow = shadow_costs.published_cost_diagnostic(net_reward)
         except Exception as exc:
             tax_shadow = {"state": "ERROR", "rate": None, "amount": None,

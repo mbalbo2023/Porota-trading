@@ -21,7 +21,7 @@ from typing import Mapping
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name
 from rc6_fixed_income_event_ledger import (NATIVE_MATURITY_MODE,
                                           paper_entitlement_settlement)
-from rc6_fixed_income_strategy_shadow import ShadowScenario
+from rc6_fixed_income_scenario_contract import ShadowScenario
 
 
 PAPER_ONLY = True

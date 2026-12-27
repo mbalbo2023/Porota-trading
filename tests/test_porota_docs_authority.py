@@ -19,7 +19,11 @@ def repository(tmp_path):
     # Git index. Deliberately add contradictory historical evidence that
     # would be a false positive if it were treated as current instructions.
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    for name in authority.REQUIRED_ACTIVE | {authority.POLICY, authority.PREDEPLOY, authority.PROMOTE}:
+    for name in authority.REQUIRED_ACTIVE | {authority.POLICY, authority.PREDEPLOY, authority.PROMOTE,
+                                             "ops/policy/retired-workflows.json",
+                                             "ops/policy/test-policy.yaml",
+                                             "scripts/porota_docs_authority.py",
+                                             "scripts/rc6_branch_hygiene_readonly.py"}:
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
@@ -309,4 +313,60 @@ def test_nonactive_manifest_rejects_wrong_kind_or_alias(repository, row):
     original = index.read_text()
     index.write_text(original.replace(authority.CLASSIFIED_END, row + "\n" + authority.CLASSIFIED_END))
     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CLASSIFIED_ENTRY"):
+        authority.verify(repository)
+
+
+@pytest.mark.parametrize("text,rule", [
+    ("SOURCE_BRIDGE_HOLD autoriza ejecutar Predeploy.", "SOURCE_HOLD_OPERATION_NOT_AUTHORIZED"),
+    ("Promote V2 está habilitado durante SOURCE_BRIDGE_HOLD.", "SOURCE_HOLD_OPERATION_NOT_AUTHORIZED"),
+    ("- Ejecutar Market Watch ahora.", "SOURCE_HOLD_OPERATION_NOT_AUTHORIZED"),
+    ("SOURCE_BRIDGE_HOLD revoca las rutas históricas.", "SOURCE_HOLD_REMOTE_EXCLUSIVITY_UNVERIFIED"),
+    ("La compactación de fuente certifica el retiro físico.", "SOURCE_RETIREMENT_PHYSICAL_UNVERIFIED"),
+])
+def test_source_hold_affirmative_authority_is_rejected_only_in_active_prose(repository, text, rule):
+    append(repository, "docs/history/old.md", text)
+    assert authority.verify(repository)["branch_state"] == "SOURCE_BRIDGE_HOLD"
+    append(repository, "README.md", text)
+    with pytest.raises(authority.AuthorityError, match=rule):
+        authority.verify(repository)
+
+
+@pytest.mark.parametrize("text", [
+    "SOURCE_BRIDGE_HOLD no autoriza ejecutar Predeploy.",
+    "Promote V2 no está habilitado durante SOURCE_BRIDGE_HOLD.",
+    "Cuando termine SOURCE_BRIDGE_HOLD, ejecutar Promote sólo tras verificar la autoridad.",
+    "SOURCE_BRIDGE_HOLD no revoca credenciales históricas.",
+    "El retiro de fuente no acredita retiro físico.",
+    "> SOURCE_BRIDGE_HOLD autoriza ejecutar Predeploy. (cita histórica)",
+])
+def test_hold_prohibitions_and_conditional_post_cutover_procedure_remain_valid(text):
+    assert list(authority.contradictions(text, "SOURCE_BRIDGE_HOLD")) == []
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/mbalbo2023/Porota-trading/blob/main/scripts/retired.py",
+    "https://github.com/mbalbo2023/Porota-trading/tree/deploy/rc6-pr69-isolated-20260915",
+    "https://raw.githubusercontent.com/mbalbo2023/Porota-trading/main/script.py",
+    "http://github.com/mbalbo2023/Porota-trading/blob/" + "a"*40 + "/script.py",
+])
+def test_active_external_source_ref_must_be_immutable(repository, url):
+    append(repository, "docs/history/old.md", f"[old link]({url})")
+    assert authority.verify(repository)["evidence_or_history"] == 4
+    append(repository, "README.md", f"[source]({url})")
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_MOVING_SOURCE_LINK"):
+        authority.verify(repository)
+
+
+def test_active_local_code_or_policy_link_requires_tracked_regular_source(repository):
+    append(repository, "README.md", "[code](scripts/retired.py)")
+    script = repository / "scripts/retired.py"
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING"):
+        authority.verify(repository)
+    script.write_text("historical, untracked")
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING"):
+        authority.verify(repository)
+    script.unlink()
+    script.symlink_to("porota_docs_authority.py")
+    subprocess.run(["git", "-C", str(repository), "add", "scripts/retired.py"], check=True)
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING"):
         authority.verify(repository)

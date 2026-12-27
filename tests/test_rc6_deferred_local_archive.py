@@ -63,3 +63,73 @@ def test_actual_bridge_archives_raw_atomically_and_restart_recovers(tmp_path,mon
     assert recovery['state']=='LOCAL_ARCHIVE_VERIFIED' and _read_manifest(archived.parent/MANIFEST)['state']=='LOCAL_ARCHIVE_VERIFIED'
     assert archived.exists() and not path.exists()
 
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_last_audited_close_drains_real_journal_but_never_completes_next_generation(tmp_path, monkeypatch, scoped):
+    from datetime import datetime
+    from rc6_shadow_runtime import worker as runtime
+    from rc6_shadow_runtime.daily_work import DailyWork, FILE as DAILY_FILE
+    from rc6_shadow_runtime.deferred_learning import Journal
+    from rc6_paper_operational_selector import run_worker as paper_run
+    for k,v in {'POROTA_BUILD_SHA':SHA,'POROTA_CANDIDATE_TREE_SHA':TREE,'EXECUTION_MODE':'SIMULATION',
+                'REAL_ORDER_CAPABILITY':'BLOCKED','ALLOW_REAL_ORDERS':'false','POROTA_SHADOW_DEFERRED_LEARNING':'true',
+                'POROTA_RC6_MARKET_PROVIDER':'IOL_REST'}.items():monkeypatch.setenv(k,v)
+    monkeypatch.setattr(runtime.os, "nice", lambda _: None)
+    store,_ = make_store(tmp_path, count=1)
+    namespace, source = root(store.path), ledger_source_identity(store.path)
+    learning_root = namespace.parent/"dynamic-shadow"
+    producer = ShadowRuntime(store.path, evidence_root=namespace, source_roots=[], paper_selection_owner=True)
+    consumer = ShadowRuntime(store.path, evidence_root=learning_root, source_roots=[], downstream_paper=True)
+    pre = datetime.fromisoformat("2026-12-30T10:20:00-03:00")
+    at = datetime.fromisoformat("2026-12-30T10:30:01-03:00")
+    close = datetime.fromisoformat("2026-12-30T18:23:00-03:00")
+    session = at.date().isoformat()
+    producer.tick(pre, live_selection=True)
+    with Ledger(namespace, session, source) as ledger:
+        planned = ledger.begin(at)
+        report = producer.tick(at, live_selection=True, planned_attempt=planned)
+        ledger.commit(planned, report)
+        received = read_paper_operational_selection(namespace, as_of=at, include_schedule=True)
+        result = ll.advance_from_paper(consumer, received, clock=lambda:at, stop=Event())
+        assert result["captured"] == 1
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observer_state SET session_state='CLOSED'")
+    before = Path(store.path).read_bytes()
+
+    class Once:
+        done = False
+        def is_set(self): return self.done
+        def wait(self, _): self.done = True
+
+    monkeypatch.setattr(ShadowRuntime, "tick", lambda *a, **kw: pytest.fail("no successor generation"))
+    paper_run(store.path, Once(), clock_fn=lambda:close)
+    seal = planned_session_seal(namespace, session, expected_source_identity=source)
+    assert seal["state"] == "SEALED" and seal["complete"] is True
+    # Prove the exact real worker lane and existing journal bridge operate,
+    # not merely a mocked post-close hook or a newly guessed market session.
+    path = next((namespace.parent/"dynamic-shadow-deferred").glob("*/shadow-cuts.sqlite"))
+    # Even with the real terminal seal, before the native postclose cushion,
+    # on a known holiday, and on unaudited future dates, replay stays denied.
+    for not_due in ("2026-12-30T18:22:59-03:00", "2026-12-31T18:23:00-03:00",
+                    "2027-01-04T18:23:00-03:00"):
+        denied = ll.progress_deferred_close(consumer, clock=lambda:datetime.fromisoformat(not_due), stop=Event())
+        assert denied["active"] is True and denied["status"] == "DEFERRED_POSTCLOSE_GUARD"
+        assert path.exists() and not Journal.bridge_exists(path)
+    from rc6_shadow_runtime.learning_clock import PhaseRunScope, PhaseRunExit
+    scope=PhaseRunScope(session,"POSTCLOSE_BATCH") if scoped else None
+    result=runtime.run_worker(store.path, Once(), clock_fn=lambda:close, downstream_paper=True, phase_scope=scope)
+    assert result is (PhaseRunExit.FAIL_CLOSED if scoped else None)
+    archived = namespace.parent/"dynamic-shadow-deferred-archive"/path.parent.name/path.name
+    assert archived.is_file() and Journal.bridge_exists(archived) and not path.exists()
+    state = DailyWork(learning_root)
+    assert state.files.read(DAILY_FILE)["state"] == "ACTIVE"
+    assert state.files.read(ll.DEFERRED_STATUS_FILE)["status"] == "DEFERRED_CLOSE_BRIDGED"
+    assert state.files.read("status.json")["status"] == "FAIL_CLOSED"
+    assert not state.files.path("CURRENT.json").exists()
+    assert not state.files.path("postclose-parked.json").exists()
+    assert Path(store.path).read_bytes() == before
+    # Neither an unaudited next day nor a restart of ambiguous ACTIVE can
+    # authorize a fresh generation or relabel the bridge as full completion.
+    assert DailyWork(learning_root).admit(close) is None
+    assert DailyWork(learning_root).admit("2027-01-04T18:23:00-03:00") is None

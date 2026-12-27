@@ -196,7 +196,8 @@ def test_worker_legacy_real_open_path_independent_of_missing_selector(tmp_path,m
     ticks=[]
     fake=SimpleNamespace(market_provider="IOL_REST",_continue_legacy_cases=lambda at:calls.append(at),
                          tick=lambda *a,**kw:pytest.fail("Full OPEN tick forbidden"))
-    monkeypatch.setattr(runtime,"ShadowRuntime",lambda *a,**kw:fake)
+    monkeypatch.setattr(runtime,"ShadowRuntime",lambda *a,**kw:pytest.fail("analytic OPEN construction forbidden"))
+    monkeypatch.setattr(runtime,"OpenCapture",lambda *a,**kw:fake)
     monkeypatch.setattr(runtime.os,"nice",lambda *_:0)
     class Stop:
         def is_set(self):return bool(ticks)

@@ -300,3 +300,64 @@ def test_report_and_backup_namespaces_do_not_collide_for_two_databases(tmp_path)
     assert first != second
     assert first.parent == second.parent == tmp_path/'artifacts'
     assert not list(tmp_path.iterdir())
+
+
+def test_workspace_identity_port_preserves_frozen_source_receipt_and_legacy_default(tmp_path, monkeypatch):
+    """Exact identity fixture captured before extraction on 06495352."""
+    from rc6_dynamic_universe.common import digest
+    from rc6_workspace_identity_contract import (
+        artifact_root_for_path, checked_path, identity_from_connection,
+    )
+    from rc6_paper_selection_contract import ledger_source_identity, root
+    from rc6_paper_selection_reader import paper_selection_source_identity
+    from rc6_dynamic_universe.promotion import RuntimeCapacityController
+
+    path = tmp_path / "observer_v17.db"
+    with closing(sqlite3.connect(path)) as c, c:
+        c.execute("CREATE TABLE paper_workspace(id INTEGER PRIMARY KEY,namespace TEXT,dataset_id TEXT,"
+                  "created_at TEXT,origin TEXT,imported_legacy INTEGER,initial_capital_json TEXT)")
+        c.execute("INSERT INTO paper_workspace VALUES(1,?,?,?,?,0,?)",
+                  ("POROTA_PAPER_V17_FRESH", "12345678-1234-4234-9234-123456789abc",
+                   "2026-10-29T12:00:00+00:00", "FRESH_EMPTY",
+                   '{"ARS":"1000000","USD":"0","USD_CCL":"0","USD_MEP":"0"}'))
+        c.execute("CREATE TABLE observer_state(id INTEGER PRIMARY KEY,mode TEXT,real_orders_sent INTEGER)")
+        c.execute("INSERT INTO observer_state VALUES(1,?,0)", ("PRODUCTION_PAPER",))
+    before = path.read_bytes()
+    assert workspace.checked_path is checked_path
+    assert workspace.identity_from_connection is identity_from_connection
+    assert checked_path(path) == path.resolve()
+    expected_root = path.parent / "artifacts" / path.name
+    assert artifact_root_for_path(path) == workspace.artifact_root(path) == expected_root
+    assert root(path) == expected_root / "paper-operational-selection"
+
+    # Preserve the old composition/default seam: no new env lookup or extra
+    # path check is added after an already validated default database_path.
+    monkeypatch.setattr(workspace, "database_path", lambda: path)
+    assert workspace.artifact_root() == expected_root
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as c:
+        c.execute("PRAGMA query_only=ON")
+        identity = identity_from_connection(c)
+        assert digest(identity) == "7cad31bff6857e7922ebc1baafba131122becbc855a6cdc160ecccbb917bd55d"
+        stat = path.stat()
+        expected_source = digest({"dataset": identity["dataset_id"], "path": str(path.resolve()),
+                                  "inode": stat.st_ino, "device": stat.st_dev})
+        assert paper_selection_source_identity(path, c) == expected_source
+    assert ledger_source_identity(path) == expected_source
+    controller = RuntimeCapacityController(path, environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"})
+    assert expected_root / "ppi-budget/global.sqlite" in controller.protected_paths
+    assert path.read_bytes() == before
+    assert not expected_root.exists()
+
+    with pytest.raises(ValueError, match="PAPER_V17_LEGACY_PATH_FORBIDDEN"):
+        artifact_root_for_path(tmp_path / "observer_production.db")
+    missing = tmp_path / "missing.db"
+    assert artifact_root_for_path(missing) == tmp_path / "artifacts" / missing.name
+    assert not missing.exists()
+    orphan = Path(str(missing) + "-wal")
+    orphan.write_bytes(b"fixture")
+    with pytest.raises(ValueError, match="PAPER_V17_ORPHAN_SIDECAR_FORBIDDEN"):
+        artifact_root_for_path(missing)
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(path)
+    with pytest.raises(ValueError, match="PAPER_V17_DATABASE_ALIAS_FORBIDDEN"):
+        artifact_root_for_path(alias)

@@ -28,7 +28,7 @@ from rc6_fund_source_quarantine import SETTLEMENT_RECEIPT_REQUIRED
 from rc6_iol_debt_nominals import ADAPTIVE_FLOW_SOURCE, LEGACY_FLOW_SOURCE
 from rc6_paper_family_lifecycle import FCI_CALENDAR_AUTHORITY_ERROR
 from .persistence import FrozenJSONDict
-from .source_authority import VERSION as SOURCE_POLICY_VERSION, resolve_field
+from rc6_source_authority_contract import VERSION as SOURCE_POLICY_VERSION, resolve_field
 
 MAX_ROWS = 20000
 QUERY_BUDGET_SECONDS = 0.5

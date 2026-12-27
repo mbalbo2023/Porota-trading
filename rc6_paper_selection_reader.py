@@ -77,7 +77,7 @@ def _retention(receipt, cut):
 
 def paper_selection_source_identity(database, connection):
     """Bind selection to the actual verified PAPER dataset in the caller's read snapshot."""
-    from cg_paper_workspace import checked_path, identity_from_connection
+    from rc6_workspace_identity_contract import checked_path, identity_from_connection
     path = checked_path(database)
     dataset = identity_from_connection(connection)["dataset_id"]
     state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()

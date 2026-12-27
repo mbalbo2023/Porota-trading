@@ -51,6 +51,15 @@ FUND_MARKER = ("IOL_FUND_COLLECTION=UPDATED CALLS=36 OAUTH=0 STEPS=18 OBSERVED=1
                "NAV_VALUES=0 REMAINING=0 REASON=FCI_NATIVE_STEP_OBSERVED CHECKED_AT=2026-12-08T15:00:00+00:00\n")
 
 
+def frozen_scheduler_time(iso):
+    stamp = datetime.fromisoformat(iso)
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.astimezone(tz) if tz is not None else stamp.replace(tzinfo=None)
+    return patch.object(jobs, "datetime", FrozenClock)
+
+
 class DispatcherTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -70,6 +79,47 @@ class DispatcherTests(unittest.TestCase):
         self.manager = types.SimpleNamespace(
             docker=types.SimpleNamespace(call=lambda *args, **kwargs: self.calls.append(args), command_result=command_result),
             check_role=lambda current, role: {"State": {"Running": True}})
+
+    def test_private_phase_gate_rejects_stale_or_direct_invocations_without_docker(self):
+        candle = "porota-candle-integrity-rc6.service"
+        full = "porota-full-db-integrity-rc6.service"
+        cases = [
+            (candle, "2026-12-25T12:00:00-03:00", "NON_TRADING_DAY", 0),
+            (full, "2026-12-30T12:00:00-03:00", "OUTSIDE_DB_POSTCLOSE", 0),
+            (full, "2026-12-30T23:45:00-03:00", "OUTSIDE_DB_POSTCLOSE", 0),
+            (jobs.INMARKET, "2026-12-30T10:29:59-03:00", "OUTSIDE_COLLECTOR_WINDOW", 0),
+            (jobs.INMARKET, "2026-12-30T17:00:00-03:00", "OUTSIDE_COLLECTOR_WINDOW", 0),
+            *((unit, "2027-01-05T12:00:00-03:00", "CALENDAR_YEAR_UNVERIFIED", 2)
+              for unit in (candle, full, jobs.INMARKET)),
+        ]
+        for unit, stamp, reason, code in cases:
+            with self.subTest(unit=unit, stamp=stamp), frozen_scheduler_time(stamp), \
+                    patch.object(jobs, "read_release_state", return_value=(self.current, {})), \
+                    patch.object(jobs, "verified_host", side_effect=AssertionError("not due: no Docker")):
+                result = jobs.run_job(unit, root=self.root, identity=self.identity)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["source_sha"], self.current["source_sha"])
+                self.assertEqual(result["image_id"], self.current["image_id"])
+                self.assertEqual(result["exit_code"], code)
+                self.assertEqual(result["state"], "BLOQUEADO" if code else "NOT_DUE")
+                self.assertEqual(result["commands"], [])
+                self.assertEqual(self.calls, [])
+
+    def test_private_phase_gate_exact_known_boundaries_and_other_owners_untouched(self):
+        candle = "porota-candle-integrity-rc6.service"
+        full = "porota-full-db-integrity-rc6.service"
+        for unit, stamp in ((candle, "2026-12-30T23:45:00-03:00"),
+                            (full, "2026-12-30T23:20:00-03:00"),
+                            (jobs.INMARKET, "2026-12-30T10:30:00-03:00"),
+                            (jobs.INMARKET, "2026-12-30T16:59:59-03:00")):
+            self.assertIsNone(jobs.scheduled_phase_denial(unit, datetime.fromisoformat(stamp)))
+        unknown = datetime.fromisoformat("2027-01-05T12:00:00-03:00")
+        for unit in (jobs.PREOPEN, jobs.INTROSPECTION, jobs.PUBLISH, jobs.POSTCLOSE,
+                     jobs.IOL_COLLECTOR, jobs.IOL_HEALTH):
+            self.assertIsNone(jobs.scheduled_phase_denial(unit, unknown))
+        result = jobs.scheduled_phase_denial(candle, datetime(2026, 12, 30))
+        self.assertEqual(result["reason"], "CLOCK_MISSING_TIMEZONE")
+        self.assertEqual(result["exit_code"], 2)
 
     def test_stopped_shadow_does_not_veto_scheduled_paper_work(self):
         self.current.update(shadow_isolated=True, daemon_id="fixture")
@@ -553,6 +603,7 @@ class DispatcherTests(unittest.TestCase):
             with self.subTest(arguments=bad), self.assertRaisesRegex(host.Hold, "SCHEDULER_DOCKER_BRIDGE_SCOPE"):
                 jobs.publisher_command(bad)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_only_introspection_preserves_its_classified_critical_exit_two(self):
         def run(command, **kwargs):
             self.calls.append((command, kwargs["timeout"]))
@@ -567,6 +618,7 @@ class DispatcherTests(unittest.TestCase):
             with self.assertRaisesRegex(host.Hold, "DOCKER_COMMAND_FAILED"):
                 jobs.run_job("porota-candle-integrity-rc6.service", root=self.root, identity=self.identity)
 
+    @frozen_scheduler_time("2026-12-30T23:21:00-03:00")
     def test_full_integrity_preserves_its_existing_fifteen_minute_limit(self):
         def call(*command, **kwargs):
             self.assertEqual(kwargs["timeout"], 900)
@@ -575,6 +627,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "database_snapshot", return_value={}):
             jobs.run_job("porota-full-db-integrity-rc6.service", root=self.root, identity=self.identity)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_uses_the_sample_source_of_the_verified_release(self):
         (self.identity.state / "inmarket-baseline-20260917").write_text("42\n")
         for profile, source, baseline in (({"market_provider": "IOL_REST"}, "IOL_REST_TRADE_SAMPLE", ()),
@@ -589,6 +642,7 @@ class DispatcherTests(unittest.TestCase):
                     "--sample-source", source, "--summary-path", "/app/data/validation/candle_inmarket_latest.json",
                     "--journal-receipt"))
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_iol_does_not_need_a_legacy_baseline_file(self):
         self.current["market_provider"] = "IOL_REST"
         with patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
@@ -596,6 +650,7 @@ class DispatcherTests(unittest.TestCase):
              patch.object(jobs, "read_regular", side_effect=AssertionError("unexpected cursor read")):
             self.assertEqual(jobs.run_job(jobs.INMARKET, root=self.root, identity=self.identity)["exit_code"], 0)
 
+    @frozen_scheduler_time("2026-12-30T15:00:00+00:00")
     def test_inmarket_journals_separate_red_and_green_checks_when_latest_file_is_replaced(self):
         self.current["market_provider"] = "IOL_REST"
         latest = self.root / "private-summary.json"

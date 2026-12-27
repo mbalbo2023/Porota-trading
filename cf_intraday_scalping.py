@@ -1108,7 +1108,7 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
     action = "HOLD"
     score = Decimal("0")
     economics = {"binding": True, "execution_enabled": False, "passed": False}
-    from be_paper_engine import PaperStore
+    from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
     iol = iol_windows is not None
     window = iol_windows.get(identity) if iol else None
     with store.connect() as connection:
@@ -1128,7 +1128,7 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
               (*identity, _stamp(aware_datetime(at)-timedelta(minutes=45)), _stamp(at), _stamp(at), _stamp(at),
                warmup_after, warmup_after)).fetchall()
             points = list(reversed(points))
-        quote = PaperStore.latest_quote_row(connection, _quote_identity(record))
+        quote = latest_quote_row(connection, _quote_identity(record))
     # The scanner can publish between selection and this second read. Never
     # backdate that pair into the decision or recover an older superseded book.
     if iol and (error := _iol_input_clock_error(quote, at, points)):
@@ -1160,7 +1160,7 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
         reason = "NO_CURRENT_BOOK"
     else:
         try:
-            executable_quote = PaperStore.quote_from_snapshot(quote)
+            executable_quote = quote_from_snapshot(quote)
             if iol:
                 from am_us_equity_calendar_rc6 import cedear_opening_gate
                 allowed, calendar_reason = cedear_opening_gate(record["instrument_type"], aware_datetime(at))
@@ -1256,7 +1256,7 @@ def _record_native_entry_snapshot(connection, record, points, quote, contract, *
                                   action, score, reason, economics, evaluated):
     """Same native writer/input vector; telemetry has no execution callback."""
     from rc6_dynamic_universe.common import digest
-    from rc6_shadow_runtime.entry_signals import native_entry_snapshot, NATIVE_INPUT_SCHEMA
+    from rc6_native_entry_evidence import native_entry_snapshot, NATIVE_INPUT_SCHEMA
     key = "scalping-native:" + digest(_identity(record)) + ":" + evaluated + ":" + str(quote.get("book_at"))
     config = {"version": "SCALPING_HF3_NATIVE_V2", "samples": 15, "window_minutes": 45,
         "min_net_margin": os.getenv("PAPER_SCALPING_MIN_NET_MARGIN", "0.005"),
@@ -1324,7 +1324,7 @@ def promote_paper_candidate(store, record, *, at):
     # weekend/holiday/after-close caller tries to promote that evidence.
     if not _market_open(at):
         return "OUTSIDE_SCALPING_PAPER_SESSION"
-    from be_paper_engine import PaperStore
+    from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
     identity = _identity(record)
     with store.connect() as connection:
         register_exact_time(connection)
@@ -1336,7 +1336,7 @@ def promote_paper_candidate(store, record, *, at):
                 continue
         if scalp_open >= int(os.getenv("PAPER_SCALPING_MAX_OPEN_POSITIONS", "1")):
             return "SCALPING_POSITION_LIMIT"
-        quote_row = PaperStore.latest_quote_row(connection, _quote_identity(record))
+        quote_row = latest_quote_row(connection, _quote_identity(record))
         candidate = connection.execute("""SELECT * FROM scalping_candidates
           WHERE symbol=? AND asset_class=? AND market=? AND currency=? AND settlement=?
           ORDER BY id DESC LIMIT 1""", identity).fetchone()
@@ -1346,7 +1346,7 @@ def promote_paper_candidate(store, record, *, at):
         if iol:
             if stream_receipt is not None:
                 try:
-                    q = PaperStore.quote_from_snapshot(quote_row)
+                    q = quote_from_snapshot(quote_row)
                 except (ValueError, TypeError):
                     return "SCALPING_BOOK_CONTRACT_INVALID"
                 window = iol_intraday.read_frozen_stream_window(connection, stream_receipt, identity, at, q)
@@ -1376,7 +1376,7 @@ def promote_paper_candidate(store, record, *, at):
     if not 0 <= candidate_age <= INTRADAY_SOURCE_MAX_AGE_SECONDS:
         return "STALE_SCALPING_CANDIDATE"
     try:
-        q = PaperStore.quote_from_snapshot(quote_row)
+        q = quote_from_snapshot(quote_row)
     except (ValueError, TypeError):
         return "SCALPING_BOOK_CONTRACT_INVALID"
     try:
@@ -1571,7 +1571,7 @@ def _iol_unseen_first(priority, clocks, evaluated, paper_priority):
 
 
 def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=None):
-    from be_paper_engine import PaperStore
+    from rc6_quote_snapshot_read_contract import latest_quote_row, quote_from_snapshot
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_readonly_unix_transport import SharedFeedUnavailable
 
@@ -1579,7 +1579,7 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
     if not priority or not callable(receive):
         return {}
     with closing(store.connect()) as connection:
-        snapshots = {key: PaperStore.latest_quote_row(connection, dict(zip(
+        snapshots = {key: latest_quote_row(connection, dict(zip(
             ("symbol", "asset_class", "market", "currency", "settlement"), key))) for key in priority}
     vetoes = {}
     for key in priority:
@@ -1587,7 +1587,7 @@ def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=Non
             rows, generation = receive(key)
             snapshot = snapshots[key]
             clock_error = _iol_input_clock_error(snapshot, at)
-            quote = PaperStore.quote_from_snapshot(snapshot) if snapshot and not clock_error else None
+            quote = quote_from_snapshot(snapshot) if snapshot and not clock_error else None
             live = iol_intraday.stream_window(rows, generation, key, at, quote=quote)
         except (IOLRestError, SharedFeedUnavailable, ValueError, TypeError, ArithmeticError):
             live = None

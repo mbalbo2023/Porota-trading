@@ -21,7 +21,7 @@ import traceback
 from types import MappingProxyType, SimpleNamespace
 
 from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
-from rc6_observation_clock import session_context
+from rc6_observation_clock import completed_session_today, session_context
 from rc6_dynamic_universe.common import digest, stamp
 from rc6_dynamic_universe.live import run_shadow
 from rc6_dynamic_universe.runtime import read_runtime
@@ -30,7 +30,8 @@ from .persistence import (EvidenceFiles, EvidencePayloadLimit, canonical_ascii_c
                           checkpoint_ascii_chunks)
 from .audit_spool import AuditSpool
 from . import cold_audit, preopen_revision
-from .learning_clock import downstream_learning_closed, postclose_session, workload_reason
+from .learning_clock import (downstream_learning_closed, postclose_session, workload_reason,
+                             PhaseRunScope, PhaseRunExit, phase_run_scope_permits)
 from .daily_work import DailyWork
 from .checkpoint_parts import CheckpointParts
 from .timing import (POLL_SECONDS, PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
@@ -127,22 +128,26 @@ def _closed_equity_input(c, at, limit):
             tuple(sorted((currency, value) for currency, (_, value) in latest.items())))
 
 
-def _capacity_protected_inputs(worker):
+def capacity_protected_inputs(controller, root):
     """Use the same exact ownership exception for protection and CLOSED input proof."""
-    capacity_protected = worker.capacity_controller.protected_paths
-    configured_shadow = worker.capacity_controller.environ.get("POROTA_CAPACITY_SHADOW_PATH")
-    owned_latest = (worker.root / "latest.json.gz").absolute()
+    capacity_protected = controller.protected_paths
+    configured_shadow = controller.environ.get("POROTA_CAPACITY_SHADOW_PATH")
+    owned_latest = (root / "latest.json.gz").absolute()
     if configured_shadow and Path(configured_shadow).absolute() == owned_latest:
         # The factual selectors read this worker's own output. Only that
         # exact output role is writable; a policy/report/approval sharing
         # the same path remains protected, as do aliases handled by files.
-        other_inputs = {Path(v).absolute() for k, v in worker.capacity_controller.environ.items()
+        other_inputs = {Path(v).absolute() for k, v in controller.environ.items()
             if k.startswith("POROTA_CAPACITY_") and k.endswith("_PATH")
             and k != "POROTA_CAPACITY_SHADOW_PATH" and v}
         capacity_protected = [p for p in capacity_protected
             if p.absolute() != owned_latest or p.absolute() in other_inputs]
     return capacity_protected
 
+
+
+def _capacity_protected_inputs(worker):
+    return capacity_protected_inputs(worker.capacity_controller, worker.root)
 
 # Bound only fallback work for uncertain settled CLOSED evidence. Genuine
 # changed native proof or known learning backlog retains the original cadence.
@@ -889,6 +894,115 @@ def _stage_preopen_rows(report, spool):
         wrapper['rows'] = nodes[key]
 
 
+def bind_evidence(database, *, evidence_root=None, history_database=None,
+                  source_roots=None, capacity_path=None, maximum_bytes=128 * 1024**2,
+                  paper_selection_owner=False, downstream_paper=False):
+    """One exact custody boundary for PAPER, CLOSED analytics and OPEN capture."""
+    if paper_selection_owner:
+        from rc6_workspace_identity_contract import checked_path
+        database = checked_path(database).resolve(strict=True)
+    else:
+        database = Path(database).resolve(strict=True)
+    history_database = Path(history_database).resolve() if history_database else None
+    evidence_root = Path(evidence_root or (str(database) + ".shadow"))
+    data_root = Path(os.getenv("DATA_DIR", str(database.parent.parent)))
+    source_roots = list(dict.fromkeys(Path(p).resolve() for p in (
+        source_roots if source_roots is not None else
+        [data_root / "market", database.parent.parent / "market",
+         Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(data_root / "market")))])))
+    capacity_path = Path(capacity_path) if capacity_path else None
+    from rc6_dynamic_universe.promotion import capacity_controller_from_environment
+    controller = capacity_controller_from_environment(database)
+    market_provider = controller.environ.get("POROTA_RC6_MARKET_PROVIDER", "PPI")
+    if paper_selection_owner or downstream_paper:
+        from rc6_paper_selection_contract import root
+        if (market_provider != "IOL_REST" or
+                (evidence_root.resolve() == root(database).resolve()) is not paper_selection_owner):
+            raise ValueError("PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID")
+    all_source_paths = {source: [root / name for root in source_roots]
+                        for source, name in SOURCE_FILES.items()}
+    configured_iol = os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "").strip()
+    if configured_iol:
+        all_source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
+    # PAPER samples native IOL from the ledger/runtime. The rotating audit
+    # cache is not a native strategy sample. Only public BYMA is an external
+    # observation input for the independent PAPER selector.
+    source_paths = {"BYMA": all_source_paths["BYMA"]} if paper_selection_owner else all_source_paths
+    # Excluding a read never removes input no-write protection.
+    source_inputs = [p for paths in all_source_paths.values() for p in paths]
+    source_inputs += [root / "rc6_ppi_capacity_latest.json" for root in source_roots]
+    if paper_selection_owner:
+        from rc6_workspace_identity_contract import artifact_root_for_path
+        shadow_root = (artifact_root_for_path(database)/"dynamic-shadow").resolve()
+        if any(p.resolve().is_relative_to(shadow_root) for p in source_inputs):
+            raise ValueError("PAPER_SELECTION_SHADOW_ANALYTICS_SOURCE_FORBIDDEN")
+    protected = ([database, history_database, capacity_path] + source_inputs
+                 + capacity_protected_inputs(controller, evidence_root))
+    files = EvidenceFiles(evidence_root, protected=protected, maximum_bytes=maximum_bytes)
+    return SimpleNamespace(database=database, history_database=history_database,
+        root=evidence_root, source_roots=source_roots, capacity_path=capacity_path,
+        capacity_controller=controller, market_provider=market_provider,
+        source_paths=source_paths, source_inputs=source_inputs, files=files,
+        all_source_paths=all_source_paths)
+
+
+def continue_legacy_cases(self, at):
+    # Preserve actual OPEN evidence for existing SHADOW obligations only.
+    # Neither family valuation nor tenure scoring executes in this lane.
+    from . import family_execution, legacy_family, tenure
+    from rc6_paper_selection_contract import ledger_source_identity
+    if (self.paper_selection_owner or not self.downstream_paper or self.market_provider != "IOL_REST"
+            or session_context(at)["phase"] != "OPEN"):
+        return
+    if not any(self.files.path(name).is_file() for name in (family_execution.JOURNAL, tenure.FILE)):
+        return
+    dataset = ledger_source_identity(self.database)
+    with self.files as files:
+        try:
+            family = legacy_family.capture(files, self.source_paths, at, dataset=dataset)
+            if family["active"] or family["status"] not in ("NO_EXISTING_CASES", "NOT_DUE"):
+                LOG.info("SHADOW_LEGACY_FAMILY_CAPTURE status=%s backlog=%s gaps=%s provider_requests=0",
+                         family["status"], family.get("backlog"), family.get("gaps"))
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+            LOG.warning("SHADOW_LEGACY_FAMILY_CAPTURE_UNAVAILABLE")
+        try:
+            path = files.path(tenure.FILE)
+            if path.is_file():
+                stat = path.stat()
+                token = (dataset, stamp(at).astimezone(TZ).date(), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                if token != self._legacy_tenure_no_due:
+                    result = tenure.continue_due(files, self.database, at, dataset)
+                    if result["due"] or str(result.get("status", "")).startswith("NO_VERIFICADO"):
+                        LOG.info("SHADOW_LEGACY_TENURE_CAPTURE status=%s due=%s captured=%s provider_requests=0",
+                                 result.get("status"), result["due"], result.get("captured"))
+                    elif result["due"] == 0:
+                        self._legacy_tenure_no_due = token
+        except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
+            LOG.warning("SHADOW_LEGACY_TENURE_CAPTURE_UNAVAILABLE")
+
+
+
+class OpenCapture:
+    """No analytic ownership: retain only inputs needed by causal capture."""
+    __slots__ = ("database", "root", "files", "source_paths", "_legacy_tenure_no_due")
+    market_provider = "IOL_REST"
+    downstream_paper = True
+    paper_selection_owner = False
+
+    def __init__(self, database, *, evidence_root, history_database=None):
+        binding = bind_evidence(database, evidence_root=evidence_root,
+                                history_database=history_database, downstream_paper=True)
+        self.database = binding.database
+        self.root = binding.root
+        self.files = binding.files
+        self.source_paths = binding.source_paths
+        self._legacy_tenure_no_due = None
+        # No retained capacity controller, runtime/report configuration or
+        # analytics checkpoint. Protection of their paths is still identical.
+
+    _continue_legacy_cases = continue_legacy_cases
+
+
 class ShadowRuntime:
     def __init__(self, database, *, evidence_root=None, history_database=None,
                  source_roots=None, capacity_path=None, policies=None,
@@ -914,53 +1028,23 @@ class ShadowRuntime:
         if type(spool_audit) is not bool:
             raise ValueError('SHADOW_SPOOL_MODE_INVALID')
         self.spool_audit = spool_audit
-        if paper_selection_owner:
-            from cg_paper_workspace import checked_path
-            self.database = checked_path(database).resolve(strict=True)
-        else:
-            self.database = Path(database).resolve(strict=True)
-        self.history_database = Path(history_database).resolve() if history_database else None
-        self.root = Path(evidence_root or (str(self.database) + ".shadow"))
-        data_root = Path(os.getenv("DATA_DIR", str(self.database.parent.parent)))
-        self.source_roots = list(dict.fromkeys(Path(p).resolve() for p in (
-            source_roots if source_roots is not None else
-            [data_root / "market", self.database.parent.parent / "market",
-             Path(os.getenv("POROTA_IOL_SHADOW_ROOT", str(data_root / "market")))])))
-        self.capacity_path = Path(capacity_path) if capacity_path else None
+        binding = bind_evidence(database, evidence_root=evidence_root,
+            history_database=history_database, source_roots=source_roots,
+            capacity_path=capacity_path, maximum_bytes=maximum_bytes,
+            paper_selection_owner=paper_selection_owner, downstream_paper=downstream_paper)
+        self.database = binding.database
+        self.history_database = binding.history_database
+        self.root = binding.root
+        self.source_roots = binding.source_roots
+        self.capacity_path = binding.capacity_path
         self.policies = policies or {}
-        from rc6_dynamic_universe.promotion import capacity_controller_from_environment
-        self.capacity_controller = capacity_controller_from_environment(self.database)
-        self.market_provider = self.capacity_controller.environ.get("POROTA_RC6_MARKET_PROVIDER", "PPI")
-        if paper_selection_owner or downstream_paper:
-            from rc6_paper_selection_contract import root
-            if (self.market_provider != "IOL_REST" or
-                    (self.root.resolve() == root(self.database).resolve()) is not paper_selection_owner):
-                raise ValueError("PAPER_SELECTOR_DIRECTORY_OR_PROVIDER_INVALID")
+        self.capacity_controller = binding.capacity_controller
+        self.market_provider = binding.market_provider
         self.maximum_bytes, self.row_limit = maximum_bytes, row_limit
-        all_source_paths = {source: [root / name for root in self.source_roots]
-                            for source, name in SOURCE_FILES.items()}
-        configured_iol = os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "").strip()
-        if configured_iol:
-            all_source_paths["IOL_MCP"].insert(0, Path(configured_iol).resolve())
-        # PAPER samples native IOL from the ledger/runtime. The rotating audit
-        # cache is not a native strategy sample but previously could generate
-        # promotion events via the radar. Keep only independent public BYMA
-        # capture as an external observation source for the owning selector.
-        self.source_paths = ({"BYMA": all_source_paths["BYMA"]}
-                             if self.paper_selection_owner else all_source_paths)
-        # Excluding a read MUST NOT remove the no-write protection or the
-        # existing shadow-directory alias check for any source input.
-        self.source_inputs = [p for paths in all_source_paths.values() for p in paths]
-        self.source_inputs += [root / "rc6_ppi_capacity_latest.json" for root in self.source_roots]
-        if self.paper_selection_owner:
-            from cg_paper_workspace import artifact_root
-            shadow_root = (artifact_root(self.database)/"dynamic-shadow").resolve()
-            if any(p.resolve().is_relative_to(shadow_root) for p in self.source_inputs):
-                raise ValueError("PAPER_SELECTION_SHADOW_ANALYTICS_SOURCE_FORBIDDEN")
-        capacity_protected = _capacity_protected_inputs(self)
-        protected = ([self.database, self.history_database, self.capacity_path]
-                     + self.source_inputs + capacity_protected)
-        self.files = EvidenceFiles(self.root, protected=protected, maximum_bytes=maximum_bytes)
+        self.source_paths = binding.source_paths
+        self.source_inputs = binding.source_inputs
+        self.files = binding.files
+        all_source_paths = binding.all_source_paths
         self._paper_open_freeze_cache = (preopen_revision.OpenFreezeCache(_share_equal_frozen_rows)
                                          if self.paper_selection_owner else None)
         configuration_inputs = {"version": VERSION, "row_limit": row_limit,
@@ -979,7 +1063,7 @@ class ShadowRuntime:
 
     def _metadata(self, at, since):
         if self.paper_selection_owner:
-            from cg_paper_workspace import checked_path
+            from rc6_workspace_identity_contract import checked_path
             expected = checked_path(self.database).stat()
         c = sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.005)
         c.row_factory = sqlite3.Row
@@ -990,7 +1074,7 @@ class ShadowRuntime:
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             dataset = None
             if self.paper_selection_owner:
-                from cg_paper_workspace import identity_from_connection
+                from rc6_workspace_identity_contract import identity_from_connection
                 c.execute("BEGIN")
                 safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
                 if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
@@ -1050,39 +1134,7 @@ class ShadowRuntime:
                     errors.append({"source": source, "reason": "SOURCE_UNAVAILABLE_OR_INVALID"})
         return reports, errors
 
-    def _continue_legacy_cases(self, at):
-        # Preserve actual OPEN evidence for existing SHADOW obligations only.
-        # Neither family valuation nor tenure scoring executes in this lane.
-        from . import family_execution, legacy_family, tenure
-        from rc6_paper_selection_contract import ledger_source_identity
-        if (self.paper_selection_owner or not self.downstream_paper or self.market_provider != "IOL_REST"
-                or session_context(at)["phase"] != "OPEN"):
-            return
-        if not any(self.files.path(name).is_file() for name in (family_execution.JOURNAL, tenure.FILE)):
-            return
-        dataset = ledger_source_identity(self.database)
-        with self.files as files:
-            try:
-                family = legacy_family.capture(files, self.source_paths, at, dataset=dataset)
-                if family["active"] or family["status"] not in ("NO_EXISTING_CASES", "NOT_DUE"):
-                    LOG.info("SHADOW_LEGACY_FAMILY_CAPTURE status=%s backlog=%s gaps=%s provider_requests=0",
-                             family["status"], family.get("backlog"), family.get("gaps"))
-            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
-                LOG.warning("SHADOW_LEGACY_FAMILY_CAPTURE_UNAVAILABLE")
-            try:
-                path = files.path(tenure.FILE)
-                if path.is_file():
-                    stat = path.stat()
-                    token = (dataset, stamp(at).astimezone(TZ).date(), stat.st_ino, stat.st_size, stat.st_mtime_ns)
-                    if token != self._legacy_tenure_no_due:
-                        result = tenure.continue_due(files, self.database, at, dataset)
-                        if result["due"] or str(result.get("status", "")).startswith("NO_VERIFICADO"):
-                            LOG.info("SHADOW_LEGACY_TENURE_CAPTURE status=%s due=%s captured=%s provider_requests=0",
-                                     result.get("status"), result["due"], result.get("captured"))
-                        elif result["due"] == 0:
-                            self._legacy_tenure_no_due = token
-            except (OSError, EOFError, sqlite3.Error, ValueError, TypeError, KeyError, ArithmeticError):
-                LOG.warning("SHADOW_LEGACY_TENURE_CAPTURE_UNAVAILABLE")
+    _continue_legacy_cases = continue_legacy_cases
 
     def _capacity(self, *, as_of=None, capacity_policy=None):
         if (capacity_policy or {}).get("status") == "APPROVED_DYNAMIC":
@@ -1982,14 +2034,23 @@ class _ClosedCycleProfile:
             LOG.warning("SHADOW_CLOSED_WORK_PROFILE_UNAVAILABLE:%s", type(exc).__name__)
 
 
-def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
-    """Existing runtime owns the process/restart loop; only evidence is written."""
+def run_worker(database, stop, *, clock_fn=None, downstream_paper=False, phase_scope=None):
+    """Existing resident loop, or a future exclusive single-lane process.
+
+    Production still uses the resident owner. A phase-scoped caller must own
+    exclusivity itself; no new scheduling authority or host receipt is granted.
+    Return from this function permits its process entrypoint to exit, never
+    attests a PID stopped or a daily batch completed.
+    """
+    if phase_scope is not None and (type(phase_scope) is not PhaseRunScope or downstream_paper is not True):
+        raise ValueError("SHADOW_PHASE_RUN_SCOPE_INVALID")
     clock_fn = clock_fn or (lambda: datetime.now(timezone.utc).isoformat())
     try:
         os.nice(10)
     except OSError:
         pass
     worker = None
+    capture_lane = False
     idle_baseline = idle_deep = idle_pointer = None
     idle_heartbeat = 0.0
     deep_checked = 0.0
@@ -2090,18 +2151,30 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
         finished_unowned_batch = False
         try:
             as_of = clock_fn()
+            if phase_scope is not None and not phase_run_scope_permits(phase_scope, as_of):
+                return PhaseRunExit.OUTSIDE_SCOPE
             if downstream_paper:
                 # Calendar first: never instantiate SHADOW, read native SQL,
                 # replay debt or drain COLD on a non-session or before close.
-                from cg_paper_workspace import artifact_root
+                from rc6_workspace_identity_contract import artifact_root_for_path
                 if daily is None:
-                    daily = DailyWork(artifact_root(database) / "dynamic-shadow")
+                    daily = DailyWork(artifact_root_for_path(database) / "dynamic-shadow")
                 reason = workload_reason(as_of)
                 daily_session = daily.admit(as_of)
                 if daily_session is None and reason in {"POSTCLOSE_ELIGIBLE", "POSTCLOSE_WINDOW_MISSED"}:
                     daily.owned = None
-                if daily_session is None and reason != "OPEN_CAPTURE_ONLY":
+                wants_capture = reason == "OPEN_CAPTURE_ONLY"
+                parked = daily_session is None and not wants_capture
+                # A scoped process never publishes a resident-PID heartbeat
+                # which would become stale the instant its entrypoint exits.
+                if parked and phase_scope is not None:
+                    return PhaseRunExit.DAILY_NOT_ADMITTED
+                if parked or wants_capture != capture_lane:
+                    # Drop either previous owner before crossing lanes. Use
+                    # the same release-before-wait path as terminal batches.
                     release_parked_runtime()
+                capture_lane = wants_capture
+                if parked:
                     key = (reason, stamp(as_of).astimezone(TZ).date())
                     now_mono = time.monotonic()
                     if park_key != key or park_at is None or now_mono-park_at >= 60:
@@ -2111,26 +2184,58 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     continue
                 park_key = park_at = None
             if worker is None:
-                from cg_paper_workspace import artifact_root
+                from rc6_workspace_identity_contract import artifact_root_for_path
                 history = Path(os.getenv("HIST_DB_PATH", str(Path(os.getenv("DATA_DIR", "data")) / "market_history.db")))
-                worker = ShadowRuntime(database,
-                    evidence_root=artifact_root(database) / "dynamic-shadow",
-                    history_database=history if history.exists() else None, spool_audit=True, defer_audit=True,
-                    shutdown_requested=lambda: stop.is_set() or (
-                        downstream_paper and daily_session is not None
-                        and postclose_session(clock_fn()) != daily_session),
-                    downstream_paper=downstream_paper,
-                    custody_should_abort=lambda: stop.is_set() or (
-                        downstream_paper and (daily_session is None or
-                            postclose_session(clock_fn()) != daily_session)))
+                if capture_lane:
+                    worker = OpenCapture(database,
+                        evidence_root=artifact_root_for_path(database) / "dynamic-shadow",
+                        history_database=history if history.exists() else None)
+                else:
+                    worker = ShadowRuntime(database,
+                        evidence_root=artifact_root_for_path(database) / "dynamic-shadow",
+                        history_database=history if history.exists() else None, spool_audit=True, defer_audit=True,
+                        shutdown_requested=lambda: stop.is_set() or (
+                            downstream_paper and daily_session is not None
+                            and postclose_session(clock_fn()) != daily_session),
+                        downstream_paper=downstream_paper,
+                        custody_should_abort=lambda: stop.is_set() or (
+                            downstream_paper and (daily_session is None or
+                                postclose_session(clock_fn()) != daily_session)))
                 if downstream_paper and getattr(worker, "market_provider", None) == "IOL_REST":
                     bootstrap_cuts_remaining = 1
                     idle_release_pending = True
             as_of = clock_fn()
+            if phase_scope is not None and not phase_run_scope_permits(phase_scope, as_of):
+                return PhaseRunExit.OUTSIDE_SCOPE
             iol_owner = getattr(worker, "market_provider", None) == "IOL_REST"
             downstream_iol = downstream_paper and iol_owner
-            live_selection = (iol_owner
-                              and session_context(as_of)["phase"] in {"PREOPEN", "OPEN"})
+            try:
+                phase = session_context(as_of)["phase"] if iol_owner else None
+            except ValueError as error:
+                if (str(error) != "AUDITED_CALENDAR_UNAVAILABLE" or not downstream_iol
+                        or daily_session is None or completed_session_today(as_of) != daily_session
+                        or postclose_session(as_of) != daily_session):
+                    raise
+                # Terminal audited close: drain only the already captured
+                # journal under its original seal/replay guards. No next-day
+                # plan, hot cut, fresh generation or daily COMPLETE is valid.
+                from .live_learning import _deferred_root_exists, progress_deferred_close, publish_deferred_status
+                if _deferred_root_exists(worker):
+                    idle_release_pending = True
+                    deferred = progress_deferred_close(worker, clock=clock_fn, stop=stop)
+                    observed = stamp(clock_fn())
+                    if postclose_session(observed) != daily_session:
+                        wait_idle(1, recovery_allowed=False)
+                        continue
+                    if deferred.get("status") != "DEFERRED_NOT_ACTIVE":
+                        publish_deferred_status(worker, deferred, clock=lambda:observed, phase="CLOSED")
+                    if deferred.get("active") is True:
+                        wait_idle(POLL_SECONDS, recovery_allowed=False)
+                        continue
+                # The conventional negative path leaves the daily admission
+                # unresolved; a bridge receipt never proves the full batch.
+                raise
+            live_selection = phase in {"PREOPEN", "OPEN"}
 
             def crossed_into_live():
                 if not downstream_iol:
@@ -2141,7 +2246,16 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     return False
                 LOG.info("SHADOW_NEW_CLOSED_WORK_DEFERRED phase=%s provider_requests=0 real_orders_sent=0", phase)
                 return True
+            if downstream_paper and capture_lane and session_context(as_of)["phase"] != "OPEN":
+                # The second clock may cross the boundary during construction.
+                # Neither a non-OPEN capture nor an analytic tick is admitted.
+                wait_idle(1, recovery_allowed=False)
+                continue
             if live_selection and downstream_paper:
+                if not capture_lane:
+                    # A batch admission cannot become an OPEN capture owner.
+                    wait_idle(1, recovery_allowed=False)
+                    continue
                 batch_admission.clear()
                 closed_uncertainty = None
                 stalled_witness = stalled_until = None
@@ -2562,6 +2676,8 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                     # redispatch (no wait). A new phase may require OPEN
                     # capture or a different parking receipt before sleeping.
                     cycle_profile.publish(diagnostics, elapsed, 0, False, cpu_seconds)
+                    if phase_scope is not None:
+                        return PhaseRunExit.BATCH_OWNER_RELEASED
                     continue
                 cycle_profile.call("idle_allocator", release_after_work, force=True)
         except Exception as exc:
@@ -2617,7 +2733,13 @@ def run_worker(database, stop, *, clock_fn=None, downstream_paper=False):
                             files.write("status.json", failure)
                 except (OSError, ValueError):
                     LOG.warning("DYNAMIC_SHADOW_STATUS_UNAVAILABLE")
+        if tick_failed and phase_scope is not None:
+            # Existing failed/ambiguous daily custody stays fail-closed; no
+            # implicit resident retry or synthetic successful park on exit.
+            return PhaseRunExit.FAIL_CLOSED
         remaining = POLL_SECONDS
         if not tick_failed and worker is not None and getattr(worker, 'pointer_committed_monotonic', None) is not None:
             remaining = max(0, tick_started + POLL_SECONDS - time.monotonic())
         wait_idle(remaining)
+    if phase_scope is not None:
+        return PhaseRunExit.STOP_REQUESTED
