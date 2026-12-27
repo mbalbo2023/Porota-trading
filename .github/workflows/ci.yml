@@ -2,9 +2,9 @@ name: CI — Porota Trading
 
 on:
   push:
-    branches: [main, develop, testing]
+    branches: [main]
   pull_request:
-    branches: [main, develop, testing]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -87,6 +87,11 @@ jobs:
 
       - name: Compile control-plane code
         run: python -m compileall -q scripts
+
+      - name: Validate the held workflow catalogue and documentation authority
+        run: |
+          python -m scripts.rc6_workflow_authority_guard --repo-root .
+          python -m scripts.porota_docs_authority --repository .
 
       - name: Run discovered control-plane tests
         env:

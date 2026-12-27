@@ -1,6 +1,7 @@
 """One-time baseline #322 bridge; source-only, no host/remote requests."""
 from copy import deepcopy
 import base64
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -406,7 +407,7 @@ class SourceBridgeControlTests(unittest.TestCase):
         manifest = json.loads((root / ".github/control-ci-scopes.json").read_text())
         old_paths = manifest["current_control"] + manifest["historical_control"]
         self.assertEqual(len(set(old_paths)), 94)
-        self.assertEqual(len(manifest["historical_control"]), 4)
+        self.assertEqual(len(manifest["historical_control"]), 5)
         with tempfile.TemporaryDirectory() as scratch:
             active = Path(scratch) / "active"
             old = Path(scratch) / "old"
@@ -429,7 +430,8 @@ class SourceBridgeControlTests(unittest.TestCase):
             with patch.object(scope, "classify", return_value="CONTROL_PLANE_ONLY"), \
                  patch.object(scope, "_git_output", side_effect=git):
                 current, history = scope.control_scope_inventory(active, old)
-                self.assertEqual(len(current), 91)
+                self.assertEqual(len(current), 92)
+                self.assertIn("tests/test_porota_docs_authority.py", current)
                 self.assertEqual(set(history), scope._HISTORICAL_ONLY)
                 for bad in (dict(manifest, current_control=manifest["current_control"][:-1]),
                             dict(manifest, historical_control=manifest["historical_control"] * 2),
@@ -475,6 +477,19 @@ class SourceBridgeControlTests(unittest.TestCase):
         self.assertEqual(policy["release_authority_state"], "SOURCE_BRIDGE_HOLD",
                          "CONFIGURED_MAIN requires an explicitly reviewed test migration")
         self.assertIsNone(policy["canonical_release_ref"])
+        # The original bridge admission fixture still checks 36 exact paths;
+        # this later source-only compaction has its own reviewed catalogue.
+        from scripts import rc6_workflow_authority_guard as authority
+        manifest = json.loads((root / "ops/policy/retired-workflows.json").read_text())
+        if "post_bridge_compaction" in manifest:
+            receipt = authority.verify(root)
+            self.assertEqual(receipt["stage"], "SOURCE_BRIDGE_HOLD")
+            self.assertEqual(receipt["catalog_size"], 7)
+            self.assertEqual(receipt["compacted"], 29)
+            self.assertEqual(paths, {".github/workflows/" + name for name in authority.COMPACT_CATALOG})
+            self.assertEqual(receipt["remote_exclusivity"], "NO_VERIFICADO")
+            self.assertFalse(receipt["automatic_go"])
+            return
         selected = {path: jobs for rows in g.WORKFLOW_CATALOG.values()
                     for path, (_, jobs) in rows.items() if any(v[0] != "NOT_SELECTED" for v in jobs.values())}
         self.assertEqual(paths, set(selected))
@@ -519,8 +534,8 @@ class SourceBridgeControlTests(unittest.TestCase):
         from types import SimpleNamespace
         import json
         nodes = scope._HISTORICAL_WORKFLOW_CASES
-        self.assertEqual(len(nodes), 41)
-        self.assertEqual(len(set(nodes)), 41)
+        self.assertEqual(len(nodes), 104)
+        self.assertEqual(len(set(nodes)), 104)
         manifest = json.loads((Path(__file__).resolve().parents[1] /
                                ".github/control-ci-scopes.json").read_text())
         self.assertEqual(manifest["historical_workflow_contracts"], list(nodes))

@@ -17,10 +17,27 @@ on:
         options: [deploy, migrate]
         default: deploy
         required: true
+      admin_fi_target_sha256:
+        description: Optional explicit PAPER FI cancellation target digest (no raw identity)
+        type: string
+        required: false
+      admin_fi_approval_comment:
+        description: Exact repository-owner comment authorizing the target and candidate
+        type: string
+        required: false
+      admin_fi_plan_sha256:
+        description: Exact independently observed read-only FI cancellation plan digest
+        type: string
+        required: false
+      shadow_maintenance_pause_sha256:
+        description: Optional exact trusted same-day PAPER pause receipt for empty SHADOW maintenance custody
+        type: string
+        required: false
 
 permissions:
   contents: read
   actions: read
+  issues: read
 
 concurrency:
   group: rc6-unified-paper-deploy
@@ -55,19 +72,77 @@ jobs:
             --candidate-sha "$CANDIDATE_SHA" --run-id "$PREDEPLOY_RUN_ID"
 
       - name: Execute rootless procedure and verify physical receipt
+        id: runtime_host
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
           DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
           OPERATION: ${{ inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+          ADMIN_FI_TARGET: ${{ inputs.admin_fi_target_sha256 }}
+          ADMIN_FI_APPROVAL: ${{ inputs.admin_fi_approval_comment }}
+          ADMIN_FI_PLAN: ${{ inputs.admin_fi_plan_sha256 }}
+          SHADOW_MAINTENANCE_PAUSE: ${{ inputs.shadow_maintenance_pause_sha256 }}
         shell: bash
         run: |
           set -Eeuo pipefail
           [[ "$OPERATION" == deploy || "$OPERATION" == migrate ]]
           python3 -B -m scripts.porota_actions_host "$OPERATION" \
             --release-dir "$RUNNER_TEMP/porota/release" \
-            --receipt "$RUNNER_TEMP/porota/runtime.json"
+            --receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --admin-fi-target-sha256 "$ADMIN_FI_TARGET" \
+            --admin-fi-approval-comment "$ADMIN_FI_APPROVAL" \
+            --admin-fi-plan-sha256 "$ADMIN_FI_PLAN" \
+            --shadow-maintenance-pause-sha256 "$SHADOW_MAINTENANCE_PAUSE"
+
+      - name: Identify the installed IOL release
+        id: iol
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if jq -e '.state == "VALIDADO_RUNTIME" and .market_provider == "IOL_REST"' \
+            "$RUNNER_TEMP/porota/runtime.json" >/dev/null; then
+            echo 'installed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare Chromium on the Actions runner
+        if: steps.iol.outputs.installed == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m venv "$RUNNER_TEMP/porota/playwright-venv"
+          "$RUNNER_TEMP/porota/playwright-venv/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          command -v google-chrome >/dev/null
+
+      - name: Verify the actual authenticated dashboard with Playwright
+        id: dashboard
+        if: steps.iol.outputs.installed == 'true'
+        env:
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/porota/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+            --runtime-receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --receipt "$RUNNER_TEMP/porota/dashboard-playwright.json" \
+            --require-explained
+
+      - name: Record the integral audit verdict
+        if: always()
+        env:
+          OPERATION: ${{ inputs.operation }}
+          HOST_OUTCOME: ${{ steps.runtime_host.outcome }}
+          DASHBOARD_OUTCOME: ${{ steps.dashboard.outcome }}
+        shell: bash
+        run: |
+          python3 -B -m scripts.porota_actions_host audit-promotion \
+            --receipt "$RUNNER_TEMP/porota/runtime.json" \
+            --dashboard-receipt "$RUNNER_TEMP/porota/dashboard-playwright.json" \
+            --promotion-operation "$OPERATION" --host-outcome "$HOST_OUTCOME" \
+            --dashboard-outcome "$DASHBOARD_OUTCOME"
 
       - name: Preserve physical evidence, including failures
         if: always()
@@ -77,6 +152,45 @@ jobs:
           path: |
             ${{ runner.temp }}/porota/download.json
             ${{ runner.temp }}/porota/runtime.json
+            ${{ runner.temp }}/porota/dashboard-playwright.json
+            ${{ runner.temp }}/porota/reports/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Observe typed runtime RCA evidence (diagnostic only)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          report="$RUNNER_TEMP/rc6-rca-observation"
+          mkdir -m 700 -p "$report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$report/jobs.json" || echo '{}' > "$report/jobs.json"
+          candidate_tree=""
+          if [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            candidate_tree="$(git rev-parse "$CANDIDATE_SHA^{tree}" 2>/dev/null || true)"
+          fi
+          product_head=""
+          if [[ "$(git rev-parse HEAD 2>/dev/null || true)" == "$GITHUB_SHA" ]]; then
+            product_head="$GITHUB_SHA"
+          fi
+          python3 -B -m scripts.rc6_rca_workflow_observation --kind deploy \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --jobs "$report/jobs.json" \
+            --receipt "$RUNNER_TEMP/porota/runtime.json" --source "$CANDIDATE_SHA" \
+            --tree "$candidate_tree" --job-head "$product_head" \
+            --download "$RUNNER_TEMP/porota/download.json" > "$report/rca.json"
+          rm -f "$report/jobs.json"
+
+      - name: Preserve sanitized runtime RCA diagnostic (not a release artifact)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-deploy-rca-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-rca-observation/rca.json
           if-no-files-found: warn
           retention-days: 30
 

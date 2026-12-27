@@ -19,9 +19,45 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted-base
           persist-credentials: false
+      - name: Checkout immutable historical control fixtures
+        if: github.event.pull_request.base.ref == 'main'
+        uses: actions/checkout@v4
+        with:
+          ref: 5116bd6a51f06c34d5d238bc8ab5fae019e026ee
+          path: trusted-control-history
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify immutable historical fixture custody
+        if: github.event.pull_request.base.ref == 'main'
+        shell: bash
+        env:
+          RC6_CONTROL_HISTORICAL_ROOT: ${{ github.workspace }}/trusted-control-history
+        run: |
+          set -euo pipefail
+          test "$(git -C "$RC6_CONTROL_HISTORICAL_ROOT" rev-parse HEAD)" = '5116bd6a51f06c34d5d238bc8ab5fae019e026ee'
+          test "$(git -C "$RC6_CONTROL_HISTORICAL_ROOT" rev-parse 'HEAD^{tree}')" = '303f21ea304929bf3fdae3e903a46b1ecbe157f9'
+          history_status="$(git -C "$RC6_CONTROL_HISTORICAL_ROOT" status --porcelain --untracked-files=all)"
+          test -z "$history_status"
+      - name: Setup trusted-base control-plane Python 3.11
+        if: github.event.pull_request.base.ref == 'main'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: trusted-base/.github/requirements-control-ci.txt
+      - name: Validate and install trusted-base control dependencies
+        if: github.event.pull_request.base.ref == 'main'
+        working-directory: trusted-base
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m scripts.rc6_main_ci_scope validate-control-deps
+          python3 -m pip install --disable-pip-version-check -r .github/requirements-control-ci.txt
       - name: Test main PR metadata guard fixtures
         if: github.event.pull_request.base.ref == 'main'
         working-directory: trusted-base
+        env:
+          RC6_CONTROL_HISTORICAL_ROOT: ${{ github.workspace }}/trusted-control-history
         run: |
           set -euo pipefail
           python3 -m unittest discover -s tests -p 'test_rc6_main_pr_governance.py'

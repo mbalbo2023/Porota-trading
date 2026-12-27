@@ -1,5 +1,14 @@
 {
   "schema": "porota.retired-workflows.v1",
+  "workflow_catalog": {
+    "checkpoint-attestation.yml": "CHECKPOINT_ATTESTATION",
+    "ci.yml": "CI_OFFHOST",
+    "porota-predeploy-v2.yml": "EXACT_PREDEPLOY",
+    "porota-deploy-v2-promote.yml": "PROMOTE",
+    "porota-rootless-host.yml": "HOST_MAINTENANCE",
+    "rc6-paper-rearm.yml": "PAPER_REARM",
+    "rc6-a386-schedule-canary-readonly.yml": "SCHEDULER_CANARY"
+  },
   "operating_workflows": [
     "porota-predeploy-v2.yml",
     "porota-deploy-v2-promote.yml",
@@ -1730,6 +1739,1229 @@
       ],
       "reason": "Retired branch-triggered or manual historical procedure; code tests now auto-discover in Predeploy, deploy uses Promote rootless.",
       "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/0e7577fc6112406794ffbc392c902904481f8ca0/.github/workflows/validate-rc5-release.yml"
+    },
+    {
+      "path": ".github/workflows/rc6-a311-history-pit-replay-offhost.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "b85bdffeabc0f8a734e4d8826900a7e55d5e4e158bbed612291bb61c8ad237cb",
+      "source_blob_sha": "df91d7de2f792e7c88f3093f3f1e2d1069e21ac7",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "PPI API-key PIT capture obsolete; retain offline replay/tests and provenance; no PPI activation.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a311-history-pit-replay-offhost.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "32123eeae86583c36c0cfe30fdc56a47ff6c1336",
+        "held_sha256": "594c66f9bf7bcc61277f970f74d79abc4de739145dbcc3143a197e9db323ebdf",
+        "workflow_id": 403770180,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit offline only",
+        "consumer_paths": [],
+        "observed_artifacts": [],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a385-ten-family-snapshot-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "1779c430788dec18fb9b47fc8e1135a0525cdbe56e96fd58fceece8b8a37731c",
+      "source_blob_sha": "ffac72a1d6446e5c116dbea8fb635f4885075857",
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "reason": "10-family host snapshot, failed latest; prove IOL-compatible per-family identity/readiness.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a385-ten-family-snapshot-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "a160c979f908c57c85ef2cfacc45a2bcc1a856a5",
+        "held_sha256": "7df6abdc0ddfd2d721ac03ae671a09fbe697a46c158d6f1f3e55a0871ba50137",
+        "workflow_id": 404923747,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 44900310786,
+            "conclusion": "failure",
+            "head_sha": "683efa81c04e277d9df03dd99bdaeadcdf3ff1da",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a408-source-cache-headers-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "dcc48e2ce1284deb88203630508e59839e20cd0c24ea2dbe4c3a08d255e67d8a",
+      "source_blob_sha": "c920e6d72cb25ce0173c0909a55ccc4ec2fb26b2",
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "reason": "Bounded cache headers; preserve source/tests/evidence and typed IOL-safe audit equivalence first.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a408-source-cache-headers-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "a901aa00dfedc3061df8f7ab1035a50461d28e8b",
+        "held_sha256": "3ed0c591f31bafe485c1a9f66167a882bcd92de80877c36e324e9083ed304868",
+        "workflow_id": 404980791,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 42273719322,
+            "conclusion": "success",
+            "head_sha": "72c2b9d6d98cb2e463a04d6c327ce94568262632",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a410-byma-catalog-join-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "0c37f3da18763ed871e97f90ba8d8c952209c97bd0ff5e2da00c643df5198947",
+      "source_blob_sha": "a21f7759d0ccb2cb3d5f0e22060afd705e45c4ca",
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "reason": "Complementary BYMA catalog join; preserve tests, exact key, typed audit equivalence.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a410-byma-catalog-join-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "05a1c1a3670e6033bdf3b319dc3ada3df4553ff3",
+        "held_sha256": "e8e3ae2e292f5e636978ee9e8d72729eb2df3eb5df3d0c639f634e56e0ec52d2",
+        "workflow_id": 405130085,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a410_byma_catalog_join_readonly.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 42241243010,
+            "conclusion": "success",
+            "head_sha": "73611169385449a9b9048011e79798a15ea6f826",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a420-primary-source-layout-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "5530ebe658000282bfb6908316e50d85d575a1225743ffb6610b3c15975af6a7",
+      "source_blob_sha": "e717f67756469ab4f934ae937294fb8eb11eb790",
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "reason": "Observer, systemd cadence, source journal, family aggregate; map all five receipt capabilities.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a420-primary-source-layout-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "508f46bf1830cc41e71632cb45894662e7edd435",
+        "held_sha256": "9a1335aed2de3d7c8a567ba8529968b8c1e818454c9c8c7965b3cd42445a66cc",
+        "workflow_id": 405161305,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a420_primary_source_layout_ro.py",
+          "tests/test_rc6_a504_systemd_cadence_ro.py",
+          "tests/test_rc6_a532_source_stage_journal_ro.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 42234479989,
+            "conclusion": "success",
+            "head_sha": "73611169385449a9b9048011e79798a15ea6f826",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a491-retention-metadata-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "ea9de0000c2a8a7c19c4a46c0d48231ffef159b0691c356bf07f0c992f3f9575",
+      "source_blob_sha": "d5653ee4925694d7f260a351011367b89821daae",
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "reason": "Retention/FD metadata, retention mutex and no SQLite copy/open guard; custody.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a491-retention-metadata-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "50e1f9546f2e22b0fe99fdb009e47fdb7610263c",
+        "held_sha256": "6bd549e496ab88faf5c8d322cdbc5f41799a4d13811333a7c2860f187431fc3e",
+        "workflow_id": 405292486,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a491_retention_host_metadata_ro.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 44136360808,
+            "conclusion": "success",
+            "head_sha": "93409fd89d1e3401c654716ea4f9d5e72a670e68",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a500-retention-history-copy-only.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "ef7f8bb89baf569065450fe9dd64051dfeec98692b6c1173f7144f562d620e92",
+      "source_blob_sha": "8298b16cb5f867265a037314378ae1fd99882661",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Private history/cutoff/WAL copy modes, unique receipt/failure; privacy and custody.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a500-retention-history-copy-only.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "ced7eddfc583e776042591741bce0c3430bf253f",
+        "held_sha256": "330ee4100ac28b21642f72c486c3bcb44eecc1c49ed8f75054c7fc99dbb4d5e2",
+        "workflow_id": 405675602,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand/COLD",
+        "consumer_paths": [
+          "tests/test_rc6_history_wal_offhost.py",
+          "tests/test_rc6_retention_a330_private_capture.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 44133770811,
+            "conclusion": "failure",
+            "head_sha": "50dc05fb2b099526d81640543f7aba84bbdc2521",
+            "artifacts": []
+          },
+          {
+            "run_id": 43998229205,
+            "conclusion": "success",
+            "head_sha": "222999ea1ed009aaf86506b6e7a4f3befd222a16",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a536-daily-t10-receipt-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "cb8ca7c41ba0759069eb55b11fe326e1b65bcaeb0f075d23172d9debf14724d9",
+      "source_blob_sha": "3c85c7d7847de6984a9e3d56983fb73106cca94d",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Historical T10 witness latest failed receipt; verify current IOL replacement.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a536-daily-t10-receipt-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "4706ab4722879b4b274dce15d6b16f398526c023",
+        "held_sha256": "cc84736e3df2e8c21de868544747d20ca040ceeff85de2ad78cc52f3fdd7539e",
+        "workflow_id": 405953787,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a536_daily_t10_receipt_ro.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 45624209928,
+            "conclusion": "failure",
+            "head_sha": "1447f6dcdd5219a131bdc3bcf825c3d8eae59876",
+            "artifacts": [
+              {
+                "id": 15027351760,
+                "digest": "sha256:a0187b059d098a6c2117ed7a7755fd2c9f4f70cf6896dfae4538a505490c9ab1",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a617-ppi-origin-selector-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "302e82cdd74967d6f784a975a8aee397de0fc125c8f913f393841f08ff37c3bd",
+      "source_blob_sha": "1991a29fd7d45f60eb064b39fff326367dcef9ae",
+      "events": [
+        "pull_request",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "reason": "Exact 04-Nov-2026 dated cron; manual PPI-origin fallback; preserve provenance/causality test, never revive.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a617-ppi-origin-selector-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "35179424719e8ff05a3a020c3a55de054ad37f1e",
+        "held_sha256": "c82df000574253bf0cfd78fb7def46254800f8f872b2a3750c5881b72f15a2f2",
+        "workflow_id": 406204272,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit offline only",
+        "consumer_paths": [
+          "docs/auditoria-rc6/rueda-2026-12-04/actions.md",
+          "docs/history/README.md",
+          "tests/test_rc6_a617_ppi_origin_selector_readonly.py",
+          "tests/test_rc6_a627_schedule_causality_offhost.py",
+          "tests/test_rc6_a657_a617_schedule_gate.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 42249258042,
+            "conclusion": "success",
+            "head_sha": "0dbb04d4fe75c8d762ceaea8ca68a5682f4b19cd",
+            "artifacts": [
+              {
+                "id": 13518894248,
+                "digest": "sha256:18d4049b76e5939f89d4b949921cf59cb474e636f2f1b5f5f2f97d008855bf92",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a626-financial-contract-host-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "e4cecced9692f90b8c137edad2662d44afa8f423710b5314a753f60e283b137f",
+      "source_blob_sha": "e2095253081710adb3718783f76b37537e7366f1",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Financial SQL/budget aggregate with explicit permit; preserve bounded SQL/sanitization, IOL semantics.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a626-financial-contract-host-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "76be87791dfc924be69c347c91078d4fccf22ba8",
+        "held_sha256": "515d05bdeb1df6162fe5ca51354f67da9706edadab7b0af395b34a8baa9553a5",
+        "workflow_id": 406222638,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a626_consolidated_readonly.py",
+          "tests/test_rc6_a626_host_contract_aggregates.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 41895877546,
+            "conclusion": "success",
+            "head_sha": "9e099bc1d2cab1183872475f4e2bf8b13e28730c",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a627-schedule-causality-offhost.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "2e68afb4cda82da2af80c98e1ebc9849c2c4334ab23f71f3ef21d2fa5bdb5170",
+      "source_blob_sha": "19ebd362f559fc9cfe7c50414a5ee112d6ae3481",
+      "events": [
+        "pull_request",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "reason": "04-Nov-2026 dated cron; retain GitHub metadata causality script/test and remap consumers.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a627-schedule-causality-offhost.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "725e5e35f2c27fa20559ee6dbd4ceb98804e3e94",
+        "held_sha256": "3f2143ee856f4aa3d8a6dabd727782d4cfa947c8db34ca77d4f58e9d9d4d008f",
+        "workflow_id": 406230817,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "docs/auditoria-rc6/rueda-2026-12-04/actions.md",
+          "docs/history/README.md",
+          "tests/test_rc6_a627_schedule_causality_offhost.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 42253745205,
+            "conclusion": "success",
+            "head_sha": "8165109cb5d30416ffbf4bcda1f9275bf5531d83",
+            "artifacts": [
+              {
+                "id": 13522015110,
+                "digest": "sha256:d35cd570b1b13af0bbd9336888c6bf6775088cc8d6dae4be42456f1bd22eee2a",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a652-catalog-eod-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "54a241feee192d41aa968a591bed717f2cd6b8a685101f9fac74bd6263c67177",
+      "source_blob_sha": "f446b1cf90e99c8e2b072b41a80424bf20b95720",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Specific EOD catalog host receipt; preserve tests and IOL EOD equivalence first.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a652-catalog-eod-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "a673ee0e9641e13baa4dcf676176ef0130ca04be",
+        "held_sha256": "ca6308ae196cc0c6fb2da94836b8cc3546503cdac39643d86a5c0ac3d2c9090c",
+        "workflow_id": 407423241,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 41925011544,
+            "conclusion": "success",
+            "head_sha": "71c39e28f2a5da6c43e99eaff7b130eca5c86366",
+            "artifacts": [
+              {
+                "id": 13369635373,
+                "digest": "sha256:0c4f707d009bd6c2b5fc05c886feb1970a2b76b1ec55c8079879e14125798a79",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a652-watch-budget-micro-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "1ec5c0485d5df70c003636f83e4675b93056a4caa53087a8f6e5e5cbec885343",
+      "source_blob_sha": "e06c60626da58c98f9117513b6f733ba76e001a5",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Single budget probe with A617 PPI dependency; determine IOL-safe alternative.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a652-watch-budget-micro-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "45a46b928518dc8931eed8af95366f45f2f6695a",
+        "held_sha256": "15550e0606b646d36a2844bc5f6b8f3499da49dafe9361e79cdf7fc42f4014e3",
+        "workflow_id": 407374712,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 44423749715,
+            "conclusion": "success",
+            "head_sha": "5b421f3d3ccda94be414a0be43c1966cc9241870",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a655-gap-gate-histogram-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "e23d551b9aca63edd40cc21f4df30d3d3aebdceeeeb259238f5087b1daa3eadf",
+      "source_blob_sha": "7f4ec7d3f0eae9514fd2ecb247079d05d460e11d",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Gap histogram readiness relevance, preserve IOL per-instrument coverage.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a655-gap-gate-histogram-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "797e4c1f4b63900244fe9062b640f6d39423fe8b",
+        "held_sha256": "e0a0cbc6fba996ad771a49cb97a375a941130ec8de273d858320a6a1762aee02",
+        "workflow_id": 407485526,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 45534276846,
+            "conclusion": "success",
+            "head_sha": "fa59e1398fd14544904ae3af8c7ecfdcb0227c00",
+            "artifacts": [
+              {
+                "id": 14985743479,
+                "digest": "sha256:f2bacbd3c484850f922c966a04f8272ca838f5ba2e3949258f5afe5bdcd0be4b",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a665-cold-queue-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "d323e3f782eb2a642eab64ab6646574f39dbdb56eaa3651bcb3bd309e8f33299",
+      "source_blob_sha": "21806353545d792e7df266f7f0689d7cec76830b",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "COLD failure cause; preserve physical successor receipts, bounded read path.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a665-cold-queue-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "749fb80c3790f697beb0c308db6f784b8eef845f",
+        "held_sha256": "7b23d7bf96018d08ee8cefb82974283dde00e94dc0e4488ed5622be1981b14bd",
+        "workflow_id": 407513183,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit/host maintenance",
+        "consumer_paths": [
+          "tests/test_rc6_a665_cold_queue_readonly.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 43869065304,
+            "conclusion": "success",
+            "head_sha": "0bc4e840e51c32bcdc94cd311c49576dc21952c4",
+            "artifacts": [
+              {
+                "id": 14226134064,
+                "digest": "sha256:641b5f133f34e3451a59350147f997fce8521b7e0e2c5a981fe1f5e6cf9fdaa1",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "844b98a11ec05707e32b0bb8448d4ba5e091dacf668b3be2c825da9ea069aeb0",
+      "source_blob_sha": "34ee018ef4f885530c7f692f46b9650b18b085b6",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Five-key nonoption identity independently current; preserve exact identity tests/receipt.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "8cac20783bd33d0b342555456faa553b8ed4480a",
+        "held_sha256": "a79ab05fdd85bf14b5a5cfcc121f238a90b7072d87feb6abfebf24502e04c7e0",
+        "workflow_id": 407532314,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 44000400576,
+            "conclusion": "success",
+            "head_sha": "76f84235cf78b973fac6a1f46aae1a9ef143cf3a",
+            "artifacts": [
+              {
+                "id": 14290779908,
+                "digest": "sha256:a6ed9c4cc7bd94257aaca0d33fc787c6af28106617dd9b964f584975595d8ea3",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a669-ppi-current-book-20261105.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "c6dc46fbc38f639b54c341b29936f64425aea00eacc2f09efd878f738895b754",
+      "source_blob_sha": "9f05c6036ad005bccbf428c490a0652a88ac3613",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Sample false but active observer enqueue, potential lease/queue writes; not simply readonly. Audit authority/replacement.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a669-ppi-current-book-20261105.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "cac926549245b07006f26ed4018a5361f8cc1553",
+        "held_sha256": "f3ab7ff2b02de1e9e097b7cf4dcca31f59494a228cbb9a631fc426470dc274e2",
+        "workflow_id": 407536423,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance/no PPI",
+        "consumer_paths": [
+          "docs/auditoria-rc6/rueda-2026-12-04/actions.md",
+          "docs/history/README.md",
+          "tests/test_rc6_a669_ppi_day_slot_guard.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 44429708795,
+            "conclusion": "failure",
+            "head_sha": "d3e593e538c6291b1c3ecee673f092e7620b2b60",
+            "artifacts": [
+              {
+                "id": 14485374122,
+                "digest": "sha256:d84ebf3eadacaae97d17d0972b3caf1830fe316a82931db9165f232c232fecb9",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-a729-db-backup-inventory-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "27492c873c5fcf2098f9683718318a60c9231693a9a59d6bc9bf23bc2e94c031",
+      "source_blob_sha": "3e6b33b14a339e7547a3a7c2859e191d5b1882c3",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Inventory, archive provenance, source locator, external integrity; global mutex and owner/DB custody.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-a729-db-backup-inventory-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "577a05d7157969ea499bf6ce0c0da611249a7ee4",
+        "held_sha256": "22612753138a006d08961937d380ce94f96160528610a49d26072beea186b2ff",
+        "workflow_id": 409657877,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit/host maintenance",
+        "consumer_paths": [
+          "tests/test_rc6_a729_db_backup_inventory_ro.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 44974858236,
+            "conclusion": "success",
+            "head_sha": "12dc70f7b5d8f4dc3b5dbef9e4aacc2c5a75dba0",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-history-fresh-offhost-evidence.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "f67c0cb4c3407a37d993633e67b438579bf06c593cca988a450819747ae90ecb",
+      "source_blob_sha": "76a52826874a3b466f0e3f2f31451d351243fc19",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Mixed BYMA public and PPI existing/atomic credentials/budget modes; isolate safe metadata/public, retire PPI modes.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-history-fresh-offhost-evidence.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "cbca2db916dbe4946c20e211a9f00acbabfbea74",
+        "held_sha256": "0b2fb7e7e203b5798d1ff121f84bdd179081c36d3b2ab508268abc571b95b309",
+        "workflow_id": 403499721,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit on-demand",
+        "consumer_paths": [
+          "tests/test_rc6_a331_host_ppi_history_readonly.py",
+          "tests/test_rc6_a338_host_ppi_book_atomic.py",
+          "tests/test_rc6_a516_host_budget_metadata_ro.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 45043002349,
+            "conclusion": "success",
+            "head_sha": "0e6dd47d5e5d06db8841ad75d9234cd89384d73c",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-iol-offhost-testing.yml",
+      "source_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+      "sha256": "0a2209f05d3de031d280907f73456c0a1e79f0da4594af3d5f3085f31e768751",
+      "source_blob_sha": "47c297a14bc4ef467d7e0e94c7f6ce27c0a29a0c",
+      "events": [
+        "push"
+      ],
+      "reason": "Push two isolated QA migration branches; preserve exact release prohibition/test/market viability and verify branches first.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/f7cdd37b0c8d73d7ad56a4572742714acb1141d3/.github/workflows/rc6-iol-offhost-testing.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "47c297a14bc4ef467d7e0e94c7f6ce27c0a29a0c",
+        "held_sha256": "0a2209f05d3de031d280907f73456c0a1e79f0da4594af3d5f3085f31e768751",
+        "workflow_id": 431971166,
+        "decision_before_compaction": "ARCHIVE_CANDIDATE",
+        "successor_route": "CI/Predeploy offhost",
+        "consumer_paths": [
+          "docs/auditoria-rc6/MIGRACION_IOL_OFFHOST.md"
+        ],
+        "observed_artifacts": [],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-market-watch-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "52c28f8ea93858b7b592bb2a3789db4e01228af4f22e1f393fb290f481c9b9ca",
+      "source_blob_sha": "6183fc1920c6e41405fc32a88d1c341762b1ead3",
+      "events": [
+        "pull_request",
+        "push",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "reason": "Recurring Telegram transitions/current runtime/watch consumer; preserve cadence/ID, tighten trusted scope; no PPI access.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-market-watch-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "aaf145cdece41a4767f3945241fd8b2a50d28213",
+        "held_sha256": "1230eca980efcd43daf96e802bd1411a8606bfa70542673f083db429b65d7e3c",
+        "workflow_id": 384354765,
+        "decision_before_compaction": "RETAIN",
+        "successor_route": "Market monitoring",
+        "consumer_paths": [
+          ".github/workflows/rc6-schedule-watchdog.yml",
+          "docs/auditoria-rc6/rueda-2026-12-04/actions.md",
+          "docs/history/README.md",
+          "scripts/rc6_a627_schedule_causality_offhost.py",
+          "scripts/rc6_market_watch_readonly.py",
+          "tests/test_rc6_a359_cron_equivalence.py",
+          "tests/test_rc6_a627_schedule_causality_offhost.py",
+          "tests/test_rc6_market_watch_readonly.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 51351052762,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": [
+              {
+                "id": 17671580583,
+                "digest": "sha256:325bd27291541add51e3f27537e459277a668bcb50f0eae0a442da8dfa5dbf1b",
+                "expired_at_observation": false
+              }
+            ]
+          },
+          {
+            "run_id": 51331799322,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": [
+              {
+                "id": 17662586589,
+                "digest": "sha256:ee6c0b46ac3a04064888199c5e8c51d9fc71a9588b0666ea5b9c3f8471694de1",
+                "expired_at_observation": false
+              }
+            ]
+          },
+          {
+            "run_id": 51048837609,
+            "conclusion": "success",
+            "head_sha": "20454543f615088fe7e64dae5326915e184f4cd4",
+            "artifacts": [
+              {
+                "id": 17542077935,
+                "digest": "sha256:9abccd1bd40d5b00afc107e8cd650390e3c55edfd4b7437d717eac6ec31038ee",
+                "expired_at_observation": false
+              }
+            ]
+          },
+          {
+            "run_id": 50705401563,
+            "conclusion": "success",
+            "head_sha": "20454543f615088fe7e64dae5326915e184f4cd4",
+            "artifacts": [
+              {
+                "id": 17399724179,
+                "digest": "sha256:c85cf2cd43c9f2a4cc5908f0b6988dbd05ac8b231b4581e58241bb50466d7724",
+                "expired_at_observation": false
+              }
+            ]
+          },
+          {
+            "run_id": 51875035328,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51864219628,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51835008801,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51700186294,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51688432554,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51652968238,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": [
+              {
+                "id": 17794948326,
+                "digest": "sha256:d629f5467fd1050021936791f0109ab329905ab8f4fb43ccce8913ea50fac05f",
+                "expired_at_observation": false
+              }
+            ]
+          },
+          {
+            "run_id": 51481855327,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          },
+          {
+            "run_id": 51467182175,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-observer-online-custody-once.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "dc92d45a2b2a3106844536005464ac0441d901922ce8d6bec556a525b7525bfb",
+      "source_blob_sha": "a8747f48fd19a3fb3e661916826addf923649778",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "One-shot DB custody includes actual writers under DEPLOY_OWNER; restore/reference mode, privacy, authority.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-observer-online-custody-once.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "1e5a0b244ac28083588ccd5c3dc7da9b010a5a58",
+        "held_sha256": "633080cde7d41d8ac06d901b2b9829f4d380a759155cf0794ef29069cd944cad",
+        "workflow_id": 423736610,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance",
+        "consumer_paths": [
+          "tests/test_rc6_observer_online_custody_once.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 44983908284,
+            "conclusion": "success",
+            "head_sha": "0e6dd47d5e5d06db8841ad75d9234cd89384d73c",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-r1-docker-capacity-readonly.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "96e5021f3e473bbcd471b78aae0ebc47a431e37970f46b3c0d349051091aa7b5",
+      "source_blob_sha": "c63c4b7a43735350c9eee31978b0a52ced34effd",
+      "events": [
+        "pull_request",
+        "workflow_dispatch"
+      ],
+      "reason": "Trusted current-login/linger/capacity/account witness/timers; preserve receipt and log evidence.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-r1-docker-capacity-readonly.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "5b21206371170d8f8ccb94deb597a8ca7a9839c9",
+        "held_sha256": "9b90b46ee526963d1f2fc817d3fd595467881b3f71d8b7ba1a4291a2a07e3aa7",
+        "workflow_id": 408764761,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit/host maintenance",
+        "consumer_paths": [
+          "tests/test_rc6_linger_runtime_inventory_readonly.py",
+          "tests/test_rc6_r1_docker_capacity_readonly.py",
+          "tests/test_rc6_rootless_metadata_readonly.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 43665360193,
+            "conclusion": "success",
+            "head_sha": "9d3f89d2826b46d842a80b740bc24e272aa81e8d",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-r295-host-bootstrap-trusted.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "aca6119a6ba66efb84ab65ea9c4394f5313a571ac3d981bdd9d82165c978f979",
+      "source_blob_sha": "2298d46ffe9d2f3554aee4525f24f117f4ee570c",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "reason": "Root file transaction and GENESIS launcher/custodian install OWNER GO; exact privilege/custody successor.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-r295-host-bootstrap-trusted.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "8d61cae20f86cd4a7175ab38b11a5fffea706671",
+        "held_sha256": "f5aed36be2decf266e0ad4b0ae6e75793c21eff79111ae46dec20a5d55e49b80",
+        "workflow_id": 416718034,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance",
+        "consumer_paths": [
+          "tests/test_rc6_r295_host_bootstrap_guard.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 43636218792,
+            "conclusion": "success",
+            "head_sha": "463917ad96fdda5da5460660dd3a44faf5e4329d",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-r302-bootstrap-receipt-preflight.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "0b9590859caab3732eb0f4fec1d23176cc4d5790e90ea4988ea0aadd1e4982ae",
+      "source_blob_sha": "aa97dc96900e6417761a6adba14ab2d27dbb4e3d",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "reason": "Independent R301 physical bootstrap witness; preserve files-only gate and evidence.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-r302-bootstrap-receipt-preflight.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "292226b983715a18175f271e52f37ce97e2d71a5",
+        "held_sha256": "07eb432071204d23f37fc518c5da8f0368748ca674319396302373fda94808ae",
+        "workflow_id": 416750266,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance",
+        "consumer_paths": [],
+        "observed_artifacts": [
+          {
+            "run_id": 43342562639,
+            "conclusion": "success",
+            "head_sha": "a6eeb7228563e56e4d0b8531162e56c6168c6720",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-r305-root-manifest-witness.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "09c934ae9d9de84d0605ef2f6ba7c240868a790e4603ce480fdc14a05bc1f334",
+      "source_blob_sha": "6646ba292ad366cd10a5b8333d97c80b67e5c903",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "reason": "Manifest digest witness hard-coded genesis authority consumer; no sampled run is not unused.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-r305-root-manifest-witness.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "6646ba292ad366cd10a5b8333d97c80b67e5c903",
+        "held_sha256": "09c934ae9d9de84d0605ef2f6ba7c240868a790e4603ce480fdc14a05bc1f334",
+        "workflow_id": 417896449,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance independent witness",
+        "consumer_paths": [
+          "scripts/rc6_genesis_control_authority.py",
+          "tests/test_rc6_genesis_control_authority.py"
+        ],
+        "observed_artifacts": [],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-r321-root-install-approved.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "fe36a892d8fecf20d8df19b1f235d9834f630991c2ee9ed1142ed7827f2490d5",
+      "source_blob_sha": "2510a67b50d3fb105620143968dfd0179538ee89",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "reason": "GENESIS controller, independent files witness, OIDC write, owner receipt/transport.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-r321-root-install-approved.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "706e20dcbad805ee7da19d5cd8b0121948613d6f",
+        "held_sha256": "29530984ca5390948ff55409e7d59c3d3ddf33bd9b1e38e069019ac4462aeb5c",
+        "workflow_id": 417896450,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Host maintenance",
+        "consumer_paths": [
+          "scripts/rc6_genesis_control_authority.py",
+          "scripts/rc6_genesis_host_identity.py",
+          "tests/test_rc6_genesis_control_actions.py",
+          "tests/test_rc6_genesis_control_authority.py",
+          "tests/test_rc6_genesis_host_identity.py",
+          "tests/test_rc6_r309_bounded_mux_host.py",
+          "tests/test_rc6_r321_root_install_actions.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 43638411616,
+            "conclusion": "success",
+            "head_sha": "0c6cbf8818cf20b282c3f6d1619a90fbc6ec6987",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-retention-private-rehearsal.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "5ebd82d6772dfbaa1e40e864ba15434e9df4cc5fc07cb03f401934a5d52593c6",
+      "source_blob_sha": "1e92cc2e2c9367b3dd8f6861e83b9294509d7716",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "reason": "Previous retention rehearsal HOLD/failure; no private DB/logs in Git; evidence/privacy.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-retention-private-rehearsal.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "816e5d5353597fcaea29fd1594905127aca325e1",
+        "held_sha256": "9a6e874916a44e216fd07df3d5896a22a957ecde0b1ad07532a82308f99a3b32",
+        "workflow_id": 403843343,
+        "decision_before_compaction": "REVIEW_REQUIRED",
+        "successor_route": "Audit/COLD custody",
+        "consumer_paths": [
+          "tests/test_rc6_retention_a330_private_capture.py"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 41357519444,
+            "conclusion": "failure",
+            "head_sha": "56df74f98b7f86fcf7538f3945817f511403cc5b",
+            "artifacts": []
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
+    },
+    {
+      "path": ".github/workflows/rc6-schedule-watchdog.yml",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+      "sha256": "c672c55b40dd1cb6ce61b17180f96e32c9d53be64e2f36e78511b0c341cde5ff",
+      "source_blob_sha": "23a395a81d080a8ceaad0d09a2597dc3242c7023",
+      "events": [
+        "pull_request",
+        "push",
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "reason": "Actual schedule first-attempt/P1 notification; preserve cadence/ID; scope issues:write trusted notify.",
+      "source_url": "https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-schedule-watchdog.yml",
+      "compaction": {
+        "status": "SOURCE_RETIRED_ONLY_PROPOSED",
+        "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+        "held_blob_sha": "5d158394bdff137318ed2db9a5a58e9b39fa4fa0",
+        "held_sha256": "e2992471760a59731e3878a29a3f234f30b70ee554aec2c53118381a90d859d1",
+        "workflow_id": 404660121,
+        "decision_before_compaction": "RETAIN",
+        "successor_route": "Market monitoring independent watchdog",
+        "consumer_paths": [
+          "docs/auditoria-rc6/rueda-2026-12-04/actions.md",
+          "docs/history/README.md"
+        ],
+        "observed_artifacts": [
+          {
+            "run_id": 51864582364,
+            "conclusion": "success",
+            "head_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "artifacts": [
+              {
+                "id": 17879311764,
+                "digest": "sha256:262abc99fdbca987e722ddce1965e230fd361c4d1a1904414aa8af685ba76a12",
+                "expired_at_observation": false
+              }
+            ]
+          }
+        ],
+        "payload_custody": "METADATA_ONLY_NOT_ARCHIVED",
+        "physical_replacement": "NO_VERIFICADO",
+        "remote_disable_or_delete": "NOT_EXECUTED"
+      }
     }
-  ]
+  ],
+  "post_bridge_compaction": {
+    "schema": "rc6.post-bridge-catalog.v1",
+    "source_snapshot_sha": "b60c37d14d0a8b50f06334bfcb3306a5c0542eda",
+    "source_snapshot_tree": "b8d436e1c16958102b662f7eafae2528226c8201",
+    "historical_main_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+    "historical_product_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+    "historical_workflow_count": 36,
+    "retained_workflow_count": 7,
+    "compacted_paths": [
+      ".github/workflows/rc6-a311-history-pit-replay-offhost.yml",
+      ".github/workflows/rc6-a385-ten-family-snapshot-readonly.yml",
+      ".github/workflows/rc6-a408-source-cache-headers-readonly.yml",
+      ".github/workflows/rc6-a410-byma-catalog-join-readonly.yml",
+      ".github/workflows/rc6-a420-primary-source-layout-readonly.yml",
+      ".github/workflows/rc6-a491-retention-metadata-readonly.yml",
+      ".github/workflows/rc6-a500-retention-history-copy-only.yml",
+      ".github/workflows/rc6-a536-daily-t10-receipt-readonly.yml",
+      ".github/workflows/rc6-a617-ppi-origin-selector-readonly.yml",
+      ".github/workflows/rc6-a626-financial-contract-host-readonly.yml",
+      ".github/workflows/rc6-a627-schedule-causality-offhost.yml",
+      ".github/workflows/rc6-a652-catalog-eod-readonly.yml",
+      ".github/workflows/rc6-a652-watch-budget-micro-readonly.yml",
+      ".github/workflows/rc6-a655-gap-gate-histogram-readonly.yml",
+      ".github/workflows/rc6-a665-cold-queue-readonly.yml",
+      ".github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml",
+      ".github/workflows/rc6-a669-ppi-current-book-20261105.yml",
+      ".github/workflows/rc6-a729-db-backup-inventory-readonly.yml",
+      ".github/workflows/rc6-history-fresh-offhost-evidence.yml",
+      ".github/workflows/rc6-iol-offhost-testing.yml",
+      ".github/workflows/rc6-market-watch-readonly.yml",
+      ".github/workflows/rc6-observer-online-custody-once.yml",
+      ".github/workflows/rc6-r1-docker-capacity-readonly.yml",
+      ".github/workflows/rc6-r295-host-bootstrap-trusted.yml",
+      ".github/workflows/rc6-r302-bootstrap-receipt-preflight.yml",
+      ".github/workflows/rc6-r305-root-manifest-witness.yml",
+      ".github/workflows/rc6-r321-root-install-approved.yml",
+      ".github/workflows/rc6-retention-private-rehearsal.yml",
+      ".github/workflows/rc6-schedule-watchdog.yml"
+    ],
+    "monitoring_coverage": "HOST_MARKET_MONITOR_NO_VERIFICADO",
+    "remote_exclusivity": "NO_VERIFICADO",
+    "archive_scope": "SOURCE_ONLY_NO_REMOTE_SETTINGS_CHANGES",
+    "external_authority": "HOLD_UNTIL_INDEPENDENT_CUSTODY",
+    "retained_sha256": {
+      "checkpoint-attestation.yml": "9690066a750a32647fd1c4e15970a71c90f492a91d95014b50a4b784bc87d771",
+      "ci.yml": "23af7cfae1643fea0068034b9e7337228b0c1cc33314976d2362eb291cb0d6c1",
+      "porota-deploy-v2-promote.yml": "cf19994e07d5b50dc3660d63b7dbd0b784d0d029b14827abc3e15dec79e245c9",
+      "porota-predeploy-v2.yml": "dbcff822033fce61ea80567ae6fceafedc9ab9ae2e61515106d1f9d13936fcb4",
+      "porota-rootless-host.yml": "564da8d1c8d04891f5d041a409650665582bfbdd67488bdb450d147f1b81094c",
+      "rc6-a386-schedule-canary-readonly.yml": "fa2bcb31aa3b3894536ee8ccbb63fdd39131b45679c550f013eb5f06418c488c",
+      "rc6-paper-rearm.yml": "d3e1c6862626caa0164cfcf7564223e6cd6b312d320acba021b39f5af54136b1"
+    }
+  }
 }

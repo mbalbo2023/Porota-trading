@@ -166,11 +166,83 @@ class MainPrGovernanceTest(unittest.TestCase):
         self.assertEqual(checkouts, [{
             "ref": "${{ github.event.pull_request.base.sha }}",
             "path": "trusted-base", "persist-credentials": "false",
+        }, {
+            "ref": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+            "path": "trusted-control-history", "persist-credentials": "false",
+            "fetch-depth": "1",
         }])
         self.assertIn('Path("trusted-base/.github/workflows/checkpoint-attestation.yml")', source)
         self.assertNotIn("deny-bootstrap", source)
         self.assertNotIn("require_line", source)
         self.assertNotIn("Checkpoint ID", source)
+
+    def test_historical_fixture_custody_with_fresh_shallow_base(self):
+        """A depth-one base never supplies retired blobs by incidental ancestry."""
+        import os
+        import subprocess
+        import tempfile
+        import yaml
+
+        rows = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)[
+            "jobs"]["checkpoint-attestation"]["steps"]
+        custody = rows[2]
+        script = custody["run"]
+        expected_commit = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+        expected_tree = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
+        self.assertIn(expected_commit, script)
+        self.assertIn(expected_tree, script)
+        self.assertEqual(custody["env"], rows[5]["env"])
+        self.assertEqual(rows[5]["working-directory"], "trusted-base")
+        self.assertNotIn("GH_TOKEN", rows[5]["env"])
+
+        def git(root, *args, check=True):
+            return subprocess.run(["git", "-C", str(root), *args], check=check,
+                                  capture_output=True, text=True, timeout=15)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, history = (root / name for name in ("source", "base", "history"))
+            for path in (source, base, history):
+                path.mkdir()
+                git(path, "init", "--quiet")
+            path = source / "fixture.yml"
+            path.write_text("original\n")
+            git(source, "add", "fixture.yml")
+            git(source, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--quiet", "-m", "historical fixture")
+            pin = git(source, "rev-parse", "HEAD").stdout.strip()
+            tree = git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
+            blob = git(source, "rev-parse", "HEAD:fixture.yml").stdout.strip()
+            path.write_text("held\n")
+            git(source, "add", "fixture.yml")
+            git(source, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "--quiet", "-m", "source HOLD")
+            tip = git(source, "rev-parse", "HEAD").stdout.strip()
+            for checkout, commit in ((base, tip), (history, pin)):
+                git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1",
+                    source.as_uri(), commit)
+                git(checkout, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+                self.assertEqual(git(checkout, "rev-parse",
+                                     "--is-shallow-repository").stdout.strip(), "true")
+            self.assertNotEqual(git(base, "cat-file", "-e", blob, check=False).returncode, 0)
+            self.assertEqual(git(history, "cat-file", "blob", blob).stdout, "original\n")
+
+            # Execute the workflow's own custody predicate against independently
+            # constructed pins, retaining the exact shallow Git semantics.
+            fixture_script = script.replace(expected_commit, pin).replace(expected_tree, tree)
+            def verify(checkout, command=fixture_script):
+                return subprocess.run(["bash", "--noprofile", "--norc", "-c", command],
+                                      env={**os.environ, "RC6_CONTROL_HISTORICAL_ROOT": str(checkout)},
+                                      capture_output=True, text=True, timeout=15)
+            self.assertEqual(verify(history).returncode, 0)
+            self.assertNotEqual(verify(base).returncode, 0)
+            self.assertNotEqual(verify(history, fixture_script.replace(tree, "f" * 40)).returncode, 0)
+            self.assertNotEqual(verify(root / "missing").returncode, 0)
+            (history / "fixture.yml").write_text("tampered\n")
+            self.assertNotEqual(verify(history).returncode, 0)
+            git(history, "checkout", "--", "fixture.yml")
+            (history / "extra.txt").write_text("untracked\n")
+            self.assertNotEqual(verify(history).returncode, 0)
 
     def test_valid_pr_owner_and_scope(self):
         self.assertEqual(guard()["validate"](event(), receipt(), FILES),

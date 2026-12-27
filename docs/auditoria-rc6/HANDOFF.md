@@ -1,5 +1,7 @@
 # Handoff de Porota Trading RC6
 
+> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](../ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/HANDOFF.md).
+
 ## Recuperación de familias y datos en Deploy V2 #210
 
 **VALIDADO_RUNTIME** a las **20:45 ART** del 25/11. El producto `8fd9070728b89ae7891758f4b463baef28d875f8` instaló el candidato `f04b6a956f0c1d3b17b0062445ce027b6a5c7688` de [#1282](https://github.com/mbalbo2023/Porota-trading/pull/1282). El [Predeploy #1331](https://github.com/mbalbo2023/Porota-trading/actions/runs/45720928754/artifacts/15072907104) validó la imagen exacta y el [recibo de Promote](https://github.com/mbalbo2023/Porota-trading/actions/runs/45722718055/artifacts/15072503967) acredita dashboard saludable, observer en ejecución, `PRODUCTION_PAPER / SIMULATION`, `orders_guard=BLOCKED` y `real_orders_sent=0`.
