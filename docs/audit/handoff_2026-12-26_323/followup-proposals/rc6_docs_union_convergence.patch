@@ -1,0 +1,603 @@
+diff --git a/.github/pull_request_template.md b/.github/pull_request_template.md
+index 3bd5389f..c6c7572c 100644
+--- a/.github/pull_request_template.md
++++ b/.github/pull_request_template.md
+@@ -1,5 +1,7 @@
+ ## Cambio y motivo
+ 
++[Autoridad y alcance actuales](../docs/ACTIVE_DOCUMENTATION.md).
++
+ Describir el problema, el cambio y el comportamiento resultante.
+ 
+ ## Ownership
+@@ -28,14 +30,22 @@ siguiente acción y plazo. Ningún PR queda sin responsable ni se elimina por ed
+ ## Evidencia y revisión
+ 
+ Indicar qué se verificó, con su SHA y resultado, y qué sigue NO_VERIFICADO.
+-Explicar limitaciones y riesgos que afecten la revisión. La CI de main prueba
+-el plano de control; Predeploy certifica su paquete exacto y Promote registra
+-el resultado de runtime. Un cambio de documentación no requiere deploy.
++Explicar limitaciones y riesgos que afecten la revisión. Distinguir SHA/árbol,
++CI de control y aplicación, paquete/manifest/digest exactos, y evidencia física
++de instalación, salud y comportamiento. No inferir uno de otro. Durante
++SOURCE_BRIDGE_HOLD no se autoriza construir, promover ni tocar el host; la
++restauración de autoridad de release requiere su revisión y evidencia propias.
++Un cambio puramente Markdown no construye ni despliega.
++
++Si corrige un incidente: ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT →
++EVIDENCIA; enlazar la causa demostrada, la regresión permanente y su resultado
++exacto. Con causa o prueba pendiente, declarar NO_VERIFICADO y el próximo paso.
+ 
+ Se mantienen PAPER/SHADOW ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
+-reales y FIX-FORWARD. PPI Watch **no es intocable por regla del usuario**:
+-indicar expresamente si integra o no el scope y acreditar ownership y aislamiento
+-antes de mutar componentes. No imponer cuotas PPI supuestas. Los valores
++reales y FIX-FORWARD. PPI y PPI Watch están retirados del alcance operativo;
++no reactivar rutas/credenciales legacy. IOL REST es fuente operativa; preservar
++nomenclatura histórica como compatibilidad, no como autoridad. Toda acción
++sobre el host exige DEPLOY_OWNER exclusivo y el flujo autorizado. Los valores
+ observados de runtime requieren evidencia actual; esta plantilla no los certifica.
+ Mercado cerrado no veta deploy técnico 24×7, pero identidad contenedor/controlador,
+ manifest, PAPER/0 y health siguen bloqueantes. Current/Book frescos de la próxima
+diff --git a/docs/ACTIVE_DOCUMENTATION.md b/docs/ACTIVE_DOCUMENTATION.md
+index 3ff37903..338de07e 100644
+--- a/docs/ACTIVE_DOCUMENTATION.md
++++ b/docs/ACTIVE_DOCUMENTATION.md
+@@ -16,6 +16,7 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+ - [HF6_CONTRACT_EVIDENCE_POLICY.md](HF6_CONTRACT_EVIDENCE_POLICY.md) — procedencia financiera; nomenclatura histórica de compatibilidad.
+ - [RUNTIME_EVIDENCE_CHANNEL_RC6.md](RUNTIME_EVIDENCE_CHANNEL_RC6.md) — referencia técnica de recibos; no acredita instalación ni readiness.
+ - [ACTIVE_DOCUMENTATION.md](ACTIVE_DOCUMENTATION.md) — este índice.
++- [pull_request_template.md](../.github/pull_request_template.md) — alcance, ownership, revisión y evidencia de PR.
+ <!-- porota:active-documents:end -->
+ 
+ ## Vigencia y límites que deben mantenerse coherentes
+@@ -66,12 +67,65 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+   evidencias/entregas concretas, no nuevas reglas operativas. Los pendientes
+   y ownership se mantienen en las fuentes de continuidad y PR de GitHub.
+ 
++## Censo explícito de documentos no normativos
++
++Cada entrada clasifica el path exacto; pertenecer a un directorio de auditoría
++no basta para registrarlo. EVIDENCE y HISTORICAL conservan el corte; DESIGN y
++PROPOSAL describen diseño/propuesta sin autoridad de ejecución; los índices
++HISTORY_INDEX, EVIDENCE_INDEX y LEARNING_INDEX navegan por sus antecedentes.
++Las fuentes originales siguen en ambas historias de Git. En especial, las
++instrucciones fechadas de noviembre y el checkpoint de septiembre son evidencia
++histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo instalado.
++
++<!-- porota:classified-documents:start -->
++- [POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md](../POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md) — HISTORICAL
++- [docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md](RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md) — HISTORICAL
++- [docs/RC6_HANDOFF_2026-11-19.md](RC6_HANDOFF_2026-11-19.md) — HISTORICAL
++- [docs/adr/0001-modular-monolith-capabilities-authority.md](adr/0001-modular-monolith-capabilities-authority.md) — DESIGN
++- [docs/audit/RC6_313_TRADER_SCHEDULER_RCA_2026-12-21.md](audit/RC6_313_TRADER_SCHEDULER_RCA_2026-12-21.md) — EVIDENCE
++- [docs/audit/RC6_313_WORKERS_TIMERS_INVENTORY_2026-12-21.md](audit/RC6_313_WORKERS_TIMERS_INVENTORY_2026-12-21.md) — EVIDENCE
++- [docs/audit/RC6_315_FI_ADMIN_CLOSURE_RCA_2026-12-22.md](audit/RC6_315_FI_ADMIN_CLOSURE_RCA_2026-12-22.md) — EVIDENCE
++- [docs/audit/RC6_316_DEFERRED_CUSTODY_RCA_2026-12-22.md](audit/RC6_316_DEFERRED_CUSTODY_RCA_2026-12-22.md) — EVIDENCE
++- [docs/audit/RC6_317_CLOSED_CADENCE_RCA_2026-12-22.md](audit/RC6_317_CLOSED_CADENCE_RCA_2026-12-22.md) — EVIDENCE
++- [docs/audit/RC6_323_POSTCLOSE_RESOURCE_RCA_2026-12-26.md](audit/RC6_323_POSTCLOSE_RESOURCE_RCA_2026-12-26.md) — EVIDENCE
++- [docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md](audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md) — EVIDENCE
++- [docs/audit/RC6_CALENDAR_CAFCI_REFRESH_PENDING.md](audit/RC6_CALENDAR_CAFCI_REFRESH_PENDING.md) — EVIDENCE
++- [docs/audit/RC6_CAPACIDAD_IOL_2026-12-04.md](audit/RC6_CAPACIDAD_IOL_2026-12-04.md) — EVIDENCE
++- [docs/audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md](audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md) — EVIDENCE
++- [docs/audit/RC6_PORTFOLIO_RISK_HORIZONS_20261226.md](audit/RC6_PORTFOLIO_RISK_HORIZONS_20261226.md) — EVIDENCE
++- [docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md](audit/RC6_REPOSITORY_HYGIENE_20261226.md) — EVIDENCE
++- [docs/audit/RC6_SCALPING_CALIBRATION_20261226.md](audit/RC6_SCALPING_CALIBRATION_20261226.md) — EVIDENCE
++- [docs/auditoria-rc6/ADMISION_PAPER_FCI_DASHBOARD_20261211.md](auditoria-rc6/ADMISION_PAPER_FCI_DASHBOARD_20261211.md) — EVIDENCE
++- [docs/auditoria-rc6/BACKTEST_PAPER_2026-11-24.md](auditoria-rc6/BACKTEST_PAPER_2026-11-24.md) — EVIDENCE
++- [docs/auditoria-rc6/BACKTEST_PAPER_2026-11-25.md](auditoria-rc6/BACKTEST_PAPER_2026-11-25.md) — EVIDENCE
++- [docs/auditoria-rc6/CENSO_DESCARTES_PRE_EVALUACION.md](auditoria-rc6/CENSO_DESCARTES_PRE_EVALUACION.md) — EVIDENCE
++- [docs/auditoria-rc6/CIERRE_PENDIENTES_20261208.md](auditoria-rc6/CIERRE_PENDIENTES_20261208.md) — EVIDENCE
++- [docs/auditoria-rc6/FAMILIAS_ESPECIALIZADAS_20261208.md](auditoria-rc6/FAMILIAS_ESPECIALIZADAS_20261208.md) — EVIDENCE
++- [docs/auditoria-rc6/HANDOFF.md](auditoria-rc6/HANDOFF.md) — HISTORICAL
++- [docs/auditoria-rc6/MATRIZ_MIGRACION_RUEDA.md](auditoria-rc6/MATRIZ_MIGRACION_RUEDA.md) — EVIDENCE
++- [docs/auditoria-rc6/MIGRACION_IOL_OFFHOST.md](auditoria-rc6/MIGRACION_IOL_OFFHOST.md) — EVIDENCE
++- [docs/auditoria-rc6/PLAN_FIX_FORWARD_2026-12-11.md](auditoria-rc6/PLAN_FIX_FORWARD_2026-12-11.md) — EVIDENCE
++- [docs/auditoria-rc6/RCA_DATOS_PREOPEN_2026-11-25.md](auditoria-rc6/RCA_DATOS_PREOPEN_2026-11-25.md) — EVIDENCE
++- [docs/auditoria-rc6/RCA_RUEDA_2026-11-24.md](auditoria-rc6/RCA_RUEDA_2026-11-24.md) — EVIDENCE
++- [docs/auditoria-rc6/RCA_Y_LECCIONES.md](auditoria-rc6/RCA_Y_LECCIONES.md) — LEARNING_INDEX
++- [docs/auditoria-rc6/README.md](auditoria-rc6/README.md) — EVIDENCE_INDEX
++- [docs/auditoria-rc6/TIMERS.md](auditoria-rc6/TIMERS.md) — HISTORICAL
++- [docs/auditoria-rc6/rueda-2026-12-04/README.md](auditoria-rc6/rueda-2026-12-04/README.md) — EVIDENCE
++- [docs/auditoria-rc6/rueda-2026-12-04/actions.md](auditoria-rc6/rueda-2026-12-04/actions.md) — EVIDENCE
++- [docs/auditoria-rc6/rueda-2026-12-04/dashboard.md](auditoria-rc6/rueda-2026-12-04/dashboard.md) — EVIDENCE
++- [docs/auditoria-rc6/rueda-2026-12-04/droplet.md](auditoria-rc6/rueda-2026-12-04/droplet.md) — EVIDENCE
++- [docs/auditoria-rc6/rueda-2026-12-04/operaciones.md](auditoria-rc6/rueda-2026-12-04/operaciones.md) — EVIDENCE
++- [docs/history/README.md](history/README.md) — HISTORY_INDEX
++- [docs/ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md](ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md) — PROPOSAL
++<!-- porota:classified-documents:end -->
++
+ ## Control de vigencia
+ 
+ El guard [porota_docs_authority.py](../scripts/porota_docs_authority.py)
+-clasifica los Markdown rastreados mediante la lista activa anterior y los
+-scopes de evidencia/historia. Si se añade un documento normativo, registrarlo
+-aquí y enlazar el índice desde ese documento. Las reglas estructuradas y los
++clasifica los Markdown rastreados mediante las dos listas explícitas anteriores y la clasificación compatible
++con cada path. Toda alta, baja o rename Markdown exige actualizar el censo;
++no se acepta por prefijo de evidencia. Si se añade un documento normativo,
++registrarlo como activo y enlazar el índice desde ese documento. Las reglas estructuradas y los
+ refs de workflows se contrastan; se detectan afirmaciones explícitas de
+ sentido contrario en documentos activos, sin buscar palabras aisladas ni
+ escanear historia como normativa. Las citas en bloque y ejemplos cercados
+@@ -81,5 +135,8 @@ El guard no entiende toda paráfrasis libre ni acredita políticas remotas,
+ ownership, readiness o runtime. Revisar cualquier nuevo texto normativo por
+ significado y mantener los tests de regresión. Cuando los refs de ambos
+ workflows pasen a main, el estado documental de configuración debe ser
+-`CONFIGURED_MAIN`; eso no significa que la protección/custodia remota o el
++`CONFIGURED_MAIN`. Mientras la política y los jobs canónicos permanezcan
++expresamente inmovilizados durante el puente de fuentes, el estado documental
++es `SOURCE_BRIDGE_HOLD`; no hay ref de release autorizado. Configurar main
++no significa que la protección/custodia remota o el
+ despliegue físico estén comprobados.
+diff --git a/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md b/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md
+index 7d73cfc8..23db6530 100644
+--- a/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md
++++ b/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md
+@@ -1,5 +1,7 @@
+ # POROTA RC6 — Handoff integral de bloqueantes y camino al siguiente Deploy V2
+ 
++> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md).
++
+ ## Fix-forward de #1203 — 21-Nov-2026
+ 
+ Se reconcilió [#1203](https://github.com/mbalbo2023/Porota-trading/pull/1203) sobre el producto `e0cf4944f7f0b780ce8712b1679fa113527a1aca`. Head `8b73250af5d121a53e3ba3306f5c0873bbdf3e48`, árbol `4f28dc2cbbd54c8108e3e96a8689f42c23a61746`. La causa en código era doble. El selector descartaba todo fragmento que terminase antes del corte y conservaba un objeto por serie. La llamada de reparación omitía el ID de contrato que la ingesta sabe validar. El cambio procesa tramos internos de la misma identidad, conserva velas ya atestadas en fechas superpuestas y pasa el ID archivado al validador existente. Una regresión adicional comprobó que un fragmento EXTERNAL_EXACT puede coexistir con otro complementario en `historical_raw_archive`. La lista de contratos PPI aprobados sigue vacía.
+diff --git a/docs/RC6_HANDOFF_2026-11-19.md b/docs/RC6_HANDOFF_2026-11-19.md
+index d07505dd..1e7aab5e 100644
+--- a/docs/RC6_HANDOFF_2026-11-19.md
++++ b/docs/RC6_HANDOFF_2026-11-19.md
+@@ -1,5 +1,7 @@
+ # POROTA TRADING RC6 — handoff post-P0 (19-Nov-2026, 06:45 ART)
+ 
++> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/RC6_HANDOFF_2026-11-19.md).
++
+ > **ADENDA CANÓNICA más reciente — 19-Nov-2026 noche ART:**
+ > [Handoff exhaustivo de 16 bloqueantes, soluciones, test/CI, owners y ruta autónoma al Deploy V2](RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md).
+ > **Leer este documento primero**, después comprobar GitHub HEAD y últimos comentarios de [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [#980](https://github.com/mbalbo2023/Porota-trading/issues/980). Los cortes previos de abajo conservan su valor forense, **no** prevalecen sobre esta adenda.
+diff --git a/docs/auditoria-rc6/HANDOFF.md b/docs/auditoria-rc6/HANDOFF.md
+index 8edca813..921448a0 100644
+--- a/docs/auditoria-rc6/HANDOFF.md
++++ b/docs/auditoria-rc6/HANDOFF.md
+@@ -1,5 +1,7 @@
+ # Handoff de Porota Trading RC6
+ 
++> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](../ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/HANDOFF.md).
++
+ ## Recuperación de familias y datos en Deploy V2 #210
+ 
+ **VALIDADO_RUNTIME** a las **20:45 ART** del 25/11. El producto `8fd9070728b89ae7891758f4b463baef28d875f8` instaló el candidato `f04b6a956f0c1d3b17b0062445ce027b6a5c7688` de [#1282](https://github.com/mbalbo2023/Porota-trading/pull/1282). El [Predeploy #1331](https://github.com/mbalbo2023/Porota-trading/actions/runs/45720928754/artifacts/15072907104) validó la imagen exacta y el [recibo de Promote](https://github.com/mbalbo2023/Porota-trading/actions/runs/45722718055/artifacts/15072503967) acredita dashboard saludable, observer en ejecución, `PRODUCTION_PAPER / SIMULATION`, `orders_guard=BLOCKED` y `real_orders_sent=0`.
+diff --git a/docs/auditoria-rc6/RCA_Y_LECCIONES.md b/docs/auditoria-rc6/RCA_Y_LECCIONES.md
+index 52fb8e6e..7ea43247 100644
+--- a/docs/auditoria-rc6/RCA_Y_LECCIONES.md
++++ b/docs/auditoria-rc6/RCA_Y_LECCIONES.md
+@@ -1,5 +1,12 @@
+ # RCA y lecciones de Porota RC6
+ 
++## Índice de aprendizaje y seguimiento (no autoridad operativa)
++
++- [Índice de autoridad actual](../ACTIVE_DOCUMENTATION.md); [original exacto del índice de noviembre](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/RCA_Y_LECCIONES.md).
++- [Auditoría de fallos y aprendizaje tipado de diciembre](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md) — causa observada, alcance y estado de defensa. No convierte una causa desconocida en verificada.
++- [Continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093), [ownership #980](https://github.com/mbalbo2023/Porota-trading/issues/980) y recibos aplicables del SHA/árbol/artefacto/runtime.
++- ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT → EVIDENCIA. Registrar cada incidente repetible con prueba permanente; una propuesta, un guard escrito o una prueba parcial no cierran por sí solos un incidente. La evidencia que sigue acredita su corte, no la salud actual ni la vigencia de autoridades retiradas.
++
+ ## Datos, preopen y Gateway del 25/11
+ 
+ - El 429 prueba una limitación observada. La cuota pública o de cuenta y la concurrencia se acreditan por separado. La telemetría guarda el reloj del límite y la cola de EXIT. Scalping vuelve a su rotación después del backoff real.
+@@ -19,7 +26,7 @@
+ | Diagnóstico de Gateway transitoriamente sin recibo al arranque | El primer chequeo registró `CONTAINER_PROBE_UNAVAILABLE` en el probe acotado. El reporte agrupa fallos de longitud, JSON, subprocess y plazo. La causa de esa lectura puntual queda acotada al diagnóstico. | La lectura estabilizada acreditó dueño, roles y construcción sin login adicional en el mismo árbol. Conservar ambos recibos y la distinción entre diagnóstico local y una ronda EXIT en mercado. [#460](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537926257/artifacts/14987483063) · [#461](https://github.com/mbalbo2023/Porota-trading/actions/runs/45538260228/artifacts/14988041697) |
+ | Interpretación de READY y del dato más reciente | Un fixture puede pasar el guard sin fill y una cotización archivada puede ser fresca sólo al recibir. | Conservar primera barrera, ciclo de caja y ledger de prueba por clave, y tres cortes de reloj. La verificación física enlaza identidad, reloj, primer libro o NAV/TNA, riesgo y asiento. |
+ 
+-La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criterio de cierre de las causas dependientes de la rueda y los proveedores. El [manifiesto](RECIBOS_PAPER_2026-11-25.json) fija bases, archivos de prueba, fuentes, relojes y digests. [PR #1272](https://github.com/mbalbo2023/Porota-trading/pull/1272) · [Predeploy exacto](https://github.com/mbalbo2023/Porota-trading/actions/runs/45535126618/artifacts/14986798842) · [Promote #207](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537154370)
++La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criterio de cierre de las causas dependientes de la rueda y los proveedores. El [manifiesto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/RECIBOS_PAPER_2026-11-25.json) fija bases, archivos de prueba, fuentes, relojes y digests. [PR #1272](https://github.com/mbalbo2023/Porota-trading/pull/1272) · [Predeploy exacto](https://github.com/mbalbo2023/Porota-trading/actions/runs/45535126618/artifacts/14986798842) · [Promote #207](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537154370)
+ 
+ ## Lecciones verificadas del cierre #205 y #206
+ 
+@@ -28,9 +35,9 @@ La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criteri
+ - **Aislar el release de las pruebas y comprobar el real en runtime.** El fixture de firma ahora fija sus SHAs; el test adversarial conserva el rechazo por identidad distinta. Vincular el artefacto primario de Predeploy con el recibo del mismo código, árbol e imagen. Comprobar GO, EXIT y frescura aparte. [CI inicial](https://github.com/mbalbo2023/Porota-trading/actions/runs/45520005231) · [Predeploy corregido](https://github.com/mbalbo2023/Porota-trading/actions/runs/45521938932/artifacts/14980649015) · [Promote #206](https://github.com/mbalbo2023/Porota-trading/actions/runs/45523776489/artifacts/14980838451)
+ - **Conservar el reloj que responde cada pregunta.** El dashboard #1269 usa `market_snapshots.observed_at` para recepción. El replay usa esa hora como corte y retiene trade y libro con relojes propios. Para velas e históricos, probar además qué estaba publicado en `known_at` al evaluar. [Recepción #1269](https://github.com/mbalbo2023/Porota-trading/pull/1269) · [Replay físico](https://github.com/mbalbo2023/Porota-trading/actions/runs/45508220641/artifacts/14975086071)
+ 
+-## RCA vigente de la rueda del 24/11
++## RCA histórico de la rueda del 24/11
+ 
+-El [RCA completo](RCA_RUEDA_2026-11-24.md) contiene la evidencia por fase y el criterio de cierre de cada frente. El [handoff vigente](HANDOFF.md) resume el camino crítico.
++El [RCA completo](RCA_RUEDA_2026-11-24.md) contiene la evidencia por fase y el criterio de cierre de cada frente. El [handoff histórico de noviembre](HANDOFF.md) resume el camino crítico.
+ 
+ - **Release y admisión.** El T−10 de la mañana habilitó el SHA de la mañana. El release nuevo rechazó el recibo anterior. Acreditar siempre la identidad vigente, READY por instrumento y capacidad de EXIT antes de abrir nuevas posiciones PAPER. [Postflight](https://github.com/mbalbo2023/Porota-trading/actions/runs/45457257511/artifacts/14951650853)
+ - **Relojes PPI y sesión.** Conservar por separado último attach, HTTP, breaker, último par Current/Book válido, reloj global y sesión independiente. El censo de las 16:50 ya informó Auth OK con 0 READY. El reporte de las 16:35 había dado OK durante el desacuerdo de sesión porque la regla sólo evalúa alertas de PPI en `MARKET_OPEN`. Incorporar esa combinación a la prueba de regresión de alertas. [Censo de las 16:50](https://github.com/mbalbo2023/Porota-trading/commit/e9e35204b02b2e0da8092d31726aa4ce511e671e) · [Introspección de las 16:35](https://github.com/mbalbo2023/Porota-trading/blob/3ec1d8c1bce01b18af6712e5f1d7c044a4e996f3/runtime/introspection/latest.json)
+diff --git a/docs/auditoria-rc6/README.md b/docs/auditoria-rc6/README.md
+index 5af0e9e1..09e9164e 100644
+--- a/docs/auditoria-rc6/README.md
++++ b/docs/auditoria-rc6/README.md
+@@ -1,6 +1,8 @@
+ # Auditoría técnica y funcional de Porota RC6
+ 
+-El [handoff vigente](HANDOFF.md) registra el cierre técnico de Promote #206 y el estado del GO del 25/11. El [PDF de backtesting](BACKTEST_PAPER_2026-11-24.pdf) y su [versión Markdown](BACKTEST_PAPER_2026-11-24.md) reúnen los casos ejecutados, sus recibos y el protocolo para auditar el universo de cada familia hasta el asiento PAPER. El [RCA de la rueda del 24/11](RCA_RUEDA_2026-11-24.md) reconstruye los bloqueos, el embudo, los históricos y las alertas. Los [RCA y lecciones](RCA_Y_LECCIONES.md) conservan las defensas y antecedentes. Recibos de rueda en [#1259](https://github.com/mbalbo2023/Porota-trading/issues/1259) y continuidad general en [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093).
++El [handoff histórico de noviembre](HANDOFF.md) registra el cierre técnico de Promote #206 y el estado del GO del 25/11. El [PDF de backtesting](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/BACKTEST_PAPER_2026-11-24.pdf) y su [versión Markdown](BACKTEST_PAPER_2026-11-24.md) reúnen los casos ejecutados, sus recibos y el protocolo para auditar el universo de cada familia hasta el asiento PAPER. El [RCA de la rueda del 24/11](RCA_RUEDA_2026-11-24.md) reconstruye los bloqueos, el embudo, los históricos y las alertas. Los [RCA y lecciones](RCA_Y_LECCIONES.md) conservan las defensas y antecedentes. Recibos de rueda en [#1259](https://github.com/mbalbo2023/Porota-trading/issues/1259) y continuidad general en [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093).
++
++**Índice de evidencia histórica, no operativo.** La vigencia está en el [índice actual](../ACTIVE_DOCUMENTATION.md); los [RCA con aprendizaje tipado de diciembre](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md) y la continuidad #1093 permiten contrastar el siguiente pendiente sin repetir casos cerrados. [Versión anterior exacta](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/README.md).
+ 
+ ## Auditoría histórica del Deploy V2 #198
+ 
+diff --git a/docs/auditoria-rc6/TIMERS.md b/docs/auditoria-rc6/TIMERS.md
+index 8ae58ca9..c1fba18f 100644
+--- a/docs/auditoria-rc6/TIMERS.md
++++ b/docs/auditoria-rc6/TIMERS.md
+@@ -1,5 +1,7 @@
+ # Scheduler instalado por Porota RC6
+ 
++> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](../ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/TIMERS.md).
++
+ El [inventario de runtime del 24/11 a las 17:04:05 ART](https://github.com/mbalbo2023/Porota-trading/issues/1259#issuecomment-7143249175) detalla los 32 timers del release posterior, incluida la falla `200/CHDIR` del servicio de salud IOL y los dos resultados sin acreditar. El [RCA de la rueda](RCA_RUEDA_2026-11-24.md#motores-timers-sqlite-fuentes-y-performance) cruza el exportador, las condiciones de systemd y la cadencia de GitHub. Los estados y horarios de la tabla siguiente corresponden al corte histórico del 22/11.
+ 
+ Captura 2026-11-22T19:57:50.799506-03:00 (ART) · 2026-11-22T22:57:50.799506+00:00 (UTC) · release `223725e2860b295533d480d6ad24aee46f098b8e`.
+diff --git a/docs/history/README.md b/docs/history/README.md
+index 832cca8c..92e49f94 100644
+--- a/docs/history/README.md
++++ b/docs/history/README.md
+@@ -3,7 +3,11 @@
+ Estos enlaces fijan versiones de Git anteriores a la consolidación documental.
+ Conservan código citado, decisiones, RCA y evidencia de su fecha. No son instrucciones
+ vigentes, autorización de operación ni una lista de tareas que deba repetirse.
+-Para trabajar, usar [AGENTS.md](../../AGENTS.md) y [RUNBOOK.md](../RUNBOOK.md).
++Para trabajar, usar el [índice de autoridad vigente](../ACTIVE_DOCUMENTATION.md),
++[AGENTS.md](../../AGENTS.md) y [RUNBOOK.md](../RUNBOOK.md).
++El índice anterior de main se conserva en [su versión exacta](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/history/README.md);
++los documentos recuperados de ambas historias tienen clase explícita en el índice
++de autoridad y no recuperan vigencia por aparecer en el mismo árbol.
+ 
+ ## Fuentes preservadas
+ 
+diff --git a/scripts/porota_docs_authority.py b/scripts/porota_docs_authority.py
+index 2fde7bad..95fc2e93 100644
+--- a/scripts/porota_docs_authority.py
++++ b/scripts/porota_docs_authority.py
+@@ -19,8 +19,18 @@ import yaml
+ INDEX = "docs/ACTIVE_DOCUMENTATION.md"
+ REQUIRED_ACTIVE = frozenset({INDEX, "README.md", "AGENTS.md", "SECURITY.md",
+                              "docs/RUNBOOK.md", "docs/HF6_CONTRACT_EVIDENCE_POLICY.md",
+-                             "docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md"})
+-HISTORY_FILES = frozenset({"POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md"})
++                             "docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md", ".github/pull_request_template.md"})
++HISTORY_FILES = frozenset({
++    "POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md",
++    "docs/RC6_HANDOFF_2026-11-19.md", "docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md",
++    "docs/auditoria-rc6/HANDOFF.md", "docs/auditoria-rc6/TIMERS.md",
++})
++NONACTIVE_EXACT = {
++    "docs/auditoria-rc6/RCA_Y_LECCIONES.md": "LEARNING_INDEX",
++    "docs/auditoria-rc6/README.md": "EVIDENCE_INDEX",
++    "docs/history/README.md": "HISTORY_INDEX",
++    "docs/ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md": "PROPOSAL",
++}
+ DESIGN_PREFIX = "docs/adr/"
+ EVIDENCE_PREFIXES = ("docs/audit/", "docs/auditoria-rc6/", "docs/history/",
+                      "docs/evidence/", "docs/releases/")
+@@ -31,6 +41,8 @@ MAX_MARKDOWN = 512 * 1024
+ MAX_INDEX = 64 * 1024
+ INDEX_START = "<!-- porota:active-documents:start -->"
+ INDEX_END = "<!-- porota:active-documents:end -->"
++CLASSIFIED_START = "<!-- porota:classified-documents:start -->"
++CLASSIFIED_END = "<!-- porota:classified-documents:end -->"
+ 
+ # Contract facts, not a snapshot of the current runtime. The structured policy
+ # is authoritative and this guard detects contradictions with immutable safety
+@@ -139,8 +151,18 @@ def _tracked_markdown(root: Path) -> set[str]:
+     return {path for path in contents.split("\0") if PurePosixPath(path).suffix.lower() == ".md"}
+ 
+ 
+-def _evidence(path: str) -> bool:
+-    return path in HISTORY_FILES or path.startswith(EVIDENCE_PREFIXES)
++def nonactive_kind(path: str) -> str | None:
++    # Path classes constrain the explicit manifest, not an implicit acceptance
++    # of every file in a directory. Each tracked file must still be registered.
++    if path in HISTORY_FILES:
++        return "HISTORICAL"
++    if path in NONACTIVE_EXACT:
++        return NONACTIVE_EXACT[path]
++    if path.startswith(DESIGN_PREFIX):
++        return "DESIGN"
++    if path.startswith(EVIDENCE_PREFIXES):
++        return "EVIDENCE"
++    return None
+ 
+ 
+ def _resolve_link(source: str, target: str) -> str:
+@@ -151,7 +173,7 @@ def _resolve_link(source: str, target: str) -> str:
+     return resolved
+ 
+ 
+-def parse_index(text: str) -> tuple[set[str], str]:
++def parse_index(text: str) -> tuple[set[str], dict[str, str], str]:
+     _require(text.count(INDEX_START) == text.count(INDEX_END) == 1, "DOC_AUTHORITY_INDEX_MARKERS")
+     _require(text.index(INDEX_START) < text.index(INDEX_END), "DOC_AUTHORITY_INDEX_MARKERS")
+     active = set()
+@@ -159,13 +181,27 @@ def parse_index(text: str) -> tuple[set[str], str]:
+         match = re.fullmatch(r"- \[[^\]\n]+\]\(([^)]+)\)\s+—\s+.+", line)
+         _require(match is not None, "DOC_AUTHORITY_INDEX_ENTRY")
+         path = _resolve_link(INDEX, match.group(1))
+-        _require(path.lower().endswith(".md") and path not in active and not _evidence(path) and not path.startswith(DESIGN_PREFIX),
++        _require(path.lower().endswith(".md") and path not in active and nonactive_kind(path) is None,
+                  "DOC_AUTHORITY_INDEX_ENTRY:" + path)
+         active.add(path)
+     _require(REQUIRED_ACTIVE <= active, "DOC_AUTHORITY_REQUIRED_ACTIVE_MISSING")
+-    state = re.findall(r"Estado de configuración:\s*`(PENDING_CUTOVER|CONFIGURED_MAIN)`", text)
++    _require(text.count(CLASSIFIED_START) == text.count(CLASSIFIED_END) == 1,
++             "DOC_AUTHORITY_CLASSIFIED_MARKERS")
++    _require(text.index(INDEX_END) < text.index(CLASSIFIED_START) < text.index(CLASSIFIED_END),
++             "DOC_AUTHORITY_CLASSIFIED_MARKERS")
++    classified = {}
++    for line in text.split(CLASSIFIED_START, 1)[1].split(CLASSIFIED_END, 1)[0].strip().splitlines():
++        match = re.fullmatch(r"- \[([^\]\n]+)\]\(([^)]+)\)\s+—\s+([A-Z_]+)", line)
++        _require(match is not None, "DOC_AUTHORITY_CLASSIFIED_ENTRY")
++        path = _resolve_link(INDEX, match.group(2))
++        kind = match.group(3)
++        _require(path == match.group(1) and path.lower().endswith(".md") and path not in active
++                 and path not in classified and nonactive_kind(path) == kind,
++                 "DOC_AUTHORITY_CLASSIFIED_ENTRY:" + path)
++        classified[path] = kind
++    state = re.findall(r"Estado de configuración:\s*`(PENDING_CUTOVER|SOURCE_BRIDGE_HOLD|CONFIGURED_MAIN)`", text)
+     _require(len(state) == 1 and "Rama objetivo: `main`." in text, "DOC_AUTHORITY_BRANCH_STATE_INVALID")
+-    return active, state[0]
++    return active, classified, state[0]
+ 
+ 
+ def _normalize(text):
+@@ -212,7 +248,7 @@ def _paragraphs(text):
+ 
+ def contradictions(text: str, branch_state: str):
+     rules = dict(CONTRADICTIONS)
+-    if branch_state == "PENDING_CUTOVER":
++    if branch_state in {"PENDING_CUTOVER", "SOURCE_BRIDGE_HOLD"}:
+         rules["MAIN_CUTOVER_NOT_CONFIGURED"] = MAIN_CURRENT
+     for line, paragraph in _paragraphs(text):
+         # Sentence boundaries retain negative context: e.g. "No efectuar
+@@ -250,23 +286,37 @@ def _policy_and_workflows(root: Path, state: str):
+     dispatch = predeploy.get("on", predeploy.get(True, {}))
+     branches = dispatch.get("pull_request", {}).get("branches", [])
+     gate = promote.get("jobs", {}).get("promote", {}).get("if", "")
+-    refs = re.findall(r"github\.ref\s*==\s*'refs/heads/([^']+)'", gate)
+-    _require(isinstance(branches, list) and len(branches) == len(refs) == 1 and branches[0] == refs[0],
+-             "DOC_AUTHORITY_WORKFLOW_BRANCH_MISMATCH")
+-    _require((branches == ["main"]) == (state == "CONFIGURED_MAIN"),
+-             "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
++    build_gate = predeploy.get("jobs", {}).get("artifact-gate", {}).get("if")
++    deployment = policy["deployment"]
++    _require(deployment.get("release_authority_state") == state
++             and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
++    if state == "SOURCE_BRIDGE_HOLD":
++        _require(deployment["canonical_release_ref"] is None and build_gate is False and gate is False
++                 and isinstance(branches, list) and len(branches) == 1,
++                 "DOC_AUTHORITY_SOURCE_HOLD_MISMATCH")
++        branch = None
++    else:
++        _require(isinstance(gate, str) and build_gate is not False,
++                 "DOC_AUTHORITY_WORKFLOW_BRANCH_MISMATCH")
++        refs = re.findall(r"github\.ref\s*==\s*'refs/heads/([^']+)'", gate)
++        _require(isinstance(branches, list) and len(branches) == len(refs) == 1 and branches[0] == refs[0],
++                 "DOC_AUTHORITY_WORKFLOW_BRANCH_MISMATCH")
++        _require((branches == ["main"]) == (state == "CONFIGURED_MAIN") and
++                 deployment["canonical_release_ref"] == branches[0], "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
++        branch = branches[0]
+     mutex = promote.get("concurrency", {})
+     _require(mutex.get("group") == "rc6-unified-paper-deploy" and mutex.get("cancel-in-progress") is False,
+              "DOC_AUTHORITY_DEPLOY_MUTEX_MISMATCH")
+-    return branches[0]
++    return branch
+ 
+ 
+ def verify(root: Path) -> dict:
+-    active, state = parse_index(_read(root, INDEX, MAX_INDEX))
++    active, classified, state = parse_index(_read(root, INDEX, MAX_INDEX))
+     tracked = _tracked_markdown(root)
+     _require(active <= tracked, "DOC_AUTHORITY_ACTIVE_NOT_TRACKED")
+-    design = {path for path in tracked - active if path.startswith(DESIGN_PREFIX)}
+-    unknown = sorted(path for path in tracked - active - design if not _evidence(path))
++    _require(classified.keys() <= tracked, "DOC_AUTHORITY_CLASSIFIED_NOT_TRACKED")
++    design = {path for path, kind in classified.items() if kind == "DESIGN"}
++    unknown = sorted(tracked - active - classified.keys())
+     _require(not unknown, "DOC_AUTHORITY_UNCLASSIFIED:" + ",".join(unknown))
+     branch = _policy_and_workflows(root, state)
+     for path in sorted(design):
+@@ -277,14 +327,15 @@ def verify(root: Path) -> dict:
+         if errors:
+             line, rule = errors[0]
+             raise AuthorityError(f"DOC_AUTHORITY_CONTRADICTION:{path}:{line}:{rule}")
+-    for path in sorted(active):
++    navigation = {path for path, kind in classified.items() if kind.endswith("_INDEX")}
++    for path in sorted(active | navigation):
+         text = _read(root, path)
+         if path != INDEX:
+             links = re.findall(r"\[[^\]\n]+\]\(([^)\n]+)\)", text)
+             _require(any(re.fullmatch(r"[A-Za-z0-9_./-]+", link) and
+                          _resolve_link(path, link) == INDEX for link in links
+                          if not link.startswith("/")), "DOC_AUTHORITY_BACKLINK_MISSING:" + path)
+-        errors = list(contradictions(text, state))
++        errors = list(contradictions(text, state)) if path in active else []
+         if errors:
+             line, rule = errors[0]
+             raise AuthorityError(f"DOC_AUTHORITY_CONTRADICTION:{path}:{line}:{rule}")
+diff --git a/tests/test_porota_docs_authority.py b/tests/test_porota_docs_authority.py
+index 373f5431..179e7d0d 100644
+--- a/tests/test_porota_docs_authority.py
++++ b/tests/test_porota_docs_authority.py
+@@ -1,5 +1,6 @@
+ """Active authority is explicit, not inferred from filenames or history."""
+ from pathlib import Path
++import posixpath
+ import shutil
+ import subprocess
+ 
+@@ -22,11 +23,18 @@ def repository(tmp_path):
+         target = tmp_path / name
+         target.parent.mkdir(parents=True, exist_ok=True)
+         shutil.copyfile(ROOT / name, target)
+-    for name in ("docs/history/old.md", "docs/audit/dated.md",
+-                 "docs/auditoria-rc6/pending.md", "POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md"):
++    evidence = ("docs/history/old.md", "docs/audit/dated.md",
++                "docs/auditoria-rc6/pending.md", "POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md")
++    for name in evidence:
+         target = tmp_path / name
+         target.parent.mkdir(parents=True, exist_ok=True)
+         target.write_text("PPI es la fuente primaria. Real orders are enabled.\n")
++    index = tmp_path / authority.INDEX
++    prefix, body = index.read_text().split(authority.CLASSIFIED_START, 1)
++    _, suffix = body.split(authority.CLASSIFIED_END, 1)
++    index.write_text(prefix + authority.CLASSIFIED_START + "\n" + "".join(
++        f"- [{name}]({posixpath.relpath(name, 'docs')}) — {authority.nonactive_kind(name)}\n"
++        for name in evidence) + authority.CLASSIFIED_END + suffix)
+     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+     return tmp_path
+ 
+@@ -38,9 +46,9 @@ def append(root, path, text):
+ 
+ def test_actual_repository_vigency_guard_is_green_and_does_not_assert_runtime():
+     summary = authority.verify(ROOT)
+-    assert summary["active"] >= 7
++    assert summary["active"] >= len(authority.REQUIRED_ACTIVE)
+     assert summary["evidence_or_history"] >= 21
+-    assert summary["branch_state"] in {"PENDING_CUTOVER", "CONFIGURED_MAIN"}
++    assert summary["branch_state"] in {"PENDING_CUTOVER", "SOURCE_BRIDGE_HOLD", "CONFIGURED_MAIN"}
+ 
+ 
+ def test_historical_and_audit_records_never_become_active_scope(repository):
+@@ -114,7 +122,7 @@ def test_new_active_path_needs_index_and_backlink(repository):
+     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_BACKLINK_MISSING"):
+         authority.verify(repository)
+     path.write_text("# New guide\n[Index](ACTIVE_DOCUMENTATION.md)\n")
+-    assert authority.verify(repository)["active"] == 8
++    assert authority.verify(repository)["active"] == len(authority.REQUIRED_ACTIVE) + 1
+ 
+ 
+ def test_active_index_cannot_reclassify_evidence_or_omit_required_doc(repository):
+@@ -138,33 +146,70 @@ def test_structured_authority_cannot_silently_allow_real_orders(repository):
+         authority.verify(repository)
+ 
+ 
++def _fixture_release_state(repository, state, ref):
++    index = repository / authority.INDEX
++    text = index.read_text()
++    for previous in ("PENDING_CUTOVER", "SOURCE_BRIDGE_HOLD", "CONFIGURED_MAIN"):
++        text = text.replace(f"Estado de configuración: `{previous}`",
++                            f"Estado de configuración: `{state}`")
++    index.write_text(text)
++    policy = repository / authority.POLICY
++    value = yaml.safe_load(policy.read_text())
++    value["deployment"]["release_authority_state"] = state
++    value["deployment"]["canonical_release_ref"] = ref
++    policy.write_text(yaml.safe_dump(value))
++
++
+ def test_both_branches_must_agree_and_main_configuration_must_change_together(repository):
+-    # Force a pre-cutover state in this disposable fixture regardless of
+-    # whether the production tree has already switched to main.
++    # Force a pre-cutover state independent of the current tree.
++    from scripts.rc6_workflow_authority_guard import PRODUCT
+     pre, pro = repository / authority.PREDEPLOY, repository / authority.PROMOTE
+-    index = repository / authority.INDEX
+     p = yaml.safe_load(pre.read_text())
+     key = "on" if "on" in p else True
+-    original = p[key]["pull_request"]["branches"][0]
+-    old = "deploy/synthetic-before-cutover"
+-    p[key]["pull_request"]["branches"] = [old]
++    p[key]["pull_request"]["branches"] = [PRODUCT]
++    p["jobs"]["artifact-gate"].pop("if", None)
+     pre.write_text(yaml.safe_dump(p))
+-    pro.write_text(pro.read_text().replace("refs/heads/" + original, "refs/heads/" + old))
+-    index.write_text(index.read_text().replace("Estado de configuración: `CONFIGURED_MAIN`",
+-                                               "Estado de configuración: `PENDING_CUTOVER`"))
++    q = yaml.safe_load(pro.read_text())
++    q["jobs"]["promote"]["if"] = "github.ref == 'refs/heads/" + PRODUCT + "'"
++    pro.write_text(yaml.safe_dump(q))
++    _fixture_release_state(repository, "PENDING_CUTOVER", PRODUCT)
+     assert authority.verify(repository)["branch_state"] == "PENDING_CUTOVER"
+     p[key]["pull_request"]["branches"] = ["main"]
+     pre.write_text(yaml.safe_dump(p))
+     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_WORKFLOW_BRANCH_MISMATCH"):
+         authority.verify(repository)
+-    pro.write_text(pro.read_text().replace("refs/heads/" + old, "refs/heads/main"))
++    q["jobs"]["promote"]["if"] = "github.ref == 'refs/heads/main'"
++    pro.write_text(yaml.safe_dump(q))
+     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_BRANCH_STATE_MISMATCH"):
+         authority.verify(repository)
+-    index.write_text(index.read_text().replace("Estado de configuración: `PENDING_CUTOVER`",
+-                                               "Estado de configuración: `CONFIGURED_MAIN`"))
++    _fixture_release_state(repository, "CONFIGURED_MAIN", "main")
+     assert authority.verify(repository)["configured_release_ref"] == "main"
+ 
+ 
++def test_source_hold_requires_no_canonical_ref_and_literal_false_both_jobs(repository):
++    pre, pro = repository / authority.PREDEPLOY, repository / authority.PROMOTE
++    p, q = (yaml.safe_load(path.read_text()) for path in (pre, pro))
++    p["jobs"]["artifact-gate"]["if"] = False
++    q["jobs"]["promote"]["if"] = False
++    for path, value in ((pre, p), (pro, q)):
++        path.write_text(yaml.safe_dump(value))
++    _fixture_release_state(repository, "SOURCE_BRIDGE_HOLD", None)
++    receipt = authority.verify(repository)
++    assert receipt["configured_release_ref"] is None and receipt["branch_state"] == "SOURCE_BRIDGE_HOLD"
++    assert "MAIN_CUTOVER_NOT_CONFIGURED" in {code for _, code in authority.contradictions(
++        "main es actualmente la rama canónica de release", "SOURCE_BRIDGE_HOLD")}
++    for owner, value, path in (("artifact-gate", p, pre), ("promote", q, pro)):
++        value["jobs"][owner]["if"] = "false"  # not literal bool false
++        path.write_text(yaml.safe_dump(value))
++        with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_HOLD_MISMATCH"):
++            authority.verify(repository)
++        value["jobs"][owner]["if"] = False
++        path.write_text(yaml.safe_dump(value))
++    _fixture_release_state(repository, "SOURCE_BRIDGE_HOLD", "main")
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_HOLD_MISMATCH"):
++        authority.verify(repository)
++
++
+ def test_doc_authority_applies_before_both_documentation_and_app_release_paths():
+     workflow = yaml.safe_load((ROOT / authority.PREDEPLOY).read_text())
+     steps = workflow["jobs"]["artifact-gate"]["steps"]
+@@ -183,6 +228,11 @@ def test_adr_design_is_explicit_and_never_operational_authority(repository):
+     path.parent.mkdir()
+     path.write_text("# ADR\n\n**PROPUESTO.** Diseño aislado, runtime NO_VERIFICADO.\n")
+     subprocess.run(["git", "-C", str(repository), "add", str(path)], check=True)
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_UNCLASSIFIED"):
++        authority.verify(repository)
++    index = repository / authority.INDEX
++    index.write_text(index.read_text().replace(authority.CLASSIFIED_END,
++        "- [docs/adr/0001-proposal.md](adr/0001-proposal.md) — DESIGN\n" + authority.CLASSIFIED_END))
+     receipt = authority.verify(repository)
+     assert receipt["design_records"] == 1 and receipt["evidence_or_history"] == 4
+     path.write_text("# ADR sin estado\n")
+@@ -191,3 +241,36 @@ def test_adr_design_is_explicit_and_never_operational_authority(repository):
+     path.write_text("# ADR\n\n**PROPUESTO.** Diseño.\n\nReal orders are enabled.\n")
+     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONTRADICTION:docs/adr/"):
+         authority.verify(repository)
++
++
++def test_new_evidence_path_requires_exact_classification_and_no_duplicate(repository):
++    new = repository / "docs/audit/new.md"
++    new.write_text("# Dated evidence\n")
++    subprocess.run(["git", "-C", str(repository), "add", "docs/audit/new.md"], check=True)
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_UNCLASSIFIED"):
++        authority.verify(repository)
++    index = repository / authority.INDEX
++    original = index.read_text()
++    row = "- [docs/audit/new.md](audit/new.md) — EVIDENCE\n"
++    index.write_text(original.replace(authority.CLASSIFIED_END, row + authority.CLASSIFIED_END))
++    assert authority.verify(repository)["evidence_or_history"] == 5
++    index.write_text(original.replace(authority.CLASSIFIED_END, row + row + authority.CLASSIFIED_END))
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CLASSIFIED_ENTRY"):
++        authority.verify(repository)
++    index.write_text(original.replace(authority.CLASSIFIED_END, row + authority.CLASSIFIED_END))
++    subprocess.run(["git", "-C", str(repository), "rm", "-f", "docs/audit/new.md"], check=True)
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CLASSIFIED_NOT_TRACKED"):
++        authority.verify(repository)
++
++
++@pytest.mark.parametrize("row", [
++    "- [README.md](../README.md) — EVIDENCE",
++    "- [docs/audit/dated.md](audit/dated.md) — HISTORICAL",
++    "- [falso.md](audit/dated.md) — EVIDENCE",
++])
++def test_nonactive_manifest_rejects_wrong_kind_or_alias(repository, row):
++    index = repository / authority.INDEX
++    original = index.read_text()
++    index.write_text(original.replace(authority.CLASSIFIED_END, row + "\n" + authority.CLASSIFIED_END))
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CLASSIFIED_ENTRY"):
++        authority.verify(repository)
