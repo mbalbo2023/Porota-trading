@@ -1,0 +1,934 @@
+{
+  ".github/workflows/checkpoint-attestation.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "checkpoint-attestation": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      }
+    },
+    "source": "base",
+    "source_blob": "52ae820e01d2bbf21a95e23f9bc0b8b939fa4a78"
+  },
+  ".github/workflows/ci.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "application": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "infrastructure": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      }
+    },
+    "source": "base",
+    "source_blob": "5ab354aa139f3e92cd2ed517fa71445e65dbc0ba"
+  },
+  ".github/workflows/porota-deploy-v2-promote.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "promote": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/deploy/rc6-pr69-isolated-20260915' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+      }
+    },
+    "source": "base",
+    "source_blob": "c5cae7fca7db18fb49893055c65a364b604b20a8"
+  },
+  ".github/workflows/porota-predeploy-v2.yml": {
+    "base_observation_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+    "jobs": {
+      "artifact-gate": {
+        "credentials": [],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.repository == 'mbalbo2023/Porota-trading' &&\n    github.event.pull_request.head.repo.full_name == github.repository &&\n    github.event.pull_request.draft == false }}"
+      },
+      "release-evidence-required": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ always() }}"
+      }
+    },
+    "source": "product",
+    "source_blob": "a443a91632d707aad035ee080bd3fd56e5c928d7"
+  },
+  ".github/workflows/porota-rootless-host.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "host": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+      }
+    },
+    "source": "base",
+    "source_blob": "087ffc1236f23191055bedb2b53f81e1cd5eb53e"
+  },
+  ".github/workflows/rc6-a311-history-pit-replay-offhost.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "bounded-readonly-capture": {
+        "credentials": [
+          "PPI_CAPACITY_READONLY_API_KEY",
+          "PPI_CAPACITY_READONLY_API_SECRET",
+          "PPI_HISTORY_READONLY_API_KEY",
+          "PPI_HISTORY_READONLY_API_SECRET"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main'"
+      },
+      "offhost-tests": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "df91d7de2f792e7c88f3093f3f1e2d1069e21ac7"
+  },
+  ".github/workflows/rc6-a385-ten-family-snapshot-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_snapshot": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "ffac72a1d6446e5c116dbea8fb635f4885075857"
+  },
+  ".github/workflows/rc6-a386-schedule-canary-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "classify-github-event": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      }
+    },
+    "source": "base",
+    "source_blob": "199c7671980d1c9fee2dc942497f41ed548908c8"
+  },
+  ".github/workflows/rc6-a408-source-cache-headers-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_headers": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "c920e6d72cb25ce0173c0909a55ccc4ec2fb26b2"
+  },
+  ".github/workflows/rc6-a410-byma-catalog-join-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_join": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "a21f7759d0ccb2cb3d5f0e22060afd705e45c4ca"
+  },
+  ".github/workflows/rc6-a420-primary-source-layout-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_metadata": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "e717f67756469ab4f934ae937294fb8eb11eb790"
+  },
+  ".github/workflows/rc6-a491-retention-metadata-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_metadata": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && (github.event_name == 'push' ||\n (github.event_name == 'workflow_dispatch' && inputs.mode == 'METADATA_ONLY'))"
+      }
+    },
+    "source": "base",
+    "source_blob": "d5653ee4925694d7f260a351011367b89821daae"
+  },
+  ".github/workflows/rc6-a500-retention-history-copy-only.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && (github.event_name == 'pull_request' ||\n (github.event_name == 'workflow_dispatch' &&\n  github.ref == 'refs/heads/main' &&\n  (inputs.mode == 'HISTORY_COPY_ONLY' ||\n   inputs.mode == 'HISTORY_AGGREGATE_ONLY' ||\n   inputs.mode == 'HISTORY_CUTOFF_CENSUS_ONLY' ||\n   inputs.mode == 'HISTORY_WAL_COPY_ONLY')))"
+      },
+      "private-history-aggregate": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'HISTORY_AGGREGATE_ONLY'"
+      },
+      "private-history-census": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'HISTORY_COPY_ONLY'"
+      },
+      "private-history-cutoff-census": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'HISTORY_CUTOFF_CENSUS_ONLY'"
+      },
+      "private-history-wal-copy": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'HISTORY_WAL_COPY_ONLY'"
+      }
+    },
+    "source": "base",
+    "source_blob": "8298b16cb5f867265a037314378ae1fd99882661"
+  },
+  ".github/workflows/rc6-a536-daily-t10-receipt-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "existing-t10-receipt": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.ref == 'refs/heads/main'"
+      },
+      "offline-contract": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'pull_request'"
+      }
+    },
+    "source": "base",
+    "source_blob": "3c85c7d7847de6984a9e3d56983fb73106cca94d"
+  },
+  ".github/workflows/rc6-a617-ppi-origin-selector-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_provenance": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')"
+      }
+    },
+    "source": "base",
+    "source_blob": "1991a29fd7d45f60eb064b39fff326367dcef9ae"
+  },
+  ".github/workflows/rc6-a626-financial-contract-host-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "aggregate": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_readonly_host_probe == true }}"
+      },
+      "offhost-focused-ci": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "e2095253081710adb3718783f76b37537e7366f1"
+  },
+  ".github/workflows/rc6-a627-schedule-causality-offhost.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "audit": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+      },
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      }
+    },
+    "source": "base",
+    "source_blob": "19ebd362f559fc9cfe7c50414a5ee112d6ae3481"
+  },
+  ".github/workflows/rc6-a652-catalog-eod-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run_host == true"
+      }
+    },
+    "source": "base",
+    "source_blob": "f446b1cf90e99c8e2b072b41a80424bf20b95720"
+  },
+  ".github/workflows/rc6-a652-watch-budget-micro-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "no-host-contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}"
+      },
+      "one_host_micro_read": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_single_readonly_host_probe == true }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "e06c60626da58c98f9117513b6f733ba76e001a5"
+  },
+  ".github/workflows/rc6-a655-gap-gate-histogram-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run_host == true"
+      }
+    },
+    "source": "base",
+    "source_blob": "7f4ec7d3f0eae9514fd2ecb247079d05d460e11d"
+  },
+  ".github/workflows/rc6-a665-cold-queue-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'"
+      }
+    },
+    "source": "base",
+    "source_blob": "21806353545d792e7df266f7f0689d7cec76830b"
+  },
+  ".github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run_host == true"
+      }
+    },
+    "source": "base",
+    "source_blob": "34ee018ef4f885530c7f692f46b9650b18b085b6"
+  },
+  ".github/workflows/rc6-a669-ppi-current-book-20261105.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "queue_observer_main_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.issuer_mode == 'observer_postclose_command' ||\n inputs.issuer_mode == 'observer_open_ten_family_command') &&\ngithub.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+      },
+      "sample_main_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "ASSERT_ALREADY_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": false
+      }
+    },
+    "source": "base",
+    "source_blob": "9f05c6036ad005bccbf428c490a0652a88ac3613"
+  },
+  ".github/workflows/rc6-a729-db-backup-inventory-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_archive_provenance": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'ARCHIVE_PROVENANCE_ONLY'"
+      },
+      "host_inventory": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'INVENTORY_ONLY'"
+      },
+      "host_source_locator": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && (inputs.mode == 'SOURCE_LOCATOR_ONLY' || inputs.mode == 'EXTERNAL_EXACT_INTEGRITY_ONLY')"
+      }
+    },
+    "source": "base",
+    "source_blob": "3e6b33b14a339e7547a3a7c2859e191d5b1882c3"
+  },
+  ".github/workflows/rc6-history-fresh-offhost-evidence.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "a331-host-ppi-existing-credentials": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_EXISTING_CREDENTIALS' }}"
+      },
+      "a338-host-ppi-atomic-book": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_ATOMIC_BOOK' }}"
+      },
+      "a516-host-budget-metadata-only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_BUDGET_METADATA' }}"
+      },
+      "byma-public-pilot": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_BYMA_PUBLIC_PILOT' }}"
+      },
+      "capture": {
+        "credentials": [
+          "PPI_CAPACITY_READONLY_API_KEY",
+          "PPI_CAPACITY_READONLY_API_SECRET",
+          "PPI_HISTORY_READONLY_API_KEY",
+          "PPI_HISTORY_READONLY_API_SECRET"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_EXISTING' }}"
+      },
+      "offhost-contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'pull_request' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "76a52826874a3b466f0e3f2f31451d351243fc19"
+  },
+  ".github/workflows/rc6-iol-offhost-testing.yml": {
+    "base_observation_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+    "jobs": {
+      "market-viability": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "always() && github.repository == 'mbalbo2023/Porota-trading'"
+      },
+      "offhost": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && (github.ref == 'refs/heads/qa-rc6-iol-migration-20261126' ||\n github.ref == 'refs/heads/fix/rc6-iol-primary-wiring-20261126')"
+      }
+    },
+    "source": "product",
+    "source_blob": "47c297a14bc4ef467d7e0e94c7f6ce27c0a29a0c"
+  },
+  ".github/workflows/rc6-market-watch-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "watch": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+      }
+    },
+    "source": "base",
+    "source_blob": "6183fc1920c6e41405fc32a88d1c341762b1ead3"
+  },
+  ".github/workflows/rc6-observer-online-custody-once.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "host_custody": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (\n  (inputs.mode != 'HISTORY_REFERENCE_PREPARE' && inputs.mode != 'HISTORY_REFERENCE_APPLY') ||\n  (github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023')\n)"
+      }
+    },
+    "source": "base",
+    "source_blob": "a8747f48fd19a3fb3e661916826addf923649778"
+  },
+  ".github/workflows/rc6-paper-rearm.yml": {
+    "base_observation_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+    "jobs": {
+      "intent": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/deploy/rc6-pr69-isolated-20260915' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+      }
+    },
+    "source": "product",
+    "source_blob": "9200430d7dcb5f46c37e01213222e526f8400ef5"
+  },
+  ".github/workflows/rc6-r1-docker-capacity-readonly.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "contracts": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      },
+      "current_login_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.current_login_capability_only || inputs.linger_inventory_only || inputs.dedicated_account_preflight_only)"
+      },
+      "host_readonly": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.current_login_capability_only && !inputs.linger_inventory_only && !inputs.dedicated_account_preflight_only"
+      }
+    },
+    "source": "base",
+    "source_blob": "c63c4b7a43735350c9eee31978b0a52ced34effd"
+  },
+  ".github/workflows/rc6-r295-host-bootstrap-trusted.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "approved_genesis_custodian_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' &&\n    github.ref == 'refs/heads/main' && github.ref_protected &&\n    github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&\n    inputs.bootstrap_action == 'install_genesis_custodian' }}"
+      },
+      "approved_genesis_launcher_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' &&\n    github.ref == 'refs/heads/main' && github.ref_protected &&\n    github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&\n    inputs.bootstrap_action == 'install_genesis_launcher' }}"
+      },
+      "approved_root_files_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && (inputs.bootstrap_action == 'install_files' || inputs.bootstrap_action == 'resume_files') }}"
+      },
+      "owner_go_offhost_evidence_only": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && inputs.bootstrap_action == 'offhost' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "2298d46ffe9d2f3554aee4525f24f117f4ee570c"
+  },
+  ".github/workflows/rc6-r302-bootstrap-receipt-preflight.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "physical_files_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "aa97dc96900e6417761a6adba14ab2d27dbb4e3d"
+  },
+  ".github/workflows/rc6-r305-root-manifest-witness.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "independent_digest": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "6646ba292ad366cd10a5b8333d97c80b67e5c903"
+  },
+  ".github/workflows/rc6-r321-root-install-approved.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "genesis_controller": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": true,
+        "source_if": "${{ (inputs.operation == 'PREPARE_ENV' || inputs.operation == 'APPLY_GENESIS') && github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}"
+      },
+      "probe_files_only": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER",
+          "RC6_EXPECTED_DO_ID",
+          "RC6_EXPECTED_DO_REGION"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "${{ inputs.operation == 'PROBE_FILES_ONLY' && github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}"
+      },
+      "root_install_offhost_preflight": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": "${{ inputs.operation == 'OFFHOST_HOLD' && github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' }}"
+      }
+    },
+    "source": "base",
+    "source_blob": "2510a67b50d3fb105620143968dfd0179538ee89"
+  },
+  ".github/workflows/rc6-retention-private-rehearsal.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "jobs": {
+      "private-rehearsal": {
+        "credentials": [
+          "DO_HOST",
+          "DO_KNOWN_HOSTS",
+          "DO_SSH_KEY",
+          "DO_USER"
+        ],
+        "decision": "HOLD_LITERAL_FALSE",
+        "id_token_write": false,
+        "source_if": "github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && inputs.mode == 'REHEARSAL_ONLY'"
+      }
+    },
+    "source": "base",
+    "source_blob": "1e92cc2e2c9367b3dd8f6861e83b9294509d7716"
+  },
+  ".github/workflows/rc6-schedule-watchdog.yml": {
+    "base_observation_sha": "2e46481d8d4e178658d0195402fd265e4fbad4f5",
+    "github_only_exception": {
+      "notify_to": "NOTIFY_REQUESTED: 'false'",
+      "permission_from": "issues: write",
+      "permission_to": "issues: read",
+      "retain_cron_and_receipt": true
+    },
+    "jobs": {
+      "check-and-report": {
+        "credentials": [],
+        "decision": "RETAIN_OFFHOST",
+        "id_token_write": false,
+        "source_if": null
+      }
+    },
+    "source": "base",
+    "source_blob": "23a395a81d080a8ceaad0d09a2597dc3242c7023"
+  }
+}
