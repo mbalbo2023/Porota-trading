@@ -839,15 +839,19 @@ def database_snapshot(path):
         if sidecar.exists() or sidecar.is_symlink():
             meta = sidecar.lstat()
             require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, "DATABASE_ALIAS")
+    # Full release staging supplies this shared contract. Keep the import local:
+    # the prepare-only bootstrap stages just the host/setup scripts.
+    from rc6_workspace_identity_contract import exact_paper_ledger_zero
+
     try:
         connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)
         try:
             connection.execute("PRAGMA query_only=ON")
-            rows = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchall()
-            identity = connection.execute("SELECT dataset_id FROM paper_workspace WHERE id=1").fetchall()
-            require(len(rows) == len(identity) == 1 and rows[0][0] == "PRODUCTION_PAPER" and
-                    type(rows[0][1]) is int and rows[0][1] == 0 and bool(identity[0][0]),
-                    "PAPER_DATABASE_SAFETY")
+            connection.execute("BEGIN")
+            require(exact_paper_ledger_zero(connection), "PAPER_DATABASE_SAFETY")
+            identity = connection.execute("SELECT id,dataset_id FROM paper_workspace LIMIT 2").fetchall()
+            require(len(identity) == 1 and type(identity[0][0]) is int and identity[0][0] == 1
+                    and type(identity[0][1]) is str and bool(identity[0][1]), "PAPER_DATABASE_SAFETY")
         finally:
             connection.close()
     except sqlite3.Error as exc:
@@ -855,7 +859,7 @@ def database_snapshot(path):
     after = path.stat()
     require((before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), "DATABASE_REPLACED")
     return {"device": before.st_dev, "inode": before.st_ino,
-            "dataset_sha256": hashlib.sha256(str(identity[0][0]).encode()).hexdigest(),
+            "dataset_sha256": hashlib.sha256(identity[0][1].encode()).hexdigest(),
             "paper_mode": "PRODUCTION_PAPER", "real_orders_sent": 0}
 
 

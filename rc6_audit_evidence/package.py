@@ -22,6 +22,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
+
 from .sqlite_snapshot import SnapshotError, readonly_copy
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -213,9 +215,10 @@ def readonly_snapshot(path, budget):
 
             connection.set_authorizer(authorize)
             connection.execute("BEGIN")
-            states = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1 LIMIT 2").fetchall()
-            if (len(states) != 1 or states[0]["mode"] != "PRODUCTION_PAPER"
-                    or type(states[0]["real_orders_sent"]) is not int or states[0]["real_orders_sent"] != 0):
+            # Imported snapshots may lack the canonical CHECK(id=1).
+            # Verify the entire singleton ledger in this same read transaction,
+            # rather than excluding conflicting rows with a pre-filter on id.
+            if not exact_paper_ledger_zero(connection):
                 raise EvidenceError("PAPER_SOURCE_SAFETY_REQUIRED")
             budget.check()
             yield connection

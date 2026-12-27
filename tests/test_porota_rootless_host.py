@@ -564,6 +564,86 @@ class RootlessContracts(unittest.TestCase):
         with self.assertRaisesRegex(host.Hold, "PAPER_DATABASE_SAFETY"):
             host.database_snapshot(path)
 
+    def test_database_snapshot_requires_exact_global_singleton_rows(self):
+        # Use untyped fixtures deliberately: an imported or malformed SQLite
+        # database need not have the canonical CHECK(id = 1) schema.
+        ledger = [(1, "PRODUCTION_PAPER", 0)]
+        workspace = [(1, "dataset-a")]
+        cases = (
+            ("additional_nonzero_ledger", ledger + [(2, "PRODUCTION_PAPER", 7)], workspace),
+            ("additional_zero_ledger", ledger + [(2, "PRODUCTION_PAPER", 0)], workspace),
+            ("duplicate_ledger", ledger * 2, workspace),
+            ("missing_ledger", [], workspace),
+            ("real_ledger_id", [(1.0, "PRODUCTION_PAPER", 0)], workspace),
+            ("text_ledger_id", [("1", "PRODUCTION_PAPER", 0)], workspace),
+            ("null_ledger_id", [(None, "PRODUCTION_PAPER", 0)], workspace),
+            ("wrong_ledger_id", [(2, "PRODUCTION_PAPER", 0)], workspace),
+            ("real_orders", [(1, "PRODUCTION_PAPER", 0.0)], workspace),
+            ("text_orders", [(1, "PRODUCTION_PAPER", "0")], workspace),
+            ("null_orders", [(1, "PRODUCTION_PAPER", None)], workspace),
+            ("wrong_mode", [(1, "REAL", 0)], workspace),
+            ("additional_workspace", ledger, workspace + [(2, "dataset-b")]),
+            ("duplicate_workspace", ledger, workspace * 2),
+            ("missing_workspace", ledger, []),
+            ("real_workspace_id", ledger, [(1.0, "dataset-a")]),
+            ("text_workspace_id", ledger, [("1", "dataset-a")]),
+            ("null_workspace_id", ledger, [(None, "dataset-a")]),
+            ("wrong_workspace_id", ledger, [(2, "dataset-a")]),
+            ("null_dataset_id", ledger, [(1, None)]),
+            ("empty_dataset_id", ledger, [(1, "")]),
+            ("integer_dataset_id", ledger, [(1, 123)]),
+            ("blob_dataset_id", ledger, [(1, b"dataset-a")]),
+        )
+        for label, observer_rows, workspace_rows in cases:
+            with self.subTest(label=label):
+                path = self.base / f"{label}.db"
+                with sqlite3.connect(path) as connection:
+                    connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
+                                             "CREATE TABLE paper_workspace(id,dataset_id);")
+                    connection.executemany("INSERT INTO observer_state VALUES(?,?,?)", observer_rows)
+                    connection.executemany("INSERT INTO paper_workspace VALUES(?,?)", workspace_rows)
+                before = path.read_bytes()
+                with self.assertRaisesRegex(host.Hold, "PAPER_DATABASE_SAFETY"):
+                    host.database_snapshot(path)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_database_snapshot_reads_both_tables_in_one_query_only_snapshot(self):
+        path = self.base / "observer_snapshot.db"
+        real_connect = sqlite3.connect
+        with real_connect(path) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript("CREATE TABLE observer_state(id,mode,real_orders_sent);"
+                                     "INSERT INTO observer_state VALUES(1,'PRODUCTION_PAPER',0);"
+                                     "CREATE TABLE paper_workspace(id,dataset_id);"
+                                     "INSERT INTO paper_workspace VALUES(1,'dataset-a');")
+
+        # Commit an actual second SQLite transaction precisely between the two
+        # reads. The receipt must describe one view, not mix old PAPER/zero
+        # with a different workspace from a concurrent commit.
+        observations = []
+        class Reader(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if "FROM paper_workspace" in sql:
+                    observations.append((self.in_transaction,
+                                         super().execute("PRAGMA query_only").fetchone()[0]))
+                    with real_connect(path, timeout=1) as writer:
+                        writer.execute("UPDATE observer_state SET real_orders_sent=7")
+                        writer.execute("UPDATE paper_workspace SET dataset_id='dataset-b'")
+                return super().execute(sql, *args)
+
+        with patch.object(host.sqlite3, "connect",
+                          side_effect=lambda *args, **kwargs: real_connect(
+                              *args, **kwargs, factory=Reader)):
+            seen = host.database_snapshot(path)
+        self.assertEqual(observations, [(True, 1)])
+        self.assertEqual(seen["dataset_sha256"], hashlib.sha256(b"dataset-a").hexdigest())
+        self.assertEqual(seen["real_orders_sent"], 0)
+        with real_connect(path) as connection:
+            self.assertEqual(connection.execute("SELECT real_orders_sent FROM observer_state").fetchone(), (7,))
+            self.assertEqual(connection.execute("SELECT dataset_id FROM paper_workspace").fetchone(), ("dataset-b",))
+        with self.assertRaisesRegex(host.Hold, "PAPER_DATABASE_SAFETY"):
+            host.database_snapshot(path)
+
     def test_database_symlinks_and_hardlinks_are_refused(self):
         path = self.base / "data.db"
         path.write_bytes(b"data")
