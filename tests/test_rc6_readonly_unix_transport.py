@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -170,3 +171,203 @@ def test_exact_registration_dispatch_without_socket(tmp_path):
     assert not server._role_permitted("scanner", None) or server._server is None
     assert server.dispatch({"op": "owner_status"}, peer_pid=os.getpid())["schema"] == _Server.control_schema
     assert server.dispatch({"op": "native_acquire"}, peer_pid=os.getpid()) == {"state": "DENIED_READ_ONLY"}
+
+
+class _LoopbackPacketSocket:
+    """Exercise actual client framing and identity checks with deterministic peer creds.
+
+    The existing kernel AF_UNIX test remains mandatory; this also runs where
+    opening an AF_UNIX socket is prohibited and enables adversarial replies.
+    """
+    def __init__(self, dispatch, owner_pid):
+        self.dispatch = dispatch
+        self.owner_pid = owner_pid
+        self.reply = b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def settimeout(self, seconds):
+        assert 0 < seconds <= 5
+
+    def connect(self, path):
+        assert path
+
+    def getsockopt(self, level, option, count):
+        assert (level, option, count) == (socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.pack("3i", self.owner_pid, os.getuid(), os.getgid())
+
+    def sendall(self, packet):
+        assert packet.endswith(b"\n")
+        self.reply = _canonical_bytes(self.dispatch(json.loads(packet))) + b"\n"
+
+    def recv(self, count):
+        result, self.reply = self.reply[:count], self.reply[count:]
+        return result
+
+
+def _install_packet_socket(monkeypatch, dispatch, owner_pid=None):
+    def new_socket(family, kind):
+        assert (family, kind) == (socket.AF_UNIX, socket.SOCK_STREAM)
+        return _LoopbackPacketSocket(dispatch, os.getpid() if owner_pid is None else owner_pid)
+    monkeypatch.setattr(socket, "socket", new_socket)
+
+
+def test_registration_denials_preserve_peer_custody_and_never_register(tmp_path, monkeypatch):
+    pid = os.getpid()
+    status = {"state": "OPEN", "provider": "SYNTHETIC_READ_ONLY",
+              "owner_pid": pid, "session_generation": "a"*64}
+    server = _Server(socket_path=tmp_path/"socket", supervisor_pid=pid,
+                     owner_status=lambda: status, native_acquirer=lambda **kw: pytest.fail("wire called"))
+    tick = server.process_starttime(pid)
+    assert tick
+    caller = {"pid": pid}
+    requests = []
+    def dispatch(packet):
+        reply = server.dispatch(packet, peer_pid=caller["pid"])
+        requests.append((packet, reply))
+        return reply
+    _install_packet_socket(monkeypatch, dispatch)
+    client = _Client(socket_path=server.socket_path)
+    with pytest.raises(SharedFeedUnavailable, match="MARKET_GATEWAY_OWNER_NOT_PINNED"):
+        client.register_client("scanner", pid=pid, proc_starttime=tick)
+    assert requests == []
+    client.owner_status()
+    pinned = (pid, "a"*64)
+    assert client._pinned_owner == pinned
+    for peer_pid, birth, expected in (
+            (pid, str(int(tick)+1), "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"),
+            (None, tick, "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED"),
+            (pid+1, tick, "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED")):
+        caller["pid"] = peer_pid
+        with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_ROLE_REGISTRATION_DENIED$"):
+            client.register_client("scanner", pid=pid, proc_starttime=birth)
+        assert requests[-1][1] == {"schema": _Server.control_schema, "state": expected,
+                                   "owner_pid": pid, "session_generation": "a"*64}
+        assert client._pinned_owner == pinned
+        assert server.role_registry_status() == {}
+    caller["pid"] = pid
+    valid = {"op": "register_client", "consumer": "scanner", "client_pid": pid,
+             "client_starttime": tick}
+    for packet, reason in ((valid | {"owner_pid": pid}, "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED"),
+                           (valid | {"consumer": []}, "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"),
+                           (valid | {"client_pid": True}, "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"),
+                           (valid | {"client_starttime": 1}, "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED")):
+        assert server.dispatch(packet, peer_pid=pid) == {"schema": _Server.control_schema, "state": reason,
+                                                       "owner_pid": pid, "session_generation": "a"*64}
+        assert server.role_registry_status() == {}
+    # Process identity is not merely the claimed PID: supervisor birth must remain live.
+    current_tick = server._supervisor_starttime
+    server._supervisor_starttime = str(int(current_tick)+1)
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_ROLE_REGISTRATION_DENIED$"):
+        client.register_client("scanner", pid=pid, proc_starttime=tick)
+    assert server.role_registry_status() == {}
+    server._supervisor_starttime = current_tick
+    for owner_fields in ({"owner_pid": pid+1}, {"owner_pid": True},
+                         {"session_generation": "INVALID"}, {"state": "CLOSED"}):
+        original = status.copy()
+        status.update(owner_fields)
+        assert server.dispatch(valid, peer_pid=pid)["state"] == "MARKET_GATEWAY_OWNER_UNAVAILABLE"
+        assert server.role_registry_status() == {}
+        with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_PEER_IDENTITY_MISMATCH$"):
+            client.register_client("scanner", pid=pid, proc_starttime=tick)
+        status.clear()
+        status.update(original)
+    assert client.register_client("scanner", pid=pid, proc_starttime=tick)["state"] == "REGISTERED"
+    assert server.role_registry_status() == {"scanner": {"pid": pid, "proc_starttime": tick}}
+    assert server._role_permitted("scanner", pid)
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_ROLE_REGISTRATION_DENIED$"):
+        client.register_client("scanner", pid=pid, proc_starttime="0")
+    assert server.role_registry_status() == {"scanner": {"pid": pid, "proc_starttime": tick}}
+    status["session_generation"] = "b"*64
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_OWNER_CHANGED$"):
+        client.owner_status()
+    assert client._pinned_owner == pinned
+
+
+@pytest.mark.parametrize("mutation, expected", [
+    ({"owner_pid": None}, "MARKET_GATEWAY_PEER_IDENTITY_MISMATCH"),
+    ({"owner_pid": -1}, "MARKET_GATEWAY_PEER_IDENTITY_MISMATCH"),
+    ({"owner_pid": "claimed"}, "MARKET_GATEWAY_PEER_IDENTITY_MISMATCH"),
+    ({"owner_pid": float(os.getpid())}, "MARKET_GATEWAY_PEER_IDENTITY_MISMATCH"),
+    ({"session_generation": "b"*64}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+    ({"schema": "foreign.v1"}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+    ({"state": "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+    ({"registered_role": "exit_reader"}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+    ({"registered_pid": -1}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+    ({"registered_pid": float(os.getpid())}, "MARKET_GATEWAY_ROLE_REGISTRATION_DENIED"),
+])
+def test_registration_rejects_forged_response_despite_pinned_owner(tmp_path, monkeypatch, mutation, expected):
+    pid = os.getpid()
+    owner = {"schema": _Server.control_schema, "state": "OPEN", "provider": "SYNTHETIC_READ_ONLY",
+             "owner_pid": pid, "session_generation": "a"*64}
+    def dispatch(packet):
+        if packet["op"] == "owner_status":
+            return owner
+        return owner | {"state": "REGISTERED", "registered_role": "scanner", "registered_pid": pid} | mutation
+    _install_packet_socket(monkeypatch, dispatch)
+    client = _Client(socket_path=tmp_path/"socket")
+    client.owner_status()
+    with pytest.raises(SharedFeedUnavailable, match=f"^{expected}$"):
+        client.register_client("scanner", pid=pid, proc_starttime="1")
+    assert client._pinned_owner == (pid, "a"*64)
+
+
+@pytest.mark.parametrize("owner_fields, expected", [
+    ({"session_generation": int("1"*64)}, "MARKET_GATEWAY_OWNER_UNVERIFIED"),
+    ({"provider": "UNVERIFIED"}, "MARKET_GATEWAY_OWNER_UNVERIFIED"),
+    ({"state": "CLOSED"}, "MARKET_GATEWAY_OWNER_UNVERIFIED"),
+    ({"owner_pid": float(os.getpid())}, "MARKET_GATEWAY_PEER_IDENTITY_MISMATCH"),
+])
+def test_owner_status_rejects_malformed_identity_before_pin(tmp_path, monkeypatch, owner_fields, expected):
+    reply = {"schema": _Server.control_schema, "state": "OPEN", "provider": "SYNTHETIC_READ_ONLY",
+             "owner_pid": os.getpid(), "session_generation": "a"*64} | owner_fields
+    _install_packet_socket(monkeypatch, lambda _: reply)
+    client = _Client(socket_path=tmp_path/"socket")
+    with pytest.raises(SharedFeedUnavailable, match=f"^{expected}$"):
+        client.owner_status()
+    assert client._pinned_owner is None
+
+
+def test_matching_json_identity_cannot_override_kernel_peer(tmp_path, monkeypatch):
+    pid = os.getpid()
+    reply = {"schema": _Server.control_schema, "state": "OPEN", "provider": "SYNTHETIC_READ_ONLY",
+             "owner_pid": pid, "session_generation": "a"*64}
+    _install_packet_socket(monkeypatch, lambda _: reply)
+    client = _Client(socket_path=tmp_path/"socket")
+    client.owner_status()
+    _install_packet_socket(monkeypatch, lambda _: reply | {"state": "REGISTERED", "registered_role": "scanner",
+                                                           "registered_pid": pid}, owner_pid=pid+1)
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_PEER_IDENTITY_MISMATCH$"):
+        client.register_client("scanner", pid=pid, proc_starttime="1")
+    assert client._pinned_owner == (pid, "a"*64)
+
+
+@pytest.mark.parametrize("consumer,pid,tick", [
+    ([], 1, "1"), ("order", 1, "1"), ("scanner", True, "1"),
+    ("scanner", 0, "1"), ("scanner", 1, 1), ("scanner", 1, "not-a-tick"),
+])
+def test_invalid_registration_input_never_crosses_ipc(tmp_path, monkeypatch, consumer, pid, tick):
+    owner = {"schema": _Server.control_schema, "state": "OPEN", "provider": "SYNTHETIC_READ_ONLY",
+             "owner_pid": os.getpid(), "session_generation": "a"*64}
+    def dispatch(packet):
+        assert packet == {"op": "owner_status"}
+        return owner
+    _install_packet_socket(monkeypatch, dispatch)
+    client = _Client(socket_path=tmp_path/"socket")
+    client.owner_status()
+    with pytest.raises(ValueError, match="^MARKET_GATEWAY_ROLE_REGISTRATION_INVALID$"):
+        client.register_client(consumer, pid=pid, proc_starttime=tick)
+    assert client._pinned_owner == (os.getpid(), "a"*64)
+
+
+def test_owner_pin_never_accepts_missing_kernel_credentials(tmp_path, monkeypatch):
+    _install_packet_socket(monkeypatch, lambda _: pytest.fail("request without kernel identity"))
+    monkeypatch.delattr(socket, "SO_PEERCRED")
+    client = _Client(socket_path=tmp_path/"socket")
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_PEER_IDENTITY_UNAVAILABLE$"):
+        client.owner_status()
+    assert client._pinned_owner is None

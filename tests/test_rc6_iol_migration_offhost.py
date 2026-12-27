@@ -34,7 +34,7 @@ from rc6_iol_market_gateway import (
     IOLMarketGateway, iol_gateway_socket_path,
 )
 from rc6_iol_trade_stream import IOLTradeStream, TRADE_EVIDENCE, last_trade
-from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
+from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
 from scripts.rc6_candle_inmarket_evidence import IOL_SAMPLE_SOURCE, main as verify_inmarket_candles
 from scripts.rc6_history_import_source_reported import _source_store
 from scripts.porota_actions_release import promotion_source
@@ -1892,6 +1892,38 @@ def test_iol_gateway_rolling_budget_defers_without_waiting_or_requesting_book(io
     advance(60)
     data, _ = client.market_read("quote", GGAL, consumer="scanner", priority="HOT")
     assert data["symbol"] == "GGAL" and transport.calls == ["token", "quote"]
+
+
+def test_iol_registration_rejections_are_owner_bound_and_wire_free(iol_gateway, monkeypatch):
+    server, client, transport, _ = iol_gateway
+    pid = os.getpid()
+    tick = server.process_starttime(pid)
+    assert tick
+    generation = client._pinned_owner[1]
+    assert client._pinned_owner == (pid, generation)
+    # The common registration contract must use IOL's lightweight local
+    # identity, not reconstruct the full catalogue/trade coverage owner report.
+    def forbidden_status():
+        pytest.fail("registration must not reconstruct full provider status")
+    monkeypatch.setattr(server, "owner_status", forbidden_status)
+    packet = {"op": "register_client", "consumer": "scanner", "client_pid": pid,
+              "client_starttime": tick}
+    for request, peer, reason in (
+            (packet, pid+1, "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED"),
+            (packet | {"client_starttime": "0"}, pid, "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"),
+            (packet | {"extra": True}, pid, "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED")):
+        assert server.dispatch(request, peer_pid=peer) == {
+            "schema": CONTROL_SCHEMA, "state": reason, "owner_pid": pid, "session_generation": generation}
+        assert server.role_registry_status() == {}
+    with pytest.raises(SharedFeedUnavailable, match="^MARKET_GATEWAY_ROLE_REGISTRATION_DENIED$"):
+        client.register_client("scanner", pid=pid, proc_starttime="0")
+    assert server.role_registry_status() == {}
+    assert server.dispatch(packet | {"consumer": "orders"}, peer_pid=pid)["state"] == "IOL_GATEWAY_ROLE_SCOPE_DENIED"
+    assert server.role_registry_status() == {}
+    assert client.register_client("scanner", pid=pid, proc_starttime=tick)["state"] == "REGISTERED"
+    assert server.role_registry_status() == {"scanner": {"pid": pid, "proc_starttime": tick}}
+    assert client._request({"op": "submit_order"}, require_owner_identity=True)["state"] == "IOL_GATEWAY_REQUEST_DENIED"
+    assert transport.calls == []
 
 
 def test_iol_gateway_binds_roles_to_separate_processes_and_rejects_stale_generation(iol_gateway):

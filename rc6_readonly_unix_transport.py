@@ -222,30 +222,50 @@ class ReadOnlyUnixFeedServer:
         return (candidate is not None and candidate[0] == peer_pid
                 and self.process_starttime(peer_pid) == candidate[1])
 
+    def _owner_identity(self):
+        # Providers may supply a cheap local identity snapshot (not market I/O).
+        return self.owner_status()
+
+    def _registration_response(self, state):
+        """Bind both affirmative and negative registration receipts to the owner.
+
+        A denial is still an authenticated control response. Never infer owner
+        identity from the caller's PID/tick or accept an invalid owner snapshot.
+        """
+        response = {"schema": self.control_schema, "state": state}
+        status = self._owner_identity()
+        if (not isinstance(status, dict) or status.get("state") != "OPEN"
+                or type(status.get("owner_pid")) is not int
+                or status["owner_pid"] != os.getpid()
+                or type(status.get("session_generation")) is not str
+                or not _SHA256.fullmatch(status["session_generation"])):
+            if state == "REGISTERED":
+                response["state"] = "MARKET_GATEWAY_OWNER_UNAVAILABLE"
+            return response
+        return {**response, "owner_pid": status["owner_pid"],
+                "session_generation": status["session_generation"]}
+
     def dispatch(self, request: Any, *, peer_pid=None) -> dict:
         """Data-only RPC, with native acquisition exclusively by owner callback."""
         if isinstance(request, dict) and request.get("op") == "register_client":
             if (set(request) != {"op", "consumer", "client_pid", "client_starttime"}
                     or self._supervisor_starttime is None
-                    or peer_pid != self._supervisor_pid
+                    or type(peer_pid) is not int or peer_pid != self._supervisor_pid
                     or self.process_starttime(peer_pid) != self._supervisor_starttime):
-                return {"schema": self.control_schema,
-                        "state": "MARKET_GATEWAY_SUPERVISOR_PEER_DENIED"}
+                return self._registration_response("MARKET_GATEWAY_SUPERVISOR_PEER_DENIED")
             role = request.get("consumer")
             pid = request.get("client_pid")
             tick = request.get("client_starttime")
-            if (role not in {"scanner", "exit_reader", "scalping"}
+            if (type(role) is not str or role not in {"scanner", "exit_reader", "scalping"}
                     or type(pid) is not int or type(tick) is not str
                     or self.process_starttime(pid) != tick):
-                return {"schema": self.control_schema,
-                        "state": "MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED"}
+                return self._registration_response("MARKET_GATEWAY_ROLE_PROCESS_UNVERIFIED")
+            response = self._registration_response("REGISTERED")
+            if response["state"] != "REGISTERED":
+                return response  # invalid owner identity cannot confer a role
             with self._role_lock:
                 self._registered_clients[role] = (pid, tick)
-            status = self.owner_status() if callable(self.owner_status) else {}
-            return {"schema": self.control_schema, "state": "REGISTERED",
-                    "owner_pid": status.get("owner_pid"),
-                    "session_generation": status.get("session_generation"),
-                    "registered_role": role, "registered_pid": pid}
+            return {**response, "registered_role": role, "registered_pid": pid}
         if isinstance(request, dict) and request.get("op") == "owner_status":
             if set(request) != {"op"} or not callable(self.owner_status):
                 return {"schema": self.control_schema, "state": "MARKET_GATEWAY_OWNER_UNAVAILABLE"}
@@ -392,6 +412,10 @@ class ReadOnlyUnixFeedClient:
         request = _canonical_bytes(packet) + b"\n"
         if len(request) > 4096:
             raise ValueError("MARKET_SHARED_CLIENT_REQUEST_UNBOUNDED")
+        if require_owner_identity and not hasattr(socket, "SO_PEERCRED"):
+            # Identity failure is not a transient IPC outage. Raise outside
+            # the OSError handler (SharedFeedUnavailable is a ConnectionError).
+            raise SharedFeedUnavailable("MARKET_GATEWAY_PEER_IDENTITY_UNAVAILABLE")
         peer_pid = None
         deadline = time.monotonic() + self.timeout_seconds
         try:
@@ -405,8 +429,6 @@ class ReadOnlyUnixFeedClient:
                 bounded_timeout()
                 connection.connect(str(self.socket_path))
                 if require_owner_identity:
-                    if not hasattr(socket, "SO_PEERCRED"):
-                        raise SharedFeedUnavailable("MARKET_GATEWAY_PEER_IDENTITY_UNAVAILABLE")
                     peer_pid, _, _ = struct.unpack("3i", connection.getsockopt(
                         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
                 bounded_timeout()
@@ -437,7 +459,8 @@ class ReadOnlyUnixFeedClient:
             raise SharedFeedUnavailable("MARKET_GATEWAY_UNAVAILABLE")
         if not isinstance(result, dict):
             raise SharedFeedUnavailable("MARKET_GATEWAY_PROTOCOL_INVALID")
-        if require_owner_identity and result.get("owner_pid") != peer_pid:
+        if require_owner_identity and (type(result.get("owner_pid")) is not int
+                                       or peer_pid <= 0 or result["owner_pid"] != peer_pid):
             raise SharedFeedUnavailable("MARKET_GATEWAY_PEER_IDENTITY_MISMATCH")
         return result
 
@@ -451,7 +474,8 @@ class ReadOnlyUnixFeedClient:
                 or response.get("state") != "OPEN"
                 or type(response.get("owner_pid")) is not int
                 or response["owner_pid"] <= 0
-                or not _SHA256.fullmatch(str(response.get("session_generation")))
+                or type(response.get("session_generation")) is not str
+                or not _SHA256.fullmatch(response["session_generation"])
                 or not self._owner_status_matches_provider(response)):
             raise SharedFeedUnavailable("MARKET_GATEWAY_OWNER_UNVERIFIED")
         actual = (response["owner_pid"], response["session_generation"])
@@ -467,7 +491,7 @@ class ReadOnlyUnixFeedClient:
         """Supervisor-only OS peer PID registration, never broker data/GET."""
         if self._pinned_owner is None:
             raise SharedFeedUnavailable("MARKET_GATEWAY_OWNER_NOT_PINNED")
-        if (consumer not in {"scanner", "exit_reader", "scalping"}
+        if (type(consumer) is not str or consumer not in {"scanner", "exit_reader", "scalping"}
                 or type(pid) is not int or pid <= 0
                 or type(proc_starttime) is not str or not proc_starttime.isdigit()):
             raise ValueError("MARKET_GATEWAY_ROLE_REGISTRATION_INVALID")
@@ -479,7 +503,8 @@ class ReadOnlyUnixFeedClient:
                 or result.get("state") != "REGISTERED"
                 or (result.get("owner_pid"), result.get("session_generation")) != self._pinned_owner
                 or result.get("registered_role") != consumer
-                or result.get("registered_pid") != pid):
+                or type(result.get("registered_pid")) is not int
+                or result["registered_pid"] != pid):
             raise SharedFeedUnavailable("MARKET_GATEWAY_ROLE_REGISTRATION_DENIED")
         return result
 
