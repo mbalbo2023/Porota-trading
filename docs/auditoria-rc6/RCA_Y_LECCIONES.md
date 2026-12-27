@@ -12,14 +12,43 @@
 | Incidente y evidencia | Causa demostrada | Defensa permanente y estado al corte |
 | --- | --- | --- |
 | Fanout del puente #1433: 15 checks antiguos fallidos, 24 instancias / 23 nodos distintos ([RCA](https://github.com/mbalbo2023/Porota-trading/pull/1433#issuecomment-8109973602)) | Los mismos tests históricos se ejecutaban en la CI central y en 22 workflows PR/push redundantes contra un árbol nuevo para otro plano de control. | #1434 particiona los 41 nodos exactos y conserva su ejecución en el árbol inmutable; #1435 verifica la convergencia con sólo tres runs y sin skips. El catálogo compacto amplía el inventario exacto a 104 nodos; conserva pruebas históricas, no confunde el resultado con aplicación o runtime. |
-| Atestación de ownership #1454 ([run RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755710/job/160934531789), [CI central GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755723)) | El checkout superficial del trusted base no contiene el blob histórico df91d7de2f792e7c88f3093f3f1e2d1069e21ac7; el test de catálogo 36 pide historia antes de validar el ownership. No es una falla de permisos ni de la aplicación. | Resolver la dependencia por checkout histórico de commit/árbol exactos, verificación de integridad y regresión de checkout limpio; no desactivar el control ni modificar la evidencia previa. Estado: RED del intento original; reproducción en checkout shallow real (17/18 + 17 gobernanza, 1 error), corrección local 18/18 + 17/17 en la misma base shallow con historia exacta; 86 pruebas y 125 subtests locales. Python 3.11 y lock verificable alineados con CI. Falta nuevo recibo GitHub de ambos checks. |
+| Atestación de ownership #1454 ([run RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755710/job/160934531789), [CI central GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755723)) | El checkout superficial del trusted base no contiene el blob histórico df91d7de2f792e7c88f3093f3f1e2d1069e21ac7; el test de catálogo 36 pide historia antes de validar el ownership. No es una falla de permisos ni de la aplicación. | Resolver la dependencia por checkout histórico de commit/árbol exactos, verificación de integridad y regresión de checkout limpio; no desactivar el control ni modificar la evidencia previa. Estado: RED del intento original; reproducción en checkout shallow real (17/18 + 17 gobernanza, 1 error), corrección local 18/18 + 17/17 en la misma base shallow con historia exacta; 86 pruebas y 125 subtests locales. Python 3.11 y lock verificable alineados con CI. Corrección integrada por #1454: [CI 5641/0 skips](https://github.com/mbalbo2023/Porota-trading/actions/runs/52050040275), [ownership GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52050240732) y [CI post-merge GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52050318076); sin autoridad de release/runtime. |
+| CI source-only #1455 ([run RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52052551089/job/160946843401), [RCA](https://github.com/mbalbo2023/Porota-trading/pull/1455#issuecomment-8111201909)) | El lanzamiento `env -i` no fijaba locale; CPython 3.12.16 inyecta `LC_CTYPE` por coerción, contrario al conjunto cerrado del guard. Reproducido con proceso real aislado; runtime wheels (153) y SDK archivístico (2) instalados, pip check OK, suite productiva no iniciada. | Fijar `LANG=LC_ALL=C.UTF-8` explícitos en el launcher sin ampliar el allowlist; guard de locale, prueba real del proceso y negativos de inyección/config incorrecta. [Detalle técnico](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md#source-only-ci--locale-de-arranque-del-intérprete-pr-1455). Estado DESARROLLADO y regresiones focales locales; CI completa todavía NO_VERIFICADA. No Predeploy. |
+| RC6-CI-20261227-RED-DIAG — [CI source-only RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52053736762/job/160950667068) | El runner llegó a pytest y reportó SHARD_PYTEST_NONZERO, pero la validación plana de métodos de clase y el descarte global de un campo inválido pueden truncar toda evidencia. Identidad real de tests del run NO_VERIFICADA. | REGRESIÓN: rescate granular de identidades/coords estáticas y truncamiento tipado; rechazo de input adversarial, no salida privada. 113 pruebas +17 subtests PASS local exacto. |
+| RC6-CI-20261227-REARM-PHASE — test activo reproducido en 9c763a93 | El contrato textual pre-HOLD exigía operador/ref en un job que debe permanecer literalmente false en SOURCE_BRIDGE_HOLD. Error reproducido en pytest exacto, no atribución sin prueba al run anterior. | REGRESIÓN: contrato por fase con negativos para relajación futura, sin habilitar rearm. 19 pruebas PASS y 242 adyacentes +16 subtests PASS, 37 descartes históricos exactos preexistentes. |
+| RC6-CI-20261227-PARALLEL-PLANES — control omitido en ambos RED source-only | El check de control dependía del éxito del producto: un RED impedía obtener evidencia de control aunque los planos podían ejecutarse en paralelo. | REGRESIÓN: jobs de control y producto independientes sobre mismo SHA/tree, tras scanner de infraestructura; agregado requerido always y failclosed si cualquier resultado/scope/SHA/tree difiere, no artefacto ni autoridad. |
+| RC6-CI-20261227-DURABLE-REPINS — DUAL_SUITE_IMMUTABLE_GIT_UNVERIFIED en checkout recuperado | Generador dependía de tres commits locales no custodiados; reinicio eliminó esos objetos. | REGRESIÓN: plan v3 con commits GitHub exactos de #322, #1454 y #1455; preservar plan v2 histórico por SHA/digest, 4 solapes físicos + 2 controles actuales explícitamente duales, 91 control-only, misma cobertura y negativos de reclasificación. No aceptar árbol por semejanza ni inferir custodia. |
 | Limpieza de refs ([verificación](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110633953)) | La antigüedad, una coincidencia de nombre o ser ancestro no bastan para descartar un ref de custodia. | Conservar anclaje al mismo SHA, comprobar consumidores/PR/runs, proteger evidencia única, excluir REVIEW/protegidas y verificar por API después de borrar. Diez aliases retirados; consumidores externos no indexados y artefactos expirados no acreditados. |
+| PPI retirado seguía produciendo falso gap ([RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110710042)) | El publicador por defecto enumeraba un servicio fuera de alcance; cero coincidencias causaba INCOMPLETE, aun cuando el resto del bundle estaba completo. Reproducción del productor #322 con fixtures, no una lectura física nueva. | Eliminación de llamada y lógica de enumeración activa, compatibilidad de recibos v1 y nuevo contrato nested v2 RETIRED_NOT_QUERIED_BY_POLICY, rechazo de policy que intenta reactivar, sin inventar ausencia física ni ocultar otros gaps. 104 pruebas locales únicas exitosas; candidato exacto todavía requiere CI y runtime. |
+| Ciclo nuevo en los ejecutores CI ([guard que bloqueó el candidato](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110859218)) | El particionado dual introducía imports recíprocos entre porota_ci y rc6_ci_parallel_runner; el AST guard rechazó dos aristas nuevas antes de CI/Predeploy. | Extraer parser de retiros al módulo neutral rc6_dual_suite_plan. Guard integrado posterior PASS, cero ciclos/aristas nuevas, sin alterar allowlist. La deuda previa de 16 SCC posibles (incluye 2 heredados de main) y 10 aristas directas PAPER→SHADOW no está resuelta. |
+| Bloqueo tipado del control de release sin código admitido (Stage2 local) | El productor de receipt rechazaba la nueva fase DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED antes de escribir su fallo tipado; el lector RCA también tenía una enumeración cerrada. La regresión del productor real lo detectó. | Reconciliar ambas enumeraciones, emitir FAIL antes de subprocess, mantener RCA UNKNOWN hasta causa probada. Prueba del productor, fase-only UNKNOWN y casos negativos del lector: 32 casos focalizados locales y otros tests de productor/guard. No inferir autoridad de promoción a partir de este receipt. |
+| Escáner de secretos frente al corpus de control histórico | 13 detecciones de 8 archivos de tests byte-idénticos al main histórico: cinco cabeceras privadas sintéticas/truncadas, seis canarios no válidos de formato Telegram, dos expresiones Python keyword no literales. No claves reales detectadas en esas coincidencias. | Política exacta por path/bytes/row/kind con digest fijado; cualquier archivo o fila cambiada, ausente o extra, o tamper de policy, falla cerrada. Sin ignorar carpeta tests. 18 regresiones locales y full scan integrado GREEN 2008 textos/13 excepciones exactas/4 binarios excluidos de scanner; extracción offline de esos cuatro revisada sin coincidencias, no equivale a análisis universal de secretos. |
 | Autoridad GitHub distinta de la fuente ([RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8109752899)) | HOLD y main en el árbol nuevo no revocan por sí solos refs antiguos, runs reejecutables ni credenciales de alcance de repositorio. | No autorizar release hasta exclusividad externa, credenciales segregadas, prueba negativa de refs viejos y positiva de main, sin cambios de host fuera del DEPLOY_OWNER. Registro de configuración y evidencia física por separado. BLOQUEADO. |
 
 El resultado de una CI no equivale a Predeploy, aprobación de un artefacto o
 validación física: no trasladar resultados al SHA siguiente aunque se parezcan
 los árboles. En particular, no utilizar reintentos de Predeploy para localizar
 errores de tests, scope, runner ni dependencias del repositorio.
+
+### Deuda de separación PAPER/SHADOW (no certificada)
+
+En el candidato de fuente se retiró una arista directa mediante reloj neutral;
+quedan diez. No convertir PASS de no-ampliación en independencia física. El
+censo distingue tres helpers de cálculo/serialización relativamente puros, un
+camino diagnóstico histórico, dos bindings de aprendizaje dentro de la
+transacción de decisión, tres dependencias de contratos/economía (renta fija
+y términos), y el selector PAPER que todavía usa ShadowRuntime para ejecutar
+selección PREOPEN/OPEN. Cohortes: extraer invariantes con paridad exacta;
+aislar diagnóstico histórico; capturar evidencia causal con registro inmutable
+sin importar ni ejecutar aprendizaje; separar DTOs de economía revisada de
+hipótesis; finalmente selector PAPER propietario y kernel neutral. Cada cohorte
+requiere pruebas con SHADOW ausente, envenenado o apagado, mismos inputs, decisión,
+lote/caja/ledger, cronología, restart/cierre, sin escrituras de SHADOW ni nuevas
+consultas a proveedor. Los dos SCC de control heredados conservan ocho aristas:
+sin workflow/systemd consumidor directo, pero algunos tests vigentes de
+custodia/instalación requieren sus módulos; no retirar en forma aislada sin
+transición a archivo histórico exacto y sustituto probado. Estado: pendiente.
+No cambio de host, no nuevos procesos, no resize.
 
 ## Datos, preopen y Gateway del 25/11
 
@@ -102,3 +131,35 @@ Corte observado el 22/11/2026. Base desplegada `223725e2860b295533d480d6ad24aee4
 - Revisar todos los `OnCalendar=` y `OnUnitActiveSec=` efectivos. Mantener la fecha del recibo junto con la del servicio. Los timers de cada fuente pueden resolver feriados dentro del job.
 - Aplicar `ERROR → RCA → FIX → GUARD → TEST → EVIDENCIA` con el SHA y la época correspondientes. Infra, proveedor y ruedas dejan indicadores distintos.
 - Revisar dependencias por ruta real, imports relativos, `python -m`, shell, Action y activación por systemd antes de ordenar una limpieza.
+
+### RC6-CI-20261227-AST-ABI — la huella del código no depende del intérprete
+
+ERROR/RCA: [source CI 52099260220](https://github.com/mbalbo2023/Porota-trading/actions/runs/52099260220),
+control job 161096164968, `DUAL_SUITE_PLAN_MISMATCH`, test identificado.
+Python 3.11.18 vs 3.12.16: las huellas de `ast.dump()` cambian por `type_params`
+aunque no cambie el código ni los selectores (97/97 en reproducción de la
+geometría AST). No confundir diferencias de entorno con cambios de fuente.
+FIX/GUARD/REGRESION: schema v4, gramática 3.11, hash del rango de bytes de
+cada declaración incluidos decoradores, hash de fichero completo y política
+conservados; pruebas negativas de mutación y cambio de geometría del AST.
+Verificación local cruzada 3.12/3.13: mismo digest. Entorno hosted 3.11
+pendiente de revalidar. [RCA detallado](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md#source-ci-stage-3--interpreter-independent-selector-attestation).
+HOLD: CI-only, sin Predeploy ni autoridad de release.
+
+### RC6-CI-20261227-SCAN-POLICY-ORDER, VOLUME-UID y SHADOW-BATCH-RELEASE
+
+Source CI 52099260220, diagnóstico completo 16/16 shards, 22/24 subsets PASS,
+3 fallas nominadas en dos subsets. [Recibo tipado y RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8119283290).
+- Un test de scanner no debe depender del orden de hallazgos; ausencia de
+  política y detección del secreto sintético deben acreditarse independientemente.
+  Regresión negativa completa, no cambios a scanner ni política.
+- UID/GID de la suite que ejercita custodia física deben reproducir contrato
+  1000:1000; 1001:1001 rechaza correctamente ambos casos (PAYLOAD no publicado,
+  CLI 79). No relajar el guard ni saltar los casos. El número de UID hosted
+  original no quedó publicado; validación de identidad debe ser explícita.
+- La finalización de un lote SHADOW debe liberar el objeto analítico antes de
+  dormir; probar weakref y trim después de soltar, reloj cruzando PREOPEN/OPEN,
+  custodia pendiente y no renovación de frescura. Ahorro físico NO_VERIFICADO.
+
+HOLD: todas las regresiones se integran en el candidato CI-only en conjunto;
+ningún Predeploy hasta convergencia y estabilización.

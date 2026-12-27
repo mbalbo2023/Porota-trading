@@ -6,6 +6,7 @@ tests must not be reported as a product test, build, runtime, or READY result.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -223,7 +224,7 @@ def classify(root: Path) -> str:
 
 _HISTORICAL_MAIN = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
 _HISTORICAL_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
-_HISTORICAL_ONLY = frozenset({
+_BRIDGE_HISTORICAL_ONLY = frozenset({
     "tests/test_porota_actions_host.py",
     "tests/test_porota_rootless_setup.py",
     "tests/test_rc6_preopen_config_parent_repair.py",
@@ -231,9 +232,54 @@ _HISTORICAL_ONLY = frozenset({
     "tests/test_rc6_a626_consolidated_readonly.py",
 })
 
+# The old-main R251/R252/R163 controller interfaces differ from the
+# restored product implementations. Only their exact, offhost legacy
+# dependency closure is delegated to immutable historical source.
+_COLLISION_HISTORICAL_MODULES = frozenset({
+    "tests/test_rc6_ci_release_required_guard.py",
+    "tests/test_rc6_genesis_control_actions.py",
+    "tests/test_rc6_genesis_control_authority.py",
+    "tests/test_rc6_genesis_host_transaction.py",
+    "tests/test_rc6_genesis_launcher_authority.py",
+    "tests/test_rc6_genesis_launcher_bootstrap.py",
+    "tests/test_rc6_r163_artifact_byte_verifier.py",
+    "tests/test_rc6_r252_trusted_receipt_bridge.py",
+    "tests/test_rc6_r281_trusted_deploy_controller.py",
+    "tests/test_rc6_r295_host_bootstrap_guard.py",
+    "tests/test_rc6_r309_bounded_mux_host.py",
+    "tests/test_rc6_r321_root_install_actions.py",
+    "tests/test_rc6_r340_trusted_root_env_controller.py",
+    "tests/test_rc6_root_install_new_files_only.py",
+})
+_HISTORICAL_ONLY = _BRIDGE_HISTORICAL_ONLY | _COLLISION_HISTORICAL_MODULES
+_RESTORED_PRODUCT_BLOBS = {
+    "scripts/rc6_ci_release_required_guard.py": "19ef764dbf36b35d0a58b27b962e0d8a8388c228",
+    "scripts/rc6_r163_artifact_byte_verifier.py": "512ff779a6aa964e52c494f2223e218225d4e996",
+    "tests/test_rc6_ci_release_required_guard.py": "023baa3fab1dac9e6b2660d75a8a41da9fe064e1",
+    "tests/test_rc6_r163_artifact_byte_verifier.py": "36b27608e0b6a0d9d8849f87db96bc4a717193d1",
+}
+
+
+def _git_blob_sha(raw: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+
+
+def verify_collision_source(root, historical_root):
+    """Never delegate new current code under the label of a legacy module."""
+    for name, expected in _RESTORED_PRODUCT_BLOBS.items():
+        path = root / name
+        if not path.is_file() or path.is_symlink() or _git_blob_sha(path.read_bytes()) != expected:
+            raise ScopeError("CI_CONTROL_RESTORED_PRODUCT_BLOB_DRIFT")
+    for name in _COLLISION_HISTORICAL_MODULES - _RESTORED_PRODUCT_BLOBS.keys():
+        current, old = root / name, historical_root / name
+        if (not current.is_file() or current.is_symlink() or not old.is_file()
+                or old.is_symlink() or current.read_bytes() != old.read_bytes()):
+            raise ScopeError("CI_CONTROL_LEGACY_COLLISION_SOURCE_DRIFT")
+
+
 # Precisely these old job-if/notification contracts are executed in the
 # immutable historical tree during SOURCE_BRIDGE_HOLD, not silently skipped.
-_HISTORICAL_WORKFLOW_CASES = (
+_ORIGINAL_HISTORICAL_WORKFLOW_CASES = (
     'tests/test_rc6_a331_host_ppi_history_readonly.py::TestA331HostHistoryReadonly::test_action_is_manual_main_only_and_legacy_runner_path_remains',
     'tests/test_rc6_a338_host_ppi_book_atomic.py::TestA338BookAtomic::test_action_keeps_history_and_book_separate_manual_only',
     'tests/test_rc6_a359_cron_equivalence.py::CronReRegistration::test_exactly_two_schedule_expressions',
@@ -341,6 +387,15 @@ _HISTORICAL_WORKFLOW_CASES = (
 )
 
 
+# Nine of the original 104 exact assertions now run by virtue of their
+# entire historical modules. The manifest retains all 104; the runner must
+# not select those nine a second time or deselect nonexistent current nodes.
+_HISTORICAL_WORKFLOW_CASES = tuple(
+    n for n in _ORIGINAL_HISTORICAL_WORKFLOW_CASES
+    if n.split("::", 1)[0] not in _COLLISION_HISTORICAL_MODULES
+)
+
+
 def _git_output(root, *args):
     try:
         return subprocess.run(["git", *args], cwd=root, timeout=10, check=True,
@@ -380,9 +435,13 @@ def control_scope_inventory(root, historical_root):
         if (set(historical) != _HISTORICAL_ONLY or set(current) != expected - _HISTORICAL_ONLY
                 or set(added) & expected or set(added) != {"tests/test_rc6_main_transition_guard.py", "tests/test_rc6_workflow_authority_guard.py", "tests/test_porota_docs_authority.py"}):
             raise ValueError
-        if value["historical_workflow_contracts"] != list(_HISTORICAL_WORKFLOW_CASES):
+        if value["historical_workflow_contracts"] != list(_ORIGINAL_HISTORICAL_WORKFLOW_CASES):
             raise ValueError
-        if any(node.split("::", 1)[0] not in current for node in _HISTORICAL_WORKFLOW_CASES):
+        if (len(_ORIGINAL_HISTORICAL_WORKFLOW_CASES) != 104
+                or len(_HISTORICAL_WORKFLOW_CASES) != 95
+                or any(node.split("::", 1)[0] not in current for node in _HISTORICAL_WORKFLOW_CASES)
+                or any(node.split("::", 1)[0] not in historical
+                       for node in set(_ORIGINAL_HISTORICAL_WORKFLOW_CASES) - set(_HISTORICAL_WORKFLOW_CASES))):
             raise ValueError
         for path in current + added + historical:
             if not (root / path).is_file() or (root / path).is_symlink():
@@ -390,6 +449,7 @@ def control_scope_inventory(root, historical_root):
         for path in historical:
             if not (historical_root / path).is_file() or (historical_root / path).is_symlink():
                 raise ValueError
+        verify_collision_source(root, historical_root)
     except (OSError, TypeError, ValueError, KeyError):
         raise ScopeError("CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED") from None
     return current + added, historical

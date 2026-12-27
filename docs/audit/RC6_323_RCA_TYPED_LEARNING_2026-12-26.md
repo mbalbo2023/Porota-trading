@@ -244,3 +244,233 @@ SHA/tree y entorno exactos. Transición `main`/exclusividad de host pendiente.
 - FIX/GUARD: catálogo exacto de roles y estados `PENDING_CUTOVER`, `SOURCE_BRIDGE_HOLD`, `CONFIGURED_MAIN`; `scripts/rc6_workflow_authority_guard.py` antes del build y aceptación docs en candidato de seis workflows. Puente main requiere catálogo unido, HOLD de todas las rutas host/PPI retiradas y verificación independiente posterior de credenciales y reruns históricos. Guard RCA exige seis controles y recibo físico positivos; ningún GO automático.
 - TEST: 598 pruebas +172 subpruebas locales, cero fallos/skips (tree `d3b2917c6391dfb139101e1017ad6d587ac82118` previo a esta nota), [recibo](https://github.com/mbalbo2023/Porota-trading/blob/0674ae95998badd0211c2a32266536a0eed83870/docs/audit/handoff_2026-12-26_323/followup-proposals/rc6_devops_integrated_local_summary_v3.json). [PR #1432](https://github.com/mbalbo2023/Porota-trading/pull/1432), [CI #1389](https://github.com/mbalbo2023/Porota-trading/actions/runs/52041719063) 2676 pruebas +2794 subpruebas sin omisiones, scope control-plane.
 - Estado DESARROLLADO (guard seis workflows), EN_GITHUB (prep DRAFT), NO_VERIFICADO (unión completa, exclusividad remota, arquitectura simplificada, artefacto/runtime). La admisión de release requiere cerrar ingeniería primero.
+
+## Retirement boundary — legacy PPI Watch publication (SOURCE_ONLY)
+
+[RCA/owner boundary #1093/8110710042](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110710042).
+The old #322 source producer (`dbcc2dac8dd5c522cc57ffbcb2d1f98d6997607e`)
+was still doing read-only `systemctl` discovery on the verified publisher's
+default path, although PPI Watch is retired. A zero-match synthetic run on the
+exact old source produced `INCOMPLETE` and only `PPI_WATCH_NO_VERIFICADO`; its
+otherwise identical explicit skipped run was `COMPLETE`. This proves the
+source-level false scope gap and query attempt, not the physical absence of a
+unit, nor the cause of any previous timer exit1. Fix: remove the executable
+probe, enforce nested contract v2 retired/no-query/no-mutation, keep the
+compatible wire enum `NO_VERIFICADO` with explicit
+`RETIRED_NOT_QUERIED_BY_POLICY` and no operational gap. Keep all historical
+v1 states under pinned receipt validation without reproducing the query. Guard
+and regressions: default/legacy CLI and injected/tampered policy deny process
+execution and false absence; historical and current pinned receivers preserve
+semantics; real PAPER/DB/provenance blockers remain. Exact historical synthetic
+fixture SHA256 `c38c4e47973eed05bbb64dd26adb9d08e61a4478b98259f2107dea0ca1e634d5`.
+This change is local candidate preparation, not runtime validation; IOL native
+identity and orders routes untouched. Physical publication success and timer
+behavior still require the later authorized audit.
+
+## Source-only CI — locale de arranque del intérprete (PR #1455)
+
+ERROR: la fase `product-source` quedó RED en `SOURCE_PRODUCT_ENV_SCOPE_DENIED`
+después de verificar los 153 paquetes operativos y el overlay archival. RCA:
+el launcher `env -i` no fijaba locale; un proceso CPython 3.12.16 nuevo,
+ejecutado con el mismo array `envargs` de CI, reprodujo exactamente la
+aparición de `LC_CTYPE` no autorizada (coerción de locale PEP 538).
+FIX/GUARD: fijar `LC_ALL=C.UTF-8` y `LANG=C.UTF-8` explícitos; exigir ambos
+valores y conservar la allowlist exacta (sin autorizar `LC_*` ni credenciales).
+El test ejecuta un proceso CPython limpio con el launcher real extraído del
+workflow, verifica que no aparezcan claves extra y exige RED al retirar los
+pines, cambiar el locale o inyectar `LC_CTYPE`. Catálogo y digest de workflow
+reconciliados. Este arreglo no relaja UID/capabilities, aislamiento de red,
+custodia de dependencias ni quórum; no autoriza Predeploy, imagen, artifact,
+Deploy o verificación física.
+
+## Source-only CI — diagnóstico RED acotado (prevención)
+
+ERROR sistémico: el subprocess paralelo ya preservaba razones y casos
+estáticos, pero el entrypoint source-only y el wrapper los colapsaban en
+RED genérico. FIX/GUARD: contrato RED versionado, razón del enum existente,
+casos estáticos declarados en el árbol Git exacto, coordenadas acotadas al
+archivo, scan estructurado validado, límite de tamaño y revalidación en el
+wrapper. Salida malformada, duplicada, mezclada, paramétrica o sobredimensionada
+queda RED genérico; nunca se retransmiten stderr/stdout crudos, traceback,
+JUnit, parámetros de casos ni valores de credenciales. Un diagnóstico RED
+no es quórum y no proporciona admisión de artifact ni autorización.
+
+## Source-only CI — pérdida de diagnóstico tipado (PR #1455)
+
+EVIDENCE: source-only CI run 52053736762, job 160950667068, exact SHA
+9c763a93659d5dd8e11d33af1f7f40ca71ae5251/tree
+fe7a083c97a02a33fb767c8b48a805e03e109791 emitted
+`SHARD_PYTEST_NONZERO` with `diagnostic_truncated=true`. Actual failing pytest
+identities and causes are NO_VERIFICADO: raw JUnit/pytest output was not
+retained and must not be reconstructed or exposed.
+
+RCA reproducible in the exact source: the JUnit producer deliberately
+flattens a selected class-method nodeid into module::method; the previous
+validator accepted only top-level AST functions, rejecting real static class
+methods. Any one rejected coordinate (sidecar verifies current files rather
+than pinned Git blobs), invalid identity or oversized scan likewise discarded
+all independently valid fields. This establishes deterministic diagnostic
+loss mechanisms, not which one occurred in the unavailable hosted receipt.
+
+FIX/GUARD: static declaration traversal includes class methods (nested test
+classes, never function-local declarations). Producer salvages independently
+verified identities/coordinate pairs, carries an enumerated bounded list of
+truncation causes, and retains complete scan geometry untouched when valid;
+invalid scan geometry is omitted, not repaired into a purported complete scan.
+Size limits first remove details and then cap per-subset identities with
+explicit truncation flags. The receiver revalidates canonical receipt bytes
+against the exact Git tree; it does not salvage malformed child output. Raw
+stdout/stderr, traceback, params, secret values and nonstatic paths remain
+nonpublic. RED remains nonzero; no artifact admission or automatic GO.
+
+
+## Source-only CI — rearm contract drift, independent scopes and durable plans
+
+LESSON_ID RC6-CI-20261227-REARM-PHASE: exact source 9c763a93, active
+`tests/test_porota_actions_intent.py::ActionsIntentTests::test_workflow_dispatch_and_shell_syntax`
+reproduced RED in locked Python 3.12.16 / pytest 9.1.1 at line 366: expected
+the old actor expression but SOURCE_BRIDGE_HOLD requires literal false.
+REGRESION: preserve dispatch/shell validation, demand literal false during
+HOLD and exact repository/actor/triggering actor/ref conjunction in any
+configured stage; reject alternative, malformed or unknown phase. 19 focused
+passes; 242 adjacent passes +16 subtests (37 explicitly pre-existing retired
+selectors). Actual hosted failing identities remain NO_VERIFICADO.
+
+LESSON_ID RC6-CI-20261227-PARALLEL-PLANES: both source RED runs skipped
+current/historical control tests because the control job depended on product
+success. Move unchanged test execution to separate credential-free control
+job after infrastructure, in parallel with source product; both pin exact
+candidate SHA/tree/scope. REGRESION: established required aggregate always
+runs and denies missing, failed, cancelled, skipped, mismatched scope or
+identity. This is source-level CI only, not a trusted release receipt.
+
+LESSON_ID RC6-CI-20261227-DURABLE-REPINS: a restarted workspace cannot
+regenerate the old local-only source plan (DUAL_SUITE_IMMUTABLE_GIT_UNVERIFIED).
+The old v2 plan remains immutable at 9c763a93, digest e62b9950cf66df5ec9495e05e545c63f0340fb07342d502b1f8e0d84e1619888.
+New v3 pins GitHub #322 source f7cdd37b, #1454 825e0de3 and previous
+candidate 9c763a93, all exact trees; verify previous plan digest and immutable
+historical node/module bytes, 4 actual #322 overlaps plus the two explicit
+current dual-coverage controls, preserving all 91 control-only modules and
+all scopes. REGRESION: clean checkout generator, positive and negative
+scope/overlap tests. A lost local commit is not durable custody; do not
+attach earlier test results to reconstructed bytes without re-verification.
+
+No Predeploy/Deploy/host change from these source repairs. Release remains
+HOLD pending exact CI, independent receipt issuer and remote exclusivity.
+
+### Source CI Stage 3 — interpreter-independent selector attestation
+
+LESSON_ID RC6-CI-20261227-AST-ABI: independent hosted control job 161096164968
+(run 52099260220, tested `f50e42790600344978dc09c54156595017716fcc`, tree
+`a1651bfef6be66a9da3dc29ed8bdb6021981e3f9`) revealed an actual named failure:
+`SourceBridgeControlTests::test_dual_suite_source_plan_rejects_stale_or_hidden_current_product`,
+`DUAL_SUITE_PLAN_MISMATCH` in `verify_source`. Historical control GREEN
+(2,066 checks); current control 1 failed, 1,956 passed, 95 historical nodes
+intentionally deselected, 1,636 subtests passed. The independent monitoring
+plane exposed a defect previously hidden by the dependent product job.
+
+RCA: manifest v3 used `ast.dump(node)` from Python 3.12.16 to hash selectors;
+hosted control is Python 3.11.18. Python 3.12 adds `type_params` even when
+empty. Locally simulated the 3.11 AST field geometry on the unchanged v3
+source: all 97/97 source byte hashes and declared selector identities matched,
+97/97 selector inventory digests changed when removing that field; exact
+3.11 interpreter execution is not locally available. The named hosted
+mismatch and this deterministic model establish the compatibility defect.
+
+FIX/GUARD: plan v4 uses Python 3.11-compatible syntax parsing for static
+selector identity and hashes the exact original source lines of each
+function/method, including decorators, instead of the interpreter-specific
+AST representation. Invalid grammar or span fails closed, source-file bytes
+remain independently bound, and prior partition/retirement/overlap pins
+remain unchanged. REGRESION: simulated AST ABI variation, CRLF, nested class
+method, decorator/body mutation, unsupported generic syntax and exact
+regeneration. Both installed CPython 3.12.16 and 3.13.5 verify the identical
+plan, including simulated 3.11 field geometry. No claim of hosted GREEN until
+run on exact corrective source. No source-job cancellation, no re-trigger
+until independent product job's terminal evidence is recovered. No
+Predeploy, no Promote, no host changes.
+
+Local exact modified transition-test module: 22 cases + 96 subtests, zero
+fail/error/skip; JUnit SHA256
+`a93a313683b9623b527d4276d74d1b03d2341ebd13f42f9bb0fd0eca6168e9a0`.
+Full current-control attempt under local 3.12.16 was *not* GREEN: 7 failures
+and 2 skips (SQLite spill environment and stdlib provenance checks rejecting
+`__getattr__`); these tests passed on the actual hosted 3.11.18 run before
+this change. No guard was relaxed, no tests removed. Do not conflate the local
+interpreter/filesystem with the required control execution environment.
+
+### Stage 3 terminal source product RED — complete diagnostic, distinct contracts
+
+Run 52099260220 / job 161096164992, source f50e4279/tree a1651bf, emitted a
+complete bounded typed receipt: 16/16 shards, 24 subsets, 22 PASS and 2 RED,
+three named failing tests, no truncation. [Exact receipt and RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8119283290).
+No release artifact or runtime; the aggregate is RED. The improved diagnostics
+work: do not repeatedly trigger CI or Predeploy with unresolved failures.
+
+LESSON_ID RC6-CI-20261227-SCAN-POLICY-ORDER: shard 0 test
+`test_el_barrido_de_secretos_cubre_todo_el_arbol` (line 719) reproduced RED
+on exact locked 3.12.16. Its minimal temporary git repository legitimately
+lacks required pinned fixture exception policy; scanner produces a policy
+finding and the actual synthetic sensitive assignment. The assertion
+incorrectly assumed the latter was first. FIX/GUARD: verify exact both
+findings, redacted metadata, all tracked extensions and explicit standalone
+raw detector; no scanner/policy bytes changed, no exceptions added. 67
+adjacent tests PASS, 3 exact historically retired selectors deselected as
+existing policy requires; full tracked source scan GREEN (2,010 text files,
+13 reviewed canaries, four binary/large). The root cause is not a leaked
+credential.
+
+LESSON_ID RC6-CI-20261227-VOLUME-UID: shard 13
+`test_collector_pack_uses_only_fixed_regular_uid1000_files` and
+`test_cli_pack_inspect_attest_verify_entire_offhost_chain` RED at pack.
+Both reproduce in the exact source with real isolated user mapping 1001:1001:
+`PACK_UID_INVALID` (in-process exception; CLI exits 79). Both pass under
+actual local 1000:1000. Hosted source workflow inherited generic runner UID
+rather than the required collector identity; exact hosted numeric UID was
+not logged, do not invent it. Preserve literal UID/GID 1000, file identity,
+read-only volume and privacy checks; adapt source-offhost test environment
+rather than accepting arbitrary owners/mocking the successful pack or
+skipping tests. Runtime volume ownership remains NO_VERIFICADO.
+
+LESSON_ID RC6-RESOURCE-20261227-SHADOW-BATCH-RELEASE: exact source run_worker
+retained an analytical runtime across the first normal/overdue wait after
+committed COMPLETE or an ambiguous attempt without proven cursor. Two
+actual weakref regressions reproduced RED. FIX: drop the owned analytical
+runtime and transient cursors before allocator trim and re-dispatch to the
+actual clock; preserve durable receipts and pending BACKLOG ownership. New
+regressions also prove completion→PREOPEN/OPEN re-evaluates clock, no stale
+parking or old batch activation; no rewrite of source freshness. 49 tests +
+2 subtests PASS in isolated patch; physical RSS/PSS/CPU are NO_VERIFICADO.
+A sleeping Python object and physical systemd process residency are distinct.
+
+Combined local Stage 4+source scanner+SHADOW resource+volume UID1000 focused
+suite: 140 testcase elements +98 subtests (238 tests), zero fail/error/skip,
+3 already-retired exact selectors in existing policy (no added exclusions),
+JUnit SHA256 `367aecb96e9fbcd795f4956b9fb3cea1162789eb58257b9aa3a3c30f650d117d`.
+This is focused source evidence, not a new hosted CI or release gate.
+
+VOLUME-UID FIX/GUARD implementation: the hosted source-only CI creates a
+fresh detached local Git copy in bounded `/var/tmp/r6.XXXXXX/repo` (exact
+candidate SHA/tree, clean, private 0700 repo and .git, no remotes, local HTTP
+auth configuration, alternates or hardlinked regular files); original
+checkout is never chowned or executed under the synthetic identity. Only
+the fresh scratch is transferred to fixed 1000:1000, rootless test execution
+with env-i, empty supplementary groups, no-new-privs, zero capabilities,
+loopback-only namespace, no Docker and no provider/credential scope.
+Independent preflight logs actual bounded numeric UID/GID and rejects any
+other identity before the tests. Cleanup binds scratch path and inode and
+uses one-filesystem; archive overlay remains root-owned/read-only. Exact
+workflow authority bytes repinned, no gate widened / no tests retired.
+Isolated 144 source-wrapper/workflow-authority tests PASS, real clone with
+umask077 validates custody and original unchanged, bash syntax and credential
+scan pass. Hosted sudo/chown/network namespace end-to-end still NO_VERIFICADO
+until exact integrated CI. No Predeploy or actual Droplet access.
+
+Final integrated changed-scope local suite (manifest/CI wrapper/authority,
+scanner/assertion, SHADOW resource and phase, volume actual UID1000, Actions
+intent): 303 testcase elements +143 subtests (446), zero fail/error/skip,
+three pre-existing exact retired selectors, no new exclusion. JUnit SHA256
+`dc6ad35edaf34fb12bfb43fcb95904a732c636f5ccf84e5fd28cd3824203cd11`.
+Independent review confirms v4 scope and workflow pin exact, no conflict.
+Source-only candidate remains HOLD; next hosted run must verify both
+independent planes and aggregate, never a Predeploy.

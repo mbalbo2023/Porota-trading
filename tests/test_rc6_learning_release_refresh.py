@@ -35,8 +35,14 @@ def test_release_refresh_migrates_normal_schema_and_uses_current_clock_without_r
     result = release.refresh()
     assert result["source"] == "RC6_RELEASE_EVIDENCE" and result["result"] == "REFRESHED" and result["exit_code"] == 0
     assert result["session"] == "2026-12-04" and result["known_at"] == "2026-12-08T16:00:00.000000+00:00"
-    assert result["counterfactual"]["completed_at"] == "2026-12-08T16:00:00+00:00"
-    assert result["counterfactual"]["decisions"] == 0 and result["monthly"]["revisions"] == {"2026-11": 1, "2026-12": 1}
+    assert result["state"] == "PARTIAL_SCOPE"
+    assert result["counterfactual"] == {
+        "state": "DEFERRED_NOT_DUE", "reason": "CANONICAL_POSTCLOSE_OWNER_ONLY",
+        "calendar_phase_due": False, "calendar_phase_reason": "NON_TRADING_DAY",
+        "latest_complete_session": "2026-12-04", "canonical_window_start": "2026-12-09T18:23:00-03:00",
+        "mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "source_freshness_renewed": False,
+            "analysis_performed": False}
+    assert result["monthly"]["revisions"] == {"2026-11": 1, "2026-12": 1}
     assert result["fci"]["state"] == "NO_VERIFICADO" and result["fci"]["native_assets"] is None
     assert release.os.environ["POROTA_RUNTIME_SCHEMA_READY"] == "1"
     assert len(inspect.signature(release.refresh).parameters) == 0
@@ -127,7 +133,8 @@ def test_active_session_defers_postclose_learning_and_still_publishes_native_ret
         db.execute("UPDATE observer_state SET session_state='OPEN'")
     result = release.refresh()
     assert result["result"] == "REFRESHED" and result["state"] == "PARTIAL_SCOPE" and result["exit_code"] == 0
-    assert result["counterfactual"]["state"] == result["monthly"]["state"] == "DEFERRED_ACTIVE_SESSION"
+    assert result["counterfactual"]["state"] == "DEFERRED_NOT_DUE"
+    assert result["monthly"]["state"] == "DEFERRED_ACTIVE_SESSION"
     assert result["paper_retrospective"]["state"] == "COMPLETE" and result["scalping"]["state"] in {"OBSERVED", "PARTIAL"}
     assert result["paper_retrospective"]["coverage"]["all_retained_rows_read"] is True
 
@@ -166,20 +173,43 @@ def test_release_limits_scalping_publication_by_parent_slack(native, monkeypatch
         assert calls == [budget] and receipt["exit_code"] == 0
 
 
-def test_counterfactual_budget_failure_preserves_phase_in_host_receipt(native, monkeypatch):
-    from rc6_counterfactual_close import CloseBudgetError, COUNTERFACTUAL_FAILURE_PHASES
-    from scripts.porota_rootless_jobs import _learning_component_summary, LEARNING_COUNTERFACTUAL_FAILURE_PHASES
-
-    def fail(**kwargs):
-        assert "deadline" in kwargs
-        raise CloseBudgetError("DECISION_SESSION_READ_BUDGET", "SOURCE_MANIFEST_HASHES")
-
-    monkeypatch.setattr(release, "materialize", fail)
+@pytest.mark.parametrize("at,reason,canonical_due", [
+    (datetime(2026, 12, 26, 21, 23, tzinfo=timezone.utc), "NON_TRADING_DAY", False),
+    (datetime(2026, 12, 24, 21, 23, tzinfo=timezone.utc), "NON_TRADING_DAY", False),
+    (datetime(2026, 12, 28, 16, 0, tzinfo=timezone.utc), "PPT_STILL_OPEN_OR_TOO_LATE", False),
+    (datetime(2026, 12, 28, 21, 23, tzinfo=timezone.utc), "VERIFIED_PPT_CLOSE", True),
+])
+def test_release_never_runs_counterfactual_even_when_daily_owner_due(native, monkeypatch, at, reason, canonical_due):
+    import rc6_counterfactual_close as close
+    from scripts.porota_rootless_jobs import learning_release_receipt_valid
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at
+    monkeypatch.setattr(release, "datetime", Clock)
+    monkeypatch.setattr(close, "materialize", lambda **kw: pytest.fail("deploy is not canonical CF owner"))
+    monkeypatch.setattr(close, "_run", lambda *a, **kw: pytest.fail("deploy performed CF analysis"))
     receipt = release.refresh()
-    assert receipt["exit_code"] == 2 and receipt["state"] == "PARTIAL"
-    assert receipt["counterfactual"] == {"state": "BLOCKED", "reason": "DECISION_SESSION_READ_BUDGET",
-                                         "failure_phase": "SOURCE_MANIFEST_HASHES"}
-    summarized = _learning_component_summary("counterfactual", receipt["counterfactual"])
+    assert receipt["counterfactual"]["state"] == "DEFERRED_NOT_DUE"
+    assert receipt["counterfactual"]["calendar_phase_reason"] == reason
+    assert receipt["counterfactual"]["calendar_phase_due"] is canonical_due
+    assert receipt["state"] == "PARTIAL_SCOPE" and receipt["real_orders_sent"] == 0
+    assert learning_release_receipt_valid(receipt, "c" * 40)
+    # Monthly/Scalping share the artifact DB schema but may not add CF
+    # closures, attempts, or scheduled receipts on release.
+    import sqlite3
+    artifact = close._reports(native[0], None) / close.DB_NAME
+    with sqlite3.connect(artifact) as db:
+        for table in ("closures", "attempts", "scheduled_daily_receipts"):
+            assert db.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+
+
+def test_counterfactual_legacy_budget_failure_summary_remains_allowlisted():
+    from rc6_counterfactual_close import COUNTERFACTUAL_FAILURE_PHASES
+    from scripts.porota_rootless_jobs import _learning_component_summary, LEARNING_COUNTERFACTUAL_FAILURE_PHASES
+    summarized = _learning_component_summary("counterfactual", {
+        "state": "BLOCKED", "reason": "DECISION_SESSION_READ_BUDGET",
+        "failure_phase": "SOURCE_MANIFEST_HASHES"})
     assert summarized["reason"] == "DECISION_SESSION_READ_BUDGET"
     assert summarized["failure_phase"] == "SOURCE_MANIFEST_HASHES"
     assert LEARNING_COUNTERFACTUAL_FAILURE_PHASES == COUNTERFACTUAL_FAILURE_PHASES

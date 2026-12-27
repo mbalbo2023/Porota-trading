@@ -110,14 +110,14 @@ LEARNING_FAILURE_SCHEMA = "rc6.learning-release-failure.v1"
 LEARNING_CHILD_MAX_BYTES = 65536
 LEARNING_FAILURE_MAX_BYTES = 16384
 LEARNING_STATES = frozenset({"COMPLETE", "PARTIAL_SCOPE", "PARTIAL", "BLOCKED", "DEFERRED_ACTIVE_SESSION",
-                             "NOT_APPLICABLE", "OBSERVED", "NO_VERIFICADO", "UNAVAILABLE"})
+                             "NOT_APPLICABLE", "OBSERVED", "NO_VERIFICADO", "UNAVAILABLE", "DEFERRED_NOT_DUE"})
 LEARNING_RESULTS = frozenset({"REFRESHED", "REFRESH_PARTIAL", "BLOCKED"})
 LEARNING_DECODE_STATES = frozenset({"DECODED", "UNAVAILABLE", "OVERSIZE", "INVALID_JSON", "NOT_OBJECT",
                                     "DUPLICATE_KEY", "NONFINITE"})
 # Only local public guard codes cross this boundary. A provider message, even
 # if it happens to be uppercase, is never a diagnostic reason authority.
 LEARNING_REASON_CODES = frozenset("""
-UNCLASSIFIED_COMPONENT_REASON RUNTIME_SESSION_NOT_CLOSED
+UNCLASSIFIED_COMPONENT_REASON RUNTIME_SESSION_NOT_CLOSED CANONICAL_POSTCLOSE_OWNER_ONLY
 VALUEERROR TYPEERROR KEYERROR OSERROR FILENOTFOUNDERROR PERMISSIONERROR OVERFLOWERROR
 OPERATIONALERROR DATABASEERROR INTEGRITYERROR INVALIDOPERATION SNAPSHOTERROR
 SQLITE_BUSY SQLITE_LOCKED SQLITE_INTERRUPT SQLITE_ERROR SQLITE_CORRUPT SQLITE_NOTADB
@@ -283,10 +283,11 @@ def validate_lock(fd,path,uid):
     meta=os.fstat(fd); named=path.lstat()
     assert stat.S_ISREG(meta.st_mode) and meta.st_uid==uid and meta.st_nlink==1 and not meta.st_mode&0o077
     assert (meta.st_dev,meta.st_ino)==(named.st_dev,named.st_ino)
-def lock_file(path,uid,create=False):
+def lock_file(path,uid):
     assert not any(x.is_symlink() for x in (path,*path.parents))
-    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY
-    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    # SH locks need only read access. Hardened report units have a read-only
+    # home namespace; only the deploy owner may provision admission.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
         validate_lock(fd,path,uid)
         return fd
@@ -301,7 +302,7 @@ try:
     assert not any(x.is_symlink() for x in (state,*state.parents))
     meta=state.stat(); assert meta.st_uid==p.pw_uid and stat.S_ISDIR(meta.st_mode) and not meta.st_mode&0o077
     stage='DEPLOY_LOCK'
-    admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)
+    admission=lock_file(state/'deploy-admission.lock',p.pw_uid)
     try:
         lock=lock_file(state/'deploy.lock',p.pw_uid)
         try:
@@ -695,15 +696,24 @@ def fund_collection_receipt(raw):
 def _learning_component_valid(key, value):
     if not isinstance(value, dict) or not isinstance(value.get("state"), str):
         return False
-    if key in {"counterfactual", "monthly"}:
+    if key == "counterfactual":
+        # Exact release-hook scope (not a closure completion receipt). Keep
+        # booleans/integers distinct and reject invented counts/publications.
+        return (set(value) == {"state", "reason", "calendar_phase_due", "calendar_phase_reason",
+                                "latest_complete_session", "canonical_window_start", "mode", "real_orders_sent",
+                                "source_freshness_renewed", "analysis_performed"}
+                and value["state"] == "DEFERRED_NOT_DUE"
+                and value["reason"] == "CANONICAL_POSTCLOSE_OWNER_ONLY"
+                and type(value["calendar_phase_due"]) is bool
+                and value["source_freshness_renewed"] is False and value["analysis_performed"] is False
+                and value["mode"] == "PRODUCTION_PAPER"
+                and type(value["real_orders_sent"]) is int and value["real_orders_sent"] == 0)
+    if key == "monthly":
         if value.get("state") not in {"COMPLETE", "DEFERRED_ACTIVE_SESSION", "NOT_APPLICABLE"}:
             return False
         if value["state"] == "DEFERRED_ACTIVE_SESSION" and value.get("reason") != "RUNTIME_SESSION_NOT_CLOSED":
             return False
-        if key == "counterfactual" and value["state"] == "COMPLETE":
-            return all(type(value.get(name)) is int and value[name] >= 0
-                       for name in ("inspected", "decisions", "auxiliary"))
-        return not (key == "monthly" and value["state"] == "COMPLETE" and
+        return not (value["state"] == "COMPLETE" and
                     (not isinstance(value.get("revisions"), dict) or
                      any(type(number) is not int or number < 1 for number in value["revisions"].values())))
     if key in {"paper_retrospective", "scalping"}:
@@ -738,6 +748,15 @@ def learning_release_receipt_checks(details, source_sha):
         "known_at": instant(row.get("known_at")) is not None,
     }
     checks.update({key: _learning_component_valid(key, row.get(key)) for key in LEARNING_COMPONENTS})
+    if checks["counterfactual"]:
+        from scripts.rc6_source_cycle_dispatch import counterfactual_release_deferral
+        try:
+            expected = counterfactual_release_deferral(instant(row.get("known_at")))
+            checks["counterfactual"] = (row.get("state") == "PARTIAL_SCOPE"
+                                        and row.get("session") == expected["latest_complete_session"]
+                                        and row["counterfactual"] == expected)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            checks["counterfactual"] = False
     return checks
 
 
@@ -1085,6 +1104,57 @@ def refresh_pending_fund_nav(manager, current, root, identity, *, now):
         return {"state": "UNAVAILABLE", "reason": "FCI_OBLIGATION_REFRESH_RECEIPT_INVALID"}
 
 
+def run_reference_renewal(root, identity, current, *, now, started_at, run=subprocess.run):
+    """One public reference-only claim in the existing health timer budget."""
+    from scripts.rc6_reference_renewal import SCHEMA, SOURCES, STATUS, in_window
+    from scripts.rc6_source_cycle_dispatch import SourceCycleBlocked, source_cycle_lock
+
+    if not in_window(now):
+        return None
+    def deferred(reason):
+        return {"schema": SCHEMA, "status": "UNAVAILABLE", "reason": reason,
+                "reference_only": True, "entry_authority": False, "real_orders_sent": 0}
+
+    # Leave the original health/revalidation deadline and termination margin
+    # intact. Never invoke another task once that shared service is exhausted.
+    if monotonic() - started_at > IOL_JOB_TIMEOUT_SECONDS[IOL_HEALTH] - IOL_JOB_MARGIN_SECONDS - 8:
+        return deferred("REFERENCE_HEALTH_BUDGET")
+    try:
+        with source_cycle_lock(identity.state / "iol-source-cycle.lock"):
+            require(database_snapshot(root / DB_RELATIVE) == current.get("database"),
+                    "REFERENCE_RELEASE_DATABASE_IDENTITY_CHANGED")
+            source = source_directory(identity, current)
+            child = run(("/usr/bin/python3", "-B", "-m", "scripts.rc6_reference_renewal",
+                         "--root", str(root / "data/market"), "--at", now.isoformat()),
+                        cwd=source,
+                        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(source),
+                             "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"},
+                        timeout=6, check=False, capture_output=True, text=True)
+    except SourceCycleBlocked:
+        return deferred("REFERENCE_SOURCE_LOCK_UNAVAILABLE")
+    except (OSError, Hold, subprocess.TimeoutExpired):
+        return deferred("REFERENCE_CAPTURE_UNAVAILABLE")
+    prefix = "RC6_REFERENCE_RENEWAL="
+    if (child.returncode != 0 or not isinstance(child.stdout, str)
+            or len(child.stdout) > 2048 or not child.stdout.startswith(prefix)):
+        return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    try:
+        receipt = json.loads(child.stdout[len(prefix):])
+        if (not isinstance(receipt, dict) or set(receipt) != {
+                "schema", "status", "source", "target", "sha256", "reference_only",
+                "entry_authority", "real_orders_sent"}
+                or receipt["schema"] != SCHEMA or receipt["status"] not in STATUS
+                or receipt["source"] not in (None, *SOURCES)
+                or type(receipt["target"]) not in (type(None), int, str)
+                or (receipt["sha256"] is not None and not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256"]))
+                or receipt["entry_authority"] is not False or receipt["reference_only"] is not True
+                or type(receipt["real_orders_sent"]) is not int or receipt["real_orders_sent"] != 0):
+            return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    except (ValueError, TypeError, RecursionError):
+        return deferred("REFERENCE_RECEIPT_UNVERIFIED")
+    return receipt
+
+
 def run_iol_job(unit, root, identity, current, *, manager, verify_rest=False, run=subprocess.run):
     from iol_rest_readonly_rc6 import SOURCE
     from scripts.rc6_source_cycle_dispatch import run_cycle
@@ -1202,6 +1272,15 @@ def run_job(unit, *, root=Path("/opt/porota-trading"), identity=None, verify_res
         elif unit in IOL_JOBS:
             result = run_iol_job(unit, root, identity, current, manager=manager, verify_rest=verify_rest, run=run)
             commands_result = [result]
+            # Public evidence recovery remains independent of OAuth success.
+            # Never runs in manual REST verification or after the morning
+            # window; it cannot publish a calendar or native IOL admission.
+            if unit == IOL_HEALTH and not verify_rest and current.get("market_provider") == "IOL_REST":
+                reference = run_reference_renewal(root, identity, current,
+                                                  now=datetime.now(timezone.utc),
+                                                  started_at=started_at, run=run)
+                if reference is not None:
+                    job_receipt["public_reference_renewal"] = reference
             # A queued health RPC can miss its deadline while the owner
             # still has a valid session. Keep the failed receipt and exit
             # code. Only the independent, no-renew NAV job may then run.

@@ -3,6 +3,7 @@
 Todo es sintético: no hay PPI, host, broker real, órdenes ni Action. La decisión
 de scanner se prueba aparte del gate de ejecución PAPER/0 del broker.
 """
+from datetime import datetime, timedelta
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -13,8 +14,10 @@ import bf_production_paper_observer as observer
 import be_paper_engine as paper
 import bv_paper_runtime as runtime
 import dj_caucion_live_ppi_rc6 as caucion_live
-import rc6_ppi_gateway_reader_adapter as gateway
-from be_paper_engine import D, PaperBroker, PaperStore, now_iso
+import rc6_iol_market_gateway as gateway
+import rc6_ppi_gateway_reader_adapter as retired
+from rc6_readonly_unix_transport import _sha
+from be_paper_engine import D, PaperBroker, PaperStore
 from bm_exit_supervisor import PositionExitSupervisor
 from rc6_dynamic_universe import promotion
 from tests.test_production_paper_v1634 import caucion_offer, quote
@@ -29,6 +32,9 @@ SCAN_AT = "2026-08-28T11:01:00-03:00"
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    # Historical PIT helper assertions remain offline; only scan_once enters
+    # the actual current IOL production profile.
+    monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
     value = PaperStore(str(tmp_path / "paper.db"))
     observer._support_schema(value)
     with value.connect() as connection:
@@ -52,7 +58,7 @@ def identity(store, request, *, market="BYMA", currency="ARS", capability="READY
              description,last_seen_at,run_id,status,capability,metadata_json)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (ticker, kind, market, currency, settlement, settlement_source,
-             "A248 synthetic", now_iso(), "A248-READ_ONLY", catalog_status,
+             "A248 synthetic", observer.now_iso(), "A248-READ_ONLY", catalog_status,
              capability, json.dumps({"ticker": ticker, "instrumentType": kind,
                                      "market": market, "currency": currency,
                                      "settlement": settlement,
@@ -61,7 +67,7 @@ def identity(store, request, *, market="BYMA", currency="ARS", capability="READY
             (ticker,instrument_type,market,currency,settlement,can_simulate,
              status,detail,checked_at) VALUES(?,?,?,?,?,?,?,?,?)""",
             (ticker, kind, market, currency, settlement, can_simulate,
-             ledger_status, "A248 synthetic", now_iso()))
+             ledger_status, "A248 synthetic", observer.now_iso()))
 
 
 def capacity(store, request):
@@ -72,36 +78,61 @@ def capacity(store, request):
 
 @pytest.fixture
 def scan_once(store, tmp_path, monkeypatch):
-    """Real scanner and Gateway adapter against SQLite and a fake owner wire."""
+    """Real scanner and IOL market adapter against SQLite and an offhost wire."""
     calls, maintenance, states = [], [], []
-    digest, generation = "a" * 64, "b" * 64
-    state = {
-        "state": "OPEN", "owner_pid": 123, "session_generation": generation,
-        "catalog_source_digest": digest, "login_invocations_by_owner": 1,
-        "guard_login_wire_attempts": 1, "guard_http_allowed": 0, "guard_http_blocked": 0,
-    }
+    at = datetime.fromisoformat(SCAN_AT)
+    generation = "b" * 64
+    state = {"state": "OPEN", "provider": "IOL_REST", "owner_pid": 123,
+             "session_generation": generation, "authenticated": True,
+             "trade_stream_state": "SUBSCRIBED"}
 
-    def native(consumer, *, method, five_key, priority):
-        calls.append((consumer, method, five_key, priority))
-        ticker, family, market, currency, settlement = five_key
-        payload = {"ticker": ticker, "instrumentType": family, "market": market,
-                   "currency": currency, "settlement": settlement, "date": SCAN_AT}
-        if method == "current":
-            payload["price"] = 90
-        else:
-            assert method == "book"
-            payload.update(bids=[{"price": 89.8, "quantity": 1000}],
-                           offers=[{"price": 90.2, "quantity": 1000}])
-        return {"state": "OK", "receipt": {"raw_payload": payload}}
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz is not None else at.replace(tzinfo=None)
+
+    class Wire:
+        def owner_status(self):
+            return state
+
+        def recent_trades(self, _limit, *, consumer):
+            assert consumer == "scanner"
+            return []
+
+        def prepare_trades(self, identities):
+            return len(identities)
+
+        def trade_coverage(self, identities):
+            return []
+
+        def market_read(self, endpoint, identity, *, consumer, priority, read_receipts=None):
+            # At the real IOL adapter boundary, the exact independently read
+            # asset, current and depth are distinct native payloads.
+            assert consumer == "scanner"
+            full = tuple(identity)
+            calls.append((consumer, endpoint, full, priority))
+            ticker, family, market, currency, settlement = full
+            assert market == "BYMA"
+            term = "T1" if settlement == "A-24HS" else "T0"
+            payload = {"symbol": ticker, "market": "BCBA", "settlement_term": term,
+                       "currency": currency, "last_updated": (at - timedelta(seconds=1)).isoformat()}
+            if endpoint == "asset":
+                payload.update(asset_type=family, term=term)
+            elif endpoint == "quote":
+                payload.update(prices={"current": 90}, volume={"shares": 100})
+            else:
+                assert endpoint == "depth"
+                payload.update(bids=[{"price": 89.8, "size": 1000}],
+                               asks=[{"price": 90.2, "size": 1000}])
+            if read_receipts is not None:
+                read_receipts.append({"endpoint": endpoint, "generation": generation,
+                                      "received_at": at.isoformat(), "receipt_sha256": _sha(payload)})
+            return payload, at
 
     def attach(database, *, consumer):
         assert database == store.path and consumer == "scanner"
-        reader = gateway.SharedPPIReaderAdapter(
-            client=SimpleNamespace(owner_status=lambda: state, acquire_native=native,
-                                   pull=lambda *_, **__: pytest.fail("Unexpected stream pull")),
-            consumer=consumer, catalog_source_digest=digest)
-        reader.login_once()
-        return reader
+        return gateway.IOLGatewayMarketReader(Wire(), consumer=consumer,
+            trade_clock=lambda row: row["last_updated"], clock=lambda: at)
 
     def pause(_):
         with store.connect() as connection:
@@ -126,11 +157,16 @@ def scan_once(store, tmp_path, monkeypatch):
     monkeypatch.setattr(paper, "now_iso", lambda: SCAN_AT)
     monkeypatch.setattr(observer, "time", SimpleNamespace(
         time=lambda: 100_000, monotonic=lambda: 100_000, perf_counter=lambda: 1, sleep=pause))
-    monkeypatch.setattr(gateway, "connect_paper_gateway_reader", attach)
+    monkeypatch.setattr(observer, "datetime", Clock)
+    monkeypatch.setattr(gateway, "connect_iol_gateway_reader", attach)
+    monkeypatch.setattr(retired, "connect_paper_gateway_reader",
+                        lambda *_a, **_kw: pytest.fail("retired PPI gateway reached"))
 
     def run(broker):
         monkeypatch.setattr(runtime, "broker_from_environment", lambda *_, **__: broker)
-        assert observer.run() == 0
+        with monkeypatch.context() as active:
+            active.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+            assert observer.run() == 0
         return calls, maintenance, states[0]
 
     return run
@@ -143,12 +179,12 @@ def test_scanner_dispatches_only_unique_full_requests(store, scan_once, monkeypa
     identity(store, immediate, currency="USD")
     identity(store, ALTERNATE)
     identity(store, ALTERNATE, currency="USD", ledger_status="BLOCKED", can_simulate=0)
-    expected = {(*request[:2], "BYMA", currency, request[2])
-                for request, currency in ((FOCUS, "ARS"), (immediate, "USD"))}
+    historical_expected = {(*request[:2], "BYMA", currency, request[2])
+                           for request, currency in ((FOCUS, "ARS"), (immediate, "USD"))}
     if dynamic:
         # Only the selection is mocked. The existing dynamic eligibility
         # guard must veto the ambiguous full key before the real adapter.
-        proposed = [*sorted(expected), (*ALTERNATE[:2], "BYMA", "ARS", ALTERNATE[2])]
+        proposed = [*sorted(historical_expected), (*ALTERNATE[:2], "BYMA", "ARS", ALTERNATE[2])]
         selection = {
             "dynamic": True, "selected": proposed, "opened_priority": [],
             "rows": {key: {"state": "WARM"} for key in proposed},
@@ -158,14 +194,32 @@ def test_scanner_dispatches_only_unique_full_requests(store, scan_once, monkeypa
         monkeypatch.setattr(promotion, "capacity_controller_from_environment", lambda *_:
             SimpleNamespace(state=lambda *_: {"status": "APPROVED_DYNAMIC"},
                             selection=lambda *_, **__: selection))
+    # Preserve historical dynamic selection/identity veto as an offline
+    # planner contract. The current IOL scanner cannot borrow that authority.
+    _, _, _, _, _, historical = observer._runtime_readiness(store)
+    assert {tuple(scope["identity"]) for scope in historical["active_plan"]["read_scopes"]} == historical_expected
+    if dynamic:
+        assert all(scope["priority"] == "WARM" for scope in historical["active_plan"]["read_scopes"])
+    # IOL's wire has no currency selector. The historical two-currency ticker
+    # must not authorize either native read. Supply a separate unambiguous
+    # fixture before testing the real current queue for T0 and T1.
+    native = observer.financial_catalog.iol_spot_catalog(
+        store, now=datetime.fromisoformat(SCAN_AT), include_contracts=True)
+    assert not any(key[0] in {FOCUS[0], ALTERNATE[0]} for key in native)
+    with store.connect() as connection:
+        for table in ("financial_instrument_catalog", "candidate_identity_v2"):
+            connection.execute(f"DELETE FROM {table} WHERE ticker=? AND instrument_type=? AND settlement=? AND currency='USD'",
+                               immediate)
+    identity(store, immediate, currency="ARS")
+    expected = {(*request[:2], "BYMA", "ARS", request[2]) for request in (FOCUS, immediate)}
     broker = PaperBroker(store)
     calls, _, state = scan_once(broker)
-    assert len(calls) == 4
+    assert len(calls) == 6
     assert {(method, key, priority) for _, method, key, priority in calls} == {
-        (method, key, "WARM" if dynamic else "DISCOVERY")
-        for method in ("current", "book") for key in expected
+        (method, key, "DISCOVERY") for method in ("asset", "quote", "depth") for key in expected
     }
     assert state["process_state"] == "RUNNING"
+    assert state["ppi_auth"] == "NOT_ATTEMPTED"
     assert state["real_orders_sent"] == 0
     with store.connect() as connection:
         row = connection.execute("""SELECT eligible_total,selected_count,successful_count,
@@ -174,10 +228,13 @@ def test_scanner_dispatches_only_unique_full_requests(store, scan_once, monkeypa
         assert json.loads(row[4][row[4].index("{"):])["observation_counts"] == {
             "selected": 2, "instruments_dispatched": 2,
             "identity_rejections": 0, "temporal_rejections": 0,
+            "waiting_for_discovery_trade": 0, "stream_expired_before_rest": 0,
+            "stream_recovered_before_rest": 0, "deferred_by_service_window": 0,
         }
+        assert connection.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
         assert {tuple(row) for row in connection.execute(
             "SELECT symbol,settlement,currency,market FROM market_snapshots")} == {
-            ("GGAL", "A-24HS", "ARS", "BYMA"), ("GGAL", "INMEDIATA", "USD", "BYMA"),
+            ("GGAL", "A-24HS", "ARS", "BYMA"), ("GGAL", "INMEDIATA", "ARS", "BYMA"),
         }
 
 
@@ -198,7 +255,7 @@ def test_base_scanner_separates_empty_pit_from_sqlite_error(store, scan_once):
     assert state == "ROJO" and detail.startswith("CATALOG_READ_ERROR")
     calls, _, scanner_state = scan_once(broker)
     expected = ("GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS")
-    assert calls == [("scanner", method, expected, "OPENED_CRITICAL") for method in ("current", "book")]
+    assert calls == [("scanner", method, expected, "OPENED_CRITICAL") for method in ("asset", "quote", "depth")]
     assert scanner_state["process_state"] == "DEGRADED"
     q = store.latest_quote(store.open_positions()[0])
     assert q.opening_block_reason == "CATALOG_READ_ERROR"
@@ -244,8 +301,8 @@ def test_invalid_caucion_keeps_exact_opened_book_for_independent_exit(store, sca
     assert state["real_orders_sent"] == 0
     position = store.open_positions()[0]
     expected = ("GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS")
-    assert calls[:2] == [("scanner", method, expected, "OPENED_CRITICAL") for method in ("current", "book")]
-    assert [call[3] for call in calls] == ["OPENED_CRITICAL"] * 2 + ["DISCOVERY"] * 2
+    assert calls[:3] == [("scanner", method, expected, "OPENED_CRITICAL") for method in ("asset", "quote", "depth")]
+    assert [call[3] for call in calls] == ["OPENED_CRITICAL"] * 3 + ["DISCOVERY"] * 3
     q = store.latest_quote(position)
     assert q.opening_block_reason == "CAUCION_LEDGER_INVALID"
     assert not q.time_error(SCAN_AT)
@@ -276,7 +333,7 @@ def test_caucion_failure_during_valuation_publishes_hold_without_restarting(stor
 
     monkeypatch.setattr(broker, "mark_equity", invalidate_during_cycle)
     calls, _, state = scan_once(broker)
-    assert [call[1] for call in calls] == ["current", "book"]
+    assert [call[1] for call in calls] == ["asset", "quote", "depth"]
     assert state["process_state"] == "DEGRADED"
     assert state["detail"].startswith("CAUCION_LEDGER_INVALID")
     with store.connect() as connection:
@@ -353,14 +410,14 @@ def test_stale_nonprimary_placeholder_does_not_veto_attested_spot(store, scan_on
              catalog_status="STALE", ledger_status="STALE", can_simulate=0,
              settlement_source=source, discovery_source=source)
     with store.connect() as connection:
-        observer.financial_catalog.sync_candidate_universe(connection, now_iso())
+        observer.financial_catalog.sync_candidate_universe(connection, observer.now_iso())
     _, symbols, _, decision = capacity(store, request_key)
     assert symbols == (request_key,)
     assert decision == (True, "")
 
     calls, _, state = scan_once(PaperBroker(store))
     full = (*request_key[:2], "BYMA", "ARS", request_key[2])
-    assert calls == [("scanner", endpoint, full, "DISCOVERY") for endpoint in ("current", "book")]
+    assert calls == [("scanner", endpoint, full, "DISCOVERY") for endpoint in ("asset", "quote", "depth")]
     assert state["real_orders_sent"] == 0
 
 

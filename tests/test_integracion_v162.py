@@ -705,7 +705,7 @@ class TestPipeline:
 
     def test_el_barrido_de_secretos_cubre_todo_el_arbol(self, tmp_path):
         import subprocess
-        from scripts.porota_secret_scan import scan_repository
+        from scripts.porota_secret_scan import LEGACY_FIXTURE_POLICY, scan_repository
 
         assert 'scripts/porota_secret_scan.py' in self._wf('porota-predeploy-v2.yml')
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
@@ -716,5 +716,28 @@ class TestPipeline:
         result = scan_repository(tmp_path)
         assert result['status'] == 'FAILED'
         assert result['scanned_text_files'] == 1
-        assert result['findings'][0]['path'] == filename.name
+        assert result['reviewed_legacy_fixture_findings'] == 0
+        expected_secret = {
+            'path': filename.name, 'line': 1, 'kind': 'SENSITIVE_ASSIGNMENT',
+            'variable': 'PPI_API_' + 'SECRET',
+        }
+        expected_policy = {
+            'path': LEGACY_FIXTURE_POLICY, 'line': 1,
+            'kind': 'LEGACY_FIXTURE_POLICY_INVALID',
+        }
+        # A standalone Git tree lacks Porota's required pinned policy. That
+        # must fail closed *and* the scanner must still inspect the entire
+        # tracked tree. Finding order is not part of the security contract.
+        assert len(result['findings']) == 2
+        assert expected_secret in result['findings']
+        assert expected_policy in result['findings']
         assert secret not in repr(result)
+
+        # The explicit-file detector remains useful without legacy exemptions,
+        # but cannot mask the failing whole-tree policy check above.
+        raw = scan_repository(tmp_path, [filename.name])
+        assert raw['status'] == 'FAILED'
+        assert raw['scanned_text_files'] == 1
+        assert raw['reviewed_legacy_fixture_findings'] == 0
+        assert raw['findings'] == [expected_secret]
+        assert secret not in repr(raw)

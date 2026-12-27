@@ -194,7 +194,7 @@ def test_idle_marker_revokes_live_cut_and_preserves_historical_cut(tmp_path):
     assert failure.value.heartbeat == {
         "heartbeat_at": (CLOSED + timedelta(seconds=30)).isoformat(), "last_generation_id": ident,
         "last_source_as_of": old["status"]["as_of"], "real_orders_sent": 0}
-    dashboard = read_shadow(worker.root)
+    dashboard = read_shadow(worker.root, reader=read_committed_generation)
     assert dashboard["state"] == "SHADOW_IDLE_MARKET_CLOSED" and dashboard["idle"] == failure.value.heartbeat
     history = read_committed_generation(worker.root, require_current_status=False)
     assert history["pointer"] == old["pointer"]
@@ -227,7 +227,7 @@ def test_idle_reader_withholds_heartbeat_when_safety_or_envelope_digest_fails(tm
     with pytest.raises(ValueError, match="SHADOW_EVIDENCE_DIGEST_MISMATCH") as damaged:
         read_committed_generation(worker.root)
     assert not hasattr(damaged.value, "heartbeat")
-    assert "idle" not in read_shadow(worker.root)
+    assert "idle" not in read_shadow(worker.root, reader=read_committed_generation)
 
 
 def test_idle_never_claims_safety_if_status_or_pointer_changes(tmp_path):

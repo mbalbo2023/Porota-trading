@@ -157,6 +157,7 @@ def _verify_bundle(directory, release, repository):
                 blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
                 _require(blob == source[member.name], "SOURCE_BYTES_MISMATCH")
     _require(seen == {*expected, embedded_name}, "BUNDLE_MEMBERS")
+    return expected
 
 
 def _verify_image(directory, release):
@@ -183,7 +184,7 @@ def _verify_image(directory, release):
                  observed.get("POROTA_CANDIDATE_TREE_SHA") == release["source_tree"], "IMAGE_SOURCE_MISMATCH")
 
 
-def _verify_receipts(directory, release):
+def _verify_receipts(directory, release, *, sdk_policy_sha=None):
     for name, schema in (("code-tests.json", "porota.code-tests.v1"), ("functional.json", "porota.functional.v1")):
         receipt = _read_json(directory / name)
         _require(receipt.get("schema") == schema and receipt.get("status") == "PASS" and
@@ -194,6 +195,21 @@ def _verify_receipts(directory, release):
                      type(receipt.get("executed")) is int and receipt["executed"] == receipt["collected"] and
                      all(type(receipt.get(key)) is int and receipt[key] == 0 for key in ("failed", "errors", "skipped")),
                      "CODE_TESTS_INCOMPLETE")
+            if sdk_policy_sha is not None:
+                proof = receipt.get("sdk_partition")
+                _require(isinstance(proof, dict) and proof.get("schema") == "rc6.ci.sdk-partition.v1"
+                         and proof.get("policy_sha256") == sdk_policy_sha
+                         and proof.get("discovery_scope_verified") == "ARCHIVE_DISCOVERY_ONLY"
+                         and proof.get("active_scope_verified") == "SDK_ABSENT"
+                         and proof.get("archive_scope_verified") == "PINNED_OFFHOST_OVERLAY_ONLY"
+                         and all(type(proof.get(k)) is int and proof[k] > 0 for k in
+                                 ("active_collected_executed", "archive_collected_executed"))
+                         and proof["active_collected_executed"] + proof["archive_collected_executed"] == receipt["collected"]
+                         and type(proof.get("focused_archive_collected_executed")) is int
+                         and 0 < proof["focused_archive_collected_executed"] <= proof["archive_collected_executed"]
+                         and all(DIGEST.fullmatch(str(proof.get(k))) for k in
+                                 ("active_collection_sha256", "archive_collection_sha256", "focused_archive_sha256")),
+                         "SDK_PARTITION_PROOF_INCOMPLETE")
         else:
             _require(receipt.get("paper_mode") == "PRODUCTION_PAPER" and
                      type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0 and
@@ -228,8 +244,11 @@ def verify_release(directory, *, expected_sha, expected_tree, expected_image_id=
         path = directory / name
         _require(_regular(path) == item["bytes"] and _hash(path) == item["sha256"], "MEMBER_DIGEST_MISMATCH")
     _verify_image(directory, release)
-    _verify_bundle(directory, release, repository)
-    _verify_receipts(directory, release)
+    bundle_members = _verify_bundle(directory, release, repository)
+    sdk_policy = bundle_members.get("ops/policy/sdk-archive-tests.json")
+    # Legacy release receipts are still verifiable. A candidate containing the
+    # reviewed split policy must include the bound exact JUnit partition proof.
+    _verify_receipts(directory, release, sdk_policy_sha=sdk_policy["sha256"] if sdk_policy else None)
     return release
 
 

@@ -31,15 +31,9 @@ def _policy(root):
         if not (root / item["path"]).is_file() or not (root / item["successor"]).is_file():
             raise ValueError("EXCLUSION_SOURCE_REQUIRED")
         arguments.append("--ignore=" + item["path"])
-    retired = json.loads((root / scope["retired_contracts"]).read_text()) if scope.get("retired_contracts") else []
-    entries = {}
-    for item in retired:
-        if set(item) != {"nodeid", "reason", "successor", "owner"} or not all(isinstance(value, str) and value for value in item.values()):
-            raise ValueError("RETIREMENT_METADATA_REQUIRED")
-        nodeid = item["nodeid"]
-        if "::" not in nodeid or "[" in nodeid or nodeid in entries or not (root / item["successor"]).is_file():
-            raise ValueError("RETIREMENT_IDENTITY_INVALID")
-        entries[nodeid] = item
+    from scripts import rc6_dual_suite_plan as dual
+    arguments.extend(dual.collection_args(root, scope))
+    entries = dual.product_retirement_entries(root, scope)
     return arguments, entries
 
 
@@ -199,7 +193,8 @@ def pytest_configure(config):
             json.loads(os.environ["POROTA_CI_IDENTITY"])), "porota-receipt")
 
 
-def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, progress=None):
+def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, progress=None,
+                              diagnostic_scan=None):
     """Leave a small public FAIL receipt if source preflight or pytest dies early.
 
     Never interpret absence of pytest_sessionfinish as success, never leak the
@@ -209,7 +204,8 @@ def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, pro
     if phase not in {"SOURCE_PRECHECK_PENDING", "PYTEST_PRECHECK_PENDING",
                      "PYTEST_FINAL_RECEIPT_ABSENT", "PYTEST_IN_PROGRESS",
                      "GOVERNED_SHARD_QUORUM_REJECTED",
-                     "GOVERNED_SHARD_IN_PROGRESS"}:
+                     "GOVERNED_SHARD_IN_PROGRESS",
+                     "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED"}:
         raise ValueError("CI_RECEIPT_PHASE_INVALID")
     safe = {}
     for key, pattern in (("source_sha", r"[0-9a-f]{40}"),
@@ -248,6 +244,10 @@ def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, pro
         receipt["progress_stage"] = progress["stage"]
         receipt["progress_shard_index"] = progress["index"]
         receipt["progress_completed_shards"] = progress["completed"]
+    if diagnostic_scan is not None:
+        # Produced only by the serial runner's bounded, source-only diagnostic
+        # scan. This is progress, never a complete governed PASS receipt.
+        receipt["diagnostic_scan"] = diagnostic_scan
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     # Atomic replacement retains the previous valid FAIL envelope if the
@@ -298,13 +298,21 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
     os.environ["RUNNER_TEMP"] = "/var/tmp"
     before = _cgroup_oom_kills()
     latest_progress = None
+    latest_diagnostic = None
 
     def on_progress(stage, index, completed):
         nonlocal latest_progress
         latest_progress = {"stage": stage, "index": index, "completed": completed}
         _failclosed_start_receipt(
             output, identity, "GOVERNED_SHARD_IN_PROGRESS",
-            progress=latest_progress)
+            progress=latest_progress, diagnostic_scan=latest_diagnostic)
+
+    def on_diagnostic(scan):
+        nonlocal latest_diagnostic
+        latest_diagnostic = scan
+        _failclosed_start_receipt(
+            output, identity, "GOVERNED_SHARD_IN_PROGRESS",
+            progress=latest_progress, diagnostic_scan=latest_diagnostic)
 
     try:
         with tempfile.TemporaryDirectory(prefix="porota-ci-quorum-", dir="/var/tmp") as temp:
@@ -314,22 +322,40 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                     shard_count=16, max_workers=1,
                     retired_nodeids=sorted(retirement),
                     output_junit=Path(temp) / "governed-tests.xml",
-                    progress=on_progress)
+                    progress=on_progress, sdk_profiles=True,
+                    diagnostic_progress=on_diagnostic)
             except (shard_runner.ParallelRunnerRed, OSError, ValueError,
                     subprocess.TimeoutExpired):
                 receipt = _failclosed_start_receipt(
                     output, identity, "GOVERNED_SHARD_QUORUM_REJECTED",
-                    progress=latest_progress)
+                    progress=latest_progress, diagnostic_scan=latest_diagnostic)
                 failure = sys.exc_info()[1]
                 receipt["validation_failure_phase"] = (
                     failure.reason if isinstance(
                         failure, shard_runner.ParallelRunnerRed)
                     else "UNVERIFIED")
                 if isinstance(failure, shard_runner.ParallelRunnerRed):
+                    if failure.diagnostic_scan is not None:
+                        receipt["diagnostic_scan"] = failure.diagnostic_scan
                     if failure.failure_module is not None:
                         receipt["failed_test_module"] = failure.failure_module
                     if failure.failed_test_base is not None:
                         receipt["failed_test_base"] = failure.failed_test_base
+                    if failure.failed_test_bases or failure.failed_test_bases_truncated:
+                        receipt["failed_test_bases"] = failure.failed_test_bases
+                        receipt["failed_test_bases_truncated"] = failure.failed_test_bases_truncated
+                    if failure.test_failure_details:
+                        receipt["pytest_failure_details"] = failure.test_failure_details
+                        for item in failure.test_failure_details:
+                            # Match the existing non-sharded failure_locations
+                            # contract; preserve typed origin/cause separately.
+                            prefix = "source" if "source_file" in item else "origin"
+                            if prefix + "_file" in item and prefix + "_line" in item:
+                                receipt["failure_locations"].append({
+                                    "nodeid": item["test_base"], "phase": item["phase"],
+                                    "path": item[prefix + "_file"],
+                                    "lineno": item[prefix + "_line"],
+                                    "exception_type": item["exception_type"]})
                     if failure.test_failure is not None:
                         detail = failure.test_failure
                         receipt["pytest_failure_phase"] = detail["phase"]
@@ -357,6 +383,11 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
                             failure.internal_error):
                         receipt["pytest_internal_exception_type"] = (
                             failure.internal_error["exception_type"])
+                        if "phase" in failure.internal_error:
+                            receipt["pytest_internal_phase"] = failure.internal_error["phase"]
+                        if "sdk_scope_reason" in failure.internal_error:
+                            receipt["pytest_internal_sdk_scope_reason"] = (
+                                failure.internal_error["sdk_scope_reason"])
                         if "quorum_reason" in failure.internal_error:
                             receipt["pytest_internal_quorum_reason"] = (
                                 failure.internal_error["quorum_reason"])
@@ -381,8 +412,23 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         else:
             os.environ["RUNNER_TEMP"] = previous_temp
 
+    sdk_proof = proof.get("sdk_partition")
+    sdk_valid = (
+        type(sdk_proof) is dict
+        and sdk_proof.get("schema") == "rc6.ci.sdk-partition.v1"
+        and sdk_proof.get("discovery_scope_verified") == "ARCHIVE_DISCOVERY_ONLY"
+        and sdk_proof.get("active_scope_verified") == "SDK_ABSENT"
+        and sdk_proof.get("archive_scope_verified") == "PINNED_OFFHOST_OVERLAY_ONLY"
+        and all(type(sdk_proof.get(key)) is int and sdk_proof[key] > 0
+                for key in ("active_collected_executed", "archive_collected_executed", "focused_archive_collected_executed"))
+        and sdk_proof["focused_archive_collected_executed"] <= sdk_proof["archive_collected_executed"]
+        and sdk_proof["active_collected_executed"] + sdk_proof["archive_collected_executed"] == proof.get("discovered")
+        and all(type(sdk_proof.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", sdk_proof[key])
+                for key in ("policy_sha256", "active_collection_sha256", "archive_collection_sha256", "focused_archive_sha256"))
+    )
     valid = (
-        proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
+        sdk_valid
+        and proof.get("status") == "GREEN_QUORUM_OFFLINE_ONLY"
         and proof.get("source_sha") == identity["source_sha"]
         and proof.get("source_tree_sha") == identity["source_tree"]
         and proof.get("shards") == 16 and proof.get("execution_workers") == 1
@@ -416,6 +462,7 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         "globally_discovered": proof["globally_discovered"],
         "retired_testcases": proof["retired_testcases"],
         "automatic_deploy": False,
+        "sdk_partition": sdk_proof,
     }
     output.write_text(json.dumps(receipt, sort_keys=True) + "\n")
     return receipt
@@ -425,6 +472,13 @@ def run_code_tests(root, output, identity):
     root, output = Path(root).resolve(), Path(output).resolve()
     _failclosed_start_receipt(output, identity, "PYTEST_PRECHECK_PENDING")
     arguments, retirement = _policy(root)
+    from scripts import rc6_dual_suite_plan as dual
+    if dual.release_receipt_blocked(root):
+        # Source engineering can run the exact pilot partition separately,
+        # but this governing code-test receipt cannot claim success until
+        # same-run control proof has a trusted issuer and is enforced.
+        return _failclosed_start_receipt(output, identity,
+                                         "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
     # The source identity was already verified by main(). Miniature fixture
     # roots still use the historical single-process test harness unchanged.
     if (root == Path(__file__).resolve().parents[1]

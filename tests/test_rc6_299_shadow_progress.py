@@ -1,12 +1,12 @@
 """Strict production capture plus offline verification of historical evaluator behaviour."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import time
 
 import pytest
 
 from rc6_shadow_runtime import live_learning as learning, worker
-from rc6_shadow_runtime.persistence import EvidenceFiles
+from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
 from rc6_paper_selection_contract import root as paper_root, ledger_source_identity
 from rc6_paper_selection_reader import read_paper_operational_selection
 from rc6_paper_operational_selector import run_worker as paper_tick
@@ -30,19 +30,30 @@ class Once:
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path, monkeypatch, request):
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
-    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(tmp_path / "dynamic-shadow"))
-    monkeypatch.setattr("cg_paper_workspace.artifact_root", lambda database: tmp_path)
-    monkeypatch.setattr("rc6_paper_selection_contract.artifact_root", lambda database: tmp_path)
+    # The detached historical CLOSE bridge and the real PAPER selector must
+    # share one exact history configuration. A previous shard may leave the
+    # checkout default market_history.db (or an ambient HIST_DB_PATH). This
+    # synthetic fixture supplies no history; do not inherit another test\'s.
+    history = tmp_path / "fixture-no-history.sqlite"
+    assert not history.exists()
+    monkeypatch.setenv("HIST_DB_PATH", str(history))
     # The incremental incumbent path remains tested separately from the new
     # deferred scheduler (test_rc6_deferred_activation/local_archive).
     monkeypatch.setenv("POROTA_SHADOW_DEFERRED_LEARNING", "false")
     monkeypatch.setattr(worker.os, "nice", lambda n: 0)
+    if request.node.name == "test_production_open_captures_without_online_learning":
+        from tests import test_rc6_shadow_runtime_wiring as wiring
+        monkeypatch.setattr(wiring,"PRE",datetime(2026,12,23,13,20,tzinfo=timezone.utc))
     store, _ = make_store(tmp_path, count=2)
-    return store, tmp_path / "dynamic-shadow"
+    # Use the actual dataset-scoped root. Monkeypatching the shared resolver
+    # while a lazy import captures it can leak this fixture into later tests.
+    root = paper_root(store.path).parent / "dynamic-shadow"
+    monkeypatch.setenv("POROTA_SHADOW_RUNTIME_ROOT", str(root))
+    return store, root
 
 
 def tick(store, at, *, legacy_offline=False):
@@ -57,11 +68,28 @@ def tick(store, at, *, legacy_offline=False):
         selection = read_paper_operational_selection(paper_root(store.path), as_of=at,
                                     expected_source_identity=ledger_source_identity(store.path))
         learning.advance_from_paper(offline, selection, clock=at.isoformat, stop=Once())
+    elif legacy_offline:
+        # Explicit detached historical evaluator: exercising its retrospective
+        # cut is not a production daily SHADOW admission.
+        if worker.session_context(at)["phase"] == "CLOSED":
+            if worker.postclose_session(at) is not None:
+                # Direct retrospective unit cut: preserve the exact PAPER
+                # owner binding in resume_at_close, without invoking the
+                # production daily admission loop on this historical clock.
+                root = paper_root(store.path).parent / "dynamic-shadow"
+                detached = worker.ShadowRuntime(store.path, evidence_root=root,
+                                                downstream_paper=True, spool_audit=True)
+                detached.tick(at)
+            else:
+                worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=False)
     else:
         worker.run_worker(store.path, Once(), clock_fn=at.isoformat, downstream_paper=True)
     # Real dashboard read transaction is required to attest the dataset.
     with Store(store.path, now=at) as read_store:
-        projection = Projection(read_store)
+        # Offline historical cuts do not claim runtime DAILY/PARKED status.
+        # Keep the production projection and calendar guards untouched.
+        projection = Projection(read_store,
+                                generation_reader=read_committed_generation if legacy_offline else None)
         _ = projection.paper_selection, projection.live_learning
     read_store.connection = None
     return projection
@@ -203,24 +231,26 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
                        "ALLOW_REAL_ORDERS": "false"}.items():
         monkeypatch.setenv(key, value)
     store, root = source
-    tick(store, PRE)
+    open_at = datetime(2026,12,23,13,30,tzinfo=timezone.utc)
+    pre_at = open_at-timedelta(minutes=10)
+    tick(store, pre_at)
     with monkeypatch.context() as local:
         local.setattr(entry_signals, "evaluate_runtime_entry_signals",
                       lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
         local.setattr(lab, "evaluate_runtime_lab",
                       lambda *a, **kw: pytest.fail("production OPEN evaluator invoked"))
-        first = tick(store, OPEN)
+        first = tick(store, open_at)
         assert first.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
         assert first.live_learning == {}
         assert not (root / learning.STATE).exists() and not (root / learning.REPORT).exists()
         initial = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
         assert initial["captured"] == 1 and initial["processed"] == 0
-        insert_decision(store, native_decision(OPEN + timedelta(seconds=5)))
-        sample = tick(store, OPEN + timedelta(seconds=30))
+        insert_decision(store, native_decision(open_at + timedelta(seconds=5)))
+        sample = tick(store, open_at + timedelta(seconds=30))
         assert sample.paper_selection["state"] == "PAPER_OPERATIONAL_SELECTION"
         assert sample.live_learning == {}
-        insert_book(store, native_book(OPEN + timedelta(seconds=310)))
-        measured = tick(store, OPEN + timedelta(seconds=320))
+        insert_book(store, native_book(open_at + timedelta(seconds=310)))
+        measured = tick(store, open_at + timedelta(seconds=320))
         assert measured.live_learning == {}
         receipt = EvidenceFiles(root).read(learning.DEFERRED_STATUS_FILE)
         assert receipt["captured"] == 3 and receipt["processed"] == 0
@@ -230,9 +260,19 @@ def test_production_open_captures_without_online_learning(source, monkeypatch, t
         db.execute("UPDATE observer_state SET session_state='CLOSED'")
     # The CLOSED worker drains the exact captured prefix; no retroactive OPEN
     # report and no online calculation were needed to produce the result.
-    close = postclose_window(OPEN.date())[0] + timedelta(hours=1)
+    close = postclose_window(open_at.date())[0]
     closed = tick(store, close)
     assert closed.live_learning == {}
     state = EvidenceFiles(root).read("checkpoint.json.gz")["entry_signals"]
     assert state["registered"] == 1 and state["retired"] == 1
     assert state["archive"][0]["labels"][0]["status"] == "MEDIDO"
+    # The real postclose lazily imports the replay module. A patched global
+    # artifact_root captured at import time would subsequently route every
+    # dataset to this fixture's replay database, despite monkeypatch teardown.
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime.spot_exit_replay import _path
+    independent = tmp_path / "independent.sqlite"
+    assert _path(store.path) == artifact_root(store.path) / "shadow-spot-exit" / "replay.sqlite"
+    assert _path(independent) == artifact_root(independent) / "shadow-spot-exit" / "replay.sqlite"
+    assert _path(store.path) != _path(independent)
+    assert not _path(independent).exists()

@@ -11,6 +11,7 @@ test_governance:
     successor_or_preserved_intent_required: true
   brittle_assertions:
     workflow_text_occurrence_counts_allowed: false
+    config_prose_as_behavioral_contract_allowed: false
     ui_literal_text_should_be_semantic_when_possible: true
   failure_handling:
     delete_test_to_get_green: false
@@ -35,6 +36,13 @@ productive_scope:
   # Exact tests of removed workflow contracts remain in Git history/source.
   # Application neighbors are still discovered; no module-wide retirement.
   retired_contracts: ops/policy/retired-release-tests.json
+  # Exact source-control coverage is separate from product automatic discovery.
+  # The code-test release receipt remains blocked until a trusted same-run
+  # control receipt is admitted. Source engineering may exercise this partition
+  # without building an image or issuing release evidence.
+  source_control_partition:
+    plan: ops/policy/rc6-dual-suite-plan-v1.json
+    release_admission: HOLD_PENDING_TRUSTED_CONTROL_RECEIPT
   report:
     evidence_json: /tmp/code-tests.json
   exclusions:

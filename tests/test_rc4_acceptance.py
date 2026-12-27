@@ -401,14 +401,10 @@ def test_scraping_dashboard_exposes_run_evidence_without_promoting_ready(tmp_pat
 
 
 def test_deploy_contract_is_split_and_preflight_green():
-    compose=Path('docker-compose.yml').read_text(encoding='utf-8')
+    from scripts.rc6_compose_contract_guard import assert_repository_split_contract
+    assert_repository_split_contract(Path(__file__).resolve().parents[1])
     predeploy=Path('.github/workflows/porota-predeploy-v2.yml').read_text(encoding='utf-8')
     promote=Path('.github/workflows/porota-deploy-v2-promote.yml').read_text(encoding='utf-8')
-    policy=Path('ops/policy/porota-policy.yaml').read_text(encoding='utf-8')
-    assert 'legacy monolithic stack' in compose.lower()
-    assert 'production_paper usa el runtime split' in compose.lower()
     # Release identity is now checked behaviorally by test_porota_release and
     # the Actions verifier, rather than historical shell marker strings.
     assert predeploy and promote
-    assert 'strategy: FIX_FORWARD_ONLY' in policy
-    assert 'rollback_allowed: false' in policy

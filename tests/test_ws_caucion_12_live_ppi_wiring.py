@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import requests
-from ppi_client.ppi import PPI
 
 import bf_production_paper_observer as observer
 import bu_instrument_catalog as catalog
@@ -158,6 +157,7 @@ def test_caucion_sdk_public_shape_cannot_substitute_request_for_native_settlemen
                              wire_scope=lambda _lease: nullcontext())
     reader = ProductionMarketReader("TEST_KEY", "TEST_SECRET", budget=budget, consumer="SCANNER")
     # Inject an SDK behind the local transport. No authentication request.
+    from ppi_client.ppi import PPI
     reader._ProductionMarketReader__client = PPI(sandbox=False)
     reader._ProductionMarketReader__authenticated = True
     monkeypatch.setattr(reader, "market_configuration", lambda: {

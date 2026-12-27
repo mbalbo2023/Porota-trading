@@ -1573,7 +1573,7 @@ def _iol_unseen_first(priority, clocks, evaluated, paper_priority):
 def _merge_iol_stream_windows(reader, store, windows, priority, at, *, watch=None):
     from be_paper_engine import PaperStore
     from iol_rest_readonly_rc6 import IOLRestError
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     receive = getattr(reader, "scalping_trades", None)
     if not priority or not callable(receive):
@@ -1704,7 +1704,7 @@ def _run_iol_scalping(store, stop, *, clock_fn, interval, batch_limit):
     from iol_rest_readonly_rc6 import IOLRestError
     from rc6_dynamic_universe import iol_capacity
     from rc6_iol_market_gateway import (connect_iol_gateway_reader, iol_gateway_reader_needs_reattach)
-    from rc6_ppi_shared_feed import SharedFeedUnavailable
+    from rc6_readonly_unix_transport import SharedFeedUnavailable
 
     reader = None
     watched = {}

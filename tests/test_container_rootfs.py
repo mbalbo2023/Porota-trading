@@ -65,12 +65,19 @@ def test_init_prepara_la_cache_para_el_usuario_sin_privilegios():
     fuente = (RAIZ / "Dockerfile").read_text(encoding="utf-8")
     preparacion = fuente[:fuente.index("USER botuser")]
 
-    assert "useradd -m -u 1000 botuser" in preparacion
+    assert "groupadd -g 1000 botuser" in preparacion
+    assert "useradd -m -u 1000 -g 1000 botuser" in preparacion
+    assert 'test "$(id -u botuser):$(id -g botuser)" = "1000:1000"' in preparacion
     assert "/app/data/logs" in preparacion
     assert "/app/data/backups" in preparacion
     assert "/app/sre_vector_db" in preparacion
     assert "/home/botuser/.cache" in preparacion
-    assert "chown -R botuser:botuser /app /home/botuser" in preparacion
+    assert "COPY --chown=1000:1000 . ." in preparacion
+    assert "chown -R botuser:botuser /home/botuser" in preparacion
+    assert "chown -R botuser:botuser /app /home/botuser" not in preparacion
+    assert "find -P /app -xdev -type d" in preparacion
+    assert '-exec chown --no-dereference 1000:1000 {} +' in preparacion
+    assert 'bad="$(find -P /app -xdev' in preparacion and 'test -z "$bad"' in preparacion
 
 
 def test_dockerfile_no_escribe_bytecode_y_dirige_la_cache_al_volumen():
@@ -95,3 +102,4 @@ def test_chroma_usa_rootfs_de_solo_lectura_con_escrituras_aisladas():
         else:
             raise AssertionError("manager Docker direct debe HOLD79")
         subprocess_docker.assert_not_called()
+

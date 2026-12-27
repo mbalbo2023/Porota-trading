@@ -38,9 +38,11 @@ def _cash(p):
         if state == UNKNOWN:
             state = row.get("reconciliation_state_reason")
         cards.append(
-            f"<article class='metric-card'><h3>{e(row['currency'])} · caja PAPER</h3>"
-            f"<strong>{_amount(row['cash'])}</strong><p>En liquidación · {_amount(row['pending_proceeds'])}<br>"
-            f"Exposición · {_amount(row['exposure'])}<br>Caución · {_amount(row['caucion_principal'])}<br>"
+            f"<article class='metric-card'><h3>{e(row['currency'])} · caja disponible PAPER</h3>"
+            f"<strong>{_amount(row['cash'])}</strong><p>Cobros pendientes · {_amount(row['pending_proceeds'])}<br>"
+            f"Exposición · {_amount(row['exposure'])}<br>Principal en cauciones · {_amount(row['caucion_principal'])}<br>"
+            f"Devengado de cauciones · {_amount(row.get('caucion_accrued'))}<br>"
+            f"PnL no realizado de futuros · {_amount(row.get('futures_unrealized_pnl'))}<br>"
             f"Patrimonio · {_amount(row['equity'])}</p><p>{e(state)} · {e(clock_text(row['measured_at']))}</p>"
             + ("<p>Hay posiciones con marcas vencidas.</p>" if row.get("stale_positions") else "") + "</article>")
     return ("<section class='panel'><h2>Caja y patrimonio al último corte</h2>"

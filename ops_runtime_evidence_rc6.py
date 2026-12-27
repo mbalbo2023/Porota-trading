@@ -13,18 +13,21 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 import tempfile
 from typing import Any, Iterable
 
 
 SCHEMA = "porota-runtime-evidence-v1"
+# Preserve the v1 envelope and NO_VERIFICADO enum for existing receivers.
+# The nested v2 contract is explicitly retired, never a physical observation.
+PPI_WATCH_RETIRED_REASON = "RETIRED_NOT_QUERIED_BY_POLICY"
+PPI_WATCH_RETIRED_CONTRACT_VERSION = 2
+PPI_WATCH_RETIRED_OWNER = "EXTERNAL_SEPARATE_OWNER"
 PPI_WATCH_CONTRACT_PATH = (
     Path(__file__).resolve().parent
     / "ops/policy/host-control-plane-reconciliation-v2.json"
@@ -779,180 +782,83 @@ def _status_delta(before: dict[str, str] | None, instruments: list[dict[str, Any
     }
 
 
-def _hash_file(path: Path) -> str | None:
-    try:
-        if not path.is_file() or path.is_symlink():
-            return None
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-    except OSError:
-        return None
-
-
-def _ppi_watch_contract(path: Path = PPI_WATCH_CONTRACT_PATH) -> dict[str, Any]:
-    policy = _json_object(path)
-    contract = policy.get("ppi_watch_evidence_contract")
-    if not isinstance(contract, dict):
-        raise EvidenceError("PPI_WATCH_CONTRACT_MISSING")
-    if contract.get("schema_version") != 1:
-        raise EvidenceError("PPI_WATCH_CONTRACT_VERSION_INVALID")
-    if contract.get("mutation_allowed") is not False:
-        raise EvidenceError("PPI_WATCH_MUTATION_POLICY_INVALID")
-    expected = contract.get("expected_unit_names")
-    if not isinstance(expected, list) or any(
-        not isinstance(name, str) or not name or "/" in name for name in expected
-    ):
-        raise EvidenceError("PPI_WATCH_EXPECTED_UNITS_INVALID")
-    if len(expected) != len(set(expected)):
-        raise EvidenceError("PPI_WATCH_EXPECTED_UNITS_DUPLICATED")
-    discovery = contract.get("discovery")
-    tokens = discovery.get("required_name_tokens") if isinstance(discovery, dict) else None
-    if not isinstance(tokens, list) or not tokens or any(
-        not isinstance(token, str) or not token for token in tokens
-    ):
-        raise EvidenceError("PPI_WATCH_DISCOVERY_INVALID")
+def _validate_ppi_watch_retired_contract(contract: Any) -> dict[str, Any]:
+    expected = {
+        "schema_version", "owner", "operational_scope",
+        "managed_by_porota_host_control_plane", "mutation_allowed", "query_allowed",
+        "systemd_presence_expectation", "expected_unit_names", "receipt_state",
+        "receipt_reason", "authority_note",
+    }
+    if (not isinstance(contract, dict) or set(contract) != expected
+            or type(contract["schema_version"]) is not int
+            or contract["schema_version"] != PPI_WATCH_RETIRED_CONTRACT_VERSION
+            or contract["owner"] != PPI_WATCH_RETIRED_OWNER
+            or contract["operational_scope"] != "RETIRED"
+            or contract["managed_by_porota_host_control_plane"] is not False
+            or contract["mutation_allowed"] is not False
+            or contract["query_allowed"] is not False
+            or contract["systemd_presence_expectation"] != "UNKNOWN"
+            or contract["expected_unit_names"] != []
+            or contract["receipt_state"] != "NO_VERIFICADO"
+            or contract["receipt_reason"] != PPI_WATCH_RETIRED_REASON
+            or not isinstance(contract["authority_note"], str)
+            or not contract["authority_note"]):
+        raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID")
     return contract
 
 
-def _ppi_watch_result(current: datetime, contract: dict[str, Any], *, state: str,
-                      reason: str, units: list[dict[str, Any]],
-                      enumeration_succeeded: bool) -> dict[str, Any]:
+def _ppi_watch_contract(path: Path | None = None) -> dict[str, Any]:
+    path = PPI_WATCH_CONTRACT_PATH if path is None else path
+
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID")
+            value[key] = item
+        return value
+
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 131072:
+            raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID")
+        policy = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID") from exc
+    if not isinstance(policy, dict):
+        raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID")
+    return _validate_ppi_watch_retired_contract(policy.get("ppi_watch_evidence_contract"))
+
+
+def _retired_ppi_watch_receipt(checked_at: str) -> dict[str, Any]:
+    # checked_at is retained on the wire as the *receipt generation time*,
+    # not a host query timestamp. UNKNOWN is physical presence, not absence.
     return {
-        "state": state,
-        "reason": reason,
-        "checked_at": current.isoformat(),
-        "contract_schema_version": contract["schema_version"],
-        "owner": safe_text(contract.get("owner")),
-        "systemd_presence_expectation": safe_text(
-            contract.get("systemd_presence_expectation")
-        ),
-        "enumeration_succeeded": enumeration_succeeded,
-        "units": units,
+        "state": "NO_VERIFICADO",
+        "reason": PPI_WATCH_RETIRED_REASON,
+        "checked_at": checked_at,
+        "contract_schema_version": PPI_WATCH_RETIRED_CONTRACT_VERSION,
+        "owner": PPI_WATCH_RETIRED_OWNER,
+        "systemd_presence_expectation": "UNKNOWN",
+        "query_attempted": False,
+        "enumeration_succeeded": False,
+        "units": [],
         "mutation_attempted": False,
     }
 
 
 def ppi_watch_status(current: datetime, contract: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Verify PPI Watch metadata fail-closed without any systemd mutation."""
-    contract = _ppi_watch_contract() if contract is None else contract
-    # Validate injected test/consumer contracts through the same schema checks.
-    if contract.get("schema_version") != 1 or contract.get("mutation_allowed") is not False:
-        raise EvidenceError("PPI_WATCH_CONTRACT_INVALID")
-    states = contract.get("states") if isinstance(contract.get("states"), dict) else {}
-    discovery = contract.get("discovery") if isinstance(contract.get("discovery"), dict) else {}
-    tokens = discovery.get("required_name_tokens")
-    expected = contract.get("expected_unit_names")
-    if not isinstance(tokens, list) or not tokens or not isinstance(expected, list):
-        raise EvidenceError("PPI_WATCH_CONTRACT_INVALID")
-    try:
-        listing = subprocess.run(
-            ["systemctl", "list-unit-files", "--no-legend", "--no-pager"],
-            check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return _ppi_watch_result(
-            current, contract,
-            state=str(states.get("enumeration_failure") or "NO_VERIFICADO"),
-            reason="ENUMERATION_EXCEPTION", units=[], enumeration_succeeded=False,
-        )
-    if listing.returncode != 0:
-        return _ppi_watch_result(
-            current, contract,
-            state=str(states.get("enumeration_failure") or "NO_VERIFICADO"),
-            reason="ENUMERATION_FAILED", units=[], enumeration_succeeded=False,
-        )
-    case_sensitive = discovery.get("case_sensitive") is True
-    required_tokens = [str(token) for token in tokens]
+    """Retired wire compatibility only; no process, systemd or file discovery.
 
-    def matches(name: str) -> bool:
-        candidate = name if case_sensitive else name.lower()
-        wanted = required_tokens if case_sensitive else [token.lower() for token in required_tokens]
-        return all(token in candidate for token in wanted)
-
-    names = sorted({
-        line.split()[0] for line in listing.stdout.splitlines()
-        if line.split() and matches(line.split()[0])
-    })
-    if not names:
-        expectation = str(contract.get("systemd_presence_expectation") or "UNKNOWN")
-        verified_absent = expectation == "ABSENT"
-        absence_state = (
-            states.get("verified_absence") or "VERIFIED_ABSENT"
-            if verified_absent
-            else states.get("zero_matches") or "NOT_PRESENT"
-        )
-        return _ppi_watch_result(
-            current, contract,
-            state=str(absence_state),
-            reason="ABSENCE_REQUIRED_BY_CONTRACT" if verified_absent else "NO_MATCHING_UNIT",
-            units=[], enumeration_succeeded=True,
-        )
-    if len(names) != 1:
-        return _ppi_watch_result(
-            current, contract,
-            state=str(states.get("multiple_matches") or "AMBIGUOUS"),
-            reason="MULTIPLE_MATCHING_UNITS",
-            units=[{"unit": safe_text(name)} for name in names],
-            enumeration_succeeded=True,
-        )
-
-    name = names[0]
-    if name not in expected:
-        return _ppi_watch_result(
-            current, contract,
-            state=str(states.get("unregistered_candidate") or "NO_VERIFICADO"),
-            reason="UNIT_NOT_AUTHORIZED_BY_CONTRACT",
-            units=[{"unit": safe_text(name)}], enumeration_succeeded=True,
-        )
-
-    observed: dict[str, str] = {}
-    commands = {
-        "enabled": ["systemctl", "is-enabled", name],
-        "active": ["systemctl", "is-active", name],
-        "fragment": ["systemctl", "show", name, "--property=FragmentPath", "--value"],
-    }
-    command_failed = False
-    for key, command in commands.items():
-        try:
-            result = subprocess.run(
-                command, check=False, text=True, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError):
-            command_failed = True
-            observed[key] = ""
-        else:
-            observed[key] = result.stdout.strip()
-            if result.returncode != 0 or not observed[key]:
-                command_failed = True
-    digest = _hash_file(Path(observed["fragment"])) if observed.get("fragment") else None
-    unit = {
-        "unit": safe_text(name),
-        "enabled": safe_text(observed.get("enabled")),
-        "active": safe_text(observed.get("active")),
-        "unit_sha256": digest or "NO_VERIFICADO",
-    }
-    verified = (
-        not command_failed
-        and observed.get("enabled") == "enabled"
-        and observed.get("active") == "active"
-        and digest is not None
-    )
-    verification_state = (
-        states.get("verified_unit") or "VERIFIED_READ_ONLY"
-        if verified
-        else states.get("verification_failure") or "NO_VERIFICADO"
-    )
-    return _ppi_watch_result(
-        current, contract,
-        state=str(verification_state),
-        reason="EXACT_EXPECTED_UNIT_VERIFIED" if verified else "EXPECTED_UNIT_NOT_VERIFIED",
-        units=[unit], enumeration_succeeded=True,
-    )
+    Injected historical/active contracts cannot re-enable the removed query.
+    The current immutable release policy is verified for the default path.
+    """
+    policy = _ppi_watch_contract()
+    if contract is not None and _validate_ppi_watch_retired_contract(contract) != policy:
+        raise EvidenceError("PPI_WATCH_RETIRED_CONTRACT_INVALID")
+    checked_at = current.isoformat()
+    if iso(checked_at) is None:
+        raise EvidenceError("PPI_WATCH_RETIRED_RECEIPT_INVALID")
+    return _retired_ppi_watch_receipt(checked_at)
 
 
 def _provenance(deploy: dict[str, Any], frozen: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
@@ -1030,6 +936,12 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
                  freshness_seconds: int, include_ppi_watch: bool = True,
                  current: datetime | None = None) -> dict[str, Any]:
     current = current or utcnow()
+    # Legacy callers and CLI --skip-ppi-watch remain accepted. Neither a
+    # default nor an explicit value can authorize a query of a retired owner.
+    # Retirement is policy, not verified absence and not an evidence gap for
+    # the current collector's operational scope.
+    del include_ppi_watch
+    ppi_watch = ppi_watch_status(current)
     # Release the previous full JSON before allocating any SQLite inventory.
     # The publisher owns its shared lock across both reads.
     before = _prior_statuses(_json_object(previous_path))
@@ -1127,17 +1039,6 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
         }
         for row in sorted(sync_rows, key=lambda row: str(row.get("source") or ""))
     ]
-    ppi_watch = ppi_watch_status(current) if include_ppi_watch else {
-        "state": "NO_VERIFICADO", "reason": "CHECK_SKIPPED",
-        "checked_at": current.isoformat(), "contract_schema_version": 1,
-        "owner": "EXTERNAL_SEPARATE_OWNER",
-        "systemd_presence_expectation": "UNKNOWN",
-        "enumeration_succeeded": False, "units": [], "mutation_attempted": False,
-    }
-    if include_ppi_watch and ppi_watch["state"] not in {
-        "VERIFIED_READ_ONLY", "VERIFIED_ABSENT"
-    }:
-        gaps.append("PPI_WATCH_NO_VERIFICADO")
     status = "BLOCKED" if blockers else "INCOMPLETE" if gaps else "COMPLETE"
     bundle = {
         "schema": SCHEMA,
@@ -1242,27 +1143,50 @@ def validate_bundle(payload: dict[str, Any]) -> None:
     ppi_watch = payload["ppi_watch"]
     if not isinstance(ppi_watch, dict) or ppi_watch.get("mutation_attempted") is not False:
         raise EvidenceError("PPI_WATCH_READONLY_PROOF_MISSING")
-    if ppi_watch.get("state") not in {
-        "VERIFIED_READ_ONLY", "VERIFIED_ABSENT", "NOT_PRESENT",
-        "AMBIGUOUS", "NO_VERIFICADO",
-    }:
-        raise EvidenceError("PPI_WATCH_STATE_INVALID")
-    if ppi_watch.get("state") == "VERIFIED_READ_ONLY":
-        units = ppi_watch.get("units")
-        if (
-            ppi_watch.get("enumeration_succeeded") is not True
-            or not isinstance(units, list) or len(units) != 1
-            or units[0].get("enabled") != "enabled"
-            or units[0].get("active") != "active"
-            or not SHA64.fullmatch(str(units[0].get("unit_sha256") or ""))
+    version = ppi_watch.get("contract_schema_version")
+    if type(version) is not int or version not in (1, PPI_WATCH_RETIRED_CONTRACT_VERSION):
+        raise EvidenceError("PPI_WATCH_CONTRACT_VERSION_INVALID")
+    if version == PPI_WATCH_RETIRED_CONTRACT_VERSION:
+        generated_at = payload["generated_at"]
+        if (not isinstance(generated_at, str) or iso(generated_at) is None
+                or ppi_watch != _retired_ppi_watch_receipt(generated_at)
+                or ppi_watch.get("query_attempted") is not False
+                or ppi_watch.get("enumeration_succeeded") is not False):
+            raise EvidenceError("PPI_WATCH_RETIRED_RECEIPT_INVALID")
+        gaps, blockers = payload["gaps"], payload["blockers"]
+        if (not isinstance(gaps, list) or not isinstance(blockers, list)
+                or "PPI_WATCH_NO_VERIFICADO" in gaps):
+            raise EvidenceError("PPI_WATCH_RETIRED_FALSE_GAP")
+        if payload["status"] != ("BLOCKED" if blockers else "INCOMPLETE" if gaps else "COMPLETE"):
+            raise EvidenceError("BUNDLE_STATUS_INCONSISTENT")
+    else:
+        # Historical received v1 bundles remain independently interpretable.
+        # Never use their prior unit/absence observation as current authority.
+        if (ppi_watch.get("reason") == PPI_WATCH_RETIRED_REASON
+                or "query_attempted" in ppi_watch):
+            raise EvidenceError("PPI_WATCH_CONTRACT_VERSION_INVALID")
+        if ppi_watch.get("state") not in {
+            "VERIFIED_READ_ONLY", "VERIFIED_ABSENT", "NOT_PRESENT",
+            "AMBIGUOUS", "NO_VERIFICADO",
+        }:
+            raise EvidenceError("PPI_WATCH_STATE_INVALID")
+        if ppi_watch.get("state") == "VERIFIED_READ_ONLY":
+            units = ppi_watch.get("units")
+            if (
+                ppi_watch.get("enumeration_succeeded") is not True
+                or not isinstance(units, list) or len(units) != 1
+                or not isinstance(units[0], dict)
+                or units[0].get("enabled") != "enabled"
+                or units[0].get("active") != "active"
+                or not SHA64.fullmatch(str(units[0].get("unit_sha256") or ""))
+            ):
+                raise EvidenceError("PPI_WATCH_FALSE_VERIFIED_UNIT")
+        if ppi_watch.get("state") == "VERIFIED_ABSENT" and (
+            ppi_watch.get("systemd_presence_expectation") != "ABSENT"
+            or ppi_watch.get("enumeration_succeeded") is not True
+            or ppi_watch.get("units") != []
         ):
-            raise EvidenceError("PPI_WATCH_FALSE_VERIFIED_UNIT")
-    if ppi_watch.get("state") == "VERIFIED_ABSENT" and (
-        ppi_watch.get("systemd_presence_expectation") != "ABSENT"
-        or ppi_watch.get("enumeration_succeeded") is not True
-        or ppi_watch.get("units") != []
-    ):
-        raise EvidenceError("PPI_WATCH_FALSE_VERIFIED_ABSENCE")
+            raise EvidenceError("PPI_WATCH_FALSE_VERIFIED_ABSENCE")
     for instrument in payload["instruments"]:
         freshness = [detail.get("freshness", {}).get("state") for detail in instrument.get("sources", {}).values()]
         if instrument.get("readiness", {}).get("status") == "READY_PAPER" and "UNKNOWN" in freshness:
@@ -1305,7 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staging-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--freshness-seconds", type=int, default=86400)
-    parser.add_argument("--skip-ppi-watch", action="store_true")
+    parser.add_argument("--skip-ppi-watch", action="store_true",
+                        help="Deprecated compatibility flag; retired PPI Watch is never queried")
     parser.add_argument("--validate", type=Path)
     args = parser.parse_args(argv)
     if args.validate:

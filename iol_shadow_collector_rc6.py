@@ -124,11 +124,17 @@ def is_late_observation_window(now: datetime | None = None) -> bool:
 
 
 def is_verified_t1_reference_window(now: datetime, *, family: str, market: str,
-                                    settlement: str, settlement_source: str) -> bool:
+                                    settlement: str, native_receipt: bool = False,
+                                    settlement_source: str | None = None) -> bool:
+    """Calendar policy for an exact, independently attested native IOL key.
+
+    A legacy source label is accepted for call compatibility only; it is
+    intentionally insufficient to grant the restricted window.
+    """
     phase = exact_t1_observation_phase(now)
     if (phase is None or str(market).strip().upper() != "BYMA"
             or str(settlement).strip().upper() != "A-24HS"
-            or str(settlement_source).strip().upper() != "PPI_FIELD"):
+            or native_receipt is not True):
         return False
     family = str(family).strip().upper()
     if phase == "LATE_T1":
@@ -140,8 +146,9 @@ def is_verified_t1_reference_window(now: datetime, *, family: str, market: str,
 
 def is_verified_late_contract_window(now: datetime | None = None, *,
                                      family: str, market: str,
-                                     settlement: str, settlement_source: str) -> bool:
-    """Fail closed on every late quote lacking exact PPI T+1 BYMA identity.
+                                     settlement: str, native_receipt: bool = False,
+                                     settlement_source: str | None = None) -> bool:
+    """Fail closed on late quotes lacking native IOL T+1 BYMA identity.
 
     IOL's quote adapter requests term=t1 only. Option contracts on other terms,
     variable-income cash-immediate routes and all unidentified futures need
@@ -150,7 +157,8 @@ def is_verified_late_contract_window(now: datetime | None = None, *,
     now = now or datetime.now(MARKET_TZ)
     return (is_late_observation_window(now)
             and is_verified_t1_reference_window(now, family=family, market=market,
-                                                settlement=settlement, settlement_source=settlement_source))
+                                                settlement=settlement, native_receipt=native_receipt,
+                                                settlement_source=settlement_source))
 
 
 class ReadOnlyMarketData(Protocol):

@@ -157,10 +157,14 @@ class OpenFreezeCache:
             self.clear()
         else:
             self.clear()
-        value = files.read(name, compact_preopen=True)
-        if value is None or self._fingerprint(files, name) != actual:
+        receipt = files.read(name, compact_preopen=True, with_verified_preopen_digest=True)
+        if receipt is None or self._fingerprint(files, name) != actual:
             raise ValueError("PAPER_SELECTOR_PREOPEN_FILE_CHANGED")
-        original = streamed_digest(value)
+        # EvidenceFiles has already hashed and checked the exact decoded
+        # values; rehashing before private preparation read the same graph a
+        # second time. Reuse that verified digest, then independently rehash
+        # after the potentially mutating preparation as before.
+        value, original = receipt
         self.prepare(value)
         # Sharing equal immutable decoded lists is a storage optimization,
         # never permission to lose typed distinctions (e.g. 0 vs false).

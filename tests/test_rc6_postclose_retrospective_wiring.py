@@ -146,21 +146,49 @@ def test_oversized_summary_cannot_bloat_postclose_receipt(native_close, tmp_path
     assert result["learning_production_state"] == "BLOCKED" and "PRIVATE_SENTINEL" not in json.dumps(result)
 
 
+@pytest.fixture
+def scheduled_cli(monkeypatch):
+    # Keep real scheduler admission: 18:23 ART on audited Friday Dec 4.
+    # The retrospective fixture AT is 18:30, outside the admission slot.
+    due = AT.replace(minute=23)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return due.astimezone(tz) if tz is not None else due.replace(tzinfo=None)
+
+    monkeypatch.setattr(publisher, "datetime", Clock)
+    calls = []
+
+    def publish_result(result):
+        def publish(**kwargs):
+            calls.append(kwargs)
+            assert kwargs == {"postclose": True, "scheduled": True}
+            return result
+        monkeypatch.setattr(publisher, "publish", publish)
+
+    return publish_result, calls
+
+
 @pytest.mark.parametrize("key", publisher.LEARNING_PRODUCERS)
-def test_cli_blocks_any_failed_learning_producer_and_prints_summaries(monkeypatch, capsys, key):
-    monkeypatch.setattr(publisher, "publish", lambda **kwargs: {
+def test_cli_blocks_any_failed_learning_producer_and_prints_summaries(scheduled_cli, capsys, key):
+    publish_result, calls = scheduled_cli
+    publish_result({
         "postclose_report_status": "VERIFIED", "decisions": [], "learning_production_state": "BLOCKED",
         key: {"state": "BLOCKED", "reason": "TEST_FAILURE"}})
     assert publisher.main() == 2
+    assert calls == [{"postclose": True, "scheduled": True}]
     result = json.loads(capsys.readouterr().out)
     assert result[key]["state"] == "BLOCKED" and result["learning_state"] == "BLOCKED"
 
 
-def test_cli_distinguishes_a_partial_bounded_scope_from_a_blocked_producer(monkeypatch, capsys):
-    monkeypatch.setattr(publisher, "publish", lambda **kwargs: {
+def test_cli_distinguishes_a_partial_bounded_scope_from_a_blocked_producer(scheduled_cli, capsys):
+    publish_result, calls = scheduled_cli
+    publish_result({
         "postclose_report_status": PENDING, "decisions": [], "learning_production_state": "PARTIAL",
         "paper_retrospective": {"state": "COMPLETE", "sha256": "a"*64},
         "scalping": {"state": "PARTIAL", "sha256": "b"*64}})
     assert publisher.main() == 0
+    assert calls == [{"postclose": True, "scheduled": True}]
     result = json.loads(capsys.readouterr().out)
     assert result["learning_state"] == "PARTIAL" and result["scalping"]["state"] == "PARTIAL"

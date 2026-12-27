@@ -55,18 +55,29 @@ scheduled event metadata only, not host activity, market health or restored
 alert coverage. Physical monitoring and alert replacement remain NO_VERIFICADO.
 This channel's description does not authorize inspection or publication by
 a held host job.
-The legacy PPI Watch evidence contract in
-`ops/policy/host-control-plane-reconciliation-v2.json` and its existing wire
-states are preserved unchanged for compatibility:
+The existing bundle envelope remains `porota-runtime-evidence-v1` for pinned
+readers. The nested PPI Watch contract in
+`ops/policy/host-control-plane-reconciliation-v2.json` is now version 2,
+`operational_scope=RETIRED`, with both query and mutation forbidden. On every
+publication (including the default and legacy `--skip-ppi-watch` invocations)
+the compatibility field `ppi_watch` records `NO_VERIFICADO`, reason
+`RETIRED_NOT_QUERIED_BY_POLICY`, `query_attempted=false`,
+`enumeration_succeeded=false`, `mutation_attempted=false`,
+`systemd_presence_expectation=UNKNOWN` and an empty `units` list. `checked_at`
+is the receipt generation time, not a systemd observation. This is neither
+verified unit presence nor verified absence; the retired field does not create
+an operational `PPI_WATCH_NO_VERIFICADO` gap. Other database, provenance,
+readiness and PAPER/real-orders safety gaps/blockers remain fail-closed.
 
-- one exact unit can be `VERIFIED_READ_ONLY` only when a future versioned
-  contract names it and read-only checks prove it enabled, active and hashed;
-- zero matching units is `NOT_PRESENT`, not GREEN;
-- multiple matches are `AMBIGUOUS`;
-- enumeration, permissions or metadata failures are `NO_VERIFICADO`;
-- absence can be `VERIFIED_ABSENT` only if a versioned contract explicitly
-  changes the presence expectation to `ABSENT` and an authorized read-only
-  enumeration proves zero matches.
+The historical nested version 1 states (`VERIFIED_READ_ONLY`,
+`VERIFIED_ABSENT`, `NOT_PRESENT`, `AMBIGUOUS`, `NO_VERIFICADO`) are still
+validated when reading their fixed historical commit/blob. They retain their
+original meaning and denial rules: verified unit metadata needs enabled,
+active and hashed evidence; verified absence needs explicit ABSENT expectation,
+successful enumeration and zero units. Historical publication results and gaps
+are not changed. None of those states authorizes a new query, unit change, or
+provider use. The former live unit-probing implementation is no longer present
+in this producer. See [RCA and current owner boundary](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110710042).
 
 An unqueried or untouched flag proves its stated scope, not absence. For
 example, Deploy #322 reports `ppi_watch_queried=false` and
@@ -152,5 +163,6 @@ Merely merging this code does not prove that a current runtime bundle exists.
 After a change to the producer or publisher, verify the affected behavior and
 its pinned evidence. Unrelated releases do not require reinstalling this
 channel or repeating its historical checks. PPI Watch is retired from the
-operational scope; preserve its historical receipt schema without reactivation
-or an unsupported claim of physical absence.
+operational scope; preserve historical receipts without reactivation or an
+unsupported claim of physical absence. The nested retirement receipt is not an
+IOL readiness gate or proof that the publisher is currently running.

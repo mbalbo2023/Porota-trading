@@ -13,45 +13,17 @@
     "GDELT deprecated and excluded 2026-10-02: no network collection, no dashboard surface, no scheduler; historical local evidence is retained inert for audit only"
   ],
   "ppi_watch_evidence_contract": {
-    "schema_version": 1,
+    "schema_version": 2,
     "owner": "EXTERNAL_SEPARATE_OWNER",
+    "operational_scope": "RETIRED",
     "managed_by_porota_host_control_plane": false,
     "mutation_allowed": false,
+    "query_allowed": false,
     "systemd_presence_expectation": "UNKNOWN",
     "expected_unit_names": [],
-    "discovery": {
-      "case_sensitive": false,
-      "required_name_tokens": [
-        "ppi",
-        "watch"
-      ]
-    },
-    "states": {
-      "verified_unit": "VERIFIED_READ_ONLY",
-      "verified_absence": "VERIFIED_ABSENT",
-      "zero_matches": "NOT_PRESENT",
-      "multiple_matches": "AMBIGUOUS",
-      "enumeration_failure": "NO_VERIFICADO",
-      "unregistered_candidate": "NO_VERIFICADO",
-      "verification_failure": "NO_VERIFICADO"
-    },
-    "verified_unit_requires": {
-      "enumeration_succeeded": true,
-      "exactly_one_match": true,
-      "unit_listed_in_expected_unit_names": true,
-      "enabled": "enabled",
-      "active": "active",
-      "unit_sha256": true,
-      "checked_at": true,
-      "mutation_attempted": false
-    },
-    "verified_absence_requires": {
-      "systemd_presence_expectation": "ABSENT",
-      "enumeration_succeeded": true,
-      "zero_matches": true,
-      "mutation_attempted": false
-    },
-    "authority_note": "No canonical PPI Watch systemd unit name exists in this repository. An empty discovery is NOT_PRESENT, never VERIFIED, unless a future versioned contract explicitly requires ABSENT."
+    "receipt_state": "NO_VERIFICADO",
+    "receipt_reason": "RETIRED_NOT_QUERIED_BY_POLICY",
+    "authority_note": "PPI Watch is retired from Porota operational scope. Current publishers never enumerate, probe, activate, mutate or infer absence; emit a non-operational compatibility receipt. Original schema version 1 observations remain historical evidence only."
   },
   "units": {
     "systemd/porota-runtime-evidence-rc6.service": {

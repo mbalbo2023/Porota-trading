@@ -107,7 +107,12 @@ productive_scope:
             kwargs["progress"]("SHARD_RUNNING", 0, 0)
             raise ParallelRunnerRed(
                 "SHARD_PYTEST_NONZERO",
-                failure_module="tests/test_rc6_ci_parallel_runner.py")
+                failure_module="tests/test_rc6_ci_parallel_runner.py",
+                failed_test_bases=["tests/test_rc6_ci_parallel_runner.py::test_first",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_first",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_second",
+                                   "tests/test_rc6_ci_parallel_runner.py::test_secret[PRIVATE_PARAMETER]"],
+                failed_test_bases_truncated=True)
 
         with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
             receipt = module._governed_serial_shard_tests(
@@ -117,7 +122,108 @@ productive_scope:
                          "SHARD_PYTEST_NONZERO")
         self.assertEqual(receipt["failed_test_module"],
                          "tests/test_rc6_ci_parallel_runner.py")
+        self.assertEqual(receipt["failed_test_base"],
+                         "tests/test_rc6_ci_parallel_runner.py::test_first")
+        self.assertEqual(receipt["failed_test_bases"],
+                         ["tests/test_rc6_ci_parallel_runner.py::test_first",
+                          "tests/test_rc6_ci_parallel_runner.py::test_second"])
+        self.assertTrue(receipt["failed_test_bases_truncated"])
         self.assertNotIn("PRIVATE_PARAMETER", json.dumps(receipt))
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
+    def test_governed_multiple_failures_keep_only_typed_static_locations(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        path = "tests/test_rc6_ci_parallel_runner.py"
+        one, two = path + "::test_first", path + "::test_second"
+        output = self.root / "receipt.json"
+
+        def failed(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 0, 0)
+            raise ParallelRunnerRed(
+                "SHARD_PYTEST_NONZERO", failed_test_bases=[one, two],
+                test_failure_details=[
+                    {"test_base": one, "phase": "setup", "exception_type": "ValueError",
+                     "source_file": path, "source_line": 12, "message": "PRIVATE_MESSAGE"},
+                    {"test_base": two, "phase": "call", "exception_type": "AssertionError",
+                     "source_file": path, "source_line": 23, "origin_file": "/PRIVATE.py",
+                     "origin_line": 1, "wrong_field": "PRIVATE_VALUE"},
+                    {"test_base": path + "::test_unselected", "phase": "call",
+                     "exception_type": "AssertionError", "source_file": path,
+                     "source_line": 99}])
+
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["validation_failure_phase"], "SHARD_PYTEST_NONZERO")
+        self.assertEqual(receipt["failed_test_bases"], [one, two])
+        self.assertEqual(receipt["failure_locations"], [
+            {"nodeid": one, "phase": "setup", "path": path, "lineno": 12,
+             "exception_type": "ValueError"},
+            {"nodeid": two, "phase": "call", "path": path, "lineno": 23,
+             "exception_type": "AssertionError"}])
+        self.assertEqual([row["test_base"] for row in receipt["pytest_failure_details"]],
+                         [one, two])
+        self.assertNotIn("PRIVATE", json.dumps(receipt))
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
+    def test_governed_red_scan_progress_and_final_receipt_never_pass(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        output = self.root / "receipt.json"
+        diagnostic = {
+            "schema": "rc6.ci.red-diagnostic-scan.v1", "status": "RED",
+            "complete": False, "shard_count": 16, "attempted_shards": 1,
+            "subsets": [{"index": 0, "scope": "ACTIVE", "status": "RED",
+                         "reason": "SHARD_PYTEST_NONZERO", "completed_failed_subset": True,
+                         "failed_test_bases": ["tests/test_porota_ci.py::test_case"],
+                         "failed_test_bases_truncated": False, "test_failure_details": []}]}
+        def complete_red(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 0, 0)
+            kwargs["diagnostic_progress"](diagnostic)
+            in_progress = json.loads(output.read_text())
+            self.assertEqual(in_progress["status"], "FAIL")
+            self.assertEqual(in_progress["diagnostic_scan"], diagnostic)
+            kwargs["progress"]("SHARD_RUNNING", 1, 0)
+            self.assertEqual(json.loads(output.read_text())["diagnostic_scan"], diagnostic)
+            failure = ParallelRunnerRed("SHARD_PYTEST_NONZERO", completed_failed_subset=True)
+            failure.diagnostic_scan = {**diagnostic, "complete": True, "attempted_shards": 16}
+            raise failure
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=complete_red):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["runner_phase"], "GOVERNED_SHARD_QUORUM_REJECTED")
+        self.assertTrue(receipt["diagnostic_scan"]["complete"])
+        self.assertEqual(receipt["diagnostic_scan"]["attempted_shards"], 16)
+        self.assertEqual(json.loads(output.read_text()), receipt)
+
+    def test_governed_sessionfinish_red_carries_exact_scope_reason_not_test_failure(self):
+        module = importlib.import_module("scripts.porota_ci")
+        from scripts.rc6_ci_parallel_runner import ParallelRunnerRed
+        output = self.root / "receipt.json"
+
+        def failed(*args, **kwargs):
+            kwargs["progress"]("SHARD_RUNNING", 6, 6)
+            raise ParallelRunnerRed(
+                "SHARD_PYTEST_INTERNAL_ERROR", process_exit_code=1,
+                last_active_module="tests/test_rc6_ci_release_required_guard.py",
+                internal_error={"exception_type": "SDKPartitionError",
+                                "phase": "sessionfinish",
+                                "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+                                "source_file": "scripts/rc6_ci_sdk_partition.py",
+                                "source_line": 165})
+
+        with patch("scripts.rc6_ci_parallel_runner.run", side_effect=failed):
+            receipt = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+        self.assertEqual(receipt["status"], "FAIL")
+        self.assertEqual(receipt["validation_failure_phase"], "SHARD_PYTEST_INTERNAL_ERROR")
+        self.assertEqual(receipt["shard_process_exit_code"], 1)
+        self.assertEqual(receipt["pytest_internal_phase"], "sessionfinish")
+        self.assertEqual(receipt["pytest_internal_exception_type"], "SDKPartitionError")
+        self.assertEqual(receipt["pytest_internal_sdk_scope_reason"], "SDK_SCOPE_RECEIPT_TARGET")
+        self.assertEqual(receipt["pytest_internal_source_file"], "scripts/rc6_ci_sdk_partition.py")
+        self.assertEqual(receipt["pytest_internal_source_line"], 165)
+        self.assertNotIn("failed_test_module", receipt)
         self.assertEqual(json.loads(output.read_text()), receipt)
 
     def test_governed_signal_with_oom_preserves_last_module_not_approval(self):
@@ -146,6 +252,17 @@ productive_scope:
         self.assertNotIn("failed_test_module", receipt)
         self.assertEqual(json.loads(output.read_text()), receipt)
 
+    @staticmethod
+    def _sdk_partition_fixture():
+        return {"schema": "rc6.ci.sdk-partition.v1",
+                "policy_sha256": "b" * 64, "active_collection_sha256": "c" * 64,
+                "archive_collection_sha256": "d" * 64, "focused_archive_sha256": "e" * 64,
+                "active_collected_executed": 12, "archive_collected_executed": 4,
+                "focused_archive_collected_executed": 3,
+                "discovery_scope_verified": "ARCHIVE_DISCOVERY_ONLY",
+                "active_scope_verified": "SDK_ABSENT",
+                "archive_scope_verified": "PINNED_OFFHOST_OVERLAY_ONLY"}
+
     def test_governed_wrapper_rejects_pilot_without_complete_retired_quorum(self):
         module = importlib.import_module("scripts.porota_ci")
         output = self.root / "receipt.json"
@@ -157,7 +274,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 15,
                  "globally_discovered": 17, "retired": ["test_retired.py::test_old"],
                  "retired_testcases": 1,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof):
             result = module._governed_serial_shard_tests(
                 self.root, output, self.identity,
@@ -176,7 +293,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 16,
                  "globally_discovered": 16, "retired": [],
                  "retired_testcases": 0,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof) as pilot:
             result = module._governed_serial_shard_tests(
                 self.root, output, self.identity, {})
@@ -186,6 +303,15 @@ productive_scope:
         self.assertFalse(result["automatic_deploy"])
         self.assertEqual(pilot.call_args.kwargs["max_workers"], 1)
         self.assertEqual(pilot.call_args.kwargs["shard_count"], 16)
+        self.assertIs(pilot.call_args.kwargs["sdk_profiles"], True)
+        self.assertEqual(result["sdk_partition"], proof["sdk_partition"])
+        for bad in (None, {**proof["sdk_partition"], "active_collected_executed": 11},
+                    {**proof["sdk_partition"], "focused_archive_collected_executed": 5},
+                    {**proof["sdk_partition"], "active_scope_verified": "UNVERIFIED"}):
+            with patch("scripts.rc6_ci_parallel_runner.run", return_value={**proof, "sdk_partition": bad}):
+                denied = module._governed_serial_shard_tests(self.root, output, self.identity, {})
+            self.assertEqual(denied["status"], "FAIL")
+
 
     def test_governed_quorum_rejects_wrong_parametrized_retirement_count(self):
         module = importlib.import_module("scripts.porota_ci")
@@ -198,7 +324,7 @@ productive_scope:
                  "runtime_authority": False, "discovered": 16, "executed": 16,
                  "globally_discovered": 19,
                  "retired": ["test_retired.py::test_old"], "retired_testcases": 1,
-                 "collection_sha256": "a" * 64}
+                 "collection_sha256": "a" * 64, "sdk_partition": self._sdk_partition_fixture()}
         with patch("scripts.rc6_ci_parallel_runner.run", return_value=proof):
             receipt = module._governed_serial_shard_tests(
                 self.root, output, self.identity,
@@ -380,3 +506,4 @@ raise SystemExit(0 if report['status']=='PASS' else 1)
 
 if __name__ == "__main__":
     unittest.main()
+

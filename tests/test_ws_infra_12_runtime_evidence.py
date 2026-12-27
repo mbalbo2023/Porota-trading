@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -22,41 +23,22 @@ PPI_NATIVE_IDENTITY = {"ticker": "GGAL", "type": "ACCIONES", "market": "BYMA",
                        "_discovery_source": "PPI_PRIMARY"}
 
 
-class SystemctlResult:
-    def __init__(self, stdout="", returncode=0):
-        self.stdout = stdout
-        self.returncode = returncode
+HISTORICAL_WATCH_FIXTURE = Path(__file__).parent / "fixtures/rc6_runtime_evidence_ppi_watch_v1.json"
+HISTORICAL_WATCH_FIXTURE_SHA256 = "c38c4e47973eed05bbb64dd26adb9d08e61a4478b98259f2107dea0ca1e634d5"
 
 
-def ppi_watch_contract(*expected):
-    contract = copy.deepcopy(evidence._ppi_watch_contract())
-    contract["expected_unit_names"] = list(expected)
-    return contract
+def historical_watch_fixture():
+    raw = HISTORICAL_WATCH_FIXTURE.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == HISTORICAL_WATCH_FIXTURE_SHA256
+    return json.loads(raw)
 
 
-def install_systemctl_fixture(monkeypatch, tmp_path, listing, *, enabled="enabled",
-                              active="active", enumeration_returncode=0,
-                              fragment_exists=True):
-    unit = tmp_path / "porota-ppi-watch.service"
-    if fragment_exists:
-        unit.write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
-    calls = []
-
-    def fake_run(command, **_kwargs):
-        calls.append(tuple(command))
-        verb = command[1]
-        if verb == "list-unit-files":
-            return SystemctlResult(listing, enumeration_returncode)
-        if verb == "is-enabled":
-            return SystemctlResult(enabled, 0 if enabled == "enabled" else 1)
-        if verb == "is-active":
-            return SystemctlResult(active, 0 if active == "active" else 3)
-        if verb == "show":
-            return SystemctlResult(str(unit))
-        raise AssertionError(command)
-
-    monkeypatch.setattr(evidence.subprocess, "run", fake_run)
-    return unit, calls
+def deny_process_calls(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("retired PPI Watch attempted process execution")
+    for module, name in ((subprocess, "run"), (subprocess, "Popen"),
+                         (os, "system"), (os, "popen")):
+        monkeypatch.setattr(module, name, forbidden)
 
 
 def make_db(path: Path, *, last_seen="2026-09-27T16:59:00+00:00",
@@ -419,13 +401,13 @@ def test_running_candidate_refresh_and_allowlisted_pause_are_public(tmp_path):
     }
 
 
-def test_deployment_sha_uses_validated_download_evidence_and_keeps_watch_gap(tmp_path, monkeypatch):
+def test_deployment_sha_uses_validated_download_evidence_without_retired_watch_gap(tmp_path, monkeypatch):
     db, mode, deploy, frozen, manifest = inputs(tmp_path)
     marker = json.loads(deploy.read_text())
     marker.pop("deploy_sha")
     marker.update(deployment_sha="b" * 40, download_receipt_sha256="e" * 64,
                   validation_status="VALIDATED_RUNTIME")
-    install_systemctl_fixture(monkeypatch, tmp_path, "", enumeration_returncode=1)
+    deny_process_calls(monkeypatch)
     for legacy_sha in (None, "a" * 40):
         if legacy_sha:
             marker["deploy_sha"] = legacy_sha
@@ -436,8 +418,9 @@ def test_deployment_sha_uses_validated_download_evidence_and_keeps_watch_gap(tmp
             freshness_seconds=3600, current=NOW,
         )
         evidence.validate_bundle(payload)
-        assert payload["status"] == "INCOMPLETE"
-        assert "PPI_WATCH_NO_VERIFICADO" in payload["gaps"]
+        assert payload["status"] == ("INCOMPLETE" if legacy_sha else "COMPLETE")
+        assert "PPI_WATCH_NO_VERIFICADO" not in payload["gaps"]
+        assert payload["ppi_watch"]["query_attempted"] is False
         assert payload["provenance"]["deploy_sha"] == ("NO_VERIFICADO" if legacy_sha else "b" * 40)
         assert payload["provenance"]["download_receipt_sha256"] == "e" * 64
         assert ("PROVENANCE_DEPLOYMENT_SHA_UNVERIFIED" in payload["gaps"]) is bool(legacy_sha)
@@ -671,6 +654,8 @@ def test_non_paper_or_real_orders_blocks_bundle(tmp_path, mode, real_orders, rea
     )
     assert payload["status"] == "BLOCKED"
     assert reason in payload["blockers"]
+    assert "PPI_WATCH_NO_VERIFICADO" not in payload["gaps"]
+    evidence.validate_bundle(payload)
 
 
 def test_missing_required_table_is_incomplete(tmp_path):
@@ -726,112 +711,178 @@ def test_sanitizer_rejects_secret_keys_paths_and_payloads():
         evidence.assert_sanitized({"detail": "/opt/private/secret.json"})
 
 
-def test_ppi_watch_probe_uses_read_only_systemd_verbs(monkeypatch, tmp_path):
-    unit, calls = install_systemctl_fixture(
-        monkeypatch, tmp_path, "porota-ppi-watch.service enabled\n"
+@pytest.mark.parametrize("flag", [None, True, False])
+def test_retired_ppi_watch_default_and_legacy_flags_never_query_or_add_gap(tmp_path, monkeypatch, flag):
+    db, mode, deploy, frozen, manifest = inputs(tmp_path)
+    deny_process_calls(monkeypatch)
+    kwargs = {} if flag is None else {"include_ppi_watch": flag}
+    payload = evidence.build_bundle(
+        db_path=db, operation_mode_path=mode, deploy_state_path=deploy,
+        frozen_path=frozen, manifest_path=manifest, previous_path=None,
+        freshness_seconds=3600, current=NOW, **kwargs,
     )
-    contract = ppi_watch_contract("porota-ppi-watch.service")
-    result = evidence.ppi_watch_status(NOW, contract=contract)
-    assert result["state"] == "VERIFIED_READ_ONLY"
-    assert result["reason"] == "EXACT_EXPECTED_UNIT_VERIFIED"
-    assert result["enumeration_succeeded"] is True
-    assert result["mutation_attempted"] is False
-    assert result["units"][0]["unit_sha256"] == hashlib.sha256(unit.read_bytes()).hexdigest()
-    assert {call[1] for call in calls} == {"list-unit-files", "is-enabled", "is-active", "show"}
-
-
-def test_ppi_watch_zero_units_is_not_present_and_never_green(monkeypatch, tmp_path):
-    _unit, calls = install_systemctl_fixture(monkeypatch, tmp_path, "")
-    result = evidence.ppi_watch_status(NOW, contract=ppi_watch_contract())
-    assert result["state"] == "NOT_PRESENT"
-    assert result["reason"] == "NO_MATCHING_UNIT"
-    assert result["units"] == []
-    assert result["mutation_attempted"] is False
-    assert {call[1] for call in calls} == {"list-unit-files"}
-
-
-def test_ppi_watch_absence_is_green_only_when_versioned_contract_requires_it(monkeypatch, tmp_path):
-    install_systemctl_fixture(monkeypatch, tmp_path, "")
-    contract = ppi_watch_contract()
-    contract["systemd_presence_expectation"] = "ABSENT"
-    result = evidence.ppi_watch_status(NOW, contract=contract)
-    assert result["state"] == "VERIFIED_ABSENT"
-    assert result["reason"] == "ABSENCE_REQUIRED_BY_CONTRACT"
-
-
-def test_ppi_watch_multiple_candidates_are_ambiguous_without_metadata_queries(monkeypatch, tmp_path):
-    _unit, calls = install_systemctl_fixture(
-        monkeypatch, tmp_path,
-        "alpha-ppi-watch.service enabled\nbeta-ppi-watch.timer enabled\n",
-    )
-    result = evidence.ppi_watch_status(
-        NOW, contract=ppi_watch_contract("alpha-ppi-watch.service")
-    )
-    assert result["state"] == "AMBIGUOUS"
-    assert result["reason"] == "MULTIPLE_MATCHING_UNITS"
-    assert len(result["units"]) == 2
-    assert {call[1] for call in calls} == {"list-unit-files"}
-
-
-def test_ppi_watch_enumeration_failure_is_no_verificado(monkeypatch, tmp_path):
-    install_systemctl_fixture(
-        monkeypatch, tmp_path, "permission denied", enumeration_returncode=1
-    )
-    result = evidence.ppi_watch_status(NOW, contract=ppi_watch_contract())
-    assert result["state"] == "NO_VERIFICADO"
-    assert result["reason"] == "ENUMERATION_FAILED"
-    assert result["enumeration_succeeded"] is False
-    assert result["mutation_attempted"] is False
-
-
-def test_ppi_watch_unregistered_single_candidate_is_no_verificado(monkeypatch, tmp_path):
-    _unit, calls = install_systemctl_fixture(
-        monkeypatch, tmp_path, "porota-ppi-watch.service enabled\n"
-    )
-    result = evidence.ppi_watch_status(NOW, contract=ppi_watch_contract())
-    assert result["state"] == "NO_VERIFICADO"
-    assert result["reason"] == "UNIT_NOT_AUTHORIZED_BY_CONTRACT"
-    assert result["units"] == [{"unit": "porota-ppi-watch.service"}]
-    assert {call[1] for call in calls} == {"list-unit-files"}
-
-
-@pytest.mark.parametrize(
-    "enabled,active,fragment_exists",
-    [("disabled", "active", True), ("enabled", "inactive", True),
-     ("enabled", "active", False)],
-)
-def test_ppi_watch_expected_unit_requires_enabled_active_and_hash(
-        monkeypatch, tmp_path, enabled, active, fragment_exists):
-    install_systemctl_fixture(
-        monkeypatch, tmp_path, "porota-ppi-watch.service enabled\n",
-        enabled=enabled, active=active, fragment_exists=fragment_exists,
-    )
-    result = evidence.ppi_watch_status(
-        NOW, contract=ppi_watch_contract("porota-ppi-watch.service")
-    )
-    assert result["state"] == "NO_VERIFICADO"
-    assert result["reason"] == "EXPECTED_UNIT_NOT_VERIFIED"
-    assert result["mutation_attempted"] is False
-
-
-def test_ppi_watch_bundle_validator_rejects_false_green(tmp_path):
-    payload = build(tmp_path)
-    payload["ppi_watch"] = {
-        "state": "VERIFIED_READ_ONLY", "reason": "forged",
-        "checked_at": NOW.isoformat(), "contract_schema_version": 1,
-        "owner": "EXTERNAL_SEPARATE_OWNER",
-        "systemd_presence_expectation": "UNKNOWN",
-        "enumeration_succeeded": True, "units": [], "mutation_attempted": False,
+    assert payload["status"] == "COMPLETE"
+    assert payload["gaps"] == payload["blockers"] == []
+    assert payload["schema_version"] == 1
+    assert payload["ppi_watch"] == {
+        "state": "NO_VERIFICADO", "reason": "RETIRED_NOT_QUERIED_BY_POLICY",
+        "checked_at": NOW.isoformat(), "contract_schema_version": 2,
+        "owner": "EXTERNAL_SEPARATE_OWNER", "systemd_presence_expectation": "UNKNOWN",
+        "query_attempted": False, "enumeration_succeeded": False,
+        "units": [], "mutation_attempted": False,
     }
-    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_FALSE_VERIFIED_UNIT"):
+    evidence.validate_bundle(payload)
+    # The only change compared with the old skipped synthetic fixture is the
+    # non-operational compatibility evidence, not PAPER/identity/DB results.
+    old = historical_watch_fixture()["bundles"]["skipped"]
+    assert {k:v for k,v in payload.items() if k != "ppi_watch"} == {k:v for k,v in old.items() if k != "ppi_watch"}
+
+
+@pytest.mark.parametrize("legacy_flag", [[], ["--skip-ppi-watch"]])
+def test_verified_publisher_cli_invocation_and_legacy_skip_stay_inert(tmp_path, monkeypatch, legacy_flag):
+    db, mode, deploy, frozen, manifest = inputs(tmp_path / "inputs")
+    stage = tmp_path / "stage"
+    deny_process_calls(monkeypatch)
+    monkeypatch.setattr(evidence, "utcnow", lambda: NOW)
+    args = ["--db", str(db), "--operation-mode", str(mode), "--deploy-state", str(deploy),
+            "--frozen-candidate", str(frozen), "--artifact-manifest", str(manifest),
+            "--staging-root", str(stage), "--output", str(stage / "latest.json"),
+            "--freshness-seconds", "3600", *legacy_flag]
+    assert evidence.main(args) == 0
+    payload = json.loads((stage / "latest.json").read_text())
+    assert payload["status"] == "COMPLETE" and payload["gaps"] == []
+    assert payload["ppi_watch"]["reason"] == "RETIRED_NOT_QUERIED_BY_POLICY"
+    assert payload["ppi_watch"]["query_attempted"] is False
+    # Second verified publisher invocation validates the exact staged file.
+    assert evidence.main(args + ["--validate", str(stage / "latest.json")]) == 0
+
+
+@pytest.mark.parametrize("changes", [
+    {"schema_version": 1}, {"query_allowed": True}, {"query_allowed": 0},
+    {"mutation_allowed": True}, {"managed_by_porota_host_control_plane": True},
+    {"systemd_presence_expectation": "ABSENT"}, {"operational_scope": "ACTIVE"},
+    {"expected_unit_names": ["porota-ppi-watch.service"]},
+    {"receipt_state": "VERIFIED_ABSENT"}, {"receipt_reason": "LEGACY"},
+    {"discovery": {"required_name_tokens": ["ppi", "watch"]}},
+])
+def test_retired_policy_tamper_or_injected_legacy_contract_cannot_reactivate(tmp_path, monkeypatch, changes):
+    deny_process_calls(monkeypatch)
+    contract = evidence._ppi_watch_contract() | changes
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_CONTRACT_INVALID"):
+        evidence.ppi_watch_status(NOW, contract=contract)
+    # Default producer path also fails closed if the real release policy is
+    # absent, stale or edited, rather than falling back to an old probe.
+    tampered = json_file(tmp_path / "policy.json", {"ppi_watch_evidence_contract": contract})
+    monkeypatch.setattr(evidence, "PPI_WATCH_CONTRACT_PATH", tampered)
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_CONTRACT_INVALID"):
+        evidence.ppi_watch_status(NOW)
+
+
+def test_retired_policy_is_required_not_an_unconditional_success(tmp_path, monkeypatch):
+    deny_process_calls(monkeypatch)
+    monkeypatch.setattr(evidence, "PPI_WATCH_CONTRACT_PATH", tmp_path / "missing.json")
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_CONTRACT_INVALID"):
+        evidence.ppi_watch_status(NOW)
+
+
+def test_retired_policy_duplicate_keys_or_symlinks_fail_closed(tmp_path, monkeypatch):
+    deny_process_calls(monkeypatch)
+    contract = evidence._ppi_watch_contract()
+    duplicate = tmp_path / "duplicate.json"
+    duplicate.write_text(json.dumps({"ppi_watch_evidence_contract": contract}).replace(
+        '"query_allowed": false', '"query_allowed": true, "query_allowed": false'))
+    monkeypatch.setattr(evidence, "PPI_WATCH_CONTRACT_PATH", duplicate)
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_CONTRACT_INVALID"):
+        evidence.ppi_watch_status(NOW)
+    regular = json_file(tmp_path / "regular.json", {"ppi_watch_evidence_contract": contract})
+    symlink = tmp_path / "symlink.json"
+    symlink.symlink_to(regular)
+    monkeypatch.setattr(evidence, "PPI_WATCH_CONTRACT_PATH", symlink)
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_CONTRACT_INVALID"):
+        evidence.ppi_watch_status(NOW)
+
+
+@pytest.mark.parametrize("label,state,reason", [
+    ("verified_unit", "VERIFIED_READ_ONLY", "EXACT_EXPECTED_UNIT_VERIFIED"),
+    ("zero_matches", "NOT_PRESENT", "NO_MATCHING_UNIT"),
+    ("verified_absence", "VERIFIED_ABSENT", "ABSENCE_REQUIRED_BY_CONTRACT"),
+    ("multiple", "AMBIGUOUS", "MULTIPLE_MATCHING_UNITS"),
+    ("enumeration_failure", "NO_VERIFICADO", "ENUMERATION_FAILED"),
+    ("unregistered", "NO_VERIFICADO", "UNIT_NOT_AUTHORIZED_BY_CONTRACT"),
+    ("disabled", "NO_VERIFICADO", "EXPECTED_UNIT_NOT_VERIFIED"),
+    ("inactive", "NO_VERIFICADO", "EXPECTED_UNIT_NOT_VERIFIED"),
+    ("missing_fragment", "NO_VERIFICADO", "EXPECTED_UNIT_NOT_VERIFIED"),
+])
+def test_historical_v1_received_watch_states_validate_offline_without_reprobe(monkeypatch, label, state, reason):
+    fixture = historical_watch_fixture()
+    assert fixture["mode"] == "OFFHOST_SYNTHETIC_NO_HOST"
+    case = fixture["receipts"][label]
+    deny_process_calls(monkeypatch)
+    payload = copy.deepcopy(fixture["bundles"]["zero_matches"])
+    payload["ppi_watch"] = case["receipt"]
+    assert payload["ppi_watch"]["state"] == state and payload["ppi_watch"]["reason"] == reason
+    assert payload["ppi_watch"]["mutation_attempted"] is False
+    evidence.validate_bundle(payload)
+    if label == "verified_unit":
+        assert payload["ppi_watch"]["units"][0]["unit_sha256"] == hashlib.sha256(b"[Service]\nExecStart=/bin/true\n").hexdigest()
+        assert set(case["synthetic_systemctl_verbs"]) == {"list-unit-files", "is-enabled", "is-active", "show"}
+    if label in {"zero_matches", "multiple", "unregistered", "enumeration_failure", "verified_absence"}:
+        assert case["synthetic_systemctl_verbs"] == ["list-unit-files"]
+
+
+def test_historical_full_bundles_preserve_exact_status_and_gap(monkeypatch):
+    fixture = historical_watch_fixture()
+    deny_process_calls(monkeypatch)
+    zero, skipped = fixture["bundles"]["zero_matches"], fixture["bundles"]["skipped"]
+    assert zero["status"] == "INCOMPLETE" and zero["gaps"] == ["PPI_WATCH_NO_VERIFICADO"]
+    assert skipped["status"] == "COMPLETE" and skipped["gaps"] == []
+    for payload in (zero, skipped):
+        before = copy.deepcopy(payload)
+        evidence.validate_bundle(payload)
+        assert payload == before
+
+
+@pytest.mark.parametrize("field,value", [
+    ("query_attempted", True), ("query_attempted", 0),
+    ("enumeration_succeeded", True), ("enumeration_succeeded", 0),
+    ("mutation_attempted", True), ("state", "VERIFIED_ABSENT"),
+    ("state", "VERIFIED_READ_ONLY"), ("systemd_presence_expectation", "ABSENT"),
+    ("units", [{"unit": "porota-ppi-watch.service"}]), ("reason", "NO_MATCHING_UNIT"),
+    ("contract_schema_version", 1), ("contract_schema_version", 3),
+    ("checked_at", "2026-09-27T16:00:00+00:00"),
+])
+def test_retired_receipt_rejects_false_queried_absent_or_verified(tmp_path, field, value):
+    payload = build(tmp_path)
+    payload["ppi_watch"][field] = value
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_"):
         evidence.validate_bundle(payload)
 
 
-def test_ppi_watch_bundle_validator_accepts_all_fail_closed_states(tmp_path):
-    for state in ("NOT_PRESENT", "AMBIGUOUS", "NO_VERIFICADO"):
-        payload = build(tmp_path / state)
-        payload["ppi_watch"]["state"] = state
+def test_retired_receipt_rejects_old_false_gap_or_forged_complete(tmp_path):
+    payload = build(tmp_path)
+    payload["gaps"] = ["PPI_WATCH_NO_VERIFICADO"]
+    payload["status"] = "INCOMPLETE"
+    with pytest.raises(evidence.EvidenceError, match="PPI_WATCH_RETIRED_FALSE_GAP"):
         evidence.validate_bundle(payload)
+    payload["gaps"] = ["CATALOG_EMPTY"]
+    payload["status"] = "COMPLETE"
+    with pytest.raises(evidence.EvidenceError, match="BUNDLE_STATUS_INCONSISTENT"):
+        evidence.validate_bundle(payload)
+
+
+def test_historical_v1_verified_absence_and_unit_require_real_evidence(tmp_path):
+    fixture = historical_watch_fixture()
+    for label, field, value, reason in (
+        ("verified_unit", "units", [], "PPI_WATCH_FALSE_VERIFIED_UNIT"),
+        ("verified_unit", "enumeration_succeeded", False, "PPI_WATCH_FALSE_VERIFIED_UNIT"),
+        ("verified_absence", "systemd_presence_expectation", "UNKNOWN", "PPI_WATCH_FALSE_VERIFIED_ABSENCE"),
+        ("verified_absence", "enumeration_succeeded", False, "PPI_WATCH_FALSE_VERIFIED_ABSENCE"),
+    ):
+        payload = copy.deepcopy(fixture["bundles"]["zero_matches"])
+        payload["ppi_watch"] = copy.deepcopy(fixture["receipts"][label]["receipt"])
+        payload["ppi_watch"][field] = value
+        with pytest.raises(evidence.EvidenceError, match=reason):
+            evidence.validate_bundle(payload)
 
 
 def test_delta_reports_promotion_from_fixed_previous_bundle(tmp_path):
@@ -849,6 +900,8 @@ def test_collector_and_publisher_have_no_forbidden_dependencies_or_mutations():
     collector = (root / "ops_runtime_evidence_rc6.py").read_text(encoding="utf-8")
     publisher = (root / "scripts/porota_publish_runtime_evidence_github_rc6.sh").read_text(encoding="utf-8")
     assert collector.count("sqlite3.connect(") == 1
+    assert "import subprocess" not in collector and "systemctl" not in collector
+    assert "--skip-ppi-watch" not in publisher
     assert "?mode=ro" in collector
     assert "PRAGMA query_only=ON" in collector
     for forbidden in ("order_router", "broker_client", "enqueue_critical", "paper_notification_outbox"):
@@ -863,8 +916,18 @@ def test_collector_and_publisher_have_no_forbidden_dependencies_or_mutations():
     assert "/run/porota-observability-publish/lock" in legacy_publisher
 
 
-def test_consumer_requires_exact_commit_and_blob(tmp_path):
-    payload = build(tmp_path / "data")
+def test_verified_release_bundle_preserves_exact_collector_and_retired_policy():
+    from scripts.porota_build_deploy_bundle_v2 import select_bundle_paths
+
+    required = {"ops_runtime_evidence_rc6.py", "scripts/porota_publish_runtime_evidence_github_rc6.sh",
+                "ops/policy/host-control-plane-reconciliation-v2.json"}
+    assert set(select_bundle_paths(sorted(required))) == required
+
+
+@pytest.mark.parametrize("receipt_version", ["current", "zero_matches", "skipped"])
+def test_consumer_requires_exact_commit_and_blob(tmp_path, receipt_version):
+    payload = (build(tmp_path / "data") if receipt_version == "current"
+               else historical_watch_fixture()["bundles"][receipt_version])
     repo = tmp_path / "sink"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "runtime-observability"], cwd=repo, check=True)
@@ -883,6 +946,7 @@ def test_consumer_requires_exact_commit_and_blob(tmp_path):
     result = consume(repo, commit, blob)
     assert result["commit_sha"] == commit
     assert result["blob_sha"] == blob
+    assert result["bundle"] == payload
     with pytest.raises(ConsumerError, match="BLOB_MISMATCH"):
         consume(repo, commit, "0" * 40)
 
@@ -938,6 +1002,8 @@ def test_host_policy_and_manifest_remain_green_with_ppi_watch_external_contract(
     contract = policy["ppi_watch_evidence_contract"]
     assert contract["managed_by_porota_host_control_plane"] is False
     assert contract["mutation_allowed"] is False
+    assert contract["query_allowed"] is False
+    assert contract["operational_scope"] == "RETIRED"
     assert contract["expected_unit_names"] == []
     assert contract["systemd_presence_expectation"] == "UNKNOWN"
     manifest = build_manifest(root, policy, "a" * 40, modes=tracked_modes(root))

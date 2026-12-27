@@ -3,9 +3,8 @@
 # ============================================================================
 # Uso limitado a SANDBOX y tooling de compatibilidad. Este compose no es el
 # contrato canónico de PRODUCTION_PAPER.
-# PRODUCTION_PAPER usa el runtime split de porota_mode_manager.py:
-#   porota_production_observer  -> bv_paper_runtime.py (read-only)
-#   porota_production_dashboard -> o_dashboard.py (sin credenciales PPI)
+# PRODUCTION_PAPER usa el contrato rootless en compose.rootless.yml.
+# El camino monolítico/manager anterior no es una ruta de arranque productiva.
 # Por defecto usa la imagen estable RC6; POROTA_IMAGE permite un override
 # explícito y acotado para tooling. No ejecutar ambos caminos simultáneamente.
 #

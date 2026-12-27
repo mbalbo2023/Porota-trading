@@ -10,6 +10,7 @@ import pytest
 
 import bf_production_paper_observer as observer
 import bv_paper_runtime as runtime
+from tests.rc6_archival_ppi_runtime_fixture import collect_archival_exit_books
 from rc6_ppi_global_budget import GlobalPPIBudget
 from tests.test_rc6_ppi_capacity_benchmark import Clock
 from tests.test_rc6_ppi_global_budget import policy
@@ -162,7 +163,7 @@ def test_future_exit_reader_rejects_wrong_book_with_missing_catalog(
     monkeypatch.setattr(observer, "now_iso", lambda: at)
     monkeypatch.setattr(observer.financial_catalog, "lookup", lambda *args, **kwargs: None)
     store = Store()
-    failures = runtime.collect_exit_books(Reader(), store, object(), at)
+    failures = collect_archival_exit_books(Reader(), store, object(), at, future_fixture=True)
     assert failures == 1
     assert store.saved == []
     assert len(store.events) == 1 and store.events[0][0] == "EXIT_BOOK_ERROR"
@@ -198,7 +199,7 @@ def test_future_exit_reader_accepts_genuine_book_without_catalog(monkeypatch):
     monkeypatch.setattr(observer, "now_iso", lambda: at)
     monkeypatch.setattr(observer.financial_catalog, "lookup", lambda *args, **kwargs: None)
     store = Store()
-    assert runtime.collect_exit_books(Reader(), store, object(), at) == 0
+    assert collect_archival_exit_books(Reader(), store, object(), at, future_fixture=True) == 0
     assert len(store.saved) == 1
     assert (store.saved[0].symbol, store.saved[0].asset_class, store.saved[0].market,
             store.saved[0].currency, store.saved[0].settlement) == (

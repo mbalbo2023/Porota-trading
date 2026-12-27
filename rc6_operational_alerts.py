@@ -186,7 +186,7 @@ def _healthy_cut(status, results, *, asset_miss):
 
 def local_renewal_transition(before, after):
     """Only an intact scanner link may survive one unattempted renewal boundary."""
-    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+    from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 
     try:
         if before["local_renewal_due"] is not False or after["local_renewal_due"] is not True:

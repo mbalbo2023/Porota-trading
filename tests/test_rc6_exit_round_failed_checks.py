@@ -19,19 +19,26 @@ class ReaderDiagnostics(unittest.TestCase):
         valid = {"session_generation": "a"*64, "provider": "IOL_REST",
                  "registered_clients": {"exit_reader": {"pid": os.getpid()}},
                  "authenticated": True, "wire_budget_attached": True}
-        reader = Mock(exit_status=Mock(side_effect=[{**valid, **(before or {})},
+        from rc6_iol_market_gateway import IOLGatewayMarketReader
+        # Use the production native consumer adapter; fake only its local
+        # status IPC. A generic reader cannot enter the EXIT traversal.
+        client = Mock(exit_status=Mock(side_effect=[{**valid, **(before or {})},
                                                    {**valid, **(after or {})}]))
+        reader = IOLGatewayMarketReader(client, consumer="exit_reader")
         stop = Event()
         if stopped:
             stop.set()
         with patch.object(runtime, "_exit_portfolio", side_effect=[initial, final]), \
              patch.object(supervisor, "iol_exit_proof_required", return_value=proof), \
              patch.object(supervisor, "iol_exit_socket_digest", side_effect=sockets) as socket_digest, \
+             patch.object(runtime, "now_iso", return_value=AT), \
              patch.object(runtime.time, "monotonic", side_effect=(10, 10 + elapsed)):
             state, detail, time_taken = runtime._collect_iol_exit_round(
                 reader, SimpleNamespace(), SimpleNamespace(), AT, stop,
                 beat=lambda: self.fail("Empty traversal must not read a provider book"), deadline_seconds=5)
-        self.assertEqual(reader.method_calls, [unittest.mock.call.exit_status(), unittest.mock.call.exit_status()])
+        # No market read, login, order, or other IPC: precisely the two
+        # status bookends on the existing local owner client.
+        self.assertEqual(client.method_calls, [unittest.mock.call.exit_status(), unittest.mock.call.exit_status()])
         self.assertLessEqual(socket_digest.call_count, 2)
         if socket_calls is not None:
             self.assertEqual(socket_digest.call_count, socket_calls)

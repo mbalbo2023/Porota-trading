@@ -12,6 +12,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
 from rc6_shadow_runtime.worker import session_context
+from rc6_shadow_runtime.daily_work import read_parked, parked_expected
+from rc6_shadow_runtime.learning_clock import workload_reason
 from rc6_shadow_runtime.timing import generation_budget
 from scripts.porota_image_source_identity import verify_source_identity
 
@@ -141,6 +143,17 @@ def closed_idle_receipt(root, health, expected_sha, expected_tree, at,
 
 
 
+def parked_receipt(root, health, expected_sha, expected_tree, at):
+    """Independent calendar-first verification of no-session worker parking.
+
+    This is not generation or learning acceptance; it cannot make historical
+    results fresh, or turn an unaudited/operational day into a skip.
+    """
+    if health.get("source_sha") != expected_sha or health.get("candidate_tree_sha") != expected_tree:
+        raise ValueError("WORKER_SOURCE_IDENTITY_UNVERIFIED")
+    return read_parked(root, expected_sha, expected_tree, at)
+
+
 _SAFE_FAILURE_REASONS = {
     'GENERATION_PUBLICATION_COST_UNVERIFIED', 'GENERATION_ORDER_REGRESSION',
     'GENERATION_CLOCK_UNVERIFIED', 'GENERATION_STALE_OR_FUTURE',
@@ -154,6 +167,8 @@ _SAFE_FAILURE_REASONS = {
     'GENERATION_IDLE_MARKET_CLOSED',
     'GENERATION_IDLE_SESSION_UNVERIFIED', 'GENERATION_IDLE_INCONSISTENT',
     'GENERATION_IDLE_CLOCK_UNVERIFIED', 'GENERATION_IDLE_TRANSITION_UNVERIFIED',
+    'GENERATION_PARKED_SESSION_UNVERIFIED', 'GENERATION_PARKED_RECEIPT_UNVERIFIED',
+    'GENERATION_PARKED_CLOCK_UNVERIFIED', 'GENERATION_PARKED_COMPLETION_UNVERIFIED',
     'GENERATION_SAFETY_UNVERIFIED', 'SHADOW_EVIDENCE_DIGEST_MISMATCH',
     'SHADOW_PAYLOAD_LIMIT',
     'NATIVE_SOAK_SERVICE_CHANGED', 'NATIVE_SOAK_SERVICE_UNAVAILABLE',
@@ -211,6 +226,7 @@ def collect(root, expected_sha, expected_tree, *, timeout=180, clock=time.monoto
     start = clock(); first = None; last_error = None; last_reason = None; last_observation = {}
     history = []; rejection_count = 0; generations = []; resources = []
     idle_first = None; idle_observations = []; idle_heartbeat_count = 0; last_idle = None
+    parked_observations = []; parked_first = parked_last = None; parked_heartbeats = 0
     def remember(kind, detail):
         row = {'kind':kind, 'elapsed_seconds':round(clock()-start,6), **detail}
         # Bound the series without mistaking the last null error for a clean run.
@@ -230,6 +246,48 @@ def collect(root, expected_sha, expected_tree, *, timeout=180, clock=time.monoto
             health = json.loads(health_path.read_text())
             if not isinstance(health, dict):
                 raise ValueError('WORKER_HEALTH_UNVERIFIED')
+            # No-generation acceptance is intentionally restricted to real
+            # audited non-session days. A missing or malformed PARKED receipt
+            # never falls through to stale historical generation acceptance.
+            observed_at = now()
+            reason = workload_reason(observed_at)
+            expected_parked = parked_expected(root, observed_at) if allow_closed_idle else None
+            if allow_closed_idle and reason == "POSTCLOSE_WINDOW_MISSED" and expected_parked is None:
+                raise ValueError("GENERATION_PARKED_SESSION_UNVERIFIED")
+            if expected_parked is not None:
+                parked = parked_receipt(root, health, expected_sha, expected_tree, observed_at)
+                heartbeat = datetime.fromisoformat(parked["observed_at"])
+                if parked_first is None:
+                    parked_first = parked
+                    parked_heartbeats = 1
+                elif (any(parked[key] != parked_first[key] for key in
+                          ("session_date_ar", "reason", "worker_pid", "worker_start_ticks", "source_sha", "candidate_tree_sha"))
+                      or heartbeat < parked_last):
+                    raise ValueError("GENERATION_PARKED_CLOCK_UNVERIFIED")
+                elif heartbeat > parked_last:
+                    parked_heartbeats += 1
+                parked_last = heartbeat
+                if not parked_observations or clock()-start-parked_observations[-1]["elapsed_seconds"] >= 10:
+                    parked_observations.append({"elapsed_seconds":round(clock()-start,6), **parked})
+                    if len(parked_observations) > 100:
+                        del parked_observations[0]
+                span = clock()-start-parked_observations[0]["elapsed_seconds"]
+                if (len(parked_observations) >= minimum_generations and parked_heartbeats >= 2
+                        and span >= (90 if strict else 30)):
+                    return {"schema":"rc6.deploy-generation-gate.v1","status":"GREEN",
+                            "acceptance_mode":"PARKED_NOT_DUE","read_only":True,
+                            "generations":[], "idle_observations":[],
+                            "parked_observations":parked_observations,
+                            "parked_heartbeat_count":parked_heartbeats,
+                            "source_freshness_renewed":False,"learning_validated":False,
+                            "rejection_count":rejection_count,"observations":history,
+                            "minimum_generations":minimum_generations,"strict":strict,
+                            "resources":resources}
+                last_error = None; last_reason = None
+                wait(2)
+                continue
+            if parked_first is not None:
+                raise ValueError("GENERATION_PARKED_SESSION_UNVERIFIED")
             try:
                 cut = reader(root, payload_limit=4 * 1024**2, require_current_status=True)
             except ValueError as exc:
@@ -346,6 +404,7 @@ def collect(root, expected_sha, expected_tree, *, timeout=180, clock=time.monoto
             first = None
             generations = []
             idle_first = None; idle_observations = []; idle_heartbeat_count = 0; last_idle = None
+            parked_observations = []; parked_first = parked_last = None; parked_heartbeats = 0
         wait(2)
     return {'schema': 'rc6.deploy-generation-gate.v1', 'status': 'RED',
             'read_only': True, 'reason': 'TWO_COHERENT_NATIVE_GENERATIONS_NOT_OBSERVED',

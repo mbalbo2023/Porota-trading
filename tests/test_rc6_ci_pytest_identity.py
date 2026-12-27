@@ -124,6 +124,15 @@ class TestPytestNodeidIdentity(unittest.TestCase):
             target=root/'manifest.json'
             env=os.environ.copy()
             env.update(environment(target))
+            # The nested collection has its own identity manifest AND SDK
+            # scope receipt. Never let it publish the enclosing shard's
+            # terminal proof before that shard has completed its own tests.
+            scope=env.get('RC6_CI_SDK_SCOPE')
+            parent_scope=Path(env['RC6_CI_SDK_SCOPE_RECEIPT']) if scope else None
+            child_scope=root/'sdk-scope.json'
+            if parent_scope is not None:
+                self.assertFalse(parent_scope.exists())
+                env['RC6_CI_SDK_SCOPE_RECEIPT']=str(child_scope)
             env['PYTEST_DISABLE_PLUGIN_AUTOLOAD']='1'
             env.pop('PYTEST_ADDOPTS',None)
             env.pop('PYTEST_PLUGINS',None)
@@ -133,6 +142,10 @@ class TestPytestNodeidIdentity(unittest.TestCase):
                 cwd=Path(__file__).resolve().parents[1],env=env,
                 capture_output=True,text=True,timeout=30,check=False)
             self.assertEqual(result.returncode,0)
+            if parent_scope is not None:
+                from scripts.rc6_ci_sdk_partition import verify_scope_receipt
+                verify_scope_receipt(child_scope,scope)
+                self.assertFalse(parent_scope.exists())
             proof=json.loads(target.read_text(encoding='utf-8'))
             self.assertEqual(proof['discovered'],2)
             self.assertTrue(any('[OVERSIZED_1M]' in value for value in proof['nodeids']))

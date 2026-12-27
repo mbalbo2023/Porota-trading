@@ -97,7 +97,10 @@ def badge(value, *, reason=None):
               "OBSERVATION_ONLY": "Observación de señal", "OBSERVATION_PAIR_UNVERIFIED": "Observación sin par confirmado",
               "ECONOMICS_UNAVAILABLE": "Cálculo no disponible",
               "FI_LIQUIDITY_EXPERIMENT_ONLY": "Prueba de liquidez PAPER",
-              "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL"}
+              "OPENED_SIMULATED": "Apertura PAPER", "OBSERVING_IOL": "Observando IOL",
+              "WAITING_WINDOW": "En espera de ventana", "WAITING_MARKET": "En espera de rueda",
+              "PAPER_SELECTION_DATASET_UNVERIFIED": "Base PAPER sin acreditar",
+              "SHADOW_PARKED_NOT_DUE": "SHADOW en espera · trabajo no debido", "PARKED_NOT_DUE": "En espera · no corresponde"}
     if key == "HOT":
         tone, icon = "hot", "◆"
     elif key in {"WARM", "AMARILLO"}:
@@ -128,6 +131,10 @@ def fields(spec):
 RESULT_KEYS = {"net_pnl", "gross_pnl", "unrealized_pnl", "realized_pnl", "daily_pnl",
                "expectancy", "avg_win", "avg_loss"}
 PAGE_REASONS = {
+                "NO_TRADING_SESSION": "No hay rueda operativa auditada hoy. El worker SHADOW está en espera; no se renovaron datos ni aprendizaje.",
+                "POSTCLOSE_NOT_DUE": "Aún no corresponde el trabajo postcierre de SHADOW. Sin renovación de datos ni aprendizaje.",
+                "DAILY_BATCH_COMPLETE": "El lote diario se cerró; el worker espera sin renovar datos históricos ni iniciar otra corrida.",
+                "SHADOW_PARKED_RECEIPT_UNVERIFIED": "No se acredita un recibo de espera SHADOW reciente del release instalado.",
                 "PAPER_SELECTION_NOT_PUBLISHED": "El selector operativo PAPER todavía no publicó un recibo.",
                 "PAPER_SELECTION_RELEASE_MISMATCH": "El recibo PAPER corresponde a otro SHA o árbol.",
                 "PAPER_SELECTION_DATASET_MISMATCH": "El recibo PAPER corresponde a otra base de datos.",

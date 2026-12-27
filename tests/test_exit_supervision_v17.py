@@ -374,21 +374,52 @@ def test_iol_exit_coverage_is_bound_to_its_portfolio_gateway_and_book_clock(posi
     assert admission_error(broker.store, q.observed_at) == "EXIT_READER_PORTFOLIO_CHANGED"
 
 
+def _fixture_iol_exit_reader(q, calls, *, error=None):
+    """Mock just the IPC boundary; no wire, owner socket or real provider.
+
+    Exercise the real IOL reader and normalizer. The in-memory capture does
+    not append authenticated gateway receipts or grant entry authority.
+    """
+    from rc6_iol_market_gateway import IOLGatewayMarketReader
+    from bs_instrument_contracts import aware_datetime
+
+    received = (aware_datetime(q.observed_at) + timedelta(seconds=1)).isoformat()
+
+    class FixtureClient:
+        def market_read(self, endpoint, identity, *, consumer, priority, read_receipts=None):
+            calls.append((endpoint, identity, consumer, priority))
+            assert identity == ("GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS")
+            assert (consumer, priority) == ("exit_reader", "EXIT_CRITICAL")
+            assert read_receipts is not None
+            if error is not None:
+                raise error
+            base = {"symbol": "GGAL", "market": "BCBA", "settlement_term": "T1"}
+            if endpoint == "asset":
+                return {**base, "currency": "ARS", "asset_type": "ACCIONES"}, received
+            assert endpoint == "depth", "EXIT must not read a last-trade quote"
+            return {**base, "last_updated": q.book_at,
+                    "bids": [{"price": 99, "size": 1000}],
+                    "asks": [{"price": 101, "size": 1000}]}, received
+
+    return IOLGatewayMarketReader(FixtureClient(), consumer="exit_reader",
+                                 clock=lambda: aware_datetime(received)), received
+
+
 def test_lector_salidas_solo_pide_book_y_guarda_fecha_fuente(position,monkeypatch):
+    from bs_instrument_contracts import aware_datetime
+
     broker,p,q = position
-    observer._support_schema(broker.store)
-    monkeypatch.setattr(observer,"now_iso",lambda:q.observed_at)
-    raw = {"ticker":"GGAL","type":"ACCIONES","market":"BYMA","currency":"Pesos"}
-    record = observer.financial_catalog.normalize_record(raw,"A-24HS",q.observed_at,"test")
-    with broker.store.connect() as c:
-        observer.financial_catalog.persist(c,record)
-    class Reader:
-        def book(self,symbol,kind,settlement):
-            assert (symbol,kind,settlement) == ("GGAL","ACCIONES","A-24HS")
-            return {"date":q.book_at,"bids":[{"price":99,"quantity":1000}],"offers":[{"price":101,"quantity":1000}]}
-    assert collect_exit_books(Reader(),broker.store,PaperSessionPolicy(),q.observed_at) == 0
+    calls = []
+    reader, received = _fixture_iol_exit_reader(q, calls)
+    assert collect_exit_books(reader,broker.store,PaperSessionPolicy(),received) == 0
+    assert [c[0] for c in calls] == ["asset", "depth"]
     saved = broker.store.latest_quote(p)
-    assert saved.book_at == q.book_at and saved.last_kind == "UNAVAILABLE"
+    assert aware_datetime(saved.book_at) == aware_datetime(q.book_at)
+    assert aware_datetime(saved.observed_at) == aware_datetime(received)
+    assert aware_datetime(saved.book_at) < aware_datetime(saved.observed_at)
+    assert saved.last_kind == "REFERENCE" and saved.trade_at is None
+    assert saved.metadata_source == "IOL_REST"
+    assert saved.opening_block_reason == "IOL_EXIT_OBSERVATION_ONLY"
 
 
 def test_reloj_avanza_mientras_cuatro_procesos_hijos_estan_bloqueados(position,monkeypatch):
@@ -488,31 +519,29 @@ def test_exit_heartbeat_only_suppresses_sqlite_contention():
 
 def test_exit_book_error_records_stage_and_sqlite_code(position, monkeypatch):
     broker,p,q = position
-    observer._support_schema(broker.store)
-    monkeypatch.setattr(observer,"now_iso",lambda:q.observed_at)
-    raw = {"ticker":"GGAL","type":"ACCIONES","market":"BYMA","currency":"Pesos"}
-    record = observer.financial_catalog.normalize_record(raw,"A-24HS",q.observed_at,"test")
-    with broker.store.connect() as connection:
-        observer.financial_catalog.persist(connection,record)
-
-    class Reader:
-        def book(self,symbol,kind,settlement):
-            return {"date":q.book_at,"bids":[{"price":99,"quantity":1000}],
-                    "offers":[{"price":101,"quantity":1000}]}
-
+    calls = []
+    reader, received = _fixture_iol_exit_reader(q, calls)
     events=[]
-    monkeypatch.setattr(
-        broker.store, "add_quote",
-        lambda *_: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    # Python's manually constructed OperationalError lacks SQLite's code.
+    # Use the explicit equivalent of SQLITE_BUSY to exercise the audit suffix.
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    error.sqlite_errorname = "SQLITE_BUSY"
+    def write_blocked(*_args, **_kwargs):
+        raise error
+    monkeypatch.setattr(broker.store, "add_quote", write_blocked)
     monkeypatch.setattr(
         broker.store, "event",
         lambda event_type,detail,paper_id=None: events.append((event_type,detail,paper_id)))
 
-    assert collect_exit_books(Reader(),broker.store,PaperSessionPolicy(),q.observed_at) == 1
+    assert collect_exit_books(reader,broker.store,PaperSessionPolicy(),received) == 1
+    assert [c[0] for c in calls] == ["asset", "depth"]
     assert len(events) == 1
     assert events[0][0] == "EXIT_BOOK_ERROR"
     assert "stage=PERSIST_QUOTE" in events[0][1]
     assert "OperationalError" in events[0][1]
+    assert "sqlite=SQLITE_BUSY" in events[0][1]
+    assert events[0][2] == p["paper_id"]
 
 
 def test_run_reader_source_has_explicit_sqlite_contention_recovery():
@@ -524,27 +553,30 @@ def test_run_reader_source_has_explicit_sqlite_contention_recovery():
     assert "SQLite contention; reintento acotado" in source
 
 
-@pytest.mark.parametrize("code", ["PPI_NATIVE_HTTP_401",
-                                  "PPI_GATEWAY_SESSION_RECOVERY_PENDING",
-                                  "PPI_NATIVE_HTTP_429"])
-def test_exit_book_gateway_auth_reaches_reattach_and_429_counts_once(position, code):
-    from rc6_ppi_gateway_reader_adapter import GatewayEvidenceRejected
+@pytest.mark.parametrize("code,status,reattach", [
+    ("IOL_REST_HTTP_ERROR", 401, True),
+    ("IOL_GATEWAY_OWNER_CHANGED", None, True),
+    ("IOL_REST_HTTP_ERROR", 429, False),
+])
+def test_exit_book_gateway_auth_reaches_reattach_and_429_counts_once(position, code, status, reattach, monkeypatch):
+    from iol_rest_readonly_rc6 import IOLRestError
 
-    broker, _, q = position
-    calls = []
-
-    class Reader:
-        def book(self, *args):
-            calls.append(args)
-            raise GatewayEvidenceRejected(code)
-
-    if code == "PPI_NATIVE_HTTP_429":
-        assert collect_exit_books(
-            Reader(), broker.store, PaperSessionPolicy(), q.observed_at) == 1
+    broker, held, q = position
+    calls, events = [], []
+    error = IOLRestError(code, status_code=status)
+    reader, received = _fixture_iol_exit_reader(q, calls, error=error)
+    monkeypatch.setattr(broker.store, "event",
+        lambda event_type,detail,paper_id=None: events.append((event_type,detail,paper_id)))
+    if reattach:
+        with pytest.raises(IOLRestError, match=code) as caught:
+            collect_exit_books(reader, broker.store, PaperSessionPolicy(), received)
+        assert caught.value is error and not events
     else:
-        with pytest.raises(GatewayEvidenceRejected, match=code):
-            collect_exit_books(Reader(), broker.store, PaperSessionPolicy(), q.observed_at)
-    assert len(calls) == 1
+        assert collect_exit_books(reader, broker.store, PaperSessionPolicy(), received) == 1
+        assert len(events) == 1 and events[0][0] == "EXIT_BOOK_ERROR"
+        assert "stage=BROKER_BOOK" in events[0][1] and f"iol_reason={code}" in events[0][1]
+        assert events[0][2] == held["paper_id"]
+    assert [c[0] for c in calls] == ["asset"]
 
 
 @pytest.mark.parametrize('locked_risk_ok', [True, False])

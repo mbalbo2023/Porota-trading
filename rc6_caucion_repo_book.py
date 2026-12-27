@@ -22,8 +22,8 @@ from bs_instrument_contracts import aware_datetime
 from bt_caucion_paper import CaucionOffer, TZ
 from cg_paper_workspace import artifact_root
 from rc6_cauciones_contract import parse_ticker
-from rc6_ppi_native_request_receipt import release_coordinates
-from rc6_ppi_shared_feed import _canonical_bytes
+from rc6_release_identity import release_coordinates
+from rc6_readonly_unix_transport import _canonical_bytes
 
 
 SCHEMA = "rc6.caucion-repo-book.v1"
@@ -165,21 +165,51 @@ def _offer(book, *, at, provider):
 
 
 def _catalog_reason(connection, key, *, at, pending):
-    from bu_instrument_catalog import _candidate_retry_ambiguities, _iol_spot_primary
+    """Qualify inventory AFTER exact provider identity/side/clock proof.
+
+    A signed independently authorized book or the validated native reference
+    row supplies the source identity; this catalog check never grants fill
+    authority. Retained inventory may be an identity hint, but its historical
+    provider label is neither a requirement nor evidence of executable depth.
+    """
+    from bu_instrument_catalog import _candidate_retry_ambiguities
+    from bs_instrument_contracts import cash_currency
+    from rc6_contract_bridge import hard_blocked_bridge
+    from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
     from scripts.rc6_operator_paper_rearm import _strict_object
 
     if (key[1], key[0], *key[2:]) in pending:
         return "CHANGED_REVIEW_REQUIRED"
     candidates = connection.execute("""SELECT * FROM financial_instrument_catalog
-      WHERE ticker=? AND instrument_type=? AND status IN ('AVAILABLE','STALE')""", key[:2]).fetchall()
+      WHERE ticker=? AND status IN ('AVAILABLE','STALE')""", (key[0],)).fetchall()
     if len(candidates) != 1 or tuple(candidates[0][field] for field in (
             "ticker", "instrument_type", "market", "currency", "settlement")) != key:
-        return "CAUCION_REPO_BOOK_PPI_IDENTITY_NOT_UNIQUE"
+        return "CAUCION_REPO_BOOK_CATALOG_IDENTITY_NOT_UNIQUE"
     record = dict(candidates[0])
     record["raw"] = _strict_object(record["metadata_json"])
-    if (record["status"] != "AVAILABLE" or not _iol_spot_primary(record)
-            or aware_datetime(record["last_seen_at"]) > at):
-        return "CAUCION_REPO_BOOK_PPI_IDENTITY_UNVERIFIED"
+    raw = record["raw"]
+    if (record["status"] != "AVAILABLE" or not isinstance(raw, dict)
+            or aware_datetime(record["last_seen_at"]) > at
+            or raw.get("_contract_conflicts")
+            or hard_blocked_bridge(raw.get("_contract_bridge"))
+            or any(raw.get(name) is False for name in ("operable", "isActive", "isTradable"))):
+        return "CAUCION_REPO_BOOK_CATALOG_IDENTITY_UNVERIFIED"
+    # An absent archival field is not an identity veto after independent
+    # exact source proof. A conflicting explicit field is always a veto.
+    try:
+        checks = (
+            (("ticker", "symbol"), lambda value: str(value).strip().upper(), key[0]),
+            (("type", "instrumentType"), canonical_family, key[1]),
+            (("market",), canonical_market, key[2]),
+            (("currency",), cash_currency, key[3]),
+            (("settlement",), canonical_settlement, key[4]),
+        )
+        if any(normalize(raw[name]) != expected
+               for names, normalize, expected in checks for name in names
+               if raw.get(name) not in (None, "")):
+            return "CAUCION_REPO_BOOK_CATALOG_IDENTITY_CONFLICT"
+    except (TypeError, ValueError):
+        return "CAUCION_REPO_BOOK_CATALOG_IDENTITY_CONFLICT"
     if key in _candidate_retry_ambiguities(connection, key[:2]):
         return "RETRY_IDENTITY_AMBIGUOUS"
     ledger = connection.execute("""SELECT can_simulate,status,detail FROM candidate_identity_v2
@@ -188,7 +218,7 @@ def _catalog_reason(connection, key, *, at, pending):
         if ledger["can_simulate"] == 1 and record["capability"] == "READY_PAPER_CAUCION_PLACING":
             return ""
         reasons = set(ledger["detail"].split(";"))
-        if ledger["can_simulate"] == 0 and reasons <= _REQUALIFY:
+        if ledger["can_simulate"] == 0 and reasons and reasons <= _REQUALIFY:
             return ""
     return "CAUCION_REPO_BOOK_CANDIDATE_BLOCKED"
 

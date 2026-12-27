@@ -1,0 +1,349 @@
+"""Turn bounded CI receipts into read-only RCA observations without log mining.
+
+Identity and SHA-256 must originate from the independently retrieved Actions
+artifact/run metadata. This binds local bytes; it does not authenticate GitHub.
+Do not pass unsanitized log lines. Unrecognized symptoms remain UNKNOWN.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import rc6_rca_learning as rca
+from scripts.porota_rootless_jobs import learning_failure_receipt_valid
+
+MAX_RECEIPT_BYTES = 2 * 1024 * 1024
+DEPLOY = "porota.rootless.deploy.v1"
+CODE_TESTS = "porota.code-tests.v1"
+LEARNING = "rc6.learning-release-failure.v1"
+META_FIELDS = frozenset({"run_id", "run_attempt", "job_id", "source_sha", "source_tree",
+                         "image_id", "timestamp_utc", "evidence_sha256"})
+# Only these explicit historical symptom tuples qualify for a known signature.
+# A null phase is UNSPECIFIED, never a guessed SQL statement or failure stage.
+DEPLOY_SIGNATURES = {
+    ("DEFERRED_LEARNING_CONTINUITY_PREFLIGHT", "DEFERRED_LEARNING_CONTINUITY_BLOCKED"):
+        "deferred_learning",
+    ("PREFLIGHT", "OWNER_BUSY"): "deploy_owner",
+    ("COLD2_ROOTLESS_PREFLIGHT", "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED"):
+        "operator_pause",
+}
+LEARNING_SIGNATURES = {
+    ("scalping", "BLOCKED", "SQLITE_INTERRUPT", None),
+    ("paper_retrospective", "NO_VERIFICADO", "RETROSPECTIVE_QUERY_TIME_BUDGET", "OPERATION_RECONCILIATION"),
+    ("scalping", "BLOCKED", "SCALPING_RETROSPECTIVE_TIME_BUDGET", "REPORT_BUILD"),
+    ("counterfactual", "BLOCKED", "SQLITE_INTERRUPT", None),
+}
+RUNNER_PHASES = frozenset({"SOURCE_PRECHECK_PENDING", "PYTEST_PRECHECK_PENDING",
+                           "PYTEST_FINAL_RECEIPT_ABSENT", "PYTEST_IN_PROGRESS",
+                           "GOVERNED_SHARD_QUORUM_REJECTED", "GOVERNED_SHARD_IN_PROGRESS",
+                           "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED"})
+KNOWN_DEPLOY_PHASES = frozenset({key[0] for key in DEPLOY_SIGNATURES} | {"COMPLETE"})
+INTEGRAL_CHECKS = frozenset({"physical_and_initial_health", "installed_inventory",
+                             "critical_scheduler_bindings", "isolated_replay",
+                             "dashboard_playwright", "release_evidence"})
+
+
+def _object(pairs):
+    value = {}
+    for k, v in pairs:
+        if k in value:
+            rca._reject()
+        value[k] = v
+    return value
+
+
+def _finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        rca._reject()
+    return number
+
+
+def decode_receipt(receipt_bytes: bytes) -> dict:
+    """Bounded strict decoder, shared by the adapter and workflow scope view."""
+    if not isinstance(receipt_bytes, bytes) or not 0 < len(receipt_bytes) <= MAX_RECEIPT_BYTES:
+        rca._reject()
+    try:
+        receipt = json.loads(receipt_bytes, object_pairs_hook=_object,
+                             parse_constant=lambda _: rca._reject(), parse_float=_finite)
+    except (ValueError, UnicodeError, RecursionError):
+        rca._reject()
+    if not isinstance(receipt, dict) or receipt.get("schema") not in (DEPLOY, CODE_TESTS):
+        rca._reject()
+    return receipt
+
+
+def integral_audit(receipt: dict) -> tuple[str, tuple[str, ...]]:
+    """Only a bounded scope/state and allowlisted false predicates, never causes."""
+    phases = receipt.get("deployment_phases", {})
+    if not isinstance(phases, dict):
+        rca._reject()
+    if "integral_audit" not in phases:
+        return "NOT_OBSERVED", ()
+    row = phases["integral_audit"]
+    if not isinstance(row, dict):
+        rca._reject()
+    state = row.get("state")
+    if state not in ("BLOQUEADO", "VALIDADO_RUNTIME", "NO_VERIFICADO"):
+        rca._reject()
+    checks = row.get("checks", {})
+    if not isinstance(checks, dict) or any(
+            type(checks[k]) is not bool for k in checks if k in INTEGRAL_CHECKS):
+        rca._reject()
+    failed = tuple(sorted(k for k in INTEGRAL_CHECKS if checks.get(k) is False))
+    # audit_promotion emits exactly these six predicates and a validated
+    # physical receipt before it can claim VALIDADO_RUNTIME. A partial
+    # positive map is not a successful integral observation. Keep partial
+    # non-success evidence observable without promoting it to a causal code.
+    complete_success = set(checks) == INTEGRAL_CHECKS and all(
+        checks[k] is True for k in INTEGRAL_CHECKS)
+    if state == "VALIDADO_RUNTIME":
+        if not complete_success or receipt.get("state") != "VALIDADO_RUNTIME":
+            rca._reject()
+    elif complete_success:
+        rca._reject()
+    return state, failed
+
+
+DIAGNOSTIC_SCAN_SCHEMA = "rc6.ci.red-diagnostic-scan.v1"
+FAILED_BASE_LIMIT = 32
+SCAN_FIELDS = frozenset({"schema", "status", "complete", "shard_count", "attempted_shards", "subsets"})
+SUBSET_FIELDS = frozenset({"index", "scope", "status"})
+RED_FIELDS = frozenset({"reason", "completed_failed_subset", "failed_test_bases",
+                        "failed_test_bases_truncated", "test_failure_details"})
+
+
+def _diagnostic_scan(scan: object) -> tuple[list[dict], dict]:
+    if (not isinstance(scan, dict) or set(scan) != SCAN_FIELDS
+            or scan["schema"] != DIAGNOSTIC_SCAN_SCHEMA or scan["status"] != "RED"
+            or type(scan["complete"]) is not bool):
+        rca._reject()
+    complete = scan["complete"]
+    shard_count, attempted = scan["shard_count"], scan["attempted_shards"]
+    subsets = scan["subsets"]
+    if (type(shard_count) is not int or not 1 <= shard_count <= 64
+            or type(attempted) is not int or not 1 <= attempted <= shard_count
+            or not isinstance(subsets, list) or not 1 <= len(subsets) <= 2 * shard_count):
+        rca._reject()
+    seen = set()
+    events = []
+    red_subsets = truncated = bases_reported = missing_detail = 0
+    for row in subsets:
+        if not isinstance(row, dict) or not SUBSET_FIELDS <= row.keys():
+            rca._reject()
+        index, scope = row["index"], row["scope"]
+        if (type(index) is not int or not 0 <= index < shard_count
+                or scope not in rca.PYTEST_SUBSET_SCOPES or (index, scope) in seen):
+            rca._reject()
+        seen.add((index, scope))
+        if row["status"] == "PASS":
+            if set(row) != SUBSET_FIELDS:
+                rca._reject()
+            continue
+        if row["status"] != "RED" or set(row) != SUBSET_FIELDS | RED_FIELDS:
+            rca._reject()
+        red_subsets += 1
+        done, was_truncated = row["completed_failed_subset"], row["failed_test_bases_truncated"]
+        if type(done) is not bool or type(was_truncated) is not bool:
+            rca._reject()
+        if (complete and not done) or (done and row["reason"] != "SHARD_PYTEST_NONZERO"):
+            rca._reject()
+        info = {"scan_complete": complete, "subset_index": index, "subset_scope": scope,
+                "completed_failed_subset": done, "failed_test_bases_truncated": was_truncated}
+        bases, details = row["failed_test_bases"], row["test_failure_details"]
+        if (not isinstance(bases, list) or len(bases) > FAILED_BASE_LIMIT
+                or not isinstance(details, list) or len(details) > FAILED_BASE_LIMIT):
+            rca._reject()
+        checked_bases = [rca._pytest_base(base) for base in bases]
+        if len(set(checked_bases)) != len(checked_bases):
+            rca._reject()
+        by_base = {}
+        for detail in details:
+            if (not isinstance(detail, dict) or not {"test_base", "phase", "exception_type"} <= detail.keys()
+                    or set(detail) - rca.PYTEST_DETAIL_FIELDS):
+                rca._reject()
+            base = rca._pytest_base(detail["test_base"])
+            if base not in checked_bases or base in by_base:
+                rca._reject()
+            # Validate the boundary even for an incomplete subset; do not
+            # retain its test evidence unless the producer completed custody.
+            by_base[base] = rca._pytest_failure({**info, "completed_failed_subset": True, **detail})
+        if not done:
+            events.append(rca._pytest_failure(info))
+            continue
+        if was_truncated:
+            truncated += 1
+        for base in checked_bases:
+            bases_reported += 1
+            if base in by_base:
+                events.append(by_base[base])
+            else:
+                missing_detail += 1
+                events.append(rca._pytest_failure({**info, "test_base": base}))
+        if not checked_bases or was_truncated:
+            # A subset may be fully executed but its public diagnostic list
+            # bounded/truncated or unavailable. Preserve this explicit gap.
+            events.append(rca._pytest_failure(info))
+    indices = {index for index, _ in seen}
+    scopes = {scope for _, scope in seen}
+    if (len(indices) != attempted or (complete and attempted != shard_count)
+            or ("ALL" in scopes and len(scopes) != 1) or red_subsets == 0):
+        rca._reject()
+    return events, {"state": "COMPLETE" if complete else "PARTIAL", "attempted_shards": attempted,
+                    "shard_count": shard_count, "observed_subsets": len(subsets),
+                    "failed_subsets": red_subsets, "reported_test_bases": bases_reported,
+                    "test_bases_without_details": missing_detail, "truncated_subsets": truncated}
+
+
+def predeploy_diagnostic(receipt: dict) -> tuple[list[dict], dict]:
+    """An invalid/absent scan leaves the enclosing FAIL/UNKNOWN intact."""
+    if "diagnostic_scan" not in receipt:
+        return [], {"state": "ABSENT"}
+    if receipt.get("status") != "FAIL":
+        return [], {"state": "REJECTED"}
+    try:
+        return _diagnostic_scan(receipt["diagnostic_scan"])
+    except (rca.UnsafeRCAInput, TypeError, ValueError, RecursionError):
+        return [], {"state": "REJECTED"}
+
+
+def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | None = None) -> dict:
+    """Purely parse one exact receipt. Reject malformed or mismatched evidence."""
+    if not isinstance(metadata, dict) or set(metadata) != META_FIELDS:
+        rca._reject()
+    receipt = decode_receipt(receipt_bytes)
+    if expected_schema is not None and receipt["schema"] != expected_schema:
+        rca._reject()
+    digest = hashlib.sha256(receipt_bytes).hexdigest()
+    if digest != rca._hex(metadata["evidence_sha256"], 64):
+        rca._reject()
+    schema = receipt["schema"]
+    provenance = rca._receipt_provenance({"schema": schema, **{
+        key: metadata[key] for key in ("run_attempt", "job_id", "source_tree", "image_id")}})
+    run_id = rca._positive(metadata["run_id"])
+    sha = rca._hex(metadata["source_sha"], 40)
+    when, _ = rca._utc(metadata["timestamp_utc"])
+    if any(receipt.get(key) != metadata[key] for key in ("source_sha", "source_tree", "image_id")):
+        rca._reject()
+
+    def event(component, phase, state, code="UNKNOWN", contract=None, pytest_failure=None):
+        result = {"component": component, "error_code": code,
+                  "contract_version": contract or schema, "failure_phase": phase,
+                  "process_state": state, "family": "UNSPECIFIED", "schema_identity": schema,
+                  "run_id": run_id, "source_sha": sha, "timestamp_utc": when,
+                  "evidence_sha256": digest, "receipt_provenance": provenance}
+        if pytest_failure is not None:
+            result["pytest_failure"] = pytest_failure
+            if "test_base" in pytest_failure:
+                result["test_nodeid"] = pytest_failure["test_base"]
+        rca._event(result)
+        return result
+
+    events = []
+    if schema == CODE_TESTS:
+        status = receipt.get("status")
+        if status not in ("PASS", "FAIL") or (status == "PASS" and "diagnostic_scan" in receipt):
+            rca._reject()
+        if status == "FAIL":
+            phase = receipt.get("runner_phase")
+            # Test names/exception classes/locations alone aren't typed causes.
+            # Never emit raw names, paths, assertions or exception text.
+            runner_phase = phase if isinstance(phase, str) and phase in RUNNER_PHASES else "PYTEST_FAILURE"
+            failures, _ = predeploy_diagnostic(receipt)
+            if failures:
+                events.extend(event("predeploy_code_tests", runner_phase, "FAIL", pytest_failure=failure)
+                              for failure in failures)
+            else:
+                events.append(event("predeploy_code_tests", runner_phase, "FAIL"))
+    else:
+        if receipt.get("attempt") != f"{run_id}-{provenance['run_attempt']}":
+            rca._reject()
+        state = receipt.get("state")
+        if state not in ("BLOQUEADO", "NO_VERIFICADO", "VALIDADO_RUNTIME", "DESPLEGADO"):
+            rca._reject()
+        if state in ("BLOQUEADO", "NO_VERIFICADO"):
+            phase = receipt.get("phase")
+            phase = phase if isinstance(phase, str) and phase in KNOWN_DEPLOY_PHASES else "DEPLOY_FAILURE"
+            code = receipt.get("failure_signature")
+            code = code if isinstance(code, str) else None
+            component = DEPLOY_SIGNATURES.get((phase, code))
+            if (state == "BLOQUEADO" and component
+                    and receipt.get("transport_failure") == "HOST_COMMAND_FAILED"):
+                # Deferred custody's exact substate matters; a generic policy
+                # failure may be entirely legitimate and is kept UNKNOWN.
+                if component == "deferred_learning":
+                    continuity = receipt.get("deferred_deploy_continuity")
+                    if not isinstance(continuity, dict) or continuity.get("schema") != "rc6.deferred-deploy-continuity.v1" or continuity.get("state") != "UNBRIDGED_EVIDENCE":
+                        component = None
+                if component:
+                    events.append(event(component, phase, state, code))
+            relay = receipt.get("release_evidence")
+            if isinstance(relay, dict) and "learning_failure" in relay:
+                details = relay["learning_failure"]
+                if not learning_failure_receipt_valid(details, receipt):
+                    rca._reject()
+                if (state == "BLOQUEADO" and phase == "COMPLETE"
+                        and receipt.get("transport_failure") == "RELEASE_EVIDENCE_REFRESH_INCOMPLETE"
+                        and details["decode_state"] == "DECODED"
+                        and details["receipt_source_sha"] == sha
+                        and type(details["receipt_real_orders_sent"]) is int
+                        and details["receipt_real_orders_sent"] == 0
+                        and details["receipt_state"] == "PARTIAL"
+                        and details["receipt_result"] == "REFRESH_PARTIAL"
+                        and type(details["child_exit_code"]) is int and details["child_exit_code"] != 0
+                        and type(details["receipt_exit_code"]) is int and details["receipt_exit_code"] != 0
+                        and all(details["checks"].get(k) is False for k in ("child_exit", "exit_code", "result", "state"))
+                        and all(details["checks"].get(k) is True for k in
+                                ("receipt_decode", "object", "schema", "source", "release_sha", "known_at", "real_orders_sent"))):
+                    for name, row in sorted(details["components"].items()):
+                        if details["checks"].get(name) is not False:
+                            continue
+                        key = (name, row["state"], row["reason"], row["failure_phase"])
+                        typed = key in LEARNING_SIGNATURES and row["state_recognized"] is True
+                        events.append(event("learning_" + name,
+                                            (row["failure_phase"] or "UNSPECIFIED") if typed else "LEARNING_RELEASE_FAILURE",
+                                            row["state"] if typed else "NO_VERIFICADO",
+                                            row["reason"] if typed else "UNKNOWN", LEARNING))
+            if not events:
+                events.append(event("deploy", phase, state))
+        integral_state, failed = integral_audit(receipt)
+        # Physical success and integral success are independent. A blocked
+        # audit of a physically installed release must never disappear into
+        # an empty RCA report. A host failure propagated into the final audit
+        # without independent failed checks is already represented above.
+        if integral_state == "BLOQUEADO":
+            if failed:
+                for check in failed:
+                    events.append(event("integral_" + check, "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
+            elif state in ("VALIDADO_RUNTIME", "DESPLEGADO"):
+                events.append(event("deploy_integral_audit", "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
+    return {"schema_version": 1, "events": events}
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receipt", required=True, type=Path)
+    parser.add_argument("--metadata", required=True, type=Path)
+    parser.add_argument("--registry", type=Path, default=rca.REGISTRY_ROOT / "ops/policy/rc6-rca-signatures-v1.json")
+    args = parser.parse_args(argv)
+    try:
+        if not args.receipt.is_file() or args.receipt.is_symlink() or args.receipt.stat().st_size > MAX_RECEIPT_BYTES:
+            rca._reject()
+        metadata = rca._json_file(args.metadata, 4096)
+        events = normalize(args.receipt.read_bytes(), metadata)
+        result = rca.analyze(events, rca._json_file(args.registry, rca.MAX_REGISTRY_BYTES))
+    except (rca.UnsafeRCAInput, OSError, ValueError, TypeError, RecursionError):
+        print("RC6_RCA_TYPED_RECEIPT=REJECTED", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

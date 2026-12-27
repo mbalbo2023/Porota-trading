@@ -159,10 +159,17 @@ def test_observer_runtime_explicitly_enables_t1_policy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(manager, "DATA", tmp_path)
     (tmp_path / "diagnosticos").mkdir()
-    path = manager.observer_runtime_env()
-    text = path.read_text(encoding="utf-8")
-    assert "PAPER_T1_FULL_DATE_RELEASE=true\n" in text
-    assert path.stat().st_mode & 0o777 == 0o600
+    from scripts.porota_rootless_host import runtime_environments
+
+    with pytest.raises(SystemExit) as retired:
+        manager.observer_runtime_env()
+    assert retired.value.code == 79
+    assert not list((tmp_path / "diagnosticos").iterdir())
+    observer, dashboard = runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture-not-real"},
+                                               "a"*40, "b"*40)
+    assert observer["PAPER_T1_FULL_DATE_RELEASE"] == dashboard["PAPER_T1_FULL_DATE_RELEASE"] == "true"
+    assert observer["POROTA_RC6_MARKET_PROVIDER"] == "IOL_REST"
+    assert observer["REAL_ORDER_CAPABILITY"] == "BLOCKED"
 
 
 def test_mep_catalog_funding_isolated_from_labor_day_policy(tmp_path, monkeypatch):

@@ -119,6 +119,7 @@ def test_gateway_query_rejects_three_key_collisions_and_nonprimary(tmp_path):
 
 def test_one_unrepresentable_key_does_not_block_gateway_construction(tmp_path, monkeypatch):
     from bv_paper_runtime import _make_ppi_gateway_owner
+    from pytest import raises
 
     monkeypatch.setenv("POROTA_PPI_DIRECT_REST_RECOVERY", "1")
     store = PaperStore(str(tmp_path / "paper.sqlite"))
@@ -130,8 +131,11 @@ def test_one_unrepresentable_key_does_not_block_gateway_construction(tmp_path, m
         raise AssertionError("constructing the gateway must not touch provider transport")
 
     monkeypatch.setattr(store, "audit_http", unexpected_provider_audit)
-    owner = _make_ppi_gateway_owner(store)
-    assert owner.status()["state"] == "NOT_OPEN"
+    # The production factory must refuse even with the legacy override.
+    # Direct archive decoding still proves invalid aliases do not discard the
+    # independently valid historical query key, without a provider session.
+    with raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
+        _make_ppi_gateway_owner(store)
     rows, query_keys, _, attested = load_primary_ppi_catalog_snapshot(
         store.path, include_diagnostic_candidates=True)
     assert [row["ticker"] for row in rows] == [usable_key[0]]

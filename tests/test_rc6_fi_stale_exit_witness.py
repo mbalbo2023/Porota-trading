@@ -19,7 +19,7 @@ from rc6_iol_market_gateway import (
     FI_STALE_SCHEMA, IOLGatewayClient, IOLGatewayMarketReader, IOLMarketGateway,
     _fi_stale_digest, fi_stale_event_suffix,
 )
-from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 
 AT = datetime(2026, 11, 24, 14, 30, tzinfo=timezone.utc)
 IDENTITY = ("SYNTHB", "BONOS", "BYMA", "ARS", "A-24HS")

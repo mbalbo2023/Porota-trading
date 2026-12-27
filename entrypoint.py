@@ -5,6 +5,12 @@ política automática BYMA está activa, j_main.py se crea solo dentro de la
 ventana bursátil y se termina ordenadamente después del resumen de cierre.
 """
 
+# The default historical Docker image command is no longer authorized. The
+# canonical rootless compose names the three explicit IOL PAPER/SHADOW roles.
+# Refuse before dotenv, old secret validation or any child process.
+if __name__ == "__main__":
+    raise SystemExit("RC6_LEGACY_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")
+
 import os
 import signal
 import subprocess
@@ -80,14 +86,7 @@ def _publish_calendar_state(message):
 
 
 def _start_bot():
-    proc = subprocess.Popen([sys.executable, "j_main.py"])
-    try:
-        with open(PID_FILE, "w", encoding="utf-8") as f:
-            f.write(str(proc.pid))
-    except OSError as e:
-        print("entrypoint: no se pudo escribir el pidfile "
-              f"({e}) — no bloquea el arranque.", flush=True)
-    return proc
+    raise RuntimeError("RC6_LEGACY_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")
 
 
 def _notify_telegram(message):
@@ -105,6 +104,8 @@ def _notify_telegram(message):
 
 
 def main():
+    raise RuntimeError("RC6_LEGACY_ENTRYPOINT_DISABLED_USE_DEPLOY_V2")
+    # Historical implementation retained below for source audit only.
     os.makedirs(os.path.dirname(PID_FILE) or ".", exist_ok=True)
     _validate_configuration()
 

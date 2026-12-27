@@ -60,19 +60,30 @@ class BymaLateSourceTest(unittest.TestCase):
                 CREATE TABLE financial_instrument_catalog (
                     ticker TEXT, instrument_type TEXT, market TEXT,
                     currency TEXT, settlement TEXT, settlement_source TEXT,
-                    status TEXT);
+                    status TEXT, last_seen_at TEXT);
+                CREATE TABLE iol_catalog_receipts(
+                    ticker TEXT, instrument_type TEXT, market TEXT, currency TEXT, settlement TEXT,
+                    asset_received_at TEXT, settlement_received_at TEXT, asset_sha256 TEXT,
+                    settlement_sha256 TEXT, rejected_at TEXT,
+                    PRIMARY KEY(ticker,instrument_type,market,currency,settlement));
             """)
 
     def insert(self, ticker, family, settlement="A-24HS", *, market="BYMA",
-               currency="ARS", source="PPI_FIELD", status="AVAILABLE"):
+               currency="ARS", source="PPI_FIELD", status="AVAILABLE", native=False):
+        from rc6_iol_catalog_receipt import CatalogReceipt, persist
+        key = (ticker, family, market, currency, settlement)
+        stamp = local(2, 15).isoformat()
         with sqlite3.connect(self.db) as connection:
-            connection.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)",
-                               (ticker, family, market, currency, settlement, source, status))
+            connection.execute("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?)",
+                               (*key, source, status, local(2, 12).isoformat()))
+            if native:
+                persist(connection, CatalogReceipt(key, stamp, stamp, "a"*64, "b"*64), local(2, 16))
 
     def eligible(self, *, scope="OPERATIONAL", env=None):
         with patch.object(collector, "DEFAULT_DB", str(self.db)), patch.dict(
                 os.environ, {"POROTA_IOL_SHADOW_UNIVERSE": "",
-                             "POROTA_IOL_EVIDENCE_UNIVERSE": "", **(env or {})}, clear=False):
+                             "POROTA_IOL_EVIDENCE_UNIVERSE": "", **(env or {})}, clear=False), patch.object(
+                             collector, "DEFAULT_ROOT", self.market):
             return collector._late_verified_universe_with_source(local(2, 17), scope)
 
     def test_effective_date_and_segment_specific_close(self):
@@ -86,41 +97,44 @@ class BymaLateSourceTest(unittest.TestCase):
         for family in ("ACCIONES", "CEDEARS", "OPCIONES"):
             self.assertTrue(windows.is_verified_late_contract_window(
                 local(2, 17), family=family, market="BYMA",
-                settlement="A-24HS", settlement_source="PPI_FIELD"))
+                settlement="A-24HS", native_receipt=True))
         for family, settlement, market, source in (
-            ("ACCIONES", "INMEDIATA", "BYMA", "PPI_FIELD"),
+            ("ACCIONES", "A-24HS", "BYMA", "PPI_FIELD"),
+            ("ACCIONES", "INMEDIATA", "BYMA", "IOL_NATIVE_RECEIPT"),
             ("ACCIONES", "A-24HS", "BYMA", "REQUEST_CANDIDATE"),
-            ("ACCIONES", "A-24HS", "NASDAQ", "PPI_FIELD"),
-            ("BONOS", "A-24HS", "BYMA", "PPI_FIELD"),
-            ("CAUCIONES", "A-24HS", "BYMA", "PPI_FIELD"),
-            ("FUTUROS", "A-24HS", "BYMA", "PPI_FIELD"),
-            ("FUTUROS_DOLAR", "A-24HS", "BYMA", "PPI_FIELD"),
+            ("ACCIONES", "A-24HS", "NASDAQ", "IOL_NATIVE_RECEIPT"),
+            ("BONOS", "A-24HS", "BYMA", "IOL_NATIVE_RECEIPT"),
+            ("CAUCIONES", "A-24HS", "BYMA", "IOL_NATIVE_RECEIPT"),
+            ("FUTUROS", "A-24HS", "BYMA", "IOL_NATIVE_RECEIPT"),
+            ("FUTUROS_DOLAR", "A-24HS", "BYMA", "IOL_NATIVE_RECEIPT"),
         ):
             self.assertFalse(windows.is_verified_late_contract_window(
                 local(2, 17), family=family, market=market,
-                settlement=settlement, settlement_source=source))
+                settlement=settlement, native_receipt=source == "IOL_NATIVE_RECEIPT",
+                settlement_source=source))
 
     def test_late_catalog_requires_exact_identity_and_filters_collisions(self):
-        self.insert("AAA", "ACCIONES")
+        self.insert("AAA", "ACCIONES", native=True)
         self.insert("AAA", "ACCIONES", "INMEDIATA")  # allowed T+1 remains exact
-        self.insert("AAPL", "CEDEARS")
-        self.insert("CALL1", "OPCIONES")
+        self.insert("AAPL", "CEDEARS", source="REQUEST_CANDIDATE", native=True)
+        self.insert("CALL1", "OPCIONES", native=True)
         self.insert("CI", "ACCIONES", "INMEDIATA")
-        self.insert("BOND", "BONOS")
+        self.insert("BOND", "BONOS", native=True)
         self.insert("PESO1", "CAUCIONES")
         self.insert("DLR", "FUTUROS")
         self.insert("UNVERIFIED", "ACCIONES", source="REQUEST_CANDIDATE")
+        self.insert("LEGACY_ONLY", "ACCIONES")
         self.insert("MISSING_CURRENCY", "ACCIONES", currency="UNKNOWN")
         self.insert("FOREIGN", "ACCIONES", market="NASDAQ")
-        self.insert("AMBIG", "ACCIONES", currency="ARS")
+        self.insert("AMBIG", "ACCIONES", currency="ARS", native=True)
         self.insert("AMBIG", "ACCIONES", currency="USD")
         self.assertEqual(self.eligible(),
-                         (["AAA", "AAPL", "CALL1"], "PPI_EXACT_BYMA_T1_LATE_SESSION"))
+                         (["AAA", "AAPL", "CALL1"], "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION"))
         self.assertEqual(self.eligible(env={"POROTA_IOL_SHADOW_UNIVERSE": "AAA,CI,DLR"}),
-                         (["AAA"], "PPI_EXACT_BYMA_T1_LATE_SESSION"))
+                         (["AAA"], "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION"))
         self.assertEqual(self.eligible(scope="AUDIT_ALL", env={
             "POROTA_IOL_EVIDENCE_UNIVERSE": "CALL1,BOND,DLR"}),
-            (["CALL1"], "PPI_EXACT_BYMA_T1_LATE_SESSION"))
+            (["CALL1"], "IOL_NATIVE_EXACT_BYMA_T1_LATE_SESSION"))
 
     def test_no_catalog_or_verified_identity_means_no_oauth_construction(self):
         with patch.object(collector, "DEFAULT_DB", str(self.db)), patch.object(
@@ -132,7 +146,7 @@ class BymaLateSourceTest(unittest.TestCase):
             self.assertEqual(list(self.market.iterdir()), [])
 
     def test_verified_late_main_uses_only_t1_and_no_refresh_client(self):
-        self.insert("AAA", "ACCIONES")
+        self.insert("AAA", "ACCIONES", native=True)
         self.insert("CI", "ACCIONES", "INMEDIATA")
         observed = []
 

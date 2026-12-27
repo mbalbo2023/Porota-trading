@@ -8,6 +8,7 @@ from cr_pending_settlement_diagnostics_hf6 import TZ, receipt_page
 from .components import definition_list, e, fields, notice
 from .paper_evidence import clock
 from .projection import Page, age, decimal_amount, utc_clock
+from .wealth_risk import currency_risk, portfolio_cut_status
 from .view_common import (render_table, BALANCES, BALANCE_DETAIL, DAILY_RISK,
                           POSITIONS, POSITION_DETAIL, PERFORMANCE, PERFORMANCE_DETAIL)
 
@@ -140,6 +141,14 @@ def exposure_breakdown(p, balance):
         result = {"fund_pending": str(funds["committed"]), "fund_assets": str(funds["exposure"]),
                   "fund_redeeming": str(funds["redeeming"]), "future_margin": str(futures["collateral"]),
                   "spot_residual": str(residual),
+                  # Separate economic risk from the capital included in NAV.
+                  "future_notional": str(futures["exposure"]),
+                  "future_margin_deficit": str(futures["margin_deficit"]),
+                  "future_unrealized": str(futures["unrealized"]),
+                  "future_stale": futures["stale"], "future_carry": futures["carry"],
+                  "fund_stale": funds["stale"], "fund_unpriced": funds["unpriced"],
+                  "future_quality": ("Marca vencida o exposición de otra rueda" if futures["stale"] or futures["carry"]
+                                     else "Sin alerta en el corte de futuros"),
                   "fund_quality": ("Importe histórico sin NAV acreditado" if funds["unpriced"] else
                                    "Marca vencida" if funds["stale"] else "Sin alerta de valuación FCI")}
         # Replay status at the same cut. A later redemption cannot remove a holding.
@@ -165,36 +174,79 @@ def exposure_breakdown(p, balance):
         return result
     except (ValueError, KeyError, TypeError, ArithmeticError, OSError, sqlite3.Error):
         return {}
+    except RuntimeError as exc:
+        if str(exc) != "FUTURES_PARENT_SCHEMA_REQUIRED":
+            raise
+        return {}
 
 
 def portfolio_bridge(p):
     """Whole-currency amounts stay separate from the paginated spot inventory."""
     sections = []
-    for row in p.balances().rows:
+    balances = p.balances()
+    cut = portfolio_cut_status(balances.rows, p.now)
+    cut_fields = fields("cut_state|Integridad del corte patrimonial;common_cut|Reloj común|datetime;"
+                        "observed_currencies|Monedas observadas;missing_currencies|Monedas sin asiento;"
+                        "fx_consolidation|Patrimonio consolidado con FX")
+    for row in balances.rows:
         if p.filters.get("currency") and row["currency"] != p.filters["currency"]:
             continue
         parts = exposure_breakdown(p, row)
+        stress = currency_risk(row, parts, p.now)
         summary = fields("measured_at|Corte del patrimonio|datetime;cash|Caja disponible|exact_cash;"
-                         "pending_proceeds|Cobros pendientes|exact_cash;exposure|Exposición total|exact_cash;"
+                         "pending_proceeds|Cobros pendientes|exact_cash;exposure|Capital invertido o reservado|exact_cash;"
                          "caucion_principal|Principal en cauciones|exact_cash;caucion_accrued|Devengado de cauciones|exact_cash;"
                          "futures_unrealized_pnl|PnL no realizado de futuros|exact_cash;"
                          "equity|Patrimonio PAPER|exact_cash;reconciliation_state|Conciliación;"
-                         "reconciliation_delta|Diferencia del asiento|exact_cash")
+                         "reconciliation_delta|Diferencia del asiento|exact_cash;"
+                         "valuation_state|Calidad de valuación del corte;freshness|Vigencia del corte")
         breakdown = fields("spot_residual|Posiciones spot por diferencia|exact_cash;"
                            "future_margin|Garantía de futuros|exact_cash;fund_pending|FCI comprometido|exact_cash;"
                            "fund_assets|FCI en tenencia|exact_cash;fund_redeeming|FCI en rescate|exact_cash;"
-                           "fund_states|Estados FCI y plazo de rescate;fund_quality|Calidad de la marca FCI")
+                           "fund_states|Estados FCI y plazo de rescate;fund_quality|Calidad de la marca FCI;"
+                           "future_notional|Nocional bruto de futuros al corte (fuera del patrimonio)|exact_cash;"
+                           "future_margin_deficit|Déficit de garantía de futuros al corte|exact_cash;"
+                           "future_quality|Calidad del nocional de futuros")
+        scenario = fields("scenario_state|Estado de la sensibilidad;scenario_spot_loss|Merma del valor spot (10%)|exact_cash;"
+                          "scenario_fund_loss|Merma FCI en tenencia o rescate (5%)|exact_cash;"
+                          "scenario_future_loss|Movimiento adverso por posición futura (10%)|exact_cash;"
+                          "scenario_loss|Merma hipotética del patrimonio|exact_cash;"
+                          "scenario_loss_percent|Merma sobre patrimonio positivo|percent;"
+                          "scenario_nav|Patrimonio tras sensibilidad|exact_cash;"
+                          "future_variation_beyond_collateral|Variación adversa que excedería garantía registrada|exact_cash")
         sections.append(f"<h3>{e(row['currency'])} · cartera completa</h3>" + definition_list(row, summary)
                         + (definition_list({**row, **parts}, breakdown) if parts else
-                           notice("El ledger no acredita la composición de la exposición en este corte.")))
+                           notice("El ledger no acredita la composición de la exposición en este corte."))
+                        + definition_list({**row, **stress}, scenario))
     if not sections:
-        return notice("Sin un asiento de patrimonio verificable para desglosar la exposición.")
-    return ("<section class='panel'><h2>Composición de la exposición y conciliación PAPER</h2>"
-            "<p>La exposición incluye posiciones spot, garantías de futuros y FCI. La caja, los cobros pendientes, "
+        sections.append(notice("Sin un asiento de patrimonio verificable para desglosar la exposición."))
+    return ("<section class='panel'><h2>Riesgo patrimonial integral PAPER · observación</h2>"
+            + definition_list(cut, cut_fields)
+            + "<p>No se suman ARS, USD, USD_MEP y USD_CCL: falta una conversión FX aprobada para este corte. "
+            "Un corte común no acredita por sí mismo precios actuales ni liquidación efectiva.</p>"
+            "<h3>Composición de la exposición y conciliación PAPER</h3>"
+            "<p>El capital invertido o reservado incluye posiciones spot, garantías de futuros y FCI. No mide exposición económica nocional, bruta o neta de derivados. No es un límite de pérdida. La caja, los cobros pendientes, "
             "las cauciones y el PnL de futuros se computan por separado una sola vez.</p>"
+            "<p>La sensibilidad es una prueba aritmética sobre importes del corte: -10% al valor spot, "
+            "-5% al FCI en tenencia/rescate y 10% adverso por posición futura sobre nocional bruto (largo o corto). "
+            "No es una caída de subyacentes, un pronóstico ni un límite de pérdida. No supone el rescate ni la cobranza "
+            "inmediatos, no modela costos de liquidación, insolvencias, correlaciones, opciones no lineales o el riesgo "
+            "de FCI comprometido. La variación que excede garantía no equivale al cálculo contractual de margen.</p>"
             + "".join(sections) +
-            "<p><a href='/trading/tesoreria'>Tenencias y rescates FCI</a> · "
-            "<a href='/trading/cauciones'>Vencimientos de cauciones</a></p></section>")
+            "<h3>Liquidez, obligaciones y horizonte</h3>"
+            "<p>Corto plazo: sólo la caja disponible es caja; cobros pendientes, cauciones, garantías, suscripciones "
+            "y rescates FCI no se liberan por una proyección. Consultá sus recibos, términos y vencimientos; "
+            "la liquidez de salida exige el libro de la variante (BID largo / ASK corto).</p>"
+            "<p>1, 3 y 12 meses o más: los historiales por instrumento no acreditan un mandato patrimonial, "
+            "una obligación futura, ni el porcentaje de cartera asignado a un objetivo. Escalera consolidada "
+            "de caja y pasivos por vencimiento, concentración por emisor/subyacente, duración/DV01 de deuda, "
+            "descomposición de fondos, factores, volatilidad, crédito y escenarios correlacionados no acreditados: faltan recibos homogéneos para medirlos. No se infieren valores cero ni se modifica una política de cierre.</p>"
+            "<p><a href='/riesgo'>Caja y recibos por moneda</a> · "
+            "<a href='/riesgo/liquidez'>Liquidez y supervisión de salidas</a> · "
+            "<a href='/trading/tesoreria'>Tenencias y rescates FCI</a> · "
+            "<a href='/trading/cauciones'>Vencimientos de cauciones</a> · "
+            "<a href='/trading?inversion=cartera&amp;horizonte=12'>Historial por instrumento a 12 meses</a>"
+            "</p></section>")
 
 
 def _reserved_funds(p):
@@ -392,7 +444,9 @@ def render(p, destination, tab):
         return render_table(p, destination, tab, balances, "Patrimonio y caja PAPER por moneda", BALANCES, balance_detail,
                             identity=False, evidence=False,
                             note="Cada patrimonio se coteja con caja disponible, cobros a liquidar, exposición, capital y "
-                                 "devengamiento de cauciones y PnL no realizado de futuros del mismo asiento.") + links + fund_risk_panel(p)
+                                 "devengamiento de cauciones y PnL no realizado de futuros del mismo asiento.") + links + (
+                                "<p><a class='button' href='/riesgo/exposicion'>Evaluar riesgo patrimonial, liquidez y horizonte</a></p>"
+                            ) + fund_risk_panel(p)
     if tab == "limites":
         def detail(row):
             columns = fields("baseline_equity|Patrimonio base diario|money;last_equity|Patrimonio evaluado|money;daily_loss|Pérdida neta diaria medida|money;latch_state|Activación del límite;detail|Motivo de DailyRisk;evaluated_at|Evaluado|datetime;source|Fuente")
@@ -401,7 +455,7 @@ def render(p, destination, tab):
             return columns
         return render_table(p, destination, tab, p.risk(), "Límites diarios PAPER por moneda", DAILY_RISK, detail,
                             identity=False, evidence=False,
-                            note="DailyRisk evalúa la pérdida diaria de valuación y el resultado realizado por moneda. Los topes de estrategia y familia figuran en los recibos de admisión de cada operación (trade_gate_evaluations).") + fund_risk_panel(p)
+                            note="DailyRisk publica la pérdida diaria por moneda. El estado del productor no certifica por sí solo la base de cálculo ni el riesgo patrimonial agregado. El límite duro activa protección; no garantiza una pérdida máxima. Los topes de estrategia y familia figuran en los recibos de admisión (trade_gate_evaluations).") + fund_risk_panel(p)
     if tab == "exposicion":
         currency = p.filters.get("currency")
         scope = (f"Moneda de la exposición <strong>{e(currency)}</strong> · "
@@ -422,12 +476,15 @@ def render(p, destination, tab):
         return render_exit_liquidity(p, destination, tab)
     if tab == "pnl":
         detail = tuple(field for field in PERFORMANCE_DETAIL if field.key not in {"drawdown", "holding_time"})
-        return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres PAPER", PERFORMANCE, detail,
+        return render_table(p, destination, tab, p.performance(), "PnL por moneda · cierres PAPER · ledger de posiciones", PERFORMANCE, detail,
                             identity=False, evidence=False,
-                            note="El ledger de simulación PAPER atribuye el resultado realizado y los costos por estrategia, familia y moneda. El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
+                            note="El ledger paper_positions atribuye el resultado realizado y los costos por estrategia, familia y moneda. "
+                                 "No suma las cauciones liquidadas de su ledger nativo ni mide el patrimonio completo. "
+                                 "El promedio neto por cierre es histórico, no un pronóstico. El resultado de cierres no es drawdown patrimonial.") + (
                             "<p><a class='button' href='/analitica/contrafactuales?channel=rendimiento'>Consultar drawdown de cartera PAPER ARS · Rendimiento real</a></p>")
     return render_table(p, destination, tab, event_risk_page(p), "Event Risk · observación SHADOW",
                         fields("symbol|Identidad;mode|Canal|status;state|Evento|status;as_of|Reloj del evento|datetime;reason|Motivo"),
                         fields("decision_effect|Efecto;source|Fuente;cut_at|Reloj del corte|datetime"),
                         identity=False, evidence=False,
                         note="El corte identificado por la fuente conserva su autoridad observacional.")
+

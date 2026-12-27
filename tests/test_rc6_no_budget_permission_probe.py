@@ -1,4 +1,23 @@
+import builtins
+import sqlite3
+
+import ac_db
+import pytest
+
 import m_instrument_universe as universe
+@pytest.fixture(autouse=True)
+def isolated_sdk_free_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(ac_db, "connect_raw", lambda: sqlite3.connect(tmp_path / "probe.sqlite"))
+    original = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        if name.split(".")[0] in {"ppi_client", "signalrcoreppi", "c_ppi_client"}:
+            pytest.fail("read-only permission metadata must not import legacy SDK")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+
+
 class Client:
     def __init__(self): self.calls=[]
     def search_instruments(self,t): self.calls.append(('search',t)); return [{'ticker':'TEST'}]

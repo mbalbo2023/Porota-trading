@@ -407,7 +407,7 @@ class SourceBridgeControlTests(unittest.TestCase):
         manifest = json.loads((root / ".github/control-ci-scopes.json").read_text())
         old_paths = manifest["current_control"] + manifest["historical_control"]
         self.assertEqual(len(set(old_paths)), 94)
-        self.assertEqual(len(manifest["historical_control"]), 5)
+        self.assertEqual(len(manifest["historical_control"]), 19)
         with tempfile.TemporaryDirectory() as scratch:
             active = Path(scratch) / "active"
             old = Path(scratch) / "old"
@@ -416,6 +416,10 @@ class SourceBridgeControlTests(unittest.TestCase):
                     target = base / path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.touch()
+            for name in scope._RESTORED_PRODUCT_BLOBS:
+                target = active / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((root / name).read_bytes())
             mf = active / ".github/control-ci-scopes.json"
             mf.parent.mkdir()
             mf.write_text(json.dumps(manifest))
@@ -430,7 +434,7 @@ class SourceBridgeControlTests(unittest.TestCase):
             with patch.object(scope, "classify", return_value="CONTROL_PLANE_ONLY"), \
                  patch.object(scope, "_git_output", side_effect=git):
                 current, history = scope.control_scope_inventory(active, old)
-                self.assertEqual(len(current), 92)
+                self.assertEqual(len(current), 78)
                 self.assertIn("tests/test_porota_docs_authority.py", current)
                 self.assertEqual(set(history), scope._HISTORICAL_ONLY)
                 for bad in (dict(manifest, current_control=manifest["current_control"][:-1]),
@@ -440,6 +444,172 @@ class SourceBridgeControlTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "SCOPE_INVENTORY_UNVERIFIED"):
                         scope.control_scope_inventory(active, old)
 
+
+    def test_collision_scope_rejects_changed_current_product_or_legacy_source(self):
+        from scripts import rc6_main_ci_scope as scope
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as scratch:
+            active, old = Path(scratch) / "current", Path(scratch) / "old"
+            for name in scope._RESTORED_PRODUCT_BLOBS:
+                target = active / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((root / name).read_bytes())
+            for name in scope._COLLISION_HISTORICAL_MODULES - scope._RESTORED_PRODUCT_BLOBS.keys():
+                for base in (active, old):
+                    target = base / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("original historical test")
+            scope.verify_collision_source(active, old)
+            product = active / next(iter(scope._RESTORED_PRODUCT_BLOBS))
+            before = product.read_bytes()
+            product.write_bytes(before + b"# drift")
+            with self.assertRaisesRegex(ValueError, "RESTORED_PRODUCT_BLOB_DRIFT"):
+                scope.verify_collision_source(active, old)
+            product.write_bytes(before)
+            legacy = active / next(iter(scope._COLLISION_HISTORICAL_MODULES - scope._RESTORED_PRODUCT_BLOBS.keys()))
+            legacy.write_text("new current test is not covered by the historical blob")
+            with self.assertRaisesRegex(ValueError, "LEGACY_COLLISION_SOURCE_DRIFT"):
+                scope.verify_collision_source(active, old)
+
+    def test_dual_suite_source_plan_rejects_stale_or_hidden_current_product(self):
+        import json
+        import shutil
+        from scripts import rc6_dual_suite_plan as dual
+        from scripts import rc6_main_ci_scope as scope
+        root = Path(__file__).resolve().parents[1]
+        plan = dual.strict_json((root / dual.POLICY).read_bytes())
+        report = dual.verify_source(root)
+        self.assertEqual((report["current_modules"], report["historical_whole_modules"],
+                          report["historical_explicit_nodes"], report["historical_nodes_inside_whole_module"]),
+                         (78, 19, 95, 9))
+        self.assertFalse(report["application_exclusions_activated"])
+        proposed = set(dual.local_diagnostic_args(root))
+        self.assertEqual(len(proposed), 91)
+        self.assertFalse(proposed & {"--ignore=" + p for p in plan["product_shared_preserved"]})
+        from scripts import porota_ci, rc6_ci_parallel_runner as parallel
+        direct, retired = porota_ci._policy(root)
+        self.assertEqual(parallel._test_args(root), [".", *direct])
+        self.assertEqual(set(direct), proposed | {"--ignore=tests/test_rc6_fund_native_paper.py"})
+        self.assertTrue(retired)
+        self.assertTrue(dual.release_receipt_blocked(root))
+        self.assertIn("tests/test_rc6_main_pr_governance.py", plan["future_control"]["current_modules"])
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = Path(scratch)
+            paths = {r["path"] for r in plan["source_inventory"]} | set(scope._RESTORED_PRODUCT_BLOBS)
+            paths |= {dual.POLICY, dual.CONTROL, "ops/policy/porota-policy.yaml",
+                      "ops/policy/test-policy.yaml", "ops/policy/retired-release-tests.json",
+                      "ops/policy/sdk-archive-tests.json"}
+            paths |= {entry["successor"] for entry in retired.values()}
+            import yaml
+            exemptions = yaml.safe_load((root / "ops/policy/test-policy.yaml").read_text())["productive_scope"]["exclusions"]
+            paths |= {entry[field] for entry in exemptions for field in ("path", "successor")}
+            for name in paths:
+                dst = fixture / name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / name, dst)
+            self.assertEqual(dual.verify_source(fixture), report)
+            self.assertEqual(dual.source_engineering_retired(fixture), sorted(retired))
+            from unittest.mock import patch
+            receipt_path = fixture / "source-only-must-not-grant-release.json"
+            identity = {"source_sha": "a" * 40, "source_tree": "b" * 40,
+                        "image_id": "sha256:" + "c" * 64}
+            with patch.object(porota_ci.subprocess, "run") as execute:
+                blocked = porota_ci.run_code_tests(fixture, receipt_path, identity)
+            execute.assert_not_called()
+            self.assertEqual(blocked["status"], "FAIL")
+            self.assertEqual(blocked["runner_phase"], "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
+            # Not even exact source planning can self-admit the release runner.
+            self.assertEqual(json.loads(receipt_path.read_text()), blocked)
+            path = fixture / "tests/test_rc6_main_pr_governance.py"
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n# drift")
+            with self.assertRaisesRegex(dual.PartitionHold, "PLAN_MISMATCH"):
+                dual.verify_source(fixture)
+            path.write_bytes(original)
+            manifest = fixture / dual.POLICY
+            altered = dual.strict_json(manifest.read_bytes())
+            altered["application_discovery"]["proposed_control_only"].append(
+                "tests/test_rc6_ci_release_required_guard.py")
+            manifest.write_text(json.dumps(altered))
+            with self.assertRaisesRegex(dual.PartitionHold, "PLAN_MISMATCH"):
+                dual.verify_source(fixture)
+            shutil.copyfile(root / dual.POLICY, manifest)
+            policy = fixture / "ops/policy/test-policy.yaml"
+            policy.write_text(policy.read_text().replace(
+                "tests/test_rc6_fund_native_paper.py", "tests/test_rc6_ci_release_required_guard.py"))
+            with self.assertRaisesRegex(dual.PartitionHold, "EXCLUSIONS_ACTIVATED_OR_DRIFT"):
+                dual.verify_source(fixture)
+
+    def test_selector_fingerprint_independent_of_parser_abi_and_preserves_bytes(self):
+        import ast
+        from scripts import rc6_dual_suite_plan as dual
+        path = "tests/test_example.py"
+        source = (b"class TestOuter:\r\n"
+                  b"    @decorate(1)\r\n"
+                  b"    async def test_case(self):\r\n"
+                  b"        assert 1 == 1\r\n"
+                  b"def test_top():\r\n"
+                  b"    pass\r\n")
+        expected = {path + "::TestOuter::test_case": dual.digest(b"".join(source.splitlines(True)[1:4])),
+                    path + "::test_top": dual.digest(b"".join(source.splitlines(True)[4:6]))}
+        self.assertEqual(dual.selectors(path, source), expected)
+        # Reproduce the CPython 3.11 AST field geometry on newer interpreters.
+        # Adding/removing a non-semantic empty AST field must never change a
+        # source attestation; no substitution of the source bytes is permitted.
+        for node_type in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            original = node_type._fields
+            other = tuple(key for key in original if key != "type_params")
+            if other == original:
+                other += ("type_params",)
+            with patch.object(node_type, "_fields", other):
+                self.assertEqual(dual.selectors(path, source), expected)
+        for changed in (source.replace(b"decorate(1)", b"decorate(2)"),
+                        source.replace(b"1 == 1", b"1 == 2")):
+            result = dual.selectors(path, changed)
+            self.assertEqual(result.keys(), expected.keys())
+            self.assertNotEqual(result[path + "::TestOuter::test_case"], expected[path + "::TestOuter::test_case"])
+            self.assertEqual(result[path + "::test_top"], expected[path + "::test_top"])
+        with self.assertRaisesRegex(dual.PartitionHold, "TEST_DEFINITION_UNVERIFIED"):
+            dual.selectors(path, b"def test_generic[T](): pass\n")
+
+    def test_dual_suite_repin_uses_durable_origins_and_preserves_partition(self):
+        from scripts import rc6_dual_suite_plan as dual
+        root = Path(__file__).resolve().parents[1]
+        plan = dual.strict_json((root / dual.POLICY).read_bytes())
+        historical = {row["path"]: row["source_blob"] for row in plan["source_inventory"]}
+        # Real GitHub #322 product overlap is four paths; two reviewed current
+        # control guards deliberately have dual coverage. A repin must not
+        # alter either set, even if the previous ephemeral workspace is lost.
+        product = {path: "a" * 40 for path in dual.OVERLAP - dual.ADDED_DUAL_COVERAGE}
+        compact = {path: "b" * 40 for path in dual.OVERLAP}
+        previous = deepcopy(plan)
+        previous["schema"] = "rc6.dual-suite-plan.v2"
+        origins = {
+            (dual.HISTORY, dual.HISTORY_TREE): historical,
+            (dual.PRODUCT, dual.PRODUCT_TREE): product,
+            (dual.COMPACT, dual.COMPACT_TREE): compact,
+            (dual.SOURCE, dual.SOURCE_TREE): {},
+        }
+        self.assertEqual(dual.PRODUCT, "f7cdd37b0c8d73d7ad56a4572742714acb1141d3")
+        self.assertEqual(dual.COMPACT, "825e0de344424d472569d41fbe764f8a823b77af")
+        self.assertEqual(dual.SOURCE, "9c763a93659d5dd8e11d33af1f7f40ca71ae5251")
+        def regenerate(prior):
+            with patch.object(dual, "_tree", side_effect=lambda _, sha, tree: origins[(sha, tree)]) as trees, \
+                    patch.object(dual, "_git", return_value=json.dumps(prior).encode()) as git, \
+                    patch.object(dual, "PREVIOUS_PLAN_SHA256", dual.canonical_digest(prior)), \
+                    patch.object(dual, "_source_bound_plan", return_value=plan):
+                result = dual.build_plan(root)
+                self.assertEqual(trees.call_count, 4)
+                git.assert_called_once_with(root, "show", dual.SOURCE + ":" + dual.POLICY)
+                return result
+        self.assertEqual(regenerate(previous), plan)
+        altered = deepcopy(previous)
+        altered["future_control"]["current_modules"].pop()
+        with self.assertRaisesRegex(dual.PartitionHold, "PRIOR_SCOPE_CHANGED"):
+            regenerate(altered)
+        product["tests/test_rc6_main_pr_governance.py"] = "f" * 40
+        with self.assertRaisesRegex(dual.PartitionHold, "PRODUCT_OVERLAP_CHANGED"):
+            regenerate(previous)
 
     def test_partition_custody_first_and_both_attempted_with_no_false_green(self):
         from scripts import rc6_main_ci_scope as scope
@@ -534,11 +704,17 @@ class SourceBridgeControlTests(unittest.TestCase):
         from types import SimpleNamespace
         import json
         nodes = scope._HISTORICAL_WORKFLOW_CASES
-        self.assertEqual(len(nodes), 104)
-        self.assertEqual(len(set(nodes)), 104)
+        self.assertEqual(len(nodes), 95)
+        self.assertEqual(len(set(nodes)), 95)
+        original = scope._ORIGINAL_HISTORICAL_WORKFLOW_CASES
+        self.assertEqual(len(set(original)), 104)
+        whole = set(original) - set(nodes)
+        self.assertEqual(len(whole), 9)
+        self.assertTrue(all(n.split("::", 1)[0] in scope._COLLISION_HISTORICAL_MODULES
+                            for n in whole))
         manifest = json.loads((Path(__file__).resolve().parents[1] /
                                ".github/control-ci-scopes.json").read_text())
-        self.assertEqual(manifest["historical_workflow_contracts"], list(nodes))
+        self.assertEqual(manifest["historical_workflow_contracts"], list(original))
         suffix = SimpleNamespace(nodeid=nodes[0] + "_other_test")
         items = [SimpleNamespace(nodeid=n) for n in nodes] + [suffix]
         observed = []

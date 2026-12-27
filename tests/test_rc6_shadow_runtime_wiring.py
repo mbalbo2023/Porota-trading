@@ -300,6 +300,8 @@ def test_exclusive_evidence_lock_alias_and_quota_never_overwrite_input(tmp_path)
 def test_canonical_child_entry_never_constructs_trading_store(tmp_path, monkeypatch):
     import bv_paper_runtime as runtime
     import rc6_shadow_runtime.worker as worker_module
+    # Exercise the actual approved child entry, not the retired provider gate.
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     store, _ = make_store(tmp_path)
     monkeypatch.setenv("PAPER_V17_DB_PATH", store.path)
     monkeypatch.setattr(runtime, "runtime_store", lambda *a, **kw: pytest.fail("Trading init forbidden"))
@@ -311,6 +313,10 @@ def test_canonical_child_entry_never_constructs_trading_store(tmp_path, monkeypa
 
 def test_canonical_supervisor_installs_shadow_child_with_existing_restart_control(tmp_path, monkeypatch):
     import bv_paper_runtime as runtime
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    # This fixture tests the co-located child topology, not an externally
+    # isolated rootless SHADOW service supplied by the execution environment.
+    monkeypatch.setenv("POROTA_RC6_SHADOW_ISOLATED", "0")
     store, _ = make_store(tmp_path)
     monkeypatch.setattr(runtime, "runtime_store", lambda: store)
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "")

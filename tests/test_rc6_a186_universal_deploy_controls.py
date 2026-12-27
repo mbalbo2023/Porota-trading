@@ -139,7 +139,13 @@ def test_external_source_and_failed_attempt_cleanup_are_durable_repo_policies():
     assert deploy['external_market_source_connectivity_veto_allowed'] is False
     assert deploy['external_market_source_freshness_veto_allowed'] is False
     assert deploy['external_market_source_unavailability_effect'] == 'AMBER_ALERT_ONLY'
-    assert set(('PPI', 'IOL', 'BYMA', 'A3', 'ROFEX')).issubset(deploy['external_market_sources'])
+    # PPI is historical provenance, not an operational external source.
+    sources = set(deploy['external_market_sources'])
+    assert {'IOL', 'BYMA', 'A3', 'ROFEX'}.issubset(sources)
+    assert 'PPI' not in sources
+    assert deploy['operational_market_provider'] == 'IOL_REST'
+    assert deploy['retired_market_provider_routes_allowed'] is False
+    assert deploy['historical_provenance_is_operational_authority'] is False
     assert deploy['external_source_contract_corruption_remains_red'] is True
     assert deploy['paper_instrument_readiness_on_source_failure'] == 'FAIL_CLOSED'
     cleanup = policy['cleanup']

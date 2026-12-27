@@ -37,9 +37,9 @@ def test_deploy_storage_audit_and_allowlisted_image_retention_are_safe():
     assert "docker system prune" not in body
     assert "docker volume prune" not in body
     assert "docker container prune" not in body
-    compose = Path("docker-compose.yml").read_text(encoding="utf-8")
-    assert "porota-trading-bot:17.0.0-rc6" in compose
-    assert "rc4-test-ready1" not in compose
+    import yaml
+    from scripts.rc6_compose_contract_guard import assert_legacy_image_contract
+    assert_legacy_image_contract(yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8")))
 
 
 def test_release_gate_installs_test_dependencies_and_covers_governed_deploy_contracts():

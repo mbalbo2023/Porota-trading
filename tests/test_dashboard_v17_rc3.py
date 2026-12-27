@@ -97,16 +97,16 @@ def test_release_version_and_image_are_consistent(monkeypatch):
     assert dashboard.VERSION == o_dashboard.VERSION == VERSION
     assert workspace.IMAGE == IMAGE
     root = Path(__file__).resolve().parents[1]
-    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    mode = (root / "porota_mode_manager.py").read_text()
+    from scripts.rc6_compose_contract_guard import assert_repository_split_contract
+    assert_repository_split_contract(root)
     predeploy = root / ".github/workflows/porota-predeploy-v2.yml"
     promote = root / ".github/workflows/porota-deploy-v2-promote.yml"
-    assert "legacy monolithic stack" in compose.lower()
-    assert "production_paper usa el runtime split" in compose.lower()
     assert predeploy.is_file() and promote.is_file()
     assert not (root / ".github/workflows/deploy.yml").exists()
     assert not (root / ".github/workflows/rc6-pr69-isolated-transactional-deploy-20260915.yml").exists()
-    assert "from cg_paper_workspace import DB_ENV, CONTAINER_DB, IMAGE" in mode
+    assert mode_manager.DB_ENV == workspace.DB_ENV
+    assert mode_manager.CONTAINER_DB == workspace.CONTAINER_DB
+    assert mode_manager.IMAGE == workspace.IMAGE == IMAGE
     monkeypatch.delenv("POROTA_DEPLOY_CANDIDATE_IMAGE", raising=False)
     monkeypatch.delenv("POROTA_DEPLOY_CANDIDATE_IMAGE_ID", raising=False)
     assert mode_manager.simulation_image() == IMAGE

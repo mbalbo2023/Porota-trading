@@ -506,17 +506,49 @@ def test_decision_report_rejects_forged_paper_safety_in_snapshot_json(
     assert report["real_orders_authorized"] is False
 
 
+def _report_cli_clock(monkeypatch, at):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz is not None else at.replace(tzinfo=None)
+
+    monkeypatch.setattr(decisions, "datetime", FixedClock)
+
+
 @pytest.mark.parametrize("status,expected_exit", (
     ("VERIFIED", 0), (PENDING, 0), ("INSUFFICIENT_EVIDENCE", 2),
 ))
 def test_decision_report_cli_exit_code_preserves_source_amber_but_blocks_paper_red(
         monkeypatch, capsys, status, expected_exit):
-    monkeypatch.setattr(decisions, "publish", lambda **_kwargs: {
-        "postclose_report_status": status, "decisions": [], "read_only": True,
-    })
+    # Exercise the actual scheduled gate during an audited rueda, independent
+    # of whether the CI runner happens to execute on a weekend/outside hours.
+    _report_cli_clock(monkeypatch, _clock(hour="18:23"))
+    calls = []
+    def publish(**kwargs):
+        calls.append(kwargs)
+        return {"postclose_report_status": status, "decisions": [], "read_only": True}
+
+    monkeypatch.setattr(decisions, "publish", publish)
     assert decisions.main() == expected_exit
+    assert calls == [{"postclose": True, "scheduled": True}]
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == status
+
+
+@pytest.mark.parametrize("at", (
+    _clock(hour="18:22"),
+    _clock(hour="18:30"),
+    _clock(day="2026-11-07", hour="18:23"),
+))
+def test_decision_report_cli_off_slot_does_not_publish(monkeypatch, capsys, at):
+    _report_cli_clock(monkeypatch, at)
+    def no_publish(**kwargs):
+        pytest.fail("off-slot CLI must not invoke the postclose producer")
+
+    monkeypatch.setattr(decisions, "publish", no_publish)
+    assert decisions.main() == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "POSTCLOSE_SCHEDULE_NOT_DUE", "read_only": True}
 
 
 def test_missing_owned_scratch_yields_provisional_without_temp_fallback(tmp_path, monkeypatch):

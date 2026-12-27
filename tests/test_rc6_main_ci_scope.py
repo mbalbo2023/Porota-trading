@@ -90,7 +90,7 @@ class MainCiScopeTests(unittest.TestCase):
     def test_workflow_compiles_and_tests_control_code_without_building_application(self):
         workflow = yaml.load((Path(__file__).resolve().parents[1] /
                              '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)
-        steps = workflow['jobs']['application']['steps']
+        steps = workflow['jobs']['control-source']['steps']
         commands = [step['run'] for step in steps if 'run' in step]
         self.assertIn('python -m compileall -q scripts', commands)
         self.assertIn('python -m scripts.rc6_main_ci_scope test-control', commands)
@@ -123,6 +123,8 @@ class MainCiScopeTests(unittest.TestCase):
         self.assertEqual({job['name'] for job in ci['jobs'].values()}, {
             'Infrastructure preflight',
             'Repository tests / application when present',
+            'Isolated source product regression (no release artifact)',
+            'Independent current and historical control regression',
         })
         ownership = yaml.load((workflows / 'checkpoint-attestation.yml').read_text(),
                               Loader=yaml.BaseLoader)
@@ -206,7 +208,7 @@ class MainCiScopeTests(unittest.TestCase):
         ])
         workflow = yaml.load((project_root / '.github/workflows/ci.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        steps = workflow['jobs']['application']['steps']
+        steps = workflow['jobs']['control-source']['steps']
         by_name = {step['name']: step for step in steps}
         setup = by_name['Setup control-plane Python 3.11']
         self.assertEqual(setup['with']['cache'], 'pip')
@@ -450,9 +452,13 @@ class DiffAwareScopeTests(unittest.TestCase):
                   '.github/workflows/ci.yml').read_text(encoding='utf-8')
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'application'})
-        self.assertEqual(workflow['jobs']['application']['needs'], 'infrastructure')
-        steps = workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['application']['steps']
+        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'control-source', 'application'})
+        self.assertEqual(workflow['jobs']['application']['needs'], ['infrastructure', 'product-source', 'control-source'])
+        self.assertEqual(workflow['jobs']['application']['if'], '${{ always() }}')
+        self.assertEqual(workflow['jobs']['product-source']['needs'], 'infrastructure')
+        self.assertEqual(workflow['jobs']['control-source']['needs'], 'infrastructure')
+        steps = (workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['product-source']['steps']
+                 + workflow['jobs']['control-source']['steps'] + workflow['jobs']['application']['steps'])
         security = next(step for step in steps if step['name'] == 'Validate repository safety')
         self.assertNotIn('if', security)
         self.assertIn('git ls-files', security['run'])

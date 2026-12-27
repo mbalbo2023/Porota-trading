@@ -7,7 +7,6 @@ import contextlib
 import io
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -136,8 +135,127 @@ def test_untrusted_candidate_script_cannot_be_release_authority():
         assert "automatic_go=NO" in trusted.stderr
 
 
-def test_skipped_release_evidence_remains_rejected_without_workflow_text():
-    # The old B/C/D/E workflow topology is retired. Keep the actual evidence
-    # validator assertion; protocol source text no longer attests a release.
-    with pytest.raises(guard.RequiredReleaseEvidenceRed):
-        guard.verify(evidence(RC6_RELEASE_GATE_RESULT="skipped"))
+def test_required_job_fails_closed_even_when_artifact_gate_is_skipped():
+    # The old R162 Python helper remains tested above for historical exact CI
+    # evidence. The governed V2 workflow now binds same-job output identities
+    # directly, and explicitly distinguishes DOCUMENTATION_ONLY from release.
+    # Never regress to validating historical data or a prior artifact.
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert workflow["on"]["pull_request"]["branches"] == [guard.PRODUCT]
+    assert workflow["permissions"] == {"contents": "read"}
+    artifact = workflow["jobs"]["artifact-gate"]
+    assert "github.event.pull_request.draft == false" in artifact["if"]
+    assert "head.repo.full_name == github.repository" in artifact["if"]
+    assert artifact["env"]["CANDIDATE_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert artifact["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert artifact["outputs"] == {
+        "candidate_sha": "${{ steps.impact.outputs.head_sha }}",
+        "base_sha": "${{ steps.impact.outputs.base_sha }}",
+        "classification": "${{ steps.impact.outputs.classification }}",
+        "documentation_validated": "${{ steps.impact.outputs.documentation_validated }}",
+        "artifact_id": "${{ steps.upload.outputs.artifact-id }}",
+        "artifact_digest": "${{ steps.upload.outputs.artifact-digest }}",
+    }
+    steps = artifact["steps"]
+    def position(name):
+        return next(i for i, step in enumerate(steps) if step["name"] == name)
+    checkout = steps[position("Checkout exact candidate")]
+    assert checkout["with"]["ref"] == "${{ env.CANDIDATE_SHA }}"
+    assert checkout["with"]["persist-credentials"] == "false"
+    impact = steps[position("Classify the exact base and candidate trees")]
+    assert impact["id"] == "impact"
+    assert '--base-sha "$BASE_SHA"' in impact["run"]
+    assert '--head-sha "$CANDIDATE_SHA"' in impact["run"]
+    build, code, export, upload = (
+        position("Build candidate exactly once"),
+        position("Test code and actual PAPER HTTP behavior on the same image"),
+        position("Export and validate the immutable release"),
+        position("Upload one validated artifact"))
+    assert position("Classify the exact base and candidate trees") < build < code < export < upload
+    release_condition = "steps.impact.outputs.classification == 'APPLICATION_RELEASE'"
+    # Default success() dependency + application classification only.
+    # A skipped/red/cancelled test cannot export or upload a release.
+    for i in (build, code, export, upload):
+        assert steps[i]["if"] == release_condition
+        assert "continue-on-error" not in steps[i]
+    assert "continue-on-error" not in artifact
+    assert steps[build]["with"]["load"] == "true"
+    command = steps[code]["run"]
+    assert 'test "$code_result" -eq 0' in command
+    assert 'test "$functional_result" -eq 0' in command
+    assert '.executed == .collected' in command
+    assert """test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$code")" = '0|false'""" in command
+    # Preserve the cleanup security contract under the current lifecycle.
+    assert 'trap cleanup EXIT' in command
+    assert 'for cid in "${OWNED_CIDS[@]}"; do' in command
+    assert 'if ! owned "$cid"; then rc=1; continue; fi' in command
+    assert 'porota.ci_run' in command and '$IMAGE_ID|$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' in command
+    assert 'owned "$cid" && docker rm' in command
+    assert 'docker image rm' not in command and 'docker system prune' not in command
+    assert 'exit "$rc"' in command
+    assert steps[upload]["id"] == "upload"
+    assert steps[upload]["uses"] == "actions/upload-artifact@v4"
+    assert steps[upload]["with"]["name"] == "porota-predeploy-v2-${{ env.CANDIDATE_SHA }}"
+    assert steps[upload]["with"]["if-no-files-found"] == "error"
+
+    required = workflow["jobs"]["release-evidence-required"]
+    assert required["needs"] == "artifact-gate"
+    assert required["if"] == "${{ always() }}"
+    assert "continue-on-error" not in required
+    assert required["timeout-minutes"] == "2"
+    check, = required["steps"]
+    assert "uses" not in check and "continue-on-error" not in check
+    assert check["env"] == {
+        "RESULT": "${{ needs.artifact-gate.result }}",
+        "SOURCE_SHA": "${{ needs.artifact-gate.outputs.candidate_sha }}",
+        "EXPECTED_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_SHA": "${{ needs.artifact-gate.outputs.base_sha }}",
+        "EXPECTED_BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "CLASSIFICATION": "${{ needs.artifact-gate.outputs.classification }}",
+        "DOCUMENTATION_VALIDATED": "${{ needs.artifact-gate.outputs.documentation_validated }}",
+        "ARTIFACT_ID": "${{ needs.artifact-gate.outputs.artifact_id }}",
+        "ARTIFACT_DIGEST": "${{ needs.artifact-gate.outputs.artifact_digest }}",
+    }
+
+
+def _live_required_shell(**changes):
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    command = workflow["jobs"]["release-evidence-required"]["steps"][0]["run"]
+    env = {"PATH": os.environ["PATH"], "RESULT": "success", "SOURCE_SHA": SHA,
+           "EXPECTED_SHA": SHA, "BASE_SHA": "c"*40, "EXPECTED_BASE_SHA": "c"*40,
+           "CLASSIFICATION": "APPLICATION_RELEASE", "DOCUMENTATION_VALIDATED": "false",
+           "ARTIFACT_ID": "1234", "ARTIFACT_DIGEST": "sha256:" + "b"*64}
+    env.update(changes)
+    return subprocess.run(["bash", "--noprofile", "--norc", "-c", command],
+                          env=env, capture_output=True, text=True, timeout=5)
+
+
+@pytest.mark.parametrize("changes", [
+    {"RESULT": "failure"}, {"RESULT": "cancelled"}, {"RESULT": "skipped"},
+    {"RESULT": ""}, {"RESULT": "SUCCESS"},
+    {"SOURCE_SHA": "d"*40}, {"BASE_SHA": "d"*40},
+    {"ARTIFACT_ID": ""}, {"ARTIFACT_ID": "0"}, {"ARTIFACT_ID": "01"},
+    {"ARTIFACT_DIGEST": ""}, {"ARTIFACT_DIGEST": "sha256:" + "b"*63},
+    {"ARTIFACT_DIGEST": "sha256:" + "G"*64},
+    {"CLASSIFICATION": ""}, {"CLASSIFICATION": "UNKNOWN"},
+    {"DOCUMENTATION_VALIDATED": "true"},
+    {"CLASSIFICATION": "DOCUMENTATION_ONLY", "DOCUMENTATION_VALIDATED": "true"},
+    {"CLASSIFICATION": "DOCUMENTATION_ONLY", "DOCUMENTATION_VALIDATED": "false",
+     "ARTIFACT_ID": "", "ARTIFACT_DIGEST": ""},
+])
+def test_live_required_shell_rejects_missing_stale_or_failed_release_evidence(changes):
+    process = _live_required_shell(**changes)
+    assert process.returncode != 0
+    assert "RELEASE_VALIDATED=" not in process.stdout
+    assert "DOCUMENTATION_ONLY=validated" not in process.stdout
+
+
+def test_live_required_shell_accepts_only_correct_classification_evidence():
+    application = _live_required_shell()
+    assert application.returncode == 0
+    assert "RELEASE_VALIDATED=code+functional+immutable_bytes|host=NO_VERIFICADO" in application.stdout
+    docs = _live_required_shell(CLASSIFICATION="DOCUMENTATION_ONLY", DOCUMENTATION_VALIDATED="true",
+                                ARTIFACT_ID="", ARTIFACT_DIGEST="")
+    assert docs.returncode == 0
+    assert "DOCUMENTATION_ONLY=validated|image=NOT_BUILT|artifact=NOT_CREATED|runtime=NO_VERIFICADO" in docs.stdout
+    assert "RELEASE_VALIDATED=" not in docs.stdout

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN
 import hashlib
 import json
+import os
 
 from bs_instrument_contracts import aware_datetime, cash_currency, family_name, utc_microseconds
 
@@ -22,7 +23,11 @@ _COST_COMPONENTS = ("commission", "rights", "clearing", "premium_rights", "vat",
                     "fee_quantum", "rounding")
 _IOL_DATA_CHANNEL = "IOL_REST"
 _IOL_PAPER_FEE_BASES = frozenset({"HISTORICAL_PPI_PUBLIC_ASSUMPTIONS", "PAPER_COMPONENT_OVERRIDES",
-                                "LOCAL_ETF_TARIFF_UNVERIFIED", "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1"})
+                                "LOCAL_ETF_TARIFF_UNVERIFIED", "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1",
+                                "NATIVE_IOL_LOCAL_EQUITY_PUBLIC_GOLD_MODEL_V1",
+                                "NATIVE_IOL_EQUITY_COST_SCOPE_UNVERIFIED",
+                                "NATIVE_IOL_LOCAL_SECONDARY_PUBLIC_GOLD_MODEL_V1",
+                                "NATIVE_IOL_LOCAL_SECONDARY_COST_SCOPE_UNVERIFIED"})
 
 
 def _policy_digest(payload):
@@ -173,6 +178,14 @@ class VersionedPaperCostContract:
         if self.fee_assumption_basis == "NATIVE_LOCAL_ETF_PAPER_GOLD_MODEL_V1":
             from rc6_etf_native_paper_model import validate_contract
             validate_contract(self)
+        if self.fee_assumption_basis in {"NATIVE_IOL_LOCAL_EQUITY_PUBLIC_GOLD_MODEL_V1",
+                                         "NATIVE_IOL_EQUITY_COST_SCOPE_UNVERIFIED"}:
+            from rc6_iol_public_equity_cost_model import validate_contract
+            validate_contract(self)
+        if self.fee_assumption_basis in {"NATIVE_IOL_LOCAL_SECONDARY_PUBLIC_GOLD_MODEL_V1",
+                                         "NATIVE_IOL_LOCAL_SECONDARY_COST_SCOPE_UNVERIFIED"}:
+            from rc6_iol_public_secondary_cost_model import validate_contract
+            validate_contract(self)
 
     def binding_error(self, decision_at):
         if self.scope != "EXPLICIT_PAPER_ASSUMPTIONS" or not self.policy_version or not self.source:
@@ -180,6 +193,12 @@ class VersionedPaperCostContract:
         at = aware_datetime(decision_at)
         if utc_microseconds(self.effective_at) > utc_microseconds(at) or utc_microseconds(self.known_at) > utc_microseconds(at):
             return "COST_POLICY_NOT_KNOWN_OR_EFFECTIVE"
+        if self.fee_assumption_basis == "NATIVE_IOL_EQUITY_COST_SCOPE_UNVERIFIED":
+            from rc6_iol_public_equity_cost_model import scope_error
+            return scope_error(self.market_data_identity)
+        if self.fee_assumption_basis == "NATIVE_IOL_LOCAL_SECONDARY_COST_SCOPE_UNVERIFIED":
+            from rc6_iol_public_secondary_cost_model import scope_error
+            return scope_error(self.market_data_identity)
         required = ("commission", "rights", "clearing", "premium_rights", "vat",
                     "commission_vat", "rights_vat", "clearing_vat", "premium_rights_vat",
                     "minimum_commission", "tiers", "rebate_policy", "fx_rate",
@@ -323,6 +342,34 @@ class VersionedPaperCostContract:
                     tariff_provider="IOL_PUBLIC_COMMISSION_SCENARIO",
                     tariff_channel="PAPER_MODEL_NOT_ACCOUNT_TARIFF",
                     iol_tariff_evidence="PUBLIC_GOLD_COMMISSION_ONLY_OTHER_COMPONENTS_MODELED")
+            if self.fee_assumption_basis in {"NATIVE_IOL_LOCAL_EQUITY_PUBLIC_GOLD_MODEL_V1",
+                                             "NATIVE_IOL_EQUITY_COST_SCOPE_UNVERIFIED"}:
+                from rc6_iol_public_equity_cost_model import BASIS, manifest
+                result["paper_model"] = manifest()
+                result["tariff_provenance"].update(
+                    tariff_provider="IOL_PUBLIC_LOCAL_EQUITY_SCENARIO",
+                    tariff_channel="PAPER_MODEL_NOT_ACCOUNT_TARIFF",
+                    iol_tariff_evidence="PUBLIC_GOLD_COMMISSION_AND_RIGHTS_OTHER_COMPONENTS_MODELED"
+                    if self.fee_assumption_basis == BASIS else "PUBLIC_TABLE_NOT_BOUND_TO_EXACT_VARIANT")
+                if self.fee_assumption_basis != BASIS:
+                    result["paper_assumptions"]["fee_currency"] = "UNBOUND_NOT_A_LEDGER_DEBIT"
+                    if self.currency != "ARS":
+                        result["paper_assumptions"]["cross_currency_rights"] = (
+                            "BYMA_ARS_RIGHTS_BNA_PREVIOUS_DAY_SELLER_CLOSE_NOT_BOUND")
+            if self.fee_assumption_basis in {"NATIVE_IOL_LOCAL_SECONDARY_PUBLIC_GOLD_MODEL_V1",
+                                             "NATIVE_IOL_LOCAL_SECONDARY_COST_SCOPE_UNVERIFIED"}:
+                from rc6_iol_public_secondary_cost_model import BASIS, manifest
+                result["paper_model"] = manifest()
+                result["tariff_provenance"].update(
+                    tariff_provider="IOL_BYMA_PUBLIC_SECONDARY_SCENARIO",
+                    tariff_channel="PAPER_MODEL_NOT_ACCOUNT_TARIFF",
+                    iol_tariff_evidence="PUBLIC_COMMISSIONS_AND_BYMA_RIGHTS_OTHER_COMPONENTS_MODELED"
+                    if self.fee_assumption_basis == BASIS else "PUBLIC_TABLE_NOT_BOUND_TO_EXACT_VARIANT")
+                if self.fee_assumption_basis != BASIS:
+                    result["paper_assumptions"]["fee_currency"] = "UNBOUND_NOT_A_LEDGER_DEBIT"
+                    if self.currency != "ARS":
+                        result["paper_assumptions"]["cross_currency_rights"] = (
+                            "BYMA_ARS_RIGHTS_BNA_PREVIOUS_DAY_SELLER_CLOSE_NOT_BOUND")
         result["policy_sha256"] = _policy_digest(result)
         return result
 
@@ -363,7 +410,6 @@ def local_etf_reference_keys(at):
 def paper_cost_contract(family, currency, decision_at, *, symbol=None, market=None, settlement=None,
                         market_data_channel=None):
     """Current versioned PAPER schedule; not an authenticated account tariff."""
-    import au_fee_schedule as schedule
     family = family_name(family)
     if family not in SPOT_LEDGER_FAMILIES:
         raise ValueError("FAMILY_ECONOMICS_NOT_VALIDATED")
@@ -379,6 +425,21 @@ def paper_cost_contract(family, currency, decision_at, *, symbol=None, market=No
         from rc6_etf_native_paper_model import available, cost_contract
         if available(observed_identity, at):
             return cost_contract(observed_identity, at)
+    # Release-known IOL public scenario only for exact local equity variants;
+    # earlier decisions keep their historical cost authority. Other families
+    # retain their own legacy/independently versioned contracts until reviewed.
+    if not local_ars_etf and family in {"ACCIONES", "CEDEARS"}:
+        from rc6_iol_public_equity_cost_model import cost_contract, forward_date
+        if forward_date(at):
+            if observed_identity is not None:
+                return cost_contract(observed_identity, at)
+            if os.getenv("POROTA_RC6_MARKET_PROVIDER") == _IOL_DATA_CHANNEL:
+                raise ValueError("IOL_PUBLIC_EQUITY_COST_SOURCE_UNVERIFIED")
+    if observed_identity is not None and family in {"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}:
+        from rc6_iol_public_secondary_cost_model import cost_contract, forward_date
+        if forward_date(at):
+            return cost_contract(observed_identity, at)
+    import au_fee_schedule as schedule
     if local_ars_etf:
         family = "ETFS"
     fee = None if local_ars_etf else schedule.arancel_de(family, currency=currency)
@@ -446,6 +507,12 @@ def paper_cost_contract(family, currency, decision_at, *, symbol=None, market=No
 
 
 def paper_quote_cost_contract(quote, decision_at):
+    if (os.getenv("POROTA_RC6_MARKET_PROVIDER") == _IOL_DATA_CHANNEL
+            and quote.metadata_source != _IOL_DATA_CHANNEL
+            and family_name(quote.asset_class) in {"BONOS", "LETRAS", "OBLIGACIONES", "OPCIONES"}):
+        from rc6_iol_public_secondary_cost_model import forward_date
+        if forward_date(decision_at):
+            raise ValueError("IOL_PUBLIC_SECONDARY_COST_SOURCE_UNVERIFIED")
     return paper_cost_contract(quote.asset_class, quote.currency, decision_at,
                                symbol=quote.symbol, market=quote.market, settlement=quote.settlement,
                                market_data_channel=quote.metadata_source)

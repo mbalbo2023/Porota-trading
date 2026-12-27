@@ -283,46 +283,101 @@ def test_learning_progress_reconciles_actual_tail_not_only_truncation(tmp_path,m
 
 
 def test_closed_downstream_stable_signature_cannot_idle_until_drained(tmp_path,monkeypatch):
-    from rc6_shadow_runtime import worker as runtime
+    from datetime import datetime
+    from types import SimpleNamespace
+    from cg_paper_workspace import artifact_root
+    from rc6_shadow_runtime import worker as runtime, spot_exit_replay
+    from rc6_shadow_runtime.daily_work import DailyWork, FILE as DAILY, PARKED
+
+    database=tmp_path/"paper.db"
+    database.touch()
+    root=artifact_root(database)/"dynamic-shadow"
+    daily=DailyWork(root)
+    closed=datetime.fromisoformat("2026-12-23T18:23:00-03:00")
+    elapsed=[0.0]
+    def clock():
+        return (closed+timedelta(seconds=elapsed[0])).isoformat()
+    # Advance both logical calendars when the loop waits; the 120s
+    # same-proof retry is not accelerated by CPU speed or real CI date.
+    monkeypatch.setattr(runtime,"time",SimpleNamespace(
+        monotonic=lambda:elapsed[0], process_time=runtime.time.process_time))
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER","IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA",SHA)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA",TREE)
+
     class FakeWorker:
         defer_audit=True
         source_inputs=[]
+        market_provider="IOL_REST"
         def __init__(self):
-            self.files=EvidenceFiles(tmp_path/"shadow")
+            self.root=root
+            self.files=EvidenceFiles(root)
             self.ticks=0
         def tick(self,as_of):
             self.ticks+=1
-            # Simulate static native row backlog consumed over 14 cuts.
-            self.last_closed_learning_progress={"state":"BACKLOG" if self.ticks<14 else "DRAINED"}
+            # Logical daily admission may have multiple cursor cuts, but
+            # DRAINED alone cannot certify the COLD publication.
+            self.last_closed_learning_progress={
+                "state":"BACKLOG" if self.ticks<14 else "DRAINED",
+                "cursor_progress_sha256":f"{self.ticks:064x}"}
             self.last_closed_audit_reference={"state":"PENDING","snapshot_id":str(self.ticks),
                 "manifest_sha256":"a"*64,"source_as_of":as_of,"configuration_fingerprint":"b"*64,"epoch":"test"}
             with self.files as files:
+                pointer={"generation_id":f"{self.ticks:064x}","manifest_sha256":"a"*64,
+                         "sequence":self.ticks}
                 files.write("status.json",{"phase":"CLOSED","status":"SHADOW_OBSERVING","as_of":as_of,
-                                          "real_orders_sent":0,"real_routes":"NOT_CALLED"})
-                files.write("CURRENT.json",{"generation_id":f"{self.ticks:064x}"})
+                    "closed_learning_progress":self.last_closed_learning_progress,
+                    "real_orders_sent":0,"provider_requests":0,"real_routes":"NOT_CALLED"})
+                files.write("CURRENT.json",pointer)
+                files.write("publication.json",{"schema":"rc6.publication-cost.v1",
+                    **pointer,"source_as_of":as_of})
             return {"status":"SHADOW_OBSERVING","phase":"CLOSED"}
     instance=FakeWorker()
+    incomplete_observed=[]
     class Stop:
         waits=0
-        def is_set(self):return self.waits>=17
-        def wait(self,seconds):self.waits+=1
+        def is_set(self):return self.waits>=25
+        def wait(self,seconds):
+            self.waits+=1
+            elapsed[0]+=seconds
+            if instance.ticks==14:
+                row=daily.files.read(DAILY)
+                incomplete_observed.append(row["state"])
+                assert row["state"]!="COMPLETE"
+                assert daily.files.read(PARKED) is None
     monkeypatch.setattr(runtime,"ShadowRuntime",lambda *a,**kw:instance)
     monkeypatch.setattr(runtime,"closed_input_signature",lambda *a,**kw:"same")
+    monkeypatch.setattr(runtime,"_closed_batch_frontier",lambda *a,**kw:"same")
+    monkeypatch.setattr(spot_exit_replay,"run_closed",lambda *a,**kw:{
+        "state":"DRAINED","cursor":0,"highest":0,"debt_capacity":{"state":"DRAINED","cursor":0}})
+    drain_calls={}
     def drain(*args):
         reference=getattr(instance,"last_closed_audit_reference",None)
         if reference is not None:
-            # Even one drained learning cut still cannot idle on the 14th
-            # publication unless its COLD receipt is exactly COMPLETE.
-            return {**reference,"state":"COMPLETE" if instance.ticks>=15 else "PENDING"}
+            tick=instance.ticks
+            drain_calls[tick]=drain_calls.get(tick,0)+1
+            # Explicit pending synthetic receipt spanning cuts 13/14.
+            # At cut 14 the learning cursor is DRAINED but COLD remains
+            # PENDING; before cut 15 the earlier debt is finally COMPLETE.
+            pending=tick==13 or (tick==14 and drain_calls[tick]==1)
+            return {**reference,"state":"PENDING" if pending else "COMPLETE"}
     monkeypatch.setattr(runtime.cold_audit,"drain",drain)
     monkeypatch.setattr(runtime.cold_audit,"prune_completed",lambda *a:None)
+    monkeypatch.setattr(runtime.cold_audit,"park_expired",lambda *a:None)
     monkeypatch.setattr(runtime,"release_idle_heap",lambda:{})
     monkeypatch.setattr(runtime.os,"nice",lambda _:None)
-    closed=OPEN+timedelta(hours=7,minutes=35)
-    runtime.run_worker(tmp_path/"paper.db",Stop(),clock_fn=lambda:closed.isoformat(),downstream_paper=True)
-    assert instance.ticks==15
+    runtime.run_worker(database,Stop(),clock_fn=clock,downstream_paper=True)
+    assert instance.ticks==15 and incomplete_observed
     with instance.files as files:
-        assert files.read("idle.json")["last_generation_id"]==f"{15:064x}"
+        # One daily admission; completion binds the final generation and
+        # cursor. After the 15th cut the worker parks without another cut.
+        row=files.read(DAILY)
+        assert row["session"]=="2026-12-23" and row["state"]=="COMPLETE"
+        assert row["completion_proof"]["generation_id"]==f"{15:064x}"
+        assert row["completion_proof"]["cursor_progress_sha256"]==f"{15:064x}"
+        assert files.read(PARKED)["reason"]=="DAILY_BATCH_COMPLETE"
+        assert files.read("idle.json") is None
+
 
 def test_paper_timing_independent_of_current_selector_and_clock(tmp_path,monkeypatch):
     from rc6_paper_operational_selector import publish_timing,TIMING_FILE,TIMING_SCHEMA

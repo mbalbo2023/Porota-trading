@@ -125,6 +125,70 @@ class TestParallelProofRunner(unittest.TestCase):
                 self.assertTrue(basetemp.is_relative_to(disk_root))
                 self.assertNotEqual(scratch._storage_type(basetemp), "tmpfs")
 
+    def test_serial_sdk_shards_keep_real_unix_socket_paths_within_kernel_limit(self):
+        # #1716 failed two real AF_UNIX fixtures at bind() in the exact image.
+        # pytest creates <basetemp>/<node.name[:30]>0; a Linux pathname socket
+        # requires <=107 encoded bytes (108-byte sun_path including NUL).
+        # Use the runner's generated paths, not a mocked shorter fixture,
+        # and substitute only the canonical disk-backed parent /var/tmp.
+        from scripts import rc6_ci_sdk_partition as sdk
+        names = [f"tests/test_rc6_ci_parallel_runner.py::test_case_{i:02d}" for i in range(32)]
+        fake = FakePytest(require_parallel=False, nodes=names)
+        paths = []
+
+        def scope_environment(env, repo, scope, receipt):
+            return {**env, "TEST_SDK_SCOPE": scope, "TEST_SDK_RECEIPT": str(receipt)}
+
+        def invoke(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if scope := env.get("TEST_SDK_SCOPE"):
+                receipt = Path(env["TEST_SDK_RECEIPT"])
+                receipt.write_text(json.dumps({
+                    "schema": "rc6.ci.sdk-scope.v1", "scope": scope,
+                    "sdk": {dist: "ABSENT" if scope == "ACTIVE" else version
+                            for dist, (_, version) in sdk.SDK.items()}}))
+                receipt.chmod(0o600)
+            if any(arg.startswith("--basetemp=") for arg in argv):
+                basetemp = Path(next(arg.split("=", 1)[1] for arg in argv
+                                     if arg.startswith("--basetemp=")))
+                self.assertFalse(basetemp.exists())
+                basetemp.mkdir(mode=0o700)
+                (basetemp / "fixture-owned").touch()
+                paths.append((scope, basetemp))
+            return result
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            disk_root = Path(directory)
+            output = disk_root / "combined.xml"
+            with patch.dict(os.environ, {"RUNNER_TEMP": directory}), \
+                    patch.object(runner, "_invoke", invoke), \
+                    patch.object(sdk, "scope_environment", side_effect=scope_environment), \
+                    patch.object(sdk, "policy_partition", return_value=(
+                        set(names[::2]), set(names[1::2]), "a" * 64)), \
+                    patch("scripts.rc6_iol_offhost._fixture_selection", return_value=[names[1]]):
+                proof = runner.run(SHA, TREE, repo=REPO, shard_count=16, max_workers=1,
+                                   output_junit=output, sdk_profiles=True)
+            self.assertEqual(proof["status"], "GREEN_QUORUM_OFFLINE_ONLY")
+            self.assertEqual(proof["executed"], 32)
+            self.assertEqual(len(paths), 32)
+            self.assertEqual(len({path for _, path in paths}), 32)
+            self.assertEqual([scope for scope, _ in paths], ["ACTIVE", "ARCHIVE_FIXTURES"] * 16)
+            fixtures = (
+                ("test_stale_gateway_socket_reclaimed_only_under_exclusive_owner_lock", "gateway"),
+                ("test_actual_unix_peer_birth_tick_and_generation_custody", "private"),
+            )
+            for scope, basetemp in paths:
+                canonical = Path("/var/tmp") / basetemp.relative_to(disk_root)
+                for node_name, child in fixtures:
+                    # Both test names consist solely of ASCII letters and '_'.
+                    # Also check a future multi-digit numbered tmp_path suffix.
+                    for ordinal in (0, 10):
+                        socket_path = canonical / (node_name[:30] + str(ordinal)) / child / "market.sock"
+                        self.assertLessEqual(len(os.fsencode(socket_path)), 107,
+                                             (scope, str(socket_path)))
+                # Private TemporaryDirectory owns cleanup of every shard/scope.
+                self.assertFalse(basetemp.exists())
+
     def test_tmpfs_runner_temp_fails_closed_before_collecting_pytest(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
             fake = FakePytest()
@@ -300,6 +364,160 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertEqual(len(invoked), 1)
         self.assertNotIn("PRIVATE_PYTEST", str(caught.exception))
 
+
+    def _ordinary_red_pytest(self, *, stop=None, missing_scope=False):
+        """Three disjoint serial shards; ordinary REDs in first and last."""
+        names = [f"tests/test_rc6_ci_parallel_runner.py::test_case_{i}"
+                 for i in range(6)]
+        fake = FakePytest(require_parallel=False, nodes=names)
+        invoked = []
+        def invoke(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            scope = env.get("TEST_SDK_SCOPE")
+            if scope and not (missing_scope and scope == "ACTIVE"):
+                Path(env["TEST_SDK_RECEIPT"]).write_text(scope)
+            if not any(a.startswith("--junitxml=") for a in argv):
+                return result
+            ids = argv[argv.index("--") + 1:]
+            invoked.append(ids)
+            if stop is not None and len(invoked) == 2:
+                return subprocess.CompletedProcess(argv, -9, "PRIVATE_SIGNAL", "")
+            if names[0] in ids or names[-1] in ids:
+                path = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--junitxml=")))
+                xml = ET.parse(path)
+                for case, nodeid in zip(xml.iter("testcase"), ids):
+                    case.set("name", nodeid.split("::")[-1])
+                    case.set("file", nodeid.split("::")[0])
+                    ET.SubElement(case, "failure").text = "PRIVATE_ASSERTION"
+                xml.write(path)
+                return subprocess.CompletedProcess(argv, 1, "PRIVATE_TRACE", "")
+            return result
+        return names, invoked, invoke
+
+    def test_verified_ordinary_reds_scan_all_serial_shards_without_quorum(self):
+        names, invoked, fake = self._ordinary_red_pytest()
+        snapshots = []
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=1,
+                               output_junit=output, diagnostic_progress=snapshots.append)
+            quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(invoked, [names[:2], names[2:4], names[4:]])
+        error = caught.exception
+        self.assertEqual(error.reason, "SHARD_PYTEST_NONZERO")
+        scan = error.diagnostic_scan
+        self.assertEqual(scan["status"], "RED")
+        self.assertTrue(scan["complete"])
+        self.assertEqual(scan["attempted_shards"], 3)
+        self.assertEqual([row["status"] for row in scan["subsets"]], ["RED", "PASS", "RED"])
+        self.assertEqual(scan["subsets"][0]["failed_test_bases"], names[:2])
+        self.assertEqual(scan["subsets"][2]["failed_test_bases"], names[4:])
+        self.assertNotIn("PRIVATE", json.dumps(scan))
+        self.assertTrue(all(not snapshot["complete"] for snapshot in snapshots))
+        self.assertEqual(len(snapshots[0]["subsets"]), 1)  # immutable snapshot
+
+    def test_completed_red_cannot_continue_after_infrastructure_signal(self):
+        _, invoked, fake = self._ordinary_red_pytest(stop=True)
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            output = Path(directory) / "combined.xml"
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=1,
+                               output_junit=output)
+            quorum.assert_not_called()
+            self.assertFalse(output.exists())
+        self.assertEqual(len(invoked), 2)
+        error = caught.exception
+        self.assertEqual(error.reason, "SHARD_PROCESS_SIGNAL")
+        self.assertFalse(error.diagnostic_scan["complete"])
+        self.assertEqual(error.diagnostic_scan["attempted_shards"], 2)
+        self.assertEqual(error.diagnostic_scan["subsets"][1]["reason"], "SHARD_PROCESS_SIGNAL")
+
+    def test_completed_red_source_custody_rechecked_before_continuing(self):
+        _, invoked, fake = self._ordinary_red_pytest()
+        original = runner._verify_checkout
+        calls = []
+        def verify_checkout(repo, sha, tree):
+            calls.append((sha, tree))
+            if len(calls) > 1:
+                raise runner.ParallelRunnerRed("SOURCE_CHECKOUT_DIRTY")
+            original(repo, sha, tree)
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", fake), \
+                    patch.object(runner, "_verify_checkout", side_effect=verify_checkout):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=1,
+                               output_junit=Path(directory) / "combined.xml")
+        self.assertEqual(len(invoked), 1)
+        self.assertEqual(caught.exception.reason, "SOURCE_CHECKOUT_DIRTY")
+        self.assertFalse(caught.exception.diagnostic_scan["complete"])
+
+    def test_red_subset_requires_custody_before_continuing(self):
+        from scripts import rc6_ci_sdk_partition as sdk
+        for missing_scope in (False, True):
+            names, invoked, fake = self._ordinary_red_pytest(missing_scope=missing_scope)
+            def scope_environment(env, repo, scope, receipt):
+                return {**env, "TEST_SDK_SCOPE": scope, "TEST_SDK_RECEIPT": str(receipt)}
+            def verify_scope(receipt, scope):
+                if not receipt.is_file() or receipt.read_text() != scope:
+                    raise sdk.SDKPartitionError("SDK_SCOPE_RECEIPT_MISSING")
+            with self.subTest(missing_scope=missing_scope), \
+                    tempfile.TemporaryDirectory(dir=self.temporary_root) as directory, \
+                    patch.object(runner, "_invoke", fake), \
+                    patch.object(sdk, "scope_environment", side_effect=scope_environment), \
+                    patch.object(sdk, "verify_scope_receipt", side_effect=verify_scope), \
+                    patch.object(sdk, "policy_partition", return_value=(
+                        set(names[::2]), set(names[1::2]), "a"*64)), \
+                    patch.object(runner, "verify_parallel") as quorum:
+                output = Path(directory) / "combined.xml"
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=1,
+                               output_junit=output, sdk_profiles=True)
+                quorum.assert_not_called()
+                self.assertFalse(output.exists())
+                error = caught.exception
+                if missing_scope:
+                    self.assertEqual(len(invoked), 1)
+                    self.assertFalse(error.completed_failed_subset)
+                    self.assertIsNone(error.diagnostic_scan)
+                else:
+                    self.assertEqual(invoked, [[name] for name in names])
+                    self.assertTrue(error.diagnostic_scan["complete"])
+                    self.assertEqual([row["scope"] for row in error.diagnostic_scan["subsets"]],
+                                     ["ACTIVE", "ARCHIVE_FIXTURES"] * 3)
+
+    def test_red_with_corrupt_junit_identity_stops_before_next_shard(self):
+        _, invoked, fake = self._ordinary_red_pytest()
+        def corrupt(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if any(a.startswith("--junitxml=") for a in argv):
+                path = Path(next(a.split("=", 1)[1] for a in argv if a.startswith("--junitxml=")))
+                xml = ET.parse(path)
+                prop = next(xml.iter("property"))
+                prop.set("value", "a"*64)
+                xml.write(path)
+            return result
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", corrupt):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=3, max_workers=1,
+                               output_junit=Path(directory) / "combined.xml")
+        self.assertEqual(len(invoked), 1)
+        self.assertFalse(caught.exception.completed_failed_subset)
+
+    def test_ordinary_red_sessionfinish_proves_scope_without_promotion(self):
+        from scripts import rc6_ci_sdk_partition as sdk
+        with patch.dict(os.environ, {"RC6_CI_IDENTITY_PROOF": "1", "RC6_CI_SDK_SCOPE": "ACTIVE"}), \
+                patch.object(sdk, "finish_scope") as finish:
+            self.assertIsNone(identity.pytest_sessionfinish(None, 1))
+            finish.assert_called_once_with()
+            identity.pytest_sessionfinish(None, 2)
+            finish.assert_called_once_with()
 
     def test_failed_junit_reports_only_safe_existing_module(self):
         # A private parameter/failure body never reaches the public receipt.
@@ -608,6 +826,79 @@ class TestParallelProofRunner(unittest.TestCase):
         self.assertEqual(len([cmd for cmd in fake.calls
                               if any(arg.startswith("--junitxml=") for arg in cmd)]), 1)
 
+    def test_sdk_scope_sessionfinish_red_is_typed_without_overwriting_receipt(self):
+        from scripts import rc6_ci_sdk_partition as sdk
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            target = Path(directory) / "internalerror.json"
+            scope = Path(directory) / "sdk-scope.json"
+            scope.write_text("EXISTING_PRIVATE_RECEIPT", encoding="utf-8")
+            with patch.dict(os.environ, {
+                    "RC6_CI_IDENTITY_PROOF": "1",
+                    "RC6_CI_INTERNAL_ERROR_PATH": str(target),
+                    "RC6_CI_SDK_SCOPE": "ACTIVE",
+                    "RC6_CI_SDK_SCOPE_RECEIPT": str(scope)}), \
+                 patch.object(sdk, "_sdk_scope_check", return_value={}):
+                with self.assertRaisesRegex(sdk.SDKPartitionError, "SDK_SCOPE_RECEIPT_TARGET"):
+                    identity.pytest_sessionfinish(None, 0)
+            receipt = runner._verified_internalerror_sidecar(target, REPO)
+            self.assertEqual(receipt["phase"], "sessionfinish")
+            self.assertEqual(receipt["exception_type"], "SDKPartitionError")
+            self.assertEqual(receipt["sdk_scope_reason"], "SDK_SCOPE_RECEIPT_TARGET")
+            self.assertEqual(receipt["source_file"], "scripts/rc6_ci_sdk_partition.py")
+            self.assertEqual(scope.read_text(), "EXISTING_PRIVATE_RECEIPT")
+            self.assertNotIn("PRIVATE", target.read_text())
+            self.assertEqual(target.stat().st_mode & 0o077, 0)
+
+    def test_sessionfinish_exit1_stops_before_next_shard_with_no_failed_test(self):
+        fake = FakePytest(require_parallel=False)
+
+        def sessionfinish(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if any(arg.startswith("--junitxml=") for arg in argv):
+                path = Path(env["RC6_CI_INTERNAL_ERROR_PATH"])
+                path.write_text(json.dumps({
+                    "schema": "rc6.pytest.internalerror.v1",
+                    "exception_type": "SDKPartitionError",
+                    "phase": "sessionfinish",
+                    "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+                    "source_file": "scripts/rc6_ci_sdk_partition.py",
+                    "source_line": 165}))
+                path.chmod(0o600)
+                return subprocess.CompletedProcess(argv, 1, "PRIVATE_TEST", "PRIVATE_TRACE")
+            return result
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", sessionfinish):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=2,
+                               max_workers=1, output_junit=Path(directory) / "combined.xml")
+        error = caught.exception
+        self.assertEqual(error.reason, "SHARD_PYTEST_INTERNAL_ERROR")
+        self.assertEqual(error.process_exit_code, 1)
+        self.assertEqual(error.internal_error, {
+            "exception_type": "SDKPartitionError", "phase": "sessionfinish",
+            "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET",
+            "source_file": "scripts/rc6_ci_sdk_partition.py", "source_line": 165})
+        self.assertEqual(error.failed_test_bases, [])
+        self.assertNotIn("PRIVATE", str(error))
+        self.assertEqual(len([cmd for cmd in fake.calls
+                              if any(arg.startswith("--junitxml=") for arg in cmd)]), 1)
+
+    def test_sessionfinish_sidecar_rejects_untrusted_scope_reason(self):
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            path = Path(directory) / "internalerror.json"
+            for variant in (
+                    {"phase": "PRIVATE"},
+                    {"phase": "sessionfinish", "sdk_scope_reason": "PRIVATE"},
+                    {"sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET"},
+                    {"phase": "sessionfinish", "exception_type": "RuntimeError",
+                     "sdk_scope_reason": "SDK_SCOPE_RECEIPT_TARGET"}):
+                record = {"schema": "rc6.pytest.internalerror.v1",
+                          "exception_type": "SDKPartitionError", **variant}
+                path.write_text(json.dumps(record), encoding="utf-8")
+                path.chmod(0o600)
+                self.assertIsNone(runner._verified_internalerror_sidecar(path, REPO))
+
     def test_internalerror_sidecar_disallows_private_forgery_and_symlink(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
             path = Path(directory) / "internalerror.json"
@@ -656,8 +947,52 @@ class TestParallelProofRunner(unittest.TestCase):
                 '</testsuite>', encoding="utf-8")
             self.assertIsNone(runner._failed_test_base_from_junit(path, REPO))
 
+    def test_failed_junit_collects_only_unique_selected_bases_with_bound(self):
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            path = Path(directory) / "junit.xml"
+            xml = ET.Element("testsuite")
+            def failure(name, source="tests.test_rc6_ci_parallel_runner", *, tag="failure"):
+                case = ET.SubElement(xml, "testcase", classname=source, name=name)
+                ET.SubElement(case, tag).text = "PRIVATE_TRACEBACK"
+            failure("test_first[PRIVATE_ACCOUNT]")
+            failure("test_first[PRIVATE_DUPLICATE]", tag="error")
+            failure("test_unselected[PRIVATE_ACCOUNT]")
+            failure("test_unsafe/secret")
+            failure("test_unsafe", "tests...PRIVATE")
+            failure("test_second[PRIVATE_PARAMETER]", tag="error")
+            expected = [prefix + "test_first", prefix + "test_second"]
+            for i in range(runner.FAILED_TEST_BASE_LIMIT):
+                name = f"test_bound_{i}"
+                failure(name + "[PRIVATE_PARAM]")
+                expected.append(prefix + name)
+            ET.SubElement(xml, "testcase", name="test_passed",
+                          classname="tests.test_rc6_ci_parallel_runner")
+            path.write_bytes(ET.tostring(xml))
+            selected = [base + "[PRIVATE_SELECTED]" for base in expected]
+            bases, truncated = runner._failed_test_bases_from_junit(
+                path, REPO, selected_nodeids=selected)
+            self.assertEqual(bases, expected[:runner.FAILED_TEST_BASE_LIMIT])
+            self.assertTrue(truncated)
+            self.assertNotIn("PRIVATE", str(bases))
+            self.assertNotIn(prefix + "test_unselected", bases)
+            self.assertEqual(runner._failed_test_base_from_junit(path, REPO), expected[0])
+            error = runner.ParallelRunnerRed("SHARD_PYTEST_NONZERO",
+                failed_test_base=expected[0],
+                failed_test_bases=[expected[0], "PRIVATE_RAW", expected[1]+"[PRIVATE]", expected[1], *expected[2:]])
+            self.assertEqual(error.failed_test_base, expected[0])
+            self.assertEqual(error.failed_test_bases[:2], expected[:2])
+            self.assertLessEqual(len(error.failed_test_bases), runner.FAILED_TEST_BASE_LIMIT)
+            self.assertTrue(error.failed_test_bases_truncated)
+            self.assertNotIn("PRIVATE", str(error.failed_test_bases))
+            path.unlink()
+            path.symlink_to(Path(directory) / "missing")
+            self.assertEqual(runner._failed_test_bases_from_junit(path, REPO), ([],False))
+
     def test_nonzero_shard_propagates_only_sanitized_static_test_base(self):
-        fake = FakePytest(require_parallel=False)
+        base = "tests/test_rc6_ci_parallel_runner.py::test_known_issue"
+        fake = FakePytest(require_parallel=False,
+                          nodes=[base + f"[{i}]" for i in range(12)])
 
         def failing_case(argv, *, cwd, env, timeout=3600):
             result = fake(argv, cwd=cwd, env=env, timeout=timeout)
@@ -680,12 +1015,107 @@ class TestParallelProofRunner(unittest.TestCase):
                                max_workers=1,
                                output_junit=Path(directory) / "combined.xml")
         self.assertEqual(caught.exception.reason, "SHARD_PYTEST_NONZERO")
-        self.assertEqual(
-            caught.exception.failed_test_base,
-            "tests/test_rc6_ci_parallel_runner.py::test_known_issue")
+        self.assertEqual(caught.exception.failed_test_base, base)
+        self.assertEqual(caught.exception.failed_test_bases, [base])
+        self.assertFalse(caught.exception.failed_test_bases_truncated)
         self.assertNotIn("PRIVATE", str(caught.exception))
         self.assertEqual(len([x for x in fake.calls
                               if any(a.startswith("--junitxml=") for a in x)]), 1)
+
+    def test_failed_shard_carries_multiple_selected_sanitized_details(self):
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        fake = FakePytest(require_parallel=False,
+                          nodes=[prefix + f"test_case_{i}[PRIVATE_PARAM]" for i in range(8)])
+        selected = []
+
+        def failing_case(argv, *, cwd, env, timeout=3600):
+            result = fake(argv, cwd=cwd, env=env, timeout=timeout)
+            if not any(arg.startswith("--junitxml=") for arg in argv):
+                return result
+            ids = argv[argv.index("--") + 1:]
+            selected[:] = [value.split("[", 1)[0] for value in ids[:2]]
+            self.assertEqual(len(selected), 2)
+            path = Path(next(arg.split("=", 1)[1] for arg in argv
+                             if arg.startswith("--junitxml=")))
+            suite = ET.Element("testsuite")
+            for base in [*selected, prefix + "test_not_selected"]:
+                name = base.split("::")[1] + "[PRIVATE_PARAM]"
+                case = ET.SubElement(suite, "testcase", {
+                    "classname": "tests.test_rc6_ci_parallel_runner", "name": name})
+                ET.SubElement(case, "failure").text = "PRIVATE_ASSERTION"
+                detail = Path(env["RC6_CI_FAILURES_DIR"]) / (
+                    identity.nodeid_digest(base) + ".json")
+                detail.write_text(json.dumps({
+                    "schema": "rc6.pytest.failure.v1", "test_base": base,
+                    "phase": "call", "exception_type": "AssertionError",
+                    "source_file": "tests/test_rc6_ci_parallel_runner.py",
+                    "source_line": 27}))
+                detail.chmod(0o600)
+            ET.ElementTree(suite).write(path, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 1, "PRIVATE_OUT", "PRIVATE_ERR")
+
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            with patch.object(runner, "_invoke", failing_case):
+                with self.assertRaises(runner.ParallelRunnerRed) as caught:
+                    runner.run(SHA, TREE, repo=REPO, shard_count=2, max_workers=1,
+                               output_junit=Path(directory) / "combined.xml")
+        failure = caught.exception
+        self.assertEqual(failure.reason, "SHARD_PYTEST_NONZERO")
+        self.assertEqual(failure.failed_test_bases, selected)
+        self.assertEqual([d["test_base"] for d in failure.test_failure_details], selected)
+        self.assertTrue(all(d["source_line"] == 27 for d in failure.test_failure_details))
+        self.assertNotIn("PRIVATE", str(failure.test_failure_details))
+        self.assertEqual(len([x for x in fake.calls
+                              if any(a.startswith("--junitxml=") for a in x)]), 1)
+
+    def test_per_test_failure_sidecars_are_private_bounded_and_selected(self):
+        from types import SimpleNamespace
+        prefix = "tests/test_rc6_ci_parallel_runner.py::"
+        a, b, c = [prefix + "test_" + suffix for suffix in ("one", "two", "other")]
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
+            root = Path(directory) / "details"
+            root.mkdir(mode=0o700)
+            first = Path(directory) / "first.json"
+
+            def emit(base, phase, error):
+                try:
+                    raise error
+                except Exception as exc:
+                    identity.pytest_exception_interact(None,
+                        SimpleNamespace(excinfo=SimpleNamespace(type=type(exc), value=exc)),
+                        SimpleNamespace(failed=True, nodeid=base, when=phase))
+
+            with patch.dict(os.environ, {"RC6_CI_IDENTITY_PROOF": "1",
+                    "RC6_CI_FAILURE_PATH": str(first), "RC6_CI_FAILURES_DIR": str(root)}):
+                emit(a + "[PRIVATE_ACCOUNT]", "call", AssertionError("PRIVATE_MESSAGE"))
+                emit(b + "[PRIVATE_TICKER]", "setup", ValueError("PRIVATE_MESSAGE"))
+                emit(a + "[PRIVATE_DUP]", "teardown", RuntimeError("PRIVATE_MESSAGE"))
+                emit(c, "call", AssertionError("PRIVATE_MESSAGE"))
+                emit("../PRIVATE.py::test_other", "call", RuntimeError("PRIVATE_MESSAGE"))
+                for i in range(40):
+                    emit(prefix + f"test_extra_{i}", "call", RuntimeError("PRIVATE"))
+            self.assertEqual(len(list(root.iterdir())), runner.FAILED_TEST_BASE_LIMIT)
+            old = runner._verified_test_failure_sidecar(first, REPO)
+            self.assertEqual((old["phase"], old["exception_type"]), ("call", "AssertionError"))
+            details = runner._verified_test_failure_details(root, REPO, [a, b, a])
+            self.assertEqual([r["test_base"] for r in details], [a, b])
+            self.assertEqual([(r["phase"], r["exception_type"]) for r in details],
+                             [("call", "AssertionError"), ("setup", "ValueError")])
+            self.assertTrue(all(r["source_line"] > 0 for r in details))
+            self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in root.iterdir()))
+            self.assertTrue(all("PRIVATE" not in p.read_text() for p in root.iterdir()))
+            path = root / (identity.nodeid_digest(b) + ".json")
+            record = json.loads(path.read_text())
+            path.write_text(json.dumps({**record, "message": "PRIVATE_MESSAGE"}))
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
+            path.write_text(json.dumps({**record, "test_base": c}))
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
+            path.unlink()
+            path.symlink_to(first)
+            self.assertEqual(runner._verified_test_failure_details(root, REPO, [a, b]),
+                             [details[0]])
 
     def test_pytest_internalerror_quorum_reason_is_allowlisted(self):
         from types import SimpleNamespace
@@ -724,6 +1154,9 @@ class TestParallelProofRunner(unittest.TestCase):
     def test_new_diagnostic_regressions_are_real_unittest_members(self):
         required = ("test_pytest_internalerror_hook_writes_private_typed_receipt",
                     "test_pytest_internalerror_exit3_stops_before_next_shard",
+                    "test_sdk_scope_sessionfinish_red_is_typed_without_overwriting_receipt",
+                    "test_sessionfinish_exit1_stops_before_next_shard_with_no_failed_test",
+                    "test_sessionfinish_sidecar_rejects_untrusted_scope_reason",
                     "test_internalerror_sidecar_disallows_private_forgery_and_symlink",
                     "test_xunit2_exact_failure_name_without_params",
                     "test_nonzero_shard_propagates_only_sanitized_static_test_base",

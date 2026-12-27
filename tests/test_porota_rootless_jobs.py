@@ -26,9 +26,13 @@ from scripts import rc6_candle_inmarket_evidence as candles
 
 def release_details(sha):
     return {"schema": "rc6.learning-release-refresh.v1", "source": "RC6_RELEASE_EVIDENCE", "release_sha": sha,
-            "state": "COMPLETE", "result": "REFRESHED", "exit_code": 0, "real_orders_sent": 0,
+            "state": "PARTIAL_SCOPE", "result": "REFRESHED", "exit_code": 0, "real_orders_sent": 0,
             "known_at": "2026-12-08T15:00:00+00:00", "session": "2026-12-04",
-            "counterfactual": {"state": "COMPLETE", "inspected": 0, "decisions": 0, "auxiliary": 0},
+            "counterfactual": {"state": "DEFERRED_NOT_DUE", "reason": "CANONICAL_POSTCLOSE_OWNER_ONLY",
+                              "calendar_phase_due": False, "calendar_phase_reason": "NON_TRADING_DAY",
+                              "latest_complete_session": "2026-12-04", "canonical_window_start": "2026-12-09T18:23:00-03:00",
+                              "mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "source_freshness_renewed": False,
+            "analysis_performed": False},
             "monthly": {"state": "COMPLETE", "revisions": {"2026-12": 1}},
             "paper_retrospective": {"state": "COMPLETE", "counts": {"positions": 0, "fills": 0}},
             "scalping": {"state": "OBSERVED", "counts": {}},
@@ -54,7 +58,8 @@ class DispatcherTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.identity = host.Identity(os.getuid(), os.getgid(), "porotaadmin", self.root / "home")
         host.private_dir(self.identity.state)
-        with host.user_lock(self.identity.state / "deploy.lock"):
+        with host.user_lock(self.identity.state / "deploy.lock"), \
+                host.user_lock(self.identity.state / host.DEPLOY_ADMISSION_LOCK):
             pass
         self.current = {"source_sha": "a" * 40, "source_tree": "e" * 40, "image_id": "sha256:" + "c" * 64,
                         "roles": {"observer": "1" * 64, "dashboard": "2" * 64}}
@@ -308,8 +313,7 @@ class DispatcherTests(unittest.TestCase):
     def test_release_evidence_preserves_intraday_deferred_scope_and_zero_source_availability(self):
         details = release_details(self.current["source_sha"])
         details["state"] = "PARTIAL_SCOPE"
-        for key in ("counterfactual", "monthly"):
-            details[key] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED"}
+        details["monthly"] = {"state": "DEFERRED_ACTIVE_SESSION", "reason": "RUNTIME_SESSION_NOT_CLOSED"}
         self.assertTrue(jobs.learning_release_receipt_valid(details, self.current["source_sha"]))
         self.assertEqual(details["fci"]["availability"], "UNAVAILABLE")
         details["release_sha"] = "f" * 40
@@ -319,6 +323,27 @@ class DispatcherTests(unittest.TestCase):
         eod["coverage_state"] = "COMPLETE"
         with self.assertRaisesRegex(host.Hold, "NATIVE_EOD_RELEASE_RECEIPT_UNVERIFIED"):
             jobs.native_eod_receipt(json.dumps(eod), self.current["source_sha"])
+
+    def test_release_counterfactual_requires_exact_deferral_without_fabricated_completion(self):
+        from copy import deepcopy
+        clean = release_details(self.current["source_sha"])
+        self.assertTrue(jobs.learning_release_receipt_valid(clean, self.current["source_sha"]))
+        for field, bad in (("state", "COMPLETE"), ("reason", "MARKET_CLOSED"),
+                           ("calendar_phase_due", 0), ("calendar_phase_due", True),
+                           ("calendar_phase_reason", "VERIFIED_PPT_CLOSE"),
+                           ("latest_complete_session", "2026-12-08"),
+                           ("canonical_window_start", None), ("mode", "LIVE"),
+                           ("source_freshness_renewed", True), ("analysis_performed", True),
+                           ("real_orders_sent", False), ("real_orders_sent", 1),
+                           ("decisions", 0)):
+            details = deepcopy(clean)
+            details["counterfactual"][field] = bad
+            self.assertFalse(jobs.learning_release_receipt_valid(details, self.current["source_sha"]), field)
+        for field, bad in (("state", "COMPLETE"), ("session", "2026-12-08"),
+                           ("known_at", None), ("real_orders_sent", False)):
+            details = deepcopy(clean)
+            details[field] = bad
+            self.assertFalse(jobs.learning_release_receipt_valid(details, self.current["source_sha"]), field)
 
     def test_runtime_evidence_runs_the_verified_publisher_under_the_shared_lock(self):
         self.current["source_tree"] = "b" * 40
@@ -655,6 +680,46 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["state"], "SKIPPED")
         os.close(namespace["lock"])
 
+    def test_read_only_hardening_allows_shared_launcher_locks(self):
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
+        opened = []
+        actual_open = os.open
+        def readonly_open(path, flags, *args, **kwargs):
+            if Path(path).name in ("deploy.lock", host.DEPLOY_ADMISSION_LOCK):
+                opened.append((Path(path).name, flags))
+                if flags & (os.O_ACCMODE | os.O_CREAT):
+                    raise OSError("read-only hardened namespace")
+            return actual_open(path, flags, *args, **kwargs)
+        output, namespace = io.StringIO(), {}
+        with patch.object(setup.pwd, "getpwuid", return_value=account), \
+                patch.object(os, "open", side_effect=readonly_open), \
+                redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+            exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), namespace)
+        self.assertEqual(stopped.exception.code, 1)
+        failure = json.loads(output.getvalue())
+        if os.getuid() == 0:
+            self.assertEqual(failure["failure_stage"], "IDENTITY")
+            self.assertEqual(opened, [])
+            return
+        self.assertEqual(failure["failure_stage"], "CURRENT_RELEASE")
+        self.assertEqual([name for name, _ in opened],
+                         [host.DEPLOY_ADMISSION_LOCK, "deploy.lock"])
+        self.assertTrue(all((flags & os.O_ACCMODE) == os.O_RDONLY for _, flags in opened))
+        os.close(namespace["lock"])
+
+    def test_launcher_does_not_create_missing_admission(self):
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
+        path = self.identity.state / host.DEPLOY_ADMISSION_LOCK
+        path.unlink()
+        output = io.StringIO()
+        with patch.object(setup.pwd, "getpwuid", return_value=account), redirect_stdout(output), \
+                self.assertRaises(SystemExit) as stopped:
+            exec(compile(jobs.LAUNCHER, "private-launcher", "exec"), {})
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(json.loads(output.getvalue())["failure_stage"],
+                         "IDENTITY" if os.getuid() == 0 else "DEPLOY_LOCK")
+        self.assertFalse(path.exists())
+
     def test_launcher_v2_admission_stops_before_current_and_import(self):
         account = types.SimpleNamespace(pw_uid=os.getuid(), pw_dir=str(self.identity.home))
         output, namespace = io.StringIO(), {}
@@ -883,6 +948,31 @@ class FairAdmissionTests(unittest.TestCase):
             self.assertTrue(host.install_scheduler_launcher(self.identity, plan)["updated"])
         self.assertEqual(path.read_bytes(), target)
 
+    def test_readonly_launcher_upgrades_exact_writer_intent_v2_and_provisions_gate(self):
+        path = self.identity.state / host.SCHEDULER_LAUNCHER
+        old = jobs.LAUNCHER.replace(
+            "def lock_file(path,uid):\n    assert not any(x.is_symlink() for x in (path,*path.parents))\n"
+            "    # SH locks need only read access. Hardened report units have a read-only\n"
+            "    # home namespace; only the deploy owner may provision admission.\n"
+            "    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)",
+            "def lock_file(path,uid,create=False):\n    assert not any(x.is_symlink() for x in (path,*path.parents))\n"
+            "    flags=(os.O_RDWR|os.O_CREAT) if create else os.O_RDONLY\n"
+            "    fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)"
+        ).replace("admission=lock_file(state/'deploy-admission.lock',p.pw_uid)",
+                  "admission=lock_file(state/'deploy-admission.lock',p.pw_uid,True)").encode()
+        self.assertEqual(hashlib.sha256(old).hexdigest(), host.WRITER_INTENT_V2_LAUNCHER_SHA256)
+        host.atomic_write(path, old)
+        self.assertFalse((self.identity.state / host.DEPLOY_ADMISSION_LOCK).exists())
+        plan, target = host.scheduler_launcher_plan(self.identity)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=False):
+            result = host.install_scheduler_launcher(self.identity, plan)
+        self.assertTrue(result["updated"])
+        self.assertTrue((self.identity.state / host.DEPLOY_ADMISSION_LOCK).is_file())
+        self.assertEqual(path.read_bytes(), target)
+        next_plan, _ = host.scheduler_launcher_plan(self.identity)
+        with host.deploy_owner_lock(self.identity, wait_seconds=0, admission=True):
+            self.assertFalse(host.install_scheduler_launcher(self.identity, next_plan)["updated"])
+
     def test_v2_launcher_can_execute_predecessor_module_without_new_api(self):
         sha = "a" * 40
         state = self.identity.state
@@ -892,6 +982,8 @@ class FairAdmissionTests(unittest.TestCase):
         (base / "porota_rootless_jobs.py").write_text("def main():\n print('LEGACY_OK')\n return 0\n")
         host.write_json(state / "current.json", {"source_sha": sha})
         host.atomic_write(state / host.SCHEDULER_LAUNCHER, jobs.LAUNCHER.encode())
+        with host.user_lock(state / host.DEPLOY_ADMISSION_LOCK):
+            pass
         code = ("import os,pwd,pathlib,sys,types; "
                 "pwd.getpwuid=lambda uid:types.SimpleNamespace(pw_uid=uid,pw_dir=sys.argv[1]); "
                 "p=pathlib.Path(sys.argv[2]); exec(compile(p.read_bytes(),str(p),'exec'))")
