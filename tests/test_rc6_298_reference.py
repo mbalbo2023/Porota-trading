@@ -6,14 +6,14 @@ import sqlite3
 import pytest
 
 import rc6_iol_daily_eod as eod
-from rc6_shadow_runtime import preopen_reference as references
-from rc6_shadow_runtime.worker import ShadowRuntime
+import rc6_paper_preopen_reference as references
+from rc6_paper_selector_core import PaperSelectionCore
 from tests.test_rc6_iol_daily_eod import AAPL, AT, GGAL, Client, database
 
 
 def read(path, contracts=(GGAL, AAPL), *, now=AT, session="2026-12-04", source=None):
     if source is None:
-        source = ShadowRuntime(path)._metadata(now, now.isoformat())[0]
+        source = PaperSelectionCore(path)._metadata(now, now.isoformat())[0]
     fields = ("ticker", "instrument_type", "market", "currency", "settlement")
     return references.read_references(path, catalog=[dict(zip(fields, k)) for k in contracts],
                                       session=session, knowledge_cutoff=now, source_identity=source)
@@ -34,7 +34,7 @@ def test_native_references_bind_worker_and_remain_symbol_only(tmp_path, monkeypa
     path = database(tmp_path, monkeypatch, keys)
     receipt = eod.collect(db_path=path, now=AT, client=Client())
     morning = AT.replace(day=9, hour=9)
-    source = ShadowRuntime(path)._metadata(morning, morning.isoformat())[0]
+    source = PaperSelectionCore(path)._metadata(morning, morning.isoformat())[0]
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("unexpected SQLite open"))
     hints, audit = read(path, keys, now=morning, source=source)

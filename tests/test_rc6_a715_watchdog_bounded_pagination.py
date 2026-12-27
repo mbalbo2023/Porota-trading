@@ -5,12 +5,10 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-import sys
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_schedule_watchdog as a358
+from scripts import rc6_schedule_watchdog as a358
 
 
 OBSERVED = datetime(2026, 11, 6, 15, 40, tzinfo=timezone.utc)

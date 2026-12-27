@@ -3,14 +3,12 @@ from datetime import datetime, timezone, timedelta
 import json
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import unittest
 from unittest import mock
 import uuid
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-import rc6_a617_ppi_origin_selector_readonly as audit
+from scripts import rc6_a617_ppi_origin_selector_readonly as audit
 
 
 def _db(tmp_path, *, selector=True, mode=True):

@@ -414,7 +414,7 @@ class OAuthStoreReadOnlyMCP:
             self._headers.pop("MCP-Protocol-Version", None)
         result, headers = self._rpc("initialize", {
             "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
-            "clientInfo": {"name": "porota-rc6-iol-shadow", "version": "1.0"},
+            "clientInfo": {"name": "porota-rc6-iol-observation", "version": "1.0"},
         })
         version = result.get("protocolVersion")
         if not isinstance(version, str) or version not in {"2025-03-26", MCP_PROTOCOL_VERSION, "2025-11-25"}:
@@ -469,7 +469,7 @@ class OAuthStoreReadOnlyMCP:
 
     def call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if tool_name not in ALLOWED_TOOLS:
-            raise PermissionError("IOL_SHADOW_TOOL_DENIED:" + tool_name)
+            raise PermissionError("IOL_OBSERVATION_TOOL_DENIED:" + tool_name)
         for attempt in range(2):
             try:
                 self._refresh_if_due()

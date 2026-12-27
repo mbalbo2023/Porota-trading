@@ -193,9 +193,59 @@ def test_decision_report_cannot_override_prior_provisional_snapshot(tmp_path, mo
                                postclose=True, source_at=now,
                                snapshot_path=snapshot_path)
     assert second["postclose_report_status"] == "VERIFIED"
-    compact = json.loads((tmp_path / decisions.COUNTERFACTUAL_NAME).read_text())
-    assert compact["postclose_report_status"] == "VERIFIED"
-    assert compact["real_orders_authorized"] is False
+    report = json.loads(decisions.output_path(tmp_path).read_text())
+    assert report["postclose_report_status"] == "VERIFIED"
+    assert report["real_orders_authorized"] is False
+    assert report["read_only"] is True
+    assert not (tmp_path / "decision_evidence_counterfactual_latest.json").exists()
+
+
+def test_native_iol_postclose_report_requires_same_current_certified_snapshot(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from rc6_iol_daily_eod import collect
+    from rc6_postclose_source_contract import postclose_eod_receipt, verified_current_source
+    from tests.test_rc6_iol_daily_eod import AT, Client, database as native_database
+
+    database = native_database(tmp_path, monkeypatch)
+    _provision_scratch(database)
+    snapshot_path = tmp_path / "snapshot.json"
+    pending_source = postclose_eod_receipt(AT, db_path=database)
+    assert pending_source["source"] == "IOL_REST" and pending_source["state"] == PENDING
+    pending = build_snapshot("postclose", AT, _paper_payload(), eod_source=pending_source)
+    snapshot_path.write_text(json.dumps(pending), encoding="utf-8")
+
+    # A valid IOL daily receipt from the real bounded collector is now
+    # available. It cannot retroactively certify the already persisted cut.
+    now = AT + timedelta(minutes=1)
+    client = Client(at=now)
+    collect(db_path=database, now=now, client=client)
+    receipt = postclose_eod_receipt(now, db_path=database)
+    assert receipt["source"] == "IOL_REST" and verified_current_source(receipt, now)
+    assert receipt["paper_entry_authority"] is False
+    assert all(method == "get_daily_eod_reference" for method, _ in client.calls)
+
+    first = decisions.publish(db_path=database, root=tmp_path, postclose=True,
+                              source_at=now, snapshot_path=snapshot_path)
+    assert first["postclose_report_status"] == PENDING
+    assert first["postclose_eod_source"] == receipt
+    assert json.loads(snapshot_path.read_text()) == pending
+    assert json.loads(decisions.output_path(tmp_path).read_text())["postclose_report_status"] == PENDING
+
+    # Only a new snapshot with the same current receipt can certify the
+    # factual report; the observation-only boundary is unchanged.
+    certified = build_snapshot("postclose", now, _paper_payload(), eod_source=receipt)
+    snapshot_path.write_text(json.dumps(certified), encoding="utf-8")
+    second = decisions.publish(db_path=database, root=tmp_path, postclose=True,
+                               source_at=now, snapshot_path=snapshot_path)
+    assert second["postclose_report_status"] == "VERIFIED"
+    assert second["projection_status"] == "VERIFIED_PRIVATE_SOURCE"
+    report = json.loads(decisions.output_path(tmp_path).read_text())
+    assert report["postclose_report_status"] == "VERIFIED"
+    assert report["postclose_eod_source"] == receipt
+    assert report["read_only"] is True and report["real_orders_authorized"] is False
+    assert not (tmp_path / "decision_evidence_counterfactual_latest.json").exists()
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
 def test_fake_four_column_source_sync_cannot_certify_eod_even_with_real_identity(tmp_path, monkeypatch):

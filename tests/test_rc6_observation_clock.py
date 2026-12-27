@@ -34,7 +34,7 @@ def test_shared_clock_is_fail_closed_for_naive_or_unaudited_time():
         session_context("2027-01-01T12:00:00Z")
 
 
-def test_clock_is_importable_with_all_shadow_imports_denied_and_old_exports_keep_identity():
+def test_clock_is_importable_with_all_retired_imports_denied():
     # Child process proves an engine is not imported just to calculate a clock.
     child = """
 import sys
@@ -50,9 +50,7 @@ assert session_context('2026-12-25T14:00:00Z')['session'] == '2026-12-28'
 assert not any(k.startswith('rc6_shadow_runtime') for k in sys.modules)
 """
     subprocess.run([sys.executable, "-B", "-c", child], cwd=ROOT, check=True)
-    from rc6_shadow_runtime.worker import session_context as old_clock
-    from rc6_shadow_runtime.timing import POLL_SECONDS as old_cadence
-    assert old_clock is session_context and old_cadence == POLL_SECONDS == 30
+    assert POLL_SECONDS == 30
 
 
 @pytest.mark.parametrize("at,expected", [

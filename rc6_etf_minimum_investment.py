@@ -10,7 +10,7 @@ from dataclasses import replace
 import re
 
 from bs_instrument_contracts import aware_datetime, decimal_value
-from rc6_ppi_shared_feed import _sha
+from rc6_readonly_unix_transport import _sha
 
 SCHEMA = "rc6.iol.local-etf-minimum-investment.v1"
 FIELDS = {"schema", "identity", "currency", "amount", "asset_at", "asset_sha256",

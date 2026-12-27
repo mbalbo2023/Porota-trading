@@ -377,11 +377,11 @@ class ManagerPaperModeTests(unittest.TestCase):
         session.retire.assert_not_called()
         session.birth.assert_not_called()
 
-    def test_archival_budget_selector_still_rejects_invalid_values_without_birth(self):
-        # The configuration reader is retained for historical fixture and
-        # host contract compatibility, not as an executable legacy launch.
-        with self.assertRaisesRegex(RuntimeError, "RC6_PPI_BUDGET_MODE_INVALID"):
-            manager.ppi_budget_observer_selectors({"POROTA_DYNAMIC_CAPACITY_MODE": "LIVE"})
+    def test_retired_budget_selector_never_enters_current_roles_or_birth(self):
+        from scripts.porota_rootless_host import runtime_environments
+        config = {"POROTA_DYNAMIC_CAPACITY_MODE": "LIVE"}
+        self.assertEqual(runtime_environments(config, {"DASHBOARD_ACCESS_TOKEN": "synthetic"}, "a"*40, "b"*40),
+                         runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "synthetic"}, "a"*40, "b"*40))
         session = fake_session()
         with patch.object(manager, "env_file") as env, self.assertRaises(SystemExit) as raised:
             manager.simulation(_session=session)

@@ -37,17 +37,17 @@ ATTEMPT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 ROLES = ("dashboard", "observer")
 SHADOW_COMMAND = ("python", "bv_paper_runtime.py", "--dynamic-shadow-worker")
 SHADOW_ISOLATED_ENV = "POROTA_RC6_SHADOW_ISOLATED"
-CPU_SHARES = {"observer": 1024, "dashboard": 512, "shadow": 256}
+PAPER_RUNTIME_TOPOLOGY = "PAPER_ONLY_V1"
+CPU_SHARES = {"observer": 1024, "dashboard": 512}
+# Historical receipts only: exact validation before a one-way retirement.
+HISTORICAL_CPU_SHARES = {**CPU_SHARES, "shadow": 256}
+RETIRED_RUNTIME_ENV = frozenset((SHADOW_ISOLATED_ENV, "POROTA_SHADOW_DEFERRED_LEARNING",
+                                 "POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE"))
 PROJECT = "io.porota.project"
 DB_RELATIVE = Path("data/paper_v17/observer_v17.db")
 # The in-market IOL collector may hold the shared lock for up to 210 s.
 DEPLOY_LOCK_WAIT_SECONDS = 240
 DEPLOY_ADMISSION_LOCK = "deploy-admission.lock"
-# A deploy spends a bounded read budget on already preserved archives. This
-# is not a storage quota and never authorizes pruning. Exhaustion holds the
-# deploy pending a separately verified historical custody plan.
-COLD2_HISTORY_VERIFY_MAX_BYTES = 2 * 1024**3
-COLD2_HISTORY_VERIFY_MAX_SECONDS = 90
 SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
 # Reviewed stable bootstrap v1 bytes; no acceptance of arbitrary host source.
 # A future launcher revision must explicitly pin the reviewed predecessor
@@ -127,8 +127,19 @@ def require(condition, reason):
         raise Hold(reason)
 
 
+def paper_only_runtime(document):
+    topology = document.get("runtime_topology")
+    require(topology in (None, PAPER_RUNTIME_TOPOLOGY), "RUNTIME_TOPOLOGY_INVALID")
+    if topology == PAPER_RUNTIME_TOPOLOGY:
+        require("shadow_isolated" not in document, "RUNTIME_TOPOLOGY_INVALID")
+        return True
+    return False
+
+
 def runtime_roles(document):
-    # Releases predating CPU isolation carry the pair and no topology field.
+    if paper_only_runtime(document):
+        return ROLES
+    # Historical receipt shapes. Never author a new release with these.
     isolated = document.get("shadow_isolated", False)
     require(type(isolated) is bool, "RUNTIME_TOPOLOGY_INVALID")
     return (*ROLES, "shadow") if isolated else ROLES
@@ -744,7 +755,6 @@ def parse_env(raw):
 
 def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
     from porota_mode_manager import paper_settings
-    from rc6_performance.capture import CAPTURE_ENV
     require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
@@ -778,8 +788,7 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
-    observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
-                     CAPTURE_ENV: "1"})
+    observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT})
     reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
     require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
             re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
@@ -1440,7 +1449,12 @@ def classify_runtime(row, *, now, started, provider="PPI"):
     raise Hold("RUNTIME_UNCLASSIFIED_DEGRADED")
 
 
-def controller_roles(provider, *, shadow_isolated=False):
+def controller_roles(provider, *, shadow_isolated=False, paper_only=False):
+    if paper_only:
+        require(provider == "IOL_REST", "PAPER_ONLY_PROVIDER_REQUIRED")
+        return ("iol_gateway", "scanner", "paper_operational_selector", "exit_reader",
+                "notifications", "candles", "intraday_scalping", "caucion_cash_sweep")
+    # Only historical receipt interpretation uses predecessor layouts.
     roles = IOL_CONTROLLER_CHILDREN if provider == "IOL_REST" else CONTROLLER_CHILDREN
     return tuple(role for role in roles if role != "dynamic_shadow") if shadow_isolated else roles
 
@@ -1465,7 +1479,7 @@ def fixed_income_sale_evidence(value):
                 "policy_sha256", "signer_key_sha256", "signer_pid")}
 
 
-def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
+def read_controller_health(path, *, provider="PPI", shadow_isolated=False, paper_only=False):
     """Observe bounded controller evidence and live child PIDs inside its container."""
     try:
         health = decode(read_regular(path))
@@ -1478,7 +1492,7 @@ def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
     sale = fixed_income_sale_evidence(health.get("fixed_income_sale"))
     if sale is not None:
         result["fixed_income_sale"] = sale
-    roles = controller_roles(provider, shadow_isolated=shadow_isolated)
+    roles = controller_roles(provider, shadow_isolated=shadow_isolated, paper_only=paper_only)
     result["roles_match"] = set(health["children"]) == set(roles)
     result["children"] = {}
     for name in roles:
@@ -1500,7 +1514,7 @@ def read_controller_health(path, *, provider="PPI", shadow_isolated=False):
 
 
 def classify_controller(health, *, source_sha, source_tree, now, started, expected_sale=None, provider="PPI",
-                        shadow_isolated=False):
+                        shadow_isolated=False, paper_only=False):
     """Startup may retain an older file; only fresh current live children pass."""
     def pending(reason, **details):
         return {"status": "PENDING", "reason": reason, **details}
@@ -1520,7 +1534,7 @@ def classify_controller(health, *, source_sha, source_tree, now, started, expect
     if stamp is None or (now - stamp).total_seconds() > 120:
         return pending("CONTROLLER_HEALTH_STALE")
     children = health.get("children")
-    roles = controller_roles(provider, shadow_isolated=shadow_isolated)
+    roles = controller_roles(provider, shadow_isolated=shadow_isolated, paper_only=paper_only)
     if health.get("roles_match") is not True or not isinstance(children, dict) or set(children) != set(roles):
         return pending("CONTROLLER_CHILD_ROLES_MISMATCH")
     waiting = []
@@ -1561,8 +1575,10 @@ def classify_controller(health, *, source_sha, source_tree, now, started, expect
 
 
 def validate_container(item, *, role, image_id, source_sha, source_tree, attempt, root, operator=None,
-                       market_provider="PPI", attempts=None, shadow_isolated=False):
-    require(role in (CPU_SHARES if shadow_isolated else ROLES) and isinstance(item, dict), "CONTAINER_SCOPE")
+                       market_provider="PPI", attempts=None, shadow_isolated=False, paper_only=False):
+    require(not (paper_only and shadow_isolated), "RUNTIME_TOPOLOGY_INVALID")
+    require(not paper_only or market_provider == "IOL_REST", "PAPER_ONLY_PROVIDER_REQUIRED")
+    require(role in (HISTORICAL_CPU_SHARES if shadow_isolated else ROLES) and isinstance(item, dict), "CONTAINER_SCOPE")
     config = item.get("Config") or {}
     labels = config.get("Labels") or {}
     require(labels.get(PROJECT) == "rc6" and labels.get("io.porota.role") == role and
@@ -1586,8 +1602,11 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
             "RUNTIME_PAPER_CONFIG")
     require(role == "observer" or "POROTA_FI_HISTORICAL_PAPER_SALE" not in env,
             "RUNTIME_FI_SALE_ROLE_BOUNDARY")
-    require(env.get(SHADOW_ISOLATED_ENV) == ("1" if shadow_isolated and role == "observer" else None),
-            "RUNTIME_SHADOW_OWNER_MISMATCH")
+    if paper_only:
+        require(RETIRED_RUNTIME_ENV.isdisjoint(env), "RETIRED_RUNTIME_ENV_PRESENT")
+    else:
+        require(env.get(SHADOW_ISOLATED_ENV) == ("1" if shadow_isolated and role == "observer" else None),
+                "HISTORICAL_RUNTIME_OWNER_MISMATCH")
     require(market_provider in {"PPI", "IOL_REST"} and env.get(MARKET_PROVIDER_ENV, "PPI") == market_provider,
             "RUNTIME_MARKET_PROVIDER_MISMATCH")
     if market_provider == "IOL_REST":
@@ -1611,8 +1630,8 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
             settings.get("PidMode", "") != "host" and
             0 < settings.get("PidsLimit", 0) <= 512,
             "RUNTIME_ISOLATION")
-    if shadow_isolated:
-        require(settings.get("Init") is True and settings.get("CpuShares") == CPU_SHARES[role] and
+    if shadow_isolated or paper_only:
+        require(settings.get("Init") is True and settings.get("CpuShares") == (HISTORICAL_CPU_SHARES if shadow_isolated else CPU_SHARES)[role] and
                 all(settings.get(key, 0) == 0 for key in ("Memory", "NanoCpus", "CpuQuota")) and
                 not settings.get("CpusetCpus"), "RUNTIME_RESOURCE_POLICY")
     else:
@@ -1696,119 +1715,6 @@ def validate_iol_rate_receipt(document, owner):
         # Pre-AUTO physical manifests used the numerical field as a fixed rate.
         valid = valid and mode is None and type(configured) is int and effective == configured
     require(valid, "IOL_RUNTIME_READ_BUDGET_MISMATCH")
-
-
-def observe_shadow_process():
-    """Identify the exact reader in its own PID namespace, below Docker's init."""
-    proc = Path("/proc")
-    try:
-        children = (proc / "1/task/1/children").read_text(encoding="ascii").split()
-    except OSError:
-        children = []
-    command = tuple(arg.encode() for arg in SHADOW_COMMAND)
-    for pid in ("1", *children):
-        try:
-            with (proc / pid / "cmdline").open("rb") as stream:
-                argv = tuple(stream.read(256).rstrip(b"\0").split(b"\0"))
-            if argv != command:
-                continue
-            fields = (proc / pid / "stat").read_text(encoding="ascii").rsplit(") ", 1)[1].split()
-            if fields[0] not in {"R", "S", "D", "I"}:
-                continue
-            age = time.clock_gettime(time.CLOCK_BOOTTIME) - int(fields[19]) / os.sysconf("SC_CLK_TCK")
-            started = datetime.now(timezone.utc) - timedelta(seconds=max(age, 0))
-            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING",
-                    "started_at": started.isoformat(), "start_ticks": int(fields[19])}
-        except (OSError, ValueError, IndexError):
-            continue
-    return {}
-
-
-def observe_shadow_parked(root, worker, source_sha, source_tree, *, at=None):
-    """Bound live no-session proof to the current SHADOW process, never CURRENT."""
-    from rc6_shadow_runtime.daily_work import read_parked
-    at = at or datetime.now(timezone.utc)
-    try:
-        started = datetime.fromisoformat(worker["started_at"])
-        pid = worker["pid"]
-        if (worker.get("pid_alive") is not True or worker.get("state") != "RUNNING"
-                or type(pid) is not int or pid <= 0 or started.tzinfo is None):
-            raise ValueError("SHADOW_WORKER_UNVERIFIED")
-        receipt = read_parked(root, source_sha, source_tree, at)
-        heartbeat = datetime.fromisoformat(receipt["observed_at"])
-        if (not started <= heartbeat <= at or receipt.get("worker_pid") != pid
-                or type(receipt.get("worker_start_ticks")) is not int
-                or (worker.get("start_ticks") is not None
-                    and receipt["worker_start_ticks"] != worker["start_ticks"])):
-            raise ValueError("SHADOW_PARKED_RECEIPT_NOT_FROM_CURRENT_WORKER")
-        return {**receipt, "worker_started_at": started.isoformat(), "learning_validated": False}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
-
-
-def current_shadow_parked(root, source_sha, source_tree):
-    """Probe within the installed container's PID namespace; fence restart races."""
-    before = observe_shadow_process()
-    receipt = observe_shadow_parked(root, before, source_sha, source_tree)
-    after = observe_shadow_process()
-    if (receipt.get("state") != "PARKED_NOT_DUE"
-            or type(before.get("start_ticks")) is not int
-            or before.get("pid") != after.get("pid")
-            or before.get("start_ticks") != after.get("start_ticks")):
-        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
-    return receipt
-
-
-def classify_shadow_parked(receipt, previous, *, root, source_sha, source_tree, now, started):
-    """Two advancing calendar/custody-verified heartbeats from the exact worker."""
-    from rc6_shadow_runtime.daily_work import parked_expected, read_parked, read_prior_safety
-    from co_market_sessions_hf6 import TZ
-    pending = {"status": "PENDING", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
-    try:
-        observed = datetime.fromisoformat(receipt["observed_at"])
-        worker_started = datetime.fromisoformat(receipt["worker_started_at"])
-        expected_reason = parked_expected(root, now)
-        # Independently re-read the canonical bounded receipt on the host.
-        # A concurrent next heartbeat can race this comparison; retry, never
-        # accept a stale/mismatched or already expired observation.
-        canonical = read_parked(root, source_sha, source_tree, now)
-        if (expected_reason not in {"NO_TRADING_SESSION", "POSTCLOSE_NOT_DUE", "DAILY_BATCH_COMPLETE"}
-                or parked_expected(root, observed) != expected_reason
-                or any(receipt.get(key) != value for key, value in canonical.items())
-                or receipt.get("schema") != "rc6.shadow-parked.v1"
-                or receipt.get("state") != "PARKED_NOT_DUE" or receipt.get("reason") != expected_reason
-                or receipt.get("source_sha") != source_sha or receipt.get("candidate_tree_sha") != source_tree
-                or receipt.get("session_date_ar") != now.astimezone(TZ).date().isoformat()
-                or receipt.get("source_freshness_renewed") is not False
-                or receipt.get("learning_validated") is not False
-                or type(receipt.get("provider_requests")) is not int or receipt["provider_requests"] != 0
-                or type(receipt.get("real_orders_sent")) is not int or receipt["real_orders_sent"] != 0
-                or receipt.get("real_routes") != "NOT_CALLED"
-                or type(receipt.get("worker_pid")) is not int or receipt["worker_pid"] <= 0
-                or type(receipt.get("worker_start_ticks")) is not int or receipt["worker_start_ticks"] <= 0
-                or not started <= observed <= now or not worker_started <= observed
-                or not 0 <= (now - observed).total_seconds() <= 90):
-            return pending
-        if (previous is not None and all(receipt[key] == previous.get(key) for key in
-                ("session_date_ar", "reason", "worker_pid", "worker_start_ticks", "source_sha", "candidate_tree_sha"))):
-            previous_at = datetime.fromisoformat(previous["observed_at"])
-            if observed > previous_at:
-                prior = read_prior_safety(root, now)
-                safety_gate = {"PRIOR_UNSAFE_OBSERVATION": "BLOCKED",
-                               "PRIOR_SAFE_OBSERVATION": "PRIOR_ZERO_OBSERVED",
-                               "PRIOR_SAFETY_UNKNOWN": "NO_VERIFICADO",
-                               "NO_PRIOR_RECEIPT": "NOT_APPLICABLE"}[prior["state"]]
-                return {"status": "READY", "acceptance_mode": "PARKED_NOT_DUE",
-                        "heartbeat_count": 2, "first_heartbeat": previous["observed_at"],
-                        "receipt": receipt, "source_freshness_renewed": False,
-                        "learning_validated": False, "prior_safety": prior,
-                        "prior_safety_gate": safety_gate}
-            if observed < previous_at:
-                return pending
-        return {"status": "PENDING", "reason": "SHADOW_PARKED_SECOND_HEARTBEAT_REQUIRED",
-                "receipt": receipt}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return pending
 
 
 def observe_paper_selector(database, controller):
@@ -1908,92 +1814,42 @@ def classify_paper_selector(receipt, *, controller, session_state, source_sha, s
         return pending
 
 
-def validate_resource_evidence(resources):
-    require(isinstance(resources, dict) and set(resources) == set(CPU_SHARES), "RUNTIME_RESOURCE_EVIDENCE")
+def validate_resource_evidence(resources, *, paper_only=False):
+    weights = CPU_SHARES if paper_only else HISTORICAL_CPU_SHARES
+    require(isinstance(resources, dict) and set(resources) == set(weights), "RUNTIME_RESOURCE_EVIDENCE")
     for row in resources.values():
         require(isinstance(row, dict) and isinstance(row.get("cpu_max"), str) and
                 re.fullmatch(r"max [1-9][0-9]*", row["cpu_max"]) and row.get("memory_max") == "max" and
                 type(row.get("cpu_weight")) is int and 1 <= row["cpu_weight"] <= 10000,
                 "RUNTIME_EFFECTIVE_RESOURCE_POLICY")
-    require(resources["observer"]["cpu_weight"] > resources["dashboard"]["cpu_weight"] >
-            resources["shadow"]["cpu_weight"], "RUNTIME_EFFECTIVE_CPU_WEIGHTS")
-    shadow = resources["shadow"].get("worker")
-    require(isinstance(shadow, dict) and shadow.get("pid_alive") is True and shadow.get("state") == "RUNNING" and
-            type(shadow.get("pid")) is int and shadow["pid"] > 0, "SHADOW_WORKER_UNVERIFIED")
+    require(resources["observer"]["cpu_weight"] > resources["dashboard"]["cpu_weight"],
+            "RUNTIME_EFFECTIVE_CPU_WEIGHTS")
+    if not paper_only:  # historical receipt evidence only
+        require(resources["dashboard"]["cpu_weight"] > resources["shadow"]["cpu_weight"],
+                "RUNTIME_EFFECTIVE_CPU_WEIGHTS")
+        worker = resources["shadow"].get("worker")
+        require(isinstance(worker, dict) and worker.get("pid_alive") is True and worker.get("state") == "RUNNING" and
+                type(worker.get("pid")) is int and worker["pid"] > 0, "HISTORICAL_WORKER_UNVERIFIED")
 
 
-RESOURCE_PROBE = '''import json, sys
+RESOURCE_PROBE = '''import json
 from pathlib import Path
-from scripts.porota_rootless_host import observe_shadow_process
 group = Path("/sys/fs/cgroup")
 receipt = {
     "cpu_max": (group / "cpu.max").read_text().strip(),
     "cpu_weight": int((group / "cpu.weight").read_text()),
     "memory_max": (group / "memory.max").read_text().strip(),
 }
-if sys.argv[1] == "shadow":
-    receipt["worker"] = observe_shadow_process()
 print(json.dumps(receipt))
 '''
 
 
-SHADOW_PARKED_PROBE = """import json, os
-from cg_paper_workspace import artifact_root
-from scripts.porota_rootless_host import current_shadow_parked
-root = artifact_root() / "dynamic-shadow"
-print(json.dumps(current_shadow_parked(root, os.getenv("POROTA_BUILD_SHA"),
-                                     os.getenv("POROTA_CANDIDATE_TREE_SHA"))))
-"""
-
-
-def read_performance_capture(path):
-    """Observe the installed writer's bounded file without exporting raw evidence."""
-    from rc6_performance.report import REPORT_FILE_LIMIT_BYTES
-    from rc6_performance.segments import MAX_SEGMENTS, SEGMENT_LIMIT_BYTES, SHADOW_DISK_RESERVE_BYTES
-
-    try:
-        raw = read_regular(path, REPORT_FILE_LIMIT_BYTES)
-        report = decode(raw)
-    except (OSError, Hold, ValueError):
-        return None
-    if (not isinstance(report, dict) or report.get("schema") != "rc6.performance-report.v1"
-            or report.get("mode") != "SHADOW" or report.get("decision_effect") != "NONE"
-            or report.get("real_order_routes") != []):
-        return None
-    publication, capture, storage = (report.get(key) for key in ("publication", "capture", "storage"))
-    if not all(isinstance(value, dict) for value in (publication, capture, storage)):
-        return None
-    if (publication.get("scope") != "ACTIVE_SEGMENT_SUMMARY" or publication.get("status") != "AVAILABLE"
-            or capture.get("status") not in ("CAPTURED", "EVIDENCE_DISK_RESERVE_REQUIRED",
-                                             "EVIDENCE_CAPACITY_REACHED")):
-        return None
-    fields = ("segments", "active_bytes", "retained_bytes", "segment_limit_bytes", "disk_reserve_bytes")
-    if (any(type(storage.get(key)) is not int for key in fields)
-            or not 1 <= storage["segments"] <= MAX_SEGMENTS
-            or not 0 < storage["active_bytes"] <= storage["retained_bytes"]
-            or storage["segment_limit_bytes"] != SEGMENT_LIMIT_BYTES
-            or storage["disk_reserve_bytes"] != SHADOW_DISK_RESERVE_BYTES):
-        return None
-    rows = capture.get("rows")
-    if type(rows) is not int or rows < 0:
-        return None
-    return {"status": capture["status"], "rows": rows, "report_bytes": len(raw),
-            "source_sha": publication.get("source_sha"), "source_tree": publication.get("source_tree"),
-            "observed_at": publication.get("observed_at"), **{key: storage[key] for key in fields}}
-
-
 RUNTIME_PROBE = '''import json,os,sqlite3
-from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture,observe_paper_selector
-provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
-controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
-if provider!='IOL_REST':
-    # Only an immutable predecessor's historical probe uses its old guard.
-    from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
-    guard=ReadOnlyTransportGuard()
-    for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
-        try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
-        except ReadOnlyPolicyViolation: pass
-        else: raise SystemExit(21)
+if os.getenv('POROTA_RC6_MARKET_PROVIDER')!='IOL_REST':
+    raise SystemExit(21)
+from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,observe_paper_selector
+from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
+from rc6_fixed_income_sale_authority import deployed_exit_signing_model
 c=sqlite3.connect('file:/app/data/paper_v17/observer_v17.db?mode=ro',uri=True,timeout=3)
 c.row_factory=sqlite3.Row
 c.execute('PRAGMA query_only=ON')
@@ -2001,28 +1857,17 @@ rows=c.execute('SELECT mode,real_orders_sent,ppi_auth,process_state,session_stat
 assert len(rows)==1
 result=dict(rows[0])
 health_path='/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json'
-if provider=='IOL_REST':
-    from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
-    from rc6_fixed_income_sale_authority import deployed_exit_signing_model
-    result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
-    for operation in ('create_order','confirm_order','cancel_order'):
-        try: IOLRestReadOnly('/tmp').call(operation,{})
-        except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
-        else: raise SystemExit(21)
-    result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
-    result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
-    result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])
-    sale=deployed_exit_signing_model()
-    result['expected_fixed_income_sale']=({'release_sha256':sale['release'],
-        'policy_sha256':sale['policy'],'variants':len(sale['rows']) if 'rows' in sale else None,
-        'model':sale['quantity_model']} if sale is not None else {})
-else:
-    result['controller']=read_controller_health(health_path,**controller_options)
-if os.getenv('POROTA_FI_HISTORICAL_PAPER_SALE')=='1':
-    from rc6_fixed_income_sale_authority import deployed_sale_model
-    sale=deployed_sale_model()
-    result['expected_fixed_income_sale']={'release_sha256':sale['release'],
-        'policy_sha256':sale['policy'],'variants':len(sale['rows'])}
+result['controller']=read_controller_health(health_path,provider='IOL_REST',paper_only=True)
+for operation in ('create_order','confirm_order','cancel_order'):
+    try: IOLRestReadOnly('/tmp').call(operation,{})
+    except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
+    else: raise SystemExit(21)
+result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
+result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])
+sale=deployed_exit_signing_model()
+result['expected_fixed_income_sale']=({'release_sha256':sale['release'],
+    'policy_sha256':sale['policy'],'variants':len(sale['rows']) if 'rows' in sale else None,
+    'model':sale['quantity_model']} if sale is not None else {})
 print(json.dumps(result))
 c.close()
 '''
@@ -2064,7 +1909,8 @@ class Host:
                            attempt=document["attempt"], root=self.root, operator=self.identity.operator,
                            market_provider=document.get("market_provider", "PPI"),
                            attempts=self.identity.state / "attempts",
-                           shadow_isolated=document.get("shadow_isolated", False))
+                           shadow_isolated=document.get("shadow_isolated", False),
+                           paper_only=paper_only_runtime(document))
         return item
 
     def check_inventory(self, current, *, allow_empty_migration=False):
@@ -2095,38 +1941,11 @@ class Host:
         require(type(running) is bool, "PAPER_EXIT_CONTINUITY_OBSERVER_UNVERIFIED")
         return running or predecessor.get("Restarting") is True
 
-    @staticmethod
-    def cold2_identity(plan):
-        # Stable across resumable same-device moves; never trust source/archive
-        # filenames or a queue state alone as the identity of a failed cut.
-        keys = ("snapshot_id", "manifest_sha256", "manifest_file_sha256", "receipt_sha256", "queue_sha256", "pack_sha256", "pack_bytes", "cut",
-                "failure_code", "failure_phase")
-        require(isinstance(plan, dict) and re.fullmatch(r"[a-f0-9]{32}", str(plan.get("snapshot_id", "")))
-                and all(CID.fullmatch(str(plan.get(k, ""))) for k in
-                        ("manifest_sha256", "manifest_file_sha256", "receipt_sha256", "queue_sha256", "pack_sha256", "cut"))
-                and type(plan.get("pack_bytes")) is int and 0 < plan["pack_bytes"] <= 512*1024**2
-                and (plan.get("failure_code"), plan.get("failure_phase")) ==
-                    ("SHADOW_EVIDENCE_CAPACITY_REACHED", "REPORT_WRITE"),
-                "COLD2_ROOTLESS_PLAN_UNVERIFIED")
-        return {k: plan[k] for k in keys}
-
-    @staticmethod
-    def cold2_pause():
-        # An explicit PAUSE is durable across releases. Its original SHA/date
-        # is provenance, not permission to rearm the current release.
-        from scripts.rc6_operator_paper_rearm import PAUSE_STATUS, trusted_operator_pause
-        pause = trusted_operator_pause(now=datetime.now(timezone.utc), context="rootless_host")
-        require(isinstance(pause, dict) and pause.get("status") == PAUSE_STATUS and
-                CID.fullmatch(str(pause.get("receipt_sha256", ""))) and
-                all(type(pause.get(k)) is int and pause[k] > 0 for k in ("operator_comment_id", "rearm_run_id")),
-                "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED")
-        return dict(pause)
-
-    def cold2_lock_held(self, fd):
+    def retirement_lock_held(self, fd):
         # The very same file descriptor yielded by deploy_owner_lock is
         # required, and a separately opened descriptor must see its EX lock.
         lock = self.identity.state / "deploy.lock"
-        require(type(fd) is int, "COLD2_ROOTLESS_DEPLOY_LOCK_UNVERIFIED")
+        require(type(fd) is int, "RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
         private_lock_fd(lock, self.identity.uid, existing_fd=fd)
         probe = private_lock_fd(lock, self.identity.uid)
         try:
@@ -2134,234 +1953,9 @@ class Host:
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            raise Hold("COLD2_ROOTLESS_DEPLOY_LOCK_UNVERIFIED")
+            raise Hold("RETIRED_RUNTIME_DEPLOY_LOCK_UNVERIFIED")
         finally:
             os.close(probe)
-
-    @staticmethod
-    def cold2_error(exc):
-        code = str(exc)
-        return Hold(code if re.fullmatch(r"(?:COLD2|SHADOW)_[A-Z0-9_]{1,96}", code)
-                    else "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
-
-    def cold2_plan(self, current, lock_fd, *, hash_pack=True):
-        from scripts.rc6_cold2_successor import rootless_plan
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        try:
-            observed = rootless_plan(self.root, hash_pack=False)
-        except (ValueError, OSError) as exc:
-            raise self.cold2_error(exc) from exc
-        pending = current.get("cold2_pending")
-        if observed is None:
-            require(pending is None, "COLD2_ROOTLESS_PENDING_EVIDENCE_MISSING")
-            return None
-        ident = self.cold2_identity(observed)
-        history = current.get("cold2_custody", [])
-        require(type(history) is list and len(history) <= 64 and all(isinstance(x, dict) for x in history),
-                "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-        previous = [x for x in history if isinstance(x.get("identity"), dict) and
-                    x["identity"].get("snapshot_id") == ident["snapshot_id"]]
-        if previous:
-            require(len(previous) == 1 and previous[0].get("identity") == ident and pending is None and
-                    observed.get("archive_complete") is True and observed.get("queue_failed") is False,
-                    "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-            return None  # already archived, revalidated; never archive it again
-        require(sum(self.cold2_identity(entry.get("identity"))["pack_bytes"] for entry in history) +
-                ident["pack_bytes"] <= COLD2_HISTORY_VERIFY_MAX_BYTES, "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
-        if hash_pack:
-            try:
-                require(self.cold2_identity(rootless_plan(self.root)) == ident, "COLD2_ROOTLESS_PLAN_CHANGED")
-            except (ValueError, OSError) as exc:
-                raise self.cold2_error(exc) from exc
-        self.cold2_lock_held(lock_fd)
-        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED" and
-                current.get("shadow_isolated") is True and
-                current.get("market_provider") == self.receipt.get("market_provider") == "IOL_REST" and
-                set(current.get("roles", {})) == set(runtime_roles(current)) and
-                all(CID.fullmatch(str(cid)) for cid in current["roles"].values()) and
-                len(set(current["roles"].values())) == 3 and
-                current["source_sha"] != self.receipt["source_sha"] and
-                current["source_tree"] != self.receipt["source_tree"] and
-                current["image_id"] != self.receipt["image_id"] and
-                current.get("deferred_incomplete_pending") is None,
-                "COLD2_ROOTLESS_PREDECESSOR_UNVERIFIED")
-        roles = [self.check_role(current, role) for role in runtime_roles(current)]
-        states = [role["State"] for role in roles]
-        recovering = (current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True and
-                      all(role.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no" for role in roles))
-        require(all(type(x.get("Running")) is bool and x.get("Restarting") is False for x in states) and
-                (all(x["Running"] for x in states) or recovering and all(not x["Running"] for x in states)),
-                "COLD2_ROOTLESS_RETIREMENT_UNVERIFIED")
-        plan = {"state": "PREPARED", "identity": ident, "operator_pause": self.cold2_pause(),
-                "predecessor": {k: current[k] for k in ("source_sha", "source_tree", "image_id", "attempt", "roles")}}
-        require(pending is None or pending == plan, "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
-        return plan
-
-    def verify_cold2_history(self, current, lock_fd):
-        from scripts.rc6_cold2_successor import verify_rootless_custody
-        history = current.get("cold2_custody", [])
-        require(type(history) is list and len(history) <= 64, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-        if not history:
-            return
-        self.receipt["phase"] = "COLD2_ROOTLESS_HISTORY_PREFLIGHT"
-        require(all(isinstance(entry, dict) and entry.get("state") == "QUARANTINED_FAILED" for entry in history),
-                "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-        identities = [self.cold2_identity(entry.get("identity")) for entry in history]
-        size = sum(ident["pack_bytes"] for ident in identities)
-        require(size <= COLD2_HISTORY_VERIFY_MAX_BYTES, "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
-        started = time.monotonic()
-        seen = set()
-        for ident in identities:
-            require(time.monotonic() - started < COLD2_HISTORY_VERIFY_MAX_SECONDS,
-                    "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
-            self.cold2_lock_held(lock_fd)
-            require(ident["snapshot_id"] not in seen, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-            seen.add(ident["snapshot_id"])
-            try:
-                require(verify_rootless_custody(self.root, ident).get("state") == "PRESERVED",
-                        "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-            except (ValueError, OSError) as exc:
-                raise self.cold2_error(exc) from exc
-            require(time.monotonic() - started < COLD2_HISTORY_VERIFY_MAX_SECONDS,
-                    "COLD2_ROOTLESS_HISTORY_VERIFY_BUDGET")
-        self.receipt["cold2_history_verification"] = {"state":"PRESERVED", "archive_count":len(seen),
-             "pack_bytes_verified":size, "elapsed_ms":round((time.monotonic()-started)*1000, 3),
-             "max_pack_bytes":COLD2_HISTORY_VERIFY_MAX_BYTES, "max_seconds":COLD2_HISTORY_VERIFY_MAX_SECONDS}
-
-    def confirm_no_new_cold2(self, current):
-        from scripts.rc6_cold2_successor import rootless_plan
-        try:
-            late = rootless_plan(self.root, hash_pack=False)
-        except (ValueError, OSError) as exc:
-            raise self.cold2_error(exc) from exc
-        if late is not None:
-            ident = self.cold2_identity(late)
-            require(late.get("archive_complete") is True and late.get("queue_failed") is False and
-                    any(entry.get("identity") == ident for entry in current.get("cold2_custody", [])),
-                    "COLD2_ROOTLESS_LATE_FAILED_CUT")
-
-    def cold2_book(self, before, predecessor, transfer_receipt):
-        # The EXIT reservation proved the actual book before retirement. After
-        # all roles stop, re-read the full native active FCI journal, not only
-        # its prefix: no new event, position or liability is permitted during
-        # custody. No false flat-book claim for native FCI obligations.
-        from scripts.rc6_paper_deploy_preflight import EXPOSURES, MAX_OPEN_PER_FAMILY
-        path = self.root / DB_RELATIVE
-        require(database_snapshot(path) == before and
-                self.receipt.get("paper_exit_continuity", {}).get("writer_reserved_through_retire") is True,
-                "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
-        try:
-            with closing(sqlite3.connect(no_alias(path).as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only=ON")
-                conn.execute("BEGIN")
-                deadline = time.monotonic() + 3
-                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                rows = conn.execute("SELECT mode,real_orders_sent,session_state FROM observer_state WHERE id=1").fetchall()
-                require(len(rows) == 1 and rows[0][0] == "PRODUCTION_PAPER" and
-                        type(rows[0][1]) is int and rows[0][1] == 0 and rows[0][2] in ("CLOSED", "MARKET_CLOSED"),
-                        "COLD2_ROOTLESS_PAPER_SESSION_UNVERIFIED")
-                identity = conn.execute("SELECT dataset_id FROM paper_workspace WHERE id=1").fetchall()
-                require(len(identity) == 1 and hashlib.sha256(str(identity[0][0]).encode()).hexdigest()
-                        == before["dataset_sha256"], "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
-                for family, table, active in EXPOSURES:
-                    require(conn.execute(f"SELECT 1 FROM {table} WHERE status=? LIMIT 1", (active,)).fetchone() is None,
-                            f"PAPER_EXIT_CONTINUITY_OPEN_{family.upper()}")
-                funds = conn.execute("""SELECT * FROM paper_family_lifecycle
-                    WHERE family='FCI' AND state<>'REDEEMED' ORDER BY lifecycle_id LIMIT ?""",
-                    (MAX_OPEN_PER_FAMILY + 1,)).fetchall()
-                require(len(funds) <= MAX_OPEN_PER_FAMILY, "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
-                if funds:
-                    require(isinstance(predecessor, NativeFundTransfer) and predecessor.prefixes and
-                            transfer_receipt.get("fund_handoff_policy") == "RC6_NATIVE_PAPER_JOURNAL_V1",
-                            "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
-                    observed = []
-                    for fund in funds:
-                        _, _, events = _fund_chain(conn, fund, datetime.now(timezone.utc))
-                        observed.append((fund["lifecycle_id"], len(events), _fund_digest(events)))
-                    require(tuple(observed) == predecessor.prefixes and
-                            _fund_digest(observed) == transfer_receipt.get("native_ledger_sha256"),
-                            "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
-                    return {"active_native_funds": len(funds), "native_ledger_sha256": _fund_digest(observed)}
-                require(not transfer_receipt and not getattr(predecessor, "prefixes", ()),
-                        "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
-                return {"active_native_funds": 0, "native_ledger_sha256": None}
-        except sqlite3.Error as exc:
-            raise Hold("COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED") from exc
-
-    def commit_cold2_handoff(self, current, plan, lock_fd, before, predecessor, transfer_receipt, *, guard=None):
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        from scripts.rc6_cold2_successor import quarantine, rootless_plan, verify_rootless_custody
-        require(current.get("cold2_pending") == plan, "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
-        expected_ids = plan["predecessor"]["roles"]
-        candidate_ids = self.receipt["roles"]
-        seen = {}
-
-        def should_abort():
-            self.cold2_lock_held(lock_fd)
-            require(self.cold2_pause() == plan["operator_pause"] and
-                    byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                    "COLD2_ROOTLESS_ADMISSION_CHANGED")
-            return False
-
-        def admission():
-            should_abort()
-            if guard:
-                guard()
-            named = decode(read_regular(self.identity.state / "current.json"))
-            require(named.get("cold2_pending") == plan and named.get("state") == "NO_VERIFICADO" and
-                    all(named.get(k) == v for k, v in plan["predecessor"].items()),
-                    "COLD2_ROOTLESS_PENDING_PLAN_CHANGED")
-            require(set(candidate_ids) == set(expected_ids) == {"observer", "dashboard", "shadow"} and
-                    len(set(expected_ids.values()) | set(candidate_ids.values())) == 6 and
-                    set(self.docker.call("container", "ls", "--all", "--quiet", "--no-trunc").splitlines()) ==
-                    set(expected_ids.values()) | set(candidate_ids.values()), "COLD2_ROOTLESS_INVENTORY_UNVERIFIED")
-            for document, ids, retired in ((current, expected_ids, True), (self.receipt, candidate_ids, False)):
-                require(document["roles"] == ids, "COLD2_ROOTLESS_INVENTORY_UNVERIFIED")
-                for role in sorted(ids):
-                    item = self.check_role(document, role)  # labels, image, mounts, PAPER order block
-                    state = item["State"]
-                    require(state.get("Running") is False and state.get("Restarting") is False and
-                            type(state.get("Pid")) is int and state["Pid"] == 0 and
-                            (item.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no" if retired
-                             else state.get("Status") == "created"), "COLD2_ROOTLESS_RETIREMENT_UNVERIFIED")
-            book = self.cold2_book(before, predecessor, transfer_receipt)
-            if seen:
-                require(seen == book, "COLD2_ROOTLESS_PAPER_HANDOFF_CHANGED")
-            else:
-                seen.update(book)
-            return {"status": "DRAINED", "owned_ids": dict(expected_ids), "owned_stopped": True,
-                    "market_closed": True, "lock_held": True, "mode": "PRODUCTION_PAPER",
-                    "real_routes": "NOT_CALLED", "order_routing_blocked": True, "inflight_absent": True,
-                    "critical_safety_verified": True, "rootless_native_fund_handoff_verified": True,
-                    "ppi_watch_accessed": False, "real_orders_sent": 0}
-
-        try:
-            admission()
-            observed = rootless_plan(self.root, hash_pack=False)
-            require(self.cold2_identity(observed) == plan["identity"], "COLD2_ROOTLESS_PLAN_CHANGED")
-            result = quarantine(self.root, admission=admission, expected_owned_ids=expected_ids, rootless_admission=True,
-                                should_abort=should_abort)
-            admission()
-            final = rootless_plan(self.root, hash_pack=False)
-            require(self.cold2_identity(final) == plan["identity"] and final.get("archive_complete") is True and
-                    final.get("queue_failed") is False and result.get("state") in {"QUARANTINED_FAILED", "ALREADY_QUARANTINED"}
-                    and result.get("snapshot_id") == plan["identity"]["snapshot_id"] and result.get("old_cut_revoked") is True,
-                    "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
-            preserved = verify_rootless_custody(self.root, plan["identity"])
-            require(preserved.get("state") == "PRESERVED", "COLD2_ROOTLESS_CUSTODY_UNVERIFIED")
-            admission()
-        except (ValueError, OSError) as exc:
-            raise self.cold2_error(exc) from exc
-        history = list(current.get("cold2_custody", []))
-        history.append({"state": "QUARANTINED_FAILED", "identity": plan["identity"], "predecessor": plan["predecessor"],
-                        "operator_pause": plan["operator_pause"], "archive_receipt": result, "archive_verification": preserved,
-                        "paper_book": seen,
-                        "rootless_lock_verified": True, "retired_roles": sorted(expected_ids),
-                        "verified_at": datetime.now(timezone.utc).isoformat()})
-        require(len(history) <= 64, "COLD2_ROOTLESS_CUSTODY_HISTORY_UNVERIFIED")
-        self.receipt["cold2_custody"] = history
-        return history
 
     def exit_handoff(self, current, before, *, same_iol, predecessor, **options):
         active = self.observer_owns_exit(current)
@@ -2401,277 +1995,105 @@ class Host:
         return {**{k: current[k] for k in ("source_sha", "source_tree", "image_id", "release_manifest_sha256")},
                 "scope": "EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY"}
 
-    def retain_deferred_image(self, current):
-        custody = Host.deferred_image_custody(self, current)
-        carried = list(current.get("deferred_recovery_custody", []))
-        if custody not in carried:
-            carried.append(custody)
-        require(len(carried) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        self.receipt["deferred_recovery_custody"] = carried
-        self.receipt["deferred_deploy_continuity"]["predecessor_image_custody_verified"] = True
-        return custody
-
-    def incomplete_entry(self, current, plan):
-        require(isinstance(plan, dict) and plan.get("state") == "INCOMPLETE_CUSTODY_READY" and
-                all(plan.get(k) == current[k] for k in ("source_sha", "source_tree")) and
-                CID.fullmatch(str(plan.get("plan_sha256", ""))) and
-                CID.fullmatch(str(plan.get("producer_epoch", ""))),
-                "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
-        return {"state": "INCOMPLETE_CUSTODY_PREPARED", "candidate_sha": self.receipt["source_sha"],
-                "candidate_tree": self.receipt["source_tree"], "predecessor_attempt": current["attempt"],
-                "predecessor_sha": current["source_sha"], "predecessor_tree": current["source_tree"],
-                "predecessor_image_id": current["image_id"], "plan": plan}
-
-    def shadow_maintenance_pause(self, current, digest, *, now=None):
-        """A deploy exception is bound to the actual explicit operator PAUSE.
-
-        PAPER PAUSE alone does not stop the independent SHADOW producer. This
-        method proves authorization/scope only, never absence of live evidence.
-        """
-        from zoneinfo import ZoneInfo
-        from scripts.rc6_operator_paper_rearm import PAUSE_STATUS, trusted_operator_pause
-        reason = "SHADOW_MAINTENANCE_PAUSE_UNVERIFIED"
-        require(type(digest) is str and CID.fullmatch(digest) and
-                current.get("shadow_isolated") is True and
-                set(current.get("roles", {})) == set(runtime_roles(current)) and
-                all(type(cid) is str and CID.fullmatch(cid) for cid in current["roles"].values()) and
-                len(set(current["roles"].values())) == len(current["roles"]) and
-                SHA.fullmatch(str(current.get("source_sha", ""))) and
-                SHA.fullmatch(str(current.get("source_tree", ""))) and
-                ATTEMPT.fullmatch(str(current.get("attempt", ""))) and
-                current.get("deferred_incomplete_pending") is None,
-                reason)
-        at = now or datetime.now(timezone.utc)
-        pause = trusted_operator_pause(now=at, context="rootless_host")
-        zone = ZoneInfo("America/Argentina/Buenos_Aires")
+    def retired_history_preflight(self, current, lock_fd, *, initial_migration_retry=False):
+        from scripts.rc6_retired_runtime_custody import inventory
+        self.retirement_lock_held(lock_fd)
+        # No interrupted, uncommitted historical mutation is silently erased.
+        require(all(current.get(key) is None for key in (
+            "cold2_pending", "deferred_incomplete_pending", "shadow_maintenance_transition")),
+            "RETIRED_HISTORY_PENDING_MUTATION")
+        for key in ("cold2_custody", "deferred_incomplete_custody", "deferred_recovery_custody"):
+            if key in current:
+                require(type(current[key]) is list and len(current[key]) <= 64 and
+                        all(type(row) is dict for row in current[key]), "RETIRED_HISTORY_CUSTODY_INVALID")
+                self.receipt[key] = list(current[key])
         try:
-            issued = datetime.fromisoformat(pause["issued_at_ar"])
-            require(pause.get("status") == PAUSE_STATUS and pause.get("receipt_sha256") == digest and
-                    issued.tzinfo is not None and issued <= at and
-                    issued.astimezone(zone).date() == at.astimezone(zone).date() and
-                    type(pause.get("operator_comment_id")) is int and pause["operator_comment_id"] > 0 and
-                    type(pause.get("rearm_run_id")) is int and pause["rearm_run_id"] > 0, reason)
-        except (TypeError, KeyError, ValueError, AttributeError) as exc:
-            raise Hold(reason) from exc
-        return {"state": "PREPARED", "receipt_sha256": digest,
-                "issued_at_ar": pause["issued_at_ar"],
-                "operator_comment_id": pause["operator_comment_id"], "rearm_run_id": pause["rearm_run_id"],
-                "predecessor_sha": current["source_sha"], "predecessor_tree": current["source_tree"],
-                "predecessor_attempt": current["attempt"]}
+            if initial_migration_retry:
+                # The rejected first-ever attempt never started a replacement:
+                # its cleaned, empty receipt cannot prove the historical bytes.
+                # Only admit the bounded inventory; custody follows the real
+                # migration producer under the same exclusive deploy lock.
+                inventory(self.root / DB_RELATIVE, hash_bytes=False)
+            elif paper_only_runtime(current):
+                previous = current.get("retired_runtime_history")
+                observed = inventory(self.root / DB_RELATIVE)
+                require(isinstance(previous, dict) and previous.get("state") == "RETIRED_HISTORY_PRESERVED" and
+                        previous.get("inventory") == observed, "RETIRED_HISTORY_CHANGED")
+                self.receipt["retired_runtime_history"] = previous
+            else:
+                from co_market_sessions_hf6 import byma_paper_spot_phase
+                require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                        "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
+                require(current["source_sha"] != self.receipt["source_sha"] and
+                        current["source_tree"] != self.receipt["source_tree"],
+                        "RETIRED_RUNTIME_NEW_RELEASE_REQUIRED")
+                # A live writer could still append. This is only bound/access
+                # admission; exact hashing follows physical retirement.
+                inventory(self.root / DB_RELATIVE, hash_bytes=False)
+        except (OSError, ValueError) as exc:
+            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
 
-    @staticmethod
-    def require_shadow_maintenance_zero(current, proof):
-        # This lane deliberately excludes even bridged/foreign epochs. Do not
-        # misrepresent OPEN as CLOSED or an unknown inventory as empty.
-        reason = "SHADOW_MAINTENANCE_EVIDENCE_PRESENT_OR_UNVERIFIED"
-        try:
-            checked_at = datetime.fromisoformat(proof["checked_at"])
-            require(checked_at.tzinfo is not None and checked_at <= datetime.now(timezone.utc), reason)
-        except (ValueError, TypeError, KeyError) as exc:
-            raise Hold(reason) from exc
-        require(proof.get("schema") == "rc6.deferred-deploy-continuity.v1" and proof.get("enabled") is True and
-                proof.get("source_sha") == current["source_sha"] and
-                proof.get("source_tree") == current["source_tree"] and
-                ((proof.get("phase") in {"PREOPEN", "OPEN"} and proof.get("state") == "ACTIVE_WINDOW") or
-                 (proof.get("phase") == "CLOSED" and proof.get("state") == "NO_ACTIVE_EPOCH")) and
-                all(type(proof.get(key)) is int and proof[key] == 0 for key in
-                    ("epoch_count", "bridged_count", "bytes_total")) and proof.get("unbridged") == [],
-                reason)
-
-    def confirm_shadow_maintenance_retired(self, current, digest, prepared):
-        """Outside the EXIT SQLite reservation, prove the fenced inventory."""
-        from scripts.rc6_deferred_deploy_continuity import observe
-        require(self.shadow_maintenance_pause(current, digest) == prepared,
-                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
-        items = {role: self.check_role(current, role) for role in runtime_roles(current)}
-        require(all(item.get("State", {}).get("Running") is False and
-                    item.get("State", {}).get("Restarting") is False and
-                    item.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") == "no"
-                    for item in items.values()), "SHADOW_MAINTENANCE_RETIREMENT_UNVERIFIED")
-        env = parse_env("\n".join(items["shadow"].get("Config", {}).get("Env", [])))
-        enabled = {"true": True, "false": False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING", "false").lower())
-        proof = observe(self.root / DB_RELATIVE, enabled=enabled,
-                        source_sha=current["source_sha"], source_tree=current["source_tree"])
-        self.receipt["deferred_deploy_continuity"] = proof
-        proof["maintenance_pause"] = dict(prepared)  # not certified if observation fails
-        self.require_shadow_maintenance_zero(current, proof)
-        require(self.shadow_maintenance_pause(current, digest) == prepared,
-                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
-        proof["maintenance_pause"].update(state="RETIRED_ZERO_EPOCHS",
-                retired_roles=sorted(items), verified_at=datetime.now(timezone.utc).isoformat())
-
-    def deferred_preflight(self, current, *, shadow_maintenance_pause_sha256=None):
-        """No normal replacement strands causal SHADOW evidence.
-
-        Only a verified terminally incomplete epoch of the exact predecessor
-        can enter the explicit incomplete-custody lane. Recoverable backlog,
-        unknown seals and mixed/foreign owners retain the original hold.
-        """
-        from scripts.rc6_deferred_deploy_continuity import observe
-        from scripts.rc6_deferred_incomplete_custody import plan_incomplete_custody, verify_incomplete_custody
-        role = "shadow" if "shadow" in current["roles"] else "observer"
-        item = self.check_role(current, role)
-        env = parse_env("\n".join(item.get("Config", {}).get("Env", [])))
-        enabled = {"true": True, "false": False}.get(env.get("POROTA_SHADOW_DEFERRED_LEARNING", "false").lower())
-        database = self.root / DB_RELATIVE
-        proof = observe(database, enabled=enabled, source_sha=current["source_sha"], source_tree=current["source_tree"])
-        self.receipt["deferred_deploy_continuity"] = proof
-        if shadow_maintenance_pause_sha256 is not None:
-            prepared = self.shadow_maintenance_pause(current, shadow_maintenance_pause_sha256)
-            self.require_shadow_maintenance_zero(current, proof)
-            # Provisional only while any predecessor role can still write. The
-            # deploy must repeat this proof and check the fenced inventory
-            # after normal EXIT-reserved retirement, before starting anything.
-            proof["maintenance_pause"] = prepared
-            return None
-        pending = current.get("deferred_incomplete_pending")
-        plan = None
-        if pending is not None:
-            # A durable exact plan survives interruption between retirement,
-            # custody rename and current.json publication. Never replan a
-            # moved epoch or substitute a different candidate on blind retry.
-            require(isinstance(pending, dict) and pending == self.incomplete_entry(current, pending.get("plan")),
-                    "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
-            states = [self.check_role(current, r)["State"] for r in runtime_roles(current)]
-            require(all(type(x.get("Running")) is bool and x.get("Restarting") is False for x in states),
-                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
-            require(all(x["Running"] for x in states) or all(not x["Running"] for x in states),
-                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
-            require(enabled is True and proof.get("phase") == "CLOSED", "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
-            try:
-                if proof["state"] == "UNBRIDGED_EVIDENCE":
-                    observed = plan_incomplete_custody(database, enabled=True, source_sha=current["source_sha"],
-                                                       source_tree=current["source_tree"])
-                    require(observed == pending["plan"], "DEFERRED_INCOMPLETE_PLAN_CHANGED")
-                else:
-                    require(all(not x["Running"] for x in states) and proof["state"] == "NO_ACTIVE_EPOCH",
-                            "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
-                    # An earlier attempt may have moved the directory but
-                    # failed before writing current.json. Read-only verify it
-                    # now, before paying for another candidate load.
-                    verify_incomplete_custody(database, plan=pending["plan"])
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                raise Hold("DEFERRED_INCOMPLETE_PLAN_UNVERIFIED") from exc
-            plan = pending["plan"]
-        elif proof["state"] in {"LEGACY_LANE_ABSENT", "NO_ACTIVE_EPOCH"}:
-            return None
-        elif (proof["state"] == "UNBRIDGED_EVIDENCE" and enabled is True and proof.get("phase") == "CLOSED" and
-              current.get("state") == "VALIDADO_RUNTIME" and current.get("shadow_isolated") is True and
-              len(proof.get("unbridged", [])) == 1 and
-              all(proof["unbridged"][0].get(k) == current[k] for k in ("source_sha", "source_tree"))):
-            # Planner verifies a real noncommitted producer attempt, an
-            # immutable incomplete seal, and a durable native capture gap.
-            # No fallback on a recoverable or otherwise unverified prefix.
-            try:
-                plan = plan_incomplete_custody(database, enabled=True, source_sha=current["source_sha"],
-                                               source_tree=current["source_tree"])
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                raise Hold("DEFERRED_LEARNING_CONTINUITY_BLOCKED") from exc
-            require(all(plan.get(k) == proof["unbridged"][0].get(k) for k in ("session", "producer_epoch")),
-                    "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
-            require(all((state := self.check_role(current, r)["State"]).get("Running") is True and
-                        state.get("Restarting") is False for r in runtime_roles(current)),
-                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
-        if plan is not None:
-            entry = self.incomplete_entry(current, plan)
-            Host.retain_deferred_image(self, current)
-            proof["recovery_state"] = "INCOMPLETE_CUSTODY_PREPARED"
-            proof["incomplete_plan_sha256"] = plan["plan_sha256"]
-            return entry
-        require(current.get("state") == "NO_VERIFICADO" and current.get("fix_forward_ready") is True and
-                all(self.check_role(current, r)["State"].get("Running") is False and
-                    self.check_role(current, r)["State"].get("Restarting") is not True for r in current["roles"]),
-                "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
-        # Original stopped fix-forward lane, unchanged. It does not create a
-        # synthetic bridge and it cannot admit an active owner.
-        Host.retain_deferred_image(self, current)
-        proof["recovery_state"] = "OFFLINE_RECOVERY_REQUIRED"
-        return None
-
-    def confirm_incomplete_preflight(self, current, entry):
-        from scripts.rc6_deferred_incomplete_custody import plan_incomplete_custody
+    def index_transition_fence(self, current, lock_fd):
+        self.retirement_lock_held(lock_fd)
         from co_market_sessions_hf6 import byma_paper_spot_phase
-        require(entry == self.incomplete_entry(current, entry.get("plan")) and
-                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                "DEFERRED_INCOMPLETE_PLAN_UNVERIFIED")
-        # Recheck immediately before the EXIT reservation; no file scan or
-        # hashing while the trading DB writer reservation is held.
-        states = [self.check_role(current, r)["State"] for r in runtime_roles(current)]
-        if all(x.get("Running") is False and x.get("Restarting") is False for x in states):
-            require(current.get("deferred_incomplete_pending") == entry, "DEFERRED_INCOMPLETE_RECOVERY_UNVERIFIED")
-        else:
-            require(all(x.get("Running") is True and x.get("Restarting") is False for x in states),
-                    "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
-            try:
-                observed = plan_incomplete_custody(self.root / DB_RELATIVE, enabled=True,
-                    source_sha=current["source_sha"], source_tree=current["source_tree"])
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                raise Hold("DEFERRED_INCOMPLETE_PLAN_UNVERIFIED") from exc
-            require(observed == entry["plan"], "DEFERRED_INCOMPLETE_PLAN_CHANGED")
+        require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                "RC6_INDEX_DEPLOY_CLOSED_WINDOW_REQUIRED")
+        documents = [document for document in (current, self.receipt) if document]
+        known = {cid for document in documents for cid in document["roles"].values()}
+        observed = set(self.docker.call("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
+        require(observed == known, "RC6_INDEX_DEPLOY_CONTAINER_INVENTORY")
+        for document in documents:
+            for role in document["roles"]:
+                item = self.check_role(document, role)
+                state = item["State"]
+                require(state.get("Running") is False and state.get("Restarting") is False
+                        and state.get("Pid") == 0, "RC6_INDEX_DEPLOY_CONTAINER_NOT_DRAINED")
+                if document is current:
+                    require(item["HostConfig"]["RestartPolicy"].get("Name") == "no",
+                            "RC6_INDEX_DEPLOY_PREDECESSOR_RESTART_ENABLED")
 
-    def commit_incomplete_handoff(self, current, entry):
-        from scripts.rc6_deferred_incomplete_custody import commit_incomplete_custody
-        from co_market_sessions_hf6 import byma_paper_spot_phase
-        require(entry == self.incomplete_entry(current, entry.get("plan")) and
-                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED" and
-                all((state := self.check_role(current,r)["State"]).get("Running") is False and
-                    state.get("Restarting") is False for r in runtime_roles(current)),
-                "DEFERRED_INCOMPLETE_RETIREMENT_UNVERIFIED")
-        # Canonical retirement has already completed. Never hash the large
-        # journal while holding the separate PAPER EXIT/FCI/FI writer lock.
+    def retain_retired_history(self, current, lock_fd):
+        from scripts.rc6_retired_runtime_custody import inventory
+        self.retirement_lock_held(lock_fd)
+        if current:
+            for role in runtime_roles(current):
+                item = self.check_role(current, role)
+                require(item["State"].get("Running") is False and item["State"].get("Restarting") is False and
+                        item["State"].get("Pid") == 0 and
+                        item["HostConfig"]["RestartPolicy"].get("Name") == "no", "RETIRED_RUNTIME_FENCE_UNVERIFIED")
         try:
-            verified = commit_incomplete_custody(self.root / DB_RELATIVE, plan=entry["plan"])
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            raise Hold("DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED") from exc
-        require(isinstance(verified, dict) and verified.get("state") == "INCOMPLETE_CUSTODY_VERIFIED" and
-                CID.fullmatch(str(verified.get("receipt_sha256", ""))) and
-                all(verified.get(k) == entry["plan"].get(k) for k in
-                    ("source_sha", "source_tree", "producer_epoch", "session", "plan_sha256")),
-                "DEFERRED_INCOMPLETE_CUSTODY_UNVERIFIED")
-        require(self.deferred_image_custody(current) in self.receipt.get("deferred_recovery_custody", []),
-                "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        completed = {**entry, "state": "INCOMPLETE_CUSTODY_VERIFIED", "receipt": verified}
-        history = list(current.get("deferred_incomplete_custody", []))
-        if completed not in history:
-            history.append(completed)
-        require(len(history) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        self.receipt["deferred_incomplete_custody"] = history
-        proof = self.receipt["deferred_deploy_continuity"]
-        proof["recovery_state"] = "INCOMPLETE_CUSTODY_VERIFIED"
-        return completed
+            observed = inventory(self.root / DB_RELATIVE)
+        except (OSError, ValueError) as exc:
+            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
+        if current and paper_only_runtime(current):
+            require(current["retired_runtime_history"]["inventory"] == observed,
+                    "RETIRED_HISTORY_CHANGED")
+            return
+        self.receipt["retired_runtime_history"] = {
+            "state": "RETIRED_HISTORY_PRESERVED", "inventory": observed,
+            "analytical_completion": "NO_VERIFICADO", "historical_files_modified": False,
+            "predecessor": {k: current[k] for k in ("source_sha", "source_tree", "image_id", "attempt", "roles")} if current else None,
+        }
+        if current and observed["files"]:
+            # Preserve one exact old artifact as offline historical provenance.
+            # It is never restarted and no old analytical code is called.
+            custody = self.deferred_image_custody(current)
+            carried = self.receipt.setdefault("deferred_recovery_custody", [])
+            if custody not in carried:
+                carried.append(custody)
+            require(len(carried) <= 64, "RETIRED_HISTORY_CUSTODY_INVALID")
 
-    def verify_incomplete_history(self, current):
-        from scripts.rc6_deferred_incomplete_custody import verify_incomplete_custody
-        history = current.get("deferred_incomplete_custody", [])
-        require(isinstance(history, list) and len(history) <= 64, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        seen = set()
-        for entry in history:
-            require(isinstance(entry, dict) and entry.get("state") == "INCOMPLETE_CUSTODY_VERIFIED" and
-                    all(SHA.fullmatch(str(entry.get(k, ""))) for k in
-                        ("candidate_sha", "candidate_tree", "predecessor_sha", "predecessor_tree")) and
-                    ATTEMPT.fullmatch(str(entry.get("predecessor_attempt", ""))) and
-                    IMAGE_ID.fullmatch(str(entry.get("predecessor_image_id", ""))),
-                    "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-            plan, receipt = entry.get("plan"), entry.get("receipt")
-            require(isinstance(plan, dict) and isinstance(receipt, dict) and
-                    plan.get("source_sha") == entry["predecessor_sha"] and
-                    plan.get("source_tree") == entry["predecessor_tree"] and
-                    CID.fullmatch(str(plan.get("producer_epoch", ""))) and
-                    plan["producer_epoch"] not in seen, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-            seen.add(plan["producer_epoch"])
-            images = [c for c in current.get("deferred_recovery_custody", []) if
-                      c.get("source_sha") == entry["predecessor_sha"] and
-                      c.get("source_tree") == entry["predecessor_tree"] and
-                      c.get("image_id") == entry["predecessor_image_id"]]
-            require(len(images) == 1 and self.deferred_image_custody(images[0]) == images[0],
-                    "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-            try:
-                observed = verify_incomplete_custody(self.root / DB_RELATIVE, plan=plan, receipt=receipt)
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                raise Hold("DEFERRED_RECOVERY_CUSTODY_UNVERIFIED") from exc
-            require(observed == receipt, "DEFERRED_RECOVERY_CUSTODY_UNVERIFIED")
-        if history:
-            self.receipt["deferred_incomplete_custody"] = list(history)
+    def confirm_retired_history(self, lock_fd):
+        from scripts.rc6_retired_runtime_custody import inventory
+        self.retirement_lock_held(lock_fd)
+        try:
+            observed = inventory(self.root / DB_RELATIVE)
+        except (OSError, ValueError) as exc:
+            raise Hold("RETIRED_HISTORY_INVENTORY_UNVERIFIED") from exc
+        proof = self.receipt.get("retired_runtime_history")
+        require(isinstance(proof, dict) and proof.get("inventory") == observed,
+                "RETIRED_HISTORY_CHANGED")
+        return True
 
     def resume_cleanup(self, current, current_path):
         pending = current.get("cleanup_pending")
@@ -2696,7 +2118,7 @@ class Host:
             "--label", f"{PROJECT}=rc6", "--label", f"io.porota.attempt={attempt}",
             "--user", "0:0", "--read-only", "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--pids-limit", "16", "--memory", "128m",
-            "--cpus", "0.25", "--cpu-shares", str(CPU_SHARES["shadow"]),
+            "--cpus", "0.25", "--cpu-shares", str(256),
             "--no-healthcheck", "--entrypoint", "python", image_id,
             "-c", "import time;time.sleep(60)")
         require(CID.fullmatch(cid), "PROBE_BIRTH_UNVERIFIED")
@@ -2805,13 +2227,8 @@ class Host:
         self.receipt["fixed_income_sale_requested"] = (self.receipt["market_provider"] == "IOL_REST"
             or observer.get("POROTA_FI_HISTORICAL_PAPER_SALE") == "1")
         environments = {"observer": observer, "dashboard": dashboard}
-        if self.receipt.get("shadow_isolated"):
-            shadow_keys = {"POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA", MARKET_PROVIDER_ENV,
-                           "SERVER_TIMEZONE", "DASHBOARD_OPERATION_MODE", "EXECUTION_MODE",
-                           "REAL_ORDER_CAPABILITY", "MAX_DAILY_LOSS_PCT", "POROTA_CONTRACT_EVIDENCE_MODE"}
-            environments["shadow"] = {key: value for key, value in observer.items()
-                                      if key.startswith("PAPER_") or key in shadow_keys or key in ARCHIVE_LOCAL_HISTORY}
-            observer[SHADOW_ISOLATED_ENV] = "1"
+        for values in environments.values():
+            require(RETIRED_RUNTIME_ENV.isdisjoint(values), "RETIRED_RUNTIME_ENV_PRESENT")
         for role, values in environments.items():
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")
             atomic_write(directory / (role + ".env"),
@@ -2877,19 +2294,16 @@ class Host:
                 source_sha=document["source_sha"], source_tree=document["source_tree"],
                 attempt=document["attempt"], root=self.root, operator=self.identity.operator,
                 market_provider=document.get("market_provider", "PPI"), attempts=self.identity.state / "attempts",
-                shadow_isolated=document.get("shadow_isolated", False))
+                shadow_isolated=document.get("shadow_isolated", False),
+                           paper_only=paper_only_runtime(document))
             roles[role] = cid
         return dict(document, roles=roles)
 
     def postflight(self, document, started, *, budget=1200, sleep=time.sleep, clock=time.monotonic, guard=None):
-        provider = document.get("market_provider", "PPI")
-        isolated = document.get("shadow_isolated", False)
+        provider = document.get("market_provider")
+        require(paper_only_runtime(document), "PAPER_ONLY_TOPOLOGY_REQUIRED")
+        require(provider == "IOL_REST", "PAPER_ONLY_PROVIDER_REQUIRED")
         deadline = clock() + budget
-        parked_first = None
-        from rc6_shadow_runtime.learning_clock import workload_reason
-        from rc6_shadow_runtime.daily_work import parked_expected
-        db = self.root / DB_RELATIVE
-        parked_root = db.parent / "artifacts" / db.name / "dynamic-shadow"
         while clock() < deadline:
             if guard:
                 guard()
@@ -2904,7 +2318,7 @@ class Host:
                              if provider == "IOL_REST" or document.get("fixed_income_sale_requested") else None)
             controller = classify_controller(row.get("controller"), source_sha=document["source_sha"],
                 source_tree=document["source_tree"], now=now, started=started, expected_sale=expected_sale,
-                provider=provider, shadow_isolated=isolated)
+                provider=provider, paper_only=True)
             self.receipt["controller"] = controller
             health = dashboard["State"].get("Health", {}).get("Status")
             if health == "healthy" and status["status"] == "READY" and controller["status"] == "READY":
@@ -2926,88 +2340,19 @@ class Host:
                         sleep(5)
                         continue
                     evidence["paper_operational_selection"] = selector["receipt"]
-                    capture = row.get("performance_capture") or {}
-                    try:
-                        capture_at = datetime.fromisoformat(capture.get("observed_at", ""))
-                    except (TypeError, ValueError):
-                        capture_at = None
-                    if (capture.get("source_sha") != document["source_sha"]
-                            or capture.get("source_tree") != document["source_tree"]
-                            or capture_at is None or capture_at.tzinfo is None
-                            or not started <= capture_at <= now):
-                        self.receipt["performance_capture"] = {
-                            "status": "PENDING", "reason": "PERFORMANCE_CAPTURE_RECEIPT_MISSING_OR_STALE"}
-                        sleep(5)
-                        continue
-                    self.receipt["performance_capture"] = capture
                     evidence.update({"iol_gateway": owner, "ppi_auth": row["ppi_auth"],
                                      "market_session": row["session_state"]})
-                if isolated:
-                    shadow = self.check_role(document, "shadow")
-                    require(shadow["State"].get("Running") is True and not shadow["State"].get("OOMKilled"),
-                            "SHADOW_PROCESS_STOPPED")
-                    # Audited non-trading days must prove the actual deployed
-                    # SHADOW has parked twice, without requiring an invented
-                    # fresh analytical cut. Do this before the existing
-                    # resource probes so their work is not repeated per poll.
-                    if provider == "IOL_REST":
-                        phase = workload_reason(now)
-                        try:
-                            expected_parked = parked_expected(parked_root, now)
-                        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                            self.receipt["shadow_parked"] = {"status": "PENDING",
-                                "reason": "SHADOW_PARKED_CUSTODY_UNVERIFIED"}
-                            parked_first = None
-                            sleep(10)
-                            continue
-                        if expected_parked is not None:
-                            parked = self.docker.json("container", "exec", document["roles"]["shadow"],
-                                "python", "-B", "-c", SHADOW_PARKED_PROBE, timeout=10)
-                            parked_gate = classify_shadow_parked(parked, parked_first, root=parked_root,
-                                source_sha=document["source_sha"], source_tree=document["source_tree"],
-                                now=datetime.now(timezone.utc), started=started)
-                            self.receipt["shadow_parked"] = parked_gate
-                            if parked_gate["status"] != "READY":
-                                parked_first = parked_gate.get("receipt")
-                                sleep(10)
-                                continue
-                            require(parked_gate["prior_safety_gate"] != "BLOCKED",
-                                    "SHADOW_PRIOR_SAFETY_INCIDENT")
-                            evidence["shadow_parked"] = parked_gate
-                        elif phase not in {"OPEN_CAPTURE_ONLY", "POSTCLOSE_ELIGIBLE"}:
-                            # Missing completion, missed window or unaudited
-                            # calendar can never receive a false PARKED green.
-                            self.receipt["shadow_parked"] = {"status": "PENDING", "reason": phase,
-                                "source_freshness_renewed": False, "learning_validated": False}
-                            parked_first = None
-                            sleep(10)
-                            continue
-                        else:
-                            parked_first = None
-                            evidence["shadow_parked"] = {"status": "NOT_APPLICABLE", "reason": phase,
-                                "source_freshness_renewed": False, "learning_validated": False}
-                    profiles = {role: self.docker.json("container", "exec", document["roles"][role],
-                                                      "python", "-B", "-c", RESOURCE_PROBE, role, timeout=10)
-                                for role in runtime_roles(document)}
-                    validate_resource_evidence(profiles)
-                    parked_gate = evidence.get("shadow_parked") or {}
-                    if parked_gate.get("status") == "READY":
-                        worker = profiles["shadow"]["worker"]
-                        parked = parked_gate["receipt"]
-                        if (worker.get("pid") != parked["worker_pid"]
-                                or worker.get("start_ticks") != parked["worker_start_ticks"]):
-                            self.receipt["shadow_parked"] = {"status": "PENDING",
-                                "reason": "SHADOW_WORKER_CHANGED_AFTER_PARKED_RECEIPT"}
-                            parked_first = None
-                            sleep(10)
-                            continue
-                    evidence["resources"] = profiles
+                profiles = {role: self.docker.json("container", "exec", document["roles"][role],
+                                                  "python", "-B", "-c", RESOURCE_PROBE, role, timeout=10)
+                            for role in runtime_roles(document)}
+                validate_resource_evidence(profiles, paper_only=True)
+                evidence["resources"] = profiles
                 return evidence
             sleep(5)
         raise Hold("RUNTIME_STARTUP_TIMEOUT")
 
     def deploy(self, release_dir, source_sha, source_tree, attempt, *, transition=None, guard=None,
-               fi_admin=None, shadow_maintenance_pause_sha256=None):
+               fi_admin=None):
         from scripts.porota_release import verify_release
         require(SHA.fullmatch(source_sha) and SHA.fullmatch(source_tree) and ATTEMPT.fullmatch(attempt),
                 "RELEASE_COORDINATES_INVALID")
@@ -3016,13 +2361,6 @@ class Host:
                     set(fi_admin) == {"target_sha256", "approval_comment_id", "plan_sha256"} and
                     fi_admin_request(fi_admin["target_sha256"], fi_admin["approval_comment_id"],
                                      fi_admin["plan_sha256"]) == fi_admin, "FI_ADMIN_REQUEST_INVALID")
-        maintenance_options = {}
-        if shadow_maintenance_pause_sha256 is not None:
-            require(transition is None and fi_admin is None and
-                    type(shadow_maintenance_pause_sha256) is str and
-                    CID.fullmatch(shadow_maintenance_pause_sha256),
-                    "SHADOW_MAINTENANCE_REQUEST_INVALID")
-            maintenance_options["shadow_maintenance_pause_sha256"] = shadow_maintenance_pause_sha256
         release_dir = no_alias(release_dir)
         release = verify_release(release_dir, expected_sha=source_sha, expected_tree=source_tree)
         download_path = release_dir.parent / "download.json"
@@ -3035,7 +2373,7 @@ class Host:
         self.receipt.update({key: release[key] for key in ("source_sha", "source_tree", "image_id")})
         self.receipt.update(download)
         self.receipt["attempt"] = attempt
-        self.receipt["shadow_isolated"] = True
+        self.receipt["runtime_topology"] = PAPER_RUNTIME_TOPOLOGY
         phases = self.receipt["deployment_phases"] = {
             "physical_installation": {"state": "NO_VERIFICADO"},
             "initial_health": {"state": "NO_VERIFICADO"},
@@ -3063,12 +2401,6 @@ class Host:
             current_path = self.identity.state / "current.json"
             current = decode(read_regular(current_path)) if current_path.exists() else None
             require(current is not None or transition is not None, "INITIAL_MIGRATION_REQUIRED")
-            if maintenance_options:
-                # No same-release retirement through an emergency capability.
-                # The candidate must have a new exact source AND tree, before
-                # any cleanup, image load, or predecessor mutation.
-                require(current["source_sha"] != source_sha and current["source_tree"] != source_tree,
-                        "SHADOW_MAINTENANCE_REPLACEMENT_REQUIRED")
             if current:
                 require(current.get("fi_admin_recovery") is None and
                         current.get("fi_admin_pending_custody") is None, "FI_ADMIN_RECOVERY_REQUIRED")
@@ -3089,14 +2421,23 @@ class Host:
                     "launcher_sha256": launcher_plan["sha256"]}
             if transition is not None:
                 self.receipt["migration_pending"] = True
+            initial_migration_retry = False
             if current:
                 self.resume_cleanup(current, current_path)
-                if current.get("deferred_recovery_custody"):
-                    self.receipt["deferred_recovery_custody"]=list(current["deferred_recovery_custody"])
-                if current.get("cold2_custody"):
-                    self.receipt["cold2_custody"] = list(current["cold2_custody"])
-                self.verify_cold2_history(current, deploy_lock_fd)
-                self.verify_incomplete_history(current)
+                initial_migration_retry = (
+                    transition is not None and paper_only_runtime(current) and
+                    current.get("migration_pending") is True and
+                    current.get("state") == "NO_VERIFICADO" and
+                    current.get("phase") == "QUIESCE" and
+                    current.get("transition_started") is True and
+                    current.get("fix_forward_ready") is False and
+                    current.get("roles") == {} and
+                    current.get("cleanup", {}).get("state") == "COMPLETE" and
+                    "retired_runtime_history" not in current
+                )
+                self.receipt["phase"] = "RETIRED_HISTORY_PREFLIGHT"
+                self.retired_history_preflight(current, deploy_lock_fd,
+                                               initial_migration_retry=initial_migration_retry)
                 if current.get("fi_admin_committed"):
                     self.receipt["fi_admin_committed"] = verify_committed_fi_admin(
                         self.root / DB_RELATIVE, current["fi_admin_committed"])
@@ -3105,6 +2446,23 @@ class Host:
             private_dir(directory)
             before = database_snapshot(self.root / DB_RELATIVE)
             self.receipt["database"] = before
+            from scripts.rc6_sqlite_index_deploy import (IndexDeployHold, preflight as index_preflight,
+                                                         perform as index_perform)
+            self.receipt["phase"] = "SQLITE_INDEX_PREFLIGHT"
+            def checked_index(operation, *args, **kwargs):
+                try:
+                    return operation(*args, **kwargs)
+                except IndexDeployHold as exc:
+                    raise Hold(str(exc)) from exc
+                except (ValueError, sqlite3.Error, OSError) as exc:
+                    raise Hold("RC6_INDEX_DEPLOY_CONTRACT_UNVERIFIED") from exc
+
+            index_prepared = checked_index(index_preflight, self.root / DB_RELATIVE, before)
+            self.receipt["sqlite_index_preflight"] = index_prepared
+            if index_prepared["state"] == "DRAIN_REQUIRED":
+                from co_market_sessions_hf6 import byma_paper_spot_phase
+                require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                        "RC6_INDEX_DEPLOY_CLOSED_WINDOW_REQUIRED")
             self.prepare_environment(directory, release)
             first_iol = (self.receipt.get("market_provider") == "IOL_REST" and
                          (current or {}).get("market_provider", "PPI") == "PPI")
@@ -3127,9 +2485,6 @@ class Host:
             transitioned = False
             retire_started = False
             committed = False
-            incomplete = initial_incomplete = None
-            initial_maintenance = prepared_maintenance = None
-            initial_cold2 = cold2 = None
             same_iol = bool(current and current.get("market_provider") == self.receipt.get("market_provider")
                             == "IOL_REST")
             predecessor = (NativeFundTransfer(self.identity, current, self.receipt)
@@ -3138,17 +2493,6 @@ class Host:
             admin = None
             try:
                 if transition is None:
-                    self.receipt["phase"] = "COLD2_ROOTLESS_PREFLIGHT"
-                    initial_cold2 = self.cold2_plan(current, deploy_lock_fd)
-                    if initial_cold2 is not None:
-                        require(predecessor is not None and not maintenance_options and fi_admin is None,
-                                "COLD2_ROOTLESS_COMBINED_TRANSITION_UNSUPPORTED")
-                    self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    initial_incomplete = self.deferred_preflight(current, **maintenance_options)
-                    require(initial_cold2 is None or initial_incomplete is None,
-                            "COLD2_ROOTLESS_COMBINED_TRANSITION_UNSUPPORTED")
-                    if maintenance_options:
-                        initial_maintenance = self.receipt["deferred_deploy_continuity"]["maintenance_pause"]
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY_PREFLIGHT"
                     if fi_admin is not None:
                         require(predecessor is not None and self.observer_owns_exit(current),
@@ -3190,19 +2534,7 @@ class Host:
                 carried_by_state = {}
                 transfer_receipt = {}
                 if transition is None:
-                    self.receipt["phase"] = "COLD2_ROOTLESS_PREFLIGHT"
-                    cold2 = self.cold2_plan(current, deploy_lock_fd, hash_pack=False)
-                    require(cold2 == initial_cold2, "COLD2_ROOTLESS_PLAN_CHANGED")
-                    self.receipt["phase"] = "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT"
-                    incomplete = self.deferred_preflight(current, **maintenance_options)
-                    require(incomplete == initial_incomplete, "DEFERRED_INCOMPLETE_PLAN_CHANGED")
-                    if maintenance_options:
-                        prepared_maintenance = self.receipt["deferred_deploy_continuity"]["maintenance_pause"]
-                        require(prepared_maintenance == initial_maintenance and incomplete is None,
-                                "SHADOW_MAINTENANCE_PAUSE_CHANGED")
-                    if incomplete is not None:
-                        self.confirm_incomplete_preflight(current, incomplete)
-                        self.receipt["deferred_incomplete_pending"] = incomplete
+                    self.retired_history_preflight(current, deploy_lock_fd)
                     self.receipt["phase"] = "PAPER_EXIT_CONTINUITY"
                     handoff = self.exit_handoff(current, before, same_iol=same_iol,
                                                 carried_by_state=carried_by_state, predecessor=predecessor,
@@ -3216,35 +2548,15 @@ class Host:
                             "paper_book_flat": carried_funds == 0 and admin is None,
                             "checked_at": datetime.now(timezone.utc).isoformat(),
                         }
-                    # Never hold the EXIT reservation while scanning deferred
-                    # files. Recheck only the source clock at the final boundary.
-                    deferred=self.receipt.get("deferred_deploy_continuity",{})
-                    if maintenance_options:
-                        # No journal scans while the EXIT writer reservation
-                        # is held. Recheck the exact PAUSE capability instead;
-                        # absence of evidence is checked after normal retirement.
-                        require(self.shadow_maintenance_pause(current, shadow_maintenance_pause_sha256)
-                                == prepared_maintenance, "SHADOW_MAINTENANCE_PAUSE_CHANGED")
-                    elif deferred.get("enabled") is True and deferred.get("recovery_state")!="OFFLINE_RECOVERY_REQUIRED":
-                        from co_market_sessions_hf6 import byma_paper_spot_phase
-                        require(byma_paper_spot_phase(datetime.now(timezone.utc)) not in {"PREOPEN","OPEN"},
-                                "DEFERRED_LEARNING_CONTINUITY_BLOCKED")
-                    if cold2 is not None:
-                        from co_market_sessions_hf6 import byma_paper_spot_phase
-                        require(self.cold2_pause() == cold2["operator_pause"] and
-                                byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
-                                "COLD2_ROOTLESS_ADMISSION_CHANGED")
-                        self.cold2_lock_held(deploy_lock_fd)
                     self.receipt["phase"] = "QUIESCE"
-                    transitioned = True  # A partially failed transition is still a mutation attempt.
-                    if incomplete is not None:
-                        # Durable before any retirement. Even a crash before
-                        # the custody move preserves the exact recovery plan.
-                        current["deferred_incomplete_pending"] = incomplete
+                    transitioned = True  # A partial stop is a mutation attempt.
+                    if current:
+                        if not paper_only_runtime(current):
+                            from co_market_sessions_hf6 import byma_paper_spot_phase
+                            require(byma_paper_spot_phase(datetime.now(timezone.utc)) == "CLOSED",
+                                    "RETIRED_RUNTIME_CLOSED_TRANSITION_REQUIRED")
+                        current.update(state="NO_VERIFICADO", fix_forward_ready=False)
                         if admin is not None:
-                            # On hard interruption before the durable admin
-                            # receipt, require exact accounting RCA; never
-                            # silently repeat or skip an unverified commit.
                             current["fi_admin_pending_custody"] = dict(admin.request)
                         write_json(current_path, current)
                     write_json(journal, self.receipt)
@@ -3253,80 +2565,45 @@ class Host:
                     if transition:
                         # Producer and consumer share this process, user lock and
                         # the bootstrap's root-owned global lock. No supplied flag.
-                        self.receipt["legacy_quiescence"] = transition()
+                        quiescence = transition()
+                        require(type(quiescence) is dict and quiescence.get("state") == "QUIESCENT",
+                                "LEGACY_QUIESCENCE_UNVERIFIED")
+                        self.receipt["legacy_quiescence"] = quiescence
+                        if guard:
+                            guard()
                     if current:
-                        if cold2 is not None:
-                            self.receipt["cold2_pending"] = cold2
-                            current.update(state="NO_VERIFICADO", fix_forward_ready=False, cold2_pending=cold2)
-                            # Fence private state before the first real stop;
-                            # persist the exact immutable recovery coordinates.
-                            write_json(current_path, current)
-                            write_json(journal, self.receipt)
-                        if maintenance_options:
-                            # Durable before the first container stop. A hard
-                            # interruption cannot leave a falsely validated
-                            # private marker for a partially retired runtime.
-                            retiring = dict(current, state="NO_VERIFICADO", fix_forward_ready=False,
-                                            shadow_maintenance_transition=dict(prepared_maintenance))
-                            write_json(current_path, retiring)
                         retire_started = True
                         self.retire(current)
                     if carried_funds is not None:
                         self.receipt["paper_exit_continuity"]["writer_reserved_through_retire"] = True
-                    elif cold2 is not None:
-                        # A stopped retry with no native FCI obligations takes
-                        # the same writer reservation but returns no flat-book
-                        # claim. The custody guard proves the complete book.
-                        require(predecessor is not None and predecessor.confirm_stopped(),
-                                "COLD2_ROOTLESS_PAPER_HANDOFF_UNVERIFIED")
-                        self.receipt["paper_exit_continuity"] = {"writer_reserved_through_retire": True,
-                            "paper_book_flat": None, "stopped_observer_rechecked": True,
-                            "checked_at": datetime.now(timezone.utc).isoformat()}
                 if admin is not None:
                     require(admin.receipt.get("state") == "CANCELLED_ADMIN", "FI_ADMIN_RECEIPT_UNVERIFIED")
                     self.receipt["paper_exit_continuity"]["paper_book_flat"] = carried_funds == 0
-                    if incomplete is not None:
-                        # FI transaction already committed under its writer
-                        # reservation. Persist proof before an independent
-                        # filesystem transfer can fail; no repeated admin sale.
-                        current["fi_admin_committed"] = dict(admin.receipt)
-                        current.pop("fi_admin_pending_custody", None)
-                        self.receipt["fi_admin_committed"] = dict(admin.receipt)
-                        write_json(current_path, current)
-                if incomplete is not None:
-                    self.receipt["phase"] = "DEFERRED_INCOMPLETE_CUSTODY"
-                    write_json(journal, self.receipt)
-                    self.commit_incomplete_handoff(current, incomplete)
-                    self.receipt.pop("deferred_incomplete_pending", None)
-                    current.pop("deferred_incomplete_pending", None)
-                    current["deferred_incomplete_custody"] = list(self.receipt["deferred_incomplete_custody"])
-                    current["deferred_recovery_custody"] = list(self.receipt["deferred_recovery_custody"])
+                    # Durable accounting receipt before a separate custody
+                    # proof may fail; never repeat an unverified admin sale.
+                    current["fi_admin_committed"] = dict(admin.receipt)
+                    current.pop("fi_admin_pending_custody", None)
+                    self.receipt["fi_admin_committed"] = dict(admin.receipt)
                     write_json(current_path, current)
-                if maintenance_options:
-                    self.receipt["phase"] = "DEFERRED_SHADOW_MAINTENANCE_VERIFY"
+                self.receipt["phase"] = "RETIRED_HISTORY_PRESERVATION"
+                write_json(journal, self.receipt)
+                self.retain_retired_history(None if initial_migration_retry else current, deploy_lock_fd)
+                if index_prepared["state"] == "DRAIN_REQUIRED":
+                    self.receipt["phase"] = "SQLITE_INDEX_TRANSITION"
                     write_json(journal, self.receipt)
-                    # A producer may have created a journal between the last
-                    # provisional observation and actual retirement. Inspect
-                    # the now-stopped exact predecessor, outside the EXIT
-                    # reservation. On error the ordinary fix-forward failure
-                    # path retains its image/data and never starts the candidate.
-                    self.confirm_shadow_maintenance_retired(current, shadow_maintenance_pause_sha256,
-                                                            prepared_maintenance)
-                if cold2 is not None:
-                    self.receipt["phase"] = "COLD2_ROOTLESS_CUSTODY"
+
+                    def index_fence():
+                        self.index_transition_fence(current, deploy_lock_fd)
+                        if guard:
+                            guard()
+
+                    self.receipt["sqlite_index_transition"] = checked_index(index_perform,
+                        self.root / DB_RELATIVE, before, index_prepared, verify_deploy_fence=index_fence)
+                    require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
                     write_json(journal, self.receipt)
-                    history = self.commit_cold2_handoff(current, cold2, deploy_lock_fd, before,
-                                                       predecessor, transfer_receipt, guard=guard)
-                    current.pop("cold2_pending", None)
-                    self.receipt.pop("cold2_pending", None)
-                    current["cold2_custody"] = history
-                    write_json(current_path, current)
-                    write_json(journal, self.receipt)
-                    require(self.cold2_pause() == cold2["operator_pause"], "COLD2_ROOTLESS_ADMISSION_CHANGED")
-                elif transition is None:
-                    # A new failed queue can appear after provisional
-                    # preflight, while the predecessor is still alive.
-                    self.confirm_no_new_cold2(current)
+                else:
+                    require(checked_index(index_preflight, self.root / DB_RELATIVE, before)["state"] == "NOT_REQUIRED",
+                            "RC6_INDEX_DEPLOY_SCHEMA_CHANGED_DURING_DRAIN")
                 self.receipt["phase"] = "START"
                 write_json(journal, self.receipt)
                 started = datetime.now(timezone.utc)
@@ -3339,6 +2616,7 @@ class Host:
                 self.receipt["phase"] = "POSTFLIGHT"
                 write_json(journal, self.receipt)
                 self.receipt["health"] = self.postflight(self.receipt, started, guard=guard)
+                self.receipt["health"]["retired_history_unchanged"] = self.confirm_retired_history(deploy_lock_fd)
                 if guard:
                     guard()
                 require(database_snapshot(self.root / DB_RELATIVE) == before, "DATABASE_CHANGED_IDENTITY")
@@ -3363,7 +2641,7 @@ class Host:
                     if any(c.get("image_id")==current["image_id"] and c.get("source_sha")==current["source_sha"] and
                            c.get("source_tree")==current["source_tree"] for c in self.receipt.get("deferred_recovery_custody",[])):
                         self.receipt["cleanup_pending"]["preserve_image_for_deferred_recovery"]=True
-                    for field in ("market_provider", "shadow_isolated"):
+                    for field in ("market_provider", "shadow_isolated", "runtime_topology"):
                         if field in current:
                             self.receipt["cleanup_pending"][field] = current[field]
                 physical_evidence = {"startup_verified": True,
@@ -3427,8 +2705,6 @@ class Host:
                                 bool(current or self.receipt.get("legacy_quiescence", {}).get("state") == "QUIESCENT")})
                         if retire_started:
                             guard_fi_admin_recovery(failed, admin)
-                            if maintenance_options:
-                                failed["shadow_maintenance_transition"] = dict(prepared_maintenance)
                         write_json(current_path, failed)
                 write_json(journal, self.receipt)
                 if isinstance(exc, Hold):
@@ -3447,16 +2723,12 @@ def main(argv=None):
     parser.add_argument("--admin-fi-target-sha256")
     parser.add_argument("--admin-fi-approval-comment")
     parser.add_argument("--admin-fi-plan-sha256")
-    parser.add_argument("--shadow-maintenance-pause-sha256")
     args = parser.parse_args(argv)
     manager = None
     try:
         fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
                                     args.admin_fi_plan_sha256)
         require(fi_admin is None or args.operation == "deploy", "FI_ADMIN_REQUEST_INVALID")
-        require(args.shadow_maintenance_pause_sha256 is None or
-                args.operation == "deploy" and fi_admin is None and
-                CID.fullmatch(args.shadow_maintenance_pause_sha256), "SHADOW_MAINTENANCE_REQUEST_INVALID")
         manager = Host(args.root)
         if args.operation == "inspect":
             result = {"schema": "porota.rootless.runtime-inspect.v1", "state": "NO_VERIFICADO",
@@ -3480,9 +2752,7 @@ def main(argv=None):
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
             result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt,
-                                    **({"fi_admin": fi_admin} if fi_admin else {}),
-                                    **({"shadow_maintenance_pause_sha256": args.shadow_maintenance_pause_sha256}
-                                       if args.shadow_maintenance_pause_sha256 is not None else {}))
+                                    **({"fi_admin": fi_admin} if fi_admin else {}))
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as exc:

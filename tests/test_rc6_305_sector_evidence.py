@@ -6,13 +6,12 @@ import json
 import pytest
 
 import ck_policy_gate_hf6 as gate
-import et_shadow_learning_rc6 as learning
 from rc6_trader_dashboard import counterfactuals as dashboard
 from rc6_trader_dashboard.projection import Projection, Store
 
 
 POLICY = "SECTOR_CONCENTRATION"
-READERS = (learning._policy_would_block, dashboard._would_block)
+READERS = (dashboard._would_block,)
 
 
 def detail(**gates):
@@ -27,12 +26,10 @@ def assert_views(path, now, *, allowed, blocked):
         assert not db.errors
     rows = [item for item in page.rows if item["policy"] == POLICY]
     assert all(item["actual_paper_pnl"] is None and not item["entry_authority"] for item in rows)
-    report = learning.collect(path)
-    assert report["read_only"] and not report["real_money_authorized"]
-    metrics = report["policies"][POLICY]["metrics"]
+    assert all(item["counterfactual_if_bound"] is None for item in rows)
     for key, expected in (("evaluated", allowed + blocked), ("would_allow", allowed),
                           ("would_block", blocked), ("outcome_pending", allowed + blocked)):
-        assert sum(item[key] for item in rows) == metrics[key] == expected
+        assert sum(item[key] for item in rows) == expected
     assert path.read_bytes() == before
 
 

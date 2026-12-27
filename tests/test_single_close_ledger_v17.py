@@ -19,7 +19,7 @@ LATER='2026-09-01T11:00:00-03:00'
 @pytest.fixture(autouse=True)
 def isolate_ledger_integrity_from_entry_selection_policy(monkeypatch):
     """Ledger tests start after admission; sector eligibility is covered separately."""
-    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "SHADOW")
+    monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
 
 
 @pytest.fixture

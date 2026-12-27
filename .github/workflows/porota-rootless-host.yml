@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Rootless prerequisites or single COLD successor inspection/recovery
+        description: Rootless prerequisites and read-only physical inspection
         type: choice
-        options: [inspect, prepare, config_parent_repair, cold_inspect, cold_recover, cold_resume]
+        options: [inspect, prepare, config_parent_repair]
         default: inspect
         required: true
 
@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   host:
+    environment: production
     if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -43,26 +44,10 @@ jobs:
             --expected-sha "$GITHUB_SHA"
           echo "allowed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve the reviewed source for this operation
-        id: source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OPERATION: ${{ inputs.operation }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          source_revision="$GITHUB_SHA"
-          if [[ "$OPERATION" == prepare ]]; then
-            source_revision="$(gh api repos/mbalbo2023/Porota-trading/git/ref/heads/deploy/rc6-pr69-isolated-20260915 --jq '.object.sha')"
-          fi
-          [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
-          echo "source_sha=$source_revision" >> "$GITHUB_OUTPUT"
-          echo "Operation: $OPERATION; source: $source_revision" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Checkout the exact operation source
+      - name: Checkout the exact admitted main source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ steps.source.outputs.source_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Verify fixed-account, no-sudo mode-only repair contract
@@ -72,78 +57,20 @@ jobs:
           set -Eeuo pipefail
           python3 -m unittest tests.test_rc6_preopen_config_parent_repair tests.test_porota_actions_host -q
 
-      - name: Checkout only the existing deployed COLD archive modules
-        if: inputs.operation == 'cold_inspect' || inputs.operation == 'cold_recover' || inputs.operation == 'cold_resume'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: a093b5e758fd8f07bee342670367d5d8ae040703
-          path: .frozen_cold_source
-          persist-credentials: false
-          sparse-checkout: |
-            scripts/porota_rootless_host.py
-            scripts/rc6_cold2_quarantine.py
-            scripts/rc6_cold2_successor.py
-          sparse-checkout-cone-mode: false
-
-      - name: Confirm immutable deployed-source identity
-        if: inputs.operation == 'cold_inspect' || inputs.operation == 'cold_recover' || inputs.operation == 'cold_resume'
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test "$(git -C .frozen_cold_source rev-parse HEAD)" = a093b5e758fd8f07bee342670367d5d8ae040703
-          test "$(git -C .frozen_cold_source rev-parse 'HEAD^{tree}')" = 6a1ebd7670ac73828635f0e26c1e8dd4b2f8c3bc
-          echo 'Frozen source SHA/tree matched the deployed VALIDADO_RUNTIME package' >> "$GITHUB_STEP_SUMMARY"
-
       - name: Execute the versioned host operation
         id: host_operation
         env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
           OPERATION: ${{ inputs.operation }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          [[ "$OPERATION" == inspect || "$OPERATION" == prepare || "$OPERATION" == config_parent_repair || "$OPERATION" == cold_inspect || "$OPERATION" == cold_recover || "$OPERATION" == cold_resume ]]
-          cold_args=()
-          if [[ "$OPERATION" == cold_inspect || "$OPERATION" == cold_recover || "$OPERATION" == cold_resume ]]; then
-            cold_args=(--frozen-source "$GITHUB_WORKSPACE/.frozen_cold_source")
-          fi
+          [[ "$OPERATION" == inspect || "$OPERATION" == prepare || "$OPERATION" == config_parent_repair ]]
           python3 -B -m scripts.porota_actions_host "$OPERATION" \
-            --receipt "$RUNNER_TEMP/rootless-host.json" "${cold_args[@]}"
-
-      - name: Resolve uncertain stop by resuming the exact existing CIDs
-        if: failure() && steps.legacy_admission.outputs.allowed == 'true' && steps.host_operation.outcome == 'failure' && inputs.operation == 'cold_recover'
-        env:
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          # The primary operation restores the exact CIDs in its finally block.
-          # A subsequent rescue is needed ONLY when that proof is absent or invalid.
-          # Never treat a failed archive as successful merely because restore worked.
-          if python3 - "$RUNNER_TEMP/rootless-host.json" <<'PY'
-          import sys
-          from scripts.porota_actions_host import decode_receipt
-          from scripts.rc6_rootless_cold_recovery import restored_receipt_proves_safe_skip
-          try:
-              with open(sys.argv[1], 'rb') as receipt_file:
-                  receipt = decode_receipt(receipt_file.read(131073))
-          except (OSError, ValueError, TypeError):
-              receipt = None
-          raise SystemExit(0 if restored_receipt_proves_safe_skip(receipt) else 1)
-          PY
-          then
-            echo 'COLD_AUTO_RESUME_SKIPPED_RUNTIME_ALREADY_RESTORED'
-          else
-            python3 -B -m scripts.porota_actions_host cold_resume \
-              --frozen-source "$GITHUB_WORKSPACE/.frozen_cold_source" \
-              --receipt "$RUNNER_TEMP/rootless-host-resume.json"
-          fi
+            --receipt "$RUNNER_TEMP/rootless-host.json"
 
       - name: Preserve the observed host result
         if: always()
@@ -152,7 +79,6 @@ jobs:
           name: porota-rootless-host-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/rootless-host.json
-            ${{ runner.temp }}/rootless-host-resume.json
           retention-days: 30
           if-no-files-found: warn
 
@@ -166,8 +92,5 @@ jobs:
           path = Path(os.environ['RUNNER_TEMP']) / 'rootless-host.json'
           receipt = json.loads(path.read_text()) if path.is_file() else {'state': 'NO_VERIFICADO'}
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write('## Rootless host / COLD physical evidence\n\n```json\n' + json.dumps(receipt, indent=2) + '\n```\n')
-              rescue = path.with_name('rootless-host-resume.json')
-              if rescue.is_file():
-                  output.write('## Recovery of an uncertain stop\n\n```json\n' + rescue.read_text()[:8192] + '\n```\n')
+              output.write('## Rootless host physical evidence\n\n```json\n' + json.dumps(receipt, indent=2) + '\n```\n')
           PY

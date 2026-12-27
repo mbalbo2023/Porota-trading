@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace
+from pathlib import Path
+from zoneinfo import ZoneInfo
 import json
 
 from cryptography.hazmat.primitives import serialization
@@ -28,7 +30,7 @@ from rc6_iol_market_gateway import IOLGatewayMarketReader
 import rc6_iol_market_gateway as gateway
 import rc6_paper_causal_decision_receipt as causal
 from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, register
-from tests.test_rc6_letter_shadow_dispatch import letter_record
+from tests.fixtures.rc6_paper_market_fixtures import letter_record
 
 
 AT = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
@@ -36,7 +38,7 @@ AT = datetime(2026, 12, 9, 15, tzinfo=timezone.utc)
 
 def test_december_12_schedules_are_exact_dated_and_not_order_authority():
     from rc6_fixed_income_paper_model import nominal_terms
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_terms_contract as debt
 
     rows = debt._coverage(debt.SUPPLEMENT_FILE, debt.SUPPLEMENT_SHA256)
     assert len(rows) == 57
@@ -50,10 +52,10 @@ def test_december_12_schedules_are_exact_dated_and_not_order_authority():
             assert terms["reference"] == debt.SUPPLEMENT_SHA256 + ":" + key[0]
             assert terms["flows"][-1]["payment_date"] == terms["maturity"]
             assert row["record"]["fixed_income_analytics"]["flows"]["entry_authority"] is False
-            with pytest.raises(ValueError, match="FI_SHADOW_SCHEDULE_IDENTITY_MISMATCH"):
+            with pytest.raises(ValueError, match="FI_MODEL_SCHEDULE_IDENTITY_MISMATCH"):
                 debt._archived_schedule({**row, "record": {**row["record"], "ticker": "OTHER"}}, key, known)
         else:
-            with pytest.raises(ValueError, match=row["reason"]):
+            with pytest.raises(ValueError, match=debt._archived_reason(row)):
                 nominal_terms(key, spec, known, snapshot={})
 
 
@@ -65,7 +67,7 @@ def model_env(tmp_path, monkeypatch):
     for key, value in {"POROTA_RC6_MARKET_PROVIDER": "IOL_REST", "POROTA_BUILD_SHA": "a" * 40,
                        "POROTA_CANDIDATE_TREE_SHA": "b" * 40, "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                        "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED",
-                       "ALLOW_REAL_ORDERS": "false", "POROTA_IOL_SHADOW_ROOT": str(tmp_path / "reference"),
+                       "ALLOW_REAL_ORDERS": "false", "POROTA_IOL_OBSERVATION_ROOT": str(tmp_path / "reference"),
                        "PAPER_SECTOR_CONCENTRATION_POLICY": "OBSERVATION_ONLY"}.items():
         monkeypatch.setenv(key, value)
     root = tmp_path / "reference"
@@ -157,7 +159,7 @@ def test_ae38_missing_exact_cashflow_stops_before_paper_economics(tmp_path, tmp_
         html = render(projection, BY_KEY["en-vivo"], "decisiones")
     assert row["identity"] == '["AE38","BONOS","BYMA","ARS","A-24HS"]'
     assert (row["result_display"], row["signal"], row["economics"]) == ("HOLD", "NOT_EVALUATED", "NOT_EVALUATED")
-    assert row["reason"] == "STRATEGY_NOT_VALIDATED: FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"
+    assert row["reason"] == "STRATEGY_NOT_VALIDATED: FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED"
     assert row["strategy"] == "Validación de renta fija PAPER"
     assert "Falta un cronograma de pagos por valor nominal" in html
     assert "Evaluación económica y costos" not in html
@@ -457,9 +459,9 @@ def test_missing_real_inputs_still_hold_without_new_private_pin(
 def test_deploy_manifest_tracks_the_verified_schedule_extension():
     from hashlib import sha256
     from scripts.porota_validate_deploy_artifact import is_runtime_relevant
-    from rc6_shadow_runtime import debt_execution as debt
+    import rc6_fixed_income_terms_contract as debt
 
-    assert is_runtime_relevant("rc6_shadow_runtime/" + debt.SUPPLEMENT_FILE.name)
+    assert is_runtime_relevant(debt.SUPPLEMENT_FILE.relative_to(Path(__file__).resolve().parents[1]).as_posix())
     assert sha256(debt.SUPPLEMENT_FILE.read_bytes()).hexdigest() == debt.SUPPLEMENT_SHA256
 
 
@@ -474,13 +476,22 @@ def test_native_fi_frozen_policy_digest_preserves_physical_release_receipts(monk
 @pytest.mark.parametrize("symbol,family,price", [
     ("AL30", "BONOS", 84000), ("YMCJO", "OBLIGACIONES", 163000), ("S29E7", "LETRAS", 99),
 ])
-def test_native_fi_model_same_receipts_without_legacy_shadow_runtime(
+def test_native_fi_factual_receipt_preserves_frozen_economics_without_hypotheses(
         tmp_path, tmp_path_factory, model_env, monkeypatch, symbol, family, price):
-    import copy
-    from rc6_shadow_runtime import debt_execution as prior_model
-    from rc6_fixed_income_paper_contract import OBSERVED, _row
+    from hashlib import sha256
+    from rc6_fixed_income_paper_contract import CASE_SCHEMA, OBSERVED, _row
     from rc6_fixed_income_paper_model import nominal_terms, strategy_inputs
 
+    # Frozen actual output of the historical comparison at authenticated tree
+    # 1ec06e4ab70373142f1435495503988de1e9c410 (cb7ab710). Captured offline
+    # using this exact synthetic quote/terms fixture; all three prior tests
+    # passed. Captured exact prior bytes before the receipt-v2 change. They
+    # remain archive-only; test current economics without old computations.
+    historical_digests = {
+        "AL30": "00b79ddaf4e170ac056a0bbb7dc624ae1dddb1c0adf67e53851a170bed0b0e00",
+        "YMCJO": "f5dbf3cc5caf461b560da050f31442f732a4e3b587a90abbc430906dd8bbf7fa",
+        "S29E7": "ba2be04c61ea60495de2a2e033b19a5c832daaa8be6b18e172cc4143e48ef4c7",
+    }
     spec = contract(symbol, family)
     monkeypatch.setenv("PAPER_FI_PROPOSAL_POLICY", "LEGACY")
     store = PaperStore(str(tmp_path / "frozen-model.sqlite"))
@@ -488,32 +499,36 @@ def test_native_fi_model_same_receipts_without_legacy_shadow_runtime(
         http.price = price
         quote = current_quote(server, client, http, spec, AT)
     terms = nominal_terms(spec.key, spec, AT, store=store)
-    original_case = prior_model._row(spec.key, AT.astimezone(prior_model.TZ).date().isoformat(),
-                                      prior_model.OBSERVED, copy.deepcopy(terms))
-    book = {"symbol": spec.key[0], "asset_type": spec.key[1], "market": "BCBA",
-            "currency": spec.key[3], "term": "T1", "source": "IOL_REST",
-            "units_per_lot": quote.iol_native_rest_book["asset"].get("units_per_lot"),
-            "captured_at": quote.observed_at,
-            "quote": {"bid": quote.bid, "ask": quote.ask, "bid_size": quote.bid_size,
-                      "ask_size": quote.ask_size, "last": quote.last,
-                      "provider_book_at": quote.book_at, "provider_observed_at": quote.trade_at}}
-    original_open = prior_model._step(original_case, spec.key, copy.deepcopy(terms), AT, book)
-
-    # The frozen contract accepts no hypothetical SHADOW replay input.
     with pytest.raises(ValueError, match="FI_MODEL_OBSERVED_BASIS_REQUIRED"):
-        _row(spec.key, AT.astimezone(prior_model.TZ).date().isoformat(), prior_model.REPLAY, terms)
+        _row(spec.key, AT.astimezone(ZoneInfo("America/Argentina/Buenos_Aires")).date().isoformat(),
+             "HISTORICAL_REPLAY", terms)
+    prior_bytes = (Path(__file__).resolve().parents[1] / "docs/audit" / ("RC6_323_FI_V1_SYNTHETIC_" + symbol + ".json")).read_bytes()
+    assert sha256(prior_bytes).hexdigest() == historical_digests[symbol]
+    prior = json.loads(prior_bytes)
+    assert len(prior["detail"].pop("scenarios")) == 3  # Frozen data, no evaluator.
+    prior.update(schema=CASE_SCHEMA, state="ENTRY_CANDIDATE",
+                 reason="FI_MODEL_LIQUIDITY_ENTRY",
+                 reference=prior["reference"].replace("FI-INTRADAY-V1", "FI-INTRADAY-V2", 1))
+    prior["evidence"]["authority"] = "MODEL_INPUT_ONLY"
+    prior["events"][0]["kind"] = "MODELED_ENTRY_CANDIDATE"
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("native PAPER must never execute an experimental SHADOW debt function")
+    # Price only the actual proposed entry, not an unused three-way exit shock
+    # ladder. Under the LEGACY quantity policy there is exactly one cost call.
+    from rc6_performance.costs import paper_quote_cost_contract
+    policy_type = type(paper_quote_cost_contract(quote, AT))
+    original_leg_cost = policy_type.leg_cost
+    priced = []
+    def guard_leg_cost(self, gross, **kwargs):
+        priced.append(gross)
+        return original_leg_cost(self, gross, **kwargs)
+    monkeypatch.setattr(policy_type, "leg_cost", guard_leg_cost)
 
-    for name in ("_market", "_coverage", "_coverage_at", "_schedule", "_receipt_groups",
-                 "_archived_schedule", "_row", "_step", "evaluate", "collect_debt_book"):
-        monkeypatch.setattr(prior_model, name, forbidden)
-    monkeypatch.setattr(prior_model.debt_issuer, "check_terms", forbidden)
-    assert nominal_terms(spec.key, spec, AT, store=store) == terms
     actual = strategy_inputs(store, quote, AT)
     assert actual["case"]["basis"] == OBSERVED
-    assert actual["case"] == original_open
+    assert actual["case"] == prior
+    assert priced == [Decimal(prior["detail"]["entry_gross"])]
+    assert actual["runtime_evidence"]["case_schema"] == CASE_SCHEMA
+    assert actual["case"]["evidence"]["entry_authority"] is False
     assert actual["runtime_evidence"]["model_policy_sha256"] == policy_digest()
     assert actual["runtime_evidence"]["model"] == SCHEMA
     assert actual["runtime_evidence"]["paper_only"] is True
@@ -557,7 +572,7 @@ assert not any(name == 'rc6_shadow_runtime' or name.startswith('rc6_shadow_runti
 def test_native_fi_assets_pinned_and_digest_failure_is_fail_closed(tmp_path, monkeypatch):
     from hashlib import sha256
     from scripts.porota_validate_deploy_artifact import is_runtime_relevant
-    import rc6_fixed_income_paper_contract as native
+    import rc6_fixed_income_terms_contract as native
     import rc6_fixed_income_paper_issuer as native_issuer
 
     pins = ((native.MARKET_FILE, native.MARKET_SHA256),
@@ -568,8 +583,9 @@ def test_native_fi_assets_pinned_and_digest_failure_is_fail_closed(tmp_path, mon
     assert len(pins) == 9
     for path, digest in pins:
         assert sha256(path.read_bytes()).hexdigest() == digest
-        assert is_runtime_relevant("rc6_shadow_runtime/" + path.name)
+        assert is_runtime_relevant(path.relative_to(Path(__file__).resolve().parents[1]).as_posix())
     assert is_runtime_relevant("rc6_fixed_income_paper_contract.py")
+    assert is_runtime_relevant("rc6_fixed_income_terms_contract.py")
     assert is_runtime_relevant("rc6_fixed_income_paper_issuer.py")
 
     tampered = tmp_path / "tampered-reference.json"
@@ -578,12 +594,12 @@ def test_native_fi_assets_pinned_and_digest_failure_is_fail_closed(tmp_path, mon
     native_issuer._registry.cache_clear()
     try:
         monkeypatch.setattr(native, "MARKET_FILE", tampered)
-        with pytest.raises(ValueError, match="FI_SHADOW_MARKET_REFERENCE_DIGEST"):
+        with pytest.raises(ValueError, match="FI_MODEL_MARKET_REFERENCE_DIGEST"):
             native._market()
-        with pytest.raises(ValueError, match="FI_SHADOW_SCHEDULE_REFERENCE_DIGEST"):
+        with pytest.raises(ValueError, match="FI_MODEL_SCHEDULE_REFERENCE_DIGEST"):
             native._coverage(tampered, native.SCHEDULE_SHA256)
         monkeypatch.setattr(native_issuer, "ISSUER_FILE", tampered)
-        with pytest.raises(ValueError, match="FI_SHADOW_ISSUER_REFERENCE_DIGEST"):
+        with pytest.raises(ValueError, match="FI_MODEL_ISSUER_REFERENCE_DIGEST"):
             native_issuer._registry()
     finally:
         native._market.cache_clear()

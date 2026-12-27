@@ -23,7 +23,7 @@ import time
 from bs_instrument_contracts import aware_datetime
 from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
 from co_market_sessions_hf6 import TZ
-from rc6_counterfactual_close import DB_NAME, _writer, source_reader
+from rc6_learning_storage import DB_NAME, writer, source_reader
 
 
 SCHEMA = "rc6.scalping-retrospective.v1"
@@ -99,6 +99,9 @@ _COMPATIBLE_PROJECTION_310 = "91476b06ba06f0a144754bfa3886fc63702f8fd76b88b852a3
 # #319 exact predecessor: capture, accounting and checkpoint code unchanged.
 # Only avoid repeating cycle JSON reads/decodes within publication.
 _COMPATIBLE_REPORT_319 = "187714eb4537d2f5014e197ba22b3d923278fe9c61d52113f617563789894485"
+# Exact predecessor: only the shared artifact opener/schema ownership changed;
+# capture, roster, checkpoint transitions and accounting remain identical.
+_COMPATIBLE_STORAGE_PREDECESSOR = "a16c0a8d639e32a4c2d0eb0d2a6176d0e9c001fd57be791ee8175da47ec0c3ca"
 # At most the two chunks already earmarked for publication in the drain loop.
 MAX_PUBLICATION_RESERVE = 2 * MAX_SECONDS
 BATCH = 128
@@ -257,8 +260,7 @@ def _checkpoint_writer(directory, source):
         target = checked_path(directory / DB_NAME)
         if target.exists() and (target.stat().st_dev, target.stat().st_ino) == (source.stat().st_dev, source.stat().st_ino):
             raise ValueError("SCALPING_RETROSPECTIVE_LEARNING_SOURCE_ALIAS")
-        with closing(_writer(target)) as out:
-            out.executescript(_SCHEMA)
+        with closing(writer(target, schema=_SCHEMA)) as out:
             if "processing_sha256" not in {row["name"] for row in out.execute("PRAGMA table_info(scalping_audit_runs)")}:
                 out.execute("ALTER TABLE scalping_audit_runs ADD COLUMN processing_sha256 TEXT")
                 out.commit()
@@ -287,12 +289,12 @@ def _run(out, read, source_meta, dataset, at, deadline=None):
             AND source_inode=? AND algorithm=?
             AND (processing_sha256=? OR (processing_sha256 IN (?,?,?,?) AND stage='DONE')
                 OR (processing_sha256=? AND stage IN ('DONE','CANDIDATES'))
-                OR processing_sha256=?) AND NOT EXISTS
+                OR processing_sha256 IN (?,?)) AND NOT EXISTS
             (SELECT 1 FROM scalping_audit_publications p WHERE p.run_id=r.id AND p.working_state='COMPACTED')
             ORDER BY id DESC LIMIT 1""",
             (dataset, source_meta.st_dev, source_meta.st_ino, ALGORITHM, PROCESSING_SHA256,
              _COMPATIBLE_COMPLETED_PROJECTION, _COMPLETED_PROJECTION_289, _COMPLETED_PROJECTION_299,
-             _COMPLETED_PROJECTION_302, _COMPATIBLE_PROJECTION_310, _COMPATIBLE_REPORT_319)).fetchone()
+             _COMPLETED_PROJECTION_302, _COMPATIBLE_PROJECTION_310, _COMPATIBLE_REPORT_319, _COMPATIBLE_STORAGE_PREDECESSOR)).fetchone()
     if previous is not None:
         run = dict(previous)
         if aware_datetime(run["cutoff"]) > at:
@@ -1031,13 +1033,15 @@ def _materialize(*, at, db_path, root, completion_deadline, publication_reserve_
         with _phase("REPORT_BUILD"):
             try:
                 report = _report(out, run, aggregate, at, reason)
-                if (run["processing_sha256"] in {_COMPATIBLE_PROJECTION_310, _COMPATIBLE_REPORT_319}
+                if (run["processing_sha256"] in {_COMPATIBLE_PROJECTION_310, _COMPATIBLE_REPORT_319,
+                                                   _COMPATIBLE_STORAGE_PREDECESSOR}
                         and run["processing_sha256"] != PROCESSING_SHA256):
                     # Preserve original capture provenance independently of
                     # this equivalent successor's publication provenance.
                     report["processing_compatibility"] = {
                         "state": "EXACT_PROJECTION_COMPATIBLE",
-                        "scope": ("PUBLICATION_READ_PLAN_ONLY" if run["processing_sha256"] == _COMPATIBLE_REPORT_319
+                        "scope": ("STORAGE_SCHEMA_OWNERSHIP_ONLY" if run["processing_sha256"] == _COMPATIBLE_STORAGE_PREDECESSOR
+                                  else "PUBLICATION_READ_PLAN_ONLY" if run["processing_sha256"] == _COMPATIBLE_REPORT_319
                                   else "ROSTER_READ_PLAN_FAILURE_DIAGNOSTICS_AND_PUBLICATION_READ_PLAN"),
                         "capture_processing_module_sha256": run["processing_sha256"],
                         "publication_module_sha256": PROCESSING_SHA256,

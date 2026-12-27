@@ -9,9 +9,6 @@ from bs4 import BeautifulSoup
 import pytest
 
 import rc6_preopen_freshness_audit as audit
-import rc6_validation_projection as projection
-from rc6_trader_dashboard.views_validation import render_receipts
-from tests import test_rc6_postclose_validation_publish as fixtures
 from tests.test_rc6_freshness_exact_monetary import _history
 
 
@@ -28,24 +25,31 @@ class Clock:
 
 
 @pytest.fixture
-def runtime(monkeypatch):
-    case = fixtures.Campaign()
-    case.setUp()
-    try:
-        case.mark_session(CUT)
-        marker_path = case.data / "deploy" / "CURRENT_STATE_V2.json"
-        case.marker = {**json.loads(marker_path.read_bytes()), "market_provider": "IOL_REST"}
-        case.write_json(marker_path, case.marker)
-        case.history = case.data / "market_history.db"
-        monkeypatch.setenv("HIST_DB_PATH", str(case.history))
-        monkeypatch.setenv("POROTA_VALIDATION_ROOT", str(case.root))
-        monkeypatch.setattr(audit, "datetime", Clock)
-        with closing(_history(case.history)) as db, db:
-            db.execute("""INSERT INTO history_canonical_v2 VALUES
-                        ('X','ACCIONES','BYMA','ARS','A-24HS',?,'RAW','RAW_NO_ADJUSTMENT',1,2,1,2)""",
-                       (EXPECTED,))
-        with case.store.connect() as db:
-            db.executescript("""
+def runtime(monkeypatch, tmp_path):
+    data = tmp_path / "data"
+    db = data / "paper_v17" / "observer_v17.db"
+    db.parent.mkdir(parents=True)
+    root = data / "preopen"
+    history = data / "market_history.db"
+    marker = {
+        "candidate_sha": "a" * 40, "candidate_tree_sha": "b" * 40,
+        "deployment_sha": "c" * 40, "image_id": "sha256:" + "d" * 64,
+        "download_receipt_sha256": "e" * 64,
+        "validation_status": "VALIDATED_RUNTIME", "deployment_backend": "ROOTLESS_SPLIT",
+        "recorded_at": "2026-12-15T18:00:00+00:00", "market_provider": "IOL_REST",
+    }
+    monkeypatch.setenv("POROTA_BUILD_SHA", marker["candidate_sha"])
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", marker["candidate_tree_sha"])
+    monkeypatch.setenv("HIST_DB_PATH", str(history))
+    monkeypatch.setattr(audit, "datetime", Clock)
+    marker_path = data / "deploy" / "CURRENT_STATE_V2.json"
+    marker_path.parent.mkdir()
+    marker_path.write_text(json.dumps(marker))
+    with closing(_history(history)) as conn, conn:
+        conn.execute("""INSERT INTO history_canonical_v2 VALUES
+                    ('X','ACCIONES','BYMA','ARS','A-24HS',?,'RAW','RAW_NO_ADJUSTMENT',1,2,1,2)""",(EXPECTED,))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript("""
                 CREATE TABLE candidate_universe(ticker,instrument_type,market,settlement,status);
                 CREATE TABLE financial_instrument_catalog(ticker,instrument_type,market,currency,settlement);
                 INSERT INTO candidate_universe VALUES ('X','ACCIONES','BYMA','A-24HS','AVAILABLE');
@@ -53,16 +57,14 @@ def runtime(monkeypatch):
                 INSERT INTO candidate_universe VALUES ('Y','CEDEARS','BYMA','A-24HS','AVAILABLE');
                 INSERT INTO financial_instrument_catalog VALUES ('Y','CEDEARS','BYMA','USD_MEP','A-24HS');
                 INSERT INTO financial_instrument_catalog VALUES ('Y','CEDEARS','BYMA','USD','A-24HS');
-            """)
-        yield case
-    finally:
-        case.doCleanups()
-
+        """)
+    yield SimpleNamespace(data=data, db=db, root=root, history=history, marker=marker,
+                          connect=lambda: closing(sqlite3.connect(db)))
 
 def test_actual_preopen_producer_review_and_both_m3_views(runtime, monkeypatch):
     # Match the incident's denominator using synthetic tickers and both kinds
     # of diagnostic aliases. Rows in other families or states stay outside.
-    with runtime.store.connect() as db:
+    with sqlite3.connect(runtime.db) as db:
         db.executemany("INSERT INTO candidate_universe VALUES (?,'ACCIONES','BYMA','A-24HS','AVAILABLE')",
                        [(f"T{i}",) for i in range(1341)])
         db.executemany("INSERT INTO financial_instrument_catalog VALUES (?,'ACCIONES','BYMA',?,'A-24HS')",
@@ -84,93 +86,11 @@ def test_actual_preopen_producer_review_and_both_m3_views(runtime, monkeypatch):
     assert receipt["state"] == "UNAVAILABLE" and receipt["history_writes"] is False
     assert receipt["readiness_implication"] == receipt["execution_price_implication"] == "NONE"
     assert receipt["fresh_total"] is receipt["metrics"]["fresh_total"] is None
-    snapshot = projection.read(runtime.root, now=CUT)
-    pre = snapshot["live_preopen"]
-    assert pre["status"] == "NO_VERIFICADO" and not pre["available"] and pre["reason"] == REASON
-    assert pre["target_total"] == 1343 and pre["unresolved_target_total"] == 856
-    assert pre["remaining_target_total"] == 487 and pre["fresh_total"] is None
-    assert pre["observed_at"] == PULSE.isoformat() and pre["source_sha"] == fixtures.RELEASE["candidate_sha"]
-    m3 = snapshot["current_review"]["milestones"]["M3"]
-    assert (m3["verified_count"], m3["required_count"]) == (0, 5)
-    assert m3["criteria_status"]["freshness"] == m3["criteria_status"]["depth/density"] == "NO_VERIFICADO"
-    assert m3["criteria_evidence"]["freshness"]["review_source"] == "LIVE_SESSION"
-    for campaign in (True, False):
-        html = render_receipts(SimpleNamespace(now=CUT), activity_url="/a", campaign_url="/c", campaign=campaign)
-        card = BeautifulSoup(html, "html.parser").select_one("[data-milestone='M3']")
-        summary = card.select_one("[data-review-reason='M3']").get_text()
-        detail = card.select_one("[data-evidence-kind='review-criterion'][data-criterion='freshness']")
-        assert detail["data-status"] == "NO_VERIFICADO" and detail["data-observed-at"] == PULSE.isoformat()
-        assert detail["data-target-total"] == "1343" and detail["data-unresolved-target-total"] == "856"
-        assert detail["data-remaining-target-total"] == "487" and "data-observed" not in detail.attrs
-        assert detail["data-expected-session-date"] == EXPECTED
-        for text in (summary, detail.get_text()):
-            assert "856 de 1343" in text and "487" in text and "moneda" in text.lower()
-            assert "sin verificar" in text and "0/1343" not in text and "difiere del calendario" not in text
-
-
-@pytest.mark.parametrize(("location", "field", "value"), [
-    ("metrics", "expected_session_date", "2026-12-14"),
-    ("root", "expected_session_date", "2026-12-14"),
-    ("root", "session_date_ar", "2026-12-14"),
-    ("root", "target_total", 3),
-    ("root", "scope", ["BONOS"]),
-    ("root", "state", "READY"),
-    ("root", "history_writes", True),
-    ("root", "fresh_total", 0),
-    ("metrics", "readiness_implication", "READY"),
-    ("metrics", "available", True),
-    ("metrics", "fresh_total", 1),
-    ("metrics", "depth_counts", {"GE180": 2}),
-    ("metrics", "unresolved_target_total", True),
-    ("metrics", "unresolved_target_total", 3),
-    ("metrics", "unresolved_target_total", 0),
-    ("root", "generated_at", (CUT + timedelta(minutes=1)).isoformat()),
-    ("root", "candidate_tree_sha", "f" * 40),
-])
-def test_discrepancies_never_substitute_verified_counts(runtime, location, field, value):
-    doc = audit.collect(db_path=runtime.db)
-    (doc["metrics"] if location == "metrics" else doc)[field] = value
-    runtime.write_json(audit.snapshot_path(runtime.root), doc)
-    pulse = projection._freshness_pulse(runtime.root, now=CUT, release=runtime.marker)
-    assert pulse["status"] == ("STALE" if field == "candidate_tree_sha" else "NO_VERIFICADO")
-    assert pulse["available"] is False and "unresolved_target_total" not in pulse
-    assert "1 de 2" not in pulse["detail"]
-
-
-def test_legacy_unavailable_receipt_missing_internal_date_stays_unverified(runtime):
-    doc = audit.collect(db_path=runtime.db)
-    doc["metrics"].pop("expected_session_date", None)
-    doc["fresh_total"] = doc["metrics"]["fresh_total"] = 0
-    doc["stale_ge90_count"] = doc["metrics"]["stale_ge90_count"] = 0
-    runtime.write_json(audit.snapshot_path(runtime.root), doc)
-    pulse = projection._freshness_pulse(runtime.root, now=CUT, release=runtime.marker)
-    assert pulse["status"] == "NO_VERIFICADO" and "unresolved_target_total" not in pulse
-    assert "fecha" in pulse["detail"] and "difiere del calendario" not in pulse["detail"]
-
-
-def test_contradictory_measured_totals_cannot_promote_blocked_join(runtime):
-    doc = audit.collect(db_path=runtime.db)
-    doc.update(state="READY", fresh_total=2, stale_ge90_count=0)
-    doc["metrics"].update(available=True, fresh_total=2, stale_ge90_count=0)
-    runtime.write_json(audit.snapshot_path(runtime.root), doc)
-    pulse = projection._freshness_pulse(runtime.root, now=CUT, release=runtime.marker)
-    assert pulse["status"] == "NO_VERIFICADO" and not pulse["available"]
-    assert "unresolved_target_total" not in pulse
-
-
-def test_postclose_keeps_diagnostic_without_credit_or_reusing_it_next_day(runtime):
-    audit.refresh(db_path=runtime.db, root=runtime.root)
-    close = CUT.replace(hour=21, minute=25)
-    runtime.mark_session(close)
-    assert runtime.publish(close)["state"] == "PUBLISHED"
-    m3 = projection.read(runtime.root, now=close)["milestones"]["M3"]
-    check = m3["criteria_evidence"]["freshness"]
-    assert check["reason"] == REASON and check["status"] == "NO_VERIFICADO"
-    assert check["observed_at"] == PULSE.isoformat() and check["expected_session_date"] == EXPECTED
-    assert len(m3["criteria_status"]) == 5 and "VERIFICADO" not in m3["criteria_status"].values()
-    assert m3["compliance_pct"] is None and m3["claim_status"] == "PENDING"
-    tomorrow = projection.read(runtime.root, now=CUT + timedelta(days=1))["live_preopen"]
-    assert tomorrow["status"] == "STALE" and "unresolved_target_total" not in tomorrow
+    metrics = receipt["metrics"]
+    assert metrics["reason"] == REASON
+    assert metrics["target_total"] == 1343 and metrics["unresolved_target_total"] == 856
+    assert metrics["target_total"] - metrics["unresolved_target_total"] == 487 and metrics["fresh_total"] is None
+    assert receipt["generated_at"] == PULSE.isoformat() and receipt["candidate_sha"] == runtime.marker["candidate_sha"]
 
 
 def test_unknown_when_store_absent_preserves_cut_and_cli_does_not_default_to_zero(runtime, monkeypatch, capsys):
@@ -185,15 +105,10 @@ def test_unknown_when_store_absent_preserves_cut_and_cli_does_not_default_to_zer
 
 
 def test_a_real_zero_is_distinct_from_a_missing_measurement(runtime):
-    with runtime.store.connect() as db:
+    with sqlite3.connect(runtime.db) as db:
         db.execute("DELETE FROM financial_instrument_catalog WHERE currency='USD'")
     with closing(sqlite3.connect(runtime.history)) as db, db:
         db.execute("UPDATE history_canonical_v2 SET date='2026-11-03'")
     doc = audit.refresh(db_path=runtime.db, root=runtime.root)
-    pulse = projection._freshness_pulse(runtime.root, now=CUT, release=runtime.marker)
     assert doc["state"] == "DEGRADED" and doc["fresh_total"] == 0
-    assert pulse["status"] == "DEGRADADO" and pulse["fresh_total"] == 0 and pulse["target_total"] == 2
-    assert "unresolved_target_total" not in pulse
-    doc["fresh_total"] = 2
-    runtime.write_json(audit.snapshot_path(runtime.root), doc)
-    assert projection._freshness_pulse(runtime.root, now=CUT, release=runtime.marker)["status"] == "NO_VERIFICADO"
+    assert doc["target_total"] == 2 and doc["metrics"]["available"] is True

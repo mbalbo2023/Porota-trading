@@ -7,10 +7,9 @@ import sysconfig
 
 
 def native_storage(folder):
-    from rc6_shadow_runtime import persistence as p
+    import rc6_json_codec as p
     if p._native_json_bound is not None:
-        assert callable(getattr(p._native_json_bound, 'snapshot_encode', None))
-        assert callable(getattr(p._native_json_bound, 'snapshot_batch', None))
+        assert callable(getattr(p._native_json_bound, 'is_small', None))
         return p._native_json_bound
     binary = Path(folder) / '_rc6_json_bound.so'
     source = Path(p.__file__).with_name('_rc6_json_bound.c')
@@ -27,7 +26,7 @@ def native_command(command, module):
     """Load the exact tested codec before persistence, in the measured child."""
     bootstrap = """import importlib.util,runpy,sys
 binary=sys.argv.pop(1)
-spec=importlib.util.spec_from_file_location('rc6_shadow_runtime._rc6_json_bound',binary)
+spec=importlib.util.spec_from_file_location('_rc6_json_bound',binary)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 sys.modules[spec.name]=module
 sys.argv=sys.argv[1:]

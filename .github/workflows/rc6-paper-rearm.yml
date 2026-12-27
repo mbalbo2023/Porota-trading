@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   intent:
+    environment: production
     if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -50,10 +51,10 @@ jobs:
       - name: Persist verified intent in private rootless configuration
         env:
           GH_TOKEN: ${{ github.token }}
-          DO_HOST: ${{ secrets.DO_HOST }}
-          DO_USER: ${{ secrets.DO_USER }}
-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+          DO_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+          DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+          DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
         run: >-
           python3 -B -m scripts.porota_actions_intent apply
           --operation "$OPERATION" --comment-id "$OPERATOR_COMMENT_ID"

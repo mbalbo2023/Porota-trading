@@ -1,7 +1,6 @@
-"""Read-only evidence reports. Detailed output belongs in private/runtime artifacts."""
+"""Read-only analytical view over historical performance archives, never a runtime status."""
 import hashlib
 import json
-import os
 import re
 import sqlite3
 from collections import defaultdict
@@ -10,14 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .common import canonical, digest, stamp
+from .common import digest, stamp
 from .metrics import decision_funnel, exit_latencies, trade_metrics
 from .costs import realized_round_trip_cost
 from .scanner import ScanBudget
-from .segments import evidence_bytes, evidence_paths
-
-
-REPORT_FILE_LIMIT_BYTES = 1024**2  # Market Watch's bounded JSON reader.
+from .segments import evidence_paths
 
 
 def evidence_report(path, *, event_limit=10000):
@@ -37,6 +33,9 @@ def evidence_report(path, *, event_limit=10000):
             c.execute("PRAGMA query_only=ON")
             c.execute("PRAGMA busy_timeout=5")
             c.execute("BEGIN")
+            tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if tables != {"events", "cursors", "state", "exit_probes"}:
+                raise ValueError("PERFORMANCE_ARCHIVE_SCHEMA_REQUIRED")
             total += c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             remaining = event_limit-len(rows)
             if remaining:
@@ -74,7 +73,10 @@ def evidence_report(path, *, event_limit=10000):
             raise ValueError("EVIDENCE_HASH_MISMATCH")
         payload = json.loads(row["payload_json"])
         if row["source_table"] == "decision_evidence_snapshots":
-            snapshots.append(json.loads(payload["payload_json"]))
+            snapshot = payload["payload_json"]
+            if hashlib.sha256(snapshot.encode()).hexdigest() != payload.get("payload_sha256"):
+                raise ValueError("IMMUTABLE_DECISION_HASH_MISMATCH")
+            snapshots.append(json.loads(snapshot))
         elif row["source_table"] == "paper_fills":
             fills.append(payload)
         elif row["source_table"] == "universe_cycle_metrics" and row["event_key"] == expected:
@@ -164,86 +166,19 @@ def evidence_report(path, *, event_limit=10000):
                                "economically_actionable": "NO_VERIFICADO"}
             except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
                 scanner = {"status": "NO_VERIFICADO", "reason": "scanner_budget_unparseable"}
-    return {"schema": "rc6.performance-report.v1", "mode": "SHADOW", "decision_effect": "NONE",
-            "real_order_routes": [], "generated_at": datetime.now(timezone.utc).isoformat(),
+    return {"schema": "rc6.performance-archive-report.v2", "mode": "ARCHIVE_READ_ONLY",
+            "evidence_scope": "HISTORICAL_ARCHIVE_ONLY", "decision_effect": "NONE",
+            "runtime_status_verified": False, "entry_authority": False, "real_order_routes": [],
+            "report_built_at": datetime.now(timezone.utc).isoformat(),
             "selection": {"captured_events": total, "selected_events": len(rows), "limit": event_limit,
                           "truncated": total > event_limit, "legacy_history_backfill": False,
                           "evidence_segments": len(segments),
                           "cross_segment_probe_duplicates": probe_duplicates},
-            "last_capture": json.loads(state[0]) if state else None,
-            "funnel": funnel, "scanner": scanner, "scanner_source": scanner_source,
+            "historical_last_capture": json.loads(state[0]) if state else None,
+            "funnel": funnel, "recorded_scanner": scanner, "recorded_scanner_source": scanner_source,
             "exit_latency": exit_latencies(probes, fills),
             "economic_cohorts": [{"dimension": d, "key": key, "currency": cur, **trade_metrics(ts)}
                                  for (d, key, cur), ts in sorted(cohorts.items())],
             "unverified_positions": unverified, "economic_edge_validated": False,
             "forward_signal_evaluation": {"status": "NO_VERIFICADO",
-                                          "reason": "requires exact decision clock and frozen out-of-sample labels"},
-            "shadow_gate": {"status": "NO_VERIFICADO", "reason": "expected_move_not_calibrated"}}
-
-
-def _scanner_publication_gap(source, publication):
-    """Bind the IOL budget to the publishing release and Argentine session."""
-    for field in ("source_sha", "source_tree"):
-        if not source.get(field) or not publication.get(field):
-            return "scanner_release_unverified"
-        if source[field] != publication[field]:
-            return "scanner_release_mismatch"
-    try:
-        started, finished = stamp(source["started_at"]), stamp(source["finished_at"])
-        published = stamp(publication["observed_at"])
-        if not started <= finished <= published:
-            return "scanner_clock_invalid"
-        zone = ZoneInfo("America/Argentina/Buenos_Aires")
-        if started.astimezone(zone).date() != published.astimezone(zone).date():
-            return "scanner_other_session"
-    except (ValueError, TypeError, KeyError, OverflowError):
-        return "scanner_clock_invalid"
-    return None
-
-
-def worker_report_bytes(path, cycle, *, segment_limit, disk_reserve):
-    """Publish one compact current-segment summary. The CLI reads the archive."""
-    shards = evidence_paths(path)
-    report = evidence_report(shards[-1], event_limit=1000)
-    sizes = [evidence_bytes(shard) for shard in shards]
-    if evidence_paths(path) != shards:
-        raise ValueError("EVIDENCE_SEGMENTS_CHANGED_DURING_REPORT")
-    report["publication"] = {
-        "scope": "ACTIVE_SEGMENT_SUMMARY", "status": "AVAILABLE",
-        "observed_at": report["generated_at"],
-    }
-    for field, key in (("source_sha", "POROTA_BUILD_SHA"), ("source_tree", "POROTA_CANDIDATE_TREE_SHA")):
-        value = os.getenv(key, "")
-        report["publication"][field] = value if re.fullmatch(r"[0-9a-f]{40}", value) else None
-    source = report["scanner_source"]
-    # Every live worker supplies a poll window, even after restart on an old
-    # projection. Standalone replays of pre-provenance budgets stay historical.
-    if (report["scanner"]["status"] in {"FEASIBLE", "INFEASIBLE"}
-            and ("source_sha" in source or "polls" in cycle)):
-        gap = _scanner_publication_gap(source, report["publication"])
-        if gap:
-            source["recorded_status"] = report["scanner"]["status"]
-            report["scanner"] = {"status": "NO_VERIFICADO", "reason": gap}
-    report["capture"] = {"status": cycle["status"], "rows": cycle["rows"]}
-    if "polls" in cycle:
-        report["capture"]["polls"] = cycle["polls"]
-    report["storage"] = {
-        "segments": len(shards), "active_bytes": sizes[-1], "retained_bytes": sum(sizes),
-        "segment_limit_bytes": segment_limit, "disk_reserve_bytes": disk_reserve,
-    }
-    report["funnel"].pop("lineage")
-    report["economic_cohorts_count"] = len(report.pop("economic_cohorts"))
-    report["unverified_positions_count"] = len(report.pop("unverified_positions"))
-    payload = (canonical(report) + "\n").encode("utf-8")
-    if len(payload) <= REPORT_FILE_LIMIT_BYTES:
-        return payload
-
-    # The reader can still surface the reason and disk receipt. Withhold the
-    # report clock so a diagnostics file cannot certify fresh measurements.
-    report["publication"].update(status="REPORT_BYTE_BUDGET_EXHAUSTED", attempted_bytes=len(payload))
-    diagnostic = {key: report[key] for key in (
-        "schema", "mode", "decision_effect", "real_order_routes", "publication", "capture", "storage",
-        "economic_edge_validated",
-    )}
-    diagnostic["generated_at"] = None
-    return (canonical(diagnostic) + "\n").encode("utf-8")
+                                          "reason": "requires exact decision clock and frozen out-of-sample labels"}}

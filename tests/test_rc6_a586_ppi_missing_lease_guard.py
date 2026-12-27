@@ -269,7 +269,10 @@ def test_static_signed_release_identity_matches_build_once_workflow():
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/porota-predeploy-v2.yml").read_text()
     dockerfile = (root / "Dockerfile").read_text()
-    assert "CANDIDATE_SHA: " + "$" + "{{ github.event.pull_request.head.sha }}" in workflow
+    assert "CANDIDATE_SHA: " + "$" + "{{ inputs.candidate_sha }}" in workflow
+    assert "ref: " + "$" + "{{ env.CANDIDATE_SHA }}" in workflow
+    assert 'test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"' in workflow
+    assert "pull_request:" not in workflow
     assert "POROTA_BUILD_SHA=" + "$" + "{{ env.CANDIDATE_SHA }}" in workflow
     assert "ARG POROTA_BUILD_SHA=" in dockerfile
     assert "ENV POROTA_BUILD_SHA=" + "$" + "{POROTA_BUILD_SHA}" in dockerfile

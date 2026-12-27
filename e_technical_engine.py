@@ -14,7 +14,7 @@ se exploró el subyacente estadounidense con Yahoo Finance para ese análisis;
 esa decisión ya NO representa el modo operativo predeterminado de RC6.
 
 POLÍTICA RC6: TECHNICAL_DATA_SOURCE_CEDEARS=ppi y
-YFINANCE_SHADOW_ONLY=true son los defaults de seguridad. PPI conserva la
+YFINANCE_RESEARCH_ONLY=true son los defaults de seguridad. PPI conserva la
 identidad y procedencia del instrumento; Yahoo es externo, sin contrato ni
 garantía de frescura, y queda solo para investigación/backtests autorizados,
 sin decidir, habilitar o dimensionar órdenes. La ruta PPI tiene menor
@@ -56,7 +56,14 @@ TECHNICAL_DATA_SOURCE_CEDEARS = os.getenv("TECHNICAL_DATA_SOURCE_CEDEARS", "ppi"
 # Yahoo es una fuente no contractual y demorada. Puede conservarse para
 # investigación/backtests explícitos, pero nunca autoriza, bloquea ni
 # dimensiona una operación del bot vivo.
-YFINANCE_SHADOW_ONLY = os.getenv("YFINANCE_SHADOW_ONLY", "true").lower() == "true"
+def yahoo_research_only() -> bool:
+    # Ignore all former configuration names. Only an explicit opt-out from
+    # research-only isolation may change non-PAPER behavior. The canonical
+    # PAPER identity still blocks both cache access and transport.
+    return os.getenv("YFINANCE_RESEARCH_ONLY", "true").strip().lower() != "false"
+
+
+YFINANCE_RESEARCH_ONLY = yahoo_research_only()
 
 # Mapeo CEDEAR -> ticker subyacente en EE.UU. La ratio de conversión del
 # CEDEAR no afecta el análisis (trabajamos en % de retorno, no en precio
@@ -216,7 +223,7 @@ def prefetch_bars(cedear_tickers: list, scalping: bool = False) -> int:
     individuales no se propagan: un ticker que falla se descarga después de
     la forma tradicional (la caché simplemente no lo va a tener).
     """
-    if (_version.MODE == "PRODUCTION_PAPER" or YFINANCE_SHADOW_ONLY
+    if (_version.MODE == "PRODUCTION_PAPER" or YFINANCE_RESEARCH_ONLY
             or TECHNICAL_DATA_SOURCE_CEDEARS == "ppi"):
         return 0
     combinaciones = []
@@ -289,7 +296,7 @@ def evaluate_technical(cedear_ticker: str, ppi_client=None) -> TechnicalResult:
     # el respaldo): ni siquiera se intenta yfinance. Ver docstring del
     # módulo para la explicación completa de esta decisión.
     if (_version.MODE == "PRODUCTION_PAPER"
-            or TECHNICAL_DATA_SOURCE_CEDEARS == "ppi" or YFINANCE_SHADOW_ONLY):
+            or TECHNICAL_DATA_SOURCE_CEDEARS == "ppi" or YFINANCE_RESEARCH_ONLY):
         if ppi_client is None:
             return TechnicalResult(
                 ticker=cedear_ticker, score_tech=0.0, atr_1h=None, data_ok=False,
@@ -375,7 +382,7 @@ def evaluate_technical_scalping(cedear_ticker: str) -> TechnicalResult:
     aproximar con otro timeframe — para scalping, usar el timeframe
     equivocado es peor que no operar.
     """
-    if _version.MODE == "PRODUCTION_PAPER" or YFINANCE_SHADOW_ONLY:
+    if _version.MODE == "PRODUCTION_PAPER" or YFINANCE_RESEARCH_ONLY:
         return TechnicalResult(
             ticker=cedear_ticker, score_tech=0.0, atr_1h=None, data_ok=False,
             reason=("Scalping bloqueado: no hay velas intradiarias contractuales de PPI. "

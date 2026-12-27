@@ -698,12 +698,13 @@ class TestParallelProofRunner(unittest.TestCase):
     def test_generated_native_elf_is_only_allowed_untracked_image_file(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as directory:
             root = Path(directory)
-            native = root / "rc6_shadow_runtime" / "_rc6_json_bound.so"
-            native.parent.mkdir()
+            native = root / "_rc6_json_bound.so"
             native.write_bytes(b"\x7fELF" + b"native-synthetic" * 5)
             native.chmod(0o600)
-            exact = "?? rc6_shadow_runtime/_rc6_json_bound.so\n"
+            exact = "?? _rc6_json_bound.so\n"
             self.assertTrue(runner._allow_image_generated_native_status(root, exact))
+            self.assertFalse(runner._allow_image_generated_native_status(
+                root, "?? rc6_shadow_runtime/_rc6_json_bound.so\n"))
             self.assertTrue(runner._allow_image_generated_native_status(root, ""))
             self.assertFalse(runner._allow_image_generated_native_status(
                 root, exact + "?? tests/test_new.py\n"))

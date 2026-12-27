@@ -6,7 +6,7 @@ import json
 import pytest
 
 from be_paper_engine import PaperStore
-from iol_shadow_collector_rc6 import CollectionPolicy
+from iol_market_collector_rc6 import CollectionPolicy
 from rc6_fund_nav_history import observed_history, valid_nav_confirmation
 from rc6_fund_paper_runtime import NATIVE_SCHEMA
 from rc6_iol_family_reference import fund_daily_read_due

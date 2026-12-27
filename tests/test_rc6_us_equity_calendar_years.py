@@ -143,7 +143,7 @@ def test_local_eod_regular_window_projection_uses_same_aware_clock(market, famil
 def test_us_calendar_is_not_byma_paper_or_market_wide_learning_admission(tmp_path):
     import ak_byma_calendar as byma
     from co_market_sessions_hf6 import byma_paper_spot_phase
-    from rc6_shadow_runtime.learning_clock import workload_reason, fresh_phase_run_scope, postclose_session
+    from rc6_observation_clock import session_context, completed_session_today
     from scripts.rc6_source_cycle_dispatch import phase_status
 
     open_ar = datetime(2027, 1, 4, 13, tzinfo=AR)
@@ -151,11 +151,10 @@ def test_us_calendar_is_not_byma_paper_or_market_wide_learning_admission(tmp_pat
     assert byma.ANIOS_AUDITADOS == frozenset({2026})
     assert byma_paper_spot_phase(open_ar) == "CLOSED"
     assert phase_status(open_ar, "open") == (False, "CALENDAR_YEAR_UNVERIFIED")
-    assert workload_reason(open_ar) == "UNAUDITED_CALENDAR"
-    assert fresh_phase_run_scope(open_ar) is None
+    with pytest.raises(ValueError,match="CALENDAR"):
+        session_context(open_ar)
     postclose = datetime(2027, 1, 4, 18, 25, tzinfo=AR)
-    assert postclose_session(postclose) is None
-    assert fresh_phase_run_scope(postclose) is None
+    assert completed_session_today(postclose) is None
     with pytest.raises(ValueError, match="IOL_EOD_CALENDAR_UNVERIFIED"):
         eod.latest_complete_session(postclose, "BCBA")
     source, target = tmp_path / "never-read.sqlite", tmp_path / "never-write.sqlite"

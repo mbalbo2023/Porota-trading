@@ -400,8 +400,8 @@ class A222GuardedScalpingTests(unittest.TestCase):
     def test_default_synthetic_scalping_profile_is_vetoed_by_binding_net_economics(self):
         self._assert_default_synthetic_scalping_profile_is_vetoed("BINDING")
 
-    def test_shadow_diagnostics_cannot_disable_scalping_net_economics(self):
-        self._assert_default_synthetic_scalping_profile_is_vetoed("SHADOW")
+    def test_report_only_diagnostics_cannot_disable_scalping_net_economics(self):
+        self._assert_default_synthetic_scalping_profile_is_vetoed("REPORT_ONLY")
 
     def _assert_default_synthetic_scalping_profile_is_vetoed(self, mode):
         # The same genuine synthetic BUY_CANDIDATE is insufficient: brokerage,

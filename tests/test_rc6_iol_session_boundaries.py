@@ -17,9 +17,9 @@ import pytest
 from ak_byma_calendar import es_dia_habil_operativo
 from co_market_sessions_hf6 import byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError
-import iol_shadow_collector_rc6 as windows
+import iol_market_collector_rc6 as windows
 import rc6_source_consolidation as public
-from scripts import rc6_iol_shadow_collect as collector, rc6_public_source_capture as capture
+from scripts import rc6_iol_observation_collect as collector, rc6_public_source_capture as capture
 from scripts import rc6_source_cycle_dispatch as dispatch
 from tests.test_rc6_iol_migration_offhost import (
     GGAL, _scheduled_reference_clients, open_fixture_iol_gateway, register,
@@ -176,9 +176,8 @@ def test_timer_through_collector_publication_and_attributed_http(tmp_path, tmp_p
                                     "a"*64, "b"*64), when)
     monkeypatch.setattr(collector, "DEFAULT_ROOT", market)
     monkeypatch.setattr(collector, "DEFAULT_DB", str(db))
-    monkeypatch.setattr(collector, "_primary_snapshot", lambda: ({}, {}))
     monkeypatch.setattr(dispatch, "_paper_zero", lambda *a, **k: None)
-    monkeypatch.setenv("POROTA_IOL_SHADOW_SCOPE", "AUDIT_ALL")
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_SCOPE", "AUDIT_ALL")
     # Preserve production provenance loading from SQLite. The scanner's
     # separate candidate ledger is outside this source-only fixture.
     from bv_paper_runtime import _iol_gateway_scopes
@@ -216,15 +215,15 @@ def test_timer_through_collector_publication_and_attributed_http(tmp_path, tmp_p
         assert result["iol_effects"] == {"wire_calls": 3, "oauth_calls": 0, "market_calls": 3,
             "batch_symbols": 1, "batch_ready": 1, "batch_provider_fresh": 1}
         assert wire.calls == ["token", "quote", "depth", "GGAL"]
-        assert [row["symbol"] for row in json.loads((market / "iol_shadow_latest.json").read_text())["symbols"]] == ["GGAL"]
+        assert [row["symbol"] for row in json.loads((market / "iol_observation_latest.json").read_text())["symbols"]] == ["GGAL"]
         # A later tick with no exact catalog row leaves the published inode intact.
         with sqlite3.connect(db) as con:
             con.execute("UPDATE financial_instrument_catalog SET status='STALE' WHERE ticker='GGAL'")
-        previous = (market / "iol_shadow_latest.json").stat().st_ino
+        previous = (market / "iol_observation_latest.json").stat().st_ino
         again = dispatch.run_cycle(now=when, db=db, market_root=market, lock=tmp_path / "lock",
                                    iol_runner=child)
         assert again["status"] == "NOT_DUE" and again["iol_effects"]["wire_calls"] == 0
-        assert (market / "iol_shadow_latest.json").stat().st_ino == previous and len(wire.calls) == 4
+        assert (market / "iol_observation_latest.json").stat().st_ino == previous and len(wire.calls) == 4
 
 
 @pytest.mark.parametrize("sources,redirect", [({"BYMA": "https://open.bymadata.com.ar/"}, False),
@@ -309,10 +308,10 @@ def test_slow_iol_completion_does_not_start_a_new_public_sweep(tmp_path, monkeyp
     def run(args, **kwargs):
         name = Path(args[1]).name
         started.append(name)
-        if name == "rc6_iol_shadow_collect.py":
-            (tmp_path / "iol_shadow_latest.json").write_text("{}")
+        if name == "rc6_iol_observation_collect.py":
+            (tmp_path / "iol_observation_latest.json").write_text("{}")
             now[0] = at(day, 17)
-            return SimpleNamespace(returncode=0, stdout="IOL_SHADOW_COLLECTION=COMPLETE CALLS=NO_VERIFICADO")
+            return SimpleNamespace(returncode=0, stdout="IOL_OBSERVATION_COLLECTION=COMPLETE CALLS=NO_VERIFICADO")
         assert name == "rc6_full_universe_evidence.py"  # local projection from available files
         (tmp_path / "rc6_instrument_evidence_latest.json").write_text("{}")
         return SimpleNamespace(returncode=0, stdout="")

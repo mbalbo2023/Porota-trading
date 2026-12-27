@@ -11,7 +11,7 @@ from unittest.mock import patch
 from rc6_trader_dashboard.capacity import (current_position_capacity, sector_capacity_context,
     _position_capacity_panel, _sector_capacity_panel)
 from rc6_trader_dashboard.components import table
-from rc6_trader_dashboard.datasets import selection_count, shadow_rows
+from rc6_trader_dashboard.datasets import selection_count, selection_rows
 from rc6_trader_dashboard.projection import Store
 from rc6_trader_dashboard.view_common import capacity_columns, CAPACITY_DETAIL
 
@@ -164,7 +164,7 @@ class CurrentCapacityTests(TestCase):
         report = {"as_of":AT.isoformat(), "engines":{"EQUITY_SPOT":plan, "SCALPING":plan}}
         p = SimpleNamespace(market_provider="IOL_REST", now=AT, offset=0,
             paper_selection={"state":"PAPER_OPERATIONAL_SELECTION", "report":report})
-        page=shadow_rows(p, "capacity")
+        page=selection_rows(p, "capacity")
         self.assertEqual([(row["safe_capacity"],row["selection_count"]) for row in page.rows],[(1,0),(1,0)])
         columns = capacity_columns(p)
         self.assertEqual([col.key for col in columns[:3]], ["engine", "safe_capacity", "selection_count"])

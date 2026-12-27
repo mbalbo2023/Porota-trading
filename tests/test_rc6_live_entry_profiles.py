@@ -11,11 +11,12 @@ from be_paper_engine import PaperBroker, PaperStore
 import rc6_counterfactual_close as close
 from rc6_decision_evidence_report import _canonical_hash
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_profiles import (ENTRY_RECEIPT, SHADOW_AGGRESSIVE_V1, SHADOW_CONSERVATIVE_V1,
-                                 freeze_at_decision, frozen_profiles, defer_at_decision,
+from rc6_counterfactual_profiles import (ENTRY_RECEIPT, CF_AGGRESSIVE_V1, CF_CONSERVATIVE_V1,
+                                 frozen_profiles,
                                  materialize_deferred, DEFERRED_RECEIPT)
-from rc6_shadow_runtime.entry_signals import native_entry_snapshot
-from rc6_trader_dashboard.counterfactuals import current_profiles
+from rc6_native_entry_evidence import native_entry_snapshot
+from rc6_trader_dashboard.counterfactuals import profile_decisions
+from rc6_deferred_profile_capture_contract import defer_at_decision
 from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.views_analytics import render
 from test_rc6_counterfactual_close import source, add, FIRST, NOW
@@ -30,7 +31,7 @@ def spot(payload):
     payload["inputs_used"]["candidate"]["score"] = ".55"
     payload["inputs_used"]["entry_gate_trace"] = {"first_veto": "BASELINE_SCORE_THRESHOLD"}
     payload["decision"].update(action="HOLD", reason="BASELINE_SCORE_THRESHOLD")
-    freeze_at_decision(payload)
+    defer_at_decision(payload)
 
 
 def scalping(*, observed=".03", score=".62", reason="SCALPING_SCORE_BELOW_THRESHOLD", count=16):
@@ -51,9 +52,9 @@ def scalping(*, observed=".03", score=".62", reason="SCALPING_SCORE_BELOW_THRESH
         economics=dict(temporal_contract={"passed": True}, spread_fraction=".001", binding=True,
                        observed_event_window_range_fraction=observed, required_move_fraction=".016"))
     before = deepcopy(payload)
-    freeze_at_decision(payload, scalping_config=config)
+    defer_at_decision(payload, scalping_config=config)
     without = deepcopy(payload)
-    without["inputs_used"].pop(ENTRY_RECEIPT)
+    without["inputs_used"].pop(DEFERRED_RECEIPT)
     assert before == without
     return payload
 
@@ -65,28 +66,29 @@ def test_live_profiles_and_close_use_native_results_without_replay(source, monke
     db.execute("INSERT INTO decision_evidence_snapshots VALUES(?,?,?,?)",
                (data["decision_key"], data["captured_at"], _canonical_hash(data), json.dumps(data)))
     db.commit()
+    before = db.execute("SELECT * FROM decision_evidence_snapshots ORDER BY decision_key").fetchall()
     def no_replay(*args, **kwargs):
         pytest.fail("A reader tried to recompute a decision")
-    monkeypatch.setattr("rc6_decision_evidence_report.evaluate_profiles", no_replay)
-    monkeypatch.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
-    with Store(path, now=NOW) as store:
-        p = Projection(store, {"channel": "momento"})
-        page = current_profiles(p)
-        assert page.total == len(page.rows) == 2
-        html = render(p, None, "contrafactuales")
-        assert "Scalping · HOLD" in html and "Consideraría abrir" in html
-        assert "BASELINE_SCORE_THRESHOLD" in html and "SCALPING_SCORE_BELOW_THRESHOLD" in html
+    with monkeypatch.context() as blocked:
+        blocked.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_replay)
+        with Store(path, now=FIRST) as store:
+            p = Projection(store, {"channel": "momento"})
+            assert not profile_decisions(p).rows
+            html = render(p, None, "contrafactuales")
+            assert "tras el cierre" in html
+            assert "Consideraría abrir" not in html
     close.materialize(at=NOW)
+    monkeypatch.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_replay)
     result = close.read_page(as_of=NOW, offset=0)
     assert len(result["decision_rows"]) == 2
     for row in result["decision_rows"]:
-        live = next(r for r in page.rows if r["decision_key"] == row["decision_key"])
         assert row["aggressive"] == "CANDIDATE_OPEN" and row["conservative"] == "HOLD"
         assert row["aggressive_evidence"] != row["conservative_evidence"]
         assert row["entry_authority"] is False
-        for key in ("aggressive_evidence", "conservative_evidence", "native_profile", "source_hash"):
-            assert live[key] == row[key]
-    assert all(r["compared_at"] == FIRST.isoformat() for r in result["rows"])
+    with Store(path, now=NOW) as store:
+        assert profile_decisions(Projection(store)).rows == result["decision_rows"]
+    assert db.execute("SELECT * FROM decision_evidence_snapshots ORDER BY decision_key").fetchall() == before
+    assert close.materialize(at=NOW)["daily_admission"] == "ALREADY_PUBLISHED"
 
 
 def test_observation_turn_defers_profiles_without_altering_the_hold(tmp_path, monkeypatch):
@@ -100,10 +102,9 @@ def test_observation_turn_defers_profiles_without_altering_the_hold(tmp_path, mo
                              "required_confirmations": 8},
                "hard_safety": {"real_orders_blocked": True, "market_admission": True}}
     def no_replay(*args, **kwargs):
-        pytest.fail("PAPER attempted SHADOW computation")
+        pytest.fail("PAPER attempted counterfactual computation")
     with monkeypatch.context() as m:
-        m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
-        m.setattr("rc6_shadow_profiles.defer_at_decision", no_replay)
+        m.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_replay)
         broker.record_observation_rejection(q, "OBSERVATION_ONLY",
             observed_signal=("BUY", Decimal(".75"), "OK", details))
     with s.connect() as db:
@@ -125,21 +126,22 @@ def test_observation_turn_defers_profiles_without_altering_the_hold(tmp_path, mo
     live = frozen_profiles(materialize_deferred(data, NOW))
     assert _canonical_hash(data) == raw["payload_sha256"]
     assert live["observed_action"] == "BUY" and live["first_veto"] == "OBSERVATION_ONLY"
-    assert live["profiles"][SHADOW_AGGRESSIVE_V1]["action"] == "CANDIDATE_OPEN"
-    assert live["profiles"][SHADOW_CONSERVATIVE_V1]["action"] == "HOLD"
+    assert live["profiles"][CF_AGGRESSIVE_V1]["action"] == "CANDIDATE_OPEN"
+    assert live["profiles"][CF_CONSERVATIVE_V1]["action"] == "HOLD"
 
 
 def test_costs_warmup_and_policy_hash_are_never_relaxed():
     data = scalping(observed=".015", score=".98", reason="ECONOMICS_BINDING_RANGE_BELOW_COST")
-    profiles = frozen_profiles(data)["profiles"]
+    materialized = materialize_deferred(data, NOW)
+    profiles = frozen_profiles(materialized)["profiles"]
     assert all(p["action"] == "HOLD" and "ECONOMICS_BINDING_RANGE_BELOW_COST" in p["reason"]
                for p in profiles.values())
-    assert all(p["action"] == "CANDIDATE_OPEN" for p in frozen_profiles(
-        scalping(score=".99", reason="VALIDATED_SCALPING_CANDIDATE"))["profiles"].values())
-    assert all(p["state"] == "INSUFFICIENT_EVIDENCE" and p["action"] is None for p in frozen_profiles(
-        scalping(reason="INSUFFICIENT_INTRADAY_POINTS", count=5))["profiles"].values())
-    profiles[SHADOW_AGGRESSIVE_V1]["policy_sha256"] = "bad"
-    assert frozen_profiles(data) == {}
+    assert all(p["action"] == "CANDIDATE_OPEN" for p in frozen_profiles(materialize_deferred(
+        scalping(score=".99", reason="VALIDATED_SCALPING_CANDIDATE"), NOW))["profiles"].values())
+    assert all(p["state"] == "INSUFFICIENT_EVIDENCE" and p["action"] is None for p in frozen_profiles(materialize_deferred(
+        scalping(reason="INSUFFICIENT_INTRADAY_POINTS", count=5), NOW))["profiles"].values())
+    profiles[CF_AGGRESSIVE_V1]["policy_sha256"] = "bad"
+    assert frozen_profiles(materialized) == {}
 
 
 def test_reject_hash_or_future_and_do_not_synthesize_history(source):
@@ -148,12 +150,20 @@ def test_reject_hash_or_future_and_do_not_synthesize_history(source):
     add(db, "future", at=NOW + timedelta(seconds=1), change=spot)
     add(db, "historical")
     db.commit()
-    with Store(path, now=NOW) as store:
-        assert current_profiles(Projection(store)).rows == []
+    with Store(path, now=FIRST) as store:
+        assert not profile_decisions(Projection(store)).rows
+    with pytest.raises(ValueError, match="DECISION_CLOCK_AFTER_CLOSE_CUT"):
+        close.materialize(at=NOW)
+    assert close.read_page(as_of=NOW, offset=0)["total"] is None
+    db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='future'")
+    db.commit()
+    close.materialize(at=NOW)
+    rows = close.read_page(as_of=NOW, offset=0)["decision_rows"]
+    assert all(r["aggressive"] is None for r in rows)
     db.execute("UPDATE observer_state SET real_orders_sent=1")
     db.commit()
-    with Store(path, now=NOW) as store:
-        assert "cero órdenes" in current_profiles(Projection(store)).reason
+    with pytest.raises(ValueError, match="POSTCLOSE_PAPER_STATE_UNVERIFIED"):
+        close.materialize(at=NOW)
 
 
 def test_writer_native_scalping_receipt_is_signed_in_original_snapshot(tmp_path, monkeypatch):
@@ -166,15 +176,16 @@ def test_writer_native_scalping_receipt_is_signed_in_original_snapshot(tmp_path,
                    first_received_at=stamp, last_verified_at=stamp, source="PPI") for i in reversed(range(16))]
     record = dict(ticker="AMAT", instrument_type="CEDEARS", market="BYMA", currency="ARS", settlement="A-24HS")
     def no_historical_capture(*args, **kwargs):
-        pytest.fail("Scalping attempted historical SHADOW capture")
-    monkeypatch.setattr("rc6_shadow_profiles.defer_at_decision", no_historical_capture)
-    with s.connect() as db:
+        pytest.fail("Scalping attempted counterfactual calculation")
+    with monkeypatch.context() as blocked, s.connect() as db:
+        blocked.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_historical_capture)
         _record_native_entry_snapshot(db, record, points, data["quote_used"], {}, action="HOLD",
             score=Decimal(".62"), reason="SCALPING_SCORE_BELOW_THRESHOLD",
             economics=data["inputs_used"]["economics"], evaluated=stamp)
         raw = db.execute("SELECT * FROM decision_evidence_snapshots").fetchone()
-    assert close.inspect_live_decision(raw, NOW) == (None, "DEFERRED_UNTIL_POSTCLOSE")
     payload = json.loads(raw["payload_json"])
+    from rc6_counterfactual_profiles import deferred_status
+    assert deferred_status(payload) == "DEFERRED_UNTIL_POSTCLOSE"
     control = deepcopy(payload)
     config = control["inputs_used"].pop(DEFERRED_RECEIPT)["scalping_config"]
     # Local alias is the immutable v1 control, not the active writer.
@@ -182,8 +193,8 @@ def test_writer_native_scalping_receipt_is_signed_in_original_snapshot(tmp_path,
     assert json.dumps(control, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) == raw["payload_json"]
     assert _canonical_hash(control) == raw["payload_sha256"]
     receipt = frozen_profiles(materialize_deferred(payload, NOW))
-    assert receipt["profiles"][SHADOW_AGGRESSIVE_V1]["action"] == "CANDIDATE_OPEN"
-    assert receipt["profiles"][SHADOW_CONSERVATIVE_V1]["action"] == "HOLD"
+    assert receipt["profiles"][CF_AGGRESSIVE_V1]["action"] == "CANDIDATE_OPEN"
+    assert receipt["profiles"][CF_CONSERVATIVE_V1]["action"] == "HOLD"
     assert receipt["entry_authority"] is False
     assert receipt["candidate"]["spread_bps"] == "10.000"
     assert _canonical_hash(payload) == raw["payload_sha256"]
@@ -195,15 +206,15 @@ def test_no_open_profile_on_invalid_depth_future_quote_or_malformed_score(source
     def inject(payload):
         spot(payload)
         inputs = payload["inputs_used"]
-        del inputs[ENTRY_RECEIPT]
+        del inputs[DEFERRED_RECEIPT]
         if bad == "BOOK_DEPTH_INVALID":
             inputs["entry_gate_trace"]["first_veto"] = bad
         elif bad == "future":
             payload["quote_used"]["book_at"] = (FIRST + timedelta(milliseconds=1)).isoformat()
         else:
             inputs["candidate"]["score"] = "2"
-        freeze_at_decision(payload)
-        profiles = frozen_profiles(payload)["profiles"]
+        defer_at_decision(payload)
+        profiles = frozen_profiles(materialize_deferred(payload, NOW))["profiles"]
         assert all(p["action"] == ("HOLD" if bad == "BOOK_DEPTH_INVALID" else None)
                    for p in profiles.values())
     add(db, bad, change=inject)
@@ -211,28 +222,20 @@ def test_no_open_profile_on_invalid_depth_future_quote_or_malformed_score(source
 
 def test_deferred_profiles_no_live_calculation_then_identical_closed_results(source, monkeypatch):
     path, db = source
-    def mark(payload):
-        spot(payload)
-        del payload["inputs_used"][ENTRY_RECEIPT]
-        defer_at_decision(payload)
-    add(db, "deferred", change=mark)
+    add(db, "deferred", change=spot)
     db.commit()
     def no_replay(*args, **kwargs):
-        pytest.fail("A live reader tried to execute deferred SHADOW")
-    with monkeypatch.context() as m:
-        m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
-        m.setattr("rc6_decision_evidence_report.evaluate_profiles", no_replay)
-        with Store(path, now=NOW) as store:
-            page = current_profiles(Projection(store))
-            assert not page.rows
-            assert "DEFERRED_UNTIL_POSTCLOSE" in page.reason
+        pytest.fail("A live reader tried to execute deferred hypotheses")
+    with monkeypatch.context() as blocked:
+        blocked.setattr("rc6_counterfactual_profiles.evaluate_profiles", no_replay)
+        with Store(path, now=FIRST) as store:
+            assert not profile_decisions(Projection(store)).rows
     _, _, source_hash, source_json = db.execute("SELECT * FROM decision_evidence_snapshots").fetchone()
     payload = json.loads(source_json)
-    # Compare only the same frozen inputs, not a current-source reconstruction.
     control = deepcopy(payload)
     control["inputs_used"].pop(DEFERRED_RECEIPT)
-    freeze_at_decision(control)
-    assert frozen_profiles(materialize_deferred(payload, NOW)) == frozen_profiles(control)
+    defer_at_decision(control)
+    assert _canonical_hash(control) == source_hash
     close.materialize(at=NOW)
     result = close.read_page(as_of=NOW, offset=0)
     assert len(result["decision_rows"]) == 1
@@ -257,7 +260,7 @@ def test_deferred_manifest_invalid_runtime_does_not_break_paper_capture():
 
 def test_deferred_manifest_rejects_evaluator_drift():
     native = scalping()
-    native["inputs_used"].pop(ENTRY_RECEIPT)
+    native["inputs_used"].pop(DEFERRED_RECEIPT)
     config = dict(version="SCALPING_HF3_NATIVE_V2", samples=15, score_threshold=".68",
                   max_spread=".005", min_net_margin=".005")
     defer_at_decision(native, scalping_config=config)
@@ -268,7 +271,7 @@ def test_deferred_manifest_rejects_evaluator_drift():
 
 # The original evaluator is retained as immutable v1 custody. The producer
 # contract below must have no runtime dependency on the evaluator.
-FROZEN_EVALUATOR_V1_SHA256 = "b1c6a0022e7c8742b50062bf1e24e60df09894848f027d64d7100befbe9009d9"
+FROZEN_EVALUATOR_V2_SHA256 = "4d072b3765c09d072ba2e687ab6f9112977b965313e1ccb0b7c11e57b5266c92"
 
 
 def _capture_input(strategy="SPOT_MOMENTUM_BASELINE"):
@@ -308,35 +311,33 @@ def _capture_cases():
 
 
 @pytest.mark.parametrize("payload,config", list(_capture_cases()))
-def test_neutral_capture_exact_v1_wire_and_digest(payload, config):
-    from rc6_deferred_profile_capture_contract import defer_at_decision as capture
-    from rc6_shadow_profiles import deferred_status
+def test_neutral_capture_exact_v2_wire_and_digest(payload, config):
+    from rc6_counterfactual_profiles import deferred_status, _profile_policy_hashes
     before = deepcopy(payload)
-    legacy, current = deepcopy(payload), deepcopy(payload)
-    defer_at_decision(legacy, scalping_config=config)
-    capture(current, scalping_config=config)
-    assert json.dumps(legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")) == json.dumps(
-        current, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    assert _canonical_hash(legacy) == _canonical_hash(current)
-    assert deferred_status(legacy) == deferred_status(current)
-    if DEFERRED_RECEIPT not in before.get("inputs_used", {}):
-        if isinstance(current["inputs_used"], dict) and DEFERRED_RECEIPT in current["inputs_used"]:
-            receipt = current["inputs_used"].pop(DEFERRED_RECEIPT)
-            assert receipt["evaluator_sha256"] == FROZEN_EVALUATOR_V1_SHA256
-            assert receipt["entry_authority"] is False
-            assert "action" not in receipt
+    current = deepcopy(payload)
+    defer_at_decision(current, scalping_config=config)
+    repeat = deepcopy(payload)
+    defer_at_decision(repeat, scalping_config=config)
+    assert _canonical_hash(repeat) == _canonical_hash(current)
+    if isinstance(before.get("inputs_used"), dict) and DEFERRED_RECEIPT not in before["inputs_used"] and DEFERRED_RECEIPT in current["inputs_used"]:
+        assert deferred_status(current) == "DEFERRED_UNTIL_POSTCLOSE"
+        receipt = current["inputs_used"].pop(DEFERRED_RECEIPT)
+        assert receipt["evaluator_sha256"] == FROZEN_EVALUATOR_V2_SHA256
+        assert receipt["policy_hashes"] == _profile_policy_hashes()
+        assert receipt["entry_authority"] is False
+        assert not {"action", "result", "profiles"} & receipt.keys()
     assert current == before
 
 
-def test_neutral_capture_is_frozen_generated_v1_contract():
+def test_neutral_capture_is_frozen_generated_v2_contract():
     import ast
     import hashlib
     from pathlib import Path
     import rc6_deferred_profile_capture_contract as capture
-    import rc6_shadow_profiles as frozen
+    import rc6_counterfactual_profiles as frozen
     raw = Path(frozen.__file__).read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == FROZEN_EVALUATOR_V1_SHA256
-    assert frozen.DEFERRED_EVALUATOR_SHA256 == capture.DEFERRED_EVALUATOR_SHA256 == FROZEN_EVALUATOR_V1_SHA256
+    assert hashlib.sha256(raw).hexdigest() == FROZEN_EVALUATOR_V2_SHA256
+    assert frozen.DEFERRED_EVALUATOR_SHA256 == capture.DEFERRED_EVALUATOR_SHA256 == FROZEN_EVALUATOR_V2_SHA256
     assert capture._profile_policy_hashes() == frozen._profile_policy_hashes()
     # This is frozen v1 capture code, not a separately edited hypothesis
     # implementation. No imports, evaluator access, dynamic policy/IO path.
@@ -345,7 +346,7 @@ def test_neutral_capture_is_frozen_generated_v1_contract():
     assert not [node for node in ast.walk(new_tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
     assert {node.name for node in new_tree.body if isinstance(node, ast.FunctionDef)} == {
         "profile_scope_error", "_profile_policy_hashes", "defer_at_decision"}
-    for name in ("profile_scope_error", "defer_at_decision"):
+    for name in ("profile_scope_error",):
         old = next(node for node in old_tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
         new = next(node for node in new_tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
         assert ast.dump(old) == ast.dump(new)
@@ -363,8 +364,8 @@ import sys
 from importlib.abc import MetaPathFinder
 class DenyEvaluator(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'rc6_shadow_profiles':
-            raise RuntimeError('SHADOW evaluator forbidden during PAPER capture')
+        if fullname == 'rc6_counterfactual_profiles':
+            raise RuntimeError('Counterfactual evaluator forbidden during PAPER capture')
 sys.meta_path.insert(0, DenyEvaluator())
 from rc6_deferred_profile_capture_contract import defer_at_decision, DEFERRED_RECEIPT
 from be_paper_engine import _insert_evidence_snapshot
@@ -391,5 +392,5 @@ import json
 rows=[json.loads(row[0]) for row in conn.execute('SELECT payload_json FROM decision_evidence_snapshots')]
 assert len(rows)==2
 assert {row['inputs_used'][DEFERRED_RECEIPT]['strategy_id'] for row in rows} == {'SPOT_MOMENTUM_BASELINE','SCALPING_BASELINE'}
-assert 'rc6_shadow_profiles' not in sys.modules
+assert 'rc6_counterfactual_profiles' not in sys.modules
 """], cwd=root, check=True)

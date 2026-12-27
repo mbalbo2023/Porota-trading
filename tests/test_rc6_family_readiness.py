@@ -3,11 +3,11 @@ from datetime import datetime, timezone
 import pytest
 
 import rc6_family_readiness as readiness
-from rc6_ppi_iol_reconciliation_rc6 import reconcile
+from rc6_source_consolidation import consolidate
 
 
 def _verified_comparison(state="READY_PAPER_SHADOW", **changes):
-    """Full primary PPI evidence, compatible with the real reconciler schema."""
+    """Full primary PPI evidence, compatible with the archived comparison schema."""
     comparison = {
         "contract_state": state,
         "primary_source": "PPI",
@@ -236,7 +236,7 @@ def test_explicit_complete_comparison_is_accepted_without_producer_eligibility_f
     assert not item["entry_authority"]
 
 
-def test_real_reconciliation_provenance_ppi_api_is_not_mistaken_for_secondary():
+def test_archived_provenance_ppi_api_is_not_mistaken_for_secondary():
     clock = datetime(2026, 10, 31, 12, tzinfo=timezone.utc)
     primary = {
         "ticker": "YPFD", "symbol": "YPFD", "family": "ACCIONES",
@@ -245,13 +245,16 @@ def test_real_reconciliation_provenance_ppi_api_is_not_mistaken_for_secondary():
         "provider_observed_at": clock.isoformat(), "received_at": clock.isoformat(),
         "book_at": clock.isoformat(), "last": 100, "bid": 99, "ask": 101,
     }
-    comparison = reconcile(primary, {}, now=clock)
-    assert comparison["selection_eligible"] is True
-    assert all(comparison["field_provenance"][field]["source"] == "PPI_API"
-               for field in ("last", "bid", "ask"))
-    # The reconciler has not promoted any PAPER state: the fixture models a
-    # later explicit source-readiness publication using its genuine proof.
-    comparison["contract_state"] = "READY_PAPER_SHADOW"
+    archived = consolidate([primary], [], as_of=clock)["rows"][0]
+    assert archived["selection_eligible"] is True and archived["entry_authority"] is False
+    for field in ("last", "bid", "ask"):
+        assert archived["field_provenance"][field]["source"] == "PPI_API"
+        assert archived["field_provenance"][field]["status"] == "OBSERVED_FRESH"
+    # Exercise the read-only compatibility projection with the archived
+    # provenance; the current collector never publishes this comparison state.
+    comparison = _verified_comparison(field_provenance={
+        field: {"source": archived["field_provenance"][field]["source"], "freshness": "FRESH"}
+        for field in ("last", "bid", "ask")})
     item = _ypfd_report(comparison)["instruments"][0]
     assert item["paper_contract_ready"] is True
     assert item["contract_state"] == "READY_PAPER_SHADOW"
@@ -298,3 +301,41 @@ def test_same_ticker_different_exact_currency_identity_is_not_a_duplicate():
     assert all(item["paper_contract_ready"] for item in result["instruments"])
     assert all("DUPLICATE_CATALOG_EXACT_IDENTITY_REVIEW_REQUIRED" not in item["reasons"]
                for item in result["instruments"])
+
+
+@pytest.mark.parametrize("family,expected", [
+    ("INDICES", ("BENCHMARK_REFERENCE_ONLY", None)),
+    ("ACCIONES_USA", ("CROSS_BORDER_REFERENCE_ONLY", None)),
+    ("FCI_EXTERIOR", ("CROSS_BORDER_REFERENCE_ONLY", None)),
+    ("ON", ("CANONICAL_PAPER_FAMILY", "OBLIGACIONES")),
+    ("ACCIONES", ("CANONICAL_PAPER_FAMILY", "ACCIONES")),
+    ("LEBAC", ("SOURCE_SUBTYPE_OR_CONTEXT", "LETRAS")),
+    ("NOBAC", ("SOURCE_SUBTYPE_OR_CONTEXT", "LETRAS")),
+    ("FCI_LOCAL", ("SOURCE_SUBTYPE_OR_CONTEXT", "FCI")),
+    ("CANJES", ("SOURCE_SUBTYPE_OR_CONTEXT", None)),
+    ("UNKNOWN", ("UNCLASSIFIED_FAIL_CLOSED", None)),
+])
+def test_active_family_role_has_neutral_names_and_identical_parent_semantics(family, expected):
+    assert readiness.active_family_role(family) == expected
+
+
+def _historical_report_v2_cases():
+    catalog = [{"family": family, "symbol": "T" + str(index), "market": "BYMA",
+                "currency": "ARS", "settlement": "A-24HS"}
+               for index, family in enumerate(("ACCIONES", "INDICES", "ACCIONES_USA", "FCI_EXTERIOR",
+                                                "LEBAC", "NOBAC", "FCI_LOCAL", "CANJES", "UNKNOWN"))]
+    observations = [{"asset_type": item["family"], "symbol": item["symbol"], "market": "BYMA",
+                     "currency": "ARS", "term": "A-24HS", "primary_comparison": _verified_comparison()}
+                    for item in catalog[:-1]]
+    observations.append({"asset_type": "FCI_EXTERIOR", "symbol": "EXTRA", "market": "BYMA",
+                         "currency": "ARS", "term": "A-24HS", "primary_comparison": _verified_comparison()})
+    return catalog, observations
+
+
+def test_historical_report_v2_canonical_bytes_remain_exact():
+    from hashlib import sha256
+    import json
+    report = readiness.evaluate(*_historical_report_v2_cases())
+    assert report["schema_version"] == 2
+    canonical = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    assert sha256(canonical).hexdigest() == "d62b54171a80d5a8051dd68956ffe1ee42797584ba6e844eed4038cda78c4a54"

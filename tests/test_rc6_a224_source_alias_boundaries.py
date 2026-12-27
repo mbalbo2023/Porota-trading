@@ -103,7 +103,7 @@ class SourceAliasBoundaryTest(unittest.TestCase):
                 self.assertEqual(route["family"], "ACCIONES")
                 self.assertEqual(route["engine"],
                                  "SCALPING" if scalping else "EQUITY_SPOT")
-                self.assertEqual(route["status"], "SHADOW")
+                self.assertEqual(route["status"], "OBSERVE_ONLY")
                 self.assertFalse(route["entry_authority"])
 
     def test_exact_2026_monthly_dlr_only_and_different_expiry(self):

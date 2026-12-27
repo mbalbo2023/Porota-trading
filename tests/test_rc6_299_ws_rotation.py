@@ -27,7 +27,7 @@ def metrics(generation, age_ms, *, connections=12, subscribed=600, protected=1, 
         wire_usage=dict(http_results=results, attempts_last_minute=sum(results.values())),
         wire_budget={"cooldown_seconds": 0}, rate_limited_attempts=0, exit_wire_plan={"position_count": 1},
         trade_coverage=dict(
-            depth_shadow={"generation": generation, "generation_ms": age_ms}, catalog_transport_keys=8286,
+            bearer_generation=generation, bearer_generation_ms=age_ms, catalog_transport_keys=8286,
             protected_desired=1, protected_subscribed=protected, continuous_subscribed=protected,
             rotating_subscribed=subscribed-protected, open_connections=connections,
             pool_state="DEGRADED", degradation_reason="IOL_WS_ROTATION_CAPACITY",
@@ -148,11 +148,11 @@ def test_only_a_proven_healthy_change_of_bearer_can_defer_one_notice(store, monk
     before = metrics(1, 839000)
     after = metrics(2, 3500, connections=3, subscribed=150, grant="scanner")
     coverage = after["trade_coverage"]
-    depth, wire = coverage["depth_shadow"], after["wire_usage"]
+    bearer, wire = coverage, after["wire_usage"]
     cases = {
-        "g1": (depth, "generation", 1), "same": (before["trade_coverage"]["depth_shadow"], "generation", 2),
-        "jump": (depth, "generation", 3), "deadline": (depth, "generation_ms", 14000),
-        "expired": (depth, "generation_ms", 14001), "bool_age": (depth, "generation_ms", True),
+        "g1": (bearer, "bearer_generation", 1), "same": (before["trade_coverage"], "bearer_generation", 2),
+        "jump": (bearer, "bearer_generation", 3), "deadline": (bearer, "bearer_generation_ms", 14000),
+        "expired": (bearer, "bearer_generation_ms", 14001), "bool_age": (bearer, "bearer_generation_ms", True),
         "owner": (after, "session_generation", "d"*64), "auth": (after, "authenticated", False),
         "no_exit": (coverage, "protected_subscribed", 0), "missing_held": (after, "exit_wire_plan", {}),
         "changed_scope": (after, "catalog_scope_state", "LAST_VERIFIED"), "no_budget": (after, "wire_budget", {}),

@@ -49,7 +49,7 @@ def quote(at=OPEN, *, bid="1499.5", ask="1500", future=True):
         book_at=at, trade_at=at, last_kind="TRADE")
 
 
-def broker(path, clock, *, economics_mode="SHADOW", slippage_bps="0"):
+def broker(path, clock, *, economics_mode="REPORT_ONLY", slippage_bps="0"):
     return PaperBroker(PaperStore(str(path)), initial_cash="100000000",
         risk_pct="0.005", max_positions=10, participation="1",
         max_position_pct="1", max_total_exposure_pct="1", slippage_bps=slippage_bps,
@@ -132,7 +132,7 @@ def test_u10_quote_clock_distinguishes_zoneinfo_fold_instants(source_future):
     assert fresh.time_error(second, require_trade=True) == ""
 
 
-@pytest.mark.parametrize("economics_mode", ["SHADOW", "BINDING"])
+@pytest.mark.parametrize("economics_mode", ["REPORT_ONLY", "BINDING"])
 def test_u06_fee_policy_change_before_commit_cannot_mix_fill_diagnostics_and_risk(tmp_path, monkeypatch,
                                                                              economics_mode):
     clock = [OPEN]
@@ -259,7 +259,7 @@ def test_u06_positive_binding_fill_costs_each_leg_once_and_retains_atomic_decisi
 @pytest.mark.parametrize("future", [False, True])
 def test_aud19_native_decision_key_cannot_silently_cover_two_financial_commits(tmp_path, future):
     clock = [OPEN]
-    engine = broker(tmp_path / "paper.sqlite", clock, economics_mode="SHADOW" if future else "BINDING")
+    engine = broker(tmp_path / "paper.sqlite", clock, economics_mode="REPORT_ONLY" if future else "BINDING")
     key = "SYNTHETIC:NATIVE-ONCE"
     receipt_key = "PAPER_ADMISSION:"+key
     entry = quote() if future else quote(bid="107.5", ask="107.55", future=False)

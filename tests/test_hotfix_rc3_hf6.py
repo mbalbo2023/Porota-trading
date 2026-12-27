@@ -69,11 +69,11 @@ def test_regimen_y_sector_son_alerta_observacional_sin_porton():
     assert sectors["limit"] is None and sectors["binding"] is False
 
 
-def test_politicas_autorizadas_respetan_economia_shadow_y_sector_binding():
+def test_politicas_autorizadas_respetan_economia_report_only_y_sector_binding():
     from porota_mode_manager import paper_settings
 
     settings = paper_settings({})
-    assert settings["PAPER_ECONOMIC_GATE_MODE"] == "SHADOW"
+    assert settings["PAPER_ECONOMIC_GATE_MODE"] == "REPORT_ONLY"
     assert settings["PAPER_EXPECTANCY_POLICY"] == "OBSERVATION_ONLY"
     assert settings["PAPER_MARKET_REGIME_POLICY"] == "ALERT_ONLY"
     assert settings["PAPER_SECTOR_CONCENTRATION_POLICY"] == "BINDING"
@@ -250,19 +250,3 @@ def test_introspeccion_sql_no_duplica_scalping_y_muestrea_por_moneda(tmp_path, m
     assert report["trading"]["buys_1h"] == 1
     assert samples == {"ARS": 100, "USD_MEP": 3}
     assert report["observer"]["real_orders_sent"] == 0
-
-
-def test_deploy_hf6_construye_y_prueba_antes_del_corte_sin_backup_ni_red():
-    from pathlib import Path
-
-    source = Path("scripts/v17_rc3_hf6_deploy.py").read_text(encoding="utf-8")
-    build = source.index('docker("build"')
-    tests = source.index('"--entrypoint", "pytest"')
-    cut = source.index("        activate_candidate(candidate, repo)")
-    persist = source.index("        persist_source(repo, extracted, manifest)")
-    assert build < tests < cut < persist
-    assert '"--network", "none"' in source
-    assert '"predeploy_backup": False' in source
-    assert "git_mutated\": False" in source
-    assert "force" not in source.lower()
-    assert "docker system prune" not in source and "docker volume" not in source

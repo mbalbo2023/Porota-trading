@@ -12,7 +12,7 @@ from rc6_dynamic_universe.common import digest
 from rc6_iol_market_gateway import _fi_book_rejection
 from rc6_performance.scanner import sampling_plan
 from tests.test_rc6_iol_exit_wire_capacity import adaptive_window
-from tests.test_rc6_live_selection_dashboard import KEYS, OPEN, SOURCE, TREE, iol_capacity as capacity, make_live, publish
+from tests.test_rc6_live_selection_dashboard import KEYS, OPEN, SOURCE, TREE, iol_capacity as capacity, make_live
 
 
 def test_lowest_batch_one_is_serviced_only_with_three_distinct_turns_and_reserve():
@@ -145,7 +145,7 @@ def test_paper_metrics_require_current_worker_without_certifying_cold_archive(tm
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
     database=tmp_path/"paper.db"
     PaperStore(database)
-    publish(tmp_path, make_live(capacity()))
+    (tmp_path / "CURRENT.json").write_text('{"generation_id":"retired-canary"}')
     measure=ns["paper_selection_metrics"]
     worker={"pid_alive":True,"pid":42,"started_at":(OPEN-timedelta(seconds=60)).isoformat()}
     assert measure(paper_root(database),worker,SOURCE,TREE,database=database)["state"]=="NO_VERIFICADO"
@@ -192,62 +192,21 @@ def test_exact_session_planner_recovers_funded_acciones_after_cursor_passed_them
         assert entry["allow_new_openings"] is confirmed
 
 
-def test_shadow_index_reuses_only_one_exact_publication_and_rechecks_each_clock(tmp_path):
-    import json
-    import os
-    import iol_shadow_decision_input_rc6 as adapter
-
-    path = tmp_path / "iol_shadow_latest.json"
-    row = {"symbol": "GGAL", "state": "READY", "captured_at": OPEN.isoformat(),
-           "quote": {"provider_observed_at": OPEN.isoformat(), "last": 100},
-           "primary_comparison": {"source": ["native"]}}
-    data = {"schema_version": 3, "source": "IOL_REST", "progress": {"cycle_id": 2},
-            "symbols": [row, dict(row, symbol="BMA"), dict(row, quote={"last": 55})]}
-    path.write_text(json.dumps(data))
-    def read(symbol, seconds=0):
-        return adapter.read_for_decision(symbol, root=tmp_path, now=OPEN + timedelta(seconds=seconds))
-    before = adapter._index.cache_info()
-    first = read("GGAL")
-    assert first["quote"]["last"] == 100 and first["freshness"] == "FRESH"
-    first["comparison"]["source"].clear()
-    first["coverage"].clear()
-    assert read("BMA")["quote"]["last"] == 100
-    later = read("GGAL", 121)
-    assert later["freshness"] == "STALE" and later["comparison"]["source"] == ["native"]
-    assert later["coverage"]["cycle_id"] == 2
-    assert adapter._index.cache_info().misses == before.misses + 1
-    replacement = tmp_path / "replacement"
-    row["quote"]["last"] = 101
-    replacement.write_text(json.dumps(data))
-    same_time = path.stat().st_mtime_ns
-    os.utime(replacement, ns=(same_time, same_time))
-    assert replacement.stat().st_size == path.stat().st_size
-    os.replace(replacement, path)
-    assert read("GGAL")["quote"]["last"] == 101
-    path.write_text("{")
-    assert read("GGAL")["state"] == "UNAVAILABLE"
-    path.unlink()
-    assert read("GGAL")["state"] == "UNAVAILABLE"
 
 
 def test_hold_evidence_reads_shadow_before_lock_and_commits_atomically(tmp_path, monkeypatch):
     import sqlite3
     from decimal import Decimal
     from be_paper_engine import PaperStore
-    from tests.test_decision_evidence_snapshots_rc6 import quote
-    import iol_shadow_decision_input_rc6 as adapter
-
+    from be_paper_engine import Quote
+    def quote():
+        return Quote(symbol="GGAL", asset_class="ACCIONES", settlement="A-24HS",
+                     last=Decimal("100"), bid=Decimal("99"), ask=Decimal("101"),
+                     bid_size=Decimal("10"), ask_size=Decimal("12"), observed_at=OPEN.isoformat(),
+                     currency="ARS", market="BYMA", book_at=OPEN.isoformat(), trade_at=OPEN.isoformat(),
+                     last_kind="TRADE")
     store = PaperStore(tmp_path / "decision.db")
-    reads = []
-    def read(symbol):
-        with sqlite3.connect(store.path, timeout=0) as second:
-            second.execute("BEGIN IMMEDIATE")
-            second.rollback()
-            reads.append(symbol)
-        return {"symbol": symbol, "state": "UNAVAILABLE"}
-    monkeypatch.setattr(adapter, "read_for_decision", read)
     assert store.record_decision("test-hold", quote(), "HOLD", Decimal("0"), "TEST", {})
-    assert reads == ["GGAL"]
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM decision_evidence_snapshots").fetchone()[0] == 1
     def reject(*args):
@@ -259,22 +218,6 @@ def test_hold_evidence_reads_shadow_before_lock_and_commits_atomically(tmp_path,
         assert db.execute("SELECT count(*) FROM paper_decisions").fetchone()[0] == 1
 
 
-def test_collector_stages_new_batch_until_progress_and_generation_are_ready(tmp_path, monkeypatch):
-    import json
-    from iol_shadow_collector_rc6 import run_batch
-    from scripts import rc6_iol_shadow_collect as collector
-    from tests.test_iol_shadow_collector_rc6 import FakeClient, policy
-
-    monkeypatch.setattr(collector, "DEFAULT_ROOT", tmp_path)
-    path = tmp_path / "iol_shadow_latest.json"
-    path.write_text('{"progress": {"cycle_id": 1}}')
-    batch = run_batch(["YPFD"], FakeClient(), root=tmp_path, policy=policy(), publish_cache=False)
-    assert json.loads(path.read_text()) == {"progress": {"cycle_id": 1}}
-    cycle = collector._commit_rotation(["YPFD"], "abc", 0, ["YPFD"], {"cycle_id": 2}, persist=False)
-    assert not (tmp_path / "iol_shadow_rotation.json").exists()
-    collector._publish_progress(["YPFD"], ["YPFD"], "OBSERVER_OPERATIONAL_CATALOG", "abc", cycle, {}, batch)
-    snapshot = json.loads(path.read_text())
-    assert snapshot["progress"]["cycle_id"] == 2 and snapshot["symbols"][0]["symbol"] == "YPFD"
 
 
 @pytest.mark.parametrize("currency,links,reason", [

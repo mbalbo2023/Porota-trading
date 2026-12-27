@@ -120,7 +120,7 @@ def test_future_exit_supervises_fresh_book_without_a_trade(tmp_path):
         store, initial_cash="10000000", risk_pct="0.05", max_positions=10,
         participation="1", max_position_pct="1", max_total_exposure_pct="1",
         clock_fn=lambda: clock[0], session_policy=None, require_supervisor=False,
-        ai_mode="OFF", economics_mode="SHADOW", quote_max_age_seconds=120,
+        ai_mode="OFF", economics_mode="REPORT_ONLY", quote_max_age_seconds=120,
         trade_max_age_seconds=900, daily_loss_pct="5", daily_soft_stop_pct="4")
     opened, reason, _ = broker._open_future(future_quote(clock[0]), D("0.8"), {"samples": 8})
     assert opened, reason

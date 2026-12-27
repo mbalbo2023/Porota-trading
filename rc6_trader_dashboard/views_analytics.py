@@ -8,7 +8,6 @@ from dg_dashboard_daily_result_ux_hf6 import public_report_row
 from rc6_action4_audit import published_audit_is_safe
 from .components import (PAGE_REASONS, Field, definition_list, fields, metric, notice, e, clock,
                          clock_text, sanitized, table, unverified, value_html)
-from .datasets import shadow_rows
 from .view_common import render_table, PERFORMANCE, CLOSE_DETAIL, committed_funnel
 from .projection import POSITION_FILTERS, TZ
 
@@ -23,13 +22,6 @@ PERIOD_DETAIL = fields("gross_pnl|PnL bruto|money;wins|Ganadoras|count;losses|Pe
                        "exit_reasons|Motivos de salida;first_opened_at|Primera apertura|datetime")
 PERIOD_CLOSES = fields("symbol|Instrumento;reason|Motivo de salida;closed_at|Cierre ART|datetime;"
                        "sale_summary|Ventas parciales;net_pnl|PnL neto|money")
-SIGNAL_DETAIL = fields("currency|Moneda;cohort_identity|Identidad exacta;cohort|Variante de cohorte;regime|Régimen;horizon_seconds|Horizonte (s)|number;"
-                       "candidate_labels|Candidatas medidas bruto|count;candidate_hit_rate_gross_pct|Positivas bruto de candidatas|percent;"
-                       "net_candidate_labels|Candidatas con neto modelado|count;candidate_hit_rate_modeled_net_pct|Positivas neto modelado de candidatas|percent;"
-                       "distinct_native_market_inputs|Entradas de mercado distintas|count;path_censored_observations|Trayectorias censuradas|count;"
-                       "entry_hour_art|Hora de entrada ART;native_strategy_version|Versión nativa;"
-                       "registry_version|Huella del registro;generation_id|Generación;cut_state|Estado de la evidencia;"
-                       "depth|Profundidad;entry_authority|Autoridad de entrada")
 LEARNING_URL = "/analitica/contrafactuales"
 MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
           "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre")
@@ -115,7 +107,7 @@ def _period_close_view(p, *, performance=False):
         specialized += "<p class='source-line'>Fuente: paper_cauciones · liquidación registrada y recibos de costos PAPER.</p>"
     links = ("<section class='panel'><h2>Fuentes especializadas</h2>" + specialized
              + "<div class='header-actions'><a class='button' href='/trading/cauciones'>Consultar ledger PAPER de cauciones</a>"
-             "<a class='button' href='/trading?family_view=motores'>Consultar resultados SHADOW por familia</a></div></section>")
+             "<a class='button' href='/trading'>Consultar seguimiento PAPER por familia</a></div></section>")
     return controls + scope + exits + "".join(cards) + note + table(
         page, "Performance por fecha ART", PERIOD_PERFORMANCE, PERIOD_DETAIL, path=path,
         filters=filters, aggregate=True, keep_columns=True) + links
@@ -180,7 +172,7 @@ def _action4_card(p, *, publication=None, download=True):
 
 
 def _profile_decisions_panel(page, filters=None):
-    from rc6_shadow_profiles import SIGNAL_BASIS
+    from rc6_deferred_profile_capture_contract import SIGNAL_BASIS
 
     for row in page.rows:
         native = row.get("native_profile") or {}
@@ -204,7 +196,7 @@ def _profile_decisions_panel(page, filters=None):
                 }.get(row.get(key + "_outcome"), "Sin señal comparable")
             else:
                 row[key + "_comparison"] = "Sin comparación independiente con la señal original"
-        row["profile_origin"] = ("Al momento de decidir · " + _public_text(native.get("strategy_id"))
+        row["profile_origin"] = ("Captura factual para el cálculo de cierre · " + _public_text(native.get("strategy_id"))
                                  if native else "Publicación histórica sin recibo al momento de decidir")
         row["observed_signal"] = _public_text(native.get("observed_action")) or "Sin señal registrada"
         row["entry_veto"] = " · ".join(dict.fromkeys(
@@ -254,7 +246,7 @@ def _profile_decisions_panel(page, filters=None):
                      "conservative_evidence|Evidencia conservadora;"
                      "balanced_display|Balanceado;balanced_comparison|Balanceado frente a la señal;balanced_reason|Motivo del perfil balanceado;"
                      "entry_authority|Autoridad de entrada")
-    note = notice("Motor actual muestra la decisión PAPER registrada. Agresivo y Conservador comparan criterios SHADOW sobre esa decisión. "
+    note = notice("Motor actual muestra la decisión PAPER registrada. Agresivo y Conservador comparan criterios contrafactuales de cierre sobre esa decisión. "
                   "«Consideraría abrir» describe un criterio y no acredita un fill. "
                   "El neto corresponde sólo a la posición PAPER. Los perfiles carecen de ejecución y rendimiento propios. "
                   "Los perfiles comparan puntaje, spread en puntos básicos y cantidad de confirmaciones. "
@@ -363,21 +355,18 @@ def render(p, destination, tab):
     if tab=='contrafactuales':
         from . import counterfactuals as cf
         selected = p.filters.get("channel", "resultados")
-        current_decisions = cf.current_profiles(p) if selected == "momento" else None
-        show_receipts = selected in {"receipts", "receipt-history"}
         show_returns = selected == "rendimiento"
-        receipts_url = LEARNING_URL + "?channel=receipts"
         labels = {
-            "resultados": ("Ver resultados de los perfiles" if current_decisions is not None and
-                           not current_decisions.rows else "Contrafácticos"),
+            "resultados": "Contrafácticos",
             "profiles": "Decisiones del cierre",
-            "momento": "Al momento de decidir", "gates": "Controles de entrada",
+            "gates": "Controles de entrada",
             "exits": "Alternativas de salida", "rendimiento": "Rendimiento real",
-            "receipts": "Recibos M0 a M11",
         }
-        if selected not in {*labels, "receipt-history", "comparaciones"}:
+        if selected == "momento":
+            return notice("Las comparaciones se publican tras el cierre. Consulte las decisiones factuales PAPER en En Vivo.") + "<a class='button' href='/en-vivo/decisiones'>Decisiones PAPER</a>"
+        if selected not in {*labels, "comparaciones"}:
             selected = "resultados"
-        active = "receipts" if show_receipts else "profiles" if selected == "comparaciones" else selected
+        active = "profiles" if selected == "comparaciones" else selected
         if active == "resultados" and (p.filters.get("revision") or p.filters.get("rules")):
             active = selected = "profiles"
         tabs = []
@@ -390,16 +379,11 @@ def render(p, destination, tab):
             current = " aria-current='page'" if active == key else ""
             tabs.append(f"<a class='button' href='{e(url)}'{current}>{e(label)}</a>")
         learning_nav = ("<nav class='header-actions' aria-label='Aprendizaje'>" + "".join(tabs) + "</nav>")
-        if show_receipts:
-            from .views_validation import render_receipts
-            return learning_nav + render_receipts(
-                p, activity_url=receipts_url, campaign_url=LEARNING_URL + "?channel=receipt-history",
-                campaign=selected == "receipt-history")
         if show_returns:
             return learning_nav + _monthly_returns(p)
 
         links = learning_nav
-        note = notice("Evidencia histórica SHADOW. La muestra conserva la fecha de observación y la procedencia de la comparación.")
+        note = notice("Evidencia contrafactual de cierre, sin autoridad operativa. La muestra conserva la fecha de observación y la procedencia de la comparación.")
         if selected == "resultados" and not (p.filters.get("revision") or p.filters.get("rules")):
             from .outcomes import comparison
             published = comparison(p)
@@ -408,31 +392,24 @@ def render(p, destination, tab):
             if p.filters.get("engine"):
                 return links + notice("Sin cierre publicado para el motor y la rueda elegidos.")
             links += notice("No hay una reconstrucción publicada para este corte. Se muestran los recibos originales de aprendizaje.")
-        if selected == "momento":
-            page = current_decisions
-            return (links + notice("Hoy en ART · Los perfiles usan los datos disponibles al decidir. "
-                                   "La señal observada, el veto de apertura y los umbrales de cada perfil figuran en el detalle. "
-                                   "El total cuenta capturas, incluidas las auxiliares.")
-                    + (notice(page.reason) if page.rows and page.reason else "")
-                    + _profile_decisions_panel(page, {"channel": "momento"}))
         if selected=='gates':
             page=cf.gates(p)
             return links+note+render_table(p,destination,tab,page,labels['gates'],
-                fields('policy|Gate;currency|Moneda;family|Familia;evaluated|Evaluaciones|number;would_block|Would block|number;outcome_closed|Cierres comparables|number'),
-                fields('market|Mercado;settlement|Liquidación;would_allow|Would allow|number;outcome_pending|Sin resultado comparable|number;unlinked|Sin ID PAPER|number;open_cases|Posiciones abiertas|number;unmeasured|Sin conciliación suficiente|number;losses_avoided|Pérdidas evitables observadas|number;gains_removed|Ganancias eliminadas observadas|number;actual_paper_pnl|Subtotal PAPER de cierres|money;counterfactual_if_bound|Modelo si gate BINDING|money;automatic_promotion|Promoción automática;as_of|Evaluación más reciente|time'),
-                aggregate=True, note="Cada gate cuenta una vez por posición. Los subtotales por moneda incluyen sólo cierres comparables. "
-                "No modelan reinversión, fills alternativos ni una cartera ejecutable.")
+                fields('policy|Gate;currency|Moneda;family|Familia;evaluated|Evaluaciones registradas|number;would_block|Vetos registrados|number;outcome_closed|Cierres factuales|number'),
+                fields('market|Mercado;settlement|Liquidación;would_allow|Permisos registrados|number;outcome_pending|Sin resultado comparable|number;unlinked|Sin ID PAPER|number;open_cases|Posiciones abiertas|number;unmeasured|Sin conciliación suficiente|number;actual_paper_pnl|Subtotal PAPER de cierres|money;automatic_promotion|Promoción automática;as_of|Evaluación más reciente|time'),
+                aggregate=True, note="Votos registrados por el motor PAPER y subtotales factuales, sin cálculo alternativo en la consulta. "
+                "El resultado hipotético de gates requiere una publicación contrafactual de cierre verificada.")
         if selected=='exits':
             page=cf.exits(p)
             return links+note+render_table(p,destination,tab,page,labels['exits'],
-                fields('symbol|Ticker;currency|Moneda;policy|Política SHADOW;state|Comparabilidad|status;modeled_net|Neto modelado comparable|money'),
+                fields('symbol|Ticker;currency|Moneda;policy|Política contrafactual;state|Comparabilidad|status;modeled_net|Neto modelado comparable|money'),
                 fields('family|Familia;market|Mercado;settlement|Liquidación;paper_id|Entrada factual;opened_at|Entrada|time;registered_at|Registro|time;as_of|Cut histórico|time;coverage|Cobertura de trayectoria;path_observations|Muestras|number;reason|Límite de comparabilidad;entry_evidence_sha256|Hash entrada;path_sha256|Hash trayectoria;comparison_basis|Base de comparación;economic_edge_validated|Edge validado'),
                 note='Replay de la misma entrada factual; no se ejecuta ningún replay en la petición web. Caminos censurados/no comparables no publican neto como resultado completo.')
         if selected == "comparaciones":
             page, _ = cf.profiles(p)
             return links + render_table(
                 p, destination, tab, page, "Comparaciones históricas publicadas",
-                fields("symbol|Ticker;profile|Perfil SHADOW;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda"),
+                fields("symbol|Ticker;profile|Perfil contrafactual;original_decision|Decisión factual;evidence_at|Fecha de evidencia|datetime;outcome|Comparación|status;currency|Moneda"),
                 fields("family|Familia;market|Mercado;settlement|Liquidación;candidate_id|Evidence ID;compared_at|Comparación|time;reason|Límite / fundamento;entry_authority|Autoridad de entrada"),
                 note="La publicación histórica por perfil aporta resultados de comparación. Falta la clave necesaria para agruparlos por decisión.")
         decisions = cf.profile_decisions(p)
@@ -457,18 +434,10 @@ def render(p, destination, tab):
     if tab == "performance":
         return _period_close_view(p, performance=True)
     if tab == "senales":
-        return render_table(p, destination, tab, shadow_rows(p, "signals"), "Señales y cohortes SHADOW",
-                            fields("family|Familia;strategy|Estrategia;cohort|Variante;sample_size|Obs. medidas|count;"
-                                   "hit_rate_gross_pct|Positivas bruto|percent;net_economic_observations|Con neto modelado|count;"
-                                   "hit_rate_modeled_net_pct|Positivas neto modelado|percent;net_cost_basis|Base de costo / n;state|Fuera de muestra|status"),
-                            (*SIGNAL_DETAIL, *fields("net_cost_basis|Bases de costo y denominadores;auc|AUC fuera de muestra;calibration|Calibración OOS")),
-                            aggregate=True,
-                            note="SHADOW mide variaciones del bid posterior al horizonte, no cierres de cartera. "
-                                 "El neto es una sensibilidad de costos PAPER y no garantiza un fill. Las tasas cuentan "
-                                 "evaluaciones con dato válido sobre su propio denominador. Si hay bases de costo mixtas, se "
-                                 "informan sus tamaños por separado; no son una única tarifa. Los insumos repetidos no son "
-                                 "independientes. No comparar con el win rate de cierres PAPER. AUC y calibración OOS "
-                                 "requieren una muestra independiente.")
+        return render_table(p, destination, tab, p.decisions(paper_only=True), "Señales factuales PAPER",
+                            fields("symbol|Ticker;family|Familia;signal|Señal registrada;score|Puntaje|number;final|Resultado PAPER;as_of|Reloj|datetime"),
+                            fields("reason|Motivo;decision_source|Fuente;strategy|Versión de estrategia"),
+                            note="Registro de decisiones del observador PAPER. No mide tasa de acierto futura ni ventaja fuera de muestra.")
     if tab == "salidas":
         return _period_close_view(p)
     if tab == "historico":
@@ -522,12 +491,8 @@ def render(p, destination, tab):
                                    "quality|Calidad de la serie;readiness_authority|Autoridad sobre readiness;source|Fuente"),
                             identity=False, evidence=False,
                             note="Las series de mercado se consultan por instrumento y variante. La última sesión de la serie y la hora de ingesta tienen alcances distintos. La autorización de estrategias se consulta en Trading.")
-    if tab == "experimentos":
-        from .experiments import render_experiments
-        from .deferred import render_deferred_status
-        return render_deferred_status(p) + render_experiments(p)
     if tab == "cierre-diario":
-        from .daily import comparison_receipts, current_close, hold_reasons, report_session
+        from .daily import current_close, hold_reasons, report_session
         today = p.now.astimezone(TZ).date()
         raw = p.filters.get("rueda") or today.isoformat()
         try:
@@ -565,10 +530,10 @@ def render(p, destination, tab):
                         "exit_reasons|Motivos de salida;reason_coverage|Muestra de motivos;as_of|Último cierre|datetime")
         causal = ("<section class='panel'><h2>Evidencia adicional de la rueda</h2>"
                   "<p>" + e(hold_reasons(p, session)) + "</p>" +
-                  ("<p>" + e(comparison_receipts(p)) + "</p>" if session == today else "<p>" + learning + "</p>") +
+                  ("<p>" + learning + "</p>") +
                   "<p><a href='/en-vivo/decisiones'>Motivos de HOLD por decisión</a> · "
                   "<a href='/universo/discovery'>Descubrimientos y hora de selección</a> · "
-                  "<a href='/analitica/experimentos'>Laboratorio y muestra OOS</a> · "
+                  "<a href='/analitica/contrafactuales'>Comparaciones de cierre</a> · "
                   "<a href='/sistema/salud'>Alertas y salud</a></p>"
                   "<p>Para medir oportunidades tardías se necesitan la señal original, la hora de selección y la ventana. "
                   "El baseline de caja o caución exige capital, tasa y plazo comparables. El edge requiere "

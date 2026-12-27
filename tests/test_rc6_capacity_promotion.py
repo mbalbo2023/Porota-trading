@@ -3,6 +3,8 @@ from copy import deepcopy
 from datetime import timedelta
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 import rc6_dynamic_universe.promotion as promotion
@@ -69,6 +71,26 @@ def test_shipped_policy_off_has_stable_fingerprint_and_no_activation(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_runtime_controller_does_not_load_historical_ppi_capacity():
+    # A fresh interpreter prevents a prior offline fixture import from hiding
+    # a runtime import. Inspect all supported and rejected policy coordinates.
+    program = """
+import sys
+from rc6_dynamic_universe.promotion import DEFAULT_POLICY, RuntimeCapacityController
+from rc6_dynamic_universe.live import plan_observations
+for mode in ("OFF", "SHADOW", "APPROVED"):
+    ctl = RuntimeCapacityController(environ={}, policy={**DEFAULT_POLICY, "mode": mode})
+    assert ctl.state()["status"] in {"OFF_BASELINE", "BASELINE_FAIL_CLOSED"}
+    assert not ctl.selection("SCALPING", [])["dynamic"]
+ctl = RuntimeCapacityController(environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"},
+                               policy=DEFAULT_POLICY)
+assert ctl.state()["status"] == "BASELINE_FAIL_CLOSED"
+assert "rc6_dynamic_universe.capacity" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", program], check=True,
+                   cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+
+
 def test_iol_profile_cannot_use_the_ppi_capacity_policy(wire):
     policy, recommendation, report, approval, at = approved(wire)
     ctl = RuntimeCapacityController(environ={"POROTA_RC6_MARKET_PROVIDER": "IOL_REST"},
@@ -121,7 +143,7 @@ def test_synthetic_self_consistent_review_cannot_grant_external_ppi_capacity(mon
     assert selected["selected"] == ["legacy"] and not selected["dynamic"]
     assert selected["limit"] == 40 and selected["entry_identities"] == []
     shadow = resolve_capacity_policy(dict(policy, mode="SHADOW"), as_of=OPEN)
-    assert shadow["status"] == "SHADOW_BASELINE"
+    assert shadow["status"] == "BASELINE_FAIL_CLOSED" and shadow["mode"] == "OFF"
     assert not shadow["production_limits_modified"] and "global_budget" not in shadow
 
 
@@ -141,8 +163,8 @@ def test_self_hashed_open_review_remains_descriptive_without_external_provenance
     assert state["baseline_limits"] == {"EQUITY_SPOT": 20, "SCALPING": 40}
     assert "global_budget" not in state and state["engine_profiles"] == {}
     assert (report, rec, approval) == original
-    with pytest.raises(ValueError, match="CAPACITY_APPROVED_STATE_CHANGED"):
-        controller(values).validated_report(at)
+    assert not hasattr(controller(values), "validated_report")
+    assert not hasattr(controller(values), "shadow_report")
     assert controller(values).state(at + timedelta(seconds=1))["fingerprint"] == controller(values).state(at)["fingerprint"]
     assert runtime_policy_fingerprint(policy) == runtime_policy_fingerprint(DEFAULT_POLICY)
 
@@ -172,15 +194,15 @@ def test_invalid_capacity_or_approval_falls_to_safe_baseline(wire, change):
     assert state["reason_codes"]
 
 
-def test_shadow_mode_retains_baseline_even_with_approved_evidence(wire):
+def test_retired_observation_mode_retains_baseline_even_with_approved_evidence(wire):
     values = approved(wire)
     values[0]["mode"] = "SHADOW"
     state = controller(values).state(values[-1])
-    assert state["status"] == "SHADOW_BASELINE" and not state["production_limits_modified"]
+    assert state["status"] == "BASELINE_FAIL_CLOSED" and state["mode"] == "OFF" and not state["production_limits_modified"]
     assert controller(values).selection("SCALPING", [1, 2], as_of=values[-1])["selected"] == [1, 2]
 
 
-def test_synthetic_shadow_planner_cannot_activate_dynamic_selector(wire):
+def test_synthetic_planner_cannot_activate_retired_capacity_selector(wire):
     values = approved(wire)
     shadow, assets, at = shadow_selection(values)
     ctl = controller(values, shadow=shadow)
@@ -240,3 +262,21 @@ def test_benchmark_workflow_emits_review_artifact_without_activation():
     # review-only contract and the behavioral capacity tests in this module.
     assert "--recommendation-output" in script and "--validate-report" in script
     assert "automatic_activation" in script
+
+
+def test_runtime_retired_approval_never_loads_reports(monkeypatch, tmp_path):
+    policy = deepcopy(DEFAULT_POLICY)
+    policy["mode"] = "APPROVED"
+    ctl = RuntimeCapacityController(tmp_path / "paper.sqlite", policy=policy,
+        environ={"POROTA_CAPACITY_REPORT_PATH": str(tmp_path / "report.json"),
+                 "POROTA_CAPACITY_RECOMMENDATION_PATH": str(tmp_path / "recommendation.json"),
+                 "POROTA_CAPACITY_APPROVAL_PATH": str(tmp_path / "approval.json")})
+    monkeypatch.setattr(promotion, "read_json",
+                        lambda *_a, **_kw: pytest.fail("retired report opened"))
+    state = ctl.state(OPEN)
+    assert state["status"] == "BASELINE_FAIL_CLOSED"
+    assert state["mode"] == "APPROVED"
+    assert state["reason_codes"] == ["CAPACITY_PROVENANCE_UNVERIFIED"]
+    assert state["production_limits_modified"] is False
+    assert ctl.selection("SCALPING", [1, 2], as_of=OPEN)["selected"] == [1, 2]
+    assert not list(tmp_path.iterdir())

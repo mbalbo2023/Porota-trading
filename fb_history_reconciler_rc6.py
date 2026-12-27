@@ -1,4 +1,4 @@
-"""RC6 multi-source historical reconciliation policy (offline/shadow only).
+"""RC6 multi-source historical reconciliation policy (offline evidence only).
 
 This module deliberately does NOT write Porota databases and is not imported by
 the live observer.  It defines the selection contract that must be proven
@@ -184,9 +184,3 @@ def discrepancy(a: HistoryCandidate,b: HistoryCandidate,*,relative_tolerance:flo
         "relative_close_diff":float(diff),
         "action":"AUDIT_NO_AVERAGE" if diff > Decimal(str(relative_tolerance)) else "NO_ACTION",
     }
-
-
-def assert_shadow_only() -> None:
-    # Deliberate static capability declaration for CI and governance.
-    assert not hasattr(HistoryCandidate,"append")
-    assert "RAW" in PRICE_BASES and "SPLIT" in PRICE_BASES

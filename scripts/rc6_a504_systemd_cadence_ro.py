@@ -52,13 +52,13 @@ LAST_TRIGGER_VALIDATION_STATES = frozenset({
 BOOT_COVERAGE_STATES = frozenset({"FULL_90M", "PARTIAL_90M", "UNKNOWN"})
 WAKE_SYSTEM_STATES = frozenset({"TRUE", "FALSE", "UNKNOWN"})
 STAGE_TTL_STATES = frozenset({"FRESH", "STALE_OR_MISSING", "UNKNOWN", "NOT_APPLICABLE"})
-SOURCE_UNIT = "porota-iol-shadow-collector-rc6"
+SOURCE_UNIT = "porota-iol-observation-rc6"
 SERVICE_DURATION_STATES = frozenset({
     "UNKNOWN", "NOT_APPLICABLE", "LT_60S", "GE_60S_LT_120S", "GE_120S",
     "IN_PROGRESS_LT_60S", "IN_PROGRESS_GE_60S_LT_120S", "IN_PROGRESS_GE_120S",
 })
 ROLES = (
-    ("SOURCE_CYCLE", "porota-iol-shadow-collector-rc6"),
+    ("SOURCE_CYCLE", "porota-iol-observation-rc6"),
     ("EOD_LOCAL", "porota-local-eod-history-rc6"),
     ("POSTCLOSE_SNAPSHOT", "porota-snapshot-postclose-rc6"),
     ("CANDLE_INTEGRITY", "porota-candle-integrity-rc6"),

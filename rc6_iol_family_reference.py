@@ -4,6 +4,8 @@ Read-only only.  Complements PPI metadata without execution/account tools.
 Persists evidence with provenance; missing terms remain missing.
 """
 from __future__ import annotations
+
+from rc6_iol_observation_paths import observation_root
 import json, os, sqlite3, math, re, time
 from contextlib import closing
 from decimal import Decimal, DecimalException
@@ -14,6 +16,8 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from bs_instrument_contracts import CASH_CURRENCIES
+from rc6_reference_observation_status import REFERENCE_READ_STATES
+from rc6_iol_identity_primitives import iol_payment_currency
 from rc6_iol_debt_nominals import (
     ADAPTIVE_FLOW_SOURCE, ADAPTIVE_METADATA, LEGACY_FLOW_SOURCE, LEGACY_METADATA,
     investment_evidence, number as _debt_number, read_simulation, returned_nominals,
@@ -27,7 +31,7 @@ from rc6_multisource_discovery import (
 from rc6_byma_option_reference import BYMA_OPTION_REFERENCE_LOTS, OPTION_DESCRIPTION_HINT
 
 SCHEMA="rc6-iol-family-reference-v1"
-DEFAULT_ROOT=Path(os.getenv("POROTA_IOL_SHADOW_ROOT","/opt/porota-trading/data/market"))
+DEFAULT_ROOT=observation_root()
 DEFAULT_DB=os.getenv("POROTA_IOL_OPERATIONAL_DB","/opt/porota-trading/data/paper_v17/observer_v17.db")
 MAX_OPTION_UNDERLYINGS=4
 MAX_OPTION_SERIES_INFO=1
@@ -183,15 +187,16 @@ def _load(path:Path):
 
 def _catalog(db:str):
     try:
+        status_slots = ",".join("?" for _ in REFERENCE_READ_STATES)
         c=sqlite3.connect(f"file:{db}?mode=ro",uri=True,timeout=5);c.row_factory=sqlite3.Row
         c.execute("PRAGMA query_only=ON")
         columns={str(r[1]) for r in c.execute("PRAGMA table_info(financial_instrument_catalog)")}
         description="description" if "description" in columns else "'' AS description"
         rows=[dict(r) for r in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement,status,{description}
           FROM financial_instrument_catalog
-          WHERE upper(COALESCE(status,'')) IN ('AVAILABLE','STALE','OBSERVED_SHADOW')
+          WHERE upper(COALESCE(status,'')) IN ({status_slots})
              OR (upper(instrument_type)='OPCIONES' AND upper(status)='PAUSED_EXPLICIT')
-          ORDER BY instrument_type,ticker""")]
+          ORDER BY instrument_type,ticker""", REFERENCE_READ_STATES)]
         c.close();return rows
     except sqlite3.Error:return []
 
@@ -213,10 +218,11 @@ def _fund_catalog(db):
                 return []
             c.row_factory = sqlite3.Row
             slots = ",".join("?" for _ in families)
+            status_slots = ",".join("?" for _ in REFERENCE_READ_STATES)
             return [dict(row) for row in c.execute(f"""SELECT ticker,instrument_type,market,currency,settlement
                 FROM financial_instrument_catalog WHERE instrument_type IN ({slots}) AND market='BYMA'
-                  AND currency IN ('ARS','USD') AND upper(status) IN ('AVAILABLE','STALE','OBSERVED_SHADOW')""",
-                families)]
+                  AND currency IN ('ARS','USD') AND upper(status) IN ({status_slots})""",
+                (*families, *REFERENCE_READ_STATES))]
     except (OSError, sqlite3.Error):
         return []
 
@@ -227,11 +233,6 @@ def _rotate(values:list[str], state:dict, key:str):
     idx=int(state.get(key,0))%len(vals)
     state[key]=(idx+1)%len(vals)
     return vals[idx]
-
-def _iol_shadow(root:Path):
-    p=_load(root/"iol_shadow_latest.json")
-    return {str(r.get("symbol") or "").upper():r for r in p.get("symbols",[]) if isinstance(r,dict)}
-
 
 def _prior_fund_seeds(at):
     """Only names/currencies to query. The dated inventory cannot refresh a fund."""
@@ -623,72 +624,16 @@ def _collect_caucion_reference(client, collection, states, clocks, errors, *, cu
     return False
 
 
-def _shadow_debt_case_need(db, at):
-    """Read the same live debt obligation keys as the downstream SHADOW owner.
-
-    Only a bound, current journal with zero unresolved cases proves that a
-    direct SHADOW book is unnecessary. Unknown/missing evidence preserves the
-    previous acquisition. The OPEN worker may finish existing cases, but
-    cannot seed new ones; there is no need to inspect historical payloads.
-    """
-    from co_market_sessions_hf6 import byma_paper_spot_open
-    from cg_paper_workspace import artifact_root, checked_path
-    from rc6_paper_selection_contract import ledger_source_identity
-    from rc6_shadow_runtime.family_execution import JOURNAL
-
-    if not byma_paper_spot_open(at):
-        return "OUTSIDE_OPEN"
-    try:
-        dataset = ledger_source_identity(db)
-        path = checked_path(artifact_root(db) / "dynamic-shadow" / JOURNAL)
-        before = path.stat()
-        deadline = time.monotonic() + .1
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as connection:
-            connection.execute("PRAGMA query_only=ON")
-            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            connection.execute("BEGIN")
-            fields = [(r[1], r[2], r[3], r[5]) for r in connection.execute("PRAGMA table_info(family_cases)")]
-            if fields != [(name, "TEXT", 1, i) for i, name in enumerate(
-                    ("dataset", "family", "instrument", "currency", "reference", "state"), 1)
-                    ] + [("payload", "TEXT", 1, 0)]:
-                return "JOURNAL_UNVERIFIED"
-            # Absence of the current dataset cannot prove that the journal is
-            # bound to this release's ledger (also protects replaced journals).
-            if not connection.execute("SELECT 1 FROM family_cases WHERE dataset=? LIMIT 1",
-                                      (dataset,)).fetchone():
-                return "JOURNAL_UNVERIFIED"
-            outstanding = connection.execute("""
-                SELECT 1 FROM family_cases AS o
-                WHERE o.dataset=? AND o.state='OPEN' AND o.family IN ('BONOS','LETRAS','OBLIGACIONES')
-                  AND NOT EXISTS (SELECT 1 FROM family_cases AS c
-                    WHERE (c.dataset,c.family,c.instrument,c.currency,c.reference,c.state)=
-                      (o.dataset,o.family,o.instrument,o.currency,o.reference,'CLOSED'))
-                LIMIT 1""", (dataset,)).fetchone()
-        after = checked_path(path).stat()
-        if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-                or time.monotonic() >= deadline or ledger_source_identity(db) != dataset):
-            return "JOURNAL_UNVERIFIED"
-        return "LEGACY_CASES_EXIST" if outstanding else "NO_EXISTING_CASES"
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-        return "JOURNAL_UNVERIFIED"
-
-
 def _collect_debt_references(client, rows, prior, state, now, errors, *, db, clock):
-    """Use the same case guard for every scheduled turn, early or deferred."""
-    from rc6_shadow_runtime.debt_execution import collect_debt_book
+    """Keep the native rotating asset witness; never read analytical journals."""
+    from rc6_iol_debt_asset_capture import collect_native_debt_asset
 
-    need = _shadow_debt_case_need(db, clock)
-    capture = need not in {"NO_EXISTING_CASES", "OUTSIDE_OPEN"}
-    collection = {"checked_at": clock.isoformat(), "entry_authority": False,
-        "state": {"NO_EXISTING_CASES": "DEFERRED_NO_EXISTING_SHADOW_DEBT_CASES",
-                  "OUTSIDE_OPEN": "NOT_DUE_OUTSIDE_OPEN"}.get(need, "CAPTURE_PERMITTED"),
-        "case_need": need, "direct_shadow_book_enabled": capture}
     try:
-        books = collect_debt_book(client, rows, prior, state, now, capture_book=capture)
+        outcome = collect_native_debt_asset(client, rows, prior, state, now)
     except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
-        errors.append("FIXED_SHADOW_BOOK:" + type(exc).__name__)
-        books = dict(prior.get("fixed_income_shadow_books") or {})
-    return books, collection
+        errors.append("FIXED_NATIVE_ASSET:" + type(exc).__name__)
+        outcome = "ASSET_UNAVAILABLE"
+    return {"checked_at": clock.isoformat(), "entry_authority": False, "state": outcome}
 
 
 _FUND_NORMALIZATION_FAILURES = frozenset({"IOL_FUND_DAILY_BARS_UNVERIFIED", "IOL_FUND_DAILY_BARS_IDENTITY_MISMATCH",
@@ -797,14 +742,6 @@ def _quote_price_bases(quote: dict):
     if lot is None:
         lot = _number(trade.get("lot_price"))
     return unit, lot
-
-
-def iol_payment_currency(value):
-    """Keep the native IOL payment venue separate from the ARS trading currency."""
-    if not isinstance(value, str):
-        return None
-    currency = {"MEP": "USD_MEP", "CCL": "USD_CCL"}.get(value, value)
-    return currency if currency in CASH_CURRENCIES else None
 
 
 def _fixed_flow_reference(analytics: dict, simulation: dict, units_per_lot: object,
@@ -1318,16 +1255,14 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
     if repo_first:
         _collect_caucion_reference(client, cauciones, section_states, section_observed_at, errors,
                                    currency="ARS", at=clock, rest=True, observations=repo_observations)
-    debt_books = dict(prior.get("fixed_income_shadow_books") or {})
-    debt_collection = prior.get("fixed_income_shadow_book_collection")
+    debt_collection = prior.get("fixed_income_asset_collection")
     if funds_only:
         section_states.setdefault("fixed_income", "NOT_REQUESTED_FCI_ONLY")
     elif rest:
         section_states["fixed_income"] = "REST_ANALYTICS_UNVERIFIED"
-        # A dated schedule can be projected in SHADOW against a fresh market
-        # observation. Never publish that observation as certified PAPER terms.
+        # Capture native identity witness only; never certify PAPER terms from a quote.
         if not defer_debt:
-            debt_books, debt_collection = _collect_debt_references(
+            debt_collection = _collect_debt_references(
                 client, fixed_rows, prior, state, now, errors, db=db, clock=clock)
     elif fixed_symbol:
         identity=fixed_by_identity[fixed_key]
@@ -1481,7 +1416,7 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
             errors.append("FCI:"+type(exc).__name__);section_states["fci"]=_lkg_section_state(
                 prior,"fci",bool(fci),now or datetime.now(timezone.utc))
     if defer_debt:
-        debt_books, debt_collection = _collect_debt_references(
+        debt_collection = _collect_debt_references(
             client, fixed_rows, prior, state, now, errors, db=db, clock=clock)
     currencies = ("USD",) if repo_first else ("ARS", "USD")
     for currency in () if funds_only else currencies:
@@ -1583,10 +1518,8 @@ def collect(client, *, root:Path|str|None=None, db_path:str|None=None, now=None,
              "continuation_state":"CONTINUE_WITH_PROVENANCE_NEVER_ZERO_FILL",
              "last_known_good_at":at if successful_sections else prior.get("last_known_good_at"),
              "errors":errors}
-    if debt_books:
-        payload["fixed_income_shadow_books"] = debt_books
     if isinstance(debt_collection, dict):
-        payload["fixed_income_shadow_book_collection"] = debt_collection
+        payload["fixed_income_asset_collection"] = debt_collection
     if repo_observations:
         payload["caucion_observations"] = repo_observations
     _atomic(path,payload)

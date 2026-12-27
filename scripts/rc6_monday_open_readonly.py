@@ -46,11 +46,11 @@ MARKET = Path("/opt/porota-trading/data/market")
 TIMERS = {
     "T45": ("porota-preopen-rc6",),
     "T10": ("porota-preopen-rc6", "porota-snapshot-preopen-rc6"),
-    "SPOT": ("porota-preopen-rc6", "porota-iol-shadow-collector-rc6"),
-    "CEDEAR": ("porota-iol-shadow-collector-rc6",),
-    "SCALPING": ("porota-iol-shadow-collector-rc6",),
-    "CAUCION": ("porota-iol-shadow-collector-rc6",),
-    "POSTCLOSE": ("porota-snapshot-postclose-rc6", "porota-iol-shadow-collector-rc6"),
+    "SPOT": ("porota-preopen-rc6", "porota-iol-observation-rc6"),
+    "CEDEAR": ("porota-iol-observation-rc6",),
+    "SCALPING": ("porota-iol-observation-rc6",),
+    "CAUCION": ("porota-iol-observation-rc6",),
+    "POSTCLOSE": ("porota-snapshot-postclose-rc6", "porota-iol-observation-rc6"),
 }
 
 

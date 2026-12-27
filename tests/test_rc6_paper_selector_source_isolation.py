@@ -6,11 +6,11 @@ import shutil
 import pytest
 
 from rc6_paper_selection_contract import root
-from rc6_shadow_runtime import worker as runtime
-from rc6_shadow_runtime.persistence import EvidenceFiles
+import rc6_paper_selector_core as runtime
+from rc6_paper_evidence_files import EvidenceFiles
 from rc6_source_consolidation import SCHEMA
 from rc6_dynamic_universe.sources import source_observations
-from tests.test_rc6_shadow_runtime_wiring import make_store, quote, PRE, OPEN
+from tests.rc6_paper_selector_fixtures import make_store, quote, PRE, OPEN
 
 
 def _public(at):
@@ -42,29 +42,25 @@ def test_paper_exact_report_independent_of_audit_cache_and_keeps_native_public(t
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     store, assets = make_store(tmp_path, count=2)
     source = tmp_path / "market"; source.mkdir()
-    audit = source / "iol_shadow_latest.json"
+    audit = source / "iol_observation_latest.json"
     family = source / "iol_family_reference_latest.json"
     configured = source / "custom-audit.json"
     public = source / "rc6_public_sources_latest.json"
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(configured))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(configured))
     paper = root(store.path)
-    producer = runtime.ShadowRuntime(store.path, evidence_root=paper,
-                                     source_roots=[source], paper_selection_owner=True)
-    analytics = runtime.ShadowRuntime(store.path, evidence_root=paper.parent / "dynamic-shadow",
-                                      source_roots=[source], downstream_paper=True)
+    producer = runtime.PaperSelectionCore(store.path, evidence_root=paper,
+                                     source_roots=[source])
     assert set(producer.source_paths) == {"BYMA"}
-    assert set(analytics.source_paths) == {"BYMA", "IOL_MCP", "IOL_FAMILY_REFERENCE"}
     assert {audit.resolve(), family.resolve(), configured.resolve()} <= producer.files.protected
     _write(public, _public(PRE))
     _write(audit, _audit(PRE)); _write(configured, _audit(PRE)); _write(family, {"native": True})
     assert producer._sources() == ({"BYMA": _public(PRE)}, [])
     assert source_observations(producer._sources()[0]["BYMA"], source="BYMA", as_of=PRE)["counts"]["useful"] == 1
-    assert set(analytics._sources()[0]) == {"BYMA", "IOL_MCP", "IOL_FAMILY_REFERENCE"}
     # The read guard also rejects attempts to widen the selected map later.
     producer.source_paths["IOL_MCP"] = [configured]
-    assert producer._sources(only={"IOL_MCP"}) == ({}, [])
+    assert producer._sources() == ({"BYMA": _public(PRE)}, [])
     del producer.source_paths["IOL_MCP"]
-    pre = producer.tick(PRE, live_selection=True)
+    pre = producer.tick(PRE)
     assert pre["status"] == "PAPER_SELECTION_OBSERVED"
     saved = tmp_path / "pre-copy"; shutil.copytree(paper, saved)
     cut = OPEN + timedelta(seconds=1)
@@ -74,7 +70,7 @@ def test_paper_exact_report_independent_of_audit_cache_and_keeps_native_public(t
     _write(configured, _audit(cut))
     usable = source_observations(_audit(cut), source="IOL_MCP", as_of=cut)
     assert usable["counts"]["useful"] == 1
-    baseline = producer.tick(cut, live_selection=True)
+    baseline = producer.tick(cut)
     for poison in ("malformed", "absent", "changed"):
         shutil.rmtree(paper); shutil.copytree(saved, paper)
         if poison == "malformed":
@@ -87,15 +83,15 @@ def test_paper_exact_report_independent_of_audit_cache_and_keeps_native_public(t
             altered = source_observations(bad, source="IOL_MCP", as_of=cut)
             assert altered["observations"][0]["fields"] != usable["observations"][0]["fields"]
             for path in (audit, family, configured): _write(path, bad)
-        actual = runtime.ShadowRuntime(store.path, evidence_root=paper,
-                                       source_roots=[source], paper_selection_owner=True).tick(cut, live_selection=True)
+        actual = runtime.PaperSelectionCore(store.path, evidence_root=paper,
+                                       source_roots=[source]).tick(cut)
         assert actual == baseline, poison
         assert actual["entry_authority"] is False and actual["real_orders_sent"] == 0
 
 
 def test_paper_public_raw_reader_rejects_audit_masquerade_or_file_alias(tmp_path):
     public = tmp_path / "rc6_public_sources_latest.json"
-    audit = tmp_path / "iol_shadow_latest.json"
+    audit = tmp_path / "iol_observation_latest.json"
     _write(audit, _audit(OPEN))
     public.symlink_to(audit)
     with pytest.raises(OSError): runtime._paper_public_source_input(public)
@@ -118,21 +114,73 @@ def test_paper_rejects_prior_shared_source_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
     store, _ = make_store(tmp_path,count=1)
     paper = root(store.path)
-    previous = runtime.ShadowRuntime(store.path,evidence_root=paper.parent/"dynamic-shadow",
-                                     source_roots=[])
-    actual = runtime.ShadowRuntime(store.path,evidence_root=paper,
-                                   source_roots=[],paper_selection_owner=True)
-    prior_report=previous.tick(PRE,live_selection=True)
-    actual.tick(PRE,live_selection=True)
-    with previous.files as files:
-        checkpoint = files.read("live-selection-checkpoint.json.gz")
-    assert checkpoint["runtime_configuration"] == prior_report["runtime_configuration"]
+    actual = runtime.PaperSelectionCore(store.path,evidence_root=paper,source_roots=[])
+    actual.tick(PRE)
     with actual.files as files:
         current = files.read("live-selection-checkpoint.json.gz")
-        assert current["runtime_configuration"] != checkpoint["runtime_configuration"]
+        # An experimentally scoped historical checkpoint must never be reused.
+        checkpoint = {**current, "runtime_configuration": "0" * 64}
         files.write("live-selection-checkpoint.json.gz",checkpoint)
-    report = actual.tick(OPEN+timedelta(seconds=1), live_selection=True)
+    report = actual.tick(OPEN+timedelta(seconds=1))
     assert report["checkpoint_reused"] is False
     with actual.files as files:
         fresh = files.read("live-selection-checkpoint.json.gz")
     assert fresh["runtime_configuration"] == current["runtime_configuration"]
+
+
+def test_retired_provider_receipts_cannot_change_native_paper_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    store, _ = make_store(tmp_path, count=2)
+    paper = root(store.path)
+    producer = runtime.PaperSelectionCore(store.path, source_roots=[])
+    assert producer.tick(PRE)["status"] == "PAPER_SELECTION_OBSERVED"
+    saved = tmp_path / "exact-pre"; shutil.copytree(paper, saved)
+    cut = OPEN + timedelta(seconds=1)
+    baseline = producer.tick(cut)
+    # The historical rows must be preserved exactly, even if one cannot be
+    # parsed by its obsolete decoder. They cannot affect planner telemetry.
+    # Construct the actual historical format using its exact literal syntax.
+    from be_paper_engine import SOURCE
+    details = ("S0: PPI_INSTRUMENT_NOT_FOUND;shadow_identity=" +
+               json.dumps(["S0","ACCIONES","BYMA","ARS","A-24HS"], separators=(",", ":")),
+               "S1: PPI_HTTP_403;shadow_identity=malformed")
+    with store.connect() as connection:
+        connection.executemany("INSERT INTO paper_events(event_at,source,event_type,detail) VALUES(?,?,?,?)",
+                               [(OPEN.isoformat(), SOURCE, "INTRADAY_SCALPING_ERROR", detail)
+                                for detail in details])
+        before = [tuple(row) for row in connection.execute("SELECT * FROM paper_events ORDER BY id")]
+    shutil.rmtree(paper); shutil.copytree(saved, paper)
+    actual = runtime.PaperSelectionCore(store.path, source_roots=[]).tick(cut)
+    assert actual == baseline
+    assert "native_ppi_errors" not in actual
+    assert actual["entry_authority"] is False and actual["real_orders_sent"] == 0
+    with store.connect() as connection:
+        assert [tuple(row) for row in connection.execute("SELECT * FROM paper_events ORDER BY id")] == before
+
+
+def test_checkpoint_from_obsolete_provider_error_policy_cannot_be_reused(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
+    store, _ = make_store(tmp_path, count=1)
+    producer = runtime.PaperSelectionCore(store.path, source_roots=[])
+    producer.tick(PRE)
+    from rc6_dynamic_universe.common import digest
+    historical_runtime_configuration = digest({"version": runtime.VERSION, "row_limit": producer.row_limit,
+        "provider_additional_requests": 0, "tick_seconds": 30,
+        "policies": producer.policies, "history": str(producer.history_database),
+        "sources": {k: list(map(str, v)) for k, v in producer.source_paths.items()},
+        "source_policy": "PAPER_NATIVE_LEDGER_AND_PUBLIC_BYMA_V1",
+        "capacity": str(producer.capacity_path)})
+    historical_checkpoint_configuration = digest({"runtime": historical_runtime_configuration,
+        "capacity_policy": runtime.paper_capacity_no_promotion()["fingerprint"],
+        "entry_signal_lab": "rc6.runtime-entry-signals.v1",
+        "operational_funnel": "rc6.prospective-operational-funnel.v1"})
+    with producer.files as files:
+        checkpoint = files.read("live-selection-checkpoint.json.gz")
+        assert checkpoint["runtime_configuration"] != historical_checkpoint_configuration
+        files.write("live-selection-checkpoint.json.gz", {**checkpoint,
+                    "runtime_configuration": historical_checkpoint_configuration})
+    assert producer.tick(OPEN + timedelta(seconds=1))["checkpoint_reused"] is False

@@ -98,7 +98,7 @@ def policy_gate():
     code="""import porota_mode_manager as m\ns=m.paper_settings({})\nkeys=['PAPER_ECONOMIC_GATE_MODE','PAPER_EXPECTANCY_POLICY','PAPER_MARKET_REGIME_POLICY','PAPER_SECTOR_CONCENTRATION_POLICY']\nprint('|'.join(f'{k}={s.get(k)}' for k in keys))\n"""
     r=cmd([sys.executable,'-c',code])
     raw=r['out']
-    ok=(r['rc']==0 and 'PAPER_ECONOMIC_GATE_MODE=SHADOW' in raw and
+    ok=(r['rc']==0 and 'PAPER_ECONOMIC_GATE_MODE=REPORT_ONLY' in raw and
         'PAPER_EXPECTANCY_POLICY=BINDING' not in raw and
         'PAPER_MARKET_REGIME_POLICY=BINDING' not in raw and
         'PAPER_SECTOR_CONCENTRATION_POLICY=BINDING' not in raw)

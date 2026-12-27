@@ -35,7 +35,7 @@ OLD = (AT - timedelta(days=16)).isoformat()
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     store = PaperStore(str(tmp_path / "paper.db"))
     _support_schema(store)
     v2.init_schema(store)
@@ -175,7 +175,7 @@ def test_cold_discovery_does_not_resurrect_stale_or_ambiguous_keys(runtime, tmp_
 
 
 @pytest.mark.parametrize("units,error", [(100, None), (None, "IOL_REVIEW_LIVE_BASIS_UNVERIFIED"),
-                                          (1, "FI_SHADOW_LOT_MISMATCH")])
+                                          (1, "FI_MODEL_LOT_MISMATCH")])
 def test_native_recheck_never_uses_the_passive_asset_as_live_evidence(
         runtime, tmp_path, tmp_path_factory, monkeypatch, units, error):
     import bf_production_paper_observer as observer
@@ -217,30 +217,37 @@ def test_native_recheck_never_uses_the_passive_asset_as_live_evidence(
     (False, False, 1, True), (False, True, 1, False), (True, False, 1, False), (False, False, 0, False)])
 def test_installed_rotation_preserves_exit_cash_and_batch_limit(
         tmp_path, monkeypatch, family_first, cash_priority, background, used):
-    from scripts import rc6_iol_shadow_collect as collector
+    from scripts import rc6_iol_observation_collect as collector
     from types import SimpleNamespace
 
     keys = ["HOT"] + [f"X{i}" for i in range(11)]
     state = {"family_first": family_first, "background_count": background}
     client = SimpleNamespace(calls_total=0, calls_oauth=0, owner_status=lambda: None)
     calls = []
-    monkeypatch.setenv("POROTA_IOL_SHADOW_SCOPE", "AUDIT_ALL")
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_SCOPE", "AUDIT_ALL")
     monkeypatch.setattr(collector, "DEFAULT_ROOT", tmp_path)
     monkeypatch.setattr(collector, "IOLGatewayReferenceClient", lambda *a, **k: client)
     monkeypatch.setattr(collector, "_evidence_universe_with_source", lambda: (keys, "ALL_AUDITABLE_CATALOG"))
     monkeypatch.setattr(collector, "_rotation", lambda *a: (keys, 0, state))
-    monkeypatch.setattr(collector, "_primary_snapshot", lambda: ({}, {}))
     monkeypatch.setattr(collector, "_collect_family_references", lambda *a, **k: calls.append("family"))
     monkeypatch.setattr(collector.family_reference, "cash_reference_priority", lambda **k: cash_priority)
     monkeypatch.setattr(collector, "run_batch", lambda batch, *a, **k: calls.extend(batch))
     monkeypatch.setattr(collector, "_publish_progress", lambda *a: {})
     monkeypatch.setattr(review, "collect_review", lambda *a, **k: calls.append("catalog") or True)
+    # Old observability files are evidence, not current inputs or outputs.
+    previous = tmp_path / "primary_last.json"
+    previous.write_bytes(b"historical input")
+    obsolete = tmp_path / "rc6_consolidated_ppi_iol_latest.json"
+    obsolete.write_bytes(b"historical output")
+    monkeypatch.setenv("POROTA_PRIMARY_LAST_CACHE_PATH", str(previous))
     assert collector.main(AT) == 0
+    assert previous.read_bytes() == b"historical input"
+    assert obsolete.read_bytes() == b"historical output"
     assert ("catalog" in calls) == used
     assert len(calls) == collector.BATCH_SIZE + 1  # One family turn, same spot budget.
     assert calls.index("HOT") < calls.index("X0")
     assert (calls[0] == "family") == (cash_priority or family_first)
-    cycle = json.loads((tmp_path / "iol_shadow_rotation.json").read_text())
+    cycle = json.loads((tmp_path / "iol_observation_rotation.json").read_text())
     assert cycle["background_count"] == background - used
     assert (keys[-1] in cycle["seen"]) != used
 
@@ -450,7 +457,7 @@ def test_closed_runtime_boot_censuses_legacy_alias_and_prior_book_without_renewi
                                        provider="IOL_REST")
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.delenv("POROTA_IOL_SHADOW_ROOT", raising=False)
+    monkeypatch.delenv("POROTA_IOL_OBSERVATION_ROOT", raising=False)
     path = tmp_path / "paper_v17" / "observer_v17.db"
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "0")

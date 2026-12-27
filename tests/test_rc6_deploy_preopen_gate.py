@@ -3,12 +3,10 @@ from datetime import datetime, timedelta
 import copy
 import json
 from pathlib import Path
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
-import rc6_deploy_preopen_gate as gate
+from scripts import rc6_deploy_preopen_gate as gate
 
 NOW = datetime(2026, 10, 3, 11, 5, 0, tzinfo=gate.TZ)
 

@@ -170,7 +170,7 @@ def _rows(path: Path, source: str):
                 "settlement":canonical_settlement(row.get("term"),family),
                 "description":str(row.get("description") or ""),
                 "units_per_lot":row.get("units_per_lot"),
-                "source":"IOL_COMPLEMENTARY","source_channel":"IOL_SHADOW",
+                "source":"IOL_COMPLEMENTARY","source_channel":"IOL_OBSERVATION",
                 "observed_at":observed,
                 "provider_observed_at":quote.get("provider_observed_at"),
                 "identity_evidence":{
@@ -351,12 +351,12 @@ def complementary_discovery(root: Path|str="/app/data/market"):
     """
     root=Path(root)
     values=(
-        _rows(root/"iol_shadow_latest.json","IOL")
+        _rows(root/"iol_observation_latest.json","IOL")
         + _family_reference_rows(root/"iol_family_reference_latest.json")
         + _rows(root/"rc6_public_sources_latest.json","BYMA")
     )
     source_rank={"IOL_COMPLEMENTARY":1,"BYMA_PUBLIC_COMPLEMENTARY":2}
-    channel_rank={"IOL_SHADOW":1,"IOL_FAMILY_REFERENCE":2,"BYMA_PUBLIC":3}
+    channel_rank={"IOL_OBSERVATION":1,"IOL_FAMILY_REFERENCE":2,"BYMA_PUBLIC":3}
     indexed=list(enumerate(values))
     indexed.sort(key=lambda item:(
         source_rank.get(str(item[1].get("source") or ""),99),

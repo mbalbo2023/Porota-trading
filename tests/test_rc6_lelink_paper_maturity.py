@@ -16,7 +16,7 @@ from rc6_fixed_income_native_redemption import (
     apply_verified_redemption_review, normalized_issuer_schedule_sha256,
 )
 from rc6_fixed_income_portfolio_bridge import position_at
-from rc6_lelink_terms_shadow import BCRA_A3500_SERIES, ISSUER_SERIES, RC55_ART1
+from rc6_lelink_issuer_terms import BCRA_A3500_SERIES, ISSUER_SERIES, RC55_ART1
 
 
 PAPER_ID = "PAPER-D30N6"

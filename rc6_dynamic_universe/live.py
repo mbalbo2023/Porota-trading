@@ -1,21 +1,22 @@
-"""Shared SHADOW entry point used by both the canonical runtime and offline CLI."""
+"""Native IOL PAPER observation planning; never authorizes entry."""
 from dataclasses import asdict
 from .common import stamp
-from .capacity import safe_capacity
 from .iol_capacity import CADENCE_SECONDS, safe_iol_capacity
 from .orchestrator import (EnginePolicy, UniverseOrchestrator,
-    reconcile_endpoint_slots, apply_shared_allocation)
+    reconcile_endpoint_slots, apply_shared_allocation, observed_capacity_ready)
 from .sources import audit_sources, source_observations
 from .tradeability import rank_tradeability, freeze_preopen, freeze_preopen_owned, anomaly_events
-from cf_intraday_scalping import shadow_sampling_plan
+from cf_intraday_scalping import observation_sampling_plan
 
-def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
+def plan_observations(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
     if type(owned_frozen) is not bool or (owned_frozen and not frozen_only):
         raise ValueError("OWNED_FREEZE_PRIVATE_BUILD_ONLY")
     safety = bundle.get("safety", {})
     if (safety.get("mode") not in {"PRODUCTION_PAPER", "SIMULATION"} or
             safety.get("real_orders_sent") != 0 or safety.get("real_routes") != "NOT_CALLED"):
         raise ValueError("PAPER_SAFETY_REQUIRED")
+    if bundle.get("market_provider") != "IOL_REST":
+        raise ValueError("PAPER_SELECTION_REQUIRES_IOL")
     at, opening = stamp(bundle["as_of"]), stamp(bundle["session_open"])
     # Calendar, not supplied phase alone, determines whether this is live rueda.
     from co_market_sessions_hf6 import byma_paper_spot_phase
@@ -24,20 +25,12 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
                 warm_seconds=300, discovery_seconds=600, warmup_samples=6, window_seconds=5400)]
     policies = [EnginePolicy(**(asdict(p) | bundle.get("policies", {}).get(p.engine, {}))) for p in policies]
     observations = list(bundle.get("observations", []))
-    market_provider = bundle.get("market_provider", "PPI")
-    capacity_report = bundle.get("capacity_report", {})
-    iol = market_provider == "IOL_REST"
-    if iol:
-        policies = [EnginePolicy(**(asdict(p) | {"hot_seconds": CADENCE_SECONDS,
-            "warm_seconds": max(2 * CADENCE_SECONDS, p.warm_seconds),
-            "discovery_seconds": max(2 * CADENCE_SECONDS, p.discovery_seconds)})) for p in policies]
-        iol_capacity = safe_iol_capacity(capacity_report, as_of=at)
-    capacity_policy = bundle.get("capacity_policy")
-    if market_provider == "PPI" and capacity_policy and capacity_policy.get("status") == "APPROVED_DYNAMIC":
-        # The canonical child may consume the approved measured profiles; OFF
-        # still uses the identical SHADOW policies above and zero new calls.
-        policies = [EnginePolicy(**(asdict(p) | {k: v for k, v in
-            capacity_policy["engine_profiles"][p.engine]["profile"].items() if k != "endpoints"})) for p in policies]
+    market_provider = "IOL_REST"
+    capacity_report = bundle.get("capacity_report", [])
+    policies = [EnginePolicy(**(asdict(p) | {"hot_seconds": CADENCE_SECONDS,
+        "warm_seconds": max(2 * CADENCE_SECONDS, p.warm_seconds),
+        "discovery_seconds": max(2 * CADENCE_SECONDS, p.discovery_seconds)})) for p in policies]
+    capacity = safe_iol_capacity(capacity_report, as_of=at)
     source_reports = bundle.get("source_observation_reports")
     if source_reports is None:
         source_reports = [source_observations(snapshot, source=source, as_of=at)
@@ -60,7 +53,7 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
         bundle.get("preopen_observations", []), cutoff=bundle["preopen_cutoff"],
         sessions=bundle["sessions"], config=bundle.get("tradeability_config"),
         knowledge_cutoff=bundle.get("knowledge_cutoff"))
-    if iol and owned_frozen and bundle.get("discovery_references") and not bundle.get("rankings"):
+    if owned_frozen and bundle.get("discovery_references") and not bundle.get("rankings"):
         # Only the private preopen writer can add these dated, non-directional
         # tie breakers. Never feed symbol-level data to the variant scorer.
         for row in rankings["rows"]:
@@ -91,10 +84,6 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
                             as_of=at, config=bundle.get("tradeability_config"))
     plans, frozen_reports = [], {}
     for policy in policies:
-        capacity = iol_capacity if iol else safe_capacity(capacity_report, endpoints=policy.endpoints,
-            cadence_seconds=policy.hot_seconds, window_seconds=policy.window_seconds,
-            required_samples=policy.warmup_samples, latency_budget_seconds=policy.hot_seconds,
-            as_of=at, **bundle.get("capacity_config", {}))
         # An existing preopen is immutable; never silently regenerate during wheel.
         frozen = bundle.get("frozen", {}).get(policy.engine) or (previous or {}).get("frozen", {}).get(policy.engine)
         if frozen is None:
@@ -114,7 +103,7 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
             previous=(previous or {}).get("engines", previous or {}).get(policy.engine), phase=phase,
             market_provider=market_provider, iol_windows=bundle.get("iol_windows"))
         if policy.engine == "SCALPING":
-            plan = shadow_sampling_plan(bundle["catalog"], policy=policy, **kwargs)
+            plan = observation_sampling_plan(bundle["catalog"], policy=policy, **kwargs)
         else:
             plan = UniverseOrchestrator(bundle["catalog"], policy=policy).plan(**kwargs)
         plans.append((plan, policy))
@@ -130,15 +119,15 @@ def run_shadow(bundle, *, previous=None, frozen_only=False, owned_frozen=False):
     quantum = min(p.hot_seconds for _, p in plans)
     global_limits = []
     for plan, policy in plans:
-        if plan["capacity"].get("status") == "SHADOW_RECOMMENDATION":
+        if observed_capacity_ready(plan["capacity"], market_provider):
             global_limits.append(int(plan["capacity"]["shared_global_slots"]*quantum/policy.hot_seconds))
         for endpoint, count in plan["capacity"].get("slots_by_endpoint", {}).items():
             equivalent = int(count*quantum/policy.hot_seconds)
             available[endpoint] = min(available.get(endpoint, equivalent), equivalent)
     allocation = reconcile_endpoint_slots(plans, available, global_slots=min(global_limits, default=0),
-                                          paired_current_and_intraday=iol)
+                                          paired_current_and_intraday=True)
     apply_shared_allocation(plans, allocation, previous)
-    return {"mode": "SHADOW", "as_of": at.isoformat(), "engines": {p.engine: r for r, p in plans},
+    return {"mode": "OBSERVE_ONLY", "as_of": at.isoformat(), "engines": {p.engine: r for r, p in plans},
             "aggregate_schedule": allocation,
             "source_audit": audit_sources(), "source_reports": source_reports,
             "events": events, "frozen": frozen_reports, "tradeability": rankings, "real_orders_sent": 0,

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "POROTA_TRADING_RC6",
-  "mode": "PAPER_SHADOW_ONLY",
+  "mode": "PAPER_ONLY",
   "disk": {
     "green_free_bytes": 7516192768,
     "auto_cleanup_below_bytes": 7516192768,

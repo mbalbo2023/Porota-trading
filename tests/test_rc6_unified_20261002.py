@@ -14,7 +14,6 @@ import cr_contract_evidence_v2_mass_hf6 as mass
 import dj_caucion_live_ppi_rc6 as live
 import rc6_contract_bridge as bridge
 import di_caucion_cash_sweep_runtime_hf6 as sweep
-import zz_wave8_dashboard_live_rc6 as dashboard
 from be_paper_engine import PaperBroker, PaperStore
 
 NOW = datetime(2026, 10, 2, 16, 45, tzinfo=ZoneInfo("America/Argentina/Buenos_Aires"))
@@ -141,24 +140,4 @@ def test_gdelt_retired_from_engine_and_dashboard_without_active_cards():
     assert "self._signal_at(" in decision
     engine = inspect.getsource(PaperBroker._signal_at)
     assert "rc6_gdelt_shadow" not in decision + engine
-    assert 'features["gdelt_risk_shadow"]' in engine
-    assert '"decision_effect": "EXCLUDED"' in engine
-    assert '"state": "DEPRECATED_EXCLUDED"' in engine
-
-
-@pytest.mark.parametrize("raw", ["MFE=0; MAE=0.0123", "MFE=0; MAE=0,0123", "MFE=0; MAE=01"])
-def test_zero_mfe_does_not_rewrite_nonzero_mae_prefix(raw):
-    assert dashboard._truthful_operator_terms(raw) == raw
-
-
-def test_stop_explanation_does_not_duplicate_on_repeated_normalization():
-    once = dashboard._truthful_operator_terms("causa STOP_PAPER")
-    assert dashboard._truthful_operator_terms(once) == once
-
-
-def test_zero_excursions_followed_by_sentence_period_remain_unmeasured():
-    raw = "MFE=0,0000; MAE=0,0000. Cierre PAPER."
-    translated = dashboard._truthful_operator_terms(raw)
-    assert "MFE=NO_MEDIDO" in translated
-    assert "MAE=NO_MEDIDO" in translated
-    assert ". Cierre PAPER." in translated
+    assert 'features["gdelt_risk_shadow"]' not in engine

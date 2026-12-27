@@ -8,9 +8,8 @@ from bs4 import BeautifulSoup
 
 import bi_operational_services
 from rc6_counterfactual_learning import read_bounded
-from rc6_decision_evidence_report import write_counterfactual
-from rc6_trader_dashboard import views_analytics, views_validation
-from rc6_trader_dashboard.daily import comparison_receipts, current_close, hold_reasons
+from rc6_trader_dashboard import views_analytics
+from rc6_trader_dashboard.daily import current_close, hold_reasons
 from rc6_trader_dashboard.navigation import BY_KEY
 from rc6_trader_dashboard.projection import Projection, Store
 from scripts.rc6_source_cycle_dispatch import next_postclose_window
@@ -19,44 +18,15 @@ from scripts.rc6_source_cycle_dispatch import next_postclose_window
 NOW = datetime.fromisoformat("2026-12-02T16:03:17+00:00")
 
 
-def test_missing_empty_unknown_and_failed_publications_are_distinct(tmp_path):
-    def read():
-        return read_bounded(tmp_path, as_of=NOW)
-
-    assert read()["reason"] == "SIN_PUBLICACION"
-    raw = {"generated_at": NOW.isoformat(), "decisions": []}
-    target = write_counterfactual(raw, root=tmp_path)
-    old_file = json.loads(target.read_text())
-    old_file.pop("projection_status")
-    target.write_text(json.dumps(old_file))
-    unknown = read()
-    assert unknown["reason"] == "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED" and unknown["total"] is None
-    assert unknown["as_of"] == NOW.isoformat() and unknown["counts"] == {}
-
-    fail = {**raw, "projection_status": "NO_VERIFICADO", "projection_reason": "PAPER_PRIVATE_SOURCE_UNAVAILABLE",
-            "source_error_code": "SCRATCH_DISK_BACKED_REQUIRED"}
-    write_counterfactual(fail, root=tmp_path)
-    assert (read()["reason"], read()["source_error_code"], read()["counts"]) == (
-        "PAPER_PRIVATE_SOURCE_UNAVAILABLE", "SCRATCH_DISK_BACKED_REQUIRED", {})
-    write_counterfactual({**raw, "projection_status": "VERIFIED_PRIVATE_SOURCE"}, root=tmp_path)
-    measured = read()
-    assert measured["reason"] == "PUBLISHED_EMPTY_SAMPLE" and measured["total"] == 0
-    assert measured["counts"] == dict.fromkeys(("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE"), 0)
-
-    target.write_text(json.dumps(old_file))
-    paired = {**fail, "source": old_file["source"], "read_only": True, "real_orders_authorized": False}
-    full = tmp_path / "decision_evidence_latest.json"
-    full.write_text(json.dumps({**paired, "generated_at": "2026-12-01T21:08:00Z"}))
-    assert read()["reason"] == "PUBLISHED_SAMPLE_SCOPE_UNVERIFIED"
-    full.write_text(json.dumps(paired))
-    assert read()["reason"] == "PAPER_PRIVATE_SOURCE_UNAVAILABLE"
-    standalone = tmp_path / "counterfactual_learning_rc6.json"
-    incomplete = {"generated_at": NOW.isoformat(), "entries": [], "empty_reason": "PUBLISHED_EMPTY_SAMPLE"}
-    standalone.write_text(json.dumps(incomplete))
-    assert read()["counts"] == {}
-    standalone.write_text(json.dumps({**incomplete, "sample_complete": True, "inspected_decisions": 0}))
-    assert read()["total"] == 0
-
+def test_legacy_publications_cannot_certify_postclose_sample(tmp_path):
+    for name in ("counterfactual_learning_rc6.json", "decision_evidence_latest.json"):
+        (tmp_path / name).write_text(json.dumps({"generated_at": NOW.isoformat(),
+            "rows": [], "sample_complete": True, "inspected_decisions": 0,
+            "projection_status": "VERIFIED_PRIVATE_SOURCE"}))
+    page = read_bounded(tmp_path, as_of=NOW)
+    assert page["state"] == "NO_VERIFICADO"
+    assert page["reason"] == "SIN_CIERRE_CONTRAFACTICO_VERIFICADO"
+    assert page["total"] is None and page["counts"] == {}
 
 def test_daily_closed_position_cohorts_and_independent_causal_sources(tmp_path):
     db = tmp_path / "journal.db"
@@ -85,14 +55,7 @@ def test_daily_closed_position_cohorts_and_independent_causal_sources(tmp_path):
         assert (usd["net_pnl"], usd["drawdown"], usd["sample_size"]) == ("8", "0", 1)
         assert "SCORE_BELOW 1/1" in hold_reasons(projection)
         html = views_analytics.render(projection, BY_KEY["analitica"], "cierre-diario")
-        assert "Corte parcial" in html and "Siguiente ventana" not in html and "OOS" in html
-        projection.shadow = {"report": {"as_of": NOW.isoformat(), "generation_id": "test-generation",
-            "operational_funnel": {"late_missed_discovery": {"status": "MEASURED_CAUSAL_SUBSET", "measured": [
-                {"event_at": NOW.isoformat(), "status": "LATE_DISCOVERY"},
-                {"event_at": "2026-12-01T16:00:00Z", "status": "TIMELY_DISCOVERY"}]}},
-            "entry_signal_lab": {"sample_is_independent": False, "economic_edge_validated": False}}}
-        assert "tardíos 1/1" in comparison_receipts(projection)
-        assert "muestra no es independiente" in comparison_receipts(projection)
+        assert "Corte parcial" in html and "Siguiente ventana" not in html and "muestra fuera del entrenamiento" in html
     with Store(db, now=datetime.fromisoformat("2026-12-03T16:00:00Z")) as s:
         empty = Projection(s).performance(today=True)
         assert empty.total == 0 and empty.state == "AVAILABLE"
@@ -134,15 +97,8 @@ def test_retired_report_hidden_before_count_and_pagination(tmp_path):
         bi_operational_services.generate_report(None, "ia_semanal", "test", None, None)
 
 
-def test_missing_campaign_and_next_audited_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("POROTA_VALIDATION_ROOT", str(tmp_path))
-    with sqlite3.connect(tmp_path / "paper.db"):
-        pass
-    with Store(tmp_path / "paper.db", now=NOW) as s:
-        html = views_validation.render(Projection(s))
-        assert "Falta una publicación válida de la campaña" in html
-        assert "02/12/2026 18:23–18:30 ART" in html and "Consultar salud intrarrueda" in html
-        assert "Bloqueado por política" in html and "0/12" not in html
+def test_missing_campaign_and_next_audited_session():
+    # Retain the independent operational calendar assertion.
     friday_after = datetime.fromisoformat("2026-12-04T22:00:00Z")
     start, end = next_postclose_window(friday_after)
     assert start.date() > friday_after.date() and start.weekday() < 5 and end > start

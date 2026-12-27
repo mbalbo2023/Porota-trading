@@ -78,37 +78,6 @@ def hold_reasons(p, session=None):
             f"Principales motivos de los {total} gates sin admisión · " + " · ".join(parts))
 
 
-def comparison_receipts(p):
-    """Describe only the SHADOW evidence published for this time slice."""
-    cut = p.shadow
-    if not cut.get("report") and cut.get("state") == "SHADOW_IDLE_MARKET_CLOSED":
-        cut = p.shadow_history
-    report = cut.get("report") or {}
-    clock = utc_clock(report.get("as_of"))
-    if not clock or age(clock, p.now) is None or datetime.fromisoformat(clock).astimezone(TZ).date() != p.now.astimezone(TZ).date():
-        return ("Falta una generación SHADOW de esta rueda para medir descubrimientos tardíos y contrastar las pruebas OOS. "
-                + str(cut.get("reason") or "Sin reloj de publicación vigente."))
-    funnel = json_object(report.get("operational_funnel"))
-    outcomes = json_object(funnel.get("late_missed_discovery"))
-    measured = outcomes.get("measured") if outcomes.get("status") == "MEASURED_CAUSAL_SUBSET" else None
-    allowed = {"TIMELY_DISCOVERY", "LATE_DISCOVERY", "MISSED_DISCOVERY_WITH_VERIFIED_COVERAGE"}
-    counts = Counter()
-    for item in measured if isinstance(measured, list) else ():
-        if not isinstance(item, dict) or item.get("status") not in allowed:
-            continue
-        event = utc_clock(item.get("event_at"))
-        if event and event <= clock and datetime.fromisoformat(event).astimezone(TZ).date() == p.now.astimezone(TZ).date():
-            counts[item["status"]] += 1
-    n = sum(counts.values())
-    discovery = (f"Se acreditaron {n} eventos. A tiempo {counts['TIMELY_DISCOVERY']}/{n}, "
-                 f"tardíos {counts['LATE_DISCOVERY']}/{n}, "
-                 f"omitidos con cobertura {counts['MISSED_DISCOVERY_WITH_VERIFIED_COVERAGE']}/{n}."
-                 if n else "El corte no aporta eventos comparables con plazo y cobertura para esta rueda.")
-    lab = json_object(report.get("entry_signal_lab"))
-    oos = ("El laboratorio declara que la muestra no es independiente y la ventaja económica sigue sin validarse."
-           if lab.get("sample_is_independent") is False and lab.get("economic_edge_validated") is False else
-           "Falta una validación económica fuera de muestra vinculada a estas posiciones y a su baseline.")
-    return f"Generación SHADOW {report.get('generation_id') or 'sin ID'} · {clock}. {discovery} {oos}"
 
 
 def journal_details(store, groups, condition, params):

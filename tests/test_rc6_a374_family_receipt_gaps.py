@@ -6,13 +6,11 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
-import sys
 import zipfile
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_a374_family_receipt_gaps as audit
+from scripts import rc6_a374_family_receipt_gaps as audit
 
 PRODUCT = "7e1e744d6ca9ab30c51b5747dd4467af5ece0145"
 

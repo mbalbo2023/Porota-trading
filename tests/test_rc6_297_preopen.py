@@ -8,8 +8,8 @@ import pytest
 
 from rc6_iol_market_data import IOLMarketReader
 from rc6_iol_trade_stream import TRADE_EVIDENCE
-from rc6_shadow_runtime import preopen
-from tests.test_rc6_shadow_preopen_runtime import A, AS_OF, CUT, _books, _history, _make_database, _read
+import rc6_paper_preopen as preopen
+from tests.test_rc6_paper_preopen_runtime import A, AS_OF, CUT, _books, _history, _make_database, _read
 
 
 def test_store_native_provider_clock_is_not_the_receipt_or_session_label(tmp_path):

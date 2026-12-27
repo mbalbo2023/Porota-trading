@@ -183,7 +183,7 @@ def test_stop_sin_profundidad_no_se_olvida_cuando_recupera_precio(position):
 @pytest.mark.parametrize("source", ["legacy", "iol_quote", "iol_environment"])
 @pytest.mark.parametrize("liquid", [True, False])
 @pytest.mark.parametrize("fault", ["event", "calculation"])
-def test_take_profit_shadow_failure_cannot_veto_exit(position, monkeypatch, source, liquid, fault):
+def test_take_profit_never_evaluates_inline_or_writes_optional_event(position, monkeypatch, source, liquid, fault):
     import rc6_published_cost_diagnostics as diagnostic
 
     broker, opened, _ = position
@@ -217,21 +217,17 @@ def test_take_profit_shadow_failure_cannot_veto_exit(position, monkeypatch, sour
     result = supervisor.supervise(opened, q, at)
     assert (result.state, result.cause) == (
         "CLOSED" if liquid else "EXIT_PENDING_NO_LIQUIDITY", "TAKE_PROFIT_PAPER")
-    assert calls == ([True] if source == "legacy" else [])
-    assert events == (["TAKE_PROFIT_SHADOW"] if source == "legacy" and fault == "event" else [])
+    assert calls == []
+    assert events == []
     with broker.store.connect() as db:
         trigger = db.execute("SELECT cause,bid,threshold_price FROM paper_exit_triggers WHERE paper_id=?",
                              (opened["paper_id"],)).fetchone()
         assert tuple(trigger) == ("TAKE_PROFIT_PAPER", str(q.bid), opened["target_price"])
         evidence = json.loads(db.execute("""SELECT evidence_json FROM paper_exit_assessments
             WHERE paper_id=? AND phase='ORIGINAL'""", (opened["paper_id"],)).fetchone()[0])
-        if source != "legacy":
-            assert evidence["take_profit_shadow"] == {"state": "NO_VERIFICADO",
-                "reason": "TAKE_PROFIT_SHADOW_NOT_RUN_INLINE", "entry_authority": False}
-        else:
-            assert evidence["take_profit_shadow"] == {"state": "NO_VERIFICADO",
-                "reason": "TAKE_PROFIT_SHADOW_OBSERVATION_FAILED", "entry_authority": False,
-                "error": "OperationalError" if fault == "event" else "RuntimeError"}
+        assert evidence["retrospective_evaluation"] == {
+            "state": "NOT_RUN_INLINE", "entry_authority": False}
+        assert "take_profit_shadow" not in evidence
         assert db.execute("SELECT COUNT(*) FROM paper_fills WHERE side='SELL_SIMULATED'").fetchone()[0] == int(liquid)
         assert db.execute("SELECT real_orders_sent FROM observer_state WHERE id=1").fetchone()[0] == 0
 

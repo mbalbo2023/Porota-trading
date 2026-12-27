@@ -150,60 +150,32 @@ def running(pool):
         assert not worker.is_alive()
 
 
-@pytest.mark.parametrize("rejected", ["subscribe", "unsubscribe", None])
-def test_extra_depth_subscription_never_acks_or_retires_a_trade(monkeypatch, rejected):
+def test_retired_depth_comparator_never_subscribes_or_changes_native_trade_evidence(monkeypatch):
     key = catalogue(1)[0]
     market = Market()
-    old = Socket.send
-    messages = []
+    original = Socket.send
 
     def send(self, data):
         request = json.loads(data)
-        if not request.get("order_book"):
-            return old(self, data)
-        assert request["order_book"] == ["|".join(key)]
-        assert not request["quotes"] and not request["trades"]
-        messages.append(request["action"])
-        if request["action"] == rejected:
-            self.receive_error(403)
-            if rejected == "unsubscribe":
-                # An already queued depth frame must not repopulate this slot.
-                self.incoming.put(json.dumps(dict(type="B", code=200, msg={})))
-                self.publish("|".join(key))
-        elif request["action"] == "unsubscribe":
-            self.receive_success("Unsubscribed")
-        else:
-            book = json.dumps({"type":"B", "code":200, "msg": dict(
-                S=key[0], M=key[1], T=key[2], D=AT.isoformat(),
-                V=[dict(T="BID", N=1, X=2, P=100), dict(T="OFFER", N=1, X=2, P=101)])})
-            self.incoming.put(book)
-            self.receive_success("Subscribed")
-            self.incoming.put(book)
+        assert not request.get("order_book")
+        if request["action"] == "subscribe":
+            # An unsolicited malformed B frame amid a native T/Q subscription
+            # cannot create alternate book authority, hide the ACK or trade.
+            self.incoming.put(json.dumps({"type": "B", "code": 200, "msg": {}}))
+        return original(self, data)
 
     monkeypatch.setattr(Socket, "send", send)
     monkeypatch.setattr(stream, "SUBSCRIPTION_SYNC_SECONDS", 0.01)
     pool = stream.IOLTradeStreamPool(lambda: "mock", clock=lambda: RECEIVED, connect=market.connect)
     pool.sync_market_catalog([key], opened=[key])
-    depth = pool.depth_shadow
-    depth.track({key: (key[0], "BONOS", "BYMA", "ARS", "A-24HS")})
     with running(pool):
-        wait_for(lambda: depth.metrics()["disabled" if rejected == "subscribe" else "observed"])
-        assert pool.evidence(key) and pool.coverage_metrics()["continuous_subscribed"] == 1
-        assert messages == ["subscribe"]
-        if rejected != "subscribe":
-            assert depth.metrics()["updates"] == 1 and not depth.metrics().get("repeats")
-            depth.track({})
-            wait_for(lambda: messages == ["subscribe", "unsubscribe"])
-            if rejected == "unsubscribe":
-                wait_for(lambda: depth.metrics()["disabled"])
-                wait_for(lambda: depth.metrics().get("late_frames") == 1)
-                assert depth.metrics()["unsubscribe_errors"] == 1
-                assert pool.coverage_metrics()["continuous_subscribed"] == 1
-                assert not depth.metrics()["observed"] and market.open == {0}
-                assert messages == ["subscribe", "unsubscribe"]
-            assert pool.evidence(key)
-    assert market.peak_open == 1 and not depth.metrics()["observed"]
-
+        wait_for(lambda: pool.evidence(key) is not None)
+        assert pool.coverage_metrics()["continuous_subscribed"] == 1
+        assert not hasattr(pool, "depth_shadow")
+        assert not hasattr(pool, "compare_exit_depth")
+        assert pool.evidence(key)["price"] == WIRE_PRICE
+    assert market.peak_open == 1
+    assert not any(request.get("order_book") for _, request in market.calls)
 
 def test_reconnect_clock_ends_at_a_real_subscription_ack_and_resets_on_token(monkeypatch):
     token = ["first"]
@@ -328,6 +300,9 @@ def test_540_acknowledged_trades_are_simultaneous_with_stable_assignments_and_ex
         wait_for(lambda: len(pool.recent_trades()) == 540)
         wait_for(lambda: pool.coverage_metrics()["accepted_quote_frames_total"] == 540)
         status = pool.coverage_metrics()
+        assert status.pop("bearer_generation") == 1
+        age = status.pop("bearer_generation_ms")
+        assert type(age) is int and age >= 0
         assert status == {"pool_state": "SUBSCRIBED", "degradation_reason": "", "open_connections": 11,
                           "catalog_transport_keys": 540, "continuous_desired": 540, "continuous_subscribed": 540,
                           "continuous_ack_keys": list(map(list, keys)), "rotating_desired": 0, "rotating_subscribed": 0,

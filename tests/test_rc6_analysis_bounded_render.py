@@ -22,3 +22,10 @@ def test_analysis_reuses_one_runtime_truth_projection_per_page():
     assert render.count("truth_projection.build(_runtime_rows, _runtime_table)") == 1
     assert "_render_family_readiness(truth=runtime_truth)" in render
     assert "_render_reconciliation_evidence(runtime_truth)" in render
+
+
+def test_current_iol_health_is_not_described_as_legacy_provider_complement():
+    assert "IOL REST aporta la observación nativa" in SOURCE
+    assert "IOL complementa a PPI" not in SOURCE
+    assert "def _evidence_tone(" not in SOURCE
+    assert "def _evidence_label(" not in SOURCE

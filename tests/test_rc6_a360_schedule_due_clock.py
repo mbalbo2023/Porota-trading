@@ -2,13 +2,11 @@
 
 Only synthetic GitHub API responses, never host/DB/broker/side effects.
 """
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_market_watch_readonly as watch
+from scripts import rc6_market_watch_readonly as watch
 
 
 def utc(value):

@@ -1,6 +1,9 @@
 """Observador productivo con paper trading completo y cero capacidad operativa."""
 
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root
+from rc6_reference_observation_status import OBSERVED_REFERENCE
+from rc6_runtime_default_contract import live_economics_mode, HISTORICAL_ECONOMICS_MODE
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import closing, contextmanager, nullcontext, suppress
@@ -155,8 +158,8 @@ MARKET_OPEN_MINUTE = int(os.getenv("MARKET_OPEN_MINUTE", "30"))
 MARKET_CLOSE_HOUR = int(os.getenv("MARKET_CLOSE_HOUR", "17"))
 MARKET_CLOSE_MINUTE = int(os.getenv("MARKET_CLOSE_MINUTE", "0"))
 PREOPEN_MINUTES = max(5, int(os.getenv("PAPER_PREOPEN_MINUTES", "15")))
-# Universo PAPER/SHADOW ampliado. PPI sigue siendo primario; IOL y BYMA
-# complementan. Las familias sin contrato completo permanecen en HOLD/SHADOW
+# Universo PAPER ampliado. PPI sigue siendo primario; IOL y BYMA
+# complementan. Las familias sin contrato completo permanecen en HOLD/referencia
 # y nunca habilitan dinero real.
 OPERATIONAL_FAMILIES = frozenset({
     "ACCIONES", "CEDEARS", "ETFS", "BONOS", "LETRAS", "OBLIGACIONES",
@@ -986,7 +989,7 @@ def _observe_structured_public_capture(store):
         ok = byma.get("status") == "SCRAPED_PUBLIC_DATA"
         state = "VERDE" if ok else "AMARILLO"
         detail = (f"Captura pública compartida, sólo lectura: {count} instrumentos; "
-                  f"age_s={int(age)}; SHADOW_ONLY; single_writer=host_collector.")
+                  f"age_s={int(age)}; REFERENCE_ONLY; single_writer=host_collector.")
         _health(store, "BYMA_STRUCTURED_CAPTURE", state, detail,
                 "BYMA Open Data", success=ok)
         _sync_state(store, "BYMA_STRUCTURED_CAPTURE", state, count, detail, success=ok)
@@ -1241,7 +1244,7 @@ def _download_catalog_generation(reader, store):
             return 0
     # PPI keeps identity authority.  Fresh complementary evidence may complete
     # a missing financial contract on that exact identity; otherwise it can only
-    # widen the observed SHADOW universe.
+    # widen the observed reference universe.
     try:
         complements = list(complementary_discovery("/app/data/market"))
         for raw in complements:
@@ -1256,7 +1259,7 @@ def _download_catalog_generation(reader, store):
                 found[key] = financial_catalog.complete_with_complement(found[key], raw)
             elif key not in found:
                 if not fresh:
-                    record["status"] = "OBSERVED_SHADOW"
+                    record["status"] = OBSERVED_REFERENCE
                 found[key] = record
     except Exception as exc:
         store.event("COMPLEMENTARY_DISCOVERY_UNAVAILABLE", type(exc).__name__)
@@ -1633,7 +1636,7 @@ def _closed_iol_contract_checks(store, last_completed):
         return last_completed
     from rc6_iol_reference_inventory import ERRORS, assess_families
     try:
-        root = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", Path(store.path).parent.parent / "market"))
+        root = observation_root(Path(store.path).parent.parent / "market")
         assess_families(store.path, root)
     except ERRORS as exc:
         with suppress(sqlite3.Error, OSError):
@@ -1645,7 +1648,7 @@ def _periodic_complementary_reconcile(store, phase, last_completed):
     """Defer the full-catalog writer until live market work has finished.
 
     This reconciliation holds BEGIN IMMEDIATE while it projects the catalog.
-    During OPEN it blocked PAPER health and SHADOW readers for minutes.
+    During OPEN it blocked PAPER health and observation readers for minutes.
     Existing identities retain their normal freshness and admission checks;
     missing complements remain unavailable.
     """
@@ -2851,7 +2854,7 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     dispatch_limit = None
     adaptive_batch = None
     if iol:
-        from iol_shadow_collector_rc6 import CollectionPolicy
+        from iol_market_collector_rc6 import CollectionPolicy
         from rc6_iol_market_gateway import ROLE_ENDPOINTS, exit_scope_digest, scanner_exit_budget
 
         policy = CollectionPolicy()
@@ -2952,18 +2955,6 @@ def _cycle_plan(store, focus_candidates=None, *, include_legacy_summary=False, i
     symbols, before, after, plan = sampling_plan(
         universe, opened, focus, **budget, dispatch_limit=dispatch_limit,
         now=checked_at, cursor=row[0] if row else 0, previous=previous)
-    if not iol and not catalog_error and not legacy_catalog:
-        from rc6_dynamic_universe.promotion import capacity_controller_from_environment
-        controller = capacity_controller_from_environment(store.path)
-        if controller.state(checked_at)["status"] == "APPROVED_DYNAMIC":
-            full_opened = [(p["symbol"], p["asset_class"], p["market"], p["currency"], p["settlement"])
-                           for p in positions if p["asset_class"] in PAPER_SPOT_FAMILIES]
-            selected = controller.selection("EQUITY_SPOT", symbols, opened=full_opened, as_of=checked_at)
-            if selected["dynamic"]:
-                try:
-                    symbols, plan = _approved_equity_selection(store, selected, plan, exact)
-                except sqlite3.Error as exc:
-                    catalog_error = getattr(exc, "sqlite_errorname", type(exc).__name__)
     if catalog_error:
         symbols = tuple(opened)
         universe = []
@@ -3247,34 +3238,6 @@ def _wait_iol_activity(reader, plan, after, *, dispatch_started, metrics):
     return after, tuple(pending.values())
 
 
-def _approved_equity_selection(store, selected, baseline_plan, identities):
-    """Reuse full-key readiness; financial ranking never becomes a BUY gate."""
-    with store.connect() as c:
-        rows = c.execute("""SELECT c.ticker,c.instrument_type,c.market,c.currency,c.settlement
-            FROM financial_instrument_catalog c JOIN candidate_identity_v2 r
-            USING(ticker,instrument_type,market,currency,settlement)
-            WHERE c.status='AVAILABLE' AND r.status='AVAILABLE' AND r.can_simulate=1
-              AND c.capability LIKE 'READY_PAPER%' AND c.instrument_type IN ('ACCIONES','CEDEARS','ETFS')""").fetchall()
-    ready = set(map(tuple, rows)).intersection(identities.values())
-    opened = set(selected["opened_priority"])
-    keys = [tuple(k) for k in selected["selected"] if tuple(k) in ready or tuple(k) in opened]
-    request = lambda k: (k[0], k[1], k[4])
-    entry = [request(k) for k in keys if k in ready and k in selected["entry_identities"]]
-    scope = []
-    for k in keys:
-        row = selected["rows"][k]
-        priority = "OPENED_CRITICAL" if k in opened else {"HOT": "STRATEGY_HOT", "WARM": "WARM"}.get(row["state"], "DISCOVERY")
-        scope.append({"request": request(k), "identity": k, "priority": priority})
-    plan = dict(baseline_plan, schema="rc6.approved-dynamic-sampling.v1",
-        configuration_fingerprint=selected["policy_state"]["fingerprint"],
-        opening_identities=entry, feasible=True, focus_feasible=True,
-        active_budget={"status": "FEASIBLE", "authority": "VERIFIED_OPEN_CAPACITY"},
-        dynamic_selection=True, read_scopes=scope, cadence_seconds=selected["cadence_seconds"],
-        approved_limit=selected["limit"], family_quota=False,
-        deep_priority_authority="STRATEGY_TRADEABILITY_CAPACITY", catalog_effect="NONE")
-    return tuple(dict.fromkeys(map(request, keys))), plan
-
-
 def _cycle_symbols(store, focus_candidates=None):
     """Return the historical rotation summary, including legacy triples."""
     return _cycle_plan(store, focus_candidates, include_legacy_summary=True)[:4]
@@ -3355,7 +3318,7 @@ def _iol_sampling_feasibility(plan, selected_focus):
     }
 
 
-def _economic_shadow_summary(store):
+def _economic_report_summary(store):
     """SQL projection for the whole ART day, including invalid evidence."""
     from rc6_fixed_income_paper_model import SCHEMA as native_fi_model
     today = datetime.now(TZ).date()
@@ -3379,7 +3342,9 @@ def _economic_shadow_summary(store):
                    ELSE 'invalid' END AS verdict,
               CASE WHEN json_valid(detail_json) THEN
                        CASE WHEN json_extract(detail_json,'$.economics.paper_model')=? THEN 1 ELSE 0 END
-                   ELSE 0 END AS fi_experiment
+                   ELSE 0 END AS fi_experiment,
+              CASE WHEN json_valid(detail_json) THEN
+                   json_extract(detail_json,'$.economics_mode') END AS mode
               FROM trade_gate_evaluations
               WHERE julianday(evaluated_at)>=julianday(?)
                 AND julianday(evaluated_at)<julianday(?)
@@ -3390,26 +3355,39 @@ def _economic_shadow_summary(store):
                  count(*) FILTER (WHERE verdict='false' AND final_result='OPENED_SIMULATED'),
                  count(*) FILTER (WHERE verdict='false' AND final_result='BLOCKED'),
                  count(*) FILTER (WHERE verdict='invalid'),
-                 count(*) FILTER (WHERE verdict='true' AND fi_experiment=1)
-          FROM receipt""", (native_fi_model, start.isoformat(), end.isoformat())).fetchone()
+                 count(*) FILTER (WHERE verdict='true' AND fi_experiment=1),
+                 count(*) FILTER (WHERE verdict='false' AND final_result='OPENED_SIMULATED' AND mode='BINDING'),
+                 count(*) FILTER (WHERE verdict='false' AND final_result='OPENED_SIMULATED'
+                                  AND (mode IS NULL OR mode NOT IN ('BINDING','REPORT_ONLY',?)))
+          FROM receipt""", (native_fi_model, start.isoformat(), end.isoformat(), HISTORICAL_ECONOMICS_MODE)).fetchone()
     result = dict(zip(("evaluated", "passed", "failed",
                        "opened_with_failure", "blocked_with_failure"), row[:5]))
     if row[5]:
         result["invalid_evidence"] = row[5]
     if row[6]:
         result["fi_experiment_passed"] = row[6]
+    if row[7]:
+        result["binding_opened_with_failure"] = row[7]
+    if row[8]:
+        result["unknown_mode_opened_with_failure"] = row[8]
     return result
 
 
-def _publish_economic_shadow_health(store):
-    summary = _economic_shadow_summary(store)
-    binding = os.getenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW").upper() == "BINDING"
+def _publish_economic_report_health(store):
+    summary = _economic_report_summary(store)
+    # A legacy configured mode is not a runtime alias.
+    try:
+        mode = live_economics_mode(os.getenv("PAPER_ECONOMIC_GATE_MODE"))
+    except ValueError:
+        mode = None
+    binding = mode == "BINDING"
     if not summary["evaluated"]:
         state = "AMARILLO"
         detail = "Sin señales BUY evaluadas hoy; esperando evidencia de rueda."
     elif summary["failed"]:
-        state = ("ROJO" if binding and summary["opened_with_failure"] else
-                 "VERDE" if binding else "AMARILLO")
+        state = ("ROJO" if summary.get("binding_opened_with_failure") or
+                 (binding and summary.get("unknown_mode_opened_with_failure")) else
+                 "VERDE" if binding and not summary["opened_with_failure"] else "AMARILLO")
         detail = (
             f"Evaluadas={summary['evaluated']}; aprueban={summary['passed']}; "
             f"fallan={summary['failed']}; abrieron simuladas pese al fallo="
@@ -3427,10 +3405,14 @@ def _publish_economic_shadow_health(store):
         if state != "ROJO":
             state = "AMARILLO"
         detail += f" Evidencia económica inválida={summary['invalid_evidence']}."
+    if mode is None:
+        if state != "ROJO":
+            state = "AMARILLO"
+        detail += " Modo económico configurado no acreditado."
     detail += (" BINDING bloquea entradas que no cumplen la economía nativa del contrato PAPER; "
                "una autorización experimental no equivale a rentabilidad ni habilita dinero real." if binding else
-               " SHADOW valida el pipeline; no demuestra rentabilidad ni habilita dinero real.")
-    _health(store, "PAPER_ECONOMIC_GATE_SHADOW", state, detail,
+               " REPORT_ONLY registra el resultado sin vetar por esta política global; renta fija y scalping conservan sus controles vinculantes. No acredita rentabilidad ni habilita dinero real.")
+    _health(store, "PAPER_ECONOMIC_GATE_REPORT", state, detail,
             "Motor matemático Python", success=state == "VERDE")
     return summary
 
@@ -3441,13 +3423,13 @@ def _economic_health_tick(store, last_attempt, *, force=False, clock=time.monoto
     if not force and last_attempt is not None and started - last_attempt < READINESS_CHECK_SECONDS:
         return last_attempt
     try:
-        _publish_economic_shadow_health(store)
+        _publish_economic_report_health(store)
     except Exception as exc:
         # A transient SQL/diagnostic failure cannot interrupt the scanner or
         # generate a repeated busy-loop. An old success must not be redated.
         print("PAPER_ECONOMIC_HEALTH_DEFERRED", type(exc).__name__, file=sys.stderr, flush=True)
         try:
-            _health(store, "PAPER_ECONOMIC_GATE_SHADOW", "AMARILLO",
+            _health(store, "PAPER_ECONOMIC_GATE_REPORT", "AMARILLO",
                     "Resumen económico no verificado; próximo chequeo en cadencia normal.",
                     "Motor matemático Python", success=False)
         except Exception as health_exc:
@@ -3476,8 +3458,7 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
         iol_confirmed=iol_confirmed,
     )
     catalog_read_error = active_plan["catalog_status"] == "CATALOG_READ_ERROR"
-    if iol or not active_plan.get("dynamic_selection"):
-        _publish_focus_health(store, focus, deferred=deferred)
+    _publish_focus_health(store, focus, deferred=deferred)
     if iol:
         # Static candidates may accumulate signals. Their exact market proof
         # and session GO still belong to the final broker admission.
@@ -3486,15 +3467,6 @@ def _runtime_readiness(store, *, record_event=False, iol_metrics=None, iol_trade
                      matched=candidates, matched_count=len(candidates),
                      configured_count=len(symbols), allow_new_openings=False, state="AMARILLO",
                      missing=[])
-    elif active_plan.get("dynamic_selection"):
-        native_ready = list(active_plan["opening_identities"])
-        focus = dict(focus, source="POINT_IN_TIME_TRADEABILITY_APPROVED_CAPACITY",
-            matched=native_ready, matched_count=len(native_ready),
-            configured_count=len(symbols), minimum_for_openings=1,
-            allow_new_openings=bool(native_ready), state="VERDE" if native_ready else "AMARILLO",
-            missing=[{"identity": symbol, "reason": "NATIVE_SIGNAL_WINDOW_NOT_READY"}
-                for symbol in symbols if symbol not in native_ready])
-        _publish_focus_health(store, focus, deferred=deferred)
     else:
         # Sólo la capacidad exacta de cada identidad seleccionada puede abrir
         # una señal Spot en fallback. El diagnóstico 4/8 ya no decide GO.

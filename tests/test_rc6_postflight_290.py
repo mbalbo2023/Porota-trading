@@ -10,8 +10,8 @@ from rc6_dynamic_universe.common import digest
 from rc6_dynamic_universe.orchestrator import EnginePolicy, UniverseOrchestrator
 from scripts import rc6_dashboard_playwright_postdeploy as dashboard
 from rc6_paper_selection_contract import AUTHORITY, REPORT_SCHEMA, READY
-from tests.test_rc6_live_selection_dashboard import OPEN, KEYS, iol_capacity, paper_capacity
-from tests.test_rc6_shadow_preopen_runtime import _books, _make_database, _read
+from tests.test_rc6_live_selection_dashboard import OPEN, KEYS, iol_capacity
+from tests.test_rc6_paper_preopen_runtime import _books, _make_database, _read
 
 
 def test_old_daily_payload_does_not_consume_book_budget(tmp_path, monkeypatch):
@@ -24,7 +24,7 @@ def test_old_daily_payload_does_not_consume_book_budget(tmp_path, monkeypatch):
     assert len(cut["preopen_observations"]) == 3
     for table in ("production_history", "historical_raw_archive"):
         assert cut["quality"]["source_rows_read"][table] == 0
-    from rc6_shadow_runtime import preopen
+    import rc6_paper_preopen as preopen
     def interrupted(*args):
         raise sqlite3.OperationalError("interrupted")
     monkeypatch.setattr(preopen, "_read_daily", interrupted)
@@ -70,10 +70,10 @@ def selection(*, reasons=("SOURCE_UNAVAILABLE", "SPREAD_NO_VERIFICADO"), changes
 
 def paper_observation_report(capacity, engine, plan):
     """Bind the planner's synthetic calculation to the current PAPER consumer contract."""
-    # The neutral mathematical planner uses SHADOW_RECOMMENDATION internally;
-    # only the PAPER publication adapter relabels its measured capacity.
-    plan["capacity"] = paper_capacity(plan["capacity"])
-    return paper_capacity(capacity), dict(
+    # The native reducer and planner already use the canonical contract;
+    # assert no test-side relabeling is needed to exercise the consumer.
+    assert capacity["mode"] == plan["capacity"]["mode"] == "PRODUCTION_PAPER"
+    return capacity, dict(
         schema=REPORT_SCHEMA, as_of=OPEN.isoformat(), mode="PRODUCTION_PAPER",
         status=READY, phase="OPEN", selection_authority=AUTHORITY,
         source_identity="f"*64, entry_authority=False,

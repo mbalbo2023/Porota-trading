@@ -12,7 +12,6 @@ from statistics import pstdev
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-import iol_shadow_observation_rc6 as iol_shadow_observation
 from cg_paper_workspace import database_path
 import er_dashboard_truth_projection_rc6 as truth_projection
 
@@ -332,7 +331,7 @@ def _render_report(identity, bars, year):
            "la performance económica requiere reconstruir el flujo real del bono y normalizar precio limpio/sucio.</div>"
            if _is_on_family(family) else "")
         + ("<div class='paper-card'><h2>Validación de Obligaciones Negociables</h2>"
-           "<p>La coincidencia de precio entre PPI e IOL sirve para detectar discrepancias, pero no basta para habilitar operatoria. "
+           "<p>Una cotización de IOL REST no basta para habilitar operatoria. "
            "Antes hacen falta identidad exacta (símbolo, mercado, moneda y liquidación), nominal/unidad de cotización, "
            "valor residual, cupón, calendario de pagos, amortización, vencimiento, convención de rendimiento, "
            "precio limpio/sucio y datos de crédito cuando se calcule rendimiento a vencimiento.</p>"
@@ -344,29 +343,6 @@ def _render_report(identity, bars, year):
         "señales, tamaño, gates ni órdenes. Si faltan datos, el indicador se marca como no disponible.</div>"
     )
 
-
-
-def _evidence_tone(state):
-    state = str(state or "UNKNOWN").upper()
-    if state == "READY_SHADOW":
-        return "green"
-    if state in {"READY_SHADOW_COMPLEMENTED", "READY_SHADOW_PARTIAL", "INSUFFICIENT_EVIDENCE"}:
-        return "yellow"
-    if state.startswith("BLOCKED"):
-        return "red"
-    return "gray"
-
-
-def _evidence_label(state):
-    return {
-        "READY_SHADOW": "LISTO EN SHADOW",
-        "READY_SHADOW_COMPLEMENTED": "SHADOW + COMPLEMENTO IOL",
-        "READY_SHADOW_PARTIAL": "SHADOW PARCIAL",
-        "BLOCKED_STALE": "BLOQUEADO · DATOS VENCIDOS",
-        "BLOCKED_CONFLICT": "BLOQUEADO · CONFLICTO",
-        "INSUFFICIENT_EVIDENCE": "EVIDENCIA INSUFICIENTE",
-        "UNKNOWN": "SIN EVIDENCIA",
-    }.get(str(state or "UNKNOWN").upper(), str(state or "SIN EVIDENCIA").upper())
 
 
 def _render_reconciliation_evidence(truth=None):
@@ -385,7 +361,7 @@ def _render_reconciliation_evidence(truth=None):
     caucion = truth["caucion"]
     return (
         "<section class='paper-card'><h2>Salud actual de IOL</h2>"
-        "<p class='paper-muted'>IOL complementa a PPI. Una falla se limita a la sección afectada; "
+        "<p class='paper-muted'>IOL REST aporta la observación nativa. Una falla se limita a la sección afectada; "
         "un cache válido conserva su estado y nunca se presenta como IOL=0.</p>"
         "<div class='analysis-grid'>"
         + _metric("Cotizaciones IOL", quote.get("state"),

@@ -104,7 +104,7 @@ class A658EtfOperatorHoldTests(unittest.TestCase):
         for family in ("ETF", "ETFS"):
             for scalp in (False, True):
                 route = strategy_route(family, scalping=scalp)
-                self.assertEqual(route["status"], "SHADOW")
+                self.assertEqual(route["status"], "OBSERVE_ONLY")
                 self.assertNotIn("ETF_OPERATOR_HOLD", route["reason_codes"])
                 self.assertFalse(route["entry_authority"])
                 self.assertTrue(route["generic_equity"])
@@ -123,7 +123,7 @@ class A658EtfOperatorHoldTests(unittest.TestCase):
     def test_other_families_and_existing_etf_exit_path_unaffected(self):
         for family in ("ACCIONES", "CEDEARS"):
             with self.subTest(family=family):
-                self.assertEqual(strategy_route(family)["status"], "SHADOW")
+                self.assertEqual(strategy_route(family)["status"], "OBSERVE_ONLY")
                 self.assertNotIn("ETF_OPERATOR_HOLD", strategy_route(family)["reason_codes"])
                 with patch.object(self.broker, "_preopen_admission_error", return_value=None), \
                      patch.object(self.broker, "admission_error", return_value="SYNTHETIC_OTHER_FAMILY_HOLD"):

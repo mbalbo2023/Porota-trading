@@ -88,7 +88,7 @@ def test_health_ppi_no_hace_llamadas_de_red(monkeypatch):
 def test_scalping_no_usa_yahoo_en_modo_operativo(monkeypatch):
     import e_technical_engine as technical
 
-    monkeypatch.setattr(technical, "YFINANCE_SHADOW_ONLY", True)
+    monkeypatch.setattr(technical, "YFINANCE_RESEARCH_ONLY", True)
     monkeypatch.setattr(technical.yf, "Ticker",
                         lambda *_: (_ for _ in ()).throw(AssertionError("Yahoo no debe llamarse")))
     result = technical.evaluate_technical_scalping("AAPL")

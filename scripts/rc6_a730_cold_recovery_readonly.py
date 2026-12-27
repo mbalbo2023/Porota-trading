@@ -438,17 +438,21 @@ def sanitize(raw: str, r1: str, r2: str, candidate: str) -> dict:
 
 
 def main() -> int:
+    flags = sys.argv[1:]
+    if "--host" in flags:
+        # A retired incident is not authority to open a physical host root.
+        # The only retained CLI operation is independent receipt validation.
+        print(json.dumps({"schema": SCHEMA, "state": "NO_VERIFICADO",
+                          "reason": "RETIRED_HOST_ENTRYPOINT", "read_only": True,
+                          "mutations": 0, "provider_gets": 0, "routes_called": False,
+                          "runtime_validated": False}, sort_keys=True))
+        return 2
+    if flags != ["--sanitize"]:
+        return 2
     expected = [os.environ.get(name, "") for name in
                 ("RC6_RO_PREVIOUS_SHA", "RC6_RO_FAILED_DEPLOY_SHA",
                  "RC6_RO_FAILED_CANDIDATE_SHA")]
-    if "--sanitize" in sys.argv:
-        obj = sanitize(sys.stdin.read(4097), *expected)
-        print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
-        return 0 if obj["state"] == "DIAGNOSTIC_ONLY" else 2
-    if "--host" not in sys.argv or any(not HEX40.fullmatch(s) for s in expected) or \
-            len(set(expected)) != 3:
-        return 2
-    obj = observe(*expected)
+    obj = sanitize(sys.stdin.read(4097), *expected)
     print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
     return 0 if obj["state"] == "DIAGNOSTIC_ONLY" else 2
 

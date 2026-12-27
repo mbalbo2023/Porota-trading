@@ -2,13 +2,13 @@
 """Source-only validation of the proposed main application/control CI split.
 
 Not a release gate. This module does not alter collection, load credentials,
-request GitHub or grant exclusions. A future trusted exact-Predeploy job must
-admit an independently custody-bound execution receipt before changing policy.
+grant exclusions or request GitHub on the source-validation path. The separate
+read-only same-run metadata verifier is a future consumer contract; no workflow
+calls it and it cannot establish physical custody or release authority.
 """
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 from pathlib import Path
@@ -106,34 +106,12 @@ def _blob(root, sha):
 
 
 def selectors(path, data):
-    """Exact declared test identities and source spans, independent of AST ABI.
-
-    Python 3.12 adds empty type_params to FunctionDef/ClassDef; hashing
-    ast.dump() made the very same source compare differently on 3.11.
-    Hash complete original source lines (including decorators), not the
-    interpreter-specific AST serialization. Parse the control grammar.
-    """
+    """Stable public error contract for the neutral selector identity owner."""
+    from scripts.rc6_control_selector_identity import SelectorIdentityError, selectors as source_selectors
     try:
-        tree = ast.parse(data, filename=path, feature_version=(3, 11))
-    except (SyntaxError, ValueError, TypeError):
-        raise PartitionHold("DUAL_SUITE_TEST_DEFINITION_UNVERIFIED") from None
-    names = {}
-    lines = data.splitlines(keepends=True)
-    def visit(nodes, prefix):
-        for node in nodes:
-            if isinstance(node, ast.ClassDef):
-                visit(node.body, prefix + node.name + "::")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
-                key = path + "::" + prefix + node.name
-                _require(key not in names, "DUAL_SUITE_DUPLICATE_TEST_DEFINITION")
-                first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
-                last = node.end_lineno
-                _require(isinstance(first, int) and isinstance(last, int)
-                         and 1 <= first <= last <= len(lines),
-                         "DUAL_SUITE_TEST_SPAN_UNVERIFIED")
-                names[key] = digest(b"".join(lines[first - 1:last]))
-    visit(tree.body, "")
-    return names
+        return source_selectors(path, data)
+    except SelectorIdentityError as exc:
+        raise PartitionHold(str(exc)) from None
 
 
 def _read_regular(root, path, maximum=512 * 1024):
@@ -219,6 +197,9 @@ def _source_bound_plan(root):
     rows = []
     for path in sorted(set(control["current_control"]) | historical | set(control["added_current_control"])):
         data = _read_regular(root, path)
+        if path in scope._MIXED_CONTROL_SOURCE_PINS:
+            _require(digest(data) == scope._MIXED_CONTROL_SOURCE_PINS[path][1],
+                     "DUAL_SUITE_REVIEWED_MIXED_SOURCE_DRIFT")
         definitions = selectors(path, data)
         _require(bool(definitions), "DUAL_SUITE_EMPTY_CONTROL_MODULE")
         delegated = [n for n in moved if n.split("::", 1)[0] == path]
@@ -253,6 +234,41 @@ def _source_bound_plan(root):
             "application_partition_activated": False, "automatic_go": False}
 
 
+def verify_catalog_prune(root, previous_raw, previous_digest, current_raw):
+    """Prune only previously retired selectors absent from current source.
+
+    New exclusions, modified surviving reasons, and reordered rows are not
+    justified by regenerating the source plan.
+    """
+    _require(digest(previous_raw) == previous_digest,
+             "DUAL_SUITE_PREVIOUS_RETIREMENT_UNVERIFIED")
+    old, new = strict_json(previous_raw), strict_json(current_raw)
+    _require(isinstance(old, list) and isinstance(new, list), "DUAL_SUITE_RETIREMENT_PRUNE_INVALID")
+    def entries(rows):
+        result = {}
+        for row in rows:
+            _require(isinstance(row, dict) and set(row) == {"nodeid", "reason", "successor", "owner"}
+                     and all(isinstance(value, str) and value for value in row.values())
+                     and row["nodeid"] not in result, "DUAL_SUITE_RETIREMENT_PRUNE_INVALID")
+            result[row["nodeid"]] = row
+        return result
+    prior, current = entries(old), entries(new)
+    _require(set(current) <= set(prior) and new == [
+        row for row in old if row["nodeid"] in current], "DUAL_SUITE_RETIREMENT_PRUNE_NOT_SUBSET")
+    for node in set(prior) - set(current):
+        path, sep, suffix = node.partition("::")
+        successor = prior[node]["successor"]
+        _require(sep == "::" and suffix and PATH.fullmatch(path)
+                 and PATH.fullmatch(successor) and (root / successor).is_file()
+                 and not (root / successor).is_symlink(), "DUAL_SUITE_RETIREMENT_PRUNE_INVALID")
+        source = root / path
+        if source.exists() or source.is_symlink():
+            _require(source.is_file() and not source.is_symlink()
+                     and node not in selectors(path, _read_regular(root, path)),
+                     "DUAL_SUITE_RETIREMENT_PRUNE_NODE_PRESENT")
+    return len(prior) - len(current)
+
+
 def build_plan(root):
     """Regenerate only against exact locally accessible, immutable origins."""
     root = Path(root)
@@ -271,8 +287,12 @@ def build_plan(root):
              "DUAL_SUITE_PRODUCT_OVERLAP_CHANGED")
     # A repin can refresh current source bytes and selectors, not silently
     # reclassify or remove an existing control/product test scope.
-    stable = ("control_manifest_sha256", "product_retired_contracts_sha256",
-              "application_discovery", "product_shared_preserved", "future_control")
+    if previous["product_retired_contracts_sha256"] != plan["product_retired_contracts_sha256"]:
+        retired_path = "ops/policy/retired-release-tests.json"
+        verify_catalog_prune(root, _git(root, "show", SOURCE + ":" + retired_path),
+                             previous["product_retired_contracts_sha256"], _read_regular(root, retired_path))
+    stable = ("control_manifest_sha256", "application_discovery",
+              "product_shared_preserved", "future_control")
     classify = lambda row: (row["path"], row["classification"],
                             row["whole_historical"], row["historical_exact_nodes"])
     _require(all(previous[name] == plan[name] for name in stable)
@@ -285,7 +305,8 @@ def build_plan(root):
         if row["whole_historical"] and path not in scope._RESTORED_PRODUCT_BLOBS and path not in OVERLAP:
             _require(row["source_blob"] == old.get(path), "DUAL_SUITE_HISTORICAL_MODULE_CHANGED")
         if row["historical_exact_nodes"]:
-            _require(row["source_blob"] == old.get(path), "DUAL_SUITE_HISTORICAL_NODE_CHANGED")
+            _require(scope.mixed_control_bytes_match(path, _read_regular(root, path),
+                         _blob(root, old[path])), "DUAL_SUITE_HISTORICAL_NODE_CHANGED")
     return plan
 
 
@@ -395,6 +416,272 @@ def validate_receipt_shape(plan, receipt, expected):
     return {"status": "RECEIPT_SHAPE_MATCH_ONLY", "trusted_provenance": "NO_VERIFICADO",
             "application_exclusions_activated": False, "artifact_admission": False,
             "runtime_authority": False, "automatic_go": False}
+
+
+
+# Future reviewed Predeploy job topology. Deliberately not wired to the
+# presently held workflow. Separate historical/current runners, independent
+# issuer and consumer execute serially; no candidate code in the issuer.
+CONTROL_WORKFLOW = ".github/workflows/porota-predeploy-v2.yml"
+CONTROL_WORKFLOW_NAME = "Porota Predeploy V2"
+CONTROL_JOB_NAMES = {
+    "HISTORICAL": "Historical control evidence",
+    "CURRENT": "Current control evidence",
+    "ISSUER": "Independent control receipt issuer",
+    "CONSUMER": "Exact artifact predeploy gate",
+}
+CONTROL_REQUIRED_STEPS = {
+    "HISTORICAL": ("Run exact historical control partition", "Seal historical control evidence"),
+    "CURRENT": ("Run exact current control partition", "Seal current control evidence"),
+    "ISSUER": ("Verify independent control evidence", "Upload immutable same-run control receipt"),
+}
+CONTROL_RECEIPT_FILENAME = "rc6-control-ci-partition.json"
+MAX_CONTROL_RECEIPT = 64 * 1024
+
+
+def _nonzero_sha(value, pattern):
+    return type(value) is str and pattern.fullmatch(value) is not None and any(c != "0" for c in value)
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _same_run_expected(plan, expected, trust):
+    fields = {"repository", "workflow_path", "candidate_sha", "candidate_tree_sha", "run_id", "run_attempt"}
+    trusted_fields = {"main_sha", "main_tree_sha", "workflow_id", "workflow_blob_sha",
+                      "workflow_sha256", "plan_sha256", "consumer_job_id"}
+    _require(type(expected) is dict and set(expected) == fields and expected["repository"] == REPO
+             and expected["workflow_path"] == CONTROL_WORKFLOW
+             and all(_nonzero_sha(expected[k], SHA) for k in ("candidate_sha", "candidate_tree_sha"))
+             and all(_positive_int(expected[k]) for k in ("run_id", "run_attempt")),
+             "DUAL_SUITE_PROVENANCE_EXPECTED")
+    _require(type(trust) is dict and set(trust) == trusted_fields
+             and all(_nonzero_sha(trust[k], SHA) for k in ("main_sha", "main_tree_sha", "workflow_blob_sha"))
+             and all(_nonzero_sha(trust[k], DIGEST) for k in ("workflow_sha256", "plan_sha256"))
+             and all(_positive_int(trust[k]) for k in ("workflow_id", "consumer_job_id"))
+             and type(plan) is dict and canonical_digest(plan) == trust["plan_sha256"],
+             "DUAL_SUITE_PROVENANCE_EXTERNAL_PIN_REQUIRED")
+    _require(plan.get("historical_commit") == HISTORY and plan.get("historical_tree") == HISTORY_TREE,
+             "DUAL_SUITE_PROVENANCE_HISTORICAL_PIN")
+
+
+def _contents_bytes(row, path):
+    """Independently fetch and hash exact Git contents, not a pathname claim."""
+    import base64
+    import binascii
+    _require(type(row) is dict and row.get("type") == "file" and row.get("path") == path
+             and row.get("name") == path.rsplit("/", 1)[-1] and row.get("encoding") == "base64"
+             and _nonzero_sha(row.get("sha"), SHA) and type(row.get("size")) is int
+             and 0 < row["size"] <= 512 * 1024 and type(row.get("content")) is str
+             and 0 < len(row["content"]) <= 800 * 1024 and "\r" not in row["content"],
+             "DUAL_SUITE_PROVENANCE_CONTENTS")
+    try:
+        raw = base64.b64decode(row["content"].replace("\n", ""), validate=True)
+    except (ValueError, binascii.Error):
+        raise PartitionHold("DUAL_SUITE_PROVENANCE_CONTENTS") from None
+    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    _require(len(raw) == row["size"] and blob == row["sha"], "DUAL_SUITE_PROVENANCE_CONTENTS")
+    return raw
+
+
+def _verify_same_run_rows(run, attempt, jobs, expected, trust):
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    for row in (run, attempt):
+        _require(type(row) is dict and _positive_int(row.get("id")) and row["id"] == expected["run_id"]
+                 and _positive_int(row.get("run_attempt")) and row["run_attempt"] == expected["run_attempt"]
+                 and _positive_int(row.get("workflow_id")) and row["workflow_id"] == trust["workflow_id"]
+                 and row.get("head_sha") == trust["main_sha"] and row.get("head_branch") == "main"
+                 and rest._workflow_path_exact(row.get("path"), CONTROL_WORKFLOW,
+                                               branch="main", sha=trust["main_sha"])
+                 and row.get("name") == CONTROL_WORKFLOW_NAME and row.get("event") == "workflow_dispatch"
+                 and row.get("status") == "in_progress" and "conclusion" in row
+                 and row["conclusion"] is None
+                 and all(type(row.get(k)) is dict and row[k].get("full_name") == REPO
+                         for k in ("repository", "head_repository")),
+                 "DUAL_SUITE_PROVENANCE_RUN_IDENTITY")
+    # The release consumer is still running. Requiring a successful whole
+    # run here would be circular. The *latest* active attempt and completed
+    # upstream jobs, not the original run's created_at, establish chronology.
+    timestamp = lambda v: rest._utc_timestamp(v, "DUAL_SUITE_PROVENANCE_TIMESTAMP")
+    start = timestamp(attempt.get("run_started_at"))
+    # GitHub's top-level run may describe the original attempt's timing;
+    # use the latest attempt pointer above and the attempt-specific start.
+    # An in-progress run's updated_at is not a completion clock.
+    _require(timestamp(run.get("created_at")) <= start
+             and timestamp(attempt.get("updated_at")) >= start,
+             "DUAL_SUITE_PROVENANCE_ATTEMPT_WINDOW")
+    _require(type(jobs) is dict and type(jobs.get("total_count")) is int
+             and jobs["total_count"] == len(CONTROL_JOB_NAMES) and type(jobs.get("jobs")) is list
+             and len(jobs["jobs"]) == len(CONTROL_JOB_NAMES), "DUAL_SUITE_PROVENANCE_JOB_SET")
+    rows = jobs["jobs"]
+    _require(all(type(row) is dict and _positive_int(row.get("id"))
+                 and type(row.get("name")) is str and row["name"] in CONTROL_JOB_NAMES.values()
+                 and _positive_int(row.get("run_id")) and row["run_id"] == expected["run_id"]
+                 and _positive_int(row.get("run_attempt")) and row["run_attempt"] == expected["run_attempt"]
+                 and row.get("head_sha") == trust["main_sha"]
+                 and ("workflow_name" not in row or row["workflow_name"] == CONTROL_WORKFLOW_NAME)
+                 for row in rows)
+             and len({row["name"] for row in rows}) == len(CONTROL_JOB_NAMES)
+             and len({row["id"] for row in rows}) == len(CONTROL_JOB_NAMES),
+             "DUAL_SUITE_PROVENANCE_JOB_IDENTITY")
+    by_name = {row["name"]: row for row in rows}
+    upstream_ids = {}
+    previous_finish = start
+    issuer_window = None
+    for phase in ("HISTORICAL", "CURRENT", "ISSUER"):
+        job = by_name[CONTROL_JOB_NAMES[phase]]
+        _require(job.get("status") == "completed" and job.get("conclusion") == "success",
+                 "DUAL_SUITE_PROVENANCE_JOB_RED")
+        steps = job.get("steps")
+        _require(type(steps) is list and 1 <= len(steps) <= 100
+                 and all(type(step) is dict and _positive_int(step.get("number"))
+                         and type(step.get("name")) is str and step.get("status") == "completed"
+                         and step.get("conclusion") in ("success", "skipped") for step in steps)
+                 and len({step["number"] for step in steps}) == len(steps),
+                 "DUAL_SUITE_PROVENANCE_JOB_STEPS")
+        required_numbers = []
+        for name in CONTROL_REQUIRED_STEPS[phase]:
+            matches = [step for step in steps if step["name"] == name]
+            _require(len(matches) == 1 and matches[0]["conclusion"] == "success",
+                     "DUAL_SUITE_PROVENANCE_REQUIRED_STEP")
+            required_numbers.append(matches[0]["number"])
+        _require(required_numbers == sorted(required_numbers), "DUAL_SUITE_PROVENANCE_STEP_ORDER")
+        began, done = timestamp(job.get("started_at")), timestamp(job.get("completed_at"))
+        # Strict seconds precision: ambiguous overlap is HOLD, not an
+        # assumption that the artifact belonged to the independent issuer.
+        _require(previous_finish < began < done, "DUAL_SUITE_PROVENANCE_JOB_WINDOW")
+        previous_finish = done
+        upstream_ids[phase] = job["id"]
+        if phase == "ISSUER":
+            issuer_window = began, done
+    consumer = by_name[CONTROL_JOB_NAMES["CONSUMER"]]
+    _require(consumer["id"] == trust["consumer_job_id"] and consumer.get("status") == "in_progress"
+             and "conclusion" in consumer and consumer["conclusion"] is None
+             and "completed_at" in consumer and consumer["completed_at"] is None
+             and previous_finish < timestamp(consumer.get("started_at")),
+             "DUAL_SUITE_PROVENANCE_CONSUMER")
+    return upstream_ids, issuer_window
+
+
+def _same_run_receipt_bytes(raw, expected_size, expected_digest):
+    """One bounded regular JSON member, exact raw ZIP digest; never extract."""
+    import io
+    import stat
+    import zipfile
+    import zlib
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    _require(type(raw) is bytes and 0 < len(raw) == expected_size <= MAX_CONTROL_RECEIPT
+             and digest(raw) == expected_digest, "DUAL_SUITE_PROVENANCE_ZIP_DIGEST")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as archive:
+            members = archive.infolist()
+            _require(len(members) == 1, "DUAL_SUITE_PROVENANCE_ZIP_MEMBER")
+            item = members[0]
+            _require(item.filename == CONTROL_RECEIPT_FILENAME and not item.is_dir()
+                     and stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                     and not item.flag_bits & 1
+                     and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                     and 0 < item.file_size <= MAX_CONTROL_RECEIPT
+                     and 0 < item.compress_size <= MAX_CONTROL_RECEIPT
+                     and item.file_size <= rest.MAX_ZIP_EXPANSION_RATIO * item.compress_size,
+                     "DUAL_SUITE_PROVENANCE_ZIP_MEMBER")
+            segments = rest._strict_zip32_envelope(raw, archive, members)
+            if item.compress_type == zipfile.ZIP_DEFLATED:
+                rest._deflate_consumes_exact_zip_bytes(raw, *segments[item.filename], item.file_size)
+            else:
+                _require(item.compress_size == item.file_size, "DUAL_SUITE_PROVENANCE_ZIP_MEMBER")
+            data = archive.read(item)
+            return rest.load_unique_json(data), digest(data)
+    except (rest.PostrunEvidenceRed, zipfile.BadZipFile, OSError, RuntimeError, zlib.error):
+        raise PartitionHold("DUAL_SUITE_PROVENANCE_ZIP_REJECTED") from None
+
+
+def verify_same_run_control_provenance(client, *, plan, expected, trust):
+    """Independent protected-main exact-Predeploy REST/ZIP proposed contract.
+
+    Production caller MUST be an independently reviewed, fixed trusted-base
+    verifier using R163 GitHubReadOnlyREST, on the separate consumer runner
+    after immutable issuer upload. Trust pins (reviewed main SHA/tree,
+    workflow blob+SHA256, approved plan digest and consumer job identity)
+    MUST be acquired independently, not from candidate source, workflow
+    inputs, a JSON receipt, or a fake client. No caller or issuer is currently
+    enabled. This verifies metadata/bytes/shape only: not actual physical
+    execution, credential exclusivity, release admission or runtime. The
+    existing release_receipt_blocked remains unconditional under the plan.
+    """
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    try:
+        _same_run_expected(plan, expected, trust)
+        prefix = f"/repos/{REPO}"
+        run_path = f"{prefix}/actions/runs/{expected['run_id']}"
+        attempt_path = f"{run_path}/attempts/{expected['run_attempt']}"
+        paths = {
+            "main": prefix + "/git/ref/heads/main",
+            "main_commit": f"{prefix}/git/commits/{trust['main_sha']}",
+            "candidate_commit": f"{prefix}/git/commits/{expected['candidate_sha']}",
+            "workflow": f"{prefix}/actions/workflows/{trust['workflow_id']}",
+            "workflow_source": f"{prefix}/contents/{CONTROL_WORKFLOW}?ref={trust['main_sha']}",
+            "plan_source": f"{prefix}/contents/{POLICY}?ref={expected['candidate_sha']}",
+            "run": run_path, "attempt": attempt_path, "jobs": attempt_path + "/jobs?per_page=100",
+            "listing": run_path + "/artifacts?per_page=100",
+        }
+        obs = {key: client.get_json(path) for key, path in paths.items()}
+        main = obs["main"]
+        _require(type(main) is dict and main.get("ref") == "refs/heads/main"
+                 and type(main.get("object")) is dict and main["object"].get("type") == "commit"
+                 and main["object"].get("sha") == trust["main_sha"], "DUAL_SUITE_PROVENANCE_MAIN_DRIFT")
+        for key, sha, tree in (
+            ("main_commit", trust["main_sha"], trust["main_tree_sha"]),
+            ("candidate_commit", expected["candidate_sha"], expected["candidate_tree_sha"]),
+        ):
+            row = obs[key]
+            _require(type(row) is dict and row.get("sha") == sha and type(row.get("tree")) is dict
+                     and row["tree"].get("sha") == tree, "DUAL_SUITE_PROVENANCE_TREE")
+        workflow = obs["workflow"]
+        _require(type(workflow) is dict and _positive_int(workflow.get("id"))
+                 and workflow["id"] == trust["workflow_id"] and workflow.get("name") == CONTROL_WORKFLOW_NAME
+                 and workflow.get("path") == CONTROL_WORKFLOW and workflow.get("state") == "active",
+                 "DUAL_SUITE_PROVENANCE_WORKFLOW")
+        raw_workflow = _contents_bytes(obs["workflow_source"], CONTROL_WORKFLOW)
+        _require(obs["workflow_source"]["sha"] == trust["workflow_blob_sha"]
+                 and digest(raw_workflow) == trust["workflow_sha256"], "DUAL_SUITE_PROVENANCE_WORKFLOW_PIN")
+        raw_plan = _contents_bytes(obs["plan_source"], POLICY)
+        _require(canonical_digest(rest.load_unique_json(raw_plan)) == trust["plan_sha256"],
+                 "DUAL_SUITE_PROVENANCE_PLAN_PIN")
+        job_ids, issuer_window = _verify_same_run_rows(obs["run"], obs["attempt"], obs["jobs"], expected, trust)
+        name = f"rc6-control-ci-partition-{expected['run_id']}-{expected['run_attempt']}-{expected['candidate_sha']}"
+        artifact_id = rest._select_attempt_artifact(obs["listing"], name)["id"]
+        paths["artifact"] = f"{prefix}/actions/artifacts/{artifact_id}"
+        obs["artifact"] = client.get_json(paths["artifact"])
+        _require(type(obs["artifact"]) is dict and _positive_int(obs["artifact"].get("id"))
+                 and obs["artifact"]["id"] == artifact_id, "DUAL_SUITE_PROVENANCE_ARTIFACT_ID")
+        # For dispatch on main, GitHub links artifact metadata to the run's
+        # main SHA, NOT necessarily the candidate input. Bind candidate below.
+        artifact_id, zip_digest, size = rest._artifact_identity(
+            obs["listing"], obs["artifact"], name=name, sha=trust["main_sha"],
+            run_id=expected["run_id"], attempt_window=issuer_window)
+        _require(0 < size <= MAX_CONTROL_RECEIPT, "DUAL_SUITE_PROVENANCE_ZIP_LIMIT")
+        receipt, receipt_digest = _same_run_receipt_bytes(client.get_zip(artifact_id), size, zip_digest)
+        shape = validate_receipt_shape(plan, receipt, expected)
+        # Rerun, moved main, changed source, artifact or jobs during fetch:
+        # refuse stale evidence (including transient API inconsistency).
+        # Recheck mutable run/attempt and main ref last, so a slow contents
+        # request does not leave their final read unnecessarily stale.
+        final_keys = [key for key in paths if key not in {"run", "attempt", "main"}]
+        final_keys.extend(("attempt", "run", "main"))
+        _require(all(client.get_json(paths[key]) == obs[key] for key in final_keys),
+                 "DUAL_SUITE_PROVENANCE_REST_RACE")
+        return {**shape, "status": "SAME_RUN_REST_AND_BYTES_MATCH_ONLY",
+                "run_id": expected["run_id"], "run_attempt": expected["run_attempt"],
+                "control_job_ids": job_ids, "artifact_id": artifact_id,
+                "artifact_digest": "sha256:" + zip_digest, "receipt_sha256": receipt_digest,
+                "physical_custody_certified": False, "release_authority": False}
+    except PartitionHold:
+        raise
+    except (rest.PostrunEvidenceRed, ValueError, KeyError, TypeError, OSError, AttributeError,
+            OverflowError, RecursionError):
+        raise PartitionHold("DUAL_SUITE_PROVENANCE_REST_OR_BYTES_REJECTED") from None
 
 
 def main(argv=None):

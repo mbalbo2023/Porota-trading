@@ -143,7 +143,7 @@ class TestRootlessTechnicalAdmissionOffline(unittest.TestCase):
                          'process_state TEXT,session_state TEXT,last_market_data_at TEXT,'
                          'heartbeat_at TEXT,detail TEXT)')
             conn.execute('INSERT INTO observer_state VALUES (1,?,?,?,?,?,?,?,?)',
-                         ('PRODUCTION_PAPER',0,'OK','WAITING_MARKET','MARKET_CLOSED',
+                         ('PRODUCTION_PAPER',0,'NOT_ATTEMPTED','WAITING_MARKET','MARKET_CLOSED',
                           None,SUNDAY.isoformat(),''))
             conn.execute('CREATE TABLE paper_workspace (id INTEGER,dataset_id TEXT)')
             conn.execute("INSERT INTO paper_workspace VALUES (1,'preserved-paper-data')")
@@ -166,35 +166,70 @@ class TestRootlessTechnicalAdmissionOffline(unittest.TestCase):
             self.assertEqual(database, 'file:/app/data/paper_v17/observer_v17.db?mode=ro')
             self.assertIs(kwargs.get('uri'), True)
             return connect(self.db.as_uri()+'?mode=ro', **kwargs)
-        def controller_health(path):
+        def controller_health(path, *, provider, paper_only):
             self.assertEqual(path, '/app/data/paper_v17/artifacts/observer_v17.db/runtime-health.json')
-            # This calendar test supplies the synthetic container's observation.
-            # The real file/PID reader is exercised in test_porota_runtime_controller.
-            return {'schema':'rc6.runtime-child-health.v1','source_sha':'a'*40,
-                    'candidate_tree_sha':'b'*40,'recorded_at':when.isoformat(),
-                    'roles_match':True,'children':{
-                        name:{'state':'RUNNING','pid':100+index,
-                              'started_at':when.isoformat(),'alive':True}
-                        for index,name in enumerate(host.CONTROLLER_CHILDREN)}}
-        def docker_json(*args):
+            self.assertEqual(provider,'IOL_REST')
+            self.assertIs(paper_only,True)
+            # The local fixture only supplies current child evidence; the
+            # real file/PID reader is exercised by the controller tests.
+            return controller
+        def gateway_owner(path):
+            self.assertEqual(path, '/app/data/paper_v17/observer_v17.db')
+            return {'owner_pid':children['iol_gateway']['pid'],'reads_per_minute':120,
+                    'registered':{role:children[role]['pid'] for role in ('scanner','exit_reader')}}
+        def paper_selector(path, observed):
+            self.assertEqual(path, '/app/data/paper_v17/observer_v17.db')
+            self.assertEqual(observed,controller)
+            return {'source_sha':'a'*40,'source_tree':'b'*40,'observed_at':when.isoformat(),
+                    'current_worker_bound':True,'worker_started_at':children['paper_operational_selector']['started_at'],
+                    'phase':'CLOSED','state':'PAPER_SELECTION_NOT_DUE','source_observation_required':False,
+                    'at':None,'age_s':None}
+        def docker_json(*args, **kwargs):
+            if args[-1] != host.RUNTIME_PROBE:
+                role = args[-1]
+                self.assertEqual(args,('container','exec',document['roles'][role],
+                                      'python','-B','-c',host.RESOURCE_PROBE,role))
+                self.assertEqual(kwargs,{'timeout':10})
+                return {'cpu_max':'max 100000','memory_max':'max',
+                        'cpu_weight':{'observer':40,'dashboard':20}[role]}
             self.assertEqual(args, ('container','exec','1'*64,'python','-c',host.RUNTIME_PROBE))
             out = io.StringIO()
             with patch.object(sqlite3,'connect',side_effect=runtime_connect), \
                  patch.object(host,'read_controller_health',side_effect=controller_health), \
+                 patch.object(host,'observe_iol_owner',side_effect=gateway_owner), \
+                 patch.object(host,'observe_paper_selector',side_effect=paper_selector), \
                  contextlib.redirect_stdout(out):
-                # Execute the same read-only SQL and real-order route guard used
-                # inside the deployed image; only Docker/filesystem I/O is local.
+                # Execute the same read-only SQL and IOL real-order route
+                # guard used inside the deployed image; all external evidence
+                # is local, no provider connection or host activity.
                 exec(compile(host.RUNTIME_PROBE,'rootless-runtime-probe','exec'), {})
             return json.loads(out.getvalue())
         manager = host.Host(self.root, self.identity)
         IncidentClock.current = when
-        with patch.object(manager.docker,'json',side_effect=docker_json), \
+        document={'source_sha':'a'*40,'source_tree':'b'*40,'market_provider':'IOL_REST',
+                  'runtime_topology':host.PAPER_RUNTIME_TOPOLOGY,'iol_reads_per_minute':120,
+                  'roles':{'observer':'1'*64,'dashboard':'2'*64}}
+        children={name:{'state':'RUNNING','pid':100+index,'started_at':when.isoformat(),'alive':True}
+                  for index,name in enumerate(host.controller_roles('IOL_REST',paper_only=True))}
+        self.assertEqual(len(children),8)
+        environment,_=host.runtime_environments({}, {'DASHBOARD_ACCESS_TOKEN':'fixture'}, 'a'*40,'b'*40,
+                                                 provider='IOL_REST')
+        with patch.dict(os.environ,environment,clear=False), \
+             patch.object(manager.docker,'json',side_effect=docker_json), \
              patch.object(manager,'check_role',return_value={
                  'State':{'Running':True,'Health':{'Status':'healthy'}}}), \
              patch.object(host,'datetime',IncidentClock):
-            return manager.postflight({'source_sha':'a'*40,'source_tree':'b'*40,
-                                       'roles':{'observer':'1'*64}},
-                when-timedelta(seconds=1),budget=10,
+            for key in ('POROTA_FI_HISTORICAL_PAPER_SALE','POROTA_FI_IOL_MARKET_POLICY_SHA256'):
+                os.environ.pop(key,None)
+            from rc6_fixed_income_sale_authority import deployed_exit_signing_model
+            sale=deployed_exit_signing_model()
+            controller={'schema':'rc6.runtime-child-health.v1','source_sha':'a'*40,
+                        'candidate_tree_sha':'b'*40,'market_provider':'IOL_REST',
+                        'recorded_at':when.isoformat(),'roles_match':True,'children':children,
+                        'fixed_income_sale':{'model':sale['quantity_model'],'release_sha256':sale['release'],
+                            'policy_sha256':sale['policy'],'variants':None,'state':'ACTIVE_PAPER',
+                            'signer_key_sha256':'c'*64,'signer_pid':children['exit_reader']['pid']}}
+            return manager.postflight(document,when-timedelta(seconds=1),budget=10,
                 sleep=lambda seconds:self.fail('A fresh closed-session runtime must be ready'))
 
     def test_sunday_and_byma_holiday_verify_runtime_without_rearming_or_resetting_book(self):
@@ -206,6 +241,11 @@ class TestRootlessTechnicalAdmissionOffline(unittest.TestCase):
                 self.assertEqual(result['observer'],'running')
                 self.assertEqual(result['orders_guard'],'BLOCKED')
                 self.assertEqual(result['paper_readiness'],'FAIL_CLOSED_PER_INSTRUMENT')
+                self.assertEqual(result['source_alert'],'NONE')
+                self.assertEqual(result['ppi_auth'],'NOT_ATTEMPTED')
+                self.assertEqual(result['paper_operational_selection']['state'],'PAPER_SELECTION_NOT_DUE')
+                self.assertIs(result['paper_operational_selection']['source_observation_required'],False)
+                self.assertEqual(set(result['resources']),{'observer','dashboard'})
                 self.assertEqual(host.database_snapshot(self.db),before)
                 self.assertEqual(self.operator_path.read_bytes(),operator_bytes)
                 self.assertEqual(intent.read_intent(self.home,now=when),self.paused)

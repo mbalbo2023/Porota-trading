@@ -1,6 +1,6 @@
 """Fail-closed PAPER signal adapter for fixed-income financial families.
 
-The existing immutable :mod:`rc6_fixed_income_strategy_shadow` computes a
+The existing immutable :mod:`rc6_fixed_income_scenario_model` computes a
 point-in-time *scenario*, never a forecast or an entry authorization. This
 adapter can consider that scenario only alongside independently authenticated
 issuer terms, out-of-sample validation and a compatible native PAPER exit.
@@ -21,7 +21,7 @@ from typing import Mapping
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name
 from rc6_fixed_income_event_ledger import (NATIVE_MATURITY_MODE,
                                           paper_entitlement_settlement)
-from rc6_fixed_income_scenario_contract import ShadowScenario
+from rc6_fixed_income_scenario_contract import IndicativeScenario, INDICATIVE_RESULT
 
 
 PAPER_ONLY = True
@@ -165,9 +165,9 @@ def decide_fixed_income_from_inputs(quote, *, decision_at, scenario,
 
     if not isinstance(terms, Mapping) or not isinstance(validation, Mapping):
         return _hold("FI_TERMS_OR_OOS_EVIDENCE_MISSING", family)
-    if not isinstance(scenario, ShadowScenario):
+    if not isinstance(scenario, IndicativeScenario):
         return _hold("FI_PIT_SCENARIO_MISSING", family)
-    if (scenario.identity != key or scenario.status != "SHADOW_HYPOTHESIS" or
+    if (scenario.identity != key or scenario.status != INDICATIVE_RESULT or
             scenario.signal != "POSITIVE_SCENARIO" or
             scenario.entry_cash is None or scenario.scenario_net is None or
             scenario.entry_cash <= 0 or scenario.scenario_net <= 0 or

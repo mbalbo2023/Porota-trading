@@ -2955,7 +2955,7 @@
     "archive_scope": "SOURCE_ONLY_NO_REMOTE_SETTINGS_CHANGES",
     "external_authority": "HOLD_UNTIL_INDEPENDENT_CUSTODY",
     "retained_sha256": {
-      "checkpoint-attestation.yml": "9690066a750a32647fd1c4e15970a71c90f492a91d95014b50a4b784bc87d771",
+      "checkpoint-attestation.yml": "d74314f894b701348ce4051480102cfd01cace948da397ae9a2e516d4ddbde52",
       "ci.yml": "519a9a2deabeacf4aa4b6650e0be32e12d78dbfb0819a20e6b82e949438dc40f",
       "porota-deploy-v2-promote.yml": "cf19994e07d5b50dc3660d63b7dbd0b784d0d029b14827abc3e15dec79e245c9",
       "porota-predeploy-v2.yml": "dbcff822033fce61ea80567ae6fceafedc9ab9ae2e61515106d1f9d13936fcb4",
@@ -2963,5 +2963,48 @@
       "rc6-a386-schedule-canary-readonly.yml": "fa2bcb31aa3b3894536ee8ccbb63fdd39131b45679c550f013eb5f06418c488c",
       "rc6-paper-rearm.yml": "d3e1c6862626caa0164cfcf7564223e6cd6b312d320acba021b39f5af54136b1"
     }
+  },
+  "source_hold_revision_20261227": {
+    "schema": "rc6.hold-source-revision.v1",
+    "baseline_candidate_sha": "cb7ab710cacc084e0848da9f69062e39b67036be",
+    "reason": "Source-only retirement and explicit manual HOLD without old release branch trigger; no remote workflow activation.",
+    "replacement_sha256": {
+      "ci.yml": "cbb48aca16cc821548f888caf844daa3bfd203c144be227b2a35e3306f039788",
+      "porota-predeploy-v2.yml": "b3e18d3075dea483cca2312b68ccfe327b8faf48b51756da44d6612a42a870cb",
+      "porota-deploy-v2-promote.yml": "079bef9c59fa840adf800766844d6c8d97f36fc9d8f46348cd6c07c0760ef9f9",
+      "porota-rootless-host.yml": "914cc2f38fde1c35337f77cd4ab0ab284f043977af3e721be22eec4265d457ec"
+    }
+  },
+  "source_hold_visual_revision_20261227": {
+    "schema": "rc6.hold-visual-revision.v1",
+    "path": "porota-predeploy-v2.yml",
+    "previous_sha256": "b3e18d3075dea483cca2312b68ccfe327b8faf48b51756da44d6612a42a870cb",
+    "current_sha256": "94e3ff5a844038b6f8a718a270f1d88297f8f44220cf675f725e83e860a50698",
+    "reason": "Exact native IOL observation producer paths added to Chromium impact. No trigger, gate or host authority changes."
+  },
+  "source_hold_credential_scope_revision_20261227": {
+    "schema": "rc6.hold-credential-scope-revision.v1",
+    "baseline_candidate_sha": "e165197d8fa7f3a0d93a962341ee821dce4edc91",
+    "reason": "Scope all held host jobs to production and distinct new credential names; unchanged literal HOLD; no access provisioning or remote revocation claim.",
+    "previous_sha256": {
+      "porota-deploy-v2-promote.yml": "079bef9c59fa840adf800766844d6c8d97f36fc9d8f46348cd6c07c0760ef9f9",
+      "porota-rootless-host.yml": "914cc2f38fde1c35337f77cd4ab0ab284f043977af3e721be22eec4265d457ec",
+      "rc6-paper-rearm.yml": "d3e1c6862626caa0164cfcf7564223e6cd6b312d320acba021b39f5af54136b1"
+    },
+    "replacement_sha256": {
+      "porota-deploy-v2-promote.yml": "256aadb0c735cb2b4f834943188ab02ceb55acd1c4de03209c10855146976876",
+      "porota-rootless-host.yml": "eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d",
+      "rc6-paper-rearm.yml": "32e50ba4ec76ae0207f69e2714f0877d2791414c245285b53a209a5b6dcee515"
+    }
+  },
+  "source_hold_security_metadata_revision_20261227": {
+    "schema": "rc6.hold-security-metadata-revision.v1",
+    "baseline_candidate_sha": "3ee70a6429618a33e214a97fe30327f64a684402",
+    "role": "SECURITY_ROTATION_METADATA",
+    "path": ".github/workflows/rc6-security-rotation-metadata-readonly.yml",
+    "observer_path": "scripts/rc6_rotation_metadata_observer.py",
+    "workflow_sha256": "a0bef6861ab7432ceb8a57ee9b182892adfa5428db0eca2b5477a897e0bed54f",
+    "observer_sha256": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
+    "reason": "Protected-main GitHub metadata observation only; no guest access, credentials, approval or release authority; every exit HOLD."
   }
 }

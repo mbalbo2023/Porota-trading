@@ -17,7 +17,8 @@ from scripts.rc6_ci_junit_quorum import verify_junit
 
 OVERLAY = Path("/run/rc6-archive-sdk")
 POLICY = Path("ops/policy/sdk-archive-tests.json")
-SDK = {"ppi-client": ("ppi_client", "1.3.0"), "signalrcoreppi": ("signalrcore", "0.9.2")}
+SDK = {"ppi-client": ("ppi_client", "1.3.0"), "signalrcoreppi": ("signalrcore", "0.9.2"),
+       "requests-toolbelt": ("requests_toolbelt", "1.0.0")}
 ROOTS = frozenset({*(module for module, _ in SDK.values()), "signalrcoreppi"})
 _SCOPE_ENV = "RC6_CI_SDK_SCOPE"
 _SCOPE_RECEIPT = "RC6_CI_SDK_SCOPE_RECEIPT"

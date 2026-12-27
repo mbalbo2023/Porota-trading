@@ -1,8 +1,8 @@
-"""Policy gates: evaluate always; only explicitly promoted BINDING has blocking authority.
+"""Policy authority and pure verdicts for native admission/read-only analysis.
 
-SHADOW/OBSERVATION modes always persist a counterfactual verdict.  When a
-policy is explicitly BINDING, missing evidence is itself fail-closed rather
-than silently treated as PASS.
+Only an explicitly authorized BINDING mode can veto. Nonbinding policies
+are deferred by the native admission owner; this pure evaluator is also used
+for bounded offline context. Missing binding evidence fails closed.
 """
 from __future__ import annotations
 import os
@@ -13,10 +13,14 @@ EXPECTANCY_ENV = "PAPER_EXPECTANCY_POLICY"
 REGIME_ENV = "PAPER_MARKET_REGIME_POLICY"
 SECTOR_ENV = "PAPER_SECTOR_CONCENTRATION_POLICY"
 SECTOR_LIMIT_ENV = "PAPER_MAX_POSITIONS_PER_SECTOR"
+AUTHORITY_MODES = frozenset({"BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "OFF"})
 
 
 def _mode(name, default):
-    return str(os.getenv(name, default) or default).strip().upper()
+    mode = str(os.getenv(name, default) or default).strip().upper()
+    if mode not in AUTHORITY_MODES:
+        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID")
+    return mode
 
 
 def _d(value, label):
@@ -85,13 +89,13 @@ def _authorized_gate(verdict, authority):
 
 def evaluate(*, expectancy_samples=None, breadth=None, sectors=None,
              candidate_sector=None, sector_limit=None):
+    modes = active_policies()
     gates = {
-        "expectancy": _authorized_gate(expectancy_verdict(expectancy_samples),
-                                       _mode(EXPECTANCY_ENV, "OBSERVATION_ONLY")),
-        "regime": _authorized_gate(regime_verdict(breadth),
-                                   _mode(REGIME_ENV, "ALERT_ONLY")),
-        "sector": _authorized_gate(sector_verdict(sectors, candidate_sector, limit=sector_limit),
-                                   _mode(SECTOR_ENV, "BINDING")),
+        "expectancy": _authorized_gate(expectancy_verdict(expectancy_samples), modes["expectancy"]),
+        "regime": _authorized_gate(regime_verdict(breadth), modes["regime"]),
+        "sector": _authorized_gate(sector_verdict(sectors, candidate_sector,
+            limit=modes["sector_limit"] if sector_limit is None else sector_limit),
+            modes["sector_concentration"]),
     }
     reason = next((g["execute_reason"] for g in gates.values() if g["execute_block"]), "")
     return {
@@ -104,9 +108,15 @@ def evaluate(*, expectancy_samples=None, breadth=None, sectors=None,
 
 
 def active_policies():
+    try:
+        limit = int(os.getenv(SECTOR_LIMIT_ENV, "2"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID") from exc
+    if limit < 1:
+        raise ValueError("POLICY_AUTHORITY_CONFIG_INVALID")
     return {
         "expectancy": _mode(EXPECTANCY_ENV, "OBSERVATION_ONLY"),
         "regime": _mode(REGIME_ENV, "ALERT_ONLY"),
         "sector_concentration": _mode(SECTOR_ENV, "BINDING"),
-        "sector_limit": int(os.getenv(SECTOR_LIMIT_ENV, "2")),
+        "sector_limit": limit,
     }

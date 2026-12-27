@@ -11,7 +11,7 @@ from be_paper_engine import PaperStore
 from rc6_iol_market_gateway import IOLGatewayMarketReader
 from rc6_iol_trade_stream import last_trade
 from tests.test_rc6_iol_migration_offhost import AT, GGAL, open_fixture_iol_gateway, register
-from tests.test_rc6_ppi_gateway_family_ready import ReplayClock, _preopen
+from tests.fixtures.rc6_paper_admission_fixtures import ReplayClock, _preopen
 
 
 STAMP = AT.isoformat()

@@ -10,7 +10,6 @@ import pytest
 from rc6_portfolio import REVIEW, review_horizon, attribution
 from rc6_trader_dashboard.projection import Store
 from rc6_trader_dashboard.routes import build_page
-from rc6_trader_dashboard.family_execution import _row
 from bs_instrument_contracts import FAMILIES
 
 
@@ -86,16 +85,6 @@ def test_authenticated_portfolio_selection_and_stale_cursor(tmp_path):
         assert not path.exists()
 
 
-def test_rejected_issuer_schedule_never_claims_an_amount():
-    case = dict(family="OBLIGACIONES", instrument="YM42O", state="HOLD", reason="FI_SHADOW_ISSUER_MATURITY_CONFLICT",
-                detail={"investment_review": {"status":"CONTRADICTION","payment_currency":"USD",
-                   "quote_currency":"ARS","next_payment_date":"2030-01-01","next_payment_per_vn":"999",
-                   "sources":["https://example.org/prospectus","data:,x"]},
-                   "projected_payment":{"amount":"999","currency":"USD","payment_date":"2030-01-01"}})
-    r = _row(case, datetime.now(timezone.utc))
-    assert "proyectado" not in r["reason_label"] and "projected_flow" not in r
-    assert all("999" not in s for s in r["investment_lines"])
-    assert r["investment_sources"] == ["https://example.org/prospectus"]
 
 
 def test_family_cards_label_shared_desks_without_claiming_a_family_only_filter(tmp_path):
@@ -114,6 +103,7 @@ def test_family_cards_label_shared_desks_without_claiming_a_family_only_filter(t
             link = view.select_one(f"#invest-{family} a[href='{path}']")
             assert link and link.get_text(strip=True) == label
     for family in ("FCI", "LETRAS", "BONOS", "OBLIGACIONES", "CAUCIONES"):
-        link = view.select_one(f"#invest-{family} a[href^='/trading?family_view=motores']")
-        assert link and link.get_text(strip=True).startswith("Motor de ")
-        assert parse_qs(urlsplit(link["href"]).query)["family"] == [family]
+        path = "/trading/tesoreria" if family == "FCI" else "/trading/cauciones" if family == "CAUCIONES" else "/trading/renta-fija"
+        link = view.select_one(f"#invest-{family} a[href='{path}']")
+        assert link and link.get_text(strip=True).startswith("Mesa PAPER · ")
+    assert not view.select("a[href*='family_view=motores']")

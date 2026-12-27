@@ -1,7 +1,6 @@
 """A358 deterministic tests; no GitHub network and no broker calls."""
 import json
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -9,8 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_schedule_watchdog as a358
+from scripts import rc6_schedule_watchdog as a358
 
 
 def at(hour, minute):

@@ -6,6 +6,8 @@ This module has no broker clients, order routes or write-capable connection.
 """
 from __future__ import annotations
 
+from rc6_iol_observation_paths import observation_root, CONTAINER_ROOT, cache_path
+
 import json
 import os
 from copy import deepcopy
@@ -221,8 +223,8 @@ def _file_summary(path, kind):
 
 def iol_truth(*, quote_payload: dict[str, Any] | None = None,
               family_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    quote_path = Path(os.getenv("POROTA_IOL_SHADOW_CACHE_PATH", "/app/data/market/iol_shadow_latest.json"))
-    family_path = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/app/data/market")) / "iol_family_reference_latest.json"
+    quote_path = cache_path()
+    family_path = observation_root(CONTAINER_ROOT) / "iol_family_reference_latest.json"
     return {"source": "IOL cache by section",
             "allowed_states": ["LIVE", "CACHE_FRESH", "CACHE_STALE", "SOURCE_UNAVAILABLE", "REFERENCE_ONLY", "SCOPE_UNVERIFIED"],
             "quotes": _file_summary(quote_path, "quotes") if quote_payload is None else _quote_summary(quote_payload),

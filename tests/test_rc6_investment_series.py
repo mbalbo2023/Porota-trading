@@ -25,7 +25,7 @@ RETURNS = ["return_1m_pct", "return_3m_pct", "return_12m_pct"]
 def archive(tmp_path, monkeypatch):
     path = tmp_path / "history.db"
     monkeypatch.setenv("HIST_DB_PATH", str(path))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path / "market"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path / "market"))
     with sqlite3.connect(path) as db:
         db.executescript(DDL)
     return path

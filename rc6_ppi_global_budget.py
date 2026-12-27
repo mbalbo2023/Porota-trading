@@ -348,7 +348,7 @@ def _ledger_snapshot(database, *, deadline=None):
         end = min(end, deadline)
     if time.monotonic() >= end:
         raise ValueError("PPI_BUDGET_LEDGER_DEADLINE_EXHAUSTED")
-    from rc6_shadow_runtime.source_reads import source_connection
+    from rc6_native_source_reads import source_connection
     with source_connection(database, deadline=end) as (connection, _):
         connection.execute("PRAGMA busy_timeout=5")
         # Preserve the original 100000-VM-step ceiling while checking time
@@ -2483,54 +2483,10 @@ class RuntimePPIBudget:
             self.budget.policy = validate_policy(baseline_budget_policy(previous,
                 opened_count=opened, as_of=self.clock(), environ=self.controller.environ))
             return self.budget
-        # Recheck the ledger at the send seam too. Controllers without a
-        # database are useful pure policy readers, but grant no wire authority
-        # to a runtime whose durable PAPER position count is unknown.
-        durable_opened = self._opened(None, deadline=deadline)
-        if durable_opened is None:
-            return self._blocked_activation(state, "CAPACITY_OPENED_LEDGER_UNVERIFIED", priority)
-        opened = 0
-        planned = {}
-        try:
-            report = self.controller.shadow_report()
-            if (report.get("capacity_policy", {}).get("configuration_fingerprint") == state["configuration_fingerprint"]
-                    and 0 <= (stamp(self.clock()) - stamp(report["as_of"])).total_seconds() <= state["global_budget"]["window_seconds"]):
-                keys = set()
-                for engine, plan in report.get("engines", {}).items():
-                    keys.update(tuple(k) for k in plan.get("opened_priority", []))
-                    rows = {tuple(r["identity"]): r for r in plan.get("telemetry", [])}
-                    for k in map(tuple, plan.get("selected", [])):
-                        if k in keys:
-                            continue
-                        row = rows.get(k, {})
-                        priority = "SCALPING_HOT" if row.get("state") == "HOT" and engine == "SCALPING" else "STRATEGY_HOT" if row.get("state") == "HOT" else "WARM" if row.get("state") == "WARM" else "DISCOVERY"
-                        demand = planned.setdefault(priority, {})
-                        for endpoint in state["engine_profiles"][engine]["profile"]["endpoints"]:
-                            demand[endpoint] = demand.get(endpoint, 0) + 1
-                opened = len(keys)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        # Reserve positions from the existing durable ledger too; unavailable
-        # shadow state cannot allow discovery to steal opened books.
-        opened = max(opened, durable_opened)
-        self.activation_contract = exit_capacity_contract(state, opened_count=opened)
-        if self.activation_contract["status"] != "READY":
-            return self._blocked_activation(state | {"exit_capacity": self.activation_contract},
-                "PPI_EXIT_CAPACITY_INSUFFICIENT", priority)
-        retention = exit_retention_preflight(self.database, state, opened_count=opened, as_of=self.clock())
-        self.activation_contract["receipt_retention_runtime"] = retention
-        if retention["status"] != "READY":
-            self.activation_contract["status"] = "ACTIVATION_BLOCKED_EXIT_CAPACITY"
-            self.activation_contract["reason_codes"] += retention["reason_codes"]
-            return self._blocked_activation(state | {"exit_capacity": self.activation_contract},
-                retention["reason_codes"][0], priority)
-        policy = budget_policy(state, opened_count=opened, planned_reservations=planned)
-        if self.budget is None:
-            protected = [self.database, *self.controller.input_paths]
-            self.budget = GlobalPPIBudget(self.path, policy, clock=self.clock, protected=protected)
-        else:
-            self.budget.policy = validate_policy(policy)
-        return self.budget
+        # Even an injected or malformed formerly approved state is not wire
+        # authority. Preserve only the existing bounded committed EXIT floor
+        # and never open an experimental report or construct a new lease.
+        return self._blocked_activation(state, "CAPACITY_RETIRED_MODE", priority)
 
     def acquire(self, endpoint, *, consumer="UNSCOPED", priority="DISCOVERY"):
         budget = self._current(priority=priority)

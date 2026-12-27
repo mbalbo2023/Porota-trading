@@ -16,17 +16,12 @@ import re
 import tokenize
 
 POLICY = Path("ops/policy/rc6-architecture-import-debt-v1.json")
-SCHEMA = "rc6.architecture-import-debt.v1"
-FRONTIER_POLICY = Path("ops/policy/rc6-paper-shadow-frontier-debt-v1.json")
-FRONTIER_SCHEMA = "rc6.paper-shadow-first-frontier-debt.v1"
-FRONTIER_METHOD = "FIRST_BOUNDARY_PLUS_PACKAGE_INITIALIZERS_AND_PACKAGED_PAPER_ROOTS_V1"
-FRONTIER_SOURCE = "e3d1e6737028aacec4e3277d3c851ad3225f39e1"
-FRONTIER_TREE = "f67f76a485e13a3b9e8fa50e5ad7cfd5f2ffe5c3"
+SCHEMA = "rc6.architecture-import-debt.v2"
 # Same scope in checkout and immutable /app: no dependency on .git.
 EXCLUDED = frozenset({"tests", "docs", "data", "build", "dist", "venv",
                       "model_cache", "sre_vector_db", "__pycache__", "htmlcov"})
 PAPER_OWNERS = frozenset({"PAPER_ENGINE", "PAPER_COMPOSITION"})
-SHADOW_OWNER = "SHADOW_ENGINE"
+PROTECTED_OWNERS = PAPER_OWNERS | {"POSTCLOSE_AUTHORITY", "POSTCLOSE_COMPOSITION"}
 MAIN_CONTROL_SOURCE = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
 MAIN_CONTROL_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
 
@@ -204,68 +199,16 @@ def cyclic_groups(owners, edges):
     return tuple(sorted(groups))
 
 
-def paper_shadow_edges(owners, edges):
-    return {edge for edge in edges
-            if owners[edge[0]] in PAPER_OWNERS and owners[edge[1]] == SHADOW_OWNER}
-
-
-def paper_shadow_frontier(owners, edges):
-    """First SHADOW entry in the possible-import graph, not runtime execution.
-
-    A root traverses any non-SHADOW owner. It stops at the first SHADOW
-    module on each path. Reverse reachability prunes paths that cannot enter
-    SHADOW; exact per-root nodes and union edges ratchet the whole corridor
-    without enumerating paths or allowing a new neutral hop to an old target.
-    """
-    adjacency, reverse = defaultdict(set), defaultdict(set)
-    frontier_sources = set()
-    for source, target in edges:
-        if owners[source] == SHADOW_OWNER:
-            continue
-        adjacency[source].add(target)
-        if owners[target] == SHADOW_OWNER:
-            frontier_sources.add(source)
-        else:
-            reverse[target].add(source)
-    reaches_boundary = set(frontier_sources)
-    pending = list(frontier_sources)
-    while pending:
-        for previous in reverse[pending.pop()]:
-            if previous not in reaches_boundary:
-                reaches_boundary.add(previous)
-                pending.append(previous)
-    boundaries, corridor_edges, corridor_reach = set(), set(), set()
-    for origin in reaches_boundary:
-        if owners[origin] not in PAPER_OWNERS:
-            continue
-        reached = {origin}
-        pending = [origin]
-        while pending:
-            source = pending.pop()
-            corridor_reach.add((origin, source))
-            for target in adjacency[source]:
-                if owners[target] == SHADOW_OWNER:
-                    boundaries.add((origin, source, target))
-                elif target in reaches_boundary:
-                    corridor_edges.add((source, target))
-                    if target not in reached:
-                        reached.add(target)
-                        pending.append(target)
-    return boundaries, corridor_edges, corridor_reach
-
-
 def paper_reachable_unresolved_neutral(owners, edges, unresolved):
-    """Recognized unresolved import sites reachable before any SHADOW module.
+    """Recognized unresolved imports reachable through any PAPER bridge.
 
-    Existing engine_dynamic_debt covers PAPER/SHADOW owners themselves.
-    A non-engine bridge must not introduce an unresolved import which could
-    conceal the target. This is a strict zero baseline, not a general ban on
-    Python reflection or a claim to recognize every dynamic loader.
+    The strict zero baseline does not claim to recognize all Python
+    reflection. The separate postclose authority guard consumes this same
+    inventory, including package-initializer edges, with no path exceptions.
     """
     adjacency = defaultdict(set)
     for source, target in edges:
-        if owners[source] != SHADOW_OWNER and owners[target] != SHADOW_OWNER:
-            adjacency[source].add(target)
+        adjacency[source].add(target)
     reached = {path for path, owner in owners.items() if owner in PAPER_OWNERS}
     pending = list(reached)
     while pending:
@@ -278,76 +221,10 @@ def paper_reachable_unresolved_neutral(owners, edges, unresolved):
                   and kind in {"__import__", "importlib.import_module"})
 
 
-def frontier_debt_sets(debt):
-    boundaries = {(origin, source, target)
-                  for record in debt.get("groups", [])
-                  for origin in record["origins"]
-                  for source, target in record["first_edges"]}
-    corridor_reach = {(origin, node)
-                      for record in debt.get("groups", [])
-                      for origin in record["origins"]
-                      for node in record["corridor_nodes"]}
-    return boundaries, {tuple(edge) for edge in debt.get("corridor_edges", [])}, corridor_reach
-
-
 def _exact_path(path):
     return (isinstance(path, str) and path.endswith(".py")
             and not any(char in path for char in "*?[]\\")
             and all(part not in {"", ".", ".."} for part in path.split("/")))
-
-
-def validate_frontier_debt(debt, policy):
-    """Require explicit pinned path identities; never a wildcard owner allowlist."""
-    if (not isinstance(debt, dict) or debt.get("schema") != FRONTIER_SCHEMA
-            or debt.get("id") != "ARCH-PAPER-SHADOW-FIRST-FRONTIER-001"
-            or debt.get("method") != FRONTIER_METHOD
-            or debt.get("baseline_source_sha") != FRONTIER_SOURCE
-            or debt.get("baseline_tree") != FRONTIER_TREE
-            or not isinstance(debt.get("reason"), str) or not debt["reason"]
-            or not isinstance(debt.get("owners"), dict)
-            or not isinstance(debt.get("groups"), list)
-            or not isinstance(debt.get("corridor_edges"), list)):
-        raise ValueError("ARCHITECTURE_FRONTIER_DEBT_SCHEMA")
-    pinned = debt["owners"]
-    if any(not _exact_path(path) or owner != ownership(path, policy)
-           for path, owner in pinned.items()):
-        raise ValueError("ARCHITECTURE_FRONTIER_OWNER_INVALID")
-
-    def valid_edges(values):
-        return (isinstance(values, list)
-                and all(isinstance(edge, list) and len(edge) == 2
-                        and all(_exact_path(path) and path in pinned for path in edge)
-                        for edge in values)
-                and len(values) == len(set(map(tuple, values))))
-
-    if not valid_edges(debt["corridor_edges"]) or any(
-            pinned[source] == SHADOW_OWNER or pinned[target] == SHADOW_OWNER
-            for source, target in debt["corridor_edges"]):
-        raise ValueError("ARCHITECTURE_FRONTIER_CORRIDOR_EDGE_INVALID")
-    origins_seen = set()
-    for record in debt["groups"]:
-        if (not isinstance(record, dict)
-                or not isinstance(record.get("origins"), list) or not record["origins"]
-                or any(not _exact_path(origin) or pinned.get(origin) not in PAPER_OWNERS
-                       for origin in record["origins"])
-                or not isinstance(record.get("corridor_nodes"), list)
-                or not valid_edges(record.get("first_edges"))
-                or not record["first_edges"]
-                or any(not _exact_path(node) or node not in pinned
-                       or pinned[node] == SHADOW_OWNER for node in record["corridor_nodes"])):
-            raise ValueError("ARCHITECTURE_FRONTIER_ROOT_INVALID")
-        origins, nodes = set(record["origins"]), set(record["corridor_nodes"])
-        if (len(origins) != len(record["origins"]) or origins_seen & origins
-                or not origins <= nodes or len(nodes) != len(record["corridor_nodes"])
-                or any(source not in nodes or pinned[target] != SHADOW_OWNER
-                       for source, target in record["first_edges"])):
-            raise ValueError("ARCHITECTURE_FRONTIER_FIRST_EDGE_INVALID")
-        origins_seen.update(origins)
-    boundaries, corridor_edges, corridor_reach = frontier_debt_sets(debt)
-    all_paths = {path for records in (boundaries, corridor_edges, corridor_reach)
-                 for record in records for path in record}
-    if set(pinned) != all_paths:
-        raise ValueError("ARCHITECTURE_FRONTIER_UNUSED_OWNER")
 
 
 def compare(root, policy, *, detail=False):
@@ -367,44 +244,31 @@ def compare(root, policy, *, detail=False):
             if (owners.get(path) != "HOST_CONTROL" or not file.is_file()
                     or file.is_symlink() or hashlib.sha256(file.read_bytes()).hexdigest() != expected):
                 control_drift.append(path)
-    actual_paper_shadow = paper_shadow_edges(owners, edges)
-    frontier_debt = policy.get("paper_shadow_frontier_debt", {})
-    frontier_graph = edges | initializers
-    actual_frontier, actual_corridor, actual_reach = paper_shadow_frontier(owners, frontier_graph)
-    unresolved_neutral = paper_reachable_unresolved_neutral(owners, frontier_graph, unresolved)
-    allowed_frontier, allowed_corridor, allowed_reach = frontier_debt_sets(frontier_debt)
-    allowed_paper_shadow = {tuple(item["edge"]) for item in policy["paper_shadow_debt"]}
+    unresolved_neutral = paper_reachable_unresolved_neutral(owners, edges | initializers, unresolved)
     actual_dynamic = {key: count for key, count in unresolved.items()
-                      if owners[key[0]] in PAPER_OWNERS | {SHADOW_OWNER}}
+                      if owners[key[0]] in PROTECTED_OWNERS}
+    protected = {path: owner for path, owner in owners.items() if owner in PROTECTED_OWNERS}
     allowed_dynamic = {(item["path"], item["kind"]): item["count"]
                        for item in policy["engine_dynamic_debt"]}
+    pinned = policy.get("protected_owner_pins", protected)
     issues = {
         "new_cyclic_edges": sorted(actual_cycles - allowed_cycles),
         "inherited_control_blob_drift": sorted(control_drift),
-        "new_paper_shadow_edges": sorted(actual_paper_shadow - allowed_paper_shadow),
-        "new_paper_shadow_first_boundaries": sorted(actual_frontier - allowed_frontier),
         "paper_reachable_unresolved_neutral_sites": unresolved_neutral,
-        "retired_paper_shadow_first_boundaries": sorted(allowed_frontier - actual_frontier),
-        "new_paper_shadow_corridor_edges": sorted(actual_corridor - allowed_corridor),
-        "retired_paper_shadow_corridor_edges": sorted(allowed_corridor - actual_corridor),
-        "new_paper_shadow_corridor_reach": sorted(actual_reach - allowed_reach),
-        "retired_paper_shadow_corridor_reach": sorted(allowed_reach - actual_reach),
-        "paper_shadow_frontier_owner_drift": sorted(
-            (path, expected, owners.get(path)) for path, expected in frontier_debt.get("owners", {}).items()
-            if owners.get(path) != expected),
+        "protected_owner_drift": sorted((path, pinned.get(path), protected.get(path))
+                     for path in set(pinned) | set(protected) if pinned.get(path) != protected.get(path)),
         "new_engine_dynamic_sites": sorted((path, kind, count) for (path, kind), count
                                            in actual_dynamic.items()
                                            if count > allowed_dynamic.get((path, kind), 0)),
         # Retire debt entries in the same reviewed change as their removal;
         # otherwise a reintroduced edge could pass without review.
         "retired_cyclic_edges": sorted(allowed_cycles - actual_cycles),
-        "retired_paper_shadow_edges": sorted(allowed_paper_shadow - actual_paper_shadow),
         "retired_engine_dynamic_sites": sorted((path, kind, count) for (path, kind), count
                                                 in allowed_dynamic.items()
                                                 if count > actual_dynamic.get((path, kind), 0)),
     }
     receipt = {
-        "schema": "rc6.architecture-import-inventory.v1",
+        "schema": "rc6.architecture-import-inventory.v2",
         "scope": "STATIC_FIRST_PARTY_POSSIBLE_IMPORTS_NOT_RUNTIME_CLOSURE",
         "status": "REVIEW_REQUIRED" if any(issues.values()) else "PASS",
         "modules": len(owners),
@@ -419,15 +283,9 @@ def compare(root, policy, *, detail=False):
         "inherited_control_cycle_edges": sum(len(item["edges"]) for item in control_groups),
         "cycle_members": sum(len(group) for group, _ in actual_groups),
         "cyclic_edges": len(actual_cycles),
-        "paper_shadow_edges": len(actual_paper_shadow),
-        "paper_shadow_frontier_method": FRONTIER_METHOD,
-        "paper_shadow_implicit_package_edges": len(initializers - edges),
+        "implicit_package_edge_count": len(initializers - edges),
+        "protected_owned_modules": len(protected),
         "paper_reachable_unresolved_neutral_sites": sum(count for _, _, count in unresolved_neutral),
-        "paper_shadow_first_target_pairs": len({(origin, target)
-                                                  for origin, _, target in actual_frontier}),
-        "paper_shadow_first_boundaries": len(actual_frontier),
-        "paper_shadow_corridor_edges": len(actual_corridor),
-        "paper_shadow_corridor_reach": len(actual_reach),
         "unresolved_dynamic_sites": [
             {"path": path, "kind": kind, "count": count}
             for (path, kind), count in sorted(unresolved.items())
@@ -441,21 +299,32 @@ def compare(root, policy, *, detail=False):
     return receipt
 
 
+def _unique_keys(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("ARCHITECTURE_DEBT_JSON_KEY_DUPLICATED")
+        values[key] = value
+    return values
+
+
 def load_policy(root):
-    policy = json.loads((Path(root) / POLICY).read_text(encoding="utf-8"))
-    if policy.get("schema") != SCHEMA or any(
-        not isinstance(policy.get(field), str) or not re.fullmatch(r"[0-9a-f]{40}", policy[field])
-        for field in ("baseline_source_sha", "baseline_tree")
-    ):
+    policy = json.loads((Path(root) / POLICY).read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    required = {"schema", "baseline_source_sha", "baseline_tree", "scope", "ownership_rules",
+                "cycle_debt", "engine_dynamic_debt", "inherited_control_cycle_debt", "protected_owner_pins"}
+    if (not isinstance(policy, dict) or set(policy) != required or policy.get("schema") != SCHEMA
+            or any(not isinstance(policy.get(field), str) or not re.fullmatch(r"[0-9a-f]{40}", policy[field])
+                   for field in ("baseline_source_sha", "baseline_tree"))
+            or not isinstance(policy.get("scope"), str) or not policy["scope"]):
         raise ValueError("ARCHITECTURE_DEBT_SCHEMA")
     ids = []
-    for key in ("ownership_rules", "cycle_debt", "paper_shadow_debt", "engine_dynamic_debt",
-                "inherited_control_cycle_debt"):
-        values = policy.get(key, []) if key == "inherited_control_cycle_debt" else policy[key]
+    for key in ("ownership_rules", "cycle_debt", "engine_dynamic_debt", "inherited_control_cycle_debt"):
+        values = policy[key]
         if not isinstance(values, list):
             raise ValueError("ARCHITECTURE_DEBT_POLICY")
         for item in values:
-            if not item.get("id") or not item.get("reason"):
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]
+                    or not isinstance(item.get("reason"), str) or not item["reason"]):
                 raise ValueError("ARCHITECTURE_DEBT_ID_OR_RATIONALE")
             ids.append(item["id"])
     if len(ids) != len(set(ids)):
@@ -463,41 +332,50 @@ def load_policy(root):
     for rule in policy["ownership_rules"]:
         if (not isinstance(rule.get("owner"), str) or not rule["owner"]
                 or not isinstance(rule.get("patterns"), list) or not rule["patterns"]
+                or type(rule.get("root_only", False)) is not bool
                 or any(not isinstance(pattern, str) or not pattern for pattern in rule["patterns"])):
             raise ValueError("ARCHITECTURE_OWNERSHIP_RULE_INVALID")
+    pinned = policy["protected_owner_pins"]
+    if (not isinstance(pinned, dict)
+            or any(not _exact_path(path) or not isinstance(owner, str) or owner not in PROTECTED_OWNERS or ownership(path, policy) != owner
+                   for path, owner in pinned.items())):
+        raise ValueError("ARCHITECTURE_PROTECTED_OWNER_INVALID")
+
+    def validated_edges(group):
+        members, edges = group.get("members"), group.get("edges")
+        if (not isinstance(members, list) or len(members) < 2
+                or any(not _exact_path(member) for member in members) or len(set(members)) != len(members)
+                or not isinstance(edges, list) or not edges
+                or any(not isinstance(edge, list) or len(edge) != 2
+                       or any(not _exact_path(path) for path in edge) or edge[0] == edge[1] for edge in edges)):
+            raise ValueError("ARCHITECTURE_DEBT_EDGE_INVALID")
+        if {path for edge in edges for path in edge} != set(members):
+            raise ValueError("ARCHITECTURE_CYCLE_DEBT_INVALID")
+        return [tuple(edge) for edge in edges]
+
     all_cycles = []
     for group in policy["cycle_debt"]:
+        all_cycles.extend(validated_edges(group))
+    for group in policy["inherited_control_cycle_debt"]:
+        group_edges = validated_edges(group)
         members = set(group["members"])
-        if len(members) < 2 or any(len(edge) != 2 or not set(edge) <= members for edge in group["edges"]):
-            raise ValueError("ARCHITECTURE_CYCLE_DEBT_INVALID")
-        all_cycles.extend(tuple(edge) for edge in group["edges"])
-    for group in policy.get("inherited_control_cycle_debt", []):
-        members = set(group["members"])
-        fingerprints = group["sha256"]
-        if (group.get("source_sha") != MAIN_CONTROL_SOURCE
-                or group.get("source_tree") != MAIN_CONTROL_TREE
-                or len(members) < 2
+        fingerprints = group.get("sha256")
+        if (group.get("source_sha") != MAIN_CONTROL_SOURCE or group.get("source_tree") != MAIN_CONTROL_TREE
                 or not isinstance(fingerprints, dict) or set(fingerprints) != members
                 or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                        for value in fingerprints.values())
-                or any(ownership(path, policy) != "HOST_CONTROL" for path in members)
-                or any(len(edge) != 2 or not set(edge) <= members for edge in group["edges"])):
+                or any(ownership(path, policy) != "HOST_CONTROL" for path in members)):
             raise ValueError("ARCHITECTURE_INHERITED_CONTROL_DEBT_INVALID")
-        all_cycles.extend(tuple(edge) for edge in group["edges"])
-    boundaries = [tuple(item["edge"]) for item in policy["paper_shadow_debt"]]
-    dynamics = [(item["path"], item["kind"]) for item in policy["engine_dynamic_debt"]]
-    for edge in all_cycles + boundaries:
-        if len(edge) != 2 or any(not isinstance(path, str) or not path.endswith(".py")
-                                  or any(char in path for char in "*?[]") for path in edge):
-            raise ValueError("ARCHITECTURE_DEBT_EDGE_INVALID")
-    if any(len(items) != len(set(items)) for items in (all_cycles, boundaries, dynamics)):
+        all_cycles.extend(group_edges)
+    dynamics = []
+    for item in policy["engine_dynamic_debt"]:
+        if (not _exact_path(item.get("path")) or ownership(item["path"], policy) not in PROTECTED_OWNERS
+                or item.get("kind") not in {"__import__", "importlib.import_module", "RELATIVE_IMPORT_OUTSIDE_PACKAGE"}
+                or type(item.get("count")) is not int or item["count"] <= 0):
+            raise ValueError("ARCHITECTURE_DYNAMIC_DEBT_INVALID")
+        dynamics.append((item["path"], item["kind"]))
+    if any(len(items) != len(set(items)) for items in (all_cycles, dynamics)):
         raise ValueError("ARCHITECTURE_DEBT_DUPLICATED")
-    if any(type(item.get("count")) is not int or item["count"] <= 0
-           for item in policy["engine_dynamic_debt"]):
-        raise ValueError("ARCHITECTURE_DYNAMIC_DEBT_INVALID")
-    debt = json.loads((Path(root) / FRONTIER_POLICY).read_text(encoding="utf-8"))
-    validate_frontier_debt(debt, policy)
-    policy["paper_shadow_frontier_debt"] = debt
     return policy
 
 

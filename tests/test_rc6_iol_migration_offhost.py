@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
+import builtins
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ from bm_exit_supervisor import PositionExitSupervisor
 from cu_history_store_v2_hf6 import Candle, append_candle, read_as_of
 from cv_history_store_adapter_hf6 import HistoricalStore
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly
-from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
 from rc6_iol_history_reference import ingest_daily_reference
 from rc6_iol_market_data import IOLMarketReader, iol_trade_stream_key
 from rc6_iol_market_gateway import (
@@ -218,17 +219,18 @@ def register(client, role, pid=None):
 
 def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypatch):
     import bv_paper_runtime as runtime
-    from rc6_performance.capture import CAPTURE_ENV
     from scripts.porota_rootless_host import runtime_environments
 
     database = tmp_path / "paper.db"
     monkeypatch.setenv("POROTA_RUNTIME_SCHEMA_READY", "0")
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(database))
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    observer, dashboard = runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "fixture"}, "a"*40, "b"*40,
-                                               provider="IOL_REST")
-    assert observer[CAPTURE_ENV] == "1" and CAPTURE_ENV not in dashboard
-    monkeypatch.setenv(CAPTURE_ENV, observer[CAPTURE_ENV])
+    retired_env = {"POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE": "1", "POROTA_RC6_SHADOW_ISOLATED": "1"}
+    observer, dashboard = runtime_environments(retired_env, {"DASHBOARD_ACCESS_TOKEN": "fixture", **retired_env},
+                                               "a"*40, "b"*40, provider="IOL_REST")
+    assert not (retired_env.keys() & observer.keys() or retired_env.keys() & dashboard.keys())
+    assert observer["PAPER_ECONOMIC_GATE_MODE"] == dashboard["PAPER_ECONOMIC_GATE_MODE"] == "REPORT_ONLY"
+    monkeypatch.setenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE", "1")
     monkeypatch.setenv("POROTA_PPI_DIRECT_REST_RECOVERY", "1")
     monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
     monkeypatch.setenv("PAPER_CAUCION_SWEEP_MODE", "ACTIVE_PAPER")
@@ -244,14 +246,13 @@ def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypa
     monkeypatch.setattr(runtime, "run_clock", inspect_clock)
     assert runtime.main([]) == 0
     operative = {"iol_gateway", "scanner", "exit_reader", "paper_operational_selector",
-                 "candles", "notifications", "intraday_scalping", "caucion_cash_sweep", "performance"}
-    assert set(controller) == operative | {"dynamic_shadow"}
+                 "candles", "notifications", "intraday_scalping", "caucion_cash_sweep"}
+    assert set(controller) == operative
     assert controller["iol_gateway"][-1] == "--iol-gateway-worker"
     assert controller["paper_operational_selector"][-1] == "--paper-operational-selector"
     assert controller["exit_reader"][-1] == "--exit-reader"
-    assert controller["performance"][-1] == "--performance-worker"
-    # Actual isolated composition: PAPER selection and EXIT remain present
-    # without any embedded SHADOW learner participating in the observer.
+    # The retired toggles cannot alter the native worker composition.
+    # Selection and exit keep their own PAPER authorities.
     monkeypatch.setenv("POROTA_RC6_SHADOW_ISOLATED", "1")
     controller.clear()
     assert runtime.main([]) == 0
@@ -260,6 +261,9 @@ def test_runtime_iol_profile_starts_local_workers_without_ppi(tmp_path, monkeypa
     assert controller["exit_reader"][-1] == "--exit-reader"
     with pytest.raises(ValueError, match="RC6_WORKER_MARKET_PROVIDER_MISMATCH"):
         runtime.main(["--ppi-gateway-worker"])
+    for role in ("--dynamic-shadow-worker", "--performance-worker"):
+        with pytest.raises(ValueError, match="Argumentos desconocidos"):
+            runtime.main([role])
     with PaperStore(str(database)).connect() as connection:
         assert tuple(connection.execute("SELECT mode,real_orders_sent FROM observer_state").fetchone()) == (
             "PRODUCTION_PAPER", 0)
@@ -401,7 +405,7 @@ def test_iol_scanner_phases_use_only_iol_and_hold_unqualified_trade_clock(tmp_pa
     monkeypatch.setattr(observer.signal, "signal", lambda *_: None)
     monkeypatch.setattr(observer.operations, "service_tick", lambda *_: None)
     monkeypatch.setattr(observer, "_public_probe", lambda *a, **kw: None)
-    monkeypatch.setattr(observer, "_publish_economic_shadow_health", lambda *_: None)
+    monkeypatch.setattr(observer, "_publish_economic_report_health", lambda *_: None)
 
     def unexpected_ppi(*args, **kwargs):
         pytest.fail("the IOL scanner reached a legacy PPI operation")
@@ -459,7 +463,7 @@ def test_iol_scanner_plan_respects_wire_limit_and_leaves_room_for_exit(
         tmp_path, monkeypatch, seconds, opened_count, owner_budget, batch_limit, selected_count):
     import bf_production_paper_observer as observer
     from be_paper_engine import PaperStore
-    from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+    from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
 
     keys = [(f"TEST{i}", "ACCIONES", GGAL[2], GGAL[3], GGAL[4]) for i in range(64)]
     store = PaperStore(tmp_path / "wire-budget.sqlite")
@@ -628,7 +632,7 @@ def test_local_etf_reference_bootstraps_read_scope_and_holds_until_cost_is_attri
     with store.connect() as connection:
         observed = connection.execute("""SELECT status,capability,metadata_json,last_seen_at
             FROM financial_instrument_catalog WHERE ticker='MERV'""").fetchone()
-        assert tuple(observed[:2]) == ("OBSERVED_SHADOW", "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED")
+        assert tuple(observed[:2]) == ("OBSERVED_REFERENCE", "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED")
         metadata = json.loads(observed[2])
         assert metadata["iol_book_sha256"] and metadata["iol_market_received_at"] == AT.isoformat()
         assert observed[3] == MERV_LISTING_KNOWN_AT
@@ -960,14 +964,14 @@ def replay_iol_spot_paper(tmp_path, monkeypatch, gateway, identity, *, price_sca
         monkeypatch.setattr(costs, "paper_cost_contract", replay_cost)
     broker = PaperBroker(store, clock_fn=lambda: transport.now.isoformat(), ai_mode="OFF",
                          initial_cash_by_currency={currency: "1000"} if currency in {"USD_MEP","USD_CCL"} else {},
-                         economics_mode="SHADOW", session_policy=PaperSessionPolicy(),
+                         economics_mode="REPORT_ONLY", session_policy=PaperSessionPolicy(),
                          admission_guard=paper_admission_guard)
     freeze = {"cutoff": (opening - timedelta(days=1)).isoformat(),
               "frozen_at": (opening - timedelta(minutes=10)).isoformat(), "session_open": opening.isoformat(),
               "rows": [{"identity": identity, "rank": 1, "tradeable": True, "tradeability_score": 1}]}
     profile = dict(session_open=opening, frozen={"payload": freeze, "digest": digest(freeze)},
                    market_provider="IOL_REST")
-    capacity = {"status": "SHADOW_RECOMMENDATION", "safe_limit": 8, "slots_by_endpoint": {"current": 8, "book": 8},
+    capacity = {"status": "PAPER_OPERATIONAL_CAPACITY", "mode": "PRODUCTION_PAPER", "safe_limit": 8, "slots_by_endpoint": {"current": 8, "book": 8},
                 "generated_at": opening.isoformat(), "expires_at": (AT + timedelta(hours=1)).isoformat(),
                 "measured_identities": [identity]}
     eligibility = read_runtime(store.path, as_of=opening)["catalog"]
@@ -2236,7 +2240,7 @@ def test_iol_scalping_native_consumes_interval_receipts_and_revokes_counter_rese
     # This fixture tests the full native receipt-to-fill path. Keep the general
     # engine SHADOW, but provide a synthetic target that genuinely covers the
     # exact cost contract and net reward/risk; production defaults stay intact.
-    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
     monkeypatch.setenv("PAPER_SCALPING_TARGET_GAIN_PCT", ".06")
     supervisor = PositionExitSupervisor(runtime.broker_from_environment(store),
                                         clock_fn=lambda: transport.now.isoformat())
@@ -2330,6 +2334,17 @@ def test_discovery_rechecks_the_exact_trade_at_rest_dispatch():
     assert received == [GGAL, GGAL]
 
 
+def _reject_retired_selection_imports(monkeypatch):
+    original = builtins.__import__
+
+    def checked(name, *args, **kwargs):
+        if name == "rc6_shadow_runtime" or name.startswith("rc6_shadow_runtime."):
+            pytest.fail("IOL dependency on the retired selection publisher")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", checked)
+
+
 @pytest.mark.parametrize("scenario", ["valid", "owner_changed", "expired", "missing", "no_hot"])
 def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_window(tmp_path, monkeypatch, scenario):
     import bu_instrument_catalog as catalog
@@ -2337,7 +2352,6 @@ def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_wind
     import rc6_iol_market_gateway as gateway
     from bl_candle_engine import init_schema
     from rc6_readonly_unix_transport import SharedFeedUnavailable
-    from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "scalping-ws-priority.sqlite")
     init_schema(store)
@@ -2363,8 +2377,7 @@ def test_iol_scalping_worker_prioritizes_stream_but_requires_rest_confirmed_wind
                 item.update(quote_at=AT.isoformat(), spread_bps=10)
         return observations
 
-    monkeypatch.setattr(persistence, "read_live_selection",
-                        lambda *a, **k: pytest.fail("Scalping selection belongs to the Gateway"))
+    _reject_retired_selection_imports(monkeypatch)
     monkeypatch.setattr(gateway, "connect_iol_gateway_reader",
                         lambda database, *, consumer: FakeScalpingStream(consumer, latest))
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
@@ -2409,7 +2422,7 @@ class FakeScalpingStream:
 @pytest.mark.parametrize("asset_reused", (False, True))
 def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
     from rc6_dynamic_universe.iol_capacity import cycle_evidence, paper_capacity, safe_iol_capacity
-    from rc6_dynamic_universe.live import run_shadow
+    from rc6_dynamic_universe.live import plan_observations
     from tests.test_rc6_dynamic_orchestrator import OPEN, catalog, frozen, identity, obs
 
     instruments = catalog(4)
@@ -2438,7 +2451,9 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
                   "observations": [observation], "rankings": freeze["payload"],
                   "safety": {"mode": "SIMULATION", "real_orders_sent": 0, "real_routes": "NOT_CALLED"},
                   "capacity_report": cycles[-3:], "frozen": {"SCALPING": freeze, "EQUITY_SPOT": freeze}}
-        checkpoint = run_shadow(bundle, previous=checkpoint)
+        checkpoint = plan_observations(bundle, previous=checkpoint)
+        assert checkpoint["mode"] == "OBSERVE_ONLY"
+        assert checkpoint["real_routes"] == "NOT_CALLED"
         row = checkpoint["engines"]["EQUITY_SPOT"]["telemetry"][0]
         if minute == 1:
             assert row["state"] == "DISCOVERY"
@@ -2464,9 +2479,8 @@ def test_iol_dynamic_capacity_uses_completed_live_cycle_evidence(asset_reused):
 
 
 @pytest.mark.parametrize("failure", [None, "stale", "future", "duplicate", "wrong_currency"])
-def test_iol_scanner_prioritizes_websocket_without_shadow_publication(tmp_path, monkeypatch, failure):
+def test_iol_scanner_prioritizes_websocket_without_retired_publication(tmp_path, monkeypatch, failure):
     import bf_production_paper_observer as scanner
-    from rc6_shadow_runtime import persistence
 
     store = PaperStore(tmp_path / "dynamic-scanner.sqlite")
     keys = [(f"TEST{i}", *GGAL[1:]) for i in range(32)]
@@ -2481,8 +2495,7 @@ def test_iol_scanner_prioritizes_websocket_without_shadow_publication(tmp_path, 
     monkeypatch.setattr(scanner, "INTERVAL", 60)
     monkeypatch.setattr(scanner, "ACTIVE_SYMBOL_LIMIT", 8)
     monkeypatch.setattr(scanner, "now_iso", lambda: AT.isoformat())
-    monkeypatch.setattr(persistence, "read_live_selection",
-                        lambda *a, **k: pytest.fail("Publication is outside the hot path"))
+    _reject_retired_selection_imports(monkeypatch)
     with store.connect() as db:
         db.execute("CREATE TABLE universe_cycle_metrics(id INTEGER PRIMARY KEY, cursor_after, detail)")
     trade_at = AT - timedelta(seconds=3)

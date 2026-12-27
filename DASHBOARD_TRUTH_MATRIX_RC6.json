@@ -1,6 +1,6 @@
 {
-  "registered_paths": 104,
-  "route_count": 106,
+  "registered_paths": 100,
+  "route_count": 102,
   "routes": [
     {
       "accessibility": "ARIA + foco + texto además de color + Voice Access",
@@ -15,7 +15,7 @@
         "paper_equity_by_currency",
         "paper_daily_risk",
         "paper_positions",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.dashboard",
       "family_dimension": "NOT_APPLICABLE",
@@ -51,7 +51,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.ai_decisions_dashboard",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -113,7 +113,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -175,7 +175,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -200,18 +200,13 @@
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
         "learning_history",
-        "validation_campaign",
         "safety"
       ],
       "canonical_view": "analitica/contrafactuales",
       "datasets": [
-        "counterfactual_learning_rc6.json",
-        "decision_evidence_latest.json",
+        "reports/counterfactual_learning.sqlite",
         "trade_gate_evaluations",
-        "paper_positions",
-        "committed historical economic_exit_lab",
-        "validation_milestones_rc6.json",
-        "validation_campaign_rc6.jsonl (proyección)"
+        "paper_positions"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -223,45 +218,12 @@
       ],
       "mode_authority": "observer_state",
       "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas",
+      "pagination": "Contrafácticos de cierre paginados",
       "path": "/analitica/contrafactuales",
       "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
       "ready_counter_authority": "NOT_APPLICABLE",
       "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
       "title_or_surface": "Analítica > Aprendizaje",
-      "write_route": false
-    },
-    {
-      "accessibility": "ARIA + foco + texto además de color + Voice Access",
-      "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
-      "canonical_concepts": [
-        "history",
-        "learning_history"
-      ],
-      "canonical_view": "analitica/experimentos",
-      "datasets": [
-        "paper_positions",
-        "history_canonical_v2",
-        "production_history",
-        "report_registry",
-        "committed SHADOW generation adapter"
-      ],
-      "endpoint": "rc6_trader_dashboard.routes.endpoint",
-      "family_dimension": "NOT_APPLICABLE",
-      "kind": "VISIBLE_SURFACE",
-      "legacy_compatible_alias": false,
-      "locale": "es-AR",
-      "methods": [
-        "GET"
-      ],
-      "mode_authority": "observer_state",
-      "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Máximo 10 filas visibles + Mostrar más",
-      "path": "/analitica/experimentos",
-      "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
-      "ready_counter_authority": "NOT_APPLICABLE",
-      "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Analítica > Experimentos",
       "write_route": false
     },
     {
@@ -277,7 +239,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -310,7 +272,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -343,7 +305,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -376,7 +338,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -1033,18 +995,13 @@
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
         "learning_history",
-        "validation_campaign",
         "safety"
       ],
       "canonical_view": "analitica/contrafactuales",
       "datasets": [
-        "counterfactual_learning_rc6.json",
-        "decision_evidence_latest.json",
+        "reports/counterfactual_learning.sqlite",
         "trade_gate_evaluations",
-        "paper_positions",
-        "committed historical economic_exit_lab",
-        "validation_milestones_rc6.json",
-        "validation_campaign_rc6.jsonl (proyección)"
+        "paper_positions"
       ],
       "endpoint": "o_dashboard.blog_de_aprendizaje",
       "family_dimension": "NOT_APPLICABLE",
@@ -1056,7 +1013,7 @@
       ],
       "mode_authority": "observer_state",
       "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Contrafácticos paginados; 12 hitos M0–M11 y hasta 10 jornadas",
+      "pagination": "Contrafácticos de cierre paginados",
       "path": "/aprendizaje",
       "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
       "ready_counter_authority": "NOT_APPLICABLE",
@@ -1079,7 +1036,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.config_editor",
       "family_dimension": "NOT_APPLICABLE",
@@ -1114,7 +1071,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.config_save",
       "family_dimension": "NOT_APPLICABLE",
@@ -1149,7 +1106,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.logs_dashboard",
       "family_dimension": "NOT_APPLICABLE",
@@ -1239,7 +1196,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.en_vivo",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1275,7 +1232,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1311,7 +1268,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1347,7 +1304,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1383,7 +1340,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1419,7 +1376,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1455,7 +1412,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1491,7 +1448,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1552,7 +1509,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.datos_historicos",
       "family_dimension": "NOT_APPLICABLE",
@@ -1621,7 +1578,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.infra_dashboard",
       "family_dimension": "NOT_APPLICABLE",
@@ -1654,7 +1611,7 @@
         "paper_equity_by_currency",
         "paper_daily_risk",
         "paper_positions",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -1857,7 +1814,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.motor",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1889,7 +1846,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.observacion",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -1949,7 +1906,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2009,7 +1966,7 @@
         "history_canonical_v2",
         "production_history",
         "report_registry",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.reports",
       "family_dimension": "NOT_APPLICABLE",
@@ -2100,9 +2057,9 @@
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
-      "endpoint": "zz_wave8_dashboard_live_rc6.riesgo",
+      "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
       "kind": "VISIBLE_SURFACE",
       "legacy_compatible_alias": false,
@@ -2127,46 +2084,13 @@
         "runtime",
         "safety"
       ],
-      "canonical_view": "riesgo/event-risk",
-      "datasets": [
-        "paper_daily_risk",
-        "paper_equity_by_currency",
-        "paper_positions",
-        "paper_exit_intents",
-        "committed SHADOW generation adapter"
-      ],
-      "endpoint": "rc6_trader_dashboard.routes.endpoint",
-      "family_dimension": "NOT_APPLICABLE",
-      "kind": "VISIBLE_SURFACE",
-      "legacy_compatible_alias": false,
-      "locale": "es-AR",
-      "methods": [
-        "GET"
-      ],
-      "mode_authority": "observer_state",
-      "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "Máximo 10 filas visibles + Mostrar más",
-      "path": "/riesgo/event-risk",
-      "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
-      "ready_counter_authority": "NOT_APPLICABLE",
-      "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Riesgo > Event Risk",
-      "write_route": false
-    },
-    {
-      "accessibility": "ARIA + foco + texto además de color + Voice Access",
-      "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
-      "canonical_concepts": [
-        "runtime",
-        "safety"
-      ],
       "canonical_view": "riesgo/exposicion",
       "datasets": [
         "paper_daily_risk",
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2199,7 +2123,7 @@
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2232,7 +2156,7 @@
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2265,7 +2189,7 @@
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2298,7 +2222,7 @@
         "paper_equity_by_currency",
         "paper_positions",
         "paper_exit_intents",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2333,7 +2257,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.salud_apis",
       "family_dimension": "NOT_APPLICABLE",
@@ -2366,7 +2290,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.scalping",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -2401,7 +2325,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2436,7 +2360,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.sistema",
       "family_dimension": "NOT_APPLICABLE",
@@ -2471,7 +2395,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2506,7 +2430,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2541,7 +2465,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2576,7 +2500,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2611,7 +2535,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2646,7 +2570,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2681,7 +2605,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2705,39 +2629,6 @@
       "accessibility": "ARIA + foco + texto además de color + Voice Access",
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
-        "validation_campaign",
-        "safety",
-        "learning_history"
-      ],
-      "canonical_view": "sistema/validacion",
-      "datasets": [
-        "validation_milestones_rc6.json",
-        "validation_campaign_rc6.jsonl (proyección)",
-        "rc6_action4_auditoria_latest.json",
-        "iol_shadow_latest.json"
-      ],
-      "endpoint": "rc6_trader_dashboard.routes.endpoint",
-      "family_dimension": "NOT_APPLICABLE",
-      "kind": "VISIBLE_SURFACE",
-      "legacy_compatible_alias": false,
-      "locale": "es-AR",
-      "methods": [
-        "GET"
-      ],
-      "mode_authority": "observer_state",
-      "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "12 hitos M0–M11 visibles; actividad diaria acotada a 10 jornadas",
-      "path": "/sistema/validacion",
-      "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
-      "ready_counter_authority": "NOT_APPLICABLE",
-      "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Sistema > Validación",
-      "write_route": false
-    },
-    {
-      "accessibility": "ARIA + foco + texto además de color + Voice Access",
-      "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
-      "canonical_concepts": [
         "runtime",
         "timers"
       ],
@@ -2749,7 +2640,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "NOT_APPLICABLE",
@@ -2784,7 +2675,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.sre_dashboard",
       "family_dimension": "NOT_APPLICABLE",
@@ -2819,7 +2710,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bc_dashboard_v163.telegram",
       "family_dimension": "NOT_APPLICABLE",
@@ -2854,7 +2745,7 @@
         "systemd snapshot",
         "bounded sanitized log snapshot",
         "non-secret configuration allowlist",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.solapa_testing",
       "family_dimension": "NOT_APPLICABLE",
@@ -2887,7 +2778,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bg_paper_dashboard.trading",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -2955,7 +2846,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -2988,7 +2879,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3021,7 +2912,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3054,7 +2945,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3087,7 +2978,7 @@
         "candidate_identity_v2",
         "financial_instrument_catalog",
         "contract_evidence_v2_current",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3153,7 +3044,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3185,7 +3076,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "bh_universe_dashboard_hf6.universo_operativo",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3217,7 +3108,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3249,7 +3140,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3281,7 +3172,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3313,7 +3204,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3345,7 +3236,7 @@
       "datasets": [
         "candidate_identity_v2",
         "financial_instrument_catalog",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "rc6_trader_dashboard.routes.endpoint",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",
@@ -3369,39 +3260,6 @@
       "accessibility": "ARIA + foco + texto además de color + Voice Access",
       "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
       "canonical_concepts": [
-        "validation_campaign",
-        "safety",
-        "learning_history"
-      ],
-      "canonical_view": "sistema/validacion",
-      "datasets": [
-        "validation_milestones_rc6.json",
-        "validation_campaign_rc6.jsonl (proyección)",
-        "rc6_action4_auditoria_latest.json",
-        "iol_shadow_latest.json"
-      ],
-      "endpoint": "bg_paper_dashboard.validacion",
-      "family_dimension": "NOT_APPLICABLE",
-      "kind": "VISIBLE_SURFACE",
-      "legacy_compatible_alias": true,
-      "locale": "es-AR",
-      "methods": [
-        "GET"
-      ],
-      "mode_authority": "observer_state",
-      "navigation": "Enlaces sin token; menú canónico y Arriba",
-      "pagination": "12 hitos M0–M11 visibles; actividad diaria acotada a 10 jornadas",
-      "path": "/validacion",
-      "presentation_endpoint": "rc6_trader_dashboard.routes.trader_terminal",
-      "ready_counter_authority": "NOT_APPLICABLE",
-      "stale_unknown_semantics": "VISIBLE_EXPLICIT; no se promueve a LIVE/READY",
-      "title_or_surface": "Sistema > Validación",
-      "write_route": false
-    },
-    {
-      "accessibility": "ARIA + foco + texto además de color + Voice Access",
-      "as_of_semantics": "Timestamp propio de la fuente; UNKNOWN/STALE nunca se reemplaza por generated_at",
-      "canonical_concepts": [
         "runtime",
         "strategy_eligibility",
         "readiness"
@@ -3414,7 +3272,7 @@
         "paper_decisions",
         "decision_evidence_snapshots",
         "trade_gate_evaluations",
-        "committed SHADOW generation adapter"
+        "PAPER selection receipts"
       ],
       "endpoint": "o_dashboard.actividad_en_vivo",
       "family_dimension": "ticker + familia + mercado + moneda + settlement",

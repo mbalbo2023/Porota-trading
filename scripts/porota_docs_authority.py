@@ -15,6 +15,11 @@ import unicodedata
 
 import yaml
 
+if __package__:
+    from .rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
+else:
+    from rc6_workflow_authority_guard import require_hold_predeploy, WorkflowAuthorityRed
+
 
 INDEX = "docs/ACTIVE_DOCUMENTATION.md"
 REQUIRED_ACTIVE = frozenset({INDEX, "README.md", "AGENTS.md", "SECURITY.md",
@@ -52,7 +57,8 @@ CLASSIFIED_END = "<!-- porota:classified-documents:end -->"
 POLICY_REQUIRED = {
     ("operating_mode", "required_mode"): "PRODUCTION_PAPER",
     ("operating_mode", "execution_mode"): "SIMULATION",
-    ("operating_mode", "shadow_allowed"): True,
+    ("operating_mode", "auxiliary_execution_engine_allowed"): False,
+    ("operating_mode", "counterfactual_schedule"): "POSTCLOSE_ONLY",
     ("operating_mode", "real_trading_allowed"): False,
     ("operating_mode", "real_orders_sent_required"): 0,
     ("paper_admission_governance", "real_order_routes_must_remain_blocked"): True,
@@ -99,9 +105,9 @@ CONTRADICTIONS = {
         r"\breal[- ]orders?\s+(?:are |is )?(?:allowed|permitted|enabled|authorized)\b",
         r"^(?:[-*+]\s+|\d+[.)]\s+)?(?:activar|habilitar|enable)\s+(?:el |the )?(?:trading real|ordenes reales|real trading|real orders)\b",
     ),
-    "SHADOW_PAPER_AUTHORITY": (
-        r"\bshadow\s+(?:puede|debe|can|may|must)\s+(?:autorizar|habilitar|authorize|enable)\s+(?:las? |the )?(?:ordenes |entradas |operaciones |orders? |admission |admisiones )?paper\b",
-        r"\bpaper\s+(?:depende|depends|requires|requiere)\s+(?:de |on )?(?:la autorizacion de |authorization from )?shadow\s+(?:para |for |to )(?:admitir|admit|autorizar|authorize|operar|trade)\b",
+    "COUNTERFACTUAL_PAPER_AUTHORITY": (
+        r"\b(?:contrafacticos|counterfactuals)\s+(?:puede|debe|can|may|must)\s+(?:autorizar|habilitar|authorize|enable)\s+(?:las? |the )?(?:ordenes |entradas |operaciones |orders? |admission |admisiones )?paper\b",
+        r"\bpaper\s+(?:depende|depends|requires|requiere)\s+(?:de |on )?(?:la autorizacion de |authorization from )?(?:contrafacticos|counterfactuals)\s+(?:para |for |to )(?:admitir|admit|autorizar|authorize|operar|trade)\b",
     ),
     "ROLLBACK_ALLOWED": (
         r"\brollback_allowed\s*[:=]\s*true\b",
@@ -318,8 +324,11 @@ def _policy_and_workflows(root: Path, state: str):
     _require(deployment.get("release_authority_state") == state
              and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
     if state == "SOURCE_BRIDGE_HOLD":
-        _require(deployment["canonical_release_ref"] is None and build_gate is False and gate is False
-                 and branches in ([HISTORICAL_PRODUCT_REF], ["main"]),
+        try:
+            require_hold_predeploy(predeploy)
+        except WorkflowAuthorityRed as exc:
+            raise AuthorityError("DOC_AUTHORITY_SOURCE_HOLD_MISMATCH") from exc
+        _require(deployment["canonical_release_ref"] is None and gate is False,
                  "DOC_AUTHORITY_SOURCE_HOLD_MISMATCH")
         branch = None
     else:

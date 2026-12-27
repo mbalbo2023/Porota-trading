@@ -9,7 +9,7 @@ import ai_derivatives_engine as derivatives
 import bu_instrument_catalog as catalog
 import cp_contract_evidence_v2_hf6 as evidence
 import cr_contract_evidence_v2_mass_hf6 as mass
-import iol_shadow_collector_rc6 as shadow
+import iol_market_collector_rc6 as shadow
 import rc6_contract_bridge as bridge
 import rc6_iol_family_reference as family_cache
 import rc6_paper_family_lifecycle as lifecycle

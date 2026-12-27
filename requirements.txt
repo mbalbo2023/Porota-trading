@@ -5,8 +5,7 @@
 # La fuente reproducible del build es requirements.lock.txt: el Dockerfile y
 # Predeploy V2 instalan exactamente esos pins, sujetos a QA del candidato.
 #
-# El Dockerfile ya no agrega paquetes por fuera del lock. Hasta la version
-# anterior habia un `pip install langgraph chromadb scikit-learn` suelto.
+# El Dockerfile no agrega paquetes por fuera del lock.
 # Dos reconstrucciones de la imagen en semanas distintas producian sistemas
 # distintos, y para un proceso que coloca ordenes eso convierte cualquier
 # diagnostico en una conjetura: no se puede afirmar que produccion corre lo
@@ -48,8 +47,7 @@ python-multipart>=0.0.9
 python-dotenv>=1.0.0
 apscheduler>=3.10.0
 
-# --- Arquitectura multi-agente, motor SRE (RAG) y AIOps --------------------
-langgraph==1.2.11
+# --- Motor SRE (RAG) y AIOps -----------------------------------------------
 chromadb==0.5.23
 scikit-learn>=1.5.0
 

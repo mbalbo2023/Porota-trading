@@ -23,16 +23,15 @@ def test_arbitrary_compose_prose_does_not_affect_release_contract():
 
 
 @pytest.mark.parametrize("mutation, reason", [
-    (lambda services: services.pop("shadow"), "ROOTLESS_ROLE_SET_INVALID"),
+    (lambda services: services.pop("dashboard"), "ROOTLESS_ROLE_SET_INVALID"),
     (lambda services: services.update(bot=services["observer"]), "ROOTLESS_ROLE_SET_INVALID"),
     (lambda services: services["observer"].update(command=["python", "bf_production_paper_observer.py"]), "ROOTLESS_ROLE_COMMAND_INVALID"),
-    (lambda services: services["shadow"].update(command=["python", "bv_paper_runtime.py"]), "ROOTLESS_ROLE_COMMAND_INVALID"),
+    (lambda services: services.update(shadow=services["observer"]), "ROOTLESS_ROLE_SET_INVALID"),
     (lambda services: services["dashboard"].update(image="porota-trading-bot:latest"), "ROOTLESS_IMAGE_CUSTODY_INVALID"),
     (lambda services: services["observer"].update(build="."), "ROOTLESS_IMAGE_CUSTODY_INVALID"),
     (lambda services: services["observer"]["labels"].update({"io.porota.role": "shadow"}), "ROOTLESS_ROLE_LABEL_INVALID"),
     (lambda services: services["dashboard"].update(env_file=services["observer"]["env_file"]), "ROOTLESS_ROLE_ENV_INVALID"),
     (lambda services: services["observer"].update(environment={"EXECUTION_MODE": "REAL"}), "ROOTLESS_MODE_OVERRIDE_DENIED"),
-    (lambda services: services["shadow"].update(network_mode="bridge"), "SHADOW_NETWORK_ISOLATION_REQUIRED"),
     (lambda services: services["dashboard"].update(ports=["0.0.0.0:8000:8000"]), "DASHBOARD_LOOPBACK_REQUIRED"),
 ])
 def test_old_prose_cannot_save_invalid_rootless_machine_contract(mutation, reason):
@@ -48,6 +47,8 @@ def test_old_prose_cannot_save_invalid_rootless_machine_contract(mutation, reaso
 @pytest.mark.parametrize("section, change, reason", [
     ("operating_mode", {"required_mode": "SANDBOX"}, "PAPER_MODE_REQUIRED"),
     ("operating_mode", {"execution_mode": "REAL"}, "PAPER_EXECUTION_REQUIRED"),
+    ("operating_mode", {"auxiliary_execution_engine_allowed": True}, "AUXILIARY_EXECUTION_ENGINE_BLOCKED_REQUIRED"),
+    ("operating_mode", {"counterfactual_schedule": "OPEN"}, "COUNTERFACTUAL_POSTCLOSE_ONLY_REQUIRED"),
     ("operating_mode", {"real_trading_allowed": True}, "REAL_TRADING_BLOCK_REQUIRED"),
     ("operating_mode", {"real_orders_sent_required": True}, "REAL_ORDERS_ZERO_REQUIRED"),
     ("operating_mode", {"real_orders_sent_required": 1}, "REAL_ORDERS_ZERO_REQUIRED"),
@@ -106,7 +107,7 @@ def test_early_gate_passes_actual_contract_and_rejects_comment_forgery(tmp_path)
     assert good.stdout == "RC6_COMPOSE_CONTRACT=GREEN|scope=SOURCE_ONLY|runtime=NO_VERIFICADO\n"
     target = root / "compose.rootless.yml"
     modified = yaml.safe_load(target.read_text())
-    modified["services"].pop("shadow")
+    modified["services"].pop("dashboard")
     target.write_text("# PRODUCTION_PAPER usa el runtime split\n" + yaml.safe_dump(modified))
     bad = _early_gate(root)
     assert bad.returncode == 2 and bad.stderr == ""

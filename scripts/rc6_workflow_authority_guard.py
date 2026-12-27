@@ -9,6 +9,7 @@ artifact integrity or runtime health; those independent checks still apply.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -37,6 +38,12 @@ HOST_STEPS = {
     ("PAPER_REARM", "intent", "Persist verified intent in private rootless configuration"),
 }
 HOST_KEYS = {"DO_HOST", "DO_USER", "DO_SSH_KEY", "DO_KNOWN_HOSTS"}
+PRODUCTION_HOST_SECRET_MAP = {key: "RC6_PRODUCTION_" + key.removeprefix("DO_") for key in HOST_KEYS}
+PRODUCTION_HOST_ROLES = {"PROMOTE", "HOST_MAINTENANCE", "PAPER_REARM"}
+LEGACY_HOST_SECRET_NAMES = HOST_KEYS | {"RC6_EXPECTED_DO_ID", "RC6_EXPECTED_DO_REGION"}
+PRODUCTION_SECRET_NAMES = set(PRODUCTION_HOST_SECRET_MAP.values()) | {
+    "RC6_PRODUCTION_EXPECTED_DO_ID", "RC6_PRODUCTION_EXPECTED_DO_REGION"}
+TEMPORARY_ROTATION_SECRET = "RC6_SECURITY_ROTATION_TOKEN"
 MUTEX = "rc6-unified-paper-deploy"
 EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 SECRET = re.compile(r"\bsecrets\b", re.I)
@@ -86,8 +93,17 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "a2b6aa11e3b937cff09e50e2105dbf5cd8283aa408269d7df6d66a6d37e1c320"
+COMPACT_RETAINED_PINS_SHA256 = "bdcaee3deeded9f0a2ab2c82ee48ef80f740b4a19d0417446bc240271c6290bd"
+SOURCE_HOLD_VISUAL_REVISION_SHA256 = "2f10d482379e28f1da3a13880a33bf864a86dc8d9b88bfe3b766b960096ffba8"
+SOURCE_HOLD_CREDENTIAL_SCOPE_REVISION_SHA256 = "33123e442cfe00efc5a5f18b6dd111545de3c9b97115ce62cd1240ba1120ca49"
+SOURCE_HOLD_REVISION_SHA256 = "9492d69b98eb6848a83340c235ba11e68a16229ade81662e6b711d33c2a678f5"
+SOURCE_HOLD_SECURITY_METADATA_REVISION_SHA256 = "a4b59ebb4a5c71f13bcbc4ca5e0cf469364a7538aef85e92e37667f2c8baecc5"
+SECURITY_METADATA_NAME = "rc6-security-rotation-metadata-readonly.yml"
+SECURITY_METADATA_SCRIPT = "scripts/rc6_rotation_metadata_observer.py"
+SECURITY_METADATA_ROLE = "SECURITY_ROTATION_METADATA"
+SECURITY_METADATA_EXTENSION = "source_hold_security_metadata_revision_20261227"
 COMPACT_JOBS = {
+    SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},
     "EXACT_PREDEPLOY": {"artifact-gate", "release-evidence-required"},
@@ -96,9 +112,7 @@ COMPACT_JOBS = {
     "PAPER_REARM": {"intent"},
     "SCHEDULER_CANARY": {"classify-github-event"},
 }
-COMPACT_HOST_STEPS = HOST_STEPS | {
-    ("HOST_MAINTENANCE", "host", "Resolve uncertain stop by resuming the exact existing CIDs"),
-}
+COMPACT_HOST_STEPS = HOST_STEPS
 
 
 class WorkflowAuthorityRed(ValueError):
@@ -180,7 +194,7 @@ def _secrets_in(value):
 
 def _host_env_in(value):
     if isinstance(value, dict):
-        return (any(k.upper() in HOST_KEYS for k in value)
+        return (any(k.upper() in HOST_KEYS | PRODUCTION_SECRET_NAMES | {TEMPORARY_ROTATION_SECRET} for k in value)
                 or any(_host_env_in(v) for v in value.values()))
     if isinstance(value, list):
         return any(_host_env_in(v) for v in value)
@@ -202,7 +216,9 @@ def _inspect_jobs(role, document, *, compact=False):
     for job_id, job in jobs.items():
         require("uses" not in job and "secrets" not in job, "REUSABLE_JOB_DENIED")
         if compact:
-            require("environment" not in job and job.get("runs-on") in {"ubuntu-latest", "ubuntu-24.04"},
+            scoped = (job.get("environment") == "production" if role in PRODUCTION_HOST_ROLES
+                      else "environment" not in job)
+            require(scoped and job.get("runs-on") in {"ubuntu-latest", "ubuntu-24.04"},
                     "SOURCE_HOLD_ENVIRONMENT_OR_RUNNER_DENIED")
         if "permissions" in job:
             _permissions(job["permissions"])
@@ -217,7 +233,8 @@ def _inspect_jobs(role, document, *, compact=False):
             env = step.get("env", {})
             require(scope not in seen and set(env) >= HOST_KEYS, "HOST_STEP_SCOPE_INVALID")
             for key in HOST_KEYS:
-                require(env[key] == "${{ secrets." + key + " }}", "HOST_STEP_SCOPE_INVALID")
+                alias = PRODUCTION_HOST_SECRET_MAP[key] if compact else key
+                require(env[key] == "${{ secrets." + alias + " }}", "HOST_STEP_SCOPE_INVALID")
             _reject_unscoped({k: v for k, v in step.items() if k != "env"})
             _reject_unscoped({k: v for k, v in env.items() if k not in HOST_KEYS})
             seen.add(scope)
@@ -268,6 +285,22 @@ def _digest_rows(rows):
                                      ensure_ascii=True).encode()).hexdigest()
 
 
+def require_hold_predeploy(doc):
+    """Single owner of the source-HOLD release trigger and writer contract."""
+    events = doc.get("on", doc.get(True, {}))
+    jobs = doc.get("jobs", {})
+    # Source HOLD must not schedule release jobs on any branch or PR.
+    # Manual presence is not authorization; the artifact writer stays false.
+    dispatch = events.get("workflow_dispatch") or {}
+    inputs = dispatch.get("inputs") or {}
+    require(set(events) == {"workflow_dispatch"} and set(inputs) == {"candidate_sha", "base_sha"}
+            and all(row.get("type") == "string" and row.get("required") is True
+                    for row in inputs.values())
+            and doc.get("concurrency") == {"group": "porota-predeploy-v2-hold-${{ github.run_id }}",
+                                           "cancel-in-progress": False}
+            and jobs["artifact-gate"].get("if") is False, "SOURCE_HOLD_RELEASE_DENIED")
+
+
 def _compact_role(role, doc):
     events = doc.get("on")
     jobs = doc["jobs"]
@@ -281,8 +314,7 @@ def _compact_role(role, doc):
         require(len(jobs) == 1 and next(iter(jobs.values())).get("if") is False,
                 "SOURCE_HOLD_WRITER_DENIED")
     elif role == "EXACT_PREDEPLOY":
-        require(set(events) == {"pull_request"} and events["pull_request"].get("branches") == [PRODUCT]
-                and jobs["artifact-gate"].get("if") is False, "SOURCE_HOLD_RELEASE_DENIED")
+        require_hold_predeploy(doc)
         required = jobs["release-evidence-required"]
         require(_expression(required.get("if")) == "always()" and required.get("needs") == "artifact-gate",
                 "REQUIRED_EVIDENCE_JOB_INVALID")
@@ -450,6 +482,30 @@ def _compact_role(role, doc):
                     'test "$CONTROL_SHA" = "$EXPECTED_SHA"',
                     'test "$CONTROL_TREE" = "$PRODUCT_TREE"')),
                 "CI_SOURCE_AGGREGATE_REQUIRED")
+    elif role == SECURITY_METADATA_ROLE:
+        require(set(doc) == {"name", "on", "permissions", "concurrency", "jobs"}
+                and doc["name"] == "RC6 security rotation metadata only (HOLD)"
+                and events == {"workflow_dispatch": None}
+                and doc["permissions"] == {"actions": "read", "contents": "read"}
+                and doc["concurrency"] == {"group": "rc6-security-rotation-metadata-readonly",
+                                            "cancel-in-progress": False}, "SECURITY_METADATA_SCOPE")
+        require(set(jobs) == {"observe-metadata"}, "SECURITY_METADATA_SCOPE")
+        job = jobs["observe-metadata"]
+        require(set(job) == {"if", "runs-on", "timeout-minutes", "steps"}
+                and _expression(job["if"]) == _owner_gate("main") +
+                    " && github.event_name == 'workflow_dispatch' && github.ref_protected == true"
+                    " && github.repository_id == '1338680554' && github.actor_id == '151845499'"
+                    " && github.run_attempt == 1"
+                and job["runs-on"] == "ubuntu-24.04" and type(job["timeout-minutes"]) is int
+                and job["timeout-minutes"] == 5, "SECURITY_METADATA_SCOPE")
+        require(job["steps"] == [
+            {"name": "Checkout protected main exact run SHA",
+             "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+             "with": {"ref": "${{ github.sha }}", "persist-credentials": False, "fetch-depth": 1}},
+            {"name": "Observe GitHub metadata only and remain HOLD",
+             "env": {"GH_TOKEN": "${{ github.token }}"},
+             "run": "python3 -B -m scripts.rc6_rotation_metadata_observer"},
+        ], "SECURITY_METADATA_STEPS")
     elif role == "SCHEDULER_CANARY":
         require(set(events) == {"schedule", "workflow_dispatch"}
                 and events["schedule"] == [{"cron": "23,53 13-21 * * 1-5"}], "CANARY_EVENT_INVALID")
@@ -488,14 +544,53 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(len(prior) == 164 and len(moved) == 29 and {r["path"] for r in moved} == COMPACT_PATHS
             and _digest_rows(prior) == PRIOR_RETIREMENTS_SHA256
             and _digest_rows(moved) == COMPACT_RETIREMENTS_SHA256, "RETIREMENT_EVIDENCE_CHANGED")
-    require(actual == set(catalog), "CATALOG_EXACT_MISMATCH")
+    # Independently pinned additive observation role. The original seven pins,
+    # compaction count and operating catalogue remain byte-identical.
+    extension = manifest.get(SECURITY_METADATA_EXTENSION)
+    require(isinstance(extension, dict)
+            and _digest_rows(extension) == SOURCE_HOLD_SECURITY_METADATA_REVISION_SHA256
+            and extension["role"] == SECURITY_METADATA_ROLE
+            and extension["path"] == f"{WORKFLOWS}/{SECURITY_METADATA_NAME}"
+            and extension["observer_path"] == SECURITY_METADATA_SCRIPT,
+            "SECURITY_METADATA_EXTENSION_INVALID")
+    require(actual == set(catalog) | {SECURITY_METADATA_NAME}, "CATALOG_EXACT_MISMATCH")
+    observer = root / SECURITY_METADATA_SCRIPT
+    workflow = root / WORKFLOWS / SECURITY_METADATA_NAME
+    _compact_role(SECURITY_METADATA_ROLE, _yaml(workflow))
+    require(observer.is_file() and not observer.is_symlink()
+            and hashlib.sha256(observer.read_bytes()).hexdigest() == extension["observer_sha256"]
+            and hashlib.sha256(workflow.read_bytes()).hexdigest() == extension["workflow_sha256"],
+            "SECURITY_METADATA_BYTES_DRIFT")
     pins = metadata["retained_sha256"]
     require(set(pins) == set(catalog) and _digest_rows(pins) == COMPACT_RETAINED_PINS_SHA256,
             "RETAINED_PIN_SET_INVALID")
+    revision = manifest.get("source_hold_revision_20261227")
+    require(isinstance(revision, dict) and _digest_rows(revision) == SOURCE_HOLD_REVISION_SHA256,
+            "REVIEWED_HOLD_REVISION_INVALID")
+    replacements = revision["replacement_sha256"]
+    require(set(replacements) == {"ci.yml", "porota-predeploy-v2.yml",
+            "porota-deploy-v2-promote.yml", "porota-rootless-host.yml"}, "REVIEWED_HOLD_REVISION_INVALID")
+    visual = manifest.get("source_hold_visual_revision_20261227")
+    require(isinstance(visual, dict) and _digest_rows(visual) == SOURCE_HOLD_VISUAL_REVISION_SHA256
+            and visual["path"] == "porota-predeploy-v2.yml"
+            and visual["previous_sha256"] == replacements[visual["path"]],
+            "REVIEWED_HOLD_VISUAL_REVISION_INVALID")
+    replacements = dict(replacements, **{visual["path"]: visual["current_sha256"]})
+    credential_scope = manifest.get("source_hold_credential_scope_revision_20261227")
+    require(isinstance(credential_scope, dict) and
+            _digest_rows(credential_scope) == SOURCE_HOLD_CREDENTIAL_SCOPE_REVISION_SHA256,
+            "REVIEWED_HOLD_CREDENTIAL_SCOPE_INVALID")
+    paths = {name for name, role in catalog.items() if role in PRODUCTION_HOST_ROLES}
+    require(set(credential_scope["previous_sha256"]) == paths and
+            set(credential_scope["replacement_sha256"]) == paths and
+            all(credential_scope["previous_sha256"][name] == replacements.get(name, pins[name])
+                for name in paths), "REVIEWED_HOLD_CREDENTIAL_SCOPE_INVALID")
+    replacements.update(credential_scope["replacement_sha256"])
     for name, role in catalog.items():
         path = root / WORKFLOWS / name
         _compact_role(role, _yaml(path))
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == pins[name], "RETAINED_BYTES_DRIFT")
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == replacements.get(name, pins[name]),
+                "RETAINED_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,
             "physical_monitor":"NO_VERIFICADO","remote_exclusivity":"NO_VERIFICADO",
@@ -544,11 +639,223 @@ def verify(root=ROOT):
             "automatic_go": False}
 
 
+
+# Remote settings are a separate evidence layer.  In particular an environment
+# with a main-only selector does nothing to a historical workflow whose host job
+# never enters that environment.  This reader deliberately cannot admit release:
+# credential custody, earlier jobs/sessions, trusted issuer and runtime require
+# independent evidence, not booleans self-asserted by the source candidate.
+REMOTE_OBSERVATION_SCHEMA = "rc6.github-release-authority.observation.v1"
+REMOTE_OBSERVATION_SCHEMA_V2 = "rc6.github-release-authority.observation.v2"
+_REMOTE_MAIN_CHECKS = {
+    ("Infrastructure preflight", 15368),
+    ("Repository tests / application when present", 15368),
+    ("checkpoint-attestation", 15368),
+}
+_REMOTE_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_REMOTE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
+_REMOTE_WORKFLOW_STATES = {"active", "disabled_manually", "disabled_inactivity",
+                           "disabled_fork", "deleted", "NO_VERIFICADO"}
+
+
+def _remote_object(value, keys):
+    require(type(value) is dict and set(value) == set(keys),
+            "REMOTE_OBSERVATION_INVALID")
+    return value
+
+
+def _remote_bool(value):
+    require(value is None or type(value) is bool, "REMOTE_OBSERVATION_INVALID")
+    return value
+
+
+def _remote_sha(value):
+    require(type(value) is str and _REMOTE_SHA.fullmatch(value)
+            and value != "0" * 40, "REMOTE_OBSERVATION_INVALID")
+    return value
+
+
+def _remote_strings(value):
+    if value is None:
+        return None
+    require(type(value) is list and len(value) <= 1000
+            and all(type(item) is str and 0 < len(item) <= 255 for item in value)
+            and len(value) == len(set(value)), "REMOTE_OBSERVATION_INVALID")
+    return set(value)
+
+
+def _remote_matches(observed, expected):
+    if observed is None:
+        return "NO_VERIFICADO"
+    return "OBSERVED_MATCH" if observed == expected else "OBSERVED_MISMATCH"
+
+
+def assess_remote_observation(observation):
+    """Classify sanitized settings observations, never authenticate or authorize.
+
+    Exact keys and nullable typed fields prevent missing/badly typed UI results
+    from masquerading as a verified false.  Return only fixed codes and source
+    coordinates, never raw strings from untrusted inputs.
+    """
+    require(type(observation) is dict, "REMOTE_OBSERVATION_INVALID")
+    version = observation.get("schema")
+    require(type(version) is str and version in {REMOTE_OBSERVATION_SCHEMA, REMOTE_OBSERVATION_SCHEMA_V2},
+            "REMOTE_OBSERVATION_INVALID")
+    keys = {"schema", "repository", "observed_at_utc", "main", "production_environment", "legacy_routes"}
+    if version == REMOTE_OBSERVATION_SCHEMA_V2:
+        keys.add("secret_scope")
+    o = _remote_object(observation, keys)
+    require(o["repository"] == "mbalbo2023/Porota-trading", "REMOTE_OBSERVATION_INVALID")
+    timestamp = o["observed_at_utc"]
+    require(type(timestamp) is str and _REMOTE_TIME.fullmatch(timestamp),
+            "REMOTE_OBSERVATION_INVALID")
+    try:
+        datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_REMOTE_OBSERVATION_INVALID") from None
+
+    main = _remote_object(o["main"], {"sha", "protected", "required_pull_request",
+        "strict_checks", "administrator_bypass_allowed", "force_push_allowed",
+        "deletions_allowed", "required_checks"})
+    main_sha = _remote_sha(main["sha"])
+    checks = main["required_checks"]
+    if checks is not None:
+        require(type(checks) is list and len(checks) <= 100,
+                "REMOTE_OBSERVATION_INVALID")
+        pairs = set()
+        for row in checks:
+            _remote_object(row, {"context", "app_id"})
+            c, a = row["context"], row["app_id"]
+            require(type(c) is str and 0 < len(c) <= 255 and type(a) is int and a > 0,
+                    "REMOTE_OBSERVATION_INVALID")
+            require((c, a) not in pairs, "REMOTE_OBSERVATION_INVALID")
+            pairs.add((c, a))
+        checks = pairs
+    main_expectations = {"protected": True, "required_pull_request": True,
+        "strict_checks": True, "administrator_bypass_allowed": False,
+        "force_push_allowed": False, "deletions_allowed": False}
+    main_rows = {k: _remote_matches(_remote_bool(main[k]), v)
+                 for k, v in main_expectations.items()}
+    main_rows["required_checks"] = _remote_matches(checks, _REMOTE_MAIN_CHECKS)
+
+    env = _remote_object(o["production_environment"], {"selected_branches_and_tags",
+        "branches", "tags", "administrator_bypass_allowed", "environment_secrets_present"})
+    env_rows = {
+        "selected_branches_and_tags": _remote_matches(
+            _remote_bool(env["selected_branches_and_tags"]), True),
+        "branches": _remote_matches(_remote_strings(env["branches"]), {"main"}),
+        "tags": _remote_matches(_remote_strings(env["tags"]), set()),
+        "administrator_bypass_allowed": _remote_matches(
+            _remote_bool(env["administrator_bypass_allowed"]), False),
+    }
+    present = _remote_bool(env["environment_secrets_present"])
+    reasons = set()
+    for rows, group in [(main_rows, "MAIN_PROTECTION"),
+                        (env_rows, "PRODUCTION_ENVIRONMENT")]:
+        if "OBSERVED_MISMATCH" in rows.values():
+            reasons.add(group + "_OBSERVED_MISMATCH")
+        if "NO_VERIFICADO" in rows.values():
+            reasons.add(group + "_NO_VERIFICADO")
+    if present is False:
+        reasons.add("NO_ENVIRONMENT_SECRETS_OBSERVED")
+    if present is None:
+        reasons.add("ENVIRONMENT_SECRET_BINDING_NO_VERIFICADO")
+
+    secret_rows = None
+    if version == REMOTE_OBSERVATION_SCHEMA_V2:
+        scope = _remote_object(o["secret_scope"], {"repository_names", "production_environment_names"})
+        repo_names = _remote_strings(scope["repository_names"])
+        prod_names = _remote_strings(scope["production_environment_names"])
+        for names in (repo_names, prod_names):
+            require(names is None or all(re.fullmatch(r"[A-Z_][A-Z0-9_]{0,99}", name) for name in names),
+                    "REMOTE_OBSERVATION_INVALID")
+        require(prod_names is None or present is None or bool(prod_names) == present,
+                "REMOTE_OBSERVATION_INVALID")
+        if repo_names is None:
+            reasons.add("REPOSITORY_SECRET_SCOPE_NO_VERIFICADO")
+        if prod_names is None:
+            reasons.add("PRODUCTION_SECRET_NAMES_NO_VERIFICADO")
+        if repo_names is not None and repo_names & LEGACY_HOST_SECRET_NAMES:
+            reasons.add("REPOSITORY_LEGACY_HOST_CREDENTIAL_OBSERVED")
+        if repo_names is not None and repo_names & PRODUCTION_SECRET_NAMES:
+            reasons.add("REPOSITORY_PRODUCTION_ALIAS_FALLBACK_OBSERVED")
+        if prod_names is not None and not PRODUCTION_SECRET_NAMES <= prod_names:
+            reasons.add("PRODUCTION_SECRET_SET_INCOMPLETE")
+        if any(names is not None and TEMPORARY_ROTATION_SECRET in names for names in (repo_names, prod_names)):
+            reasons.add("TEMPORARY_ROTATION_TOKEN_PRESENT")
+        secret_rows = {"repository_legacy_names_absent": _remote_matches(
+                           None if repo_names is None else not bool(repo_names & LEGACY_HOST_SECRET_NAMES), True),
+                       "repository_production_aliases_absent": _remote_matches(
+                           None if repo_names is None else not bool(repo_names & PRODUCTION_SECRET_NAMES), True),
+                       "production_required_set": _remote_matches(
+                           None if prod_names is None else PRODUCTION_SECRET_NAMES <= prod_names, True)}
+
+    routes = o["legacy_routes"]
+    require(type(routes) is list and len(routes) <= 1000, "REMOTE_OBSERVATION_INVALID")
+    route_rows, coordinates = [], set()
+    for route in routes:
+        _remote_object(route, {"ref", "head_sha", "workflow_name", "workflow_blob_sha",
+            "workflow_state", "ref_gate_admits_ref", "host_credential_references",
+            "job_environment_binding"})
+        ref, workflow = route["ref"], route["workflow_name"]
+        require(type(ref) is str and ref.startswith("refs/heads/") and
+                ref != "refs/heads/main" and re.fullmatch(r"refs/heads/[A-Za-z0-9._/-]{1,240}", ref)
+                and ".." not in ref and "//" not in ref and not ref.endswith(("/", ".lock", "."))
+                and type(workflow) is str and FILENAME.fullmatch(workflow),
+                "REMOTE_OBSERVATION_INVALID")
+        head, blob = _remote_sha(route["head_sha"]), _remote_sha(route["workflow_blob_sha"])
+        coordinate = (ref, workflow)
+        require(coordinate not in coordinates, "REMOTE_OBSERVATION_INVALID")
+        coordinates.add(coordinate)
+        workflow_state, binding = route["workflow_state"], route["job_environment_binding"]
+        require(type(workflow_state) is str and workflow_state in _REMOTE_WORKFLOW_STATES
+                and type(binding) is str and binding in {
+                    "NONE", "PRODUCTION", "OTHER", "NO_VERIFICADO"},
+                "REMOTE_OBSERVATION_INVALID")
+        admits = _remote_bool(route["ref_gate_admits_ref"])
+        credentials = _remote_bool(route["host_credential_references"])
+        if workflow_state == "active" and admits is True and credentials is True and binding == "NONE":
+            status = "LEGACY_ACTIVE_UNSCOPED_HOST_ROUTE_OBSERVED"
+            reasons.add(status)
+        else:
+            # Even a temporarily disabled workflow or an environment reference
+            # does not revoke prior credentials or prove every legacy ref inert.
+            status = "LEGACY_AUTHORITY_NO_VERIFICADO"
+        route_rows.append({"head_sha": head, "workflow_blob_sha": blob, "finding": status})
+
+    reasons.update({"REMOTE_EXCLUSIVITY_NO_VERIFICADO",
+                    "CREDENTIAL_CUSTODY_NO_VERIFICADO",
+                    "PRIOR_EXECUTION_AND_SESSION_CLOSURE_NO_VERIFICADO",
+                    "TRUSTED_RECEIPT_ISSUER_NO_VERIFICADO"})
+    result = {"scope": "REMOTE_OBSERVATION_ONLY", "observed_at_utc": timestamp,
+            "main_sha": main_sha, "observation_sha256": _digest_rows(o),
+            "main_protection": main_rows, "production_environment": env_rows,
+            "legacy_routes": route_rows, "release_admission": False,
+            "remote_exclusivity": "NO_VERIFICADO", "automatic_go": False,
+            "runtime": "NO_VERIFICADO", "reasons": sorted(reasons)}
+    if secret_rows is not None:
+        result["secret_scope"] = secret_rows
+    return result
+
+
+def read_remote_observation(path):
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1024 * 1024,
+            "REMOTE_OBSERVATION_INVALID")
+    return assess_remote_observation(json.loads(path.read_text(encoding="utf-8"),
+                                               object_pairs_hook=_json_map))
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=ROOT)
+    parser.add_argument("--remote-observation", type=Path,
+                        help="Assess sanitized remote observations; never authorizes release")
     args = parser.parse_args(argv)
     try:
+        if args.remote_observation is not None:
+            receipt = read_remote_observation(args.remote_observation)
+            print("RC6_REMOTE_RELEASE_AUTHORITY=HOLD|" + json.dumps(receipt, sort_keys=True))
+            return 2
         receipt = verify(args.repo_root)
     except WorkflowAuthorityRed as failure:
         print("RC6_WORKFLOW_AUTHORITY=RED|reason=" + str(failure))

@@ -40,7 +40,7 @@ def columns(table):
 def test_liquidity_has_exact_residual_and_fresh_exit_book_instead_of_duplicate_position_table(tmp_path, monkeypatch):
     path = str(tmp_path / "paper.db")
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(tmp_path / "cache.json"))
     ledger = PaperStore(path)
     broker = PaperBroker(ledger, session_policy=PaperSessionPolicy())
 
@@ -129,8 +129,10 @@ def test_universe_family_coverage_has_distinct_semantics_and_canonical_activity_
     assert labels["Corte del escáner"].time["datetime"] == at(-5).isoformat()
     assert "Corte parcial" in coverage_view.main.text and "no admisión ni ejecución PAPER" in coverage_view.main.text
     assert "Motivo observado del corte" not in stock.text
-    for href in ("/trading", "/trading?family_view=shadow", "/trading?family_view=motores", "/trading?family_view=fuentes"):
+    for href in ("/trading", "/trading?family_view=fuentes"):
         assert coverage_view.main.select_one(f"a[href='{href}']")
+    for removed in ("shadow", "motores"):
+        assert not coverage_view.main.select_one(f"a[href*='family_view={removed}']")
     assert not coverage_view.find("caption", string="Seguimiento PAPER por familia")
     assert not activity_view.find("caption", string="Cobertura PAPER por familia · catálogo y escáner")
     # Absent/expired scanner data do not become measured zero; existing inventory remains visible.

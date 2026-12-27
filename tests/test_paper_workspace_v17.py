@@ -311,6 +311,7 @@ def test_workspace_identity_port_preserves_frozen_source_receipt_and_legacy_defa
     from rc6_paper_selection_contract import ledger_source_identity, root
     from rc6_paper_selection_reader import paper_selection_source_identity
     from rc6_dynamic_universe.promotion import RuntimeCapacityController
+    import rc6_workspace_path_policy as path_policy
 
     path = tmp_path / "observer_v17.db"
     with closing(sqlite3.connect(path)) as c, c:
@@ -332,8 +333,14 @@ def test_workspace_identity_port_preserves_frozen_source_receipt_and_legacy_defa
 
     # Preserve the old composition/default seam: no new env lookup or extra
     # path check is added after an already validated default database_path.
-    monkeypatch.setattr(workspace, "database_path", lambda: path)
+    assert workspace.database_path is path_policy.database_path
+    assert workspace.artifact_root is path_policy.artifact_root
+    monkeypatch.setenv(path_policy.DB_ENV, str(path))
     assert workspace.artifact_root() == expected_root
+    with monkeypatch.context() as seam:
+        seam.setattr(path_policy, "database_path", lambda: path)
+        seam.setattr(path_policy, "checked_path", lambda value: pytest.fail("redundant validation"))
+        assert workspace.artifact_root() == expected_root
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as c:
         c.execute("PRAGMA query_only=ON")
         identity = identity_from_connection(c)

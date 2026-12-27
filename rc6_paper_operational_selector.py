@@ -1,4 +1,4 @@
-"""Operational observation selector: owned by PAPER, no Trading/SHADOW API."""
+"""Operational observation selector: owned by PAPER, no provider or order API."""
 from contextlib import ExitStack
 from datetime import datetime, timezone, timedelta
 import logging
@@ -12,7 +12,7 @@ from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDUL
 from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
 from co_market_sessions_hf6 import TZ
 from rc6_observation_clock import completed_session_today, session_context, POLL_SECONDS
-from rc6_shadow_runtime.worker import ShadowRuntime, bind_evidence
+from rc6_paper_selector_core import PaperSelectionCore, bind_evidence
 
 LOG = logging.getLogger("paper_operational_selector")
 
@@ -112,9 +112,9 @@ def run_worker(database, stop, *, clock_fn=None):
             if context["phase"] != "CLOSED" or provisioned != context["session"]:
                 if worker is None:
                     history = Path(os.getenv("HIST_DB_PATH", str(Path(os.getenv("DATA_DIR", "data")) / "market_history.db")))
-                    worker = ShadowRuntime(database, evidence_root=root(database),
+                    worker = PaperSelectionCore(database, evidence_root=root(database),
                         history_database=history if history.exists() else None,
-                        paper_selection_owner=True, shutdown_requested=stop.is_set)
+                        shutdown_requested=stop.is_set)
                 tick_wall, tick_cpu = time.monotonic(), time.process_time()
                 with ExitStack() as stack:
                     journal = attempt = None
@@ -136,7 +136,7 @@ def run_worker(database, stop, *, clock_fn=None):
                             schedule_reconciled=False
                             LOG.warning("PAPER_PLANNED_START_UNAVAILABLE")
                         try:
-                            report=worker.tick(at,live_selection=True,planned_attempt=attempt or {"state":"NO_VERIFICADO"})
+                            report=worker.tick(at,planned_attempt=attempt or {"state":"NO_VERIFICADO"})
                         except Exception:
                             if journal is not None and attempt is not None:
                                 try:journal.fail(attempt)
@@ -156,7 +156,7 @@ def run_worker(database, stop, *, clock_fn=None):
                                                                  "PAPER_PLANNED_CHAIN_GAP","PAPER_PLANNED_ROW_BOUND"}
                                             else type(error).__name__)
                     else:
-                        report=worker.tick(at,live_selection=True)
+                        report=worker.tick(at)
                 try:
                     publish_timing(worker, report, started=actual_started,
                                    wall=time.monotonic()-tick_wall, cpu=time.process_time()-tick_cpu)
@@ -173,7 +173,7 @@ def run_worker(database, stop, *, clock_fn=None):
                 del report
         except Exception as error:
             # The current publisher revokes stale authority on a failed cut
-            # exactly as before; no old SHADOW report can substitute for it.
+            # exactly as before; no historical report can substitute for it.
             LOG.warning("PAPER_OPERATIONAL_SELECTOR_FAIL_CLOSED:%s", type(error).__name__)
             if worker is not None or (context is None and isinstance(error, ValueError)
                                       and str(error) == "AUDITED_CALENDAR_UNAVAILABLE"):
@@ -183,7 +183,7 @@ def run_worker(database, stop, *, clock_fn=None):
                     if worker is None:
                         history = Path(os.getenv("HIST_DB_PATH", str(Path(os.getenv("DATA_DIR", "data")) / "market_history.db")))
                         files_owner = bind_evidence(database, evidence_root=root(database),
-                            history_database=history if history.exists() else None, paper_selection_owner=True)
+                            history_database=history if history.exists() else None)
                     else:
                         files_owner = worker
                     with files_owner.files as files:

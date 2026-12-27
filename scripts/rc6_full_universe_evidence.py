@@ -21,13 +21,13 @@ from rc6_ppi_scanner_provenance import (
     ORIGIN as PPI_SCANNER_ORIGIN, NATIVE_QUOTE_MAX_AGE_SECONDS,
     native_trade_book_ready, primary_records as scanner_primary_records,
 )
-from rc6_shadow_runtime.source_authority import native_time, receipt_time, source_rank
+from rc6_source_authority_contract import native_time, receipt_time, source_rank
 from rc6_source_consolidation import consolidate, _fold_source
 
 ROOT = Path(os.getenv("POROTA_EVIDENCE_ROOT", "/opt/porota-trading/data/market"))
 DB = os.getenv("POROTA_OBSERVER_DB", "/opt/porota-trading/data/paper_v17/observer_v17.db")
 OUT = Path(os.getenv("POROTA_FULL_EVIDENCE_PATH", str(ROOT / "rc6_instrument_evidence_latest.json")))
-SCHEMA = "rc6-full-universe-instrument-evidence-v1"
+SCHEMA = "rc6-full-universe-instrument-evidence-v2"
 FRESH_SECONDS = int(os.getenv("POROTA_EVIDENCE_MAX_AGE_SECONDS", "3600"))
 PPI_FRESH_SECONDS = int(os.getenv("POROTA_PPI_EVIDENCE_MAX_AGE_SECONDS", "900"))
 
@@ -280,7 +280,7 @@ def primary_rows(current: datetime) -> dict[Any, dict[str, Any]]:
 
 
 def iol_rows() -> dict[Any, dict[str, Any]]:
-    payload = load_json(ROOT / "iol_shadow_latest.json")
+    payload = load_json(ROOT / "iol_observation_latest.json")
     return _indexed_records(payload.get("symbols", []) if isinstance(payload.get("symbols"), list) else [])
 
 
@@ -350,7 +350,6 @@ def family_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result.append({
             "family": family,
             "instrument_count": len(members),
-            "paper_shadow_ready": sum(bool(row["paper_contract_ready"]) for row in members),
             "paper_contract_ready": sum(bool(row["paper_contract_ready"]) for row in members),
             "paper_auto_enabled": 0,
             "pending": sum(row["status"] == "PENDING_EVIDENCE" for row in members),
@@ -374,8 +373,8 @@ def build() -> dict[str, Any]:
     verified_scanner = {tuple(row["canonical_identity"]): row for row in scanned}
     iol = iol_rows()
     byma, byma_meta = byma_rows()
-    rotation = load_json(ROOT / "iol_shadow_rotation.json")
-    iol_progress = load_json(ROOT / "iol_shadow_latest.json").get("progress", {})
+    rotation = load_json(ROOT / "iol_observation_rotation.json")
+    iol_progress = load_json(ROOT / "iol_observation_latest.json").get("progress", {})
     rows = []
     for item in catalog:
         symbol = item["symbol"]
@@ -398,13 +397,13 @@ def build() -> dict[str, Any]:
             status, contract_ready = "BLOCKED_SOURCE_REVIEW", False
             reason = "SOURCE_OR_CATALOG_CONFLICT_REVIEW_REQUIRED"
         elif contract_ready and "PPI" in fresh and len(available) >= 2:
-            status, contract_ready = "READY_PAPER_SHADOW", True
+            status, contract_ready = "READY_PAPER_COMPLEMENTED", True
             reason = "CONTRACT_READY_PPI_PRIMARY_PLUS_COMPLEMENTARY_SOURCE"
         elif contract_ready and "PPI" in fresh:
             status, contract_ready = "READY_PAPER_PARTIAL_SOURCE", True
             reason = "CONTRACT_READY_WITH_FRESH_SOURCE"
         elif fresh:
-            status, contract_ready = "READY_SHADOW_PARTIAL", False
+            status, contract_ready = "OBSERVATION_PARTIAL", False
             reason = "SOURCE_READY_BUT_CONTRACT_OR_EXECUTOR_NOT_READY:" + capability
         else:
             status, contract_ready = "PENDING_EVIDENCE", False
@@ -457,11 +456,10 @@ def build() -> dict[str, Any]:
             "byma_capture": byma_meta,
         },
         "counts": {
-            "paper_shadow_ready": sum(row["paper_contract_ready"] for row in rows),
             "paper_contract_ready": sum(row["paper_contract_ready"] for row in rows),
             "paper_auto_enabled": 0,
-            "ready_paper_shadow": sum(row["status"] == "READY_PAPER_SHADOW" for row in rows),
-            "ready_shadow_partial": sum(row["status"] == "READY_SHADOW_PARTIAL" for row in rows),
+            "ready_paper_complemented": sum(row["status"] == "READY_PAPER_COMPLEMENTED" for row in rows),
+            "observation_partial": sum(row["status"] == "OBSERVATION_PARTIAL" for row in rows),
             "ready_paper_partial_source": sum(row["status"] == "READY_PAPER_PARTIAL_SOURCE" for row in rows),
             "pending_evidence": sum(row["status"] == "PENDING_EVIDENCE" for row in rows),
             "blocked": sum(row["status"].startswith("BLOCKED") for row in rows),
@@ -474,7 +472,7 @@ def build() -> dict[str, Any]:
         "instruments": rows,
         "decision_effect": "OBSERVE_ONLY",
         "readiness_scope": "SOURCE_AND_CONTRACT_ONLY",
-        "paper_shadow_only": True,
+        "paper_only": True,
         "real_money_authorized": False,
     }
 

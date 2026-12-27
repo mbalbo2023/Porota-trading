@@ -470,5 +470,35 @@ class DiffAwareScopeTests(unittest.TestCase):
                 self.assertEqual(parsed_bash.returncode, 0, step['name'])
 
 
+class MixedHistoricalControlCustodyTests(unittest.TestCase):
+    def test_exact_two_sided_bytes_without_changing_historical_selector(self):
+        import hashlib
+        name = "tests/test_mixed_control.py"
+        node = name + "::test_historical"
+        old = b"def test_historical():\n    assert True\n\ndef test_current():\n    assert False\n"
+        new = old.replace(b"assert False", b"assert 1 == 1")
+        digest = lambda raw: hashlib.sha256(raw).hexdigest()
+        with mock.patch.object(scope, "_HISTORICAL_WORKFLOW_CASES", (node,)), \
+                mock.patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", {name: (digest(old), digest(new))}):
+            self.assertTrue(scope.mixed_control_bytes_match(name, new, old))
+            self.assertFalse(scope.mixed_control_bytes_match(name, new + b"# extra\n", old))
+            self.assertFalse(scope.mixed_control_bytes_match(name, new, old + b"# extra\n"))
+            self.assertFalse(scope.mixed_control_bytes_match("other.py", new, old))
+        tampered = new.replace(b"assert True", b"assert False")
+        with mock.patch.object(scope, "_HISTORICAL_WORKFLOW_CASES", (node,)), \
+                mock.patch.object(scope, "_MIXED_CONTROL_SOURCE_PINS", {name: (digest(old), digest(tampered))}):
+            self.assertFalse(scope.mixed_control_bytes_match(name, tampered, old))
+
+    def test_reviewed_mixed_current_control_bytes_are_exact(self):
+        import hashlib
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(len(scope._MIXED_CONTROL_SOURCE_PINS), 7)
+        self.assertIn("tests/test_rc6_a504_systemd_cadence_ro.py", scope._MIXED_CONTROL_SOURCE_PINS)
+        for name, (old_sha, current_sha) in scope._MIXED_CONTROL_SOURCE_PINS.items():
+            with self.subTest(path=name):
+                self.assertNotEqual(old_sha, current_sha)
+                self.assertEqual(hashlib.sha256((root / name).read_bytes()).hexdigest(), current_sha)
+
+
 if __name__ == "__main__":
     unittest.main()

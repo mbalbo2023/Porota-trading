@@ -38,7 +38,7 @@ def iol_quote(minute, price):
 def broker(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(tmp_path / "effective-runtime.db"))
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
-    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
     monkeypatch.delenv("POROTA_RC6_MARKET_PROVIDER", raising=False)
     return PaperBroker(PaperStore(str(tmp_path / "spot-fixture.db")), initial_cash="1000000", ai_mode="OFF",
                        signal_min_samples=6)

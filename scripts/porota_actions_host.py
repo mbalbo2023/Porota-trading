@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -25,8 +26,8 @@ RELEASE_COORDINATES = ('source_sha', 'source_tree', 'image_id', 'attempt')
 SOURCE_CYCLE_WAIT_SECONDS = 200
 SOURCE_CYCLE_WAIT_INTERVAL = 5
 DASHBOARD_RECEIPT_SCHEMA = 'porota.dashboard.playwright.v1'
-# The browser aggregates 53 route summaries, up to 500 family cases and two
-# M0--M11 source comparisons. Its receipt is not a single host-command reply.
+# The browser aggregates route summaries and family cases. Its receipt is
+# not a single host-command reply.
 # Keep that aggregate bounded independently; #256 produced 173,567 bytes.
 DASHBOARD_RECEIPT_MAX_BYTES = 1024 * 1024
 DASHBOARD_RECEIPT_ERRORS = frozenset({
@@ -66,9 +67,11 @@ def require(ok, reason):
 def connection_values(env):
     host, user = env.get('DO_HOST', ''), env.get('DO_USER', '')
     key, known = env.get('DO_SSH_KEY', ''), env.get('DO_KNOWN_HOSTS', '')
-    require(bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', host))
-            and bool(re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user))
-            and bool(key.strip()) and bool(known.strip()), 'SSH_CONFIGURATION_INVALID')
+    require(type(host) is str and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', host))
+            and user == 'porotaadmin'
+            and all(type(value) is str and 0 < len(value) < 32768 and bool(value.strip())
+                    and '\x00' not in value and '\r' not in value for value in (key, known)),
+            'SSH_CONFIGURATION_INVALID')
     return host, user, key, known
 
 
@@ -292,8 +295,8 @@ def validate_deferred_incomplete_receipt(receipt, release):
 
 
 def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL,
-                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL):
-    from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence, fi_admin_request, Hold
+                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL, require_paper_only=False):
+    from scripts.porota_rootless_host import runtime_roles, paper_only_runtime, validate_resource_evidence, fi_admin_request, Hold
 
     require(returncode == 0, 'HOST_COMMAND_FAILED')
     require(receipt.get('schema') == 'porota.rootless.deploy.v1'
@@ -310,6 +313,14 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_
             'RUNTIME_PAPER_ZERO_UNVERIFIED')
     require(receipt.get('ppi_watch_touched') is False and receipt.get('boca_touched') is False,
             'PROTECTED_SCOPE_UNVERIFIED')
+    try:
+        new_topology = paper_only_runtime(receipt)
+    except Hold as exc:
+        raise ValueError('RUNTIME_TOPOLOGY_INVALID') from exc
+    if require_paper_only:
+        require(new_topology, 'PAPER_ONLY_RUNTIME_REQUIRED')
+    if new_topology:
+        require(receipt.get('market_provider') == 'IOL_REST', 'PAPER_ONLY_PROVIDER_REQUIRED')
     roles = receipt.get('roles', {})
     require(isinstance(roles, dict) and set(roles) == set(runtime_roles(receipt)) and all(
         isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid) for cid in roles.values()) and
@@ -318,7 +329,21 @@ def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_
     health = receipt.get('health', {})
     require(health.get('dashboard') == 'healthy' and health.get('observer') == 'running'
             and health.get('orders_guard') == 'BLOCKED', 'RUNTIME_HEALTH_UNVERIFIED')
-    if receipt.get('shadow_isolated'):
+    if new_topology:
+        validate_resource_evidence(health.get('resources'), paper_only=True)
+        custody = receipt.get('retired_runtime_history')
+        inv = custody.get('inventory', {}) if type(custody) is dict else {}
+        require(type(custody) is dict and custody.get('state') == 'RETIRED_HISTORY_PRESERVED'
+                and custody.get('analytical_completion') == 'NO_VERIFICADO'
+                and custody.get('historical_files_modified') is False
+                and health.get('retired_history_unchanged') is True
+                and inv.get('schema') == 'rc6.retired-history.v1'
+                and type(inv.get('inventory_sha256')) is str
+                and re.fullmatch(r'[0-9a-f]{64}', inv['inventory_sha256'])
+                and all(type(inv.get(k)) is int and inv[k] >= 0 for k in ('files', 'entries', 'bytes'))
+                and inv['files'] <= inv['entries'],
+                'RETIRED_HISTORY_CUSTODY_UNVERIFIED')
+    elif receipt.get('shadow_isolated'):
         validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
     validate_deferred_incomplete_receipt(receipt, release)
@@ -453,6 +478,35 @@ def _complete_sqlite_inventory(inventory):
     return True
 
 
+def _observation_timer_verified(receipt, scheduler):
+    # Exact retirement evidence from the privileged one-way transition and
+    # independent read-only inventory; neither alone certifies live ownership.
+    service = 'porota-iol-observation-rc6.service'
+    timer_name = 'porota-iol-observation-rc6.timer'
+    old_service = 'porota-iol-shadow-collector-rc6.service'
+    old_timer = 'porota-iol-shadow-collector-rc6.timer'
+    retired = _evidence_row(_evidence_row(receipt.get('collector_retirement')).get('collector_transition'))
+    installed = _evidence_row(_evidence_row(receipt.get('iol_rest')).get('collector_transition'))
+    digest = retired.get('archive_sha256')
+    timers = _evidence_row(scheduler.get('timers'))
+    services = _evidence_row(scheduler.get('services'))
+    timer = _evidence_row(timers.get(timer_name))
+    return (retired.get('state') == 'FENCED' and installed.get('state') == 'EFFECTIVE'
+            and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) is not None
+            and installed.get('archive_sha256') == digest
+            and all(row.get('old_masked') is True and row.get('calendar_preserved') is True
+                    and row.get('service_force_stopped') is False and row.get('timer') == timer_name
+                    for row in (retired, installed))
+            and installed.get('timer_active') == 'active'
+            and installed.get('timer_enabled') in ('enabled', 'enabled-runtime')
+            and timer.get('active') == 'active' and timer.get('enabled') == installed.get('timer_enabled')
+            and timer.get('binding') == 'MATCH' and timer.get('service_observed') == service
+            and _evidence_row(services.get(service)).get('load') == 'loaded'
+            and all(item.get('active') == 'inactive' and item.get('load') == 'masked'
+                    and item.get('enabled') == 'masked'
+                    for item in (_evidence_row(timers.get(old_timer)), _evidence_row(services.get(old_service)))))
+
+
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
@@ -483,6 +537,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and metrics.get('state') == 'OBSERVED'
                 and type(metrics.get('real_orders_sent')) is int and metrics['real_orders_sent'] == 0),
             'critical_scheduler_bindings': _evidence_row(scheduler.get('critical_bindings')).get('state') == 'VALIDADO_RUNTIME',
+            'unique_observation_timer': _observation_timer_verified(receipt, scheduler),
             'isolated_replay': (_matches_installed(replay, receipt) and replay.get('status') == 'PASS'
                 and _evidence_row(replay.get('multi_instrument_replay')).get('status') == 'PASS'
                 and replay.get('network') == 'NONE'
@@ -512,19 +567,68 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
     return state != 'BLOQUEADO'
 
 
+def _verify_key_fingerprint(keypath, expected):
+    """Compare the exact ephemeral identity's OpenSSH fingerprint before connecting."""
+    require(type(expected) is str and re.fullmatch(r'[a-f0-9]{64}', expected)
+            and expected != '0'*64, 'SSH_KEY_FINGERPRINT_INVALID')
+    try:
+        result = subprocess.run(['/usr/bin/ssh-keygen', '-l', '-E', 'sha256', '-f', str(keypath)],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                                env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        match = re.fullmatch(rb'[0-9]{1,6} SHA256:([A-Za-z0-9+/]{43}) [^\r\n]{1,4096}\n', result.stdout)
+        require(result.returncode == 0 and match is not None, 'SSH_KEY_FINGERPRINT_UNVERIFIED')
+        fingerprint = base64.b64decode(match.group(1)+b'=', validate=True)
+        require(base64.b64encode(fingerprint).rstrip(b'=') == match.group(1), 'SSH_KEY_FINGERPRINT_UNVERIFIED')
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        raise ValueError('SSH_KEY_FINGERPRINT_UNVERIFIED') from None
+    require(fingerprint.hex() == expected, 'SSH_KEY_FINGERPRINT_MISMATCH')
+
+
 @contextmanager
-def connection(env):
+def connection(env, *, expected_key_fingerprint=None):
+    from scripts import rc6_droplet_identity_guard as identity
     host, user, key, known = connection_values(env)
+    # The two expected selectors must come from the protected environment
+    # (mapped production secret aliases), not a dispatch input or fallback.
+    expected_id, expected_region = identity.validate_expected_identity(
+        env.get('RC6_EXPECTED_DO_ID'), env.get('RC6_EXPECTED_DO_REGION'))
     with tempfile.TemporaryDirectory(prefix='porota-ssh-') as temporary:
         keypath, hostpath = Path(temporary)/'key', Path(temporary)/'known_hosts'
-        keypath.write_text(key.rstrip()+'\n')
-        hostpath.write_text(known.rstrip()+'\n')
-        keypath.chmod(0o600)
-        hostpath.chmod(0o600)
+        for path, value in ((keypath, key), (hostpath, known)):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         getattr(os, 'O_NOFOLLOW', 0), 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(value.rstrip()+'\n')
+                os.fchmod(stream.fileno(), 0o600)
+        if expected_key_fingerprint is not None:
+            _verify_key_fingerprint(keypath, expected_key_fingerprint)
+        # Only the exact ephemeral private key and provided host pins can
+        # authenticate. IdentitiesOnly/StrictHostKeyChecking alone still allow
+        # agent/global-known-hosts and other ambient authentication sources.
+        # Do not clear explicit forwarding: the separately scoped authenticated
+        # dashboard uses a local -L argument with this same connection.
         options = ['-F', '/dev/null', '-i', str(keypath), '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
-                   '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile='+str(hostpath),
+                   '-o', 'IdentityAgent=none', '-o', 'StrictHostKeyChecking=yes',
+                   '-o', 'UserKnownHostsFile='+str(hostpath), '-o', 'GlobalKnownHostsFile=/dev/null',
+                   '-o', 'UpdateHostKeys=no', '-o', 'VerifyHostKeyDNS=no', '-o', 'KnownHostsCommand=none',
+                   '-o', 'PreferredAuthentications=publickey', '-o', 'PubkeyAuthentication=yes',
+                   '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no',
+                   '-o', 'GSSAPIAuthentication=no', '-o', 'HostbasedAuthentication=no',
+                   '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+                   '-o', 'ProxyCommand=none', '-o', 'ProxyJump=none',
                    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
-        yield ['ssh', *options, user+'@'+host], ['scp', *options], user+'@'+host
+        ssh = ['/usr/bin/ssh', *options, user+'@'+host]
+        # Reuse the existing bounded metadata verifier over the exact
+        # strict-pinned SSH connection before any caller can upload, start a
+        # dashboard tunnel, or mutate. Only a fixed success code is accepted;
+        # no raw remote stdout or stderr enters logs or receipts.
+        result = ssh_run(ssh, ['/usr/bin/python3', '-I', '-B', '-',
+                               '--expected-id', expected_id, '--expected-region', expected_region,
+                               '--require-fixed-account'],
+                         data=(REPO/'scripts/rc6_droplet_identity_guard.py').read_bytes(), timeout=20)
+        require(result.returncode == 0 and result.stdout == b'RC6_DROPLET_IDENTITY=GREEN\n',
+                'DROPLET_IDENTITY_UNVERIFIED')
+        yield ssh, ['/usr/bin/scp', *options], user+'@'+host
 
 
 def ssh_run(ssh, command, *, data=None, timeout=180):
@@ -580,10 +684,10 @@ os.execve(args[0],args,{'HOME':account.pw_dir,'USER':account.pw_name,'LOGNAME':a
 
 def iol_rest_units(ssh, installer, mode):
     result = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-', mode],
-                     data=installer, timeout=120)
+                     data=installer, timeout=360 if mode == 'retire-collector' else 120)
     receipt = decode_receipt(result.stdout) if result.stdout else {}
     if not (result.returncode == 0 and receipt.get('source') == 'IOL_REST'
-            and receipt.get('state') == ('EFFECTIVE' if mode == 'install' else 'PREFLIGHT_OK')):
+            and receipt.get('state') == {'install': 'EFFECTIVE', 'preflight': 'PREFLIGHT_OK', 'retire-collector': 'COLLECTOR_FENCED'}[mode]):
         reason = receipt.get('reason')
         if not isinstance(reason, str) or not re.fullmatch(r'IOL_[A-Z_]+', reason):
             reason = 'IOL_UNIT_' + mode.upper() + '_UNVERIFIED'
@@ -826,19 +930,11 @@ def runner_isolated_replay(release_dir, release, physical):
     return result
 
 
-def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
-            shadow_maintenance_pause_sha256=None):
+def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None):
     from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
 
-    env = env or os.environ
+    env = os.environ if env is None else env
     require(operation in {'inspect', 'prepare', 'deploy', 'migrate'}, 'HOST_OPERATION_INVALID')
-    if shadow_maintenance_pause_sha256 is not None:
-        require(operation == 'deploy' and fi_admin is None
-                and type(shadow_maintenance_pause_sha256) is str
-                and re.fullmatch(r'[0-9a-f]{64}', shadow_maintenance_pause_sha256)
-                and env.get('GITHUB_REPOSITORY') == 'mbalbo2023/Porota-trading'
-                and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'mbalbo2023',
-                'SHADOW_MAINTENANCE_AUTHORIZATION_INVALID')
     if fi_admin is not None:
         from scripts.porota_rootless_host import fi_admin_request, Hold
         require(operation == 'deploy' and type(fi_admin) is dict and
@@ -891,8 +987,7 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
                 verified_download = Path(temporary)/'download.json'
                 verified_download.write_bytes(raw_download)
                 installer_path = source/'scripts/rc6_iol_rest_units.py'
-                require(shadow_maintenance_pause_sha256 is None or installer_path.is_file(),
-                        'SHADOW_MAINTENANCE_DRAIN_UNAVAILABLE')
+                require(installer_path.is_file(), 'IOL_OBSERVATION_UNIT_INSTALLER_REQUIRED')
                 if installer_path.is_file():
                     iol_installer = read_regular(installer_path, 65536)
                     try:
@@ -945,16 +1040,7 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
                 try:
                     # The host permits 10 minutes for image loading and 20 for
                     # startup. Leave time for verification and final receipts.
-                    if shadow_maintenance_pause_sha256 is not None:
-                        # The reviewed privileged wrapper stops only the known collector timer,
-                        # drains its current service naturally, runs the canonical host as the
-                        # original nonroot account, then restores the timer in finally.
-                        proc = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-',
-                            'deploy-drained', stage, release['source_sha'], release['source_tree'], attempt,
-                            shadow_maintenance_pause_sha256], data=iol_installer,
-                            timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS + 240)
-                    else:
-                        proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
+                    proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
                     if proc.returncode == 255:
                         raise ValueError('SSH_TRANSPORT_FAILED')
                 except ValueError as exc:
@@ -967,7 +1053,7 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
                 if operation in {'deploy', 'migrate'}:
                     try:
                         validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin,
-                            shadow_maintenance_pause_sha256=shadow_maintenance_pause_sha256)
+                            require_paper_only=True)
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                     deployment_phases(result, host_verified=True)
@@ -977,6 +1063,10 @@ def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
                     # postclose calendar rather than this release's binding.
                     if iol_installer is not None:
                         try:
+                            # Retire only after physical candidate proof. A
+                            # blocked host preflight or failed image never
+                            # disables the sole factual source timer.
+                            result['collector_retirement'] = iol_rest_units(ssh, iol_installer, 'retire-collector')
                             result['iol_rest'] = iol_rest_units(ssh, iol_installer, 'install')
                             result['iol_rest']['collector'] = {'state': 'TIMER_MANAGED'}
                         except ValueError as exc:
@@ -1056,12 +1146,11 @@ def main():
     parser.add_argument('--admin-fi-target-sha256')
     parser.add_argument('--admin-fi-approval-comment')
     parser.add_argument('--admin-fi-plan-sha256')
-    parser.add_argument('--shadow-maintenance-pause-sha256')
     args = parser.parse_args()
     if args.operation == 'audit-promotion':
         if any((args.admin_fi_target_sha256, args.admin_fi_approval_comment, args.admin_fi_plan_sha256,
-                args.shadow_maintenance_pause_sha256)):
-            parser.error('FI admin and SHADOW maintenance are deploy-only')
+                )):
+            parser.error('FI admin is deploy-only')
         if args.dashboard_receipt is None or args.promotion_operation is None:
             parser.error('audit-promotion requires --dashboard-receipt and --promotion-operation')
         result = read_local_receipt(args.receipt) or {'state': 'NO_VERIFICADO', 'real_orders_sent': None}
@@ -1082,8 +1171,7 @@ def main():
                                         args.admin_fi_plan_sha256)
         except Hold as error:
             raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
-        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin,
-                         shadow_maintenance_pause_sha256=args.shadow_maintenance_pause_sha256 or None)
+        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin)
         code = 0
     except (ValueError, OSError, KeyError) as exc:
         # No raw command, connection value, credential or stderr is published.

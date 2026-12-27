@@ -221,7 +221,7 @@ def test_scanner_partial_success_does_not_recover_through_a_429(tmp_path, monkey
     monkeypatch.setattr(observer, '_market_phase', lambda: 'OPEN')
     monkeypatch.setattr(observer, '_announce_phase', lambda *_: None)
     monkeypatch.setattr(observer, '_public_probe', lambda *_, **__: None)
-    monkeypatch.setattr(observer, '_publish_economic_shadow_health', lambda *_: None)
+    monkeypatch.setattr(observer, '_publish_economic_report_health', lambda *_: None)
     monkeypatch.setattr(observer, '_refresh_iol_trade_before_dispatch', lambda *_, **__: None)
     broker = SimpleNamespace(on_quote=lambda *_, **__: None, settle_cauciones=lambda: None,
                              mark_equity=lambda *_: None, quote_max_age_seconds=30, trade_max_age_seconds=60)

@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from rc6_dynamic_universe.common import digest
-from rc6_shadow_runtime.persistence import LIVE_SELECTION_SCHEMA
-from rc6_shadow_runtime.worker import VERSION
+LIVE_SELECTION_SCHEMA = "rc6.live-selection.v1"
+VERSION = "WS-CLOSE-PROGRAMMING-05-RUNTIME-v2"
 
 AT = datetime(2026, 12, 21, 21, 36, tzinfo=timezone.utc)
-LEGACY_ROOT = "POROTA_IOL_SHADOW_ROOT"
+LEGACY_ROOT = "POROTA_IOL_OBSERVATION_ROOT"
 
 
 def state(path, doc):
@@ -21,7 +21,7 @@ def state(path, doc):
 def test_native_family_receipts_are_not_shadow_selection_envelopes(tmp_path, monkeypatch):
     from rc6_fund_paper_runtime import _reference
     from rc6_fixed_income_paper_model import reference_snapshot
-    from rc6_shadow_runtime.debt_execution import _receipt_groups, _provider_schedule
+    from rc6_fixed_income_paper_contract import _receipt_groups, _provider_schedule
     from rc6_caucion_repo_book import _native_reference_offers
 
     root = tmp_path / "dynamic-shadow"
@@ -43,7 +43,7 @@ def test_native_family_receipts_are_not_shadow_selection_envelopes(tmp_path, mon
         groups = _receipt_groups(reference_snapshot(store), AT)
         assert groups == {}
         key = ("SYNTH", "BONOS", "BYMA", "ARS", "A-24HS")
-        with pytest.raises(ValueError, match="FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"):
+        with pytest.raises(ValueError, match="FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED"):
             _provider_schedule(groups.get(key, ()), shadow_doc.get("source"), key, None, AT)
         # Caucion checks native source/schema before consulting its DB.
         assert _native_reference_offers(store, None, AT) == (
@@ -62,12 +62,12 @@ def test_native_family_receipts_are_not_shadow_selection_envelopes(tmp_path, mon
 def test_paper_operational_owner_rejects_legacy_root_in_dynamic_shadow(tmp_path, monkeypatch):
     from cg_paper_workspace import artifact_root
     from rc6_paper_selection_contract import root
-    from rc6_shadow_runtime.worker import ShadowRuntime
+    from rc6_paper_selector_core import PaperSelectionCore
 
     db = tmp_path / "observer_v17.db"
     db.touch()
     shadow = artifact_root(db) / "dynamic-shadow"
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv(LEGACY_ROOT, str(shadow))
-    with pytest.raises(ValueError, match="PAPER_SELECTION_SHADOW_ANALYTICS_SOURCE_FORBIDDEN"):
-        ShadowRuntime(db, evidence_root=root(db), paper_selection_owner=True)
+    with pytest.raises(ValueError, match="PAPER_SELECTION_RETIRED_ANALYTICS_SOURCE_FORBIDDEN"):
+        PaperSelectionCore(db, evidence_root=root(db))

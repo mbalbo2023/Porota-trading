@@ -8,90 +8,86 @@ from datetime import date, datetime, timezone
 import hashlib
 import importlib.util
 from pathlib import Path
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import ak_byma_calendar as calendar
 import co_market_sessions_hf6 as sessions
-from historical_candle_shadow_rc6 import history_session_quality
+from rc6_local_eod_history import consolidate, RESERVE
+from tests.fixtures.rc6_local_eod import source
 
 
 ART = ZoneInfo("America/Argentina/Buenos_Aires")
 
 
-def quote(settlement="A-24HS", *, market="BYMA", family="ACCIONES"):
-    return SimpleNamespace(market=market, asset_class=family, settlement=settlement)
+def source_session(day, settlement="A-24HS"):
+    return sessions.byma_source_session_for(day, market="BYMA", family="ACCIONES", settlement=settlement)
 
 
-def test_history_requires_nov6_t1_without_inventing_c1_session():
-    at = datetime(2026, 11, 11, 18, 20, tzinfo=ART)
-    required_t1 = history_session_quality([], quote(), at)["missing_sessions"]
-    required_ci = history_session_quality([], quote("CI"), at)["missing_sessions"]
-    assert "2026-11-06" in required_t1
-    assert "2026-11-06" not in required_ci
+def test_history_source_nov6_t1_without_inventing_ci_session():
+    day = date(2026, 11, 6)
+    assert source_session(day).regular_close.hour == 17
+    assert source_session(day, "CI") is None
+    assert not calendar.es_dia_habil_operativo(day)
 
 
-@pytest.mark.parametrize("day,hour,minute,expected", [
-    (6, 17, 30, "2026-11-05"),
-    (6, 18, 10, "2026-11-05"),
-    (6, 18, 15, "2026-11-06"),
-    (9, 12, 0, "2026-11-06"),
-    (10, 12, 0, "2026-11-06"),
-    (11, 17, 0, "2026-11-06"),
-    (11, 17, 30, "2026-11-06"),
-    (11, 18, 10, "2026-11-06"),
-    (11, 18, 15, "2026-11-11"),
+@pytest.mark.parametrize("day,hour,minute,due", [
+    (6, 17, 30, False), (6, 18, 10, False), (6, 18, 15, False),
+    (9, 12, 0, False), (10, 12, 0, False),
+    (11, 17, 0, False), (11, 17, 30, False), (11, 18, 10, False),
+    (11, 18, 15, True),
 ])
-def test_t1_historical_expected_session_respects_exact_close_and_eod_floor(
-        day, hour, minute, expected):
-    result = history_session_quality(
-        [], quote(), datetime(2026, 11, day, hour, minute, tzinfo=ART))
-    assert result["expected_last_session"] == expected
-    assert result["state"] == "HISTORY_GAPS"  # floor is not a source receipt
+def test_local_eod_waits_for_operational_day_and_publication_floor(source, tmp_path, day, hour, minute, due):
+    at = datetime(2026, 11, day, hour, minute, tzinfo=ART)
+    with source.connect() as db:
+        db.execute("UPDATE observer_state SET heartbeat_at=?", (at.isoformat(),))
+    cold = tmp_path / "cold.db"
+    result = consolidate(source.path, cold, as_of=at, free_bytes=RESERVE)
+    assert result["state"] == ("LOCAL_EOD_READY" if due else "NOT_DUE")
+    assert result["provider_requests"] == 0
+    assert result["coverage_state"] == "PARTIAL"
+    if not due:
+        assert result["reason"] == "POSTCLOSE_WINDOW_REQUIRED"
+        assert not cold.exists()
+    else:
+        assert result["imported"] == 0  # a floor is not a market history receipt
 
 
-@pytest.mark.parametrize("at,expected", [
-    (datetime(2026, 10, 30, 17, 14, 59, 999999, tzinfo=ART), "2026-10-29"),
-    (datetime(2026, 10, 30, 17, 15, tzinfo=ART), "2026-10-30"),
-    (datetime(2026, 11, 2, 18, 14, 59, 999999, tzinfo=ART), "2026-10-30"),
-    (datetime(2026, 11, 2, 18, 15, tzinfo=ART), "2026-11-02"),
-    (datetime(2026, 11, 6, 18, 14, 59, 999999, tzinfo=ART), "2026-11-05"),
-    (datetime(2026, 11, 11, 18, 14, 59, 999999, tzinfo=ART), "2026-11-06"),
-    (datetime(2026, 11, 11, 21, 15, tzinfo=timezone.utc), "2026-11-11"),
+@pytest.mark.parametrize("at,due", [
+    (datetime(2026, 10, 30, 17, 14, 59, 999999, tzinfo=ART), False),
+    (datetime(2026, 10, 30, 17, 15, tzinfo=ART), True),
+    (datetime(2026, 11, 2, 18, 14, 59, 999999, tzinfo=ART), False),
+    (datetime(2026, 11, 2, 18, 15, tzinfo=ART), True),
+    (datetime(2026, 11, 6, 18, 14, 59, 999999, tzinfo=ART), False),
+    (datetime(2026, 11, 11, 18, 14, 59, 999999, tzinfo=ART), False),
+    (datetime(2026, 11, 11, 21, 15, tzinfo=timezone.utc), True),
 ])
-def test_historical_floor_boundary_and_utc_equivalence(at, expected):
-    assert history_session_quality([], quote(), at)["expected_last_session"] == expected
+def test_native_eod_floor_boundary_and_utc_equivalence(source, tmp_path, at, due):
+    with source.connect() as db:
+        db.execute("UPDATE observer_state SET heartbeat_at=?", (at.isoformat(),))
+    result = consolidate(source.path, tmp_path / "cold.db", as_of=at, free_bytes=RESERVE)
+    assert result["state"] == ("LOCAL_EOD_READY" if due else "NOT_DUE")
 
 
-@pytest.mark.parametrize("at", [
-    datetime(2026, 11, 11, 18, 20), date(2026, 11, 11), None, "2026-11-11",
-])
-@pytest.mark.parametrize("settlement", ["A-24HS", "CI"])
-def test_historical_session_rejects_naive_clock_instead_of_host_tz_guess(at, settlement):
-    assert history_session_quality([], quote(settlement), at) == {
-        "state": "HISTORY_CALENDAR_UNVERIFIED"}
+@pytest.mark.parametrize("at", [datetime(2026, 11, 11, 18, 20), date(2026, 11, 11), None, "2026-11-11"])
+def test_eod_rejects_naive_clock_instead_of_host_tz_guess(tmp_path, at):
+    with pytest.raises((TypeError, ValueError)):
+        consolidate(tmp_path / "missing.db", tmp_path / "cold.db", as_of=at, free_bytes=RESERVE)
+    assert not (tmp_path / "cold.db").exists()
 
 
-@pytest.mark.parametrize("at", [
-    datetime(2027, 11, 11, 20, tzinfo=ART),
-    datetime(2026, 1, 5, 20, tzinfo=ART),  # required window crosses unaudited year
-])
-def test_history_does_not_invent_unaudited_sessions(at):
-    assert history_session_quality([], quote(), at) == {
-        "state": "HISTORY_CALENDAR_UNVERIFIED"}
+def test_history_does_not_invent_unaudited_source_sessions(tmp_path):
+    at = datetime(2027, 11, 11, 20, tzinfo=ART)
+    assert source_session(at.date()) is None
+    assert source_session(date(2025, 12, 31)) is None
+    result = consolidate(tmp_path / "missing.db", tmp_path / "cold.db", as_of=at, free_bytes=RESERVE)
+    assert (result["state"], result["reason"]) == ("BLOCKED", "CALENDAR_UNVERIFIED")
+    assert not (tmp_path / "cold.db").exists()
 
 
-@pytest.mark.parametrize("settlement", ["CI", "INMEDIATA", "T0"])
-def test_unverified_or_ci_settlement_cannot_acquire_nov6_history(settlement):
-    result = history_session_quality(
-        [], quote(settlement), datetime(2026, 11, 11, 18, 20, tzinfo=ART))
-    assert "2026-11-06" not in result["missing_sessions"]
-
-
-# Hand-counted twenty ordinary BYMA source sessions as of 11-Nov after EOD.
-# 06-Nov is deliberately missing: this is complete for CI, incomplete for T+1.
+# Exact held-out dates from the audited 20 ordinary BYMA source sessions as
+# of Nov 11. These assert eligibility, not a synthetic history readiness flag.
 TWENTY_SESSIONS_WITHOUT_NOV6 = [
     "2026-11-11", "2026-11-05", "2026-11-04", "2026-11-03", "2026-11-02",
     "2026-10-30", "2026-10-29", "2026-10-28", "2026-10-27", "2026-10-26",
@@ -100,38 +96,17 @@ TWENTY_SESSIONS_WITHOUT_NOV6 = [
 ]
 
 
-@pytest.mark.parametrize("settlement", ["T+1", "A-24HS", "T1", "24HS"])
-def test_full_twenty_session_history_cannot_hide_missing_t1_source_day(settlement):
-    result = history_session_quality(
-        TWENTY_SESSIONS_WITHOUT_NOV6, quote(settlement),
-        datetime(2026, 11, 11, 18, 20, tzinfo=ART))
-    assert result["state"] == "HISTORY_GAPS"
-    assert result["missing_sessions"] == ["2026-11-06"]
-
-
-@pytest.mark.parametrize("settlement", ["CI", "INMEDIATA", "T0"])
-def test_complete_ci_history_does_not_require_no_settlement_day(settlement):
-    result = history_session_quality(
-        TWENTY_SESSIONS_WITHOUT_NOV6, quote(settlement),
-        datetime(2026, 11, 11, 18, 20, tzinfo=ART))
-    assert result["state"] == "READY"
-    assert result["missing_sessions"] == []
+@pytest.mark.parametrize("settlement", ["T+1", "A-24HS", "T1", "24HS", "CI", "INMEDIATA", "T0"])
+def test_audited_source_session_corpus_distinguishes_nov6(settlement):
+    assert all(source_session(date.fromisoformat(day), settlement) is not None
+               for day in TWENTY_SESSIONS_WITHOUT_NOV6)
+    assert (source_session(date(2026, 11, 6), settlement) is not None) is (
+        settlement in {"T+1", "A-24HS", "T1", "24HS"})
 
 
 @pytest.mark.parametrize("settlement", ["UNKNOWN", None, "", "BOGUS", 1])
-def test_complete_history_cannot_certify_unverified_settlement(settlement):
-    assert history_session_quality(
-        TWENTY_SESSIONS_WITHOUT_NOV6, quote(settlement),
-        datetime(2026, 11, 11, 18, 20, tzinfo=ART)) == {
-            "state": "HISTORY_CALENDAR_UNVERIFIED"}
-
-
-def test_complete_t_plus_one_history_can_be_ready_only_with_nov6():
-    complete = TWENTY_SESSIONS_WITHOUT_NOV6[:-1] + ["2026-11-06"]
-    result = history_session_quality(
-        complete, quote("T+1"), datetime(2026, 11, 11, 18, 20, tzinfo=ART))
-    assert result["state"] == "READY"
-    assert result["missing_sessions"] == []
+def test_source_only_session_cannot_certify_unverified_settlement(settlement):
+    assert source_session(date(2026, 11, 6), settlement) is None
 
 
 @pytest.mark.parametrize("family,settlement,expected", [

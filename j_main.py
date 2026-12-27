@@ -86,24 +86,6 @@ import au_fee_schedule                 # aranceles por clase de activo
 # de main(), porque evaluate_instrument() la necesita en cada vuelta del
 # loop de escaneo, no solo una vez al arrancar.
 from u_aiops_watcher import validate_scalping_viability as aiops_scalping_validator
-# CORRECCIÓN DE AUTOAUDITORÍA v12.0: w_agent_graph.py es una feature de
-# SOLO OBSERVACIÓN (modo shadow, ver pendiente #1). Importarlo como
-# dependencia dura acá arriba haría que una falla en la instalación de
-# `langgraph` (una librería nueva en esta versión) impida arrancar el bot
-# REAL — desproporcionado para algo que ni siquiera participa de la
-# ejecución. Se degrada con gracia, mismo criterio que ChromaDB/
-# scikit-learn en m_introspection_engine.py y u_aiops_watcher.py.
-try:
-    import w_agent_graph as agent_graph
-    AGENT_GRAPH_AVAILABLE = True
-except ImportError as _e:
-    agent_graph = None
-    AGENT_GRAPH_AVAILABLE = False
-    logging.getLogger("main").warning(
-        "w_agent_graph no disponible (%s) — modo shadow del grafo multi-agente desactivado; "
-        "el bot sigue operando normalmente con la lógica secuencial.", _e,
-    )
-
 # SIMPLIFICADO EN v11.0 y ACTUALIZADO EN v14.0: hasta v10.5 convivían dos
 # mecanismos de rotación de logs (RotatingFileHandler de Python + logrotate
 # del sistema operativo, configurado por el instalador systemd). Los dos
@@ -237,22 +219,6 @@ def init_db():
             reason TEXT
         )
     """)
-    # NUEVO EN v13.0 — evidencia acumulada del modo shadow/gating del
-    # grafo LangGraph (ver w_agent_graph.py): antes solo quedaba en el
-    # log de texto, ahora se persiste para poder calcular una tasa de
-    # acuerdo real entre el grafo y la lógica secuencial — el dato que
-    # hace falta para decidir con criterio un futuro cutover a gating
-    # real (ver Documento Maestro v13, sección de roadmap).
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS shadow_evaluations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            ticker TEXT,
-            final_decision TEXT,
-            agreed INTEGER,
-            gating INTEGER
-        )
-    """)
     conn.commit()
     conn.close()
 
@@ -263,17 +229,6 @@ def log_ai_decision(ticker, macro_score=None, veto_risk=False, reason=""):
     c.execute(
         "INSERT INTO ai_decisions (ticker, macro_score, veto_risk, reason) VALUES (?, ?, ?, ?)",
         (ticker, macro_score, int(bool(veto_risk)), reason),
-    )
-    conn.commit()
-    conn.close()
-
-
-def log_shadow_evaluation(ticker, final_decision, agreed=True, gating=False):
-    conn = ac_db.connect_raw()
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO shadow_evaluations (ticker, final_decision, agreed, gating) VALUES (?, ?, ?, ?)",
-        (ticker, final_decision, int(bool(agreed)), int(bool(gating))),
     )
     conn.commit()
     conn.close()
@@ -905,56 +860,6 @@ def evaluate_instrument(inst, ppi, gemini, notifier, ccl_cached,
                    net_return=net_return, hurdle=hurdle["hurdle_monthly_pct"])
         return
 
-    # NUEVO EN v12.0 — MODO SHADOW del grafo multi-agente (decisión de
-    # experto, pendiente #1 resuelto). La operación ya fue aprobada por la
-    # lógica secuencial real (la que manda). Acá, EN PARALELO y sin poder
-    # afectar la ejecución (salvo que LANGGRAPH_MODE=gating, ver más abajo),
-    # se le pide al grafo LangGraph (w_agent_graph.py) su propio veredicto
-    # sobre la misma oportunidad — reutilizando el macro_result ya
-    # calculado, sin llamar a Gemini una segunda vez.
-    try:
-        if AGENT_GRAPH_AVAILABLE:
-            gating_mode = getattr(agent_graph, "LANGGRAPH_MODE", "shadow") == "gating"
-            if gating_mode:
-                # NUEVO EN v13.0 — opt-in, ver w_agent_graph.real_gating_evaluate.
-                # No es el default: solo se activa si LANGGRAPH_MODE=gating
-                # en el .env, una decisión explícita y documentada.
-                graph_result = agent_graph.real_gating_evaluate(
-                    ppi, notifier, gemini, risk_guardian, model_guardian,
-                    ticker=ticker, instrument_type=inst.instrument_type,
-                    technical_score=tech.score_tech, macro_result=dec_ia, ccl_rate=ccl or 0.0,
-                )
-                log_shadow_evaluation(ticker, graph_result.get("final_decision", ""), agreed=True, gating=True)
-                if graph_result.get("final_decision") == "REJECT":
-                    log_signal(ticker, "REJECTED_GRAPH_GATING", graph_result.get("risk_reason", ""),
-                               score_tech=tech.score_tech, macro_score=dec_ia.get("macro_score"))
-                    return
-            else:
-                shadow_result = agent_graph.shadow_evaluate(
-                    ppi, notifier, gemini, risk_guardian, model_guardian,
-                    ticker=ticker, instrument_type=inst.instrument_type,
-                    technical_score=tech.score_tech, macro_result=dec_ia, ccl_rate=ccl or 0.0,
-                )
-                agreed = shadow_result.get("final_decision") != "REJECT"
-                # NUEVO EN v13.0 — antes esta discrepancia solo quedaba en el
-                # log de texto; ahora se persiste para que el dashboard
-                # (sección SRE/monitoreo) pueda mostrar la tasa de acuerdo
-                # real entre el grafo y la lógica secuencial, la evidencia
-                # que hace falta acumular antes de un futuro cutover a
-                # gating real (ver Documento Maestro, sección de roadmap).
-                log_shadow_evaluation(ticker, shadow_result.get("final_decision", ""), agreed=agreed, gating=False)
-                if not agreed:
-                    logger.warning(
-                        "MODO SHADOW: el grafo multi-agente HABRÍA RECHAZADO %s (motivo: %s) mientras "
-                        "la lógica secuencial real lo aprobó. No se bloquea la operación real por esto "
-                        "— se registra para revisar la discrepancia antes de conectar el grafo en serio.",
-                        ticker, shadow_result.get("risk_reason"),
-                    )
-    except Exception as e:
-        logger.error("Evaluación del grafo multi-agente falló para %s (no afecta la operación real "
-                     "salvo que LANGGRAPH_MODE=gating haya fallado antes de decidir, en cuyo caso ya "
-                     "se hizo fail-open — ver real_gating_evaluate): %s", ticker, e)
-
     stop_loss_price = round(current_price - current_price * (atr_pct / 100) * STOP_LOSS_ATR_MULT, 2)
     take_profit_price = round(current_price + current_price * (atr_pct / 100) * runtime_config["TAKE_PROFIT_ATR_MULT"], 2)
 
@@ -1514,7 +1419,7 @@ def main():
                 cedears = [i.ticker for i in active_universe if i.asset_class == "CEDEARS"]
                 if (cedears and
                         technical_engine.TECHNICAL_DATA_SOURCE_CEDEARS != "ppi" and
-                        not technical_engine.YFINANCE_SHADOW_ONLY):
+                        not technical_engine.YFINANCE_RESEARCH_ONLY):
                     technical_engine.prefetch_bars(cedears, scalping=SCALPING_MODE)
             except Exception as e:
                 # El prefetch es una optimización: si falla, cada instrumento

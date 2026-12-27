@@ -13,7 +13,8 @@ repository:
 operating_mode:
   required_mode: PRODUCTION_PAPER
   execution_mode: SIMULATION
-  shadow_allowed: true
+  auxiliary_execution_engine_allowed: false
+  counterfactual_schedule: POSTCLOSE_ONLY
   real_trading_allowed: false
   real_orders_sent_required: 0
 

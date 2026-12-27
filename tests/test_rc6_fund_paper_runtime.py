@@ -41,7 +41,7 @@ def case(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_V17_DB_PATH", store.path)
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "1000000")
     monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     monkeypatch.setenv("POROTA_BUILD_SHA", "a"*40)
     monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b"*40)
     monkeypatch.setattr(gate, "admission_status", lambda **_: (True, ""))
@@ -281,7 +281,7 @@ def test_treasury_latest_receipt_uses_legacy_index_and_rejects_other_release(cas
         db.execute("INSERT INTO paper_events VALUES(NULL,?,'PRODUCTION_PAPER','UNRELATED',NULL,'private')", (OPEN,))
     with Store(store.path, now=AT) as reader:
         plan = reader.query("EXPLAIN QUERY PLAN " + FCI_TICK_SQL)
-        assert len(plan) == 1 and "SEARCH paper_events USING INDEX idx_shadow_event_type_at_jd" in plan[0]["detail"]
+        assert len(plan) == 1 and "SEARCH paper_events USING INDEX idx_rc6_paper_event_type_at_jd" in plan[0]["detail"]
         html = render(Projection(reader), next(d for d in DESTINATIONS if d.key == "trading"), "tesoreria")
         assert "data-fci-paper='FRESH'" in html and "data-fci-state='HOLD'" in html
         assert "data-fci-native='1'" in html and "data-fci-mandates='0'" in html
@@ -291,6 +291,6 @@ def test_treasury_latest_receipt_uses_legacy_index_and_rejects_other_release(cas
         monkeypatch.setenv("POROTA_BUILD_SHA", "e"*40)
         assert "data-fci-paper='NO_VERIFICADO'" in fund_paper_status(Projection(reader))
     with store.connect() as db:
-        db.execute("DROP INDEX idx_shadow_event_type_at_jd")
+        db.execute("DROP INDEX idx_rc6_paper_event_type_at_jd")
     with Store(store.path, now=AT) as reader:
         assert "data-fci-paper='NO_VERIFICADO'" in fund_paper_status(Projection(reader))

@@ -600,7 +600,9 @@ def test_shallow_copy_retains_disconnected_historical_object(tmp_path):
 def test_source_checkout_custody_is_exact_not_all_branches():
     from scripts import rc6_dual_suite_plan as dual
     from scripts import rc6_workflow_authority_guard as workflow_guard
-    from tests.test_rc6_a138_transition_replay import A138
+    # Historical incident custody is a bytes-only pin, not an import of
+    # the withdrawn COLD implementation or its old test module.
+    A138 = "dd22a1b0761cc4f231813edb6b502d1dd21bb8de"
     doc, source = _actual_source_workflow()
     assert doc['jobs']['product-source']['steps'][0]['with']['fetch-depth'] == 1
     assert doc['jobs']['product-source']['steps'][0]['timeout-minutes'] == 5
@@ -620,3 +622,35 @@ def test_source_checkout_step_timeout_cannot_be_removed():
     del doc['jobs']['product-source']['steps'][0]['timeout-minutes']
     with pytest.raises(workflow_guard.WorkflowAuthorityRed, match='CI_SOURCE_PRODUCT_REQUIRED'):
         workflow_guard._compact_role('CI_OFFHOST', doc)
+
+
+def test_dual_suite_catalog_prune_never_introduces_or_hides_active_tests(tmp_path):
+    import json
+    from scripts import rc6_dual_suite_plan as dual
+
+    folder = tmp_path / "tests"
+    folder.mkdir()
+    successor = folder / "test_current_contract.py"
+    successor.write_text("def test_kept(): pass\n")
+    withdrawn = folder / "test_withdrawn_contract.py"
+    withdrawn.write_text("def test_old(): pass\n")
+    removed = {"nodeid": "tests/test_withdrawn_contract.py::test_old",
+               "reason": "previously retired", "owner": "historical",
+               "successor": "tests/test_current_contract.py"}
+    kept = {**removed, "nodeid": "tests/test_current_contract.py::test_kept"}
+    raw = json.dumps([removed, kept]).encode()
+    reduced = json.dumps([kept]).encode()
+
+    with pytest.raises(dual.PartitionHold, match="PRUNE_NODE_PRESENT"):
+        dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), reduced)
+    withdrawn.unlink()
+    assert dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), reduced) == 1
+    for invalid in ([{**kept, "reason": "drift"}], [kept, removed],
+                    [kept, {**removed, "nodeid": "tests/test_other.py::test_other"}]):
+        with pytest.raises(dual.PartitionHold, match="PRUNE_NOT_SUBSET"):
+            dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), json.dumps(invalid).encode())
+    with pytest.raises(dual.PartitionHold, match="PREVIOUS_RETIREMENT_UNVERIFIED"):
+        dual.verify_catalog_prune(tmp_path, raw, "0" * 64, reduced)
+    successor.unlink()
+    with pytest.raises(dual.PartitionHold, match="PRUNE_INVALID"):
+        dual.verify_catalog_prune(tmp_path, raw, dual.digest(raw), reduced)

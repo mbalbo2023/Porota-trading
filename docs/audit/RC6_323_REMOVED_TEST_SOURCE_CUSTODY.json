@@ -1,0 +1,806 @@
+{
+  "schema": "RC6_REMOVED_TEST_SOURCE_CUSTODY_V1",
+  "source_commit": "6ff3a79fb9c071bff8ced93b460b30e9c2702f5d",
+  "scope": "test files physically removed because every collected function targets a withdrawn capability; not a skip list. Git blobs preserve exact evidence. No assertion against retained PAPER/CF may be dropped under this policy. Existing retired-release-tests.json remains unchanged. Selectors are base nodeids before parameter expansion.",
+  "files": [
+    {
+      "path": "tests/test_event_risk_shadow_rc6.py",
+      "source_git_blob": "98300f61a23df7c2212d521fbd03373ac5c85318",
+      "source_sha256": "698dcdfe3613752f60446659cdd1060a1aa8aec9f86939b558d13ab75b15798a",
+      "base_nodeids": [
+        "tests/test_event_risk_shadow_rc6.py::test_event_not_visible_before_engine_availability",
+        "tests/test_event_risk_shadow_rc6.py::test_later_confirmation_is_not_backdated",
+        "tests/test_event_risk_shadow_rc6.py::test_available_filter_preserves_temporal_order",
+        "tests/test_event_risk_shadow_rc6.py::test_available_before_first_seen_is_invalid",
+        "tests/test_event_risk_shadow_rc6.py::test_no_buy_sell_or_io_capability"
+      ],
+      "retirement_reason": "Retired event-risk simulation clock and input contract; source retired, no event evaluator.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_fk_gdelt_shadow_feed_rc6.py",
+      "source_git_blob": "20693c5fb0c152a7e0ae7aeba624cdd4000d72d4",
+      "source_sha256": "ccdf0a310866d2dbf78921f1ca70ce993df0c09844e9903df9ed328e02d088b5",
+      "base_nodeids": [
+        "tests/test_fk_gdelt_shadow_feed_rc6.py::test_gdelt_feed_is_retired_and_has_no_http_client",
+        "tests/test_fk_gdelt_shadow_feed_rc6.py::test_all_active_entrypoints_fail_closed_as_deprecated",
+        "tests/test_fk_gdelt_shadow_feed_rc6.py::test_normalization_helpers_do_not_create_event_evidence"
+      ],
+      "retirement_reason": "Deprecated inert experimental GDELT feed module removed, no outbound event source.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_iol_shadow_decision_input_rc6.py",
+      "source_git_blob": "01b7e659e0b0b92165e703ce540851d029095f48",
+      "source_sha256": "fc809943aa3a4b33b9a29f778ee5f6b474896fbf7c6ddc712fdce29480157ebe",
+      "base_nodeids": [
+        "tests/test_iol_shadow_decision_input_rc6.py::test_reads_only_fresh_row",
+        "tests/test_iol_shadow_decision_input_rc6.py::test_cache_timestamp_never_substitutes_row_timestamp",
+        "tests/test_iol_shadow_decision_input_rc6.py::test_invalid_missing_and_stale_fail_closed",
+        "tests/test_iol_shadow_decision_input_rc6.py::test_coverage_never_infers_completed_cycle",
+        "tests/test_iol_shadow_decision_input_rc6.py::test_shadow_decision_input_carries_quote_and_asset_metadata_with_field_coverage"
+      ],
+      "retirement_reason": "Retired optional experimental cache adapter, no decision input authority.",
+      "successor_boundary": "tests/test_rc6_paper_selector_retirement.py"
+    },
+    {
+      "path": "tests/test_iol_shadow_validation_view_rc6.py",
+      "source_git_blob": "cd09775331c7be3871d8b9589a7fb3a8576b7894",
+      "source_sha256": "39eadfecc74da4503fe843dbd5015a1d15b8e2185bd13bcbdd918b9d019e2aa3",
+      "base_nodeids": [
+        "tests/test_iol_shadow_validation_view_rc6.py::test_view_states_observation_only_when_cache_is_missing",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_view_renders_bounded_escaped_cached_rows",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_view_never_uses_refresh_or_trading_authority",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_view_exposes_iol_decision_context_and_per_symbol_field_coverage",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_view_labels_all_catalog_families_as_iol_context",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_shadow_clocks_need_a_zone_and_do_not_credit_local_ingest_as_source",
+        "tests/test_iol_shadow_validation_view_rc6.py::test_legacy_progress_and_unresolved_comparisons_never_imply_native_freshness"
+      ],
+      "retirement_reason": "Retired IOL comparative fragment and campaign view; factual source clocks remain separate.",
+      "successor_boundary": "tests/test_rc6_dashboard_risk_system_receipts.py"
+    },
+    {
+      "path": "tests/test_rc6_297_lab.py",
+      "source_git_blob": "cfb261c576fb485440629f696400d63e226d1eea",
+      "source_sha256": "15d41784622abc2e67b147bd0ecb657f4c2247f2a93ca1e85fd332a7b6965068",
+      "base_nodeids": [
+        "tests/test_rc6_297_lab.py::test_earlier_measurements_survive_closing_burst_and_worker_restart",
+        "tests/test_rc6_297_lab.py::test_existing_checkpoint_keeps_cursors_and_discloses_pre_upgrade_gap",
+        "tests/test_rc6_297_lab.py::test_archive_selection_never_uses_outcome_or_input_order",
+        "tests/test_rc6_297_lab.py::test_budget_reduces_examples_without_dropping_session_counts",
+        "tests/test_rc6_297_lab.py::test_after_hours_book_cannot_turn_unavailable_horizon_into_a_measurement",
+        "tests/test_rc6_297_lab.py::test_inconsistent_or_unbounded_history_rejected_without_affecting_other_projections",
+        "tests/test_rc6_297_lab.py::test_signal_cohorts_publish_gross_and_modeled_net_with_separate_denominators",
+        "tests/test_rc6_297_lab.py::test_invalid_or_empty_signal_rates_are_not_displayed_as_numeric",
+        "tests/test_rc6_297_lab.py::test_zero_rate_is_not_missing_and_inconsistent_net_denominator_is_not_used",
+        "tests/test_rc6_297_lab.py::test_historical_cost_basis_is_unaccredited_method_not_absent_receipt"
+      ],
+      "retirement_reason": "Retired prospective signal laboratory, its archive and experiments view; independent postclose closure preserved.",
+      "successor_boundary": "tests/test_rc6_counterfactual_retirement_boundary.py"
+    },
+    {
+      "path": "tests/test_rc6_297_validation.py",
+      "source_git_blob": "15d6a97586b9293cca27b83b1277228274bc3c18",
+      "source_sha256": "9f9cf55bcc3d99ae9b9f7d0ddfe3b561a16d12d97cf0bfd444c5d9a07712577b",
+      "base_nodeids": [
+        "tests/test_rc6_297_validation.py::test_one_cause_per_scheduled_key_and_no_copy_of_raw_errors",
+        "tests/test_rc6_297_validation.py::test_previous_generation_is_explained_without_changing_historical_or_daily_result",
+        "tests/test_rc6_297_validation.py::test_reinstalled_release_requires_new_generation_and_legacy_gaps_remain_unknown",
+        "tests/test_rc6_297_validation.py::test_fresh_live_receipt_beats_later_recalculation_of_an_older_cache",
+        "tests/test_rc6_297_validation.py::test_newer_empty_generation_never_falls_back_to_an_older_success",
+        "tests/test_rc6_297_validation.py::test_bootstrap_assessment_is_retained_only_as_historical_context",
+        "tests/test_rc6_297_validation.py::test_bad_exclusion_totals_cannot_earn_a_read_or_leak_an_untrusted_label",
+        "tests/test_rc6_297_validation.py::test_same_publication_keeps_the_later_failed_safety_cut",
+        "tests/test_rc6_297_validation.py::test_stale_image_of_same_source_and_deployment_is_explained"
+      ],
+      "retirement_reason": "Campaign review of IOL coverage, evidence and historical release receipt.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_299_validation.py",
+      "source_git_blob": "ea127f3cb528d6e783428e4174311b0a8b900935",
+      "source_sha256": "ffc6033c91a0291d5f2773dbd5c765004da7a8799ee43091359b82e72bff3f63",
+      "base_nodeids": [
+        "tests/test_rc6_299_validation.py::ValidationCut::test_pinned_cut_must_not_borrow_a_later_heartbeat",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_live_page_takes_cut_after_reading_heartbeat",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_telegram_ack_requires_current_red_and_recovery",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_receipt_cannot_cross_installation_or_day_or_mask_newer_failure",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_invalid_release_not_marked_as_verified_in_detail",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_live_campaign_rechecks_clock_after_read_without_extending_window",
+        "tests/test_rc6_299_validation.py::ValidationCut::test_source_floor_is_distinct_from_holiday_and_campaign"
+      ],
+      "retirement_reason": "Campaign current-review, pulse and publish time comparisons; direct host clock and provider guards remain separate.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_305_refresh_clock.py",
+      "source_git_blob": "4b971a0048c0ead932296a74ba5b23bd0884a775",
+      "source_sha256": "c3e797ae8299cae447ef070bca80a754d74ab427e1e3584e378ac54b9a5d6c23",
+      "base_nodeids": [
+        "tests/test_rc6_305_refresh_clock.py::test_failed_refresh_of_old_cache_in_real_collector_never_earns_a_read",
+        "tests/test_rc6_305_refresh_clock.py::test_subset_preserves_disjoint_gaps_existing_success_and_publication_boundaries",
+        "tests/test_rc6_305_refresh_clock.py::test_failure_requires_unique_exact_source_scope_state_and_aware_clock",
+        "tests/test_rc6_305_refresh_clock.py::test_spanning_cycle_uses_publication_date_in_argentina_and_rejects_unbound_generation",
+        "tests/test_rc6_305_refresh_clock.py::test_malformed_subset_is_never_displayed_as_verified",
+        "tests/test_rc6_305_refresh_clock.py::test_unbound_summary_cannot_show_a_current_refresh_count"
+      ],
+      "retirement_reason": "Campaign display of IOL refresh subsets and retired collector provenance.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dashboard_deferred_status.py",
+      "source_git_blob": "27787ebe994028d53e015f0177b1429a1d172bd4",
+      "source_sha256": "1313f5c2acb5623b5da2ef8148a908cbcd454574b04791b0aff5651bf546f100",
+      "base_nodeids": [
+        "tests/test_rc6_dashboard_deferred_status.py::test_exact_current_and_historical_no_read_of_operational_selection",
+        "tests/test_rc6_dashboard_deferred_status.py::test_invalid_receipt_no_counts",
+        "tests/test_rc6_dashboard_deferred_status.py::test_missing_identity_and_missing_receipt_not_zero"
+      ],
+      "retirement_reason": "Retired worker deferred-status dashboard surface.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dashboard_shadow_page_bound.py",
+      "source_git_blob": "36de747c5879b35af0997513c5ffe097d023cbd6",
+      "source_sha256": "5d1f19eacbeb6e8346f93fafec50c5ae0ebcf975721fae17911b991705e65337",
+      "base_nodeids": [
+        "tests/test_rc6_dashboard_shadow_page_bound.py::test_shadow_rows_pages_17003_records_in_order_without_copying_offpage_rows",
+        "tests/test_rc6_dashboard_shadow_page_bound.py::test_shadow_rows_rejects_malformed_item_even_outside_visible_page",
+        "tests/test_rc6_dashboard_shadow_page_bound.py::test_shadow_rows_preserves_dict_payload_choice_and_empty_total",
+        "tests/test_rc6_dashboard_shadow_page_bound.py::test_shadow_rows_invalid_payload_is_not_published",
+        "tests/test_rc6_dashboard_shadow_page_bound.py::test_verified_parked_not_due_does_not_publish_historical_rows_as_live"
+      ],
+      "retirement_reason": "Retired simulation dashboard page and its consumption budget.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dashboard_truthful_explanations.py",
+      "source_git_blob": "7eaec04500c0ab1bf3062a8c72014de8ee0839ef",
+      "source_sha256": "11cf0245ab4177d842fe6b058cd0e8742b66c9518fe523f26bb69cadce0ac7af",
+      "base_nodeids": [
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_intraday_pending_is_not_described_as_missing_financial_contract",
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_open_position_gate_is_explained_for_operator",
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_zero_legacy_excursions_are_presented_as_unmeasured",
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_nonzero_excursions_are_not_rewritten",
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_stop_paper_gets_plain_language_cause_without_changing_code",
+        "tests/test_rc6_dashboard_truthful_explanations.py::test_bcra_is_not_an_active_dashboard_surface"
+      ],
+      "retirement_reason": "Retired legacy renderer text normalization; active structured factual explanation regressions remain.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_family_execution_dashboard.py",
+      "source_git_blob": "394804579d08bb69dc4aa2cf98a0e1136d8e95ef",
+      "source_sha256": "9ad1384eb4ebf5ac8a7746b41c49826fc0e6b4e6420248fa4820bf3dbe180828",
+      "base_nodeids": [
+        "tests/test_rc6_family_execution_dashboard.py::test_closed_wheel_shows_exact_replay_cash_source_date_and_escaped_reference",
+        "tests/test_rc6_family_execution_dashboard.py::test_latest_verified_cut_wins_without_renewing_a_historical_market_clock",
+        "tests/test_rc6_family_execution_dashboard.py::test_fund_details_show_the_native_daily_value_and_date_of_knowledge",
+        "tests/test_rc6_family_execution_dashboard.py::test_mismatched_receipt_cannot_display_cash_or_create_a_result",
+        "tests/test_rc6_family_execution_dashboard.py::test_missing_wrong_release_and_no_rate_do_not_become_zero_returns",
+        "tests/test_rc6_family_execution_dashboard.py::test_open_receivable_is_distinct_from_pending_settlement_and_realized_pnl",
+        "tests/test_rc6_family_execution_dashboard.py::test_filter_pagination_and_search_preserve_family_and_state",
+        "tests/test_rc6_family_execution_dashboard.py::test_generation_drift_restarts_authenticated_http_navigation_without_mixing_rows",
+        "tests/test_rc6_family_execution_dashboard.py::test_replaced_index_restarts_same_generation_without_false_completeness",
+        "tests/test_rc6_family_execution_dashboard.py::test_offset_without_snapshot_and_changed_filters_cannot_skip_to_an_unverified_page",
+        "tests/test_rc6_family_execution_dashboard.py::test_auditor_refuses_cross_generation_offsets_and_accepts_only_explicit_reset"
+      ],
+      "retirement_reason": "Retired independent simulation family execution report surface.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_gdelt_shadow.py",
+      "source_git_blob": "d010509f340a06e3e19f1cff5fabe9fe75192340",
+      "source_sha256": "2f2b6bf8384cca2dc1e5701f485afabc12f94d9ba53c15672a7eabfb1be76689",
+      "base_nodeids": [
+        "tests/test_rc6_gdelt_shadow.py::test_compatibility_reader_reports_deprecated_excluded",
+        "tests/test_rc6_gdelt_shadow.py::test_refresh_is_inert_alias"
+      ],
+      "retirement_reason": "Old deprecated compatibility stubs physically removed; no runtime GDELT path reinstated.",
+      "successor_boundary": "tests/test_rc6_unified_20261002.py"
+    },
+    {
+      "path": "tests/test_rc6_iol_shadow_validation_wiring.py",
+      "source_git_blob": "35b1e404e31b53591ceaacfacd89576b3631671e",
+      "source_sha256": "f5795903494bff3846cfca4d04df2c6dea8c28b82974e866ae140fc77a8407c2",
+      "base_nodeids": [
+        "tests/test_rc6_iol_shadow_validation_wiring.py::test_validation_page_includes_iol_shadow_fragment"
+      ],
+      "retirement_reason": "Retired simulation fragment in historical validation dashboard.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_postclose_validation_publish.py",
+      "source_git_blob": "1447cb7dbd78c9f70b27aa3b64310fdd51c96af0",
+      "source_sha256": "24ca522987bb682fdbcebe3184c954c4818023a8fda26de9641c667cd73b5387",
+      "base_nodeids": [
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_two_audited_sessions_progress_and_retries",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_unbound_and_nonzero_runtime_do_not_publish",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_stale_heartbeat_and_new_release_deny_current_safety",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_december_campaign_clocks_holidays_and_report_before_review",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_future_criterion_and_foreign_build_cannot_grade_current",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_both_routes_render_the_same_attributed_receipts",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_existing_daily_producer_refreshes_facts_without_creating_a_holiday_campaign",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_source_receipt_is_the_only_postclose_provenance_criterion",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_new_release_daily_producer_credits_measured_safety_on_a_holiday",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_daily_producer_does_not_credit_nonzero_stale_or_foreign_safety",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_rootless_preopen_snapshot_refreshes_the_new_art_days_compact_reading",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_live_m0_accepts_renewed_export_without_changing_the_earlier_daily_receipt",
+        "tests/test_rc6_postclose_validation_publish.py::Campaign::test_preopen_validation_timeout_or_unsafe_state_cannot_replace_snapshot_result",
+        "tests/test_rc6_postclose_validation_publish.py::Scheduler::test_actual_cadence_and_closed_reuse",
+        "tests/test_rc6_postclose_validation_publish.py::Scheduler::test_monotonic_deadlines_never_invent_a_clock"
+      ],
+      "retirement_reason": "Campaign-specific fixture and publisher removed; two independent scheduler tests moved unchanged into the neutral successor.",
+      "successor_boundary": "tests/test_rc6_scheduler_freshness_budget.py",
+      "migrated_nodeids": {
+        "tests/test_rc6_postclose_validation_publish.py::Scheduler::test_actual_cadence_and_closed_reuse": "tests/test_rc6_scheduler_freshness_budget.py::Scheduler::test_actual_cadence_and_closed_reuse",
+        "tests/test_rc6_postclose_validation_publish.py::Scheduler::test_monotonic_deadlines_never_invent_a_clock": "tests/test_rc6_scheduler_freshness_budget.py::Scheduler::test_monotonic_deadlines_never_invent_a_clock"
+      }
+    },
+    {
+      "path": "tests/test_rc6_shadow_closed_batch_admission.py",
+      "source_git_blob": "1d89db763b81bfb42c327530f2834bec923e2988",
+      "source_sha256": "ed308505ea9ede50ca5bba7af3e13de684162962c96ddfaa7ca4ca7b382daebc",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_closed_batch_admission.py::test_batch_frontier_is_wake_hint_not_financial_proof",
+        "tests/test_rc6_shadow_closed_batch_admission.py::test_admission_not_rolling_or_persisted",
+        "tests/test_rc6_shadow_closed_batch_admission.py::test_actual_closed_loop_batch_admission",
+        "tests/test_rc6_shadow_closed_batch_admission.py::test_unowned_downstream_runtime_released_before_first_idle_wait",
+        "tests/test_rc6_shadow_closed_batch_admission.py::test_phase_scoped_batch_exits_without_wait_or_resident_heartbeat"
+      ],
+      "retirement_reason": "Retired worker phase-batch admission and wake loop.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_closed_resource_guard.py",
+      "source_git_blob": "c357142f78ade375f2ad96e8fcbfc6930bf6d3b0",
+      "source_sha256": "c2228ff3669a6896db79384e06838de3c5af71c70599bb9b45fac918f7a56b6a",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_closed_resource_guard.py::test_overdue_recovery_reuses_existing_bounded_budgets",
+        "tests/test_rc6_shadow_closed_resource_guard.py::test_recovery_is_interruptible_and_checks_native_clock",
+        "tests/test_rc6_shadow_closed_resource_guard.py::test_overdue_full_downstream_cycle_cools_without_redating_source",
+        "tests/test_rc6_shadow_closed_resource_guard.py::test_optional_profile_write_failure_keeps_committed_work_result"
+      ],
+      "retirement_reason": "Retired worker closed recovery cycle and its profile writer.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_coverage_view.py",
+      "source_git_blob": "478a6e19d8b02b2a519b91bccb2ce231dbd972a4",
+      "source_sha256": "551f96ed432d53f62699a9b82f0c976c8a723cc02a2fdbf13266de1f0f9c7a8b",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_coverage_view.py::CoverageViewTests::test_partial_observations_are_visible_in_evidence_popup",
+        "tests/test_rc6_shadow_coverage_view.py::CoverageViewTests::test_unpublished_cut_cannot_attest_coverage"
+      ],
+      "retirement_reason": "Retired simulation coverage artifacts and dashboard popup.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_daily_work.py",
+      "source_git_blob": "f6538b8e9c6d651185308f3fa3c019f2a5888cc2",
+      "source_sha256": "ff1e17551ea50a9be699a6cb24adcc8316a6ea3b9c73fc5140a255a49893e375",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_daily_work.py::test_calendar_gate_before_worker_initialization",
+        "tests/test_rc6_shadow_daily_work.py::test_durable_admission_fences_restart_and_clock_regression",
+        "tests/test_rc6_shadow_daily_work.py::test_restart_pending_only_with_exact_cursor",
+        "tests/test_rc6_shadow_daily_work.py::test_postflight_parked_is_readonly_not_learning_freshness",
+        "tests/test_rc6_shadow_daily_work.py::test_late_start_cannot_make_a_missed_batch_due",
+        "tests/test_rc6_shadow_daily_work.py::test_historical_source_window_conflict_never_relaxes_a3",
+        "tests/test_rc6_shadow_daily_work.py::test_fresh_phase_scope_uses_same_native_authority_without_future_session",
+        "tests/test_rc6_shadow_daily_work.py::test_phase_scope_is_bound_to_exact_lane_and_session",
+        "tests/test_rc6_shadow_daily_work.py::test_phase_scoped_process_exits_in_real_subprocess_without_heartbeat",
+        "tests/test_rc6_shadow_daily_work.py::test_fresh_launcher_does_not_import_analytical_worker",
+        "tests/test_rc6_shadow_daily_work.py::test_late_one_shot_cannot_admit_new_daily_batch_or_fake_parking",
+        "tests/test_rc6_shadow_daily_work.py::test_open_scope_releases_process_at_close_with_no_analytic_owner"
+      ],
+      "retirement_reason": "Retired worker daily scheduler, parking and launch scope.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_failure_context.py",
+      "source_git_blob": "553e5c924ab9ca99b6af31fdefcefe3c338d2604",
+      "source_sha256": "39c0ea99f7bd8515332d80e2462a19432a753c369f08c7b0e3397f16e788bdda",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_failure_context.py::test_shadow_sqlite_interrupt_stays_closed_with_bounded_location",
+        "tests/test_rc6_shadow_failure_context.py::test_shadow_value_error_records_only_allowlisted_site",
+        "tests/test_rc6_shadow_failure_context.py::test_shadow_payload_limit_reports_only_bounded_file_and_sizes",
+        "tests/test_rc6_shadow_failure_context.py::test_large_shadow_checkpoint_streams_envelope_without_raw_copies",
+        "tests/test_rc6_shadow_failure_context.py::test_failed_worker_releases_traceback_payload_before_wait_and_keeps_deepest_allowed_site"
+      ],
+      "retirement_reason": "Retired worker failure receipt internals; direct bounded memory and payload-limit diagnosis migrated to neutral PAPER storage tests.",
+      "successor_boundary": "tests/test_rc6_paper_evidence_memory.py",
+      "migrated_nodeids": {
+        "tests/test_rc6_shadow_failure_context.py::test_large_shadow_checkpoint_streams_envelope_without_raw_copies": "tests/test_rc6_paper_evidence_memory.py::test_large_paper_checkpoint_streams_envelope_without_raw_copies"
+      }
+    },
+    {
+      "path": "tests/test_rc6_shadow_idle_residency.py",
+      "source_git_blob": "47705afb420f8189ac1ae7a05fa10b39dc70835b",
+      "source_sha256": "487c968ace9512c6a304b6ca489a12aa105789dcf609d59b9f998899a0055cbc",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_idle_residency.py::ShadowIdleResidencyTests::test_open_receipt_retry_releases_payload_and_preserves_one_second_capture",
+        "tests/test_rc6_shadow_idle_residency.py::ShadowIdleResidencyTests::test_started_receipt_does_not_reset_retry_deadline",
+        "tests/test_rc6_shadow_idle_residency.py::ShadowIdleResidencyTests::test_native_wait_trim_once_without_provider_or_closed_work",
+        "tests/test_rc6_shadow_idle_residency.py::ShadowIdleResidencyTests::test_deferred_receipt_released_before_wait_and_boundary_not_redated",
+        "tests/test_rc6_shadow_idle_residency.py::test_open_capture_binding_preserves_every_protected_input",
+        "tests/test_rc6_shadow_idle_residency.py::test_open_capture_owner_released_on_park",
+        "tests/test_rc6_shadow_idle_residency.py::test_open_capture_construction_cannot_cross_to_analytics"
+      ],
+      "retirement_reason": "Retired worker waiting and checkpoint residency.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_legacy_continuation.py",
+      "source_git_blob": "4872d2c50df0f5860522c0aca3f04c89d292327e",
+      "source_sha256": "2ee1a0def61542ee6d89c5040f3f3ceaec4f375250d26837b79b011179411af2",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_legacy_continuation.py::test_legacy_fci_release_needs_real_open_and_does_not_seed_another_case",
+        "tests/test_rc6_shadow_legacy_continuation.py::test_native_fci_legacy_only_does_not_create_new_eligible_symbol_or_months",
+        "tests/test_rc6_shadow_legacy_continuation.py::test_debt_continuation_existing_exact_identity_only",
+        "tests/test_rc6_shadow_legacy_continuation.py::test_tenure_due_exact_latest_quote_closes_no_other_horizons_and_never_writes_paper",
+        "tests/test_rc6_shadow_legacy_continuation.py::test_legacy_requires_exact_stored_case_key_and_never_inserts_adapter_proposals",
+        "tests/test_rc6_shadow_legacy_continuation.py::test_worker_legacy_real_open_path_independent_of_missing_selector"
+      ],
+      "retirement_reason": "Retired independent simulation family continuation; no historical replay authority.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_legacy_family_replay.py",
+      "source_git_blob": "8ce89135917bac2714556dc43ad8081ba98eaf9a",
+      "source_sha256": "2f284aa2dfd385c40399bc7c0607a8ed3033c56235e73779f83b0e887f978492",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_fci_exact_parity_original_observation_after_restart",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_debt_capture_exact_book_future_file_overwrite_and_replay_parity",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_typed_gap_no_financial_result",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_crash_atomically_rolls_back_financial_mutation_and_cursor",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_no_journal_no_sources_and_owner_guard",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_global_learning_clock_and_clock_crossing_no_financial_commit",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_capture_content_addressing_and_gap_does_not_block_later_observation",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_unchanged_kernel_descriptor_reuses_only_persisted_blob_not_clock",
+        "tests/test_rc6_shadow_legacy_family_replay.py::test_terminal_capacity_exact_unchanged_file_not_recompressed"
+      ],
+      "retirement_reason": "Retired independent simulation family replay and spool.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_phase_boundary.py",
+      "source_git_blob": "f8ccfa5e0ca7d4afe1bb0b431d8e3e51cbadc8d6",
+      "source_sha256": "4b5f3208537854deed9de017ba1d166197094fbf85e2efd33d4a2411b6cd2107",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_phase_boundary.py::test_downstream_rechecks_phase_after_closed_work",
+        "tests/test_rc6_shadow_phase_boundary.py::test_downstream_tick_direct_call_is_guarded_before_evidence_lock"
+      ],
+      "retirement_reason": "Retired downstream worker phase gate (not the factual PAPER market calendar).",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_shadow_report_lifetime.py",
+      "source_git_blob": "ed7747b99f147719c6693a9987ae36fd1ca685ad",
+      "source_sha256": "c0ff70855979408a4c43788aa6a53a532ee647c0f83fa527d1ae9e838bc94a92",
+      "base_nodeids": [
+        "tests/test_rc6_shadow_report_lifetime.py::test_cold_tick_does_not_compute_a_second_discarded_full_plan",
+        "tests/test_rc6_shadow_report_lifetime.py::test_freeze_only_preserves_both_policy_payloads_and_digests",
+        "tests/test_rc6_shadow_report_lifetime.py::test_real_worker_releases_full_report_before_waiting_or_next_tick",
+        "tests/test_rc6_shadow_report_lifetime.py::test_idle_heap_release_preserves_live_evidence_and_records_actual_capability",
+        "tests/test_rc6_shadow_report_lifetime.py::test_optional_heap_telemetry_failure_cannot_revoke_committed_cut"
+      ],
+      "retirement_reason": "Retired worker report lifetime and idle telemetry.",
+      "successor_boundary": "tests/test_rc6_paper_only_runtime_retirement.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_cards_278.py",
+      "source_git_blob": "c5b29cac93c822c32c9d9000e8d373990df4b16f",
+      "source_sha256": "41da89a3af0c25de0bc80d1edf7436eb658921c9583e03cb642d5acee50f5a76",
+      "base_nodeids": [
+        "tests/test_rc6_validation_cards_278.py::test_all_milestones_show_measured_work_separately_from_daily_and_historical_evidence",
+        "tests/test_rc6_validation_cards_278.py::test_neither_daily_four_of_four_nor_historical_hundred_percent_can_override_safety"
+      ],
+      "retirement_reason": "Campaign cards and milestone criteria.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_dashboard_operational_wiring.py",
+      "source_git_blob": "c6986d9103178835aba02470316dd7aa81237271",
+      "source_sha256": "56c209de29e02170531c01aa9777f868720a053069c658a36c7bb2800c888897",
+      "base_nodeids": [
+        "tests/test_rc6_validation_dashboard_operational_wiring.py::test_operational_daily_section_has_real_headers_and_keeps_campaign_separate",
+        "tests/test_rc6_validation_dashboard_operational_wiring.py::test_empty_campaign_ledger_is_not_described_as_no_paper_activity",
+        "tests/test_rc6_validation_dashboard_operational_wiring.py::test_operational_failure_is_visible_and_never_fabricated"
+      ],
+      "retirement_reason": "Removed legacy validation renderer and campaign operational daily section.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_dynamic.py",
+      "source_git_blob": "aa0bd6f9f693decb0a3cc8bb243c9f953c381151",
+      "source_sha256": "046c6f4a3d5461eafe085f0e3eb0190ad63e327c75461fa0250bedf41ec697c6",
+      "base_nodeids": [
+        "tests/test_rc6_validation_dynamic.py::test_m11_always_remains_blocked",
+        "tests/test_rc6_validation_dynamic.py::test_summary_is_descriptive_only"
+      ],
+      "retirement_reason": "Campaign dynamic milestone evaluation.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_dynamic_evidence.py",
+      "source_git_blob": "6a7182f42a41fc28275988263f79c8d9f47b4586",
+      "source_sha256": "dca0a33563cb4be7da5ecaceae77da5001440d7a473575adaf952e51fbc89473",
+      "base_nodeids": [
+        "tests/test_rc6_validation_dynamic_evidence.py::test_iol_multiday_rotation_counts_only_captures_from_publication_day_art",
+        "tests/test_rc6_validation_dynamic_evidence.py::test_iol_coverage_counts_only_unique_valid_scheduled_keys_of_the_same_generation",
+        "tests/test_rc6_validation_dynamic_evidence.py::test_validation_does_not_present_bounded_old_data_as_current_evidence",
+        "tests/test_rc6_validation_dynamic_evidence.py::test_paper_green_needs_runtime_row_with_zero_real_orders",
+        "tests/test_rc6_validation_dynamic_evidence.py::test_daily_db_probe_avoids_quick_check_but_explicit_deep_check_keeps_it",
+        "tests/test_rc6_validation_dynamic_evidence.py::test_m0_requires_current_scheduled_export_evidence"
+      ],
+      "retirement_reason": "Campaign criteria and dynamic evidence.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_iol_horizons.py",
+      "source_git_blob": "0a93c922a6f4c1ac933b1e5923bac11409903898",
+      "source_sha256": "5b3c3d188a8d5c71df26587c72ca022a88fe9ec4f3b521ad4b1f6cde379346f6",
+      "base_nodeids": [
+        "tests/test_rc6_validation_iol_horizons.py::test_wrong_provenance_cannot_credit_a_read",
+        "tests/test_rc6_validation_iol_horizons.py::test_current_campaign_read_reaches_m2_without_borrowing_a_grade",
+        "tests/test_rc6_validation_iol_horizons.py::test_current_m2_credits_only_the_iol_read_and_keeps_the_denominator",
+        "tests/test_rc6_validation_iol_horizons.py::test_live_shadow_read_supersedes_preopen_without_reading_large_cache",
+        "tests/test_rc6_validation_iol_horizons.py::test_scalping_distinguishes_endpoints_from_trades_and_uses_only_closed_intervals",
+        "tests/test_rc6_validation_iol_horizons.py::test_channel_clock_is_not_a_consecutive_symbol_sequence",
+        "tests/test_rc6_validation_iol_horizons.py::test_previous_campaign_criterion_in_the_blocker_is_historical_without_mutating_the_record"
+      ],
+      "retirement_reason": "Campaign IOL horizon grading and milestone criteria.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_operational_daily.py",
+      "source_git_blob": "aa9dbcddd13d35373e153783e7b27f935da0fd64",
+      "source_sha256": "c77c873deea72cbb6dc6b674fadc8666d2ceb991bd3d913d74b72a96ec6b1d82",
+      "base_nodeids": [
+        "tests/test_rc6_validation_operational_daily.py::test_collect_is_read_only_and_groups_argentina_day",
+        "tests/test_rc6_validation_operational_daily.py::test_daily_result_never_combines_ars_and_usd",
+        "tests/test_rc6_validation_operational_daily.py::test_fail_closed_if_real_orders_nonzero",
+        "tests/test_rc6_validation_operational_daily.py::test_missing_real_order_counter_is_not_zero",
+        "tests/test_rc6_validation_operational_daily.py::test_admin_cancellation_is_visible_without_a_sale_or_realized_pnl",
+        "tests/test_rc6_validation_operational_daily.py::test_missing_admin_receipt_cannot_hide_a_missing_sale",
+        "tests/test_rc6_validation_operational_daily.py::test_a207_daily_accepts_full_reversal_but_rejects_forged_original",
+        "tests/test_rc6_validation_operational_daily.py::test_unknown_closed_state_still_fails_closed"
+      ],
+      "retirement_reason": "Removed campaign-specific daily aggregate; direct PAPER safety, same-currency P&L and verified admin accounting remain in dedicated regressions.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py",
+      "independent_safety_successors": [
+        "tests/test_rc6_dashboard_journal_receipts.py",
+        "tests/test_rc6_paper_deploy_preflight.py",
+        "tests/test_rc6_a207_paper_admin_reversal.py",
+        "tests/test_rc6_fi_admin_evidence_projection.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_validation_projection.py",
+      "source_git_blob": "85f15c55e20c12372e129fb0315dcaf022bba8eb",
+      "source_sha256": "643a4b137d2b47d9d027c2ec397b19955bb98ce3cf14c2de228cd973b4baf5fb",
+      "base_nodeids": [
+        "tests/test_rc6_validation_projection.py::test_old_preopen_receipt_cannot_promote_history_green",
+        "tests/test_rc6_validation_projection.py::test_old_operational_day_remains_historical_and_future_day_is_excluded",
+        "tests/test_rc6_validation_projection.py::test_daily_projection_latches_only_fully_verified_snapshot",
+        "tests/test_rc6_validation_projection.py::test_daily_projection_does_not_trust_unverified_snapshot",
+        "tests/test_rc6_validation_projection.py::test_explicit_full_verify_is_the_only_path_that_requests_deep_db_check",
+        "tests/test_rc6_validation_projection.py::test_native_iol_daily_publication_uses_its_own_series_denominator"
+      ],
+      "retirement_reason": "Removed campaign projection.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_review.py",
+      "source_git_blob": "7461671d6700333a66a6bd2dd9b29a816faf6d45",
+      "source_sha256": "018b6f730666609f40a9d4b31f8c5010fe8182014193252ff99d965f984a3550",
+      "base_nodeids": [
+        "tests/test_rc6_validation_review.py::test_closed_market_has_a_current_safety_cut_without_inventing_a_campaign",
+        "tests/test_rc6_validation_review.py::test_same_day_daily_green_cannot_override_an_expired_or_failed_live_heartbeat",
+        "tests/test_rc6_validation_review.py::test_truncated_or_misdated_green_is_regraded_in_the_original_denominator",
+        "tests/test_rc6_validation_review.py::test_dynamic_grade_does_not_shrink_the_denominator_or_substitute_an_unknown_criterion",
+        "tests/test_rc6_validation_review.py::test_multiple_sessions_requires_a_separate_earlier_archived_postclose_on_this_install",
+        "tests/test_rc6_validation_review.py::test_another_release_or_foreign_report_cannot_supply_a_second_session",
+        "tests/test_rc6_validation_review.py::test_aggregate_contract_observation_has_a_clock_but_cannot_approve_m2",
+        "tests/test_rc6_validation_review.py::test_missing_chain_head_keeps_campaign_unverified_but_does_not_erase_live_safety"
+      ],
+      "retirement_reason": "Removed campaign review.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_validation_truth.py",
+      "source_git_blob": "84583dc5dcc92d7d5b97789a3ced6d0ee42ccf6f",
+      "source_sha256": "dcc699e1d68f988de873834cf14e88251b0cc9467ecdb1d600c7bb724eeaa2a3",
+      "base_nodeids": [
+        "tests/test_rc6_validation_truth.py::test_historical_green_is_not_current_green",
+        "tests/test_rc6_validation_truth.py::test_policy_block_is_not_critical_failure",
+        "tests/test_rc6_validation_truth.py::test_daily_projection_latches_only_verified_history"
+      ],
+      "retirement_reason": "Removed campaign publication truth contracts.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_shadow_binding_contract_rc6.py",
+      "source_git_blob": "aea8b5ce3ad91145fbd520b0352340d1eb407267",
+      "source_sha256": "8f76af5c714198a97de83d8d974ed2899f7fc214b46a76c9eb27fe088bac4b0f",
+      "base_nodeids": [
+        "tests/test_shadow_binding_contract_rc6.py::test_learning_policies_stay_shadow_except_authorized_sector_risk_guard",
+        "tests/test_shadow_binding_contract_rc6.py::test_hard_safety_blocks_are_separate_from_learning_policies",
+        "tests/test_shadow_binding_contract_rc6.py::test_binding_paper_requires_explicit_evidence_release_tests_and_authorization",
+        "tests/test_shadow_binding_contract_rc6.py::test_no_function_can_auto_promote",
+        "tests/test_shadow_binding_contract_rc6.py::test_counterfactual_outcomes_are_classified_for_learning",
+        "tests/test_shadow_binding_contract_rc6.py::test_summary_compares_actual_paper_with_counterfactual_binding",
+        "tests/test_shadow_binding_contract_rc6.py::test_repository_candidate_declares_economic_gate_shadow"
+      ],
+      "retirement_reason": "Retired experimental-to-binding policy promotion path; independent hard safety and release guards remain.",
+      "successor_boundary": "tests/test_rc6_paper_deploy_preflight.py"
+    },
+    {
+      "path": "tests/test_shadow_learning_rc6.py",
+      "source_git_blob": "e79f43945cc23354cb6bc6dc2cdb82c48f7ad03d",
+      "source_sha256": "9bfe5a3ba0dbee45dca3977c8c671a6aeccefe014650d15310e9e038e6a1a87b",
+      "base_nodeids": [
+        "tests/test_shadow_learning_rc6.py::test_counterfactual_collector_is_read_only_and_per_policy",
+        "tests/test_shadow_learning_rc6.py::test_missing_db_is_gray_not_invented"
+      ],
+      "retirement_reason": "Retired experimental policy collector; independent postclose CF reader/provider authoritative only with verified closure.",
+      "successor_boundary": "tests/test_rc6_counterfactual_retirement_boundary.py"
+    },
+    {
+      "path": "tests/test_validation_campaign_rc6.py",
+      "source_git_blob": "4b56035c4cfbe11953b8bcacc2307aa9548ddc46",
+      "source_sha256": "8ab0931b055ac65642e4e7de52d5569ad2ea7ea23959c8087b232cfc50f53059",
+      "base_nodeids": [
+        "tests/test_validation_campaign_rc6.py::test_milestone_path_is_m0_to_m11_and_real_money_is_last",
+        "tests/test_validation_campaign_rc6.py::test_append_only_hash_chain_and_summary",
+        "tests/test_validation_campaign_rc6.py::test_tamper_is_detected",
+        "tests/test_validation_campaign_rc6.py::test_invalid_state_milestone_and_percentage_fail_closed",
+        "tests/test_validation_campaign_rc6.py::test_latest_record_wins_without_rewriting_history"
+      ],
+      "retirement_reason": "Removed M0–M11 campaign model and append-only ledger writer.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_ws_ops_risk_layout.py",
+      "source_git_blob": "78d872c0487f234ce940b26f73f05937576f9299",
+      "source_sha256": "81898d34af59f121cad9f32872924d35f3d07ed563fdd6258110885b15ecf475",
+      "base_nodeids": [
+        "tests/test_ws_ops_risk_layout.py::test_risk_page_overrides_global_ellipsis_for_operator_evidence",
+        "tests/test_ws_ops_risk_layout.py::test_risk_specific_css_does_not_remove_global_table_safety_contract"
+      ],
+      "retirement_reason": "Retired legacy risk renderer-specific styles; active terminal CSS and risk tests remain.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py",
+      "independent_safety_successors": [
+        "tests/test_rc6_dashboard_risk_system_receipts.py",
+        "tests/ci_trader_terminal_browser.py"
+      ]
+    },
+    {
+      "path": "tests/test_rc6_iol_primary_snapshot_projection.py",
+      "source_commit": "01393f965031fcc9a2ad9479382a5a1b97bae50a",
+      "source_git_blob": "d165723ecf4d12722112aef1d9f333628b5b0ec5",
+      "source_sha256": "56daecf7407858beb29d47009dc873bd254d3f9ef25f35b6f26904cfa8453ccc",
+      "base_nodeids": [
+        "tests/test_rc6_iol_primary_snapshot_projection.py::test_projection_matches_full_legacy_read_with_cap_and_multiple_chunks",
+        "tests/test_rc6_iol_primary_snapshot_projection.py::test_non_primary_live_rows_never_load_payload_or_expand_cut",
+        "tests/test_rc6_iol_primary_snapshot_projection.py::test_payload_phase_sees_same_cut_when_live_writer_updates_wal",
+        "tests/test_rc6_iol_primary_snapshot_projection.py::test_legacy_duplicate_ids_and_primary_key_desc_are_not_narrowed"
+      ],
+      "retirement_reason": "Exclusive tests of physically removed historical PPI SQLite projection; no live or native IOL caller retained.",
+      "successor_boundary": "tests/test_iol_market_observation_authority.py"
+    }
+  ],
+  "mixed_files": [
+    {
+      "path": "tests/test_decision_evidence_snapshots_rc6.py",
+      "source_git_blob": "8f1339a41f143f6299c57c6cf9d9db1479739b2d",
+      "source_sha256": "e8f751a37b023f87da174c00c5c00546ec9ac9c94520958a6b22fd995b70dfae",
+      "retired_base_nodeids": [
+        "tests/test_decision_evidence_snapshots_rc6.py::test_hold_snapshot_captures_cached_iol_without_changing_factual_action",
+        "tests/test_decision_evidence_snapshots_rc6.py::test_iol_adapter_failure_is_captured_as_unavailable"
+      ],
+      "retirement_reason": "Factual immutable snapshot, first veto, redaction and native source quote remain; old experimental IOL cache read/failure status is removed.",
+      "successor_boundary": "tests/test_decision_evidence_snapshots_rc6.py",
+      "migrated_nodeids": {
+        "tests/test_decision_evidence_snapshots_rc6.py::test_hold_snapshot_captures_cached_iol_without_changing_factual_action": "tests/test_decision_evidence_snapshots_rc6.py::test_hold_snapshot_captures_only_local_factual_input"
+      }
+    },
+    {
+      "path": "tests/test_rc6_297_exit.py",
+      "source_git_blob": "f58f2503fb5b65f583e7c953d7004fb21fca5f8b",
+      "source_sha256": "fa6dda0f6bf04e5dcf9429cdb3fae6a3fe13de6a33ef09a6ebe7e4d8f6fa4ef5",
+      "retired_base_nodeids": [
+        "tests/test_rc6_297_exit.py::test_discard_invalid_or_unfunded_transitions",
+        "tests/test_rc6_297_exit.py::test_failed_comparison_cannot_replace_a_committed_native_veto",
+        "tests/test_rc6_297_exit.py::test_full_sector_disallows_shadow_recovery",
+        "tests/test_rc6_297_exit.py::test_latest_block_supersedes_older_pair_and_keeps_its_own_clock",
+        "tests/test_rc6_297_exit.py::test_recovery_only_links_new_native_turn_preserving_the_actual_veto",
+        "tests/test_rc6_297_exit.py::test_reobserved_signal_is_not_an_extra_turn_or_a_fill",
+        "tests/test_rc6_297_exit.py::test_repeated_receipt_does_not_reset_original_expiry",
+        "tests/test_rc6_297_exit.py::test_signal_requires_independent_second_exit_recheck",
+        "tests/test_rc6_297_exit.py::test_unfunded_turn_consumes_pending_without_replaying_again"
+      ],
+      "retirement_reason": "Remove withdrawn prospective recovery correlation, pending/expiry/replacement and sector attribution; preserve native veto and fresh recheck, native BUY with later veto, no fills, real order count and one-turn accounting; actual transaction gate separately covered by test_bm_exit_admission_clock.py and test_rc6_305_future_exit_lock.py.",
+      "successor_boundary": "tests/test_rc6_297_exit.py",
+      "migrated_nodeids": {
+        "tests/test_rc6_297_exit.py::test_recovery_only_links_new_native_turn_preserving_the_actual_veto": "tests/test_rc6_297_exit.py::test_native_recheck_preserves_one_turn_not_a_fill",
+        "tests/test_rc6_297_exit.py::test_reobserved_signal_is_not_an_extra_turn_or_a_fill": "tests/test_rc6_297_exit.py::test_native_recheck_preserves_one_turn_not_a_fill"
+      }
+    },
+    {
+      "path": "tests/test_rc6_304_preopen_history.py",
+      "source_git_blob": "259b380b68f647c0843447b74a16fc6760ee7672",
+      "source_sha256": "f555b56493c380d7e6aa3d9bec5b886b14cb53b4e0c2650e129c0b0681e9b3e9",
+      "retired_base_nodeids": [
+        "tests/test_rc6_304_preopen_history.py::test_discrepancies_never_substitute_verified_counts",
+        "tests/test_rc6_304_preopen_history.py::test_legacy_unavailable_receipt_missing_internal_date_stays_unverified",
+        "tests/test_rc6_304_preopen_history.py::test_contradictory_measured_totals_cannot_promote_blocked_join",
+        "tests/test_rc6_304_preopen_history.py::test_postclose_keeps_diagnostic_without_credit_or_reusing_it_next_day"
+      ],
+      "retirement_reason": "Tests target removed campaign-only receipt reader and grading; direct preopen audit producer, source identity, missing vs real zero and monetary ambiguity remain in the same file.",
+      "successor_boundary": "tests/test_rc6_304_preopen_history.py"
+    },
+    {
+      "path": "tests/test_rc6_306_postclose.py",
+      "source_git_blob": "8b58befb68feeff17b993b3b146a288d7e008c34",
+      "source_sha256": "4b0dcefe87d49a92a769d45c6ab9670e8266c233d46b5dc288d8c632851aa976",
+      "retired_base_nodeids": [
+        "tests/test_rc6_306_postclose.py::test_recovery_uses_real_time_and_never_creates_a_punctual_observation"
+      ],
+      "retirement_reason": "Withdraw campaign publisher-specific recovery grading; preserve native postclose recovery and source-census tests.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_bcra_active_retirement_20261002.py",
+      "source_git_blob": "53110e9499de831c995583cf58d47f76cdba9001",
+      "source_sha256": "4cf1c09e124174788807ea37de092ef694d2b04007f1d1edfcb60f22b0347d52",
+      "retired_base_nodeids": [
+        "tests/test_rc6_bcra_active_retirement_20261002.py::test_bcra_shadow_is_inert_and_greeks_do_not_read_macro_cache",
+        "tests/test_rc6_bcra_active_retirement_20261002.py::test_paper_engine_has_only_retirement_marker"
+      ],
+      "retirement_reason": "Active no-BCRA refresh, Greek fallback and import boundary preserved; absence now enforced rather than an inert compatibility module.",
+      "successor_boundary": "tests/test_rc6_bcra_active_retirement_20261002.py",
+      "migrated_nodeids": {
+        "tests/test_rc6_bcra_active_retirement_20261002.py::test_bcra_shadow_is_inert_and_greeks_do_not_read_macro_cache": "tests/test_rc6_bcra_active_retirement_20261002.py::test_bcra_shadow_is_absent_and_greeks_do_not_read_macro_cache",
+        "tests/test_rc6_bcra_active_retirement_20261002.py::test_paper_engine_has_only_retirement_marker": "tests/test_rc6_bcra_active_retirement_20261002.py::test_paper_engine_has_no_retired_macro_dependency"
+      }
+    },
+    {
+      "path": "tests/test_rc6_dashboard_december_audit.py",
+      "source_git_blob": "8909d4942bcc362be96fa7f8476ed40feafa1ec1",
+      "source_sha256": "d0ddd41df473faa8a5adb3ae6fd07552b9031a2a579cef1326782f1dc406dac2",
+      "retired_base_nodeids": [
+        "tests/test_rc6_dashboard_december_audit.py::test_weekend_previous_campaign_does_not_green_milestones"
+      ],
+      "retirement_reason": "Campaign-only weekend mechanism; preserve independent calendar, runtime and factual accounting.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dashboard_risk_system_receipts.py",
+      "source_git_blob": "ab578dd141947f8064682c132ac9100b727096c9",
+      "source_sha256": "3695c9f54dd8616b93820ee34d7c2237eb4535f67c80cdd073bce3617672c2a2",
+      "retired_base_nodeids": [
+        "tests/test_rc6_dashboard_risk_system_receipts.py::test_event_risk_publication_and_absence",
+        "tests/test_rc6_dashboard_risk_system_receipts.py::test_historical_current_pointer_keeps_verified_metadata_but_corrupt_hash_fails_closed",
+        "tests/test_rc6_dashboard_risk_system_receipts.py::test_shadow_card_distinguishes_market_feed_from_legacy_comparison"
+      ],
+      "retirement_reason": "Withdraw validation campaign and legacy comparison; keep active integration/source clock and risk tests. Retired generation and event-risk dashboard; active PAPER cash/exposure/risk/runtime and source tests preserved.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dashboard_source_semantics.py",
+      "source_git_blob": "817072b7d6ffb480104153580cc145ae2ec7c8c0",
+      "source_sha256": "66359bb07adfd92b920ec285558232c79dc570aded15e1420e8b7f0a07a48544",
+      "retired_base_nodeids": [
+        "tests/test_rc6_dashboard_source_semantics.py::test_milestone_source_comparison_preserves_zero_and_rejects_changed_source_or_missing_exit"
+      ],
+      "retirement_reason": "Campaign browser source contract withdrawn; preserve FCI receipt source and clock tests.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_dynamic_orchestrator.py",
+      "source_git_blob": "8886181fc10c94e70482301a4d6567d8ada87eba",
+      "source_sha256": "68158d003800ffeac6bbedd149dc7d2c45d58f83657518d9b487d4ef6d6928ca",
+      "retired_base_nodeids": [
+        "tests/test_rc6_dynamic_orchestrator.py::test_cli_atomic_report_does_not_follow_existing_temporary_hardlink",
+        "tests/test_rc6_dynamic_orchestrator.py::test_cli_cannot_alias_input_or_outputs_through_temporary_or_lock_paths",
+        "tests/test_rc6_dynamic_orchestrator.py::test_economics_dependency_absence_is_explicit_never_an_alternate_cost_model",
+        "tests/test_rc6_dynamic_orchestrator.py::test_shared_exit_lab_uses_actual_dependency_or_explicitly_reports_missing"
+      ],
+      "retirement_reason": "Legacy standalone exit replay/economics and CLI withdrawn; direct bounded PAPER writer alias guard and native observation planner remain.",
+      "successor_boundary": "tests/test_rc6_dynamic_orchestrator.py"
+    },
+    {
+      "path": "tests/test_rc6_exit_signal_shadow.py",
+      "source_git_blob": "38ed936d3399fc62a9be856fdd0fc22d0b422291",
+      "source_sha256": "9c22ecfb621606334335740685ede38a4568ceeda3c77f0737a674e2aa284a29",
+      "retired_base_nodeids": [
+        "tests/test_rc6_exit_signal_shadow.py::test_sector_observation_never_manufactures_capacity"
+      ],
+      "retirement_reason": "Remove offline sector experiment and rerun of signal; preserve actual equity candidate math, immutable veto, no signal computation during degraded exit reader, exact IOL quote, no candidate or fills.",
+      "successor_boundary": "tests/test_rc6_exit_signal_shadow.py"
+    },
+    {
+      "path": "tests/test_rc6_iol_pair_turns.py",
+      "source_git_blob": "6b452bcbcaeef4f36d9a5e465234c8471521f8b2",
+      "source_sha256": "47c2929f74ae8d610ac9b50e49cc5e751b7979c86c1939da87b0c59cd1cdfcdd",
+      "retired_base_nodeids": [
+        "tests/test_rc6_iol_pair_turns.py::test_collector_stages_new_batch_until_progress_and_generation_are_ready",
+        "tests/test_rc6_iol_pair_turns.py::test_shadow_index_reuses_only_one_exact_publication_and_rechecks_each_clock"
+      ],
+      "retirement_reason": "Withdraw the old IOL experimental cache index/collector rotation. Factual authenticated pair turns, provider scope and atomic decision evidence remain.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_issue600_dashboard_adenda.py",
+      "source_git_blob": "9287931a75e55c4790024c243e8b42703599dc6e",
+      "source_sha256": "7ecd0abbaa73e3d268cd9d3530e591848b926f84d9a37ede4a70010b65f15a31",
+      "retired_base_nodeids": [
+        "tests/test_rc6_issue600_dashboard_adenda.py::test_live_generation_liveness_uses_measured_cadence_and_source_cap",
+        "tests/test_rc6_issue600_dashboard_adenda.py::test_old_cut_revocation_is_enforced_only_for_live_consumers",
+        "tests/test_rc6_issue600_dashboard_adenda.py::test_real_dashboard_validation_is_authenticated_milestone_campaign"
+      ],
+      "retirement_reason": "Withdraw old validation route; keep independent factual source and HTTP authorization tests. Legacy generation revocation/liveness is no longer an active dashboard mechanism; exact native selection clock and receipt safety have dedicated guards.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_macro_risk_shadow.py",
+      "source_git_blob": "cc22d3b71369cf2134660f5c714d2d4ad75fc604",
+      "source_sha256": "81770c3a8b61ebd606c03ecc79bddca9283586a52b66bf37cd46395b13b29bcd",
+      "retired_base_nodeids": [
+        "tests/test_rc6_macro_risk_shadow.py::test_bcra_macro_shadow_is_retired_without_io"
+      ],
+      "retirement_reason": "Physical removal replaces inert macro module retirement response while Dashboard no exposure remains checked.",
+      "successor_boundary": "tests/test_rc6_macro_risk_shadow.py",
+      "migrated_nodeids": {
+        "tests/test_rc6_macro_risk_shadow.py::test_bcra_macro_shadow_is_retired_without_io": "tests/test_rc6_macro_risk_shadow.py::test_bcra_macro_shadow_module_is_absent"
+      }
+    },
+    {
+      "path": "tests/test_rc6_unified_20261002.py",
+      "source_git_blob": "d9630afe68d93fae6aea276ebf22fa4c1756dfb9",
+      "source_sha256": "ca0175600ff35e88203f99eb6717486dbeb18e26cf53f74225f0ef57c6536c39",
+      "retired_base_nodeids": [
+        "tests/test_rc6_unified_20261002.py::test_zero_mfe_does_not_rewrite_nonzero_mae_prefix",
+        "tests/test_rc6_unified_20261002.py::test_stop_explanation_does_not_duplicate_on_repeated_normalization",
+        "tests/test_rc6_unified_20261002.py::test_zero_excursions_followed_by_sentence_period_remain_unmeasured"
+      ],
+      "retirement_reason": "Withdraw old legacy regex renderer; active factual numeric fields and close reason regressions remain, all caucion checks retained.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_ws_dash_05_dashboard_performance.py",
+      "source_git_blob": "beef5d614e65a0e3e1297d2a7b19b88514228544",
+      "source_sha256": "e7834450d95497607f4f143e6cf6857a6df0e875172cc3c7ab316c605ba0651c",
+      "retired_base_nodeids": [
+        "tests/test_ws_dash_05_dashboard_performance.py::test_analysis_truth_wrapper_targets_registered_annual_renderer"
+      ],
+      "retirement_reason": "Withdraw old late wrapper; active canonical annual view and route tests remain.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_ws_dash_trader_terminal_08.py",
+      "source_git_blob": "202c82d4bd18e8cd29eb7c7b0a35ee748d4b4826",
+      "source_sha256": "40bac637f06b95cc08d35d848a7b977ba7ad8c9b853c990ce3e65f608844bc7c",
+      "retired_base_nodeids": [
+        "tests/test_ws_dash_trader_terminal_08.py::test_validation_milestones_are_native_and_keep_bookmarks",
+        "tests/test_ws_dash_trader_terminal_08.py::test_learning_shows_release_bound_receipts_and_historical_progress"
+      ],
+      "retirement_reason": "Withdraw M0–M11 dashboard and learning campaign receipts; direct new negative routing and safety guard verifies removal.",
+      "successor_boundary": "tests/test_rc6_paper_only_dashboard.py"
+    },
+    {
+      "path": "tests/test_rc6_final_family_source_policy.py",
+      "source_commit": "01393f965031fcc9a2ad9479382a5a1b97bae50a",
+      "source_git_blob": "080e65a48ef30bc02690c50f4e3f5fe83bcb9223",
+      "source_sha256": "9bbd3f8ced351ffa08801fd0044269f44adbd84d520854ad58da2d780668a69c",
+      "retired_base_nodeids": [
+        "tests/test_rc6_final_family_source_policy.py::test_primary_collector_uses_trade_clock_not_receipt_and_keeps_native_book",
+        "tests/test_rc6_final_family_source_policy.py::test_primary_collector_does_not_pick_one_currency_for_ambiguous_symbol",
+        "tests/test_rc6_final_family_source_policy.py::test_primary_cache_capture_and_legacy_scalar_never_fabricate_native_identity"
+      ],
+      "retirement_reason": "Legacy PPI primary cache and SQLite selection removed. Native clock and historical identity resolver assertions retained separately.",
+      "successor_boundary": "tests/test_iol_market_observation_authority.py"
+    }
+  ]
+}

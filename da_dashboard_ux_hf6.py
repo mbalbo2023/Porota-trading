@@ -22,7 +22,6 @@ TOP_NAV = (
     NavItem("/en-vivo", "En vivo"),
     NavItem("/trading", "Trading"),
     NavItem("/scalping", "Scalping"),
-    NavItem("/validacion", "Validación"),
     NavItem("/instrumentos", "Instrumentos y contratos"),
     NavItem("/riesgo", "Riesgo"),
     NavItem("/historicos", "Históricos"),
@@ -124,8 +123,8 @@ def assert_ux_invariants() -> None:
         raise AssertionError("duplicate top-level navigation route")
     if "/scalping" not in hrefs:
         raise AssertionError("Scalping must be top-level in RC4")
-    if "/validacion" not in hrefs:
-        raise AssertionError("Validation destination missing")
+    if "/validacion" in hrefs:
+        raise AssertionError("Retired campaign route must not be in navigation")
     if "/trading" not in hrefs or "/instrumentos" not in hrefs:
         raise AssertionError("canonical Trading/Instrumentos destinations missing")
     if families_for_group("acciones-cedears") != ("ACCIONES", "CEDEARS"):

@@ -1,5 +1,25 @@
 """Shared default values; configuration is not entry or host authority."""
 
+ECONOMICS_REPORT_ONLY = "REPORT_ONLY"
+PAPER_ECONOMIC_MODES = frozenset({"BINDING", ECONOMICS_REPORT_ONLY})
+# Read-only compatibility for immutable receipts, never a runtime setting.
+HISTORICAL_ECONOMICS_MODE = "SHADOW"
+
+
+def live_economics_mode(value=None):
+    mode = str(value or ECONOMICS_REPORT_ONLY).upper()
+    if mode not in PAPER_ECONOMIC_MODES:
+        raise ValueError("PAPER_ECONOMIC_GATE_MODE debe ser BINDING o REPORT_ONLY")
+    return mode
+
+
+def recorded_economics_mode(value):
+    """Preserve the recorded token, never infer current runtime authority."""
+    if isinstance(value, str) and (value in PAPER_ECONOMIC_MODES or value == HISTORICAL_ECONOMICS_MODE):
+        return value
+    return None
+
+
 PAPER_DEFAULTS = {
     "PAPER_INITIAL_CAPITAL_ARS": "1000000", "PAPER_INITIAL_CAPITAL_USD": "1000",
     "PAPER_INITIAL_CAPITAL_USD_MEP": "1000", "PAPER_INITIAL_CAPITAL_USD_CCL": "1000",
@@ -15,7 +35,7 @@ PAPER_DEFAULTS = {
     "PAPER_SIGNAL_MIN_SAMPLES": "6", "PAPER_SIGNAL_WINDOW_MINUTES": "90",
     "PAPER_SCORE_THRESHOLD": "0.62", "PAPER_BOOK_MAX_AGE_SECONDS": "120",
     "PAPER_TRADE_MAX_AGE_SECONDS": "900", "PAPER_AI_GATE_MODE": "OFF",
-    "PAPER_ECONOMIC_GATE_MODE": "SHADOW",
+    "PAPER_ECONOMIC_GATE_MODE": ECONOMICS_REPORT_ONLY,
     # Decisiones explícitas del operador para RC6. Expectancy y régimen conservan
     # su autoridad observacional; concentración sectorial es BINDING para nuevas entradas.
     "PAPER_EXPECTANCY_POLICY": "OBSERVATION_ONLY",

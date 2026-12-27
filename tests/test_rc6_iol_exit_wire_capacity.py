@@ -17,7 +17,10 @@ def test_equity_scanner_uses_current_funded_paper_priority_and_reverts_on_gatewa
     import bf_production_paper_observer as scanner
     from cg_paper_workspace import artifact_root
     from rc6_iol_market_gateway import exit_scope_digest, exit_wire_demand
-    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
+    from rc6_paper_evidence_files import EvidenceFiles
+    from rc6_dynamic_universe.common import digest
+    LIVE_SELECTION_FILE = "live-selection.json.gz"
+    LIVE_SELECTION_SCHEMA = "rc6.live-selection.v1"
     from rc6_paper_selection_contract import (FILE, root, ledger_source_identity, operational_report, envelope)
 
     keys = [(f"TEST{i:02}", *GGAL[1:]) for i in range(12)]
@@ -72,14 +75,15 @@ def test_equity_scanner_uses_current_funded_paper_priority_and_reverts_on_gatewa
            "pipeline": {"STRATEGY_ELIGIBLE": True, "TRADEABLE": True, "SIGNAL_READY": True}}
     engine = {"phase": "OPEN", "preopen_digest": "e" * 64, "capacity": capacity,
               "telemetry": [hot], "selected": [target], "opened_priority": []}
-    report = {"as_of": published_at.isoformat(), "status": "SHADOW_OBSERVING", "phase": "OPEN", "mode": "SHADOW",
+    report = {"as_of": published_at.isoformat(), "status": "OBSERVATION_PLAN_READY", "phase": "OPEN", "mode": "OBSERVE_ONLY",
               "session": published_at.date().isoformat(), "production_limits_modified": False,
               "source_identity": ledger_source_identity(store.path), "runtime_configuration": "f"*64,
               "source_database_effect": "READ_ONLY", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
               "provider_requests": 0, "factual_execution": "NOT_CALLED",
               "engines": {"EQUITY_SPOT": engine, "SCALPING": engine}}
+    legacy_report = {**report, "status": "SHADOW_OBSERVING", "mode": "SHADOW"}
     with EvidenceFiles(artifact_root(store.path) / "dynamic-shadow") as files:
-        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report, "sha256": digest(report),
+        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": legacy_report, "sha256": digest(legacy_report),
                                          "source_sha": release, "source_tree": tree})
 
     # A valid legacy SHADOW publication cannot fund an operational PAPER turn.
@@ -87,6 +91,8 @@ def test_equity_scanner_uses_current_funded_paper_priority_and_reverts_on_gatewa
     assert ignored == baseline
     assert ignored_plan["iol_paper_selection"]["status"] == "BASELINE"
     assert ignored_plan["iol_paper_selection"]["reason_codes"] == ["PAPER_SELECTION_NOT_PUBLISHED"]
+    with pytest.raises(ValueError, match="PAPER_SELECTION_CORE_SAFETY_INVALID"):
+        operational_report(legacy_report)
     published = operational_report(report)
     with EvidenceFiles(root(store.path)) as files:
         files.write(FILE, envelope(published, {"status": "RETENTION_UNAVAILABLE"}, source_sha=release, source_tree=tree))
@@ -346,7 +352,7 @@ def test_auto_plan_bridges_wire_rate_change_inside_first_cycle_and_before_live_p
 
 
 @pytest.mark.parametrize("case, expected", [
-    ("measured", "SHADOW_RECOMMENDATION"),
+    ("measured", "PAPER_OPERATIONAL_CAPACITY"),
     ("reserved", "IOL_CAPACITY_NO_SCANNER_SLOT"),
     ("invalid_measurement", "IOL_CAPACITY_RATE_CONTROL_UNVERIFIED"),
 ])
@@ -364,7 +370,7 @@ def test_auto_plan_bridges_proven_service_reduction_inside_a_batch(case, expecte
                           "mean_service_ms": 101.351 if case != "invalid_measurement" else 90.0},
     )
     result = safe_iol_capacity(cycles, as_of=cycles[-1]["finished_at"])
-    if expected == "SHADOW_RECOMMENDATION":
+    if expected == "PAPER_OPERATIONAL_CAPACITY":
         assert result["status"] == expected
         assert result["safe_limit"] == 1 and result["completed_cycles"] == 3
     else:
@@ -438,7 +444,7 @@ def test_live_rate_room_and_source_counters_remain_independent_of_admission():
 def test_single_wire_budget_with_live_position_is_reserved_for_exit(tmp_path, tmp_path_factory):
     """A previously funded scanner pair cannot consume the sole post-backoff read."""
     from iol_rest_readonly_rc6 import IOLRestError
-    from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+    from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
 
     with open_fixture_iol_gateway(tmp_path, tmp_path_factory, rate=120) as fixture:
         gateway, client, transport, advance = fixture

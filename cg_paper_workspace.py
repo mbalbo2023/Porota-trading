@@ -11,30 +11,17 @@ import stat
 import uuid
 from _version import IMAGE
 from rc6_workspace_identity_contract import (
-    NAMESPACE, checked_path, identity_from_connection, _artifact_root_for_checked_path,
+    NAMESPACE, checked_path, identity_from_connection,
 )
 
-DB_ENV = 'PAPER_V17_DB_PATH'
-RELATIVE_DB = Path('paper_v17/observer_v17.db')
-CONTAINER_DB = '/app/data/paper_v17/observer_v17.db'
+from rc6_workspace_path_policy import DB_ENV, RELATIVE_DB, CONTAINER_DB, database_path, artifact_root
+
 CAPITAL_DEFAULTS = {
     'ARS': ('PAPER_INITIAL_CAPITAL_ARS', '1000000'),
     'USD': ('PAPER_INITIAL_CAPITAL_USD', '0'),
     'USD_MEP': ('PAPER_INITIAL_CAPITAL_USD_MEP', '0'),
     'USD_CCL': ('PAPER_INITIAL_CAPITAL_USD_CCL', '0'),
 }
-
-
-def database_path(environ=None):
-    env = os.environ if environ is None else environ
-    # PAPER_DB_PATH pertenece a la instalación anterior: nunca es fallback.
-    value = env.get(DB_ENV, '').strip()
-    return checked_path(value or Path(env.get('DATA_DIR', 'data')) / RELATIVE_DB)
-
-
-def artifact_root(path=None):
-    target = database_path() if path is None else checked_path(path)
-    return _artifact_root_for_checked_path(target)
 
 
 def capital_profile(environ=None):

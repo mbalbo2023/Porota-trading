@@ -54,7 +54,7 @@ TIMERS = (
     "porota-preopen-rc6.timer",
     "porota-introspection-publish-rc6.timer",
     "porota-introspection-rc6.timer",
-    "porota-iol-shadow-collector-rc6.timer",
+    "porota-iol-observation-rc6.timer",
     "porota-rc6-candle-inmarket-verify.timer",
     "porota-scheduler-export-rc6.timer",
     "porota-snapshot-postclose-rc6.timer",
@@ -1087,6 +1087,16 @@ def main() -> int:
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
+    if args.host:
+        # The historical physical job no longer has a live dispatch route.
+        # Deny before reading request pins, private stdin or host state.
+        print(json.dumps({"schema": SCHEMA, "state": "NO_VERIFICADO",
+                          "reason": "RETIRED_HOST_ENTRYPOINT", "read_only": True,
+                          "mutations": 0, "provider_gets": 0, "orders_called": False,
+                          "ppi_watch_touched": False}, sort_keys=True))
+        return 2
+    if not args.sanitize:
+        return 2
     expected = {
         "expected_previous_deploy_sha": os.getenv("RC6_RO_PREVIOUS_SHA", ""),
         "failed_deploy_sha": os.getenv("RC6_RO_FAILED_DEPLOY_SHA", ""),
@@ -1094,24 +1104,6 @@ def main() -> int:
         "failed_expected_image_id": os.getenv("RC6_RO_FAILED_IMAGE_ID", ""),
         "failed_run_id": os.getenv("RC6_RO_FAILED_RUN_ID", ""),
     }
-    if args.host == args.sanitize:
-        return 2
-    if args.host:
-        try:
-            result = observe(
-                root=ROOT, previous=expected["expected_previous_deploy_sha"],
-                failed_deploy=expected["failed_deploy_sha"],
-                candidate=expected["failed_candidate_sha"],
-                expected_image=expected["failed_expected_image_id"],
-                run_id=expected["failed_run_id"])
-            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
-            return 0 if result["state"] == "DIAGNOSTIC_ONLY" else 2
-        except (OSError, ValueError, Hold, TypeError, KeyError):
-            print(json.dumps({"schema": SCHEMA, "state": "NO_VERIFICADO",
-                "reason": "HOST_SNAPSHOT_UNAVAILABLE", "read_only": True,
-                "mutations": 0, "provider_gets": 0, "orders_called": False,
-                "ppi_watch_touched": False}, sort_keys=True))
-            return 2
     # Runner input is private: only a validated and sanitized allowlist can
     # reach stdout, Actions summary or the uploaded public artifact.
     raw = sys.stdin.read(32769)

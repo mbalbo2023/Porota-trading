@@ -81,14 +81,6 @@ def _turns(scan, family, measures):
                                              else "Sin variantes seleccionadas en este corte.")
     status = ("El escáner permitió evaluar entradas. Los permisos se verifican por instrumento." if entries
               else "El escáner no registró evaluaciones de entrada en este corte.")
-    buys, holds, unknown, sector = (_count(turns, name) for name in (
-        "EXIT_SHADOW_BUY", "EXIT_SHADOW_HOLD", "EXIT_SHADOW_UNVERIFIED", "EXIT_SHADOW_SECTOR_FAIL"))
-    if None not in (buys, holds, unknown, sector) and sector <= buys and 0 < buys + holds + unknown <= selected:
-        status += (f" Contrafactual SHADOW bajo veto de salida · favorables verificados {buys}, "
-                   f"en espera verificados {holds}, sin verificar {unknown}. "
-                   f"De los favorables verificados, {sector} con límite sectorial. "
-                   "Los casos sin verificar no prueban una señal ni su ausencia. "
-                   "Sin permiso de compra ni turnos adicionales.")
     decisions, observed_buys, native, fills = (_count(turns, name) for name in
         ("DECISIONS", "OBSERVED_BUY", "NATIVE_BUY", "BUY_SIMULATED"))
     if (None not in (decisions, observed_buys, native, fills)
@@ -98,10 +90,6 @@ def _turns(scan, family, measures):
                    " Son etapas distintas del mismo corte, no nuevas posiciones garantizadas.")
     else:
         status += " Los contadores de decisión y compra no concilian con la selección."
-    repeated = _count(turns, "EXIT_SHADOW_REOBSERVED")
-    if repeated and native and repeated <= native <= entries:
-        status += (f" Señales observadas otra vez tras el veto de salida en un nuevo turno con par fresco"
-                   f" · {repeated}. El vínculo SHADOW no confirma una compra.")
     return " · ".join(f"{k} {v}" for k, v in values.items() if v), status
 
 
@@ -163,13 +151,13 @@ def _independent(p):
     }
     # The A3 source publishes transitions, not recurring confirmation of an actionable book.
     if not p.store.query("""SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='paper_events'
-                            AND name='idx_shadow_event_type_at_jd'"""):
+                            AND name='idx_rc6_paper_event_type_at_jd'"""):
         return rows
     tick = fund_paper_receipt(p)
     if tick and freshness(tick["evaluated_at"], p.now, 360) == "FRESH":
         rows["FCI"] = (f"{tick['state']} · {tick['code']}", "FCI_PAPER_TICK", tick["evaluated_at"])
     last = next(iter(p.store.query("""SELECT event_at,source,substr(detail,1,1000) AS detail
-        FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type='A3_FUTURES_PAPER_SOURCE'
+        FROM paper_events INDEXED BY idx_rc6_paper_event_type_at_jd WHERE event_type='A3_FUTURES_PAPER_SOURCE'
         ORDER BY julianday(event_at) DESC,id DESC LIMIT 1""")), {})
     data = json_object(last.get("detail"))
     state, keys = _code(data.get("state")), data.get("observed_contracts")
@@ -531,4 +519,4 @@ def capacity_panel(p):
             + "<nav class='pager' aria-label='Evidencia por motor'>"
             "<a class='button' href='/universo/coverage?channel=claves'>Admisión por instrumento</a>"
             "<a class='button' href='/trading/scalping'>Lote de Scalping</a>"
-            "<a class='button' href='/universo/familias?family_view=motores'>Resultados SHADOW por familia</a></nav></section>")
+            "<a class='button' href='/universo/familias'>Cobertura PAPER por familia</a></nav></section>")

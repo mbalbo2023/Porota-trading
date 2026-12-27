@@ -613,7 +613,7 @@ def safe_iol_capacity(cycles, *, as_of):
     """Measure the lowest served distinct-pair throughput across three funded cycles."""
     now = stamp(as_of)
     result = {"status": "NO_VERIFICADO", "reason_codes": [], "safe_limit": 0,
-              "slots_by_endpoint": {}, "shared_global_slots": 0, "mode": "SHADOW",
+              "slots_by_endpoint": {}, "shared_global_slots": 0, "mode": "PRODUCTION_PAPER",
               "source": "IOL_REST", "configuration_fingerprint": digest({"schema": SCHEMA}),
               "production_limit_modified": False, "real_orders_sent": 0, "real_routes": "NOT_CALLED"}
     observation = _observed_cycles(cycles, now)
@@ -731,7 +731,7 @@ def safe_iol_capacity(cycles, *, as_of):
                            safety_reserved=measured - safe)
         if safe < 1:
             raise ValueError("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
-        result.update(status="SHADOW_RECOMMENDATION", safe_limit=safe,
+        result.update(status=CAPACITY_STATUS, safe_limit=safe,
                       slots_by_endpoint={name: safe for name in ("current", "book", "intraday")},
                       shared_global_slots=safe, configuration_fingerprint=digest(_policy_basis(config)),
                       evidence_digest=digest(cycles), generated_at=previous_end.isoformat(),
@@ -749,7 +749,7 @@ def safe_iol_capacity(cycles, *, as_of):
 def paper_capacity(cycles, metrics, budget, *, as_of):
     """Check that the measured slice still belongs to the live local owner."""
     capacity = safe_iol_capacity(cycles, as_of=as_of)
-    if capacity["status"] != "SHADOW_RECOMMENDATION":
+    if capacity["status"] != CAPACITY_STATUS:
         return capacity
     latest = cycles[-1]
     owner_changed = "IOL_CAPACITY_OWNER_OR_BUDGET_CHANGED"
@@ -793,8 +793,7 @@ def paper_capacity(cycles, metrics, budget, *, as_of):
         return hold(owner_changed)
     if not funded:
         return hold("IOL_CAPACITY_NO_SCANNER_SLOT")
-    return {**_limit_capacity(capacity, min(funded, capacity["safe_limit"])),
-            "status": CAPACITY_STATUS, "mode": "PRODUCTION_PAPER"}
+    return _limit_capacity(capacity, min(funded, capacity["safe_limit"]))
 
 
 def _limit_capacity(capacity, limit):
@@ -869,7 +868,7 @@ def read_paper_selection(store, metrics, *, as_of, budget=None):
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                 return hold("PAPER_SELECTION_DATASET_REPLACED")
         planned = safe_iol_capacity(plan_cycles, as_of=plan_at)
-        if planned["status"] != "SHADOW_RECOMMENDATION":
+        if planned["status"] != CAPACITY_STATUS:
             return planned, {}
         if at >= stamp(planned["expires_at"]):
             return hold("IOL_CAPACITY_STALE_OR_FUTURE")
@@ -881,7 +880,7 @@ def read_paper_selection(store, metrics, *, as_of, budget=None):
         if not effective:
             return hold("IOL_CAPACITY_INSUFFICIENT_DISTINCT_PAIRS")
         return {**_limit_capacity(planned, effective),
-                "status": CAPACITY_STATUS, "mode": "PRODUCTION_PAPER", "measured_identities": identities, "live_evidence_digest": current["evidence_digest"]}, report
+                "measured_identities": identities, "live_evidence_digest": current["evidence_digest"]}, report
     except (sqlite3.Error, OSError, KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         return hold("IOL_PAPER_SELECTION_UNVERIFIED")
 

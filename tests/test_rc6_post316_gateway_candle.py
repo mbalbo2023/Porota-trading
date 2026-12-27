@@ -100,11 +100,11 @@ def test_exact_frozen_transport_scope_reuse_keeps_auth_rank_and_revocation(monke
     monkeypatch.setattr(pool, "_wire_keys", witness)
     pool.sync_market_catalog(native, opened=[one])
     assert pool._catalog == {one, two} and pool._opened == {one}
-    generation = pool.depth_shadow._generation
+    generation = pool._bearer_generation
     bearer[0] = "token-b"
     pool.sync_market_catalog(native, opened=[two], live_candidates=[one])
     assert calls == [True]
-    assert pool._token == "token-b" and pool.depth_shadow._generation == generation + 1
+    assert pool._token == "token-b" and pool._bearer_generation == generation + 1
     assert pool._opened == {two} and pool._live == {one}
 
     # Retirement or replacement of the exact catalog destroys the proof.

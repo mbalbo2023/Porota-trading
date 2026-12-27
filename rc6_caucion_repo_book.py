@@ -356,7 +356,7 @@ def _native_reference_offers(store, connection, at, *, diagnostic=None):
     from cp_contract_evidence_v2_hf6 import pending_material_changes
     from rc6_fixed_income_paper_model import reference_snapshot
     from rc6_cauciones_contract import COLOCADORA_CLOSE, theoretical_liquidity_date
-    from rc6_shadow_runtime.repo_execution import TARIFF_OBSERVED_AT, _fees
+    from rc6_iol_repo_costs import TARIFF_OBSERVED_AT, iol_repo_fees
     try:
         snapshot = reference_snapshot(store)
         if not snapshot:
@@ -436,7 +436,7 @@ def _native_reference_offers(store, connection, at, *, diagnostic=None):
                 reason = _catalog_reason(connection, key, at=at, pending=pending)
                 if reason:
                     raise ValueError(reason)
-                _, fee_provenance = _fees("ARS", ticker, minimum, rate, days)
+                _, fee_provenance = iol_repo_fees("ARS", ticker, minimum, rate, days)
                 evidence = {"schema": NATIVE_MODEL, "identity": list(key), "term_id": term_id,
                     "source": "IOL_REST", "route": "/broker/market-data/repos/quotes",
                     "source_receipt_sha256": sha256(_canonical_bytes(row)).hexdigest(),

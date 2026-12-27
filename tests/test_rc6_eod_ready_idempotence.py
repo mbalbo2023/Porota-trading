@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 import rc6_local_eod_history as local
-from tests.test_rc6_issue600_regressions import NOW, sample, source
+from tests.fixtures.rc6_local_eod import NOW, sample, source
 
 
 def snapshot(path):

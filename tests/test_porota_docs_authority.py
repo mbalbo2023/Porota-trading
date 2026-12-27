@@ -71,8 +71,8 @@ def test_historical_and_audit_records_never_become_active_scope(repository):
     ("Órdenes reales autorizadas.", "REAL_ORDERS_AUTHORITY"),
     ("real_trading_allowed=true", "REAL_ORDERS_AUTHORITY"),
     ("real_orders_sent=1 es el requisito.", "REAL_ORDERS_COUNT"),
-    ("SHADOW puede autorizar entradas PAPER.", "SHADOW_PAPER_AUTHORITY"),
-    ("PAPER depende de SHADOW para admitir.", "SHADOW_PAPER_AUTHORITY"),
+    ("Contrafácticos puede autorizar entradas PAPER.", "COUNTERFACTUAL_PAPER_AUTHORITY"),
+    ("PAPER depende de contrafácticos para admitir.", "COUNTERFACTUAL_PAPER_AUTHORITY"),
     ("Rollback permitido.", "ROLLBACK_ALLOWED"),
     ("Promote reconstruye la imagen en el Droplet.", "PROMOTE_REBUILD"),
     ("Mercado cerrado bloquea un deploy.", "MARKET_DEPLOY_VETO"),
@@ -198,7 +198,7 @@ def test_both_branches_must_agree_and_main_configuration_must_change_together(re
     pre, pro = repository / authority.PREDEPLOY, repository / authority.PROMOTE
     p = yaml.safe_load(pre.read_text())
     key = "on" if "on" in p else True
-    p[key]["pull_request"]["branches"] = [PRODUCT]
+    p[key] = {"pull_request": {"branches": [PRODUCT]}}
     p["jobs"]["artifact-gate"].pop("if", None)
     pre.write_text(yaml.safe_dump(p))
     q = yaml.safe_load(pro.read_text())
@@ -238,11 +238,12 @@ def test_source_hold_requires_no_canonical_ref_and_literal_false_both_jobs(repos
         value["jobs"][owner]["if"] = False
         path.write_text(yaml.safe_dump(value))
     key = "on" if "on" in p else True
-    p[key]["pull_request"]["branches"] = ["synthetic-unknown"]
-    pre.write_text(yaml.safe_dump(p))
-    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_HOLD_MISMATCH"):
-        authority.verify(repository)
-    p[key]["pull_request"]["branches"] = ["main"]
+    for branch in ("synthetic-unknown", "main", authority.HISTORICAL_PRODUCT_REF):
+        p[key]["pull_request"] = {"branches": [branch]}
+        pre.write_text(yaml.safe_dump(p))
+        with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_HOLD_MISMATCH"):
+            authority.verify(repository)
+        del p[key]["pull_request"]
     pre.write_text(yaml.safe_dump(p))
     assert authority.verify(repository)["configured_release_ref"] is None
     _fixture_release_state(repository, "SOURCE_BRIDGE_HOLD", "main")

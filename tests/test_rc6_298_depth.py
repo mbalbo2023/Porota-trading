@@ -9,7 +9,7 @@ import pytest
 from be_paper_engine import PaperStore
 from rc6_iol_market_gateway import IOLGatewayMarketReader
 from rc6_iol_trade_stream import last_trade
-from rc6_shadow_runtime.preopen import IDENTITY_FIELDS, _reported_unit
+from rc6_paper_preopen import IDENTITY_FIELDS, _reported_unit
 from tests.test_rc6_iol_migration_offhost import GGAL, iol_gateway, register
 
 

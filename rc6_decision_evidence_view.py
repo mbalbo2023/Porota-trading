@@ -17,11 +17,8 @@ EVIDENCE_STATES = frozenset({
     "VERIFIED", "PENDING", "NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE",
 })
 MAX_DASHBOARD_DECISIONS = 30
-PROFILE_NAMES = (
-    "BASELINE_CONSERVATIVE_V1",
-    "SHADOW_BALANCED_V1",
-    "SHADOW_AGGRESSIVE_V1",
-)
+MAX_NATIVE_DECISIONS = 500
+MAX_VIEW_BYTES = 8 * 1024 * 1024
 
 
 def snapshot_path(root: Path | str | None = None) -> Path:
@@ -41,35 +38,6 @@ def _text(value: Any, fallback: str = "—") -> str:
     return value or fallback
 
 
-def _profile(raw: Any, expected_name: str | None = None) -> dict[str, str]:
-    raw = raw if isinstance(raw, dict) else {}
-    return {
-        "name": _text(raw.get("name") or raw.get("profile") or expected_name, "UNKNOWN_PROFILE"),
-        "decision": _text(raw.get("decision") or raw.get("action"), "UNKNOWN"),
-        "state": _state(raw.get("state") or raw.get("evidence_status")),
-        "reason": _text(raw.get("reason"), "Sin detalle publicado"),
-        "outcome": _text(raw.get("outcome"), "PENDING"),
-    }
-
-
-def _profiles(raw: Any) -> list[dict[str, str]]:
-    items: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        items = [entry for entry in raw if isinstance(entry, dict)]
-    elif isinstance(raw, dict):
-        for name, entry in raw.items():
-            if isinstance(entry, dict):
-                clone = dict(entry)
-                clone.setdefault("name", name)
-                items.append(clone)
-    result = [_profile(entry) for entry in items]
-    names = {entry["name"] for entry in result}
-    for name in PROFILE_NAMES:
-        if name not in names:
-            result.append(_profile({}, name))
-    return result
-
-
 def _sources(raw: Any) -> str:
     if isinstance(raw, list):
         return ", ".join(_text(item) for item in raw[:6]) or "No publicado"
@@ -87,14 +55,14 @@ def _sources(raw: Any) -> str:
 def _decision(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     return {
-        "decision_key": _text(raw.get("decision_key") or raw.get("decision_id") or raw.get("id")),
+        "decision_key": _text(raw.get("decision_key")),
         "symbol": _text(raw.get("symbol")).upper(),
-        "at": raw.get("decided_at") or raw.get("evidence_at") or raw.get("timestamp"),
-        "state": _state(raw.get("state") or raw.get("evidence_status")),
-        "factual_decision": _text(raw.get("factual_decision") or raw.get("decision") or raw.get("action"), "UNKNOWN"),
-        "reason": _text(raw.get("reason") or raw.get("factual_reason"), "Sin detalle publicado"),
-        "sources": _sources(raw.get("sources") or raw.get("inputs")),
-        "profiles": _profiles(raw.get("profiles")),
+        "at": raw.get("evidence_at"),
+        "state": _state(raw.get("state")),
+        "factual_decision": _text(raw.get("factual_decision"), "UNKNOWN"),
+        "reason": _text(raw.get("reason"), "Sin detalle publicado"),
+        "sources": _sources(raw.get("sources")),
+        "outcome": _text(raw.get("outcome"), "NO_VERIFICADO"),
     }
 
 
@@ -106,16 +74,35 @@ def _counts(rows: list[dict[str, Any]]) -> dict[str, int]:
     return result
 
 
+def _native_rows(raw):
+    """Evidence is factual only; missing or archival variants cannot supply profiles."""
+    if (not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1
+            or raw.get("source") != "decision_evidence_snapshots/read-only"
+            or raw.get("projection_status") != "VERIFIED_PRIVATE_SOURCE"
+            or raw.get("source_read_method") != "INDEXED_READ_ONLY"
+            or raw.get("read_only") is not True or raw.get("real_orders_authorized") is not False
+            or not isinstance(raw.get("aggregate"), dict)
+            or raw["aggregate"].get("profiles_mode") != "POSTCLOSE_COUNTERFACTUAL_ONLY"):
+        return None
+    rows = raw.get("decisions")
+    if (not isinstance(rows, list) or len(rows) > MAX_NATIVE_DECISIONS
+            or any(not isinstance(row, dict) or "profiles" in row for row in rows)):
+        return None
+    return rows
+
+
 def read(root: Path | str | None = None) -> dict[str, Any]:
-    """Return a fail-closed, bounded view model from one published artifact."""
+    """Bound factual display to the current receipt contract, never infer profiles."""
     try:
-        raw = json.loads(snapshot_path(root).read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        with snapshot_path(root).open("rb") as stream:
+            content = stream.read(MAX_VIEW_BYTES + 1)
+        raw = json.loads(content) if len(content) <= MAX_VIEW_BYTES else {}
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
         raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
-    original = raw.get("decisions")
-    rows = [_decision(entry) for entry in original] if isinstance(original, list) else []
+    original = _native_rows(raw)
+    if original is None:
+        raw, original = {}, []
+    rows = [_decision(entry) for entry in original]
     return {
         "available": bool(rows),
         "generated_at": raw.get("generated_at"),

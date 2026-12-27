@@ -62,7 +62,7 @@ def test_u03_recovery_completion_cannot_precede_durable_start_or_survive_restart
         assert c.execute('SELECT COUNT(*) FROM ppi_intraday_points').fetchone()[0]==0
 
 
-@pytest.mark.parametrize("global_economics_mode", ["BINDING", "SHADOW"])
+@pytest.mark.parametrize("global_economics_mode", ["BINDING", "REPORT_ONLY"])
 def test_u06_full_scalping_caller_recomputes_binding_economics_and_never_falsifies_passed(tmp_path,monkeypatch,global_economics_mode):
     # This unit exercises the independent economic veto with a synthetic GO.
     import rc6_paper_admission_gate as preopen_gate
@@ -99,18 +99,18 @@ def test_u06_private_primitive_cannot_bypass_same_binding_gate(tmp_path):
 
 
 
-def test_u06_shadow_broker_binds_only_scalping_economics_even_when_signal_passes(tmp_path):
+def test_u06_report_only_broker_binds_only_scalping_economics_even_when_signal_passes(tmp_path):
     store=engine.PaperStore(str(tmp_path/'paper.sqlite'))
-    b=engine.PaperBroker(store,economics_mode='SHADOW',stop_loss_pct='.008',target_gain_pct='.02',
+    b=engine.PaperBroker(store,economics_mode='REPORT_ONLY',stop_loss_pct='.008',target_gain_pct='.02',
         clock_fn=lambda:AT.isoformat(),session_policy=PaperSessionPolicy(),ai_mode='OFF')
     ordinary={}
     assert b._economic_admission(quote(AT), ordinary) == ''
-    assert ordinary['economics_mode'] == 'SHADOW' and not ordinary['economics']['passed']
+    assert ordinary['economics_mode'] == 'REPORT_ONLY' and not ordinary['economics']['passed']
     failed={'execution_style':'SCALPING_PAPER', 'economics':{'passed': True}}
     assert b._economic_admission(quote(AT), failed) == 'ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT'
     assert failed['economics_mode'] == 'BINDING' and not failed['economics']['passed']
     # Viable synthetic economics, not a production threshold change.
-    b=engine.PaperBroker(store,economics_mode='SHADOW',stop_loss_pct='.008',target_gain_pct='.06',
+    b=engine.PaperBroker(store,economics_mode='REPORT_ONLY',stop_loss_pct='.008',target_gain_pct='.06',
         clock_fn=lambda:AT.isoformat(),session_policy=PaperSessionPolicy(),ai_mode='OFF')
     approved={'execution_style':'SCALPING_PAPER'}
     assert b._economic_admission(quote(AT), approved) == ''
@@ -124,7 +124,7 @@ def test_u08_stop_book_survives_newer_wrong_identity_and_restart(tmp_path,curren
     store=engine.PaperStore(str(tmp_path/'paper.sqlite'));init_exit(store)
     clock=[AT.isoformat()]
     broker=engine.PaperBroker(store,clock_fn=lambda:clock[0],session_policy=PaperSessionPolicy(),
-        economics_mode='SHADOW',ai_mode='OFF',daily_loss_pct='5',daily_soft_stop_pct='3')
+        economics_mode='REPORT_ONLY',ai_mode='OFF',daily_loss_pct='5',daily_soft_stop_pct='3')
     opened,reason,pid=broker.admit_paper_candidate(quote(AT),D('.8'),{})
     assert opened,reason
     position=store.open_positions()[0]

@@ -1,23 +1,18 @@
-"""Immutable v1 deferred SHADOW profile capture wire contract.
+"""Immutable v2 counterfactual capture, no imports or evaluation.
 
-PAPER records provenance only; it does not load or execute the evaluator.
-The scope and capture bodies below are generated from the exact v1 evaluator
-blob a2f7df510a5cf61deee7a569b23874681c2057fd; retain that evaluator byte-for-byte
-for already authenticated receipts and closed-session consumption.
-The evaluator hash and hypothesis-policy fingerprints are build-time frozen
-wire data, not PAPER thresholds or policy parameters. Product regression
-verifies the exact source hash, policy fingerprints, and both function ASTs
-against the retained v1 artifact. Any drift requires explicit versioned
-migration, not changing a hash in place. This module intentionally has no imports.
+PAPER records only the native decision and provenance needed for the versioned
+postclose evaluator. Older capture receipts remain immutable audit history;
+they are not silently reinterpreted as v2. The digest and policy hashes are
+checked against the exact evaluator source in regression.
 """
 
-
-ENTRY_RECEIPT = "entry_profiles_v1"
-DEFERRED_RECEIPT = "entry_profiles_deferred_v1"
-DEFERRED_SCHEMA = "rc6.entry-profiles-deferred.v1"
+SIGNAL_BASIS = "NATIVE_ENTRY_SIGNAL_V1"
+ENTRY_RECEIPT = "counterfactual_profiles_v2"
+DEFERRED_RECEIPT = "counterfactual_capture_v2"
+DEFERRED_SCHEMA = "rc6.counterfactual-capture.v2"
 ENTRY_FAMILIES = frozenset({"ACCIONES", "CEDEARS", "ETFS"})
 ENTRY_STRATEGIES = frozenset({"SPOT_MOMENTUM_BASELINE", "SCALPING_BASELINE"})
-DEFERRED_EVALUATOR_SHA256 = 'b1c6a0022e7c8742b50062bf1e24e60df09894848f027d64d7100befbe9009d9'
+DEFERRED_EVALUATOR_SHA256 = '4d072b3765c09d072ba2e687ab6f9112977b965313e1ccb0b7c11e57b5266c92'
 
 
 def profile_scope_error(payload):
@@ -39,11 +34,7 @@ def profile_scope_error(payload):
 
 def _profile_policy_hashes():
     # Fresh mapping for every receipt, never expose shared mutable policy state.
-    return {
-        'SHADOW_BALANCED_V1': '400a25b203c6ef7e8e689dfefcd1940f4176103d392f4de5f4a884bd11d723e1',
-        'SHADOW_AGGRESSIVE_V1': '1efeb329fcdc1e9ed98e954ab68b5165b544061f492a447281eccbab994290ab',
-        'SHADOW_CONSERVATIVE_V1': '782234150ae99d151f081f6078ba228f8e8f3b57a6b092e63c68bf5e7dc4cc09',
-    }
+    return {'CF_BALANCED_V1': '308f3b579bef30b3e16af109aae98325ee12ac84e9ef5969ec2ef3ce59b33191', 'CF_AGGRESSIVE_V1': 'd71e64ba34b0f0a960965945533b32e93eb1081c6f0e3aebb326c96d60ad8df7', 'CF_CONSERVATIVE_V1': '651cce1f76f94869b3161ed69c2edb79d84a176f06874f024a974640a3b3bb89'}
 
 
 def defer_at_decision(payload, *, scalping_config=None):

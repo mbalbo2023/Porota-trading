@@ -75,7 +75,7 @@ def test_execution_tools_remain_denied(tmp_path):
     try:
         client.call("place_order", {})
     except PermissionError as exc:
-        assert "IOL_SHADOW_TOOL_DENIED" in str(exc)
+        assert "IOL_OBSERVATION_TOOL_DENIED" in str(exc)
     else:
         raise AssertionError("execution tool was not denied")
 

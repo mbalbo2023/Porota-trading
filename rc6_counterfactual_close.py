@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -14,27 +14,30 @@ import sqlite3
 import time
 
 from ak_byma_calendar import es_dia_habil_operativo
-from cg_paper_workspace import artifact_root, checked_path, database_path, identity_from_connection
+from cg_paper_workspace import checked_path, database_path, identity_from_connection
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
-from rc6_shadow_profiles import (PROFILE_ORDER, SHADOW_CONSERVATIVE_V1, comparison_outcome,
+from rc6_counterfactual_profiles import (PROFILE_ORDER, CF_CONSERVATIVE_V1, comparison_outcome,
                                  frozen_profiles, policy_parameters, profile_scope_error,
                                  deferred_status, materialize_deferred)
-from scripts.rc6_source_cycle_dispatch import postclose_window
+from co_market_sessions_hf6 import postclose_window
+from rc6_learning_storage import (DB_NAME, MAX_DECISION_RECEIPT_BYTES as MAX_INPUT_BYTES,
+                                  clock as _clock, error_code as _error,
+                                  latest_complete_session, reports as _reports,
+                                  source_reader, writer)
 
-DB_NAME = "counterfactual_learning.sqlite"
 ORIGINAL_RULES = "rc6.entry-profile-comparison.v1"
 PREVIOUS_RULES = "rc6.entry-profile-comparison.v2"
-CONSERVATIVE_RULES = "rc6.entry-profile-comparison.v3"
+CONSERVATIVE_RULES = "rc6.entry-profile-comparison.v4"
 RULES = CONSERVATIVE_RULES
-RULE_VERSIONS = (ORIGINAL_RULES, PREVIOUS_RULES, CONSERVATIVE_RULES)
-PROFILE_LABELS = dict(zip((*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1),
+RULE_VERSIONS = (RULES,)
+AUDIT_RULE_VERSIONS = (ORIGINAL_RULES, PREVIOUS_RULES, "rc6.entry-profile-comparison.v3", RULES)
+PROFILE_LABELS = dict(zip((*PROFILE_ORDER[1:], CF_CONSERVATIVE_V1),
                           ("balanced", "aggressive", "conservative")))
 VARIANTS = ("symbol", "family", "market", "currency", "settlement")
 OUTCOMES = ("WOULD_CONFIRM", "WOULD_WARN", "WOULD_REJECT", "INSUFFICIENT_EVIDENCE")
 BATCH = 64
 MAX_SESSION_DECISIONS = 20000
-MAX_INPUT_BYTES = 262144
 # Minimum outer release timeout is 150 s. Preserve 45 s of Scalping scan,
 # 10 s of its publication, 5 s of final receipt and 15 s of other learning.
 # Keep the original 20 s manifest wall budget; later read operations are
@@ -46,7 +49,7 @@ COUNTERFACTUAL_FAILURE_PHASES = frozenset({
     "SOURCE_DECISION_PAYLOADS", "DECISION_PROJECTION", "SOURCE_FACTUAL_FOLLOWUP",
     "PROFILE_RESULTS", "SOURCE_IDENTITY_RECHECK", "PUBLICATION",
 })
-SOURCE = "Cierre de aprendizaje PAPER · perfiles SHADOW"
+SOURCE = "Contrafácticos posrueda · evidencia PAPER"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS closures(
  id INTEGER PRIMARY KEY, dataset TEXT NOT NULL, session TEXT NOT NULL, rules TEXT NOT NULL,
@@ -93,73 +96,10 @@ CREATE TABLE IF NOT EXISTS scheduled_daily_receipts(
 """
 
 
-def _clock(value):
-    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise SnapshotError("DECISION_TIMEZONE_MISSING")
-    return result.astimezone(timezone.utc)
-
-
-def latest_complete_session(at):
-    """Resolve a completed audited session, including on a closed-market day.
-
-    Publication still uses ``at`` as its knowledge clock. A deployment on a
-    holiday must never attribute its new comparison to the previous close.
-    """
-    at = _clock(at)
-    for offset in range(32):
-        day = at.astimezone(ART).date() - timedelta(days=offset)
-        if es_dia_habil_operativo(day) and at >= postclose_window(day)[0]:
-            return day
-    raise SnapshotError("POSTCLOSE_CALENDAR_SESSION_UNAVAILABLE")
-
-
-def _reports(source, root):
-    return Path(root) if root is not None else artifact_root(source) / "reports"
-
-
-def _error(exc):
-    code = str(exc)
-    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", code) else (
-        getattr(exc, "sqlite_errorname", None) or type(exc).__name__.upper())
-
-
-@contextmanager
-def source_reader(path=None):
-    source = database_path()
-    if path is not None and Path(path).absolute() != source:
-        raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
-    # A populated WAL without its SHM belongs to the writer's recovery path.
-    # Never rebuild that index from the learning reader or ignore the live WAL.
-    wal, shm = Path(str(source) + "-wal"), Path(str(source) + "-shm")
-    if wal.exists() and wal.stat().st_size and not shm.exists():
-        raise SnapshotError("PAPER_WAL_INDEX_UNAVAILABLE")
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=.25)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        yield conn
-
-
 def _writer(path):
-    path = checked_path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        os.close(fd)
-    con = sqlite3.connect(checked_path(path).as_uri() + "?mode=rw", uri=True, timeout=2)
-    try:
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys=ON")
-        con.execute("PRAGMA journal_mode=WAL")
-        from rc6_counterfactual_results import SCHEMA as RESULT_SCHEMA
-        con.executescript(SCHEMA + RESULT_SCHEMA)
-        return con
-    except BaseException:
-        con.close()
-        raise
+    """The sole owner of counterfactual and result schema initialization."""
+    from rc6_counterfactual_results import SCHEMA as RESULT_SCHEMA
+    return writer(path, schema=SCHEMA + RESULT_SCHEMA)
 
 
 class CloseBudgetError(SnapshotError):
@@ -321,7 +261,7 @@ def _classify(payload, source_row):
 
 
 def _input_clock_error(payload, quote, captured_at, cutoff):
-    from rc6_shadow_profiles import input_clock_error
+    from rc6_counterfactual_profiles import input_clock_error
     return input_clock_error(payload, quote, captured_at, cutoff, same_session=RULES == CONSERVATIVE_RULES)
 
 
@@ -384,50 +324,6 @@ def _validate_decision(payload, raw, at):
     return symbol, error
 
 
-def inspect_live_decision(raw, cutoff):
-    """Return a verified projection or a diagnostic code, never untrusted input."""
-    from rc6_decision_evidence_report import _safe_json
-    if raw["payload_json"] is None:
-        return None, "DECISION_PAYLOAD_READ_BUDGET"
-    payload = _safe_json(raw["payload_json"])
-    kind, error = _classify(payload, raw)
-    if error or kind != "DECISION":
-        return None, error or "AUXILIARY"
-    symbol, error = _validate_decision(payload, raw, cutoff)
-    if error:
-        return None, error
-    if issue := profile_scope_error(payload):
-        return None, issue
-    deferred = deferred_status(payload)
-    if deferred is not None:
-        return None, deferred
-    live = frozen_profiles(payload)
-    if not live:
-        return None, "NATIVE_PROFILE_RECEIPT_INVALID" if live == {} else "NATIVE_PROFILE_NOT_RECORDED"
-    quote, decision = payload["quote_used"], payload["decision"]
-    inputs = _frozen_inputs(payload, live["profiles"], trusted=True)
-    row = dict(symbol=symbol, family=quote["asset_class"], market=quote["market"],
-               settlement=quote["settlement"], currency=quote["currency"], decision_key=raw["decision_key"],
-               source_hash=raw["payload_sha256"], as_of=payload["decision_at"], evidence_at=raw["captured_at"],
-               entry_authority=False,
-               factual_decision=decision["final_result"], factual_reason=decision.get("reason"),
-               factual_state="VERIFIED", native_profile=inputs["native_profile"])
-    for name, profile in live["profiles"].items():
-        label = PROFILE_LABELS[name]
-        row.update({label: profile["action"], label + "_state": profile["state"],
-                    label + "_outcome": comparison_outcome(row["factual_decision"], profile, live),
-                    label + "_reason": profile["reason"], label + "_policy": name,
-                    label + "_evidence": {"frozen": inputs["candidate"], "safety": inputs["hard_safety"],
-                                          "policy": policy_parameters(name),
-                                          "thresholds": profile.get("effective_thresholds")}})
-    return row, ""
-
-
-def live_decision(raw, cutoff):
-    """Read a precomputed receipt only. Check the same source contract as the close."""
-    return inspect_live_decision(raw, cutoff)[0]
-
-
 def _scalping_cycle_veto(read, payload, contract, cutoff):
     """Some promotions exit before creating a gate, e.g. a full position quota."""
     from rc6_dynamic_universe.common import digest
@@ -477,7 +373,7 @@ def _scalping_cycle_veto(read, payload, contract, cutoff):
 
 
 def factual_followup(read, payload, cutoff, *, manifest=None, strict_interrupt=False):
-    """Post-close only. Link the exact PAPER position, never price a SHADOW fill.
+    """Post-close only. Link the exact PAPER position, never price a hypothetical fill.
 
     A Scalping signal and its later admission have different keys. The atomic
     receipt binds both keys and the signal hash. Spot additionally records the
@@ -581,7 +477,7 @@ def factual_followup(read, payload, cutoff, *, manifest=None, strict_interrupt=F
 
 
 def _insert_result(out, cid, raw, at):
-    from rc6_decision_evidence_report import _profile_rows, _safe_json
+    from rc6_decision_evidence_report import _safe_json
     payload = _safe_json(raw["payload_json"])
     kind, error = _classify(payload, raw)
     key = raw["decision_key"]
@@ -594,12 +490,14 @@ def _insert_result(out, cid, raw, at):
     strategy = runtime.get("strategy_id")
     profile_payload = payload
     deferred = None
-    live = frozen_profiles(payload)
+    live = None
     if kind == "DECISION" and not error:
         symbol, error = _validate_decision(payload, raw, at)
         if not error:
             error = profile_scope_error(payload)
-        if not error and (deferred := deferred_status(payload)) is not None:
+        if not error and (deferred := deferred_status(payload)) is None:
+            error = "COUNTERFACTUAL_CAPTURE_NOT_CURRENT"
+        if not error and deferred is not None:
             if deferred != "DEFERRED_UNTIL_POSTCLOSE":
                 error = deferred
             else:
@@ -632,7 +530,7 @@ def _insert_result(out, cid, raw, at):
     if kind == "AUXILIARY":
         return
     independent = RULES == CONSERVATIVE_RULES
-    profiles = {row["name"]: row for row in _profile_rows(profile_payload, include_conservative=independent)} if not error else {}
+    profiles = dict(live["profiles"]) if not error and live else {}
     if independent:
         decision_at = _clock(raw["captured_at"])
         clock_source = "FROZEN_CAPTURE"
@@ -653,7 +551,7 @@ def _insert_result(out, cid, raw, at):
                     cid, key, decision_at.isoformat(timespec="microseconds"), clock_source, cid,
                     str(decision.get("reason") or "")[:240] if trusted else None,
                     json.dumps(_frozen_inputs(profile_payload, profiles, trusted=bool(profiles)))))
-    names = (*PROFILE_ORDER[1:], SHADOW_CONSERVATIVE_V1) if independent else PROFILE_ORDER[1:]
+    names = (*PROFILE_ORDER[1:], CF_CONSERVATIVE_V1) if independent else PROFILE_ORDER[1:]
     for name in names:
         p = profiles.get(name, {})
         action = p.get("action")
@@ -707,9 +605,9 @@ def _run(source, out, at, day, deadline):
             budget.check("PUBLICATION")
             return dict(cut)
         changed = out.execute("""SELECT 1 FROM evidence e LEFT JOIN input_cut i ON e.decision_key=i.k
-                 WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?,?))
+                 WHERE e.closure_id IN (SELECT id FROM closures WHERE dataset=? AND session=? AND rules IN (?,?,?,?))
                    AND (i.k IS NULL OR e.source_hash<>i.h OR e.captured_at<>i.instant) LIMIT 1""",
-                              (dataset, day.isoformat(), *RULE_VERSIONS)).fetchone()
+                              (dataset, day.isoformat(), *AUDIT_RULE_VERSIONS)).fetchone()
         if changed:
             raise SnapshotError("IMMUTABLE_DECISION_DIVERGED")
         pending = out.execute("""SELECT k,stamp,h FROM input_cut i WHERE NOT EXISTS(
@@ -760,11 +658,15 @@ def _run(source, out, at, day, deadline):
 
 
 def scheduled_due(at):
-    """Same audited postclose slot as the single daily scheduler and SHADOW."""
-    from scripts.rc6_source_cycle_dispatch import phase_status
-    from rc6_shadow_runtime.learning_clock import postclose_session
-    return (phase_status(at, "postclose_snapshot")[0]
-            and postclose_session(at) == at.astimezone(ART).date().isoformat())
+    """Admit only the daily counterfactual slot after all audited markets close."""
+    from co_market_sessions_hf6 import A3_SESSIONS, byma_paper_spot_phase, phase_for, postclose_phase_status
+    from am_us_equity_calendar_rc6 import us_equity_phase
+    if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+        return False
+    return (postclose_phase_status(at)[0]
+            and us_equity_phase(at) in {"CLOSED", "HOLIDAY", "WEEKEND"}
+            and byma_paper_spot_phase(at) == "CLOSED"
+            and all(phase_for(session, at) == "CLOSED" for session in A3_SESSIONS.values()))
 
 
 def _scheduled_identity(source, deadline):
@@ -792,7 +694,16 @@ def _scheduled_previous(day):
     return previous.isoformat()
 
 
-def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False, deadline=None, scheduled=False):
+def _require_paper_safety(snapshot_red):
+    if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
+            or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
+            or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
+        raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
+
+
+def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False, deadline=None, scheduled=True):
+    if scheduled is not True:
+        raise SnapshotError("POSTCLOSE_SCHEDULE_REQUIRED")
     wall_deadline = time.monotonic() + MAX_CLOSE_WALL_SECONDS
     deadline = min(deadline, wall_deadline) if deadline is not None else wall_deadline
     at = _clock(at)
@@ -806,20 +717,20 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
     source = database_path()
     if db_path is not None and Path(db_path).absolute() != source:
         raise SnapshotError("PAPER_SOURCE_DATABASE_UNVERIFIED")
+    # Admission is read-only until both environment and the exact current
+    # native PAPER workspace prove zero orders and an actual closed state.
+    # A denied call must not initialize or alter the shared learning store.
+    _require_paper_safety(snapshot_red)
+    scheduled_identity = _scheduled_identity(source, deadline)
     target = _reports(source, root) / DB_NAME
     with closing(_writer(target)) as out, checked_path(target).open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SnapshotError("LEARNING_WRITER_BUSY") from None
-        if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
-                or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
-                or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
-            # Keep the legacy attempt/failure publication semantics below
-            # for explicit non-scheduler calls.
-            if scheduled:
-                raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
-        scheduled_identity = _scheduled_identity(source, deadline) if scheduled else None
+        _require_paper_safety(snapshot_red)
+        if _scheduled_identity(source, deadline) != scheduled_identity:
+            raise SnapshotError("PAPER_SOURCE_REPLACED")
         if scheduled_identity is not None:
             dataset, dev, ino = scheduled_identity
             receipt = out.execute("""SELECT q.*,c.rules,c.dataset AS closure_dataset,c.session AS closure_session,
@@ -829,6 +740,8 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                     LEFT JOIN close_revisions v ON v.closure_id=q.closure_id AND v.revision=q.revision
                    WHERE q.session=?""", (day.isoformat(),)).fetchone()
             if receipt is not None:
+                if receipt["rules"] != RULES:
+                    raise SnapshotError("POSTCLOSE_PREVIOUS_POLICY_RECEIPT_NOT_CURRENT")
                 if (receipt["dataset"], receipt["source_dev"], receipt["source_inode"]) != scheduled_identity:
                     raise SnapshotError("PAPER_SOURCE_REPLACED")
                 if ((receipt["closure_dataset"], receipt["closure_session"],
@@ -865,17 +778,14 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                 out.set_progress_handler(None, 0)
         try:
             out.execute("BEGIN IMMEDIATE")
-            if (snapshot_red or os.getenv("ALLOW_REAL_ORDERS", "false").lower() not in {"false", "0", ""}
-                    or os.getenv("REAL_ORDER_CAPABILITY", "BLOCKED") != "BLOCKED"
-                    or os.getenv("EXECUTION_MODE", "SIMULATION") not in {"SIMULATION", "SIMULATED"}):
-                raise SnapshotError("POSTCLOSE_PAPER_SAFETY_CONTRADICTION")
+            _require_paper_safety(snapshot_red)
             cut = run_session(day)
             problem = None
             if session is None:
                 if scheduled:
                     previous = (_scheduled_previous(day),)
                 else:
-                    previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?,?,?)
+                    previous = out.execute("""SELECT session FROM closures WHERE dataset=? AND rules IN (?)
                                AND revision>0 AND session<? ORDER BY session DESC LIMIT 1""",
                                (cut["dataset"], *RULE_VERSIONS, day.isoformat())).fetchone()
                 if previous:
@@ -911,6 +821,13 @@ def materialize(*, at, db_path=None, root=None, session=None, snapshot_red=False
                         VALUES(?,?,?,?,?,?,?,?)""",
                         (scheduled_identity[0], day.isoformat(), *scheduled_identity[1:],
                          cut["id"], cut["revision"], previous.get("session"), previous.get("revision")))
+            # Source snapshots are intentionally released between bounded
+            # reads and evaluation. A revocation (including after the prior
+            # session reconciliation) must invalidate both prepared cuts and
+            # the daily receipt before their transaction commits.
+            _require_paper_safety(snapshot_red)
+            if _scheduled_identity(source, deadline) != scheduled_identity:
+                raise SnapshotError("PAPER_SOURCE_REPLACED")
             out.commit()
             return cut
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1027,7 +944,7 @@ def read_page(*, as_of, offset, limit=10, db_path=None, root=None, session=None,
             c.execute("BEGIN")
             cutoff = _clock(as_of).isoformat()
             cut = c.execute("""SELECT h.id,h.session,h.rules,v.* FROM closures h JOIN close_revisions v ON v.closure_id=h.id
-                         WHERE h.source_dev=? AND h.source_inode=? AND h.dataset=? AND h.rules IN (?,?,?)
+                         WHERE h.source_dev=? AND h.source_inode=? AND h.dataset=? AND h.rules IN (?)
                          AND v.completed_at<=? AND (? IS NULL OR h.session=?) AND (? IS NULL OR h.rules=?)
                          AND (? IS NULL OR v.revision=?)
                          ORDER BY h.session DESC,h.rules DESC,v.revision DESC LIMIT 1""",

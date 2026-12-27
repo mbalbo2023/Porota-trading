@@ -1,5 +1,5 @@
 """Causal offline guards for Issue #600; no provider or production access."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, date
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -9,36 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from bl_candle_engine import Bar, CandleArchive, Series, init_schema
+from bl_candle_engine import Bar, CandleArchive, Series
 from co_market_sessions_hf6 import byma_paper_spot_phase
 from cv_history_store_adapter_hf6 import HistoricalStore
 from rc6_local_eod_history import consolidate, RESERVE
-from rc6_shadow_runtime.persistence import EvidenceFiles, read_committed_generation
+from rc6_paper_evidence_files import EvidenceFiles
 from rc6_dynamic_universe.common import digest
-from rc6_trader_dashboard.generation import read_shadow
+from rc6_paper_selection_contract import FILE, envelope, failure, operational_report
+from rc6_paper_selection_measurements import retain_live_receipt
+from rc6_paper_selection_reader import read_paper_operational_selection
 from scripts import rc6_history_cutoff_repair_once as repair
-import historical_candle_shadow_rc6 as features
-
-NOW = datetime.fromisoformat('2026-10-16T20:20:00+00:00')
-
-
-@pytest.fixture
-def source(tmp_path):
-    store=HistoricalStore(str(tmp_path/'hot.db'))
-    init_schema(store)
-    with store.connect() as c:
-        c.executescript('''CREATE TABLE observer_state(id INTEGER PRIMARY KEY,mode TEXT,real_orders_sent INTEGER,session_state TEXT,heartbeat_at TEXT);
-        CREATE TABLE paper_positions(status TEXT);''')
-        c.execute('INSERT INTO observer_state VALUES(1,?,?,?,?)',('PRODUCTION_PAPER',0,'MARKET_CLOSED',NOW.isoformat()))
-    return store
-
-
-def sample(store,currency='ARS',settlement='CI',price='100',known=None):
-    s=Series('GGAL','ACCIONES','BYMA',currency,settlement,'1m','PRODUCTION_PAPER_SNAPSHOTS',
-             'RAW','OBSERVED_NOMINAL_PRICE','TRADE_SAMPLES','UNKNOWN')
-    b=Bar('2026-10-16T14:00:00+00:00',*[Decimal(price)]*4,samples=1,quality='SAMPLED')
-    CandleArchive(store).put(s,b,known_at=known or '2026-10-16T14:01:00+00:00')
-
+from tests.fixtures.rc6_local_eod import NOW, sample, source
 
 def test_local_eod_independent_idempotent_and_monetary(source,tmp_path):
     sample(source); sample(source,'USD'); sample(source,settlement='24HS')
@@ -347,67 +328,120 @@ def test_repair_never_unions_currency_or_price_basis(tmp_path, monkeypatch):
     assert not repair._live_identity_unambiguous([key,usd],key)
 
 
-def test_history_stale_gap_holiday_future_and_unknown_calendar():
-    import ak_byma_calendar as cal
-    q=SimpleNamespace(market='BYMA',asset_class='CEDEARS',settlement='CI')
-    missing_settlement=SimpleNamespace(market='BYMA',asset_class='CEDEARS')
-    at=datetime.fromisoformat('2026-10-16T15:00:00+00:00')
-    day=at.date()-timedelta(days=1); days=[]
-    while len(days)<20:
-        if cal.es_dia_habil_operativo(day): days.append(day.isoformat())
-        day-=timedelta(days=1)
-    assert features.history_session_quality(days,missing_settlement,at)['state']=='HISTORY_CALENDAR_UNVERIFIED'
-    assert features.history_session_quality(days,q,at)['state']=='READY'
-    assert '2026-10-12' not in days
-    assert features.history_session_quality(days[1:],q,at)['state']=='HISTORY_STALE'
-    assert features.history_session_quality(days[:5]+days[6:],q,at)['state']=='HISTORY_GAPS'
-    assert features.history_session_quality(days+['2026-10-16'],q,at)['state']=='HISTORY_FUTURE_SESSION'
-    assert features.history_session_quality(days,q,at.replace(year=2027))['state']=='HISTORY_CALENDAR_UNVERIFIED'
+def test_native_history_coverage_stale_gap_holiday_future_and_unknown_calendar(tmp_path, monkeypatch):
+    import ct_ppi_history_salvage_hf6 as salvage
+    from co_market_sessions_hf6 import byma_source_session_for
+
+    # A hand-derived audited 3-session window, rather than the removed
+    # experimental reader's 20-day readiness classifier. Actual rescue
+    # coverage may attest the baseline only if exact source rows prove it.
+    monkeypatch.setattr(repair, "BOOTSTRAP_START", date(2026, 9, 17))
+    contract = "issue600-coverage-fixture"
+    monkeypatch.setattr(salvage, "VERIFIED_PPI_HISTORY_CONTRACTS", frozenset({contract}))
+    metadata = json.dumps({"history_quality": "FULL_OHLC", "provider_contract_id": contract})
+    key = ("AAPL", "CEDEARS", "BYMA", "CI", "ARS", "RAW", "RAW_NO_ADJUSTMENT")
+    store = HistoricalStore(str(tmp_path / "history.db"))
+    dates = ("2026-09-17", "2026-09-18", "2026-09-21", "2026-09-22")
+    with store.connect() as db:
+        db.execute("""CREATE TABLE history_canonical_v2(symbol TEXT,instrument_type TEXT,market TEXT,
+            settlement TEXT,currency TEXT,price_basis TEXT,adjustment_basis TEXT,date TEXT,
+            adjusted INTEGER,source TEXT,metadata_json TEXT)""")
+        db.executemany("INSERT INTO history_canonical_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            [(*key, day, 0, "PPI_PRODUCTION_HISTORY", metadata) for day in dates])
+    complete = repair._coverage(store, key)
+    assert complete["complete"] and complete["expected"] == complete["present"] == 3
+    assert complete["latest"] == repair.CUTOFF  # future row beyond cut not visible
+    with store.connect() as db:
+        db.execute("DELETE FROM history_canonical_v2 WHERE date='2026-09-21'")
+    stale = repair._coverage(store, key)
+    assert not stale["complete"] and stale["reason"] == "CUTOFF_NOT_REACHED"
+    with store.connect() as db:
+        db.execute("INSERT INTO history_canonical_v2 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (*key, "2026-09-21", 0, "PPI_PRODUCTION_HISTORY", metadata))
+        db.execute("DELETE FROM history_canonical_v2 WHERE date='2026-09-18'")
+    gap = repair._coverage(store, key)
+    assert not gap["complete"] and gap["reason"] == "MISSING_BYMA_SESSIONS"
+    assert gap["first_missing"] == "2026-09-18"
+    assert byma_source_session_for(date(2026, 10, 12), market="BYMA", family="CEDEARS", settlement="CI") is None
+    assert byma_source_session_for(date(2027, 10, 16), market="BYMA", family="CEDEARS", settlement="CI") is None
+    with pytest.raises(ValueError, match="FULL_SERIES_IDENTITY_REQUIRED"):
+        repair._coverage(store, (*key[:3], "UNKNOWN", *key[4:]))
+    monkeypatch.setattr(repair, "BOOTSTRAP_START", date(2025, 9, 20))
+    assert repair._coverage(store, key)["reason"] == "BASELINE_CALENDAR_UNAUDITED"
 
 
-GENERATION_AT = datetime.fromisoformat("2026-12-23T18:24:00-03:00")
+SELECTION_AT = datetime.fromisoformat("2026-12-23T14:24:00-03:00")
+SHA, TREE, SOURCE = "a" * 40, "b" * 40, "c" * 64
 
 
-def committed(root):
-    report={'as_of':GENERATION_AT.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED',
-            'operational_funnel':{'as_of':GENERATION_AT.isoformat(),'by_currency_channel':[{'currency':'ARS','channel':'NATIVE_FACTUAL','stages':{'PAPER_OPENED':2}}]}}
-    status={'as_of':GENERATION_AT.isoformat(),'real_orders_sent':0,'real_routes':'NOT_CALLED','status':'SHADOW_OBSERVING',
-            'configuration_fingerprint':'fixture','report_digest':digest(report)}
+def committed_selection(root):
+    key = ["GGAL", "ACCIONES", "BYMA", "ARS", "CI"]
+    plan = {"selected": [key], "opened_priority": [], "phase": "OPEN", "capacity": {},
+            "telemetry": [{"identity": key, "entry_authority": False}]}
+    report = operational_report({"as_of": SELECTION_AT.isoformat(), "session": "2026-12-23",
+        "mode": "OBSERVE_ONLY", "status": "OBSERVATION_PLAN_READY", "phase": "OPEN",
+        "real_orders_sent": 0, "real_routes": "NOT_CALLED", "provider_requests": 0,
+        "source_database_effect": "READ_ONLY", "factual_execution": "NOT_CALLED",
+        "production_limits_modified": False, "source_identity": SOURCE,
+        "runtime_configuration": "d" * 64, "engines": {"EQUITY_SPOT": plan, "SCALPING": plan}})
     with EvidenceFiles(root) as files:
-        files.write('status.json',status)
-        files.publish_generation(report,status)
-    return report,status
+        receipt = retain_live_receipt(files, report, digest(report), SHA, TREE)
+        files.write(FILE, envelope(report, receipt, source_sha=SHA, source_tree=TREE))
+    return report, receipt
 
 
-def test_real_generation_writer_reader_and_failure_revocation(tmp_path, monkeypatch):
-    # Make the release-aware live calendar guard active even in a local test.
-    monkeypatch.setenv('POROTA_BUILD_SHA', 'a' * 40)
-    monkeypatch.setenv('POROTA_CANDIDATE_TREE_SHA', 'b' * 40)
-    report,status=committed(tmp_path/'shadow')
-    cut=read_committed_generation(tmp_path/'shadow')
-    assert cut['report']['operational_funnel']==report['operational_funnel']
-    assert read_shadow(tmp_path/'shadow',as_of=GENERATION_AT)['state']=='COMMITTED_COHERENT_SHADOW'
-    # A weekend cannot present the old generation as live; historical retrieval can.
-    saturday = datetime.fromisoformat('2026-12-26T12:00:00-03:00')
-    off_session = read_shadow(tmp_path/'shadow',as_of=saturday)
-    assert off_session['state']=='NO_VERIFICADO' and off_session['report']=={}
-    assert off_session['reason']=='SHADOW_PARKED_RECEIPT_UNVERIFIED'
-    assert read_shadow(tmp_path/'shadow',historical=True)['state']=='HISTORICAL_COHERENT_SHADOW'
-    with EvidenceFiles(tmp_path/'shadow') as files:
-        files.write('status.json',status|{'status':'FAIL_CLOSED'})
-    assert read_shadow(tmp_path/'shadow',as_of=GENERATION_AT)['state']=='NO_VERIFICADO'
+def test_real_selection_writer_reader_and_failure_revocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_BUILD_SHA", SHA)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
+    root = tmp_path / "paper-operational-selection"
+    report, receipt = committed_selection(root)
+    def read(at):
+        return read_paper_operational_selection(root, as_of=at, expected_source_identity=SOURCE)
+    current = read(SELECTION_AT)
+    assert current["state"] == "PAPER_OPERATIONAL_SELECTION" and current["report"] == report
+    assert current["report"]["entry_authority"] is False and current["retained_receipt"] == receipt
+    # A stale or weekend receipt can never be represented as live authority.
+    stale = read(SELECTION_AT + timedelta(seconds=121))
+    assert stale["state"] == "NO_VERIFICADO" and stale["reason"] == "PAPER_SELECTION_STALE"
+    saturday = datetime.fromisoformat("2026-12-26T12:00:00-03:00")
+    weekend = read(saturday)
+    assert weekend["state"] == "NO_VERIFICADO" and weekend["report"] == {}
+    assert weekend["reason"] == "PAPER_SELECTION_PHASE_NOT_OPEN"
+    # The historical retained receipt remains accessible by its exact digest,
+    # never as authority for a current selection or an opening.
+    retained = EvidenceFiles(root / receipt["directory"]).read(receipt["file"])
+    item, = retained["entries"]
+    assert item["receipt_sha256"] == receipt["sha256"] == digest({k: v for k,v in item.items() if k != "receipt_sha256"})
+    assert item["selection_digest"] == digest(report)
+    failed_at = SELECTION_AT + timedelta(seconds=1)
+    with EvidenceFiles(root) as files:
+        files.write(FILE, failure(failed_at, source_sha=SHA, source_tree=TREE, last_success_at=report["as_of"]))
+    failed = read(failed_at)
+    assert failed["state"] == "FAIL_CLOSED" and failed["report"] == {}
+    assert EvidenceFiles(root / receipt["directory"]).read(receipt["file"]) == retained
 
 
-def test_generation_tamper_and_missing_pointer_never_invent_data(tmp_path):
-    root=tmp_path/'shadow'
-    assert read_shadow(root,as_of=GENERATION_AT)['report']=={} and not root.exists()
-    committed(root)
-    assert read_shadow(root,as_of=GENERATION_AT)['state']=='COMMITTED_COHERENT_SHADOW'
-    pointer=json.loads((root/'CURRENT.json').read_text())
-    pointer['payload']['file']='../../other'
-    pointer['digest']=digest(pointer['payload'])
-    (root/'CURRENT.json').write_text(json.dumps(pointer))
-    assert read_shadow(root,as_of=GENERATION_AT)['state']=='NO_VERIFICADO'
+def test_selection_tamper_and_missing_artifact_never_invent_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROTA_BUILD_SHA", SHA)
+    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", TREE)
+    root = tmp_path / "paper-operational-selection"
+    def read():
+        return read_paper_operational_selection(root, as_of=SELECTION_AT, expected_source_identity=SOURCE)
+    assert read()["report"] == {} and not root.exists()
+    report, receipt = committed_selection(root)
+    assert read()["state"] == "PAPER_OPERATIONAL_SELECTION"
+    with EvidenceFiles(root) as files:
+        forged = envelope(report, receipt, source_sha=SHA, source_tree=TREE)
+        forged["report"] = {**report, "provider_requests": 1}
+        files.write(FILE, forged)  # valid outer receipt, corrupt inner report digest
+    assert read()["reason"] == "PAPER_SELECTION_DIGEST_MISMATCH"
+    with EvidenceFiles(root) as files:
+        files.write(FILE, envelope(report, receipt | {"directory": "../../other"}, source_sha=SHA, source_tree=TREE))
+    assert read()["reason"] == "PAPER_SELECTION_RETENTION_INVALID"
+    # Retired pointer path traversal cannot become a native reader input.
+    (root / FILE).unlink()
+    (root / "CURRENT.json").write_text(json.dumps({"payload": {"file": "../../other"}}))
+    assert read()["report"] == {} and read()["reason"] == "PAPER_SELECTION_NOT_PUBLISHED"
 
 
 def test_sql_deadline_is_not_spent_allocating_thousands_of_catalog_rows(tmp_path,monkeypatch):

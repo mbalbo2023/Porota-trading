@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only postdeploy and stability audit for the unified RC6 candidate."""
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root, CONTAINER_ROOT
 
 import argparse
 import json
@@ -34,7 +35,7 @@ BASELINE_READY = {
 }
 LEGACY_CORE_GET_PATHS = (
     "/", "/vivo", "/trading", "/trading/acciones",
-    "/universo-operativo", "/instrumentos", "/validacion", "/analisis",
+    "/universo-operativo", "/instrumentos", "/analisis",
     "/aprendizaje", "/scalping", "/riesgo", "/historicos", "/reportes",
     "/sistema", "/salud", "/api/dashboard/truth",
 )
@@ -207,9 +208,7 @@ def _assert_surface_metrics(metrics):
 
 
 def _iol_snapshot(*, deploy_only=False):
-    path = Path(os.environ.get(
-        "POROTA_IOL_SHADOW_ROOT", "/app/data/market"
-    )) / "iol_family_reference_latest.json"
+    path = observation_root(CONTAINER_ROOT) / "iol_family_reference_latest.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:

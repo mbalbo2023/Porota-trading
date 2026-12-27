@@ -6,6 +6,8 @@ none certifies a broker order, historical edge or the optimal exit.
 """
 from __future__ import annotations
 
+from rc6_runtime_default_contract import (ECONOMICS_REPORT_ONLY, HISTORICAL_ECONOMICS_MODE, recorded_economics_mode)
+
 from collections import Counter, defaultdict
 from decimal import Decimal, DecimalException
 from hashlib import sha256
@@ -20,7 +22,8 @@ import time
 
 from bs_instrument_contracts import utc_microseconds
 from cg_paper_workspace import artifact_root, capital_profile, checked_path, database_path, identity_from_connection
-from rc6_counterfactual_close import MAX_INPUT_BYTES, _clock, _error, source_reader
+from rc6_learning_storage import (MAX_DECISION_RECEIPT_BYTES as MAX_INPUT_BYTES,
+                                  clock as _clock, error_code as _error, source_reader)
 from rc6_fixed_income_paper_model import FAMILIES as FI_FAMILIES, SCHEMA as FI_MODEL
 from rc6_postclose_source_contract import ART
 
@@ -316,7 +319,7 @@ def _atomic_entry(reader, position, features, sample, at, single_gate=None, buys
     atomic_inputs = body.get("inputs_used")
     if isinstance(atomic_inputs, dict):
         mode = atomic_inputs.get("economics_mode")
-        if mode in ("SHADOW", "BINDING"):
+        if recorded_economics_mode(mode) is not None:
             result["atomic_economics_mode"] = mode
         economics = atomic_inputs.get("economics")
         if isinstance(economics, dict) and type(economics.get("passed")) is bool:
@@ -336,29 +339,29 @@ def _economics_context(linked, atomic, outcomes, admitted, *, parsed_details=Non
         economics = detail.get("economics")
         if isinstance(economics, dict) and type(economics.get("passed")) is bool:
             mode = detail.get("economics_mode")
-            gate_modes.append(mode if mode in ("SHADOW", "BINDING") else None)
+            gate_modes.append(recorded_economics_mode(mode))
     observed = {mode for mode in gate_modes if mode is not None}
     frozen = atomic.get("atomic_economics_mode")
     frozen_pass = atomic.get("atomic_economics_passed")
     result = {"recorded_economics_mode": "NO_VERIFICADO",
               "economics_mode_source": "NO_VERIFICADO",
               "economic_admission_effect": "NO_VERIFICADO"}
-    if (len(observed) > 1 or frozen in ("SHADOW", "BINDING") and observed - {frozen}
+    if (len(observed) > 1 or recorded_economics_mode(frozen) is not None and observed - {frozen}
             or len(outcomes) > 1 or type(frozen_pass) is bool and outcomes and frozen_pass not in outcomes):
         result["economic_admission_effect"] = "ECONOMIC_RECEIPT_CONFLICT"
         return result
-    if frozen in ("SHADOW", "BINDING") and (len(linked) == 1 or gate_modes and None not in gate_modes):
+    if recorded_economics_mode(frozen) is not None and (len(linked) == 1 or gate_modes and None not in gate_modes):
         result.update(recorded_economics_mode=frozen,
                       economics_mode_source="ATOMIC_AND_GATE" if observed == {frozen} else "ATOMIC_ADMISSION")
     elif len(observed) == 1 and None not in gate_modes:
         result.update(recorded_economics_mode=next(iter(observed)), economics_mode_source="RETAINED_GATE")
     mode = result["recorded_economics_mode"]
-    if outcomes == {False} and mode == "SHADOW":
-        result["economic_admission_effect"] = "SHADOW_FAILURE_OBSERVATIONAL"
+    if outcomes == {False} and mode in (HISTORICAL_ECONOMICS_MODE, ECONOMICS_REPORT_ONLY):
+        result["economic_admission_effect"] = "REPORT_ONLY_FAILURE_RECORDED"
     elif outcomes == {False} and mode == "BINDING":
         result["economic_admission_effect"] = ("BINDING_FAILURE_ADMISSION_REVIEW" if admitted
                                                 else "BINDING_FAILURE_RECORDED")
-    elif outcomes == {True} and mode in ("SHADOW", "BINDING"):
+    elif outcomes == {True} and recorded_economics_mode(mode) is not None:
         result["economic_admission_effect"] = "ECONOMIC_PASS_NOT_ADMISSION_AUTHORITY"
     return result
 
@@ -381,7 +384,7 @@ def _entry(reader, position, features, gates, sample, at, buys=()):
         economics = detail.get("economics")
         if isinstance(economics, dict):
             mode = detail.get("economics_mode")
-            result["gate_receipts"][-1]["economics_mode"] = mode if mode in ("SHADOW", "BINDING") else None
+            result["gate_receipts"][-1]["economics_mode"] = recorded_economics_mode(mode)
             result["gate_receipts"][-1]["economics_passed"] = economics.get("passed") if type(economics.get("passed")) is bool else None
             result["recorded_economics"] = {key: economics[key] for key in
                 ("passed", "net_return_pct", "gross_return_pct", "round_trip_cost_pct", "hurdle_prorated_pct", "reason")
@@ -625,7 +628,7 @@ def _fi_round_trip(row, terms):
             or movement - slippage != gross or gross - entry_fee - exit_fee != net
             or proceeds - _decimal(terms["entry_outlay"]) != net):
         return None
-    return {"mode": "SHADOW", "bid_minus_ask_cash": str(movement), "slippage_cash": str(slippage),
+    return {"mode": "REPORT_ONLY", "entry_authority": False, "bid_minus_ask_cash": str(movement), "slippage_cash": str(slippage),
             "gross_pnl": str(gross), "entry_cost": str(entry_fee), "exit_cost": str(exit_fee),
             "net_sale_proceeds": str(proceeds), "net_pnl": str(net)}
 
@@ -686,7 +689,7 @@ def _fi_costs(reader, operations, at):
             entry = row["entry_assessment"]
             terms = entry["recorded_economics"]
             gap = _decimal(terms["entry_outlay"]) - _decimal(sale["net_sale_proceeds"])
-            entry["fi_reentry"] = {"mode": "SHADOW", "prior_paper_id": prior["paper_id"],
+            entry["fi_reentry"] = {"mode": "REPORT_ONLY", "entry_authority": False, "prior_paper_id": prior["paper_id"],
                                    "session_date_art": session.isoformat(), "quantity_vn": row["quantity"],
                                    "prior_net_sale_proceeds": sale["net_sale_proceeds"],
                                    "entry_outlay": terms["entry_outlay"], "entry_minus_sale_cash": str(gap)}

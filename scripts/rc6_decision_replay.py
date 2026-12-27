@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from decimal import Decimal
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -109,6 +110,18 @@ def ledger(db, broker, quote, outcome, detail):
             "fill": {k: fill[k] for k in ("quantity", "price", "costs", "slippage")}}
 
 
+def replay_economics_mode(broker_type):
+    """Offline only: each authenticated revision receives its exact own token.
+
+    Preserve the existing frozen sample SHA; an unexpected default is not
+    silently converted into nonbinding authority.
+    """
+    default = inspect.signature(broker_type).parameters["economics_mode"].default
+    if default not in ("SHADOW", "REPORT_ONLY"):
+        raise ValueError("REPLAY_ECONOMIC_AUTHORITY")
+    return default
+
+
 def execute(case, directory):
     from be_paper_engine import PaperBroker, PaperStore, Quote
     from bq_exit_policy import PaperSessionPolicy
@@ -116,7 +129,9 @@ def execute(case, directory):
 
     at = case["at"]
     store = PaperStore(str(directory / "paper.sqlite"))
-    broker = PaperBroker(store, **BROKER, clock_fn=lambda: at, session_policy=PaperSessionPolicy())
+    mode = replay_economics_mode(PaperBroker)
+    broker = PaperBroker(store, **{**BROKER, "economics_mode": mode},
+                         clock_fn=lambda: at, session_policy=PaperSessionPolicy())
     catalog.init_schema(store)
     if case["catalog"]:
         raw = dict(ticker=case["symbol"], type=case["family"], currency=case["currency"],
@@ -132,7 +147,7 @@ def execute(case, directory):
     result = broker._open(quote, Decimal(case["score"]), detail)
     with closing(store.connect()) as db:
         row = ledger(db, broker, quote, result, detail)
-    if detail["economics_mode"] != "SHADOW":
+    if detail["economics_mode"] != mode:
         raise ValueError("REPLAY_ECONOMIC_AUTHORITY")
     row["economics"] = {k: detail["economics"][k] for k in (
         "net_reward_risk", "minimum_net_reward_risk", "passed", "modeled_tariff",

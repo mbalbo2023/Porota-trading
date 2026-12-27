@@ -1,16 +1,23 @@
 name: Porota Predeploy V2
 
 on:
-  pull_request:
-    branches: [deploy/rc6-pr69-isolated-20260915]
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact reviewed source SHA (release execution remains in HOLD)
+        type: string
+        required: true
+      base_sha:
+        description: Exact reviewed base SHA used for impact classification
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: porota-predeploy-v2-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: porota-predeploy-v2-hold-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   artifact-gate:
@@ -22,9 +29,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
-      IMAGE: porota-predeploy-v2:${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ inputs.base_sha }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      IMAGE: porota-predeploy-v2:${{ inputs.candidate_sha }}
     outputs:
       candidate_sha: ${{ steps.impact.outputs.head_sha }}
       base_sha: ${{ steps.impact.outputs.base_sha }}
@@ -263,7 +270,7 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$pyparity")" = '0|false'
           jq -e '.schema == "porota.python.semantic-parity.v2" and .status == "PASS" and .semantic_status == "PASS" and .python == "3.12.16" and .performance_scope == "OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY" and .runtime_performance == "NO_VERIFICADO" and .sdk_scope == "SDK_ABSENT" and .iol_native_vector.cases == 3 and .iol_native_vector.identity_mismatch_rejected == true and .iol_native_vector.currency_mismatch_depth_rejected == true' "$STAGE/python-runtime-parity.json" >/dev/null
           # Preserve the same frozen historical protocol/ABI vector independently,
-          # with only the two archival SDK wheels visible in this offline phase.
+          # with only the pinned archive overlay (SDKs and exclusive transitive) visible.
           archiveparity="$(docker create "${common[@]}" --read-only --no-healthcheck --tmpfs /tmp:rw,nosuid,nodev,size=128m \
             --mount "type=bind,src=$ARCHIVE_SDK_OVERLAY,dst=/run/rc6-archive-sdk,readonly" \
             -e PYTHONPATH=/run/rc6-archive-sdk:/app -e PYTHONNOUSERSITE=1 \
@@ -346,11 +353,12 @@ jobs:
           set -Eeuo pipefail
           if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- \
             rc6_trader_dashboard scripts/rc6_dashboard_playwright_postdeploy.py tests/ci_trader_terminal_browser.py \
-            rc6_iol_market_gateway.py bf_production_paper_observer.py be_paper_engine.py cf_intraday_scalping.py \
+            rc6_iol_market_gateway.py iol_market_collector_rc6.py iol_market_observation_rc6.py rc6_iol_observation_paths.py \
+            bf_production_paper_observer.py be_paper_engine.py cf_intraday_scalping.py \
             bm_exit_supervisor.py rc6_spot_carry.py rc6_fund_paper_runtime.py rc6_fund_paper_strategy.py \
             rc6_fund_treasury.py rc6_spot_horizon.py \
-            rc6_shadow_runtime rc6_performance rc6_paper_retrospective.py rc6_scalping_retrospective.py \
-            rc6_paper_family_lifecycle.py rc6_dynamic_universe rc6_validation_projection.py \
+            rc6_paper_selector_core.py rc6_paper_preopen*.py rc6_json_codec.py _rc6_json_bound.c reference_data/financial rc6_performance rc6_paper_retrospective.py rc6_scalping_retrospective.py rc6_counterfactual*.py \
+            rc6_paper_family_lifecycle.py rc6_dynamic_universe \
             rc6_iol_daily_eod.py rc6_iol_eod_catalog.py rc6_iol_family_reference.py \
             Dockerfile requirements.txt requirements.lock.txt requirements.lock.cp312-linux-amd64.json; then
             exit 0
@@ -464,9 +472,9 @@ jobs:
         env:
           RESULT: ${{ needs.artifact-gate.result }}
           SOURCE_SHA: ${{ needs.artifact-gate.outputs.candidate_sha }}
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
           BASE_SHA: ${{ needs.artifact-gate.outputs.base_sha }}
-          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_BASE_SHA: ${{ inputs.base_sha }}
           CLASSIFICATION: ${{ needs.artifact-gate.outputs.classification }}
           DOCUMENTATION_VALIDATED: ${{ needs.artifact-gate.outputs.documentation_validated }}
           ARTIFACT_ID: ${{ needs.artifact-gate.outputs.artifact_id }}

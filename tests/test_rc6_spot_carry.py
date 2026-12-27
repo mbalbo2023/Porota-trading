@@ -81,9 +81,12 @@ def test_carry_restarts_weekend_and_closes_at_remaining_trading_minutes(broker):
             WHERE phase='ORIGINAL'""").fetchone()[0])["exit_clock"]
         assert trace["original_clock"] == "EOD_PAPER" and trace["intent_minus_deadline_s"] == 0
         assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
-    from tests.test_rc6_spot_horizon import shadow_replay
-    comparison = shadow_replay(restarted,p["paper_id"],at("31","18:00"))["comparison"]
-    assert D(comparison["actual_minus_eod_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
+        fills = [dict(row) for row in db.execute("SELECT * FROM paper_fills ORDER BY id")]
+        assert [row["side"] for row in fills] == ["BUY_SIMULATED", "SELL_SIMULATED"]
+        assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
+    closed, = restarted.store.recent_closed()
+    assert D(closed["net_pnl"]) == D(closed["gross_pnl"]) - sum(D(row["costs"]) for row in fills)
+    assert receipt(restarted) == proof
 
 
 @pytest.mark.parametrize("params,reason",[
@@ -216,11 +219,11 @@ def test_economic_ratio_and_gate_authority_are_separate(broker):
     broker.stop_loss_pct = D(".02")
     broker.slippage = D(".0002")
     broker.min_net_reward_risk = D("1.20")
-    broker.economics_mode = "SHADOW"
+    broker.economics_mode = "REPORT_ONLY"
     features = {}
     assert broker._economic_admission(q, features) == ""
     review = features["economics"]
-    assert not review["passed"] and features["economics_mode"] == "SHADOW"
+    assert not review["passed"] and features["economics_mode"] == "REPORT_ONLY"
     assert D(review["net_reward_risk"]).quantize(D(".00001")) == D(".94132")
     assert D(review["breakeven_win_rate"]).quantize(D(".0001")) == D(".5151")
     broker.economics_mode = "BINDING"

@@ -28,7 +28,7 @@ class ArbiterDeadlineContract(unittest.TestCase):
         self.assertEqual(state["status"], "OFF_BASELINE")
         self.assertFalse(state["production_limits_modified"])
 
-    def test_approved_controller_forwards_deadline_to_open_position_snapshot(self):
+    def test_retired_controller_never_calls_open_position_snapshot_or_resolver(self):
         with tempfile.TemporaryDirectory(prefix="rc6-ppi-opened-") as directory:
             database = Path(directory) / "paper.sqlite"
             policy = deepcopy(DEFAULT_POLICY)
@@ -41,10 +41,10 @@ class ArbiterDeadlineContract(unittest.TestCase):
                  patch("rc6_ppi_global_budget.supervisable_position_count",
                        return_value=None) as opened:
                 state = controller.state(deadline=cutoff)
-            resolve.assert_called_once()
-            opened.assert_called_once_with(database, deadline=cutoff)
+            resolve.assert_not_called()
+            opened.assert_not_called()
             self.assertEqual(state["status"], "BASELINE_FAIL_CLOSED")
-            self.assertEqual(state["reason_codes"], ["CAPACITY_OPENED_LEDGER_UNVERIFIED"])
+            self.assertEqual(state["reason_codes"], ["CAPACITY_PROVENANCE_UNVERIFIED"])
 
     def test_uninitialized_exit_observation_reports_missing_budget_not_internal_typeerror(self):
         with tempfile.TemporaryDirectory(prefix="rc6-ppi-exit-") as directory:
@@ -61,3 +61,19 @@ class ArbiterDeadlineContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_injected_retired_capacity_never_creates_wire_lease_or_reads_report(tmp_path):
+    from types import SimpleNamespace
+    from rc6_ppi_global_budget import BudgetBackpressure
+    import pytest
+    state = {"status": "APPROVED_DYNAMIC", "mode": "APPROVED"}
+    controller = SimpleNamespace(
+        state=lambda *_a, **_kw: state, environ={}, input_paths=[],
+        shadow_report=lambda: pytest.fail("retired report reader invoked"))
+    budget = RuntimePPIBudget(tmp_path / "paper.sqlite", controller)
+    with pytest.raises(BudgetBackpressure, match="CAPACITY_RETIRED_MODE"):
+        budget._current(priority="DISCOVERY")
+    with pytest.raises(BudgetBackpressure, match="CAPACITY_RETIRED_MODE"):
+        budget._current(priority="EXIT_CRITICAL")
+    assert budget.budget is None and not budget.path.exists()

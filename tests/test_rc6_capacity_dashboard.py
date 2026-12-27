@@ -13,7 +13,7 @@ from rc6_trader_dashboard.capacity import capacity_by_family
 from rc6_trader_dashboard.navigation import BY_KEY
 from rc6_trader_dashboard.paper_evidence import decision_terms
 from rc6_trader_dashboard.projection import Projection, Store
-from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish, publish_paper, workspace
+from tests.test_rc6_live_selection_dashboard import OPEN, SOURCE, TREE, iol_capacity, make_live, publish_paper, workspace
 
 
 def _cycle(database, **overrides):
@@ -40,7 +40,7 @@ def _dedicated(database, *, bad=False):
             CREATE TABLE intraday_scalping_worker_state(id INTEGER PRIMARY KEY,heartbeat_at,state,detail,real_orders_sent);
             CREATE TABLE paper_caucion_cash_sweep_state(id INTEGER PRIMARY KEY,heartbeat_at,code,real_orders_sent);
             CREATE TABLE paper_events(id INTEGER PRIMARY KEY,event_at,source,event_type,detail);
-            CREATE INDEX idx_shadow_event_type_at_jd ON paper_events(event_type,julianday(event_at));""")
+            CREATE INDEX idx_rc6_paper_event_type_at_jd ON paper_events(event_type,julianday(event_at));""")
         db.execute("INSERT INTO intraday_scalping_worker_state VALUES(1,?,'RUNNING',?,?)", (now, json.dumps({
             "evaluated": [["GGAL", "ACCIONES", "BYMA", "ARS", "A-24HS"]], "incomplete": False,
             "source": "IOL_WS_TRADE_TS", "evaluated_at": now, "evaluated_count": 1,
@@ -59,7 +59,8 @@ def test_all_family_disclosures_separate_native_measurements_from_shadow(workspa
     root, database = workspace
     _cycle(database)
     _dedicated(database)
-    publish(root, make_live(iol_capacity()))
+    root.mkdir(exist_ok=True)
+    (root / "CURRENT.json").write_text('{"generation_id":"retired-canary"}')
     with Store(database, now=OPEN) as store:
         unqualified = BeautifulSoup(view.render(Projection(store), BY_KEY[route], tab), "html.parser")
     assert "PAPER_SELECTION_NOT_PUBLISHED" in unqualified.select_one("#main-table-panel").text

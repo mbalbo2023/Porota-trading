@@ -41,7 +41,7 @@ Si corrige un incidente: ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT �
 EVIDENCIA; enlazar la causa demostrada, la regresión permanente y su resultado
 exacto. Con causa o prueba pendiente, declarar NO_VERIFICADO y el próximo paso.
 
-Se mantienen PAPER/SHADOW ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
+Se mantienen PAPER ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
 reales y FIX-FORWARD. PPI y PPI Watch están retirados del alcance operativo;
 no reactivar rutas/credenciales legacy. IOL REST es fuente operativa; preservar
 nomenclatura histórica como compatibilidad, no como autoridad. Toda acción

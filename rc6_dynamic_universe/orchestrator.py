@@ -11,6 +11,7 @@ from math import ceil, floor
 import re
 from .common import stamp, digest, identity, percentile, number
 from .routing import strategy_route, PIPELINE, EQUITY_FAMILIES
+from rc6_paper_selection_contract import CAPACITY_READY
 
 
 NATIVE_PPI_BOOK_SOURCES = frozenset({
@@ -45,6 +46,16 @@ def _observed_activity(states, pairs, available, at, opening, config):
     return candidates
 
 
+def observed_capacity_ready(capacity, market_provider):
+    if market_provider == "IOL_REST":
+        return (capacity.get("status") == CAPACITY_READY
+                and capacity.get("mode") == "PRODUCTION_PAPER")
+    if market_provider == "PPI":
+        from .capacity import historical_capacity_ready
+        return historical_capacity_ready(capacity)
+    return False
+
+
 @dataclass(frozen=True)
 class EnginePolicy:
     engine: str = "SCALPING"
@@ -55,7 +66,7 @@ class EnginePolicy:
     window_seconds: int = 2700
     max_age_seconds: int = 120
     hot_share: float = 0.5
-    version: str = "ws-perf-03-shadow-v1"
+    version: str = "rc6-observation-plan-v2"
 
     def __post_init__(self):
         if self.engine not in {"SCALPING", "EQUITY_SPOT"}:
@@ -91,7 +102,7 @@ class UniverseOrchestrator:
         # The verified freeze is read-only. Telemetry may reference its
         # rank components; no planner operation mutates these inputs.
         payload = frozen.get("payload", {})
-        from rc6_shadow_runtime.persistence import streamed_digest
+        from rc6_json_codec import streamed_digest
         if frozen.get("digest") != streamed_digest(payload) or stamp(payload["frozen_at"]) >= opening:
             raise ValueError("INVALID_PREOPEN_FREEZE")
         if stamp(payload["session_open"]) != opening:
@@ -276,7 +287,7 @@ class UniverseOrchestrator:
                 s["event_at"], s["event_reasons"] = None, []
         # New measurements invalidate warmup/checkpoints, not yesterday's
         # immutable ranking. Intraday measurement cannot rewrite that ranking.
-        valid_capacity = capacity.get("status") == "SHADOW_RECOMMENDATION"
+        valid_capacity = observed_capacity_ready(capacity, market_provider)
         if valid_capacity:
             try:
                 valid_capacity = stamp(capacity["generated_at"]) <= at <= stamp(capacity["expires_at"])
@@ -446,7 +457,7 @@ class UniverseOrchestrator:
                 source["fresh_useful"] += int(bool(fresh(s)))
         worst_bound = max(self.policy.discovery_seconds,
                           ceil(discovery_count/discovery_slots)*self.policy.hot_seconds) if discovery_slots else None
-        return {"schema": "ws-perf-03-orchestrator-v1", "mode": "SHADOW", "planned_at": at.isoformat(),
+        return {"schema": "ws-perf-03-orchestrator-v1", "mode": "OBSERVE_ONLY", "planned_at": at.isoformat(),
             "phase": phase, "configuration_fingerprint": config, "checkpoint_reused": reused,
             "checkpoint_invalidated": bool(previous) and not reused, "instruments": current,
             "selected": selected, "opened_priority": opened, "capacity": capacity,
@@ -527,7 +538,7 @@ def reconcile_endpoint_slots(plans, slots_by_endpoint, *, global_slots=None, pai
             "remaining_global_slots": global_remaining,
             "deep_priority_authority": "STRATEGY_TRADEABILITY_CAPACITY", "family_quota": False,
             "coverage_fairness_authority": "DISCOVERY_ONLY",
-            "mode": "SHADOW", "real_orders_sent": 0}
+            "mode": "OBSERVE_ONLY", "real_orders_sent": 0}
 
 
 def apply_shared_allocation(plans, allocation, previous=None):

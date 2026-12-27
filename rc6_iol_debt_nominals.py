@@ -122,7 +122,7 @@ def single_payment_reference(key, capture, analytics, simulation, lot):
     Only a verified single bullet is eligible when analytics has no coupon rows.
     The simulation must still prove principal, dates and interest separately.
     """
-    from rc6_shadow_runtime.debt_issuer import single_payment
+    from rc6_fixed_income_paper_issuer import single_payment
     if not key or analytics.get("instrument_type") != "BILL" or simulation.get("instrument_type") != "BILL":
         return None
     terms = single_payment(key, capture)

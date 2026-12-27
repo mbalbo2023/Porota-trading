@@ -1,0 +1,9 @@
+# RC6 #323 — Native observation cadence regression reconciliation
+
+Status: local source/test change only; no installed-unit evidence, predeploy or deploy.
+
+- RCA: the fixed-unit cadence auditor already accepts the native IOL observation unit. Its legacy metadata tests still used the old collector service/timer in the synthetic systemctl, journalctl and D-Bus inputs; pre-transport identity validation correctly rejected them. The disk-capacity helper regression still required an automatic performance archive reader from a live market snapshot even after that authority was retired.
+- Fix: align exact synthetic unit object paths and metadata with the existing native source contract. No production unit enable/start, provider request or runtime changes. Preserve the exact negative test proving the old base unit is rejected by systemctl, both typed D-Bus timer readers and journal metadata before any local operation; no alias.
+- Permanent regression: the capacity helper still cannot open SQLite/reports or invoke PPI, and the native market probe must not invoke the retired archive reader or its capacity helper. The two historic workflow assertions still refer to the exact retired workflow and are separately controlled by the root archive suite; this change does not alter selectors or CI inventory.
+- A729 archive provenance: the public CLI receipt was valid on isolated reconstruction of the diagnostic fixture and all 50 nonworkflow tests passed in this offhost environment. The previously observed CLI failure was not reproduced; full integrated suite repeat needed. No guard changed.
+- Lesson: when a fixed namespace or runtime authority changes, update the actual D-Bus/metadata fixture as part of the same migration and add explicit rejection of the predecessor; do not loosen the identity gate or restore old runtime dependencies merely to pass old tests.

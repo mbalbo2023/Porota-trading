@@ -1,4 +1,4 @@
-"""RC6 historical backfill planner (offline/shadow only).
+"""RC6 historical backfill planner (offline evidence only).
 
 The planner NEVER invents trading days. Callers must supply expected_dates from
 an explicit, versioned market calendar. It plans exact full financial
@@ -76,8 +76,3 @@ def plan(*,identity:Identity,expected_dates,canonical_dates,attempt_states=(),po
         else:
             jobs.append({'identity':identity.normalized(),'date':d.isoformat(),'source':None,'attempt_number':None,'canonical_write':'DENY','reason':'SOURCES_EXHAUSTED','blocked_sources':blocked})
     return {'status':'GAPS_FOUND' if gaps else 'COMPLETE','jobs':jobs,'gaps':[d.isoformat() for d in gaps],'canonical_write':'DENY','source_policy':sources}
-
-
-def assert_shadow_only():
-    assert SourcePolicy().data912_enabled is False
-    assert SourcePolicy().a3_enabled is False

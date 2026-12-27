@@ -39,16 +39,15 @@ DESTINATIONS = (
     Destination("riesgo", "Riesgo", "/riesgo", "△", "¿Cuánto puedo perder y qué puede quedar sin salida?", (
         ("resumen", "Resumen"), ("exposicion", "Exposición"), ("limites", "Límites"),
         ("posiciones", "Posiciones"), ("liquidez", "Liquidez & Salidas"),
-        ("pnl", "P&L realizado"), ("event-risk", "Event Risk"))),
+        ("pnl", "P&L realizado"))),
     Destination("analitica", "Analítica", "/analitica", "▥", "¿El sistema tiene edge y qué está aprendiendo?", (
         ("performance", "Performance"), ("senales", "Señales"), ("salidas", "Salidas"),
-        ("historico", "Histórico"), ("anual", "Análisis anual"), ("experimentos", "Experimentos"), ("contrafactuales", "Aprendizaje"),
+        ("historico", "Histórico"), ("anual", "Análisis anual"), ("contrafactuales", "Aprendizaje"),
         ("cierre-diario", "Cierre diario"), ("reportes", "Reportes")), frozenset({"anual"})),
     Destination("sistema", "Sistema", "/sistema", "⚙", "¿La plataforma técnica está sana?", (
         ("resumen", "Resumen"), ("salud", "Salud"), ("workers", "Workers"),
         ("integraciones", "Integraciones"), ("scheduler", "Scheduler"), ("evidencia", "Evidencia"),
-        ("backups", "Backups"), ("logs", "Logs"), ("configuracion", "Configuración"),
-        ("validacion", "Validación"))),
+        ("backups", "Backups"), ("logs", "Logs"), ("configuracion", "Configuración"))),
 )
 BY_KEY = {item.key: item for item in DESTINATIONS}
 
@@ -61,7 +60,7 @@ LEGACY = {
     "/aprendizaje": ("analitica", "contrafactuales"), "/reportes": ("analitica", "reportes"),
     "/postcierre": ("analitica", "cierre-diario"), "/salud": ("sistema", "salud"),
     "/sre": ("sistema", "salud"), "/infra": ("sistema", "resumen"),
-    "/validacion": ("sistema", "validacion"), "/scheduler": ("sistema", "scheduler"), "/dashboard/logs": ("sistema", "logs"),
+    "/scheduler": ("sistema", "scheduler"), "/dashboard/logs": ("sistema", "logs"),
     "/config": ("sistema", "configuracion"), "/testing": ("sistema", "evidencia"),
     "/observacion": ("universo", "discovery"), "/telegram": ("sistema", "workers"),
     "/informacion-financiera": ("instrumentos", "evidencia"),

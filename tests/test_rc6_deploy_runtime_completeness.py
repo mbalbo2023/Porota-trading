@@ -83,7 +83,7 @@ def test_all_verified_dashboard_modules_are_explicit_image_inputs():
         "requirements.txt", "requirements.lock.txt",
         "docs/evidence/rc6-fi-paper-sale-sources.json",
         "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
-        "rc6_annual_instrument_analysis.py", "rc6_on_validation.py",
+        "rc6_annual_instrument_analysis.py",
         "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
         "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
         "cf_intraday_scalping.py",
@@ -95,6 +95,14 @@ def test_all_verified_dashboard_modules_are_explicit_image_inputs():
     for module in (*modules, "bd_ppi_readonly_guard.py", "c_ppi_client.py"):
         assert not re.search(rf"(?m)^COPY(?: +--[^ ]+)* +{re.escape(module)} +/app/{re.escape(module)}$", source)
     assert verifier["verify_context_payloads"].__kwdefaults__["owner"] == (1000, 1000)
+
+
+def test_removed_provider_comparison_is_not_a_packaged_runtime_module():
+    # The old ON comparator had no consumers and depended on a retired
+    # provider as its identity authority. It must not return to COPY . .
+    assert not (DOCKERFILE.parent / "rc6_on_validation.py").exists()
+    _, verifier = _context_payload_verifier()
+    assert "rc6_on_validation.py" not in verifier["REQUIRED_CONTEXT_PAYLOADS"]
 
 
 def test_context_payload_verifier_rejects_tampered_missing_aliased_or_wrong_owner(tmp_path):
@@ -141,7 +149,9 @@ def test_final_image_app_ownership_is_set_at_copy_not_recursive_payload_copy():
     assert len(app_copies) == 2
     assert all("--chown=1000:1000" in line.split() for line in app_copies)
     assert "COPY --chown=1000:1000 . ." in app_copies
-    assert "COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so" in app_copies
+    assert "COPY --chown=1000:1000 --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/_rc6_json_bound.so" in app_copies
+    assert "COPY _rc6_json_bound.c /src/_rc6_json_bound.c" in DOCKERFILE.read_text(encoding="utf-8")
+    assert "import rc6_json_codec as codec; n=codec._native_json_bound" in runtime
     assert not re.search(r"(?m)chown -R[^\n]*\s/app(?:\s|$)", runtime)
     assert "find -P /app -xdev -type d" in runtime
     assert "-exec chown --no-dereference 1000:1000 {} +" in runtime

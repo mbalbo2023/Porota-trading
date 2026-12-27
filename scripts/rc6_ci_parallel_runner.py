@@ -818,9 +818,9 @@ def _allow_image_generated_native_status(repo: Path, status: str) -> bool:
     """
     if status == "":
         return True
-    if status.strip() != "?? rc6_shadow_runtime/_rc6_json_bound.so":
+    if status.strip() != "?? _rc6_json_bound.so":
         return False
-    native = repo / "rc6_shadow_runtime" / "_rc6_json_bound.so"
+    native = repo / "_rc6_json_bound.so"
     try:
         parent = native.parent
         if parent.is_symlink() or native.is_symlink():

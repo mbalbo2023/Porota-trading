@@ -22,16 +22,19 @@ class TestFrozenDependencyWheelhouse(unittest.TestCase):
         d = wheelhouse.manifest(LOCK, MANIFEST)
         archive = wheelhouse.manifest(ARCHIVE_LOCK, ARCHIVE_MANIFEST, "archive")
         runtime, historic = d["runtime"], archive["archive"]
-        # Preserve the full original 155-artifact pin identity, but only 153
+        # Preserve the full original 155-artifact pin identity, but only 139
         # belong in production. The archived transport has no runtime authority.
-        self.assertEqual(len(runtime), 153)
-        self.assertEqual(len(historic), 2)
-        self.assertEqual(len(set(runtime) | set(historic)), 155)
+        self.assertEqual(len(runtime), 139)
+        self.assertEqual(len(historic), 3)
+        self.assertEqual(len(set(runtime) | set(historic) | wheelhouse.RETIRED_GRAPH_NAMES), 155)
+        self.assertEqual(len(wheelhouse.RETIRED_GRAPH_NAMES), 14)
+        self.assertTrue(set(runtime).isdisjoint(wheelhouse.RETIRED_GRAPH_NAMES))
         self.assertTrue(set(runtime).isdisjoint(historic))
         self.assertEqual(d["qualification_ancestor"], archive["qualification_ancestor"])
         self.assertEqual(d["qualification_ancestor"]["runtime_count"], 155)
         self.assertEqual(d["qualification_ancestor"]["artifact_id"], 17481514403)
-        self.assertEqual(set(historic), {"ppi-client", "signalrcoreppi"})
+        self.assertEqual(set(historic), {"ppi-client", "signalrcoreppi", "requests-toolbelt"})
+        self.assertEqual(historic["requests-toolbelt"]["sha256"], wheelhouse.ARCHIVE_WHEELS["requests-toolbelt"][1])
         self.assertEqual(historic["ppi-client"]["version"], "1.3.0")
         self.assertEqual(historic["ppi-client"]["sha256"], "a930f7f4cc2531515c4e101c467126bf78d905880475b558ab1444461025d3eb")
         self.assertEqual(historic["signalrcoreppi"]["version"], "0.9.2")
@@ -42,7 +45,7 @@ class TestFrozenDependencyWheelhouse(unittest.TestCase):
         self.assertEqual(d["msgpack_backend"], "msgpack.fallback")
         self.assertEqual(archive["msgpack_backend"], "msgpack.fallback")
         self.assertEqual({name for name, row in runtime.items() if row["kind"] != "wheel"}, {"ta", "msgpack"})
-        self.assertEqual({name for name, row in historic.items() if row["kind"] != "wheel"}, set(historic))
+        self.assertEqual({name for name, row in historic.items() if row["kind"] != "wheel"}, {"ppi-client", "signalrcoreppi"})
 
     def test_manifest_mutation_fails_closed(self):
         original = json.loads(MANIFEST.read_text())
@@ -67,6 +70,8 @@ class TestFrozenDependencyWheelhouse(unittest.TestCase):
             lambda d: d["archive"]["ppi-client"].update(sha256="0"*64),
             lambda d: d["archive"]["signalrcoreppi"].update(url="https://somewhere.invalid/source.tar.gz"),
             lambda d: d["archive"].pop("ppi-client"),
+            lambda d: d["archive"]["requests-toolbelt"].update(sha256="0"*64),
+            lambda d: d["archive"].pop("requests-toolbelt"),
             lambda d: d["qualification_ancestor"].update(runtime_count=153),
         )
         with tempfile.TemporaryDirectory() as directory:

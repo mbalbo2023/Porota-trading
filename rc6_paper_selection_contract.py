@@ -1,7 +1,7 @@
 """PAPER-owned observation selection publication, not admission or execution.
 
 This adapter receives the current in-memory calculation from the operational
-worker. It never opens an old SHADOW report, never promotes a persisted plan
+worker. It never promotes a historical publication or a persisted plan
 and never calls a provider or broker.
 """
 import re
@@ -76,23 +76,23 @@ def _keys(values):
 
 def operational_report(computed):
     """Bind the transient mathematical plan to its actual PAPER producer."""
-    if (not isinstance(computed, dict) or computed.get("mode") != "SHADOW"
+    if (not isinstance(computed, dict) or computed.get("mode") != "OBSERVE_ONLY"
             or not _safe(computed) or computed.get("entry_authority", False) is not False
             or not _hex(computed.get("source_identity")) or not _hex(computed.get("runtime_configuration"))
             or computed.get("phase") not in {"OPEN", "PREOPEN", "CLOSED"}):
         raise ValueError("PAPER_SELECTION_CORE_SAFETY_INVALID")
     stamp(computed["as_of"])
     status = computed.get("status")
-    if status not in {"SHADOW_OBSERVING", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"}:
+    if status not in {"OBSERVATION_PLAN_READY", "PREOPEN_SNAPSHOT_REQUIRED_DURING_SESSION"}:
         raise ValueError("PAPER_SELECTION_CORE_STATE_INVALID")
     out = {**computed, "schema": REPORT_SCHEMA, "mode": "PRODUCTION_PAPER",
-           "status": READY if status == "SHADOW_OBSERVING" else status,
+           "status": READY if status == "OBSERVATION_PLAN_READY" else status,
            "selection_authority": AUTHORITY, "entry_authority": False}
     plans = computed.get("engines")
-    if not isinstance(plans, dict) or (status == "SHADOW_OBSERVING"
+    if not isinstance(plans, dict) or (status == "OBSERVATION_PLAN_READY"
             and set(plans) != {"EQUITY_SPOT", "SCALPING"}):
         raise ValueError("PAPER_SELECTION_ENGINE_SET_INVALID")
-    if status != "SHADOW_OBSERVING" and plans:
+    if status != "OBSERVATION_PLAN_READY" and plans:
         raise ValueError("PAPER_SELECTION_UNAVAILABLE_HAS_PLAN")
     out["engines"] = {}
     for name, plan in plans.items():
@@ -105,13 +105,13 @@ def operational_report(computed):
         if _keys([row.get("identity") for row in rows]) != selected | opened:
             raise ValueError("PAPER_SELECTION_TELEMETRY_INVALID")
         cap = dict(plan["capacity"])
-        if cap.get("status") == "SHADOW_RECOMMENDATION":
-            cap["status"] = CAPACITY_READY
-        if cap.get("mode") == "SHADOW":
-            cap["mode"] = "PRODUCTION_PAPER"
+        if (cap.get("status") not in {CAPACITY_READY, "NO_VERIFICADO"}
+                or cap.get("mode") != "PRODUCTION_PAPER"):
+            raise ValueError("PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED")
         out["engines"][name] = {**plan, "capacity": cap}
-    if out.get("capacity_open_status") == "SHADOW_RECOMMENDATION":
-        out["capacity_open_status"] = CAPACITY_READY
+    if "capacity_open_status" in out and out["capacity_open_status"] not in {CAPACITY_READY, "NO_VERIFICADO"}:
+        raise ValueError("PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED")
+
     return out
 
 

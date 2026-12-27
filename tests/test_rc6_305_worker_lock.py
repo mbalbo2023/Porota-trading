@@ -168,7 +168,7 @@ def test_missed_cycle_waits_for_independent_degraded_heartbeat_before_new_scan(t
     monkeypatch.setattr(scanner,"_market_phase",lambda:"OPEN")
     monkeypatch.setattr(scanner,"_announce_phase",lambda *_:None)
     monkeypatch.setattr(scanner,"_public_probe",lambda *_,**kw:None)
-    monkeypatch.setattr(scanner,"_publish_economic_shadow_health",lambda *_:None)
+    monkeypatch.setattr(scanner,"_publish_economic_report_health",lambda *_:None)
     reader=SimpleNamespace(metrics={"authenticated":True},recent_trades=lambda:(),close=lambda:None)
     monkeypatch.setattr(gateway,"connect_iol_gateway_reader",lambda *a,**kw:reader)
     broker=SimpleNamespace(settle_cauciones=lambda:None,mark_equity=lambda *_:None)

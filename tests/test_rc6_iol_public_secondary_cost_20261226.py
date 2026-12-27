@@ -2,6 +2,7 @@
 import os
 import unittest
 from dataclasses import replace
+import json
 from datetime import datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -127,7 +128,12 @@ class TestNativeSecondaryCost(unittest.TestCase):
             self.assertEqual(row["signal_fee_basis"], "IOL_BYMA_PUBLIC_GOLD_NO_REBATE")
             self.assertEqual(D(row["entry_fee"]), cost.leg_cost(D(row["entry_gross"]), decision_at=model_at))
             self.assertEqual(row["fee_policy_sha256"], cost.diagnostic()["policy_sha256"])
-            unchanged = next(x for x in row["scenarios"] if x["scenario"] == "UNCHANGED")
-            gross = D(100) * D(row["quantity_vn"])
-            self.assertEqual(D(unchanged["hypothetical_exit_cash"]),
-                             gross - cost.leg_cost(gross, decision_at=model_at))
+            # The live candidate performs only factual entry costing; the
+            # historical alternative-exit ladder must never be regenerated.
+            # Actual disposition fees are covered by the native EXIT tests.
+            total = D(row["entry_gross"]) + cost.leg_cost(D(row["entry_gross"]), decision_at=model_at)
+            self.assertEqual(D(row["signal_entry_cash"]), total)
+            self.assertEqual(D(result["entry_cash"]), total)
+            self.assertEqual(result["state"], "ENTRY_CANDIDATE")
+            self.assertNotIn("scenarios", row)
+            self.assertNotIn("hypothetical_exit_cash", json.dumps(result, default=str))

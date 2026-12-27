@@ -29,7 +29,6 @@ VALID_JOBS = {
     "learning_diagnostic",
     "model_guardian",
     "monthly_report",
-    "validation_projection",
     "preopen_freshness_audit",
     "action4_audit",
 }
@@ -91,12 +90,6 @@ def run(job_name: str) -> None:
         import rc6_action4_audit
         payload = rc6_action4_audit.publish()
         logger.info("Auditoría Action 4 publicada: %s.", payload["dashboard_daily_report"]["periodo"])
-    elif job_name == "validation_projection":
-        import rc6_validation_projection
-        snapshot = rc6_validation_projection.refresh(full_verify=False, daily_audit=True)
-        logger.info("Proyección RC6 actualizada: %s/%s hitos GREEN.",
-                    snapshot["summary"]["milestones_green"],
-                    snapshot["summary"]["milestones_total"])
     else:
         raise ValueError(f"Tarea de mantenimiento desconocida: {job_name}")
 

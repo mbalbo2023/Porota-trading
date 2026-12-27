@@ -96,7 +96,7 @@ def test_depth_failure_and_changed_contract_force_fresh_asset(gateway, held):
     assert http.calls.count(held.symbol) == 1
     del http.overrides["depth"]
     assert not read().reads[0]["asset_reused"]
-    with pytest.raises(ValueError, match="FI_SHADOW_LOT_MISMATCH"):
+    with pytest.raises(ValueError, match="FI_MODEL_LOT_MISMATCH"):
         read(replace(held, cash_multiplier=Decimal("1")))
     assert http.calls.count(held.symbol) == 3
     assert not read().reads[0]["asset_reused"]

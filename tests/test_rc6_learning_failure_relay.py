@@ -45,12 +45,21 @@ def relay(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs.Identity, "current", lambda: identity)
     monkeypatch.setattr(jobs, "verified_host", lambda *_: (manager, current, {}))
     monkeypatch.setattr(jobs, "database_snapshot", lambda *_: current["database"])
-    def project_daily(_manager, _current, role, commands, *, timeout):
-        assert role == "dashboard" and timeout == 90
-        assert commands == (("python", "-B", "/app/az_maintenance_job.py", "validation_projection"),)
-        calls.append(("validation_projection",))
-    monkeypatch.setattr(jobs, "execute_commands", project_daily)
+    monkeypatch.setattr(jobs, "execute_commands",
+                        lambda *a, **k: pytest.fail("Retired parallel publication reached scheduler"))
     return current, child, calls
+
+
+def assert_native_owner_calls(current, calls):
+    """Only the three factual native owner commands may execute."""
+    observer = current["roles"]["observer"]
+    assert len(calls) == 3
+    assert calls[0][:2] == ("container", "exec")
+    assert calls[0][-8:] == (observer, "python", "-B", "-m", "scripts.rc6_iol_observation_collect",
+                              "--funds-only", "--max-fund-steps", "64")
+    assert calls[1] == ("container", "exec", observer, "python", "-B", "/app/rc6_iol_daily_eod.py")
+    assert calls[2] == ("container", "exec", observer, "python", "-B", "-m", "scripts.rc6_learning_release_refresh")
+    assert all("validation_projection" not in call and current["roles"]["dashboard"] not in call for call in calls)
 
 
 def failed_details(sha, component="scalping"):
@@ -113,10 +122,7 @@ def test_writer_to_host_reader_and_physical_receipt_preserves_exact_failed_compo
     assert stored["deployment_phases"]["integral_audit"]["state"] == "BLOQUEADO"
     assert stored["release_evidence"]["learning_failure"] == diagnostic
     assert PRIVATE not in target.read_text()
-    assert len(calls) == 4
-    assert calls[2] == ("validation_projection",)
-    assert sum("validation_projection" in call for call in calls) == 1
-    assert "scripts.rc6_learning_release_refresh" in calls[3]
+    assert_native_owner_calls(current, calls)
 
 
 @pytest.mark.parametrize("damage,check", [
@@ -272,7 +278,7 @@ def test_p7_failure_phase_and_native_fci_counter_survive_failed_release(relay, c
     assert p7["counts"] == {"positions": 160, "fills": 365}
     assert diagnostic["components"]["fci"]["counts"]["native_ars_inputs_verified"] == 17
     assert diagnostic["checks"]["fci"] is True
-    assert sum("validation_projection" in call for call in calls) == 1
+    assert_native_owner_calls(current, calls)
     assert "paper_retrospective" in diagnostic["failed_checks"]
 
 

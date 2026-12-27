@@ -8,7 +8,6 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -17,23 +16,12 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, cash_currency, decimal_value
 from co_market_sessions_hf6 import byma_paper_spot_phase
+from rc6_receipt_primitives import stamp, canonical, fingerprint
 
 TZ = ZoneInfo('America/Argentina/Buenos_Aires')
 RESOLUTIONS = {'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'1d':1440}
 SERIES_FIELDS = ('symbol','asset_class','market','currency','settlement','resolution',
                  'source','adjustment','adjustment_basis','price_kind','volume_kind','cash_multiplier')
-
-
-def stamp(value):
-    return aware_datetime(value).astimezone(timezone.utc).isoformat(timespec='microseconds')
-
-
-def canonical(value):
-    return json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
-
-
-def fingerprint(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
 @contextmanager
@@ -232,7 +220,15 @@ class CandleArchive:
               ORDER BY v.bar_start''',(*args,at)).fetchall()
         result=[]
         for row in rows:
-            body=json.loads(row['body_json'])
+            try:
+                body=json.loads(row['body_json'])
+                if not isinstance(body, dict):
+                    raise ValueError('CANDLE_VERSION_PAYLOAD_INVALID')
+                actual=fingerprint(body)
+            except (TypeError, ValueError, OverflowError, UnicodeError):
+                raise ValueError('CANDLE_VERSION_PAYLOAD_INVALID') from None
+            if actual != row['body_hash']:
+                raise ValueError('CANDLE_VERSION_DIGEST_MISMATCH')
             # Filtrar DESPUÉS de seleccionar versión: una corrección inválida
             # no habilita rescatar silenciosamente una versión anterior válida.
             if qualities is not None and body['quality'] not in qualities:

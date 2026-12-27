@@ -18,13 +18,12 @@ import time
 from bs_instrument_contracts import aware_datetime, utc_microseconds
 from co_market_sessions_hf6 import TZ, byma_paper_spot_open
 from iol_rest_readonly_rc6 import IOLRestError, IOLRestReadOnly, SOURCE, SYMBOL
-from iol_shadow_collector_rc6 import (
+from iol_market_collector_rc6 import (
     CircuitOpenError, RateGovernor, exact_t1_observation_phase, is_operational_market_window,
     is_verified_t1_reference_window,
 )
 from fe_fixed_income_nominal_contract_rc6 import FAMILIES as FIXED_INCOME_FAMILIES
 from rc6_dynamic_universe.iol_dispatch import ETF_QUANTITY_ERROR, etf_quantity_digest
-from rc6_dynamic_universe.promotion import DEFAULT_POLICY
 from rc6_dynamic_universe.routing import EQUITY_FAMILIES
 from rc6_fixed_income_iol_evidence import (MAX_BOOK_AGE_SECONDS, create_iol_book, iol_contract_reason,
                                           iol_quote_book_fields)
@@ -51,7 +50,8 @@ ROLE_PRIORITIES = {
 }
 ROLE_ENDPOINTS = {"scanner": frozenset({"asset", "quote", "depth"}),
                   "exit_reader": frozenset({"asset", "depth"})}
-EXIT_POLL_SECONDS = DEFAULT_POLICY["budget"]["critical_book_seconds"]
+# Native exit-depth reservation cadence; independent of retired capacity promotion.
+EXIT_POLL_SECONDS = 5
 STREAM_PRIORITY_CONSUMERS = ("scanner", "scalping")
 REQUEST_FIELDS = {"op", "consumer", "endpoint", "identity", "priority", "session_generation"}
 SUBSCRIPTION_FIELDS = {"op", "consumer", "identities", "session_generation"}
@@ -90,6 +90,7 @@ TRADE_POOL_COUNTS = ("catalog_transport_keys", "continuous_desired", "continuous
                      "protected_desired", "protected_subscribed", "live_candidates", "live_subscribed",
                      "live_eligible", "live_rejected", "ws_resubscriptions",
                      "ws_last_resubscribe_ms", "ws_max_resubscribe_ms",
+                     "bearer_generation", "bearer_generation_ms",
                      "live_sweep_acknowledged", "live_sweeps_completed", "live_last_full_acknowledged",
                      "live_last_full_seconds", "rotating_sockets", "retained_for_continuity")
 TRADE_POOL_STATES = frozenset({"WAITING_FOR_SESSION", "WAITING_FOR_SCANNER", "WAITING_FOR_BEARER",
@@ -552,7 +553,7 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         daily_symbols = defaultdict(list)
         for key in daily_only:
             daily_symbols[(key[0], MARKETS[key[2]])].append(key)
-        # A shadow-only identity never changes a live reference.
+        # A complementary-only identity never changes a live reference.
         daily_symbols.update(reference_symbols)
         stream_identities = FrozenMarketCatalog({transport: keys[0] for transport, keys in by_transport.items()
                                                  if len(keys) == 1})
@@ -586,10 +587,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             schedule(scope.stream_identities,
                      opened=(scope.stream_keys[k] for k in scope.opened if k in scope.stream_keys),
                      live_candidates=(scope.stream_keys[k] for k in self._live_candidates if k in scope.stream_keys))
-            depth = getattr(self.trade_stream, "depth_shadow", None)
-            if depth is not None:
-                # stream_keys excludes ambiguous symbol/venue/term bindings.
-                depth.track({scope.stream_keys[k]: k for k in scope.opened if k in scope.stream_keys})
             return
         sync = getattr(self.trade_stream, "sync_catalog", None)
         if callable(sync):
@@ -821,9 +818,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
         timing = getattr(self.trade_stream, "trade_latency", None)
         if callable(timing):
             result["trade_latency"] = timing()
-        depth = getattr(self.trade_stream, "depth_shadow", None)
-        if depth is not None:
-            result["depth_shadow"] = depth.metrics()
         return result
 
     def _reference_permitted(self, peer_pid):
@@ -1306,24 +1300,6 @@ class IOLMarketGateway(ReadOnlyUnixFeedServer):
             received_ns = time.monotonic_ns()
             if not isinstance(payload, dict):
                 raise ValueError("IOL_GATEWAY_MARKET_PAYLOAD_INVALID")
-            if endpoint == "depth" and consumer == "exit_reader" and scope is self._scope:
-                compare = getattr(self.trade_stream, "compare_exit_depth", None)
-                if callable(compare):
-                    try:
-                        if identity[3] in ("USD_MEP", "USD_CCL"):
-                            # Use only the matching EXIT receipt from the same
-                            # scope. No new request, cache refresh or pop.
-                            prior = self._fi_assets.get(consumer) if fixed_income else None
-                            cached = None if fixed_income else self._cached_asset(consumer, identity, scope)
-                            bound_asset = (prior[1] if prior and prior[0] == identity else
-                                           cached.payload if cached is not None else None)
-                            if scope is self._scope:
-                                compare(identity, payload, received, asset=bound_asset)
-                        else:
-                            compare(identity, payload, received)
-                    except Exception:
-                        # A diagnostic must never suppress the native sale witness.
-                        pass
             if endpoint == "quote":
                 payload = dict(payload)
                 payload.pop(TRADE_EVIDENCE, None)

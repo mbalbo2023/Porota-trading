@@ -225,7 +225,7 @@ def test_spot_sdk_writer_selector_and_paper_admission(replay, symbol, partial_fi
     assert gate.paper_admission_guard(quote, store) == (True, "")
 
     broker = PaperBroker(store, initial_cash="1000000", require_supervisor=False, ai_mode="OFF",
-                         target_gain_pct="0.05", economics_mode="SHADOW",
+                         target_gain_pct="0.05", economics_mode="REPORT_ONLY",
                          clock_fn=lambda: clock.at.isoformat(),
                          admission_guard=gate.paper_admission_guard)
     store.add_quote(quote)

@@ -40,7 +40,9 @@ def test_missing_currency_or_adjustment_cannot_plan_or_collide():
                                        'USD_MEP','RAW_NO_ADJUSTMENT').normalized()
 
 def test_offline_no_db_network_orders():
-    m.assert_shadow_only(); tree=ast.parse(inspect.getsource(m)); imports=[]
+    assert m.SourcePolicy().data912_enabled is False
+    assert m.SourcePolicy().a3_enabled is False
+    tree=ast.parse(inspect.getsource(m)); imports=[]
     for n in ast.walk(tree):
         if isinstance(n,ast.Import): imports.extend(a.name for a in n.names)
         elif isinstance(n,ast.ImportFrom) and n.module: imports.append(n.module)

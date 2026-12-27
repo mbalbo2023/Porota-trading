@@ -49,7 +49,6 @@ def test_partial_postclose_stops_sequence_without_claiming_success(monkeypatch):
         if len(calls)==2:
             raise jobs.Hold("POSTCLOSE_CHILD_TIMEOUT")
     monkeypatch.setattr(jobs,"postclose_call",call)
-    monkeypatch.setattr(jobs,"publish_validation",lambda *a,**kw:pytest.fail("validation after incomplete sequence"))
     result, failure = jobs.execute_postclose(None,{},None,None,jobs.monotonic()+20)
     assert len(calls)==2
     assert len(result)==1 and result[0]["command"]=="SNAPSHOT"
@@ -86,9 +85,10 @@ def test_timeout_wrapper_cancels_process_group_inside_container_contract(tmp_pat
     assert time.monotonic()-start<6
     assert not marker.exists()
 
-def test_validation_not_due_during_admitted_sequence_is_not_success(monkeypatch):
-    monkeypatch.setattr(jobs,"postclose_call",lambda *a,**kw:None)
-    monkeypatch.setattr(jobs,"publish_validation",lambda *a,**kw:{"result":"NOT_DUE"})
+def test_postclose_runs_only_independent_snapshot_review_decision_evidence(monkeypatch):
+    calls=[]
+    monkeypatch.setattr(jobs,"postclose_call",lambda _m,_c,_role,command,_deadline:calls.append(command))
     results, failure = jobs.execute_postclose(None,{},None,None,jobs.monotonic()+20)
-    assert len(results)==3
-    assert failure=={"stage":"VALIDATION","reason":"POSTCLOSE_VALIDATION_NOT_DUE"}
+    assert len(calls)==3
+    assert [result["command"] for result in results] == ["SNAPSHOT", "REVIEW", "DECISION_EVIDENCE"]
+    assert failure is None

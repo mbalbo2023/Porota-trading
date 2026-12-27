@@ -101,7 +101,7 @@ def test_iol_option_requires_native_trade_and_same_provider_underlying():
     q = _iol_option_quote(q)
     evidence = q.iol_trade_evidence
     assert _decide(q, kwargs).reason == "OPTION_UNDERLYING_IOL_EVIDENCE_MISSING"
-    kwargs["underlying_evidence"] = replace(kwargs["underlying_evidence"], metadata_source="IOL_REST")
+    kwargs["underlying_evidence"] = replace(kwargs["underlying_evidence"], metadata_source="IOL_REST", settlement="INMEDIATA")
     assert _decide(q, kwargs).action == "BUY"
     changed = replace(q, iol_trade_evidence={**evidence, "identity": [*evidence["identity"][:-1], "A-24HS"]})
     assert _decide(changed, kwargs).reason == "IOL_LAST_TRADE_EVIDENCE_MISSING"
@@ -109,6 +109,20 @@ def test_iol_option_requires_native_trade_and_same_provider_underlying():
     assert _decide(changed, kwargs).reason == "IOL_OPTION_STREAM_TRANSPORT_UNVERIFIED"
     changed = replace(q, iol_trade_evidence={k: v for k, v in evidence.items() if k != "transport_key"})
     assert _decide(changed, kwargs).reason == "IOL_OPTION_STREAM_TRANSPORT_UNVERIFIED"
+
+
+def test_native_t1_reference_cannot_become_a_candidate_even_if_flag_is_forged():
+    q, kwargs = _inputs()
+    q = _iol_option_quote(q)
+    kwargs["underlying_evidence"] = replace(
+        kwargs["underlying_evidence"], metadata_source="IOL_REST",
+        settlement="A-24HS", observation_only=False, trades=())
+    result = _decide(q, kwargs)
+    assert (result.action, result.score, result.reason) == (
+        "HOLD", Decimal(0), "OPTION_UNDERLYING_SETTLEMENT_OBSERVATION_ONLY")
+    assert result.features["execution"] == "REFERENCE_ONLY"
+    assert "underlying_momentum" not in result.features
+    assert "quantity" not in result.features and not result.entry_authority
 
 
 def test_iol_underlying_dense_prints_keep_eight_spaced_trades_and_receipt(tmp_path, monkeypatch):
@@ -155,7 +169,7 @@ def test_iol_option_replays_signal_and_immutable_fees_through_paper_fills(tmp_pa
 
     q, kwargs = _inputs()
     q = _iol_option_quote(q)
-    kwargs["underlying_evidence"] = replace(kwargs["underlying_evidence"], metadata_source="IOL_REST")
+    kwargs["underlying_evidence"] = replace(kwargs["underlying_evidence"], metadata_source="IOL_REST", settlement="INMEDIATA")
     candidate = _decide(q, kwargs)
     assert candidate.action == "BUY", candidate.reason
     receipt = candidate.features["cost_contract"]
@@ -169,7 +183,7 @@ def test_iol_option_replays_signal_and_immutable_fees_through_paper_fills(tmp_pa
                          max_position_pct="1", max_total_exposure_pct="1",
                          daily_loss_pct="10", daily_soft_stop_pct="8",
                          session_policy=PaperSessionPolicy(), clock_fn=lambda: clock[0].isoformat(),
-                         slippage_bps="0", economics_mode="SHADOW")
+                         slippage_bps="0", economics_mode="REPORT_ONLY")
     store.add_quote(q)
     changed = {**candidate.features, "cost_policy_sha256": "0" * 64}
     assert replay.admit_paper_candidate(q, candidate.score, changed) == (

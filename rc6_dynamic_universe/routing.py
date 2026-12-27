@@ -15,14 +15,16 @@ LIFECYCLES = {
     "CAUCIONES": ("TREASURY", "CASH_RATE_TERM_EVENT", None),
     "FCI": ("FUND_NAV", "NAV_SUBSCRIPTION_REDEMPTION", 86400),
 }
-FAMILY_POLICY_VERSION = "RC6_FAMILY_OBSERVATION_POLICY_V2"
-SOURCE_AUTHORITY = "PPI_PRIMARY_IDENTITY_CONTRACT; EXACT_IDENTITY_COMPLEMENTS_WITH_PROVENANCE"
+FAMILY_POLICY_VERSION = "RC6_FAMILY_OBSERVATION_POLICY_V4"
+# Required current observation policy, not attestation that a provider supplied
+# any particular identity or quote. Exact complements still require provenance.
+SOURCE_AUTHORITY = "IOL_REST_EXACT_IDENTITY_REQUIRED; EXACT_IDENTITY_COMPLEMENTS_WITH_PROVENANCE"
 
 
 def _policy(family, engine, strategy, *, scalping=False):
     """Observation policy is explicit even for an empty family inventory.
 
-    This contract describes the SHADOW observer. Existing factual admission and
+    This contract describes the PAPER observation planner. Existing factual admission and
     exit lifecycles keep their owners; no observer policy grants PAPER authority.
     """
     equity = family in EQUITY_FAMILIES
@@ -56,12 +58,12 @@ def _policy(family, engine, strategy, *, scalping=False):
     }.get(family, "NOT_APPLICABLE"))
     return {"policy_version": FAMILY_POLICY_VERSION, "strategy_owner": owner,
             "lifecycle_owner": owner, "strategy_status": (
-                "OPERATOR_HOLD" if operator_hold else "SHADOW" if equity else "STRATEGY_NOT_VALIDATED"),
+                "OPERATOR_HOLD" if operator_hold else "OBSERVE_ONLY" if equity else "STRATEGY_NOT_VALIDATED"),
             "observation_policy": selection, "discovery_policy": (
                 "ADAPTIVE_DISCOVERY_SEPARATE_FROM_DEEP_ANALYSIS" if equity else selection),
             "cadence_class": cadence, "source_authority": SOURCE_AUTHORITY,
             "tradeability_selection_policy": selection,
-            "deep_analysis_eligibility": "SHADOW_TRADEABILITY_CAPACITY_GATED" if equity else "SPECIALIZED_OBSERVATION_ONLY",
+            "deep_analysis_eligibility": "OBSERVATION_TRADEABILITY_CAPACITY_GATED" if equity else "SPECIALIZED_OBSERVATION_ONLY",
             "equity_scanner_eligible": equity, "scalping_scanner_eligible": equity,
             "entry_authority": False, "financial_family_quotas": False,
             **({"operator_entry_hold_reason": operator_hold} if operator_hold else {})}
@@ -79,7 +81,7 @@ def strategy_route(family, *, scalping=False):
         operator_hold = paper_entry_hold_reason(family)
         return {"family": family, "engine": "SCALPING" if scalping else "EQUITY_SPOT",
                 "strategy": "INTRADAY_SCALPING_HF5" if scalping else "EQUITY_SPOT_BASELINE",
-                "generic_equity": True, "status": "OPERATOR_HOLD" if operator_hold else "SHADOW",
+                "generic_equity": True, "status": "OPERATOR_HOLD" if operator_hold else "OBSERVE_ONLY",
                 "cadence_seconds": 30 if scalping else 120,
                 "reason_codes": [operator_hold] if operator_hold else [],
                 **_policy(family, "SCALPING" if scalping else "EQUITY_SPOT", None, scalping=scalping)}
@@ -196,4 +198,4 @@ def option_observation_universe(series, underlyings, *, as_of, max_moneyness=0.1
                    ranking_scope="UNDERLYING_MARKET_CURRENCY_SETTLEMENT", entry_authority=False)
     return {"status": "OBSERVE_ONLY", "selected": accepted, "excluded": excluded,
             "hypotheses": {"max_moneyness": band, "max_days_to_expiry": expiry_days, "max_spread_bps": spread_limit},
-            "threshold_status": "SHADOW_OOS_HYPOTHESIS", "real_orders_sent": 0}
+            "threshold_status": "OBSERVATION_OOS_HYPOTHESIS", "real_orders_sent": 0}

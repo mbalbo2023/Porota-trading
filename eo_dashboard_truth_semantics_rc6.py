@@ -32,7 +32,7 @@ def policy_description(policy: str) -> str:
     key = str(policy or "UNKNOWN").upper()
     if key == "BINDING":
         return "BINDING = una señal PAPER que falla la economía queda bloqueada; no es el modo global del sistema."
-    if key in {"SHADOW", "OBSERVATION_ONLY", "OBSERVE"}:
+    if key in {"REPORT_ONLY", "OBSERVATION_ONLY", "OBSERVE"}:
         return f"{key} = sólo observación; no bloquea por esta política."
     return f"{key} = política no reconocida; requiere revisión."
 

@@ -62,6 +62,19 @@ class TestNativeFeeReserveFuture(unittest.TestCase):
         self.assertFalse(features["future_fee_observation"]["entry_authority"])
         self.assertIn("PARTIAL_NATIVE_FEE_STATUS",features["performance_lineage"]["configuration_scope"])
 
+    def test_native_future_factual_receipt_names_only_verified_public_component(self):
+        q = future_quote()
+        q.contract.expires_at = AFTER + timedelta(days=10)
+        q.contract.cash_multiplier = D(1000)
+        b = SimpleNamespace(signal_min_samples=4, signal_window_minutes=20,
+                            _signal_temporal_check=lambda *a: {})
+        with patch("au_fee_schedule.costo_por_tramo", side_effect=AssertionError("retired signal fee")):
+            receipt = PaperBroker._entry_signal_inputs(b, [], q, AFTER)
+        self.assertEqual(receipt["cost_model_scope"], "PUBLIC_COMPONENT_ONLY_NO_ENTRY_AUTHORITY")
+        self.assertIsNone(receipt["fee_rate"])
+        self.assertFalse(receipt["fee_components"]["entry_authority"])
+        self.assertIsNone(receipt["fee_components"]["total_leg_rate"])
+
     def test_held_future_fee_path_unchanged(self):
         contract=SimpleNamespace(notional=lambda price,quantity:price*quantity*D(1000))
         with patch("au_fee_schedule.costo_por_tramo",return_value=D(".002")):

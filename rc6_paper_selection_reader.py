@@ -1,6 +1,6 @@
 """Read only the release-bound, PAPER-owned operational selection receipt.
 
-No SHADOW reader, file, writer, fallback or provider route is used here.
+No experimental reader, file, writer, fallback or provider route is used here.
 The receipt grants observation priority only, never authority to enter.
 """
 import gzip
@@ -20,7 +20,7 @@ SCHEMA = "rc6.paper-operational-selection.v1"
 REPORT_SCHEMA = "rc6.paper-operational-selection.report.v1"
 PUBLISHER = "PAPER_OPERATIONAL_SELECTOR"
 STATE = "PAPER_OPERATIONAL_SELECTION"
-CAPACITY_STATUS = "PAPER_OPERATIONAL_CAPACITY"
+from rc6_paper_selection_contract import CAPACITY_READY as CAPACITY_STATUS
 _MAX_BYTES = 4 * 1024**2
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SHA64 = re.compile(r"[0-9a-f]{64}\Z")

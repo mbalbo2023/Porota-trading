@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import InstrumentContract, cash_currency, family_name, contract_from_metadata
 from rc6_multisource_discovery import canonical_family, canonical_market, canonical_settlement
+from rc6_sqlite_index_contract import initialize_fresh_indexes, require_schema_owner_ready
+from rc6_reference_observation_status import OBSERVED_REFERENCE, reference_status_for_publication
 
 AR_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 SOURCE_PRECEDENCE = ("PPI_PRIMARY", "IOL_COMPLEMENTARY", "BYMA_PUBLIC_COMPLEMENTARY")
@@ -50,6 +52,7 @@ def rc6_underlying_opening_block(ticker, instrument_type, now=None):
 
 def init_schema(store):
     with store.connect() as c:
+        require_schema_owner_ready(c, "CATALOG")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS financial_instrument_catalog(
           ticker TEXT NOT NULL, instrument_type TEXT NOT NULL, market TEXT NOT NULL,
@@ -57,11 +60,8 @@ def init_schema(store):
           description TEXT NOT NULL, last_seen_at TEXT NOT NULL, run_id TEXT NOT NULL,
           status TEXT NOT NULL, capability TEXT NOT NULL, metadata_json TEXT NOT NULL,
           PRIMARY KEY(ticker,instrument_type,market,currency,settlement));
-        CREATE INDEX IF NOT EXISTS idx_shadow_catalog_order
-          ON financial_instrument_catalog(instrument_type,market,currency,ticker,
-            settlement,status,capability);
-        -- The audit projection includes source/clocks, unlike the SHADOW
-        -- identity index. Build once during schema preparation, never in a
+        -- The audit projection includes source/clocks, unlike the
+        -- native identity index. Build once during schema preparation, never in a
         -- bounded read-only HOT query. Large metadata_json stays out of it.
         CREATE INDEX IF NOT EXISTS idx_catalog_public_metadata_v1
           ON financial_instrument_catalog(instrument_type,market,currency,ticker,
@@ -79,6 +79,7 @@ def init_schema(store):
           observed_count INTEGER NOT NULL, ready_paper_count INTEGER NOT NULL,
           discovery_status TEXT NOT NULL, checked_at TEXT NOT NULL);
         """)
+        initialize_fresh_indexes(c, "CATALOG")
         legacy_exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instrument_catalog'").fetchone()
         if legacy_exists and not c.execute("SELECT 1 FROM financial_instrument_catalog LIMIT 1").fetchone():
             for row in c.execute("SELECT * FROM instrument_catalog").fetchall():
@@ -163,7 +164,7 @@ def normalize_record(raw, settlement_hint, observed_at, run_id):
     value = dict(ticker=ticker, instrument_type=kind, market=market, currency=currency,
                  settlement=settlement, settlement_source="PPI_FIELD" if raw.get("settlement") else "REQUEST_CANDIDATE",
                  description=str(raw.get("description") or ""), last_seen_at=observed_at,
-                 run_id=run_id, status="OBSERVED_SHADOW" if kind == "INDICES" else "AVAILABLE",
+                 run_id=run_id, status=OBSERVED_REFERENCE if kind == "INDICES" else "AVAILABLE",
                  capability="", raw=raw)
     value["capability"] = capability(value)
     return value
@@ -190,7 +191,7 @@ def normalize_complementary_record(raw, observed_at, run_id):
             metadata[key]=value
     metadata["_discovery_source"]=source
     if raw.get("units_per_lot") not in (None,""): metadata["_iol_units_per_lot"]=raw.get("units_per_lot")
-    status="AVAILABLE" if currency!="UNKNOWN" and market!="UNKNOWN" and settlement!="UNKNOWN" else "OBSERVED_SHADOW"
+    status="AVAILABLE" if currency!="UNKNOWN" and market!="UNKNOWN" and settlement!="UNKNOWN" else OBSERVED_REFERENCE
     source_seen = raw.get("observed_at") or raw.get("provider_observed_at") or observed_at
     value=dict(ticker=ticker,instrument_type=kind,market=market,currency=currency,settlement=settlement,
                settlement_source=source,description=str(raw.get("description") or ""),last_seen_at=source_seen,
@@ -766,7 +767,7 @@ def sync_candidate_universe(connection, checked_at, *,
             code = ("ON_IDENTITY_AMBIGUOUS" if ambiguous
                     else "ON_CONTRACT_UNRESOLVED")
         else:
-            return str(fallback_status or "STALE"), detail
+            return str(reference_status_for_publication(fallback_status) or "STALE"), detail
         rendered = ";".join(str(reason) for reason in reasons)
         return "PAUSED_EXPLICIT", "PAUSED_EXPLICIT:" + code + ";" + rendered
 
@@ -793,7 +794,7 @@ def sync_candidate_universe(connection, checked_at, *,
         if not _candidate_timestamp_is_fresh(row[8], checked_at, freshness_seconds):
             reasons.append("PPI_FRESHNESS_STALE")
         if row[6] != "AVAILABLE":
-            reasons.append("CATALOG_STATUS:" + str(row[6]))
+            reasons.append("CATALOG_STATUS:" + str(reference_status_for_publication(row[6])))
         if not str(row[7]).startswith("READY_PAPER_"):
             reasons.append("CAPABILITY:" + str(row[7]))
         if str(row[1]).upper() == "OPCIONES":
@@ -925,7 +926,7 @@ def persist(c, record):
     c.execute("""INSERT OR REPLACE INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
               (record["ticker"], record["instrument_type"], record["market"], record["currency"],
                record["settlement"], record["settlement_source"], record["description"],
-               record["last_seen_at"], record["run_id"], record["status"], record["capability"],
+               record["last_seen_at"], record["run_id"], reference_status_for_publication(record["status"]), record["capability"],
                json.dumps(record["raw"], ensure_ascii=False, default=str)))
 
 
@@ -1083,7 +1084,7 @@ def _iol_local_etf_reference(key):
     ticker, family, market, currency, settlement = key
     return {
         "ticker": ticker, "instrument_type": family, "market": market,
-        "currency": currency, "settlement": settlement, "status": "OBSERVED_SHADOW",
+        "currency": currency, "settlement": settlement, "status": OBSERVED_REFERENCE,
         "settlement_source": "BYMA_PUBLIC_COMPLEMENTARY",
         "capability": "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED",
         "description": "gForce MSCI Merval FCIA ETF",

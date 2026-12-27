@@ -61,7 +61,7 @@ CONFIG_METADATA = [
     ("MAX_DISCOVERED_PER_TYPE", "Universo de instrumentos", "Tope de instrumentos descubiertos por tipo.", "40", False),
     ("MIN_LIQUIDITY_ARS", "Universo de instrumentos", "Volumen promedio mínimo (pesos) para analizar un instrumento.", "5000000", False),
     ("INSTRUMENT_WATCHLIST_PATH", "Universo de instrumentos", "Archivo con la watchlist de respaldo.", "n_instrument_watchlist.json", False),
-    ("YFINANCE_SHADOW_ONLY", "Universo de instrumentos", "Mantiene Yahoo aislado para investigación; nunca interviene en operaciones.", "true", False),
+    ("YFINANCE_RESEARCH_ONLY", "Universo de instrumentos", "Mantiene Yahoo aislado para investigación; nunca interviene en operaciones.", "true", False),
     ("AIOPS_ALERT_COOLDOWN_SECONDS", "AIOps (detección de anomalías)", "Tiempo mínimo entre alertas AIOps equivalentes.", "1800", False),
     ("AIOPS_CONFIRM_ANOMALY_SAMPLES", "AIOps (detección de anomalías)", "Muestras anómalas consecutivas para confirmar una alerta.", "3", False),
     # --- Aprendizaje ---
@@ -88,7 +88,6 @@ CONFIG_METADATA = [
     ("BACKUP_RETENTION_DAYS", "Infraestructura", "Días que se conservan los backups antes de borrarse.", "30", False),
     ("INFRA_DISK_WARN_PCT", "Infraestructura", "% de uso de disco a partir del cual el panel de Infraestructura marca alerta roja.", "85", False),
     ("BACKUP_MAX_AGE_HOURS_WARN", "Infraestructura", "Horas sin backup antes de marcarlo atrasado en el dashboard.", "26", False),
-    ("LANGGRAPH_MODE", "Multi-agente (LangGraph)", "'shadow' (observación, default) o 'gating' (puede rechazar operaciones reales — no activar sin revisar la evidencia acumulada).", "shadow", False),
     ("SCALPING_COST_VALIDATOR_ENABLED", "Scalping", "Frena nuevas entradas de scalping si el margen neto real reciente viene negativo.", "true", False),
     ("MIN_SCALPING_NET_MARGIN_PCT", "Scalping", "Margen neto mínimo (%) exigido en las últimas operaciones de scalping.", "0.5", False),
     ("PARTIAL_FILL_POLL_SECONDS", "Ejecución", "Segundos que se reintenta una orden PartiallyFilled antes de aceptar el remanente.", "20", False),

@@ -2,7 +2,7 @@
 
 The caller provides a complete, already computed observation plan. This
 module neither selects instruments nor publishes, retains, opens files or
-acquires observations. PAPER and SHADOW can use the same projection without
+acquires observations. The PAPER owner uses this projection without
 importing each other's runtime or granting entry authority.
 """
 from collections import Counter
@@ -41,7 +41,7 @@ def selection_measurements(report):
             if len(key) != 5:
                 continue
             gates = row.get("pipeline") or {}
-            native = row.get("signal_shadow") or {}
+            native = row.get("native_signal") or {}
             signal_evaluated = native.get("status") == "OBSERVED_NATIVE_SIGNAL"
             flags = (True, gates.get("STRATEGY_ELIGIBLE") is True, gates.get("TRADEABLE") is True,
                      row.get("prospective_hot", row.get("state") == "HOT" and key not in opened),
@@ -91,7 +91,8 @@ def selection_measurements(report):
     for family, counts in by_family.items():
         route = strategy_route(family)
         families.append({**{k: route.get(k) for k in ("family", "strategy", "engine", "lifecycle_owner",
-                         "status", "strategy_status", "cadence_class", "cadence_seconds", "source_authority", "deep_analysis_eligibility")},
+                         "status", "strategy_status", "cadence_class", "cadence_seconds", "policy_version",
+                         "source_authority", "deep_analysis_eligibility")},
                          **(dict.fromkeys(FIELDS) if missing_plans else counts), "entry_authority": False, "as_of": report["as_of"]})
     return {"schema": "rc6.live-selection-measurements.v1", "as_of": report["as_of"], "plans": plans,
             "by_currency": by_currency, "families": families, "missing_plans": missing_plans,

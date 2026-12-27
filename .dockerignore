@@ -37,6 +37,9 @@ docs/audit/*
 !docs/audit/RC6_FAMILY_SOURCES_2026-12-04.json
 !docs/audit/RC6_FCI_IOL_CAFCI_2026-12-05.json
 !docs/audit/ws14_iol_mcp_sanitized_evidence.json
+!docs/audit/RC6_323_FI_V1_SYNTHETIC_AL30.json
+!docs/audit/RC6_323_FI_V1_SYNTHETIC_S29E7.json
+!docs/audit/RC6_323_FI_V1_SYNTHETIC_YMCJO.json
 *.pdf
 .secrets
 data/observer

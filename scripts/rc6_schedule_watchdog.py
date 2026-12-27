@@ -18,7 +18,10 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from rc6_market_watch_calendar import observation_day
+if __package__:
+    from scripts.rc6_market_watch_calendar import observation_day
+else:  # Frozen direct-script invocation: keep its own import namespace.
+    from rc6_market_watch_calendar import observation_day
 
 REPO = "mbalbo2023/Porota-trading"
 WORKFLOW_ID = 384354765

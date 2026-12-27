@@ -31,7 +31,7 @@ def event(symbol="GGAL", price="100", seconds=0, **kwargs):
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(tmp_path / "cache.json"))
     return PaperStore(str(tmp_path / "paper.db"))
 
 
@@ -156,10 +156,10 @@ def test_buy_economics_native_gate_contract(ledger, detail, state):
     q = event()
     ledger.record_decision("candidate", q, "BUY", Decimal(".8"), "ENTRY", {})
     ledger.record_gates(q, "candidate", "APPROVE", "NOT_USED", "APPROVE", "OBSERVATION_ONLY", "ENTRY",
-                        detail={"economics":detail, "economics_mode":"SHADOW"})
+                        detail={"economics":detail, "economics_mode":"REPORT_ONLY"})
     row = decision_rows(ledger)[q.symbol]
     assert row["economics"] == state
-    assert row["economics_detail"]["modo"] == "SHADOW"
+    assert row["economics_detail"]["modo"] == "REPORT_ONLY"
     assert {k:row["economics_detail"].get(k) for k in detail} == detail
 
 

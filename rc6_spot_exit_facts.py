@@ -1,4 +1,4 @@
-"""Immutable factual PAPER receipts for deferred CLOSED SHADOW exit replay.
+"""Immutable factual PAPER exit receipts for deferred closed-position analysis.
 
 No hypothetical price, extrema, fee comparison or learning is calculated here.
 The facts are captured under the existing PAPER transaction, never from a new

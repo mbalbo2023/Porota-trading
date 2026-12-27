@@ -455,6 +455,46 @@ def control_scope_inventory(root, historical_root):
     return current + added, historical
 
 
+# Exact reviewed mixed-module successor pairs: historical workflow methods
+# remain byte-identical and replay only in the immutable historical checkout.
+_MIXED_CONTROL_SOURCE_PINS = {
+    'tests/test_rc6_a504_systemd_cadence_ro.py': (
+        'f917f7efc6466016ed68e746c84d23dffef5fa74322a9ee2e51ebae8fc724eee',
+        'ac34e90f4788ea42e439c9ff83c09c3a12ac493f2a97821ceda362d1cd8fe9ee'),
+    "tests/test_rc6_market_watch_readonly.py": (
+        "eed8a957eee5ebe836fa14100ef32d6e4ddfa62f5dd986d6b1018ab0e2b1c8fe",
+        "5252354ccb8d972b6fb0aa316d6e60ca8082541c0fc1c467c29de52f6907e16c"),
+    'tests/test_rc6_a331_host_ppi_history_readonly.py': (
+        '3e4aa6731ef4f7529692909aee5a981e545f5eaee83cbb21debea4a83bc42100',
+        'edd1c9d1f479d92e9dba50a81ffcdbddacfe84114f8a9110abe35517b0d70251'),
+    'tests/test_rc6_a338_host_ppi_book_atomic.py': (
+        '05120fc5b5fba8c98e902b35370398cb39e16db6014947a825e9ecfdfd23d714',
+        'b81f0b350defe212422f246edbd73002093e60bd273e1a5678c8f4bcbb977e26'),
+    'tests/test_rc6_a420_primary_source_layout_ro.py': (
+        '08b8144bdd8354e1893e1e5176f56f4e9bf78103e0a10e0745419292bbadfc20',
+        'c1db0ba80c8f2a14ab067bdfd7bfb787ca82d23b2195b3743424f449d0ef636e'),
+    'tests/test_rc6_a617_ppi_origin_selector_readonly.py': (
+        '9d1102b617bca7fd57641c7bde95f01bb5f8d26c2413041017eddc417dde0a58',
+        'd78ef11e8ab2f4d48062375d93626db05221af74fbd32bfe86fa87649944daf8'),
+    'tests/test_rc6_a626_host_contract_aggregates.py': (
+        '731bd4783422b2afc05ebc27ebcdb72f1c8d44a6749dc3b308d7c46f278f1f96',
+        '7c37d2ad0735de706285be8166f3f6991cffc1bbb67a48cdff734eb1679786ef'),
+}
+
+
+def mixed_control_bytes_match(name, current, historical):
+    """Accept exact equality or a named two-sided reviewed byte pair only."""
+    pair = _MIXED_CONTROL_SOURCE_PINS.get(name)
+    if pair is None:
+        return current == historical
+    if (hashlib.sha256(historical).hexdigest(), hashlib.sha256(current).hexdigest()) != pair:
+        return False
+    from scripts.rc6_control_selector_identity import selectors
+    old, new = selectors(name, historical), selectors(name, current)
+    nodes = [node for node in _HISTORICAL_WORKFLOW_CASES if node.split("::", 1)[0] == name]
+    return bool(nodes) and all(n in old and n in new and old[n] == new[n] for n in nodes)
+
+
 def historical_workflow_cases(root, historical_root, current):
     """Partition old workflow assertions only while the source bridge is held."""
     import yaml
@@ -476,7 +516,8 @@ def historical_workflow_cases(root, historical_root, current):
             if name not in current or len(parts) not in (2, 3):
                 raise ValueError
             a, b = root / name, historical_root / name
-            if a.is_symlink() or b.is_symlink() or a.read_bytes() != b.read_bytes():
+            if (a.is_symlink() or b.is_symlink()
+                    or not mixed_control_bytes_match(name, a.read_bytes(), b.read_bytes())):
                 raise ValueError
             members = ast.parse(a.read_text()).body
             if len(parts) == 3:

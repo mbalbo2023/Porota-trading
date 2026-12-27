@@ -1,8 +1,8 @@
 """Shared immutable fixed-income scenario value type, not an entry authority.
 
-Only the existing SHADOW strategy computes hypothetical outcomes. PAPER owns
+The indicative scenario model computes hypothetical outcomes. PAPER owns
 its separate admission decision; constructing this DTO proves neither.
-The legacy class name and fields preserve the existing import and wire API.
+The DTO carries only modeled risk/edge inputs. It is never an entry authority.
 """
 from __future__ import annotations
 
@@ -12,8 +12,11 @@ from decimal import Decimal
 from bs_instrument_contracts import InstrumentContract
 
 
+INDICATIVE_RESULT = "INDICATIVE_RISK_SCENARIO"
+
+
 @dataclass(frozen=True)
-class ShadowScenario:
+class IndicativeScenario:
     identity: tuple[str, str, str, str, str]
     decision_at: str
     planned_exit_at: str

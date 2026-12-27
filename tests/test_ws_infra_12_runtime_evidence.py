@@ -1009,3 +1009,64 @@ def test_host_policy_and_manifest_remain_green_with_ppi_watch_external_contract(
     manifest = build_manifest(root, policy, "a" * 40, modes=tracked_modes(root))
     assert manifest["status"] == "GREEN"
     assert validate_policy(manifest, policy)["status"] == "GREEN"
+
+
+@pytest.mark.parametrize("raw", [None, False, True, "0", 0.0, 0.5, -1, "", "bad", b"0"])
+def test_real_order_counter_requires_exact_nonnegative_integer(raw):
+    observer = {"mode": "PRODUCTION_PAPER", "real_orders_sent": raw}
+    mode = {"mode": "PRODUCTION_PAPER", "execution": "SIMULATED",
+            "apis": {"PPI_ORDERS": "BLOCKED"}}
+    safety, blockers = evidence._safety(observer, mode, {"real_order_routes": "NOT_CALLED"})
+    assert safety["real_orders_sent"] == "NO_VERIFICADO"
+    assert blockers == ["REAL_ORDERS_SENT_NO_VERIFICADO"]
+
+
+@pytest.mark.parametrize("raw", [None, 0.5, -1, "not_a_number", b"0"])
+def test_malformed_sqlite_counter_publishes_blocked_unknown_without_mutation(tmp_path, raw):
+    db, mode, deploy, frozen, manifest = inputs(tmp_path, real_orders_sent=raw)
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    payload = evidence.build_bundle(
+        db_path=db, operation_mode_path=mode, deploy_state_path=deploy,
+        frozen_path=frozen, manifest_path=manifest, previous_path=None,
+        freshness_seconds=3600, include_ppi_watch=False, current=NOW,
+    )
+    assert payload["status"] == "BLOCKED"
+    assert payload["safety"]["real_orders_sent"] == "NO_VERIFICADO"
+    assert "REAL_ORDERS_SENT_NO_VERIFICADO" in payload["blockers"]
+    evidence.validate_bundle(payload)
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_ambiguous_observer_rows_cannot_attest_zero_orders(tmp_path):
+    db, mode, deploy, frozen, manifest = inputs(tmp_path)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO observer_state SELECT 2,mode,process_state,session_state,ppi_auth,heartbeat_at,last_market_data_at,8,http_allowed,http_blocked FROM observer_state WHERE id=1")
+    payload = evidence.build_bundle(
+        db_path=db, operation_mode_path=mode, deploy_state_path=deploy,
+        frozen_path=frozen, manifest_path=manifest, previous_path=None,
+        freshness_seconds=3600, include_ppi_watch=False, current=NOW,
+    )
+    assert "OBSERVER_STATE_CARDINALITY" in payload["gaps"]
+    assert payload["status"] == "BLOCKED"
+    assert payload["safety"]["real_orders_sent"] == "NO_VERIFICADO"
+    evidence.validate_bundle(payload)
+
+
+@pytest.mark.parametrize("raw", [None, False, "0", 0.0, -1, 2, "NO_VERIFICADO"])
+@pytest.mark.parametrize("receipt_version", ["current", "historical"])
+def test_receiver_rejects_forged_complete_despite_unproven_counter(tmp_path, raw, receipt_version):
+    payload = (build(tmp_path) if receipt_version == "current"
+               else historical_watch_fixture()["bundles"]["skipped"])
+    payload["safety"]["real_orders_sent"] = raw
+    assert payload["status"] == "COMPLETE"
+    with pytest.raises(evidence.EvidenceError, match="BUNDLE_SAFETY_"):
+        evidence.validate_bundle(payload)
+
+
+def test_receiver_rejects_blocked_counter_without_matching_reason(tmp_path):
+    payload = build(tmp_path)
+    payload["status"] = "BLOCKED"
+    payload["blockers"] = ["NON_SIMULATED_EXECUTION"]
+    payload["safety"]["real_orders_sent"] = "NO_VERIFICADO"
+    with pytest.raises(evidence.EvidenceError, match="BUNDLE_SAFETY_"):
+        evidence.validate_bundle(payload)

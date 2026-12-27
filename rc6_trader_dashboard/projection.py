@@ -22,7 +22,6 @@ from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
 from rc6_futures_visor import SOURCE as VISOR_SOURCE
 from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
 from rc6_iol_catalog_receipt import KEY as CATALOG_KEY, CLOCKS as IOL_CATALOG_CLOCKS, DIGESTS as IOL_CATALOG_DIGESTS
-from .generation import read_shadow
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 UNKNOWN = "NO_VERIFICADO"
@@ -420,8 +419,8 @@ class Projection:
         # with the observed-at index can recover it even after a long run of EXIT
         # books. Bound the legacy lookup when older schemas lack that index.
         indexed = self.store.query("SELECT 1 FROM sqlite_master WHERE type='index' "
-                                   "AND name='idx_shadow_snapshot_observed_jd' AND tbl_name='market_snapshots'")
-        lookup = ("market_snapshots INDEXED BY idx_shadow_snapshot_observed_jd WHERE "
+                                   "AND name='idx_rc6_market_snapshot_observed_jd' AND tbl_name='market_snapshots'")
+        lookup = ("market_snapshots INDEXED BY idx_rc6_market_snapshot_observed_jd WHERE "
                   "julianday(observed_at)=julianday(:receipt)" if indexed else
                   "market_snapshots WHERE id>(SELECT COALESCE(MAX(id),0)-500 FROM market_snapshots)")
         rows = self.store.query(f"""SELECT symbol,asset_class,market,currency,settlement,trade_at,book_at,
@@ -489,14 +488,7 @@ class Projection:
             return {}, "El marcador de Deploy V2 no cumple la atestación PAPER/0."
         return row, ""
 
-    @cached_property
-    def shadow_root(self):
-        from cg_paper_workspace import artifact_root
-        return Path(os.getenv("POROTA_SHADOW_RUNTIME_ROOT", str(artifact_root(self.store.path) / "dynamic-shadow")))
 
-    @cached_property
-    def shadow(self):
-        return read_shadow(self.shadow_root, self.generation_reader, as_of=self.now)
 
     @cached_property
     def paper_selection_root(self):
@@ -531,12 +523,6 @@ class Projection:
         return read_paper_selector_timing(self.paper_selection_root, as_of=self.now,
             selection=self.paper_selection, expected_source_identity=self.paper_selection_source_identity)
 
-    @cached_property
-    def live_learning(self):
-        # Explicit one-way learning consumer: PAPER observation -> SHADOW lab.
-        # This property is never used by operational cards or dispatch.
-        from rc6_shadow_runtime.live_learning import read
-        return read(self.shadow_root, now=self.now, selection=self.paper_selection)
 
     @cached_property
     def selection_due(self):
@@ -560,7 +546,7 @@ class Projection:
         cohort = groups.get(self.filters.get("currency") or "ARS") if isinstance(groups, dict) else None
         if not isinstance(cohort, dict):
             return {}
-        from rc6_shadow_runtime.selection_measurements import FIELDS
+        from rc6_paper_selection_measurements import FIELDS
         return (cohort if all(type(cohort.get(k)) is int and cohort[k] >= 0 for k in FIELDS)
                 and all(cohort[k] <= cohort["evaluated"] for k in FIELDS) else {})
 
@@ -580,78 +566,9 @@ class Projection:
                            "autoridad_entrada": False,
                            "recibo_selección": cut.get("retained_receipt") if verified else None}}
 
-    def shadow_worker(self):
-        # Retain independent SHADOW learning liveness, not operational freshness.
-        archived = self.shadow
-        parked = archived.get("parked")
-        if archived["state"] == "SHADOW_PARKED_NOT_DUE" and parked:
-            heartbeat = parked["observed_at"]
-            prior = archived.get("prior_safety") or {"state": "PRIOR_SAFETY_UNKNOWN"}
-            safety_label = {
-                "NO_PRIOR_RECEIPT": "Sin recibo anterior de seguridad SHADOW.",
-                "PRIOR_SAFE_OBSERVATION": "Última observación anterior: cero órdenes y solicitudes; no acredita seguridad actual.",
-                "PRIOR_UNSAFE_OBSERVATION": "ALERTA: última observación de seguridad SHADOW anterior no segura.",
-                "PRIOR_SAFETY_UNKNOWN": "Seguridad SHADOW anterior no verificable.",
-            }.get(prior["state"], "Seguridad SHADOW anterior no verificable.")
-            return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
-                    "state": archived["state"], "as_of": heartbeat,
-                    "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": 90,
-                    "freshness": freshness(heartbeat, self.now, 90),
-                    "reason": archived.get("reason"), "real_orders_sent": parked["real_orders_sent"],
-                    "real_orders_scope": "PARKED_NO_WORK_HEARTBEAT_ONLY", "prior_safety": prior,
-                    "code": safety_label,
-                    "detail": {"sesión": parked["session_date_ar"], "aprendizaje_validado": False,
-                               "evidencia_mercado_renovada": False,
-                               "alcance_seguridad_anterior": "Último status.json conservado; separado del latido actual.",
-                               "seguridad_anterior": safety_label,
-                               "reloj_recibo_anterior": prior.get("status_receipt_at"),
-                               "órdenes_reales_anteriores": prior.get("real_orders_sent"),
-                               "solicitudes_proveedor_anteriores": prior.get("provider_requests"),
-                               "ruta_real_anterior": prior.get("real_routes")}}
-        if archived.get("reason") == "SHADOW_PARKED_RECEIPT_UNVERIFIED":
-            return {"worker": "Aprendizaje SHADOW", "source": "postclose-parked.json · liveness",
-                    "state": UNKNOWN, "freshness": UNKNOWN, "reason": archived["reason"],
-                    "as_of": None, "age_seconds": None, "heartbeat_budget_seconds": 90}
-        idle = archived.get("idle")
-        if archived["state"] == "SHADOW_IDLE_MARKET_CLOSED" and idle:
-            from rc6_shadow_runtime.timing import POLL_SECONDS
-            heartbeat = idle.get("heartbeat_at")
-            budget = 60 + POLL_SECONDS
-            grade = freshness(heartbeat, self.now, budget)
-            return {"worker": "Aprendizaje SHADOW", "source": "idle.json · referencia a CURRENT",
-                    "state": archived["state"] if grade != UNKNOWN else UNKNOWN, "as_of": heartbeat,
-                    "last_attempt_at": heartbeat, "last_success_at": idle.get("last_source_as_of"),
-                    "age_seconds": age(heartbeat, self.now), "heartbeat_budget_seconds": budget, "freshness": grade,
-                    "real_orders_sent": idle.get("real_orders_sent"),
-                    "detail": {"generación_integral": idle.get("last_generation_id"),
-                               "hora_archivo": idle.get("last_source_as_of")}}
-        status = archived.get("status") or {}
-        budget = self.shadow_liveness["budget_seconds"]
-        as_of = status.get("as_of")
-        return {"worker": "Aprendizaje SHADOW", "source": "CURRENT.json · committed generation",
-                "state": archived["state"], "as_of": as_of, "age_seconds": age(as_of, self.now),
-                "reason": archived.get("reason"),
-                "heartbeat_budget_seconds": budget, "freshness": ("FRESH" if self.shadow_fresh else
-                    freshness(archived.get("report", {}).get("as_of"), self.now, budget)
-                    if archived["state"] == "COMMITTED_COHERENT_SHADOW" else UNKNOWN)}
 
-    @cached_property
-    def shadow_history(self):
-        """Explicit retrospective evidence; never consumed by live cards."""
-        return read_shadow(self.shadow_root,self.generation_reader,historical=True)
 
-    @cached_property
-    def shadow_fresh(self):
-        """Only a current coherent cut may populate live SHADOW numbers."""
-        return (self.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
-                and freshness(self.shadow["report"].get("as_of"), self.now, self.shadow_liveness['budget_seconds']) == "FRESH")
 
-    @cached_property
-    def shadow_liveness(self):
-        from rc6_shadow_runtime.timing import generation_budget
-        budget, basis = generation_budget(self.shadow.get('status'))
-        return {'budget_seconds':budget,'basis':basis,
-                'age_seconds':age(self.shadow.get('report',{}).get('as_of'),self.now)}
 
     def daily_where(self, column, session=None):
         start = datetime.combine(session or self.now.astimezone(TZ).date(), datetime.min.time(), TZ)
@@ -977,9 +894,17 @@ class Projection:
                            closed=closed, partial_source=partial_source)
         return page
 
-    def decisions(self):
+    def decisions(self, *, paper_only=False):
         s = self.store
-        page = s.page("paper_decisions", order="id DESC" if "id" in s.columns("paper_decisions") else "", offset=self.offset)
+        columns = s.columns("paper_decisions")
+        if "source" not in columns:
+            return Page("paper_decisions", reason="La fuente de decisiones no acredita procedencia PAPER.")
+        # Explicit historical import provenance is inspectable, never a current
+        # signal or entry authority. All retired experimental sources are excluded.
+        scope = ("source='PRODUCTION_PAPER'" if paper_only else
+                 "source IN ('PRODUCTION_PAPER','PAPER','LEGACY_IMPORT')")
+        page = s.page("paper_decisions", where=scope,
+                      order="id DESC" if "id" in columns else "", offset=self.offset)
         if page.state != "AVAILABLE":
             return page
         errors = len(s.errors)
@@ -1029,12 +954,6 @@ class Projection:
             paper_evidence.decision_terms(row, features, {**detail, "reason":row["reason"]}, payload,
                                           frozen_quote=frozen_quotes.get(row.get("decision_key")))
             row["previous_state"] = features.get("previous_state")
-            shadow_marker = (payload.get("inputs_used", {}).get("size_diagnostics") or {}).get("preselection_shadow") if payload else None
-            from rc6_debt_capacity_facts import SCHEMA as FI_CAPACITY_SCHEMA
-            if isinstance(shadow_marker, dict) and shadow_marker.get("schema") == FI_CAPACITY_SCHEMA:
-                from rc6_shadow_runtime.debt_capacity_replay import read_result
-                row["debt_capacity_shadow"] = read_result(s.path, row["decision_key"],
-                                                        source_connection=s.connection, now=self.now)
         return page
 
     def balances(self):
@@ -1358,7 +1277,6 @@ class Projection:
                      "detail": runtime.get("detail")})
         rows.append(self.daily_risk_observation())
         rows.append(self.paper_selection_worker())
-        rows.append(self.shadow_worker())
         if not critical:
             scalp = next(r for r in rows if r.get("worker") == "Scalping")
             if {"attempted_at", "completed_at", "evaluated_count", "detail"} <= s.columns("intraday_scalping_iol_cycles"):
@@ -1462,7 +1380,7 @@ class Projection:
         # bounded service-check clock distinct from quote/provider freshness.
         readiness_interval = self.integer(os.getenv("PAPER_READINESS_CHECK_SECONDS", "300"), 0)
         readiness_budget = readiness_interval + 15 if 60 <= readiness_interval <= 600 else 180
-        paper_readiness_components = ("PAPER_ECONOMIC_GATE_SHADOW", "PAPER_FOCUS_COVERAGE",
+        paper_readiness_components = ("PAPER_ECONOMIC_GATE_REPORT", "PAPER_FOCUS_COVERAGE",
                                       "PAPER_SIGNAL_ROTATION", "PAPER_SIGNAL_SAMPLING",
                                       "PAPER_SPOT_PIT_READINESS")
         for component in paper_readiness_components:
@@ -1481,6 +1399,10 @@ class Projection:
         if native_scope:
             attribution = " OR ".join(f"upper(COALESCE(\"{key}\",'')) LIKE 'PPI%'"
                                       for key in ("source", "component") if key in cols)
+            retired = " OR ".join(f"""upper(COALESCE("{key}",'')) IN ('IOL_SHADOW','DYNAMIC_SHADOW','SHADOW','PAPER_ECONOMIC_GATE_SHADOW')"""
+                                    for key in ("source", "component") if key in cols)
+            if retired:
+                attribution = f"({attribution}) OR ({retired})" if attribution else retired
             if attribution:
                 where = f"({attribution})" if self.source_archive else f"NOT ({attribution})"
             elif self.source_archive:
@@ -1512,6 +1434,13 @@ class Projection:
             row.update(check_freshness=freshness(checked, self.now, budget),
                        data_freshness=UNKNOWN, data_quality="NO_VERIFICADO",
                        decision_effect="IDENTITY_OR_MARKET_INPUT" if primary else "OBSERVE_ONLY")
+            if component == "PAPER_ECONOMIC_GATE_SHADOW":
+                row.update(role="HISTORICAL_CONTEXT", state="HISTORICAL_CHECK_ONLY",
+                           freshness=UNKNOWN, check_freshness=UNKNOWN,
+                           decision_effect="HISTORICAL_PROVENANCE",
+                           data_quality="HISTORICAL_CHECK_ONLY", cadence="NO_OPERATIONAL_ACCESS",
+                           reason="Recibo de una comprobación histórica; no acredita salud económica actual.")
+                continue
             if native_scope and ppi_attribution:
                 row.update(role="HISTORICAL_CONTEXT", state="OPERATIONAL_ACCESS_DISABLED",
                            freshness=UNKNOWN, check_freshness=UNKNOWN, decision_effect="HISTORICAL_PROVENANCE",

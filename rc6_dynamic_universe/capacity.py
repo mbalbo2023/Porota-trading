@@ -278,3 +278,8 @@ def safe_capacity(report, *, endpoints, cadence_seconds, window_seconds,
         code = str(error)
         result["reason_codes"] = [code if code in local_codes else "CAPACITY_EVIDENCE_INVALID"]
     return result
+
+
+def historical_capacity_ready(capacity):
+    """Offline PPI benchmark result only; never an IOL observation grant."""
+    return capacity.get("status") == "SHADOW_RECOMMENDATION"

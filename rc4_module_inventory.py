@@ -56,10 +56,30 @@ def _referenced_modules(text, words, fallback):
     found.update(mod for mod, pattern in fallback.items() if pattern.search(text))
     return found
 
+def _package_sources(root):
+    # Only actual Python package trees. A nested fixture, unrelated checkout,
+    # symlink or directory without an __init__ marker cannot prove a live edge.
+    excluded = {'tests', 'scripts', 'docs', 'data', 'venv', '.venv', '__pycache__'}
+    def walk(directory, name):
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                continue
+            if path.is_file() and path.suffix == '.py':
+                yield (name if path.name == '__init__.py' else f'{name}.{path.stem}'), path
+            elif (path.is_dir() and path.name not in excluded and path.name.isidentifier()
+                  and (path/'__init__.py').is_file() and not (path/'__init__.py').is_symlink()):
+                yield from walk(path, f'{name}.{path.name}')
+    for directory in sorted(root.iterdir()):
+        if (directory.is_dir() and not directory.is_symlink() and directory.name not in excluded
+                and directory.name.isidentifier() and (directory/'__init__.py').is_file()
+                and not (directory/'__init__.py').is_symlink()):
+            yield from walk(directory, directory.name)
+
+
 def build(root=ROOT):
     root=Path(root); modules={p.stem:p for p in root.glob('*.py') if p.name!='__init__.py'}
     imported_by=defaultdict(set); imports=defaultdict(set)
-    for mod,p in modules.items():
+    for mod,p in [*modules.items(), *_package_sources(root)]:
         try: tree=ast.parse(p.read_text(encoding='utf-8',errors='replace'))
         except Exception: continue
         for n in ast.walk(tree):
@@ -68,7 +88,7 @@ def build(root=ROOT):
                 for a in n.names:
                     name=a.name.split('.')[0]
                     if name in modules: imports[mod].add(name); imported_by[name].add(mod)
-            elif isinstance(n,ast.ImportFrom) and n.module:
+            elif isinstance(n,ast.ImportFrom) and n.module and n.level == 0:
                 name=n.module.split('.')[0]
                 if name in modules: imports[mod].add(name); imported_by[name].add(mod)
     text_refs=defaultdict(set)

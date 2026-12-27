@@ -74,7 +74,7 @@ class CacheHeaderTests(unittest.TestCase):
             {"source": "CNV", "records": [{"secret": "IGNORE_CNV"}]},
             {"source": "BYMA", "records": [{"symbol": "SECRET_BYMA", "last": 9.0}]},
         ]})
-        a = probe.inspect_cache("IOL_SHADOW", iol, "IOL", current=self.now)
+        a = probe.inspect_cache("IOL_OBSERVATION", iol, "IOL", current=self.now)
         b = probe.inspect_cache("BYMA_PUBLIC", byma, "BYMA", current=self.now)
         self.assertEqual((a["records"], a["identity_fields_complete"],
                           a["native_clock_present"]), (2, 1, 1))
@@ -83,10 +83,10 @@ class CacheHeaderTests(unittest.TestCase):
 
     def test_missing_invalid_json_and_untrusted_parent_are_fail_closed(self):
         missing = self.root / "missing.json"
-        self.assertEqual(probe.inspect_cache("IOL_SHADOW", missing, "IOL", current=self.now)["status"], "MISSING")
+        self.assertEqual(probe.inspect_cache("IOL_OBSERVATION", missing, "IOL", current=self.now)["status"], "MISSING")
         broken = self.root / "broken.json"
         broken.write_text("{not-json}")
-        self.assertEqual(probe.inspect_cache("IOL_SHADOW", broken, "IOL", current=self.now)["status"], "JSON_INVALID")
+        self.assertEqual(probe.inspect_cache("IOL_OBSERVATION", broken, "IOL", current=self.now)["status"], "JSON_INVALID")
         outside = self.root / "outside.json"
         outside.write_text("{}")
         link = self.root / "parent"
@@ -100,20 +100,20 @@ class CacheHeaderTests(unittest.TestCase):
     def test_size_and_future_file_clock_fail_closed(self):
         p = self.root / "large.json"
         p.write_bytes(b"x" * 128)
-        self.assertEqual(probe.inspect_cache("IOL_SHADOW", p, "IOL", current=self.now)["status"], "JSON_INVALID")
+        self.assertEqual(probe.inspect_cache("IOL_OBSERVATION", p, "IOL", current=self.now)["status"], "JSON_INVALID")
         with self.assertRaisesRegex(probe.CacheRejected, "SIZE_INVALID"):
             probe._safe_bytes(p, max_bytes=64)
         p = self.write("future.json", {"symbols": []})
         future = (self.now + timedelta(minutes=5)).timestamp()
         os.utime(p, (future, future))
-        self.assertEqual(probe.inspect_cache("IOL_SHADOW", p, "IOL", current=self.now)["status"], "FILE_CLOCK_FUTURE")
+        self.assertEqual(probe.inspect_cache("IOL_OBSERVATION", p, "IOL", current=self.now)["status"], "FILE_CLOCK_FUTURE")
 
     def test_public_report_is_diagnostic_never_paper_authority(self):
         p = self.write("primary.json", {"last_by_symbol": {"PRIVATE_ONE": 5}})
         report = probe.inspect_all(current=self.now, inputs=(
             ("PRIMARY_MARKET", p, "PRIMARY"),
             ("PRIMARY_APP", self.root/"missing-app.json", "PRIMARY"),
-            ("IOL_SHADOW", self.root/"missing-iol.json", "IOL"),
+            ("IOL_OBSERVATION", self.root/"missing-iol.json", "IOL"),
             ("BYMA_PUBLIC", self.root/"missing-byma.json", "BYMA"),
         ))
         self.assertEqual(report["schema"], probe.SCHEMA)

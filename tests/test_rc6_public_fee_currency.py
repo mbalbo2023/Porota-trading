@@ -137,7 +137,7 @@ def test_verified_merv_listing_selects_exact_unbound_etf_costs(settlement):
     assert "BYMA_FIMA_MERV_ARS" in terms.diagnostic()["source"]
 
 
-@pytest.mark.parametrize("mode", ["BINDING", "SHADOW"])
+@pytest.mark.parametrize("mode", ["BINDING", "REPORT_ONLY"])
 def test_fresh_merv_cannot_use_equity_fees_and_other_spot_costs_still_bind(tmp_path, mode, monkeypatch):
     at = "2026-11-24T10:46:00-03:00"
     store = PaperStore(str(tmp_path / "synthetic.db"))

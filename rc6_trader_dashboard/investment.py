@@ -126,7 +126,7 @@ def _series(p):
                         ("Familia", "family", {"": "Histórico de mercado", **FAMILIES}),
                         ("Moneda", "currency", {"": "Todas", **{k: k for k in sorted(CASH_CURRENCIES)}}),
                         ("Horizonte de análisis", "horizonte", {"1": "1 mes", "3": "3 meses", "12": "12 meses"})))
-    head = ("<section class='panel' id='investment-screen'><h2>Explorar por horizonte · SHADOW</h2>"
+    head = ("<section class='panel' id='investment-screen'><h2>Explorar series de mercado por horizonte</h2>"
             "<p>El filtro se aplica a las series. Para cuotapartes seleccioná FCI. Los flujos y contratos "
             "están en el análisis por familia. Orden por identidad, sin mezclar monedas ni bases.</p>"
             "<form class='filters' action='/trading' method='get'><input type='hidden' name='inversion' value='cartera'>"
@@ -190,8 +190,9 @@ def _families(p):
         elif family in {"FUTUROS", "OPCIONES"}:
             route, motor_label = "/trading/derivados", "Mesa de derivados · futuros y opciones"
         else:
-            route = "/trading?" + urlencode({"family_view": "motores", "family": family})
-            motor_label = "Motor de " + FAMILIES[family]
+            route = ("/trading/tesoreria" if family == "FCI" else
+                     "/trading/cauciones" if family == "CAUCIONES" else "/trading/renta-fija")
+            motor_label = "Mesa PAPER · " + FAMILIES[family]
         series = (f"<a class='button' href='{_url(family=family)}'>Histórico de {e(FAMILIES[family])}</a>"
                   if family in {"ACCIONES", "CEDEARS", "ETFS", "FCI"} else "")
         items.append(f"<details class='metric-card' id='invest-{family}'><summary>{e(FAMILIES[family])} · "
@@ -202,7 +203,7 @@ def _families(p):
     return ("<section class='panel' id='investment-families'><h2>Qué evaluar en cada familia</h2>"
             "<p>El escáner mide actividad. La aptitud contractual, la liquidez, el plazo y el riesgo se comprueban "
             "por separado. Las mesas Equity Spot y Derivados agrupan varias familias, sin un filtro oculto. "
-            "Los demás enlaces abren el motor de su familia y su evidencia.</p>"
+            "Los demás enlaces abren la mesa PAPER correspondiente y su evidencia.</p>"
             "<div class='metric-grid'>" + "".join(items) + "</div></section>")
 
 
@@ -268,95 +269,20 @@ def _trading(p):
             "Cada rueda con operaciones pesa igual. El remuestreo conserva bloques de jornadas. Son contrastes "
             "históricos, sin atribuirlos al rendimiento de la cartera completa ni a una prueba independiente.</p>"
             + (notice(issue) if issue else "") + ("".join(items) or e(error or "Sin posiciones de contado cerradas en este registro."))
-            + "<p><a href='/analitica/contrafactuales?channel=momento'>Ver decisiones al momento</a> · "
+            + "<p><a href='/en-vivo/decisiones'>Ver decisiones PAPER</a> · "
             "<a href='/analitica/salidas'>Revisar salidas</a></p></section>")
 
 
-def _tenure(p):
-    from rc6_shadow_runtime.tenure import read
-    from ak_byma_calendar import ANIOS_AUDITADOS
-    calendar = ", ".join(str(y) for y in sorted(ANIOS_AUDITADOS))
-    start = ("<section class='panel' id='investment-tenure'><h2>Tenencias a plazo · SHADOW</h2>"
-             "<p>Contado BYMA a 1, 3 y 12 meses. Cada prueba sigue un lote mínimo por identidad y plazo, "
-             "con un tope por caso según el capital de referencia de su moneda. Son escenarios alternativos, "
-             "sin caja compartida. No se suman como cartera. El motor intradiario conserva sus salidas.</p>"
-             "<p>La prueba requiere un negocio y un libro vigentes de IOL para el mismo contrato. "
-             "Es independiente de la señal y de la cantidad de muestras de Scalping. "
-             "Compra al ask y valuación al bid con dos puntos básicos por lado y "
-             "costos PAPER sin bonificación. Salida en el primer libro comparable de rueda desde el aniversario. "
-             "Resultado de precio, sin dividendos, ajustes societarios ni reinversión. Cada marca conserva su hora.</p>"
-             f"<p>Años de calendario operativo acreditados · {e(calendar)}. Una revisión posterior espera "
-             "un calendario válido y datos comparables. La fecha prevista no garantiza la liquidación.</p>"
-             "<a href='/trading?family_view=motores&amp;family=FCI'>Tenencias FCI por cuotaparte y rescate</a>")
-    report = read(p.shadow_root, p.now)
-    if not report:
-        return start + notice("Sin corte SHADOW de tenencias conciliado con este release.") + "</section>"
-    if report.get("prospective_intraday_replay")=="NO_VERIFICADO_NO_DURABLE_OPEN_INPUT":
-        start += notice("Cierre SHADOW: se conserva el historial de casos; no se observaron ni reconstruyeron "
-                        "libros de rueda omitidos. Nuevas oportunidades intradía: no verificadas.")
-    elif report.get("prospective_intraday_replay")=="AVAILABLE_DURABLE_OPEN_INPUT":
-        start += notice("Los casos existentes vencidos se evalúan al cierre con libros originales de rueda. "
-                        "No acredita nuevas oportunidades intradía ni operaciones PAPER.")
-    elif report.get("prospective_intraday_replay")=="NO_VERIFICADO_DEFERRED_INPUT_GAPS":
-        start += notice("La reproducción de observaciones originales de los casos vencidos tiene brechas; "
-                        "la cobertura no está verificada. Los resultados faltantes no se reconstruyen.")
-    f = p.filters
-    duration = int(f["horizonte"])
-    labels = {"MARKET_CLOSED": "fuera de rueda", "AMBIGUOUS": "identidad repetida",
-              "NO_ELIGIBLE_BOOK": "sin libro conciliado en la lectura", "TENURE_DEPTH": "sin profundidad",
-              "TENURE_CONTRACT": "contrato ausente o distinto", "TENURE_COST": "costo sin acreditar",
-              "TENURE_BOOK": "libro o mercado no apto", "TENURE_GRID": "grilla sin vigencia",
-              "SIZE_OR_CAPACITY": "caso fuera del presupuesto anterior", "CHANGED_CONTRACT": "cambio contractual",
-              "TENURE_CAPITAL": "identidades cuyo lote supera el capital por caso",
-              "TENURE_CAPACITY": "identidades sin espacio en el registro de seguimiento",
-              "INVALID_INPUT": "dato inválido"}
-    issues = " · ".join(f"{e(labels.get(k, k))} ({e(n)})" for k, n in sorted(report["issues"].items()))
-    selected = []
-    for r in report["cases"].values():
-        if r["months"] != duration:
-            continue
-        if any(f.get(k) and str(f[k]).upper() != val for k, val in
-               zip(("q", "family", "market", "currency", "settlement"), r["identity"])):
-            continue
-        selected.append(r)
-    cards = []
-    for r in sorted(selected, key=lambda x: x["identity"])[:20]:
-        symbol, family, market, currency, settlement = r["identity"]
-        buy, mark = r["entry"], r["mark"]
-        state = "Salida simulada" if r["state"] == "CLOSED" else "Última marca · sin realizar"
-        cards.append(f"<details><summary>{e(symbol)} · {e(currency)} · {e(settlement)} · {state} "
-                     f"· {_amount(r['net'])} {e(currency)}</summary><p>{e(family)} · {e(market)} · "
-                     f"{e(r['qty'])} unidades. Tope {_amount(r['cap'])} {e(currency)}. "
-                     f"Primera salida posible desde {e(r['due'])}.</p>"
-                     f"<p>Entrada {e(clock_text(buy['at']))} · precio {e(buy['price'])} · "
-                     f"costo {e(buy['fee'])} · desembolso {e(buy['cash'])} {e(currency)}.</p>"
-                     f"<p>{state} · libro {e(clock_text(mark['book_at']))} · precio {e(mark['price'])} "
-                     f"· costo {e(mark['fee'])} · importe {e(mark['cash'])} {e(currency)}. "
-                     f"Variación neta {_amount(r['net_pct'], percent=True)}. Libros {e(r['observations'])}.</p></details>")
-    months_text = "1 mes" if duration == 1 else f"{duration} meses"
-    count_text = "1 caso" if len(selected) == 1 else f"{len(selected)} casos"
-    capacity = (f"<p>Identidades registradas {e(report['reserved_identities'])}/{e(report['identity_capacity'])}. "
-                "Cada identidad reserva sus tres plazos, incluso después del cierre. "
-                "El límite corresponde al historial SHADOW.</p>"
-                if "reserved_identities" in report and "identity_capacity" in report else "")
-    return (start + capacity + f"<p>Corte {e(clock_text(report['as_of']))} · identidades de contado en catálogo apto "
-            f"{e(report['eligible_identities'])} · casos actualizados en todos los plazos {e(report['updates'])}.</p>"
-            + (f"<p>Exclusiones por identidad antes de abrir y por caso al revisar · {issues}.</p>" if issues else "")
-            + f"<p>Selección de {months_text} · {count_text}. Usá los filtros de series por símbolo, "
-            "familia, mercado, moneda y plazo para acotar la consulta.</p>"
-            + ("<p>Se muestran los primeros 20 por identidad.</p>" if len(selected) > 20 else "")
-            + "".join(cards) + "</section>")
 
 
 def investment_desk(p):
-    return ("<section class='panel' id='investment-desk'><h2>Cartera e inversión · PAPER / SHADOW</h2>"
+    return ("<section class='panel' id='investment-desk'><h2>Cartera e inversión · PAPER</h2>"
             "<p>Separá el efectivo que vas a necesitar del capital que admite pérdidas. "
             "El estudio de una inversión requiere una decisión propia antes de entrar. "
             "Una operación intradiaria en pérdida conserva sus límites de riesgo.</p>"
             "<nav class='pager'><a class='button' href='/trading'>Volver a Trading</a>"
             "<a class='button' href='#investment-screen'>Series</a>"
-            "<a class='button' href='#investment-tenure'>Tenencias</a>"
             "<a class='button' href='#investment-goal'>Meta</a>"
             "<a class='button' href='#investment-costs'>Costos y cierres</a>"
             "<a class='button' href='#investment-families'>Familias</a></nav></section>"
-            + _cash(p) + _series(p) + _tenure(p) + _GOAL + _trading(p) + _families(p))
+            + _cash(p) + _series(p) + _GOAL + _trading(p) + _families(p))

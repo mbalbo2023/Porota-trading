@@ -86,9 +86,9 @@ def test_scheduler_uses_multiple_evidence_sources_and_news_off(monkeypatch):
     monkeypatch.setenv('PAPER_NEWS_INGEST_ENABLED','false')
     # module cadence is import-time; verify semantic helper directly and multi-source separately.
     assert sched._news_cadence_seconds()==12*3600
-    rows=sched.internal_rows([],source_sync_rows=[{'source':'PPI_PRODUCTION_HISTORY','last_attempt_at':'2026-09-03T10:00:00+00:00','last_success_at':'2026-09-03T10:00:00+00:00','status':'OK'}],contract_run_rows=[{'job_key':'CONTRACT_EVIDENCE_CAUCIONES','started_at':'2026-09-03T10:00:00+00:00','finished_at':'2026-09-03T10:00:01+00:00','state':'OK'}])
+    rows=sched.internal_rows([],source_sync_rows=[{'source':'BYMA_STRUCTURED_CAPTURE','last_attempt_at':'2026-09-03T10:00:00+00:00','last_success_at':'2026-09-03T10:00:00+00:00','status':'OK'}],contract_run_rows=[{'job_key':'CONTRACT_EVIDENCE_CAUCIONES','started_at':'2026-09-03T10:00:00+00:00','finished_at':'2026-09-03T10:00:01+00:00','state':'OK'}])
     by={r['key']:r for r in rows}
-    assert by['PPI_PRODUCTION_HISTORY']['evidence_table']=='source_sync'
+    assert by['BYMA_STRUCTURED_CAPTURE']['evidence_table']=='source_sync'
     assert 'CONTRACT_EVIDENCE_CAUCIONES' not in by
     assert 'CONTRACT_EVIDENCE_CAUCIONES' in {job.key for job in sched.INTERNAL_JOBS}
     assert sched._is_active_scope_job('CONTRACT_EVIDENCE_CAUCIONES') is False
@@ -120,7 +120,10 @@ def test_navigation_and_system_sections_and_vivo_contract():
     import bg_paper_dashboard as dashboard
 
     ux.assert_ux_invariants()
-    assert '/scalping' in [x.href for x in ux.TOP_NAV] and '/validacion' in [x.href for x in ux.TOP_NAV]
+    hrefs = [x.href for x in ux.TOP_NAV]
+    assert '/scalping' in hrefs and '/validacion' not in hrefs
+    import o_dashboard
+    assert {route.path for route in o_dashboard.app.routes}.isdisjoint({'/validacion', '/sistema/validacion'})
     dash=Path(__file__).parents[1].joinpath('bg_paper_dashboard.py').read_text()
     assert [key for key, _ in dashboard.SYSTEM_SECTIONS] == [
         'introspeccion', 'salud', 'scheduler', 'backups',
@@ -135,6 +138,7 @@ def test_navigation_and_system_sections_and_vivo_contract():
     assert '4. Scalping' not in live and '5. Motores / workers' not in live
     assert dashboard.top_nav_html().count("href='/scalping'") == 1
     assert dashboard.top_nav_html().count("href='/sistema'") == 1
+    assert "href='/validacion'" not in dashboard.top_nav_html()
 
 def test_trusted_browser_wrapper_has_no_credential_login():
     root=Path(__file__).parents[1]

@@ -13,7 +13,7 @@ import pytest
 from be_paper_engine import D, PaperBroker, PaperStore
 import rc6_local_eod_history as local
 from tests.test_rc6_convergence_core_admission import AT, quote
-from tests.test_rc6_issue600_regressions import source, sample, NOW
+from tests.fixtures.rc6_local_eod import source, sample, NOW
 
 
 def signal(tmp_path, *, step=60, older_regular=False):

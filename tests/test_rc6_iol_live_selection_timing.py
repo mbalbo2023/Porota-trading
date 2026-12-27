@@ -2,10 +2,6 @@ from datetime import datetime, timedelta, timezone
 
 from bf_production_paper_observer import _iol_activity_order
 from rc6_iol_trade_stream import IOLTradeStreamPool, _receive
-from rc6_shadow_runtime import cold_audit
-from rc6_shadow_runtime.persistence import (
-    EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest, read_live_selection,
-)
 
 
 NOW = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
@@ -125,50 +121,14 @@ def test_slow_scanner_cycle_reads_queued_trade_without_waiting(monkeypatch):
     assert cursor == 8 and pending == (row,)
 
 
-def test_live_selection_remains_bounded_and_independent_of_missing_archive(tmp_path, monkeypatch):
-    sha, tree = "a" * 40, "b" * 40
-    monkeypatch.setenv("POROTA_BUILD_SHA", sha)
-    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", tree)
-    report = {"as_of": NOW.isoformat(), "status": "SHADOW_OBSERVING", "phase": "OPEN",
-              "mode": "SHADOW", "source_database_effect": "READ_ONLY",
-              "factual_execution": "NOT_CALLED", "real_routes": "NOT_CALLED", "real_orders_sent": 0,
-              "provider_requests": 0, "engines": {}}
-    with EvidenceFiles(tmp_path) as files:
-        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": report,
-                    "sha256": digest(report), "source_sha": sha, "source_tree": tree})
-    assert read_live_selection(tmp_path, as_of=NOW)["state"] == "LIVE_SELECTION"
-    assert read_live_selection(tmp_path, as_of=NOW + timedelta(seconds=121))["state"] == "UNAVAILABLE"
-    monkeypatch.setenv("POROTA_BUILD_SHA", "c" * 40)
-    assert read_live_selection(tmp_path, as_of=NOW)["state"] == "UNAVAILABLE"
 
 
-def test_shadow_publishes_live_selection_without_opening_cold_archive(tmp_path, monkeypatch):
-    from rc6_shadow_runtime.worker import ShadowRuntime
-    from tests.test_rc6_shadow_runtime_wiring import make_store, OPEN, PRE
-
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setenv("POROTA_BUILD_SHA", "a" * 40)
-    monkeypatch.setenv("POROTA_CANDIDATE_TREE_SHA", "b" * 40)
-    store, _ = make_store(tmp_path, count=2)
-    worker = ShadowRuntime(store.path, evidence_root=tmp_path / "shadow", source_roots=[],
-                           spool_audit=True, defer_audit=True)
-
-    def reject_cold_access(*args, **kwargs):
-        raise AssertionError("The intraday planner opened the COLD archive")
-
-    monkeypatch.setattr(cold_audit, "Directory", reject_cold_access)
-    worker.tick(PRE, live_selection=True)
-    report = worker.tick(OPEN, live_selection=True)
-    assert report["status"] == "SHADOW_OBSERVING"
-    assert read_live_selection(worker.root, as_of=OPEN)["report"] == report
-    assert set(report["engines"]) == {"EQUITY_SPOT", "SCALPING"}
-    assert not (worker.root / "CURRENT.json").exists()
 
 
 def test_iol_live_read_keeps_ready_identities_and_fresh_snapshot_window(tmp_path):
     from dataclasses import replace
     from rc6_dynamic_universe.runtime import read_runtime
-    from tests.test_rc6_shadow_runtime_wiring import make_store, quote
+    from tests.rc6_paper_selector_fixtures import make_store, quote
 
     store, assets = make_store(tmp_path, count=2)
     with store.connect() as connection:
@@ -194,7 +154,7 @@ def test_iol_live_read_keeps_ready_identities_and_fresh_snapshot_window(tmp_path
 def _snapshot_read_fixture(tmp_path):
     from dataclasses import replace
     from bs_instrument_contracts import InstrumentContract
-    from tests.test_rc6_shadow_runtime_wiring import make_store, quote
+    from tests.rc6_paper_selector_fixtures import make_store, quote
     from decimal import Decimal
     store, assets = make_store(tmp_path, count=2)
     asset = assets[0]

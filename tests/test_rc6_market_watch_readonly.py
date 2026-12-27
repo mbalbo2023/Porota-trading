@@ -419,7 +419,7 @@ class MonitorContracts(unittest.TestCase):
             connection.execute("DROP TABLE paper_events")
             connection.execute("""CREATE TABLE paper_events(
                 id INTEGER PRIMARY KEY, event_type TEXT, event_at TEXT, detail TEXT)""")
-            connection.execute("""CREATE INDEX idx_shadow_event_type_at_jd
+            connection.execute("""CREATE INDEX idx_rc6_paper_event_type_at_jd
                 ON paper_events(event_type, julianday(event_at))""")
             connection.executemany("INSERT INTO paper_events VALUES(NULL,?,?,?)", [
                 ("PPI_GATEWAY_HOLD", NOW.isoformat(), "ProductionAuthResponseError"),

@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
 from rc6_dynamic_universe import iol_capacity as capacity
 
 

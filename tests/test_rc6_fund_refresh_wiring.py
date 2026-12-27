@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from scripts import rc6_iol_shadow_collect as collector
+from scripts import rc6_iol_observation_collect as collector
 from scripts import rc6_source_cycle_dispatch as dispatch
 
 

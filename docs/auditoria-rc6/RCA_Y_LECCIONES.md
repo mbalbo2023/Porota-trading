@@ -1,5 +1,7 @@
 # RCA y lecciones de Porota RC6
 
+**Cortes anteriores:** los registros fechados son evidencia y lecciones históricas. La decisión de retiro del 27-12 prevalece; las rutas, motores y gates antiguos no constituyen instrucciones vigentes.
+
 ## Índice de aprendizaje y seguimiento (no autoridad operativa)
 
 - [Índice de autoridad actual](../ACTIVE_DOCUMENTATION.md); [original exacto del índice de noviembre](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/RCA_Y_LECCIONES.md).
@@ -199,3 +201,59 @@ ningún Predeploy hasta convergencia y estabilización.
 **FIX → GUARD:** retirar completamente la mutación/importe `logging` del validador local (`read_json`, `resolve_capacity_policy`, dependencias pure no emiten logs); no suprimir temporalmente con `try/finally`, porque silenciaría warnings concurrentes. Preservar CLI offline y rechazo sanitizado, output exclusivo 0600, no adquisición/red/órdenes; `bv_paper_runtime.py` y test de valoración sin cambios. Seis regresiones parametrizadas prueban warning independiente durante y después de éxito, JSON inválido y output existente, con niveles caller NOTSET/INFO y sin alterar threshold; fixture restaura estado para que el propio RED no contamine otros tests. Séptimo test verifica subprocess error tipado sin contenido/archivo nuevo. Antes del fix: 6 RED/1 PASS, log `5fe7835363d08dfa68b2d7ac45148704613f34bee54c234cc86551924874deab`. Después, prueba conjuntamente módulos completos de entradas retiradas, valoración y checkout de CI: 109 PASS, cero fallos/errors/skips; JUnit SHA256 `347d3e5f4ca372c7417a5eea377177163cc67b4d17d19b4a68761597d3482adc`. No se toca el presupuesto SQLite ni se debilita la regresión que encontró el incidente. Evitar globales de logging en librerías/CLI importables; las pruebas deben acreditar ausencia de efectos sobre otros callers, incluso durante la llamada.
 
 **EVIDENCIA/LÍMITE:** incluir este fix en el único sucesor Stage8 del PR #1456 (candidato previo congelado `ae3b921dbcb949a2f43e59d4863bbd481bd029b7`). CI hospedada exacta pendiente; no sumar pruebas focales solapadas. SOURCE_BRIDGE_HOLD: no construir artefacto, no Predeploy ni Deploy, no acceso a host/llaves, físico NO_VERIFICADO.
+
+## 27-12-2026 — Dependencias operativas obsoletas, duplicación y CI
+
+- **ERROR/RCA:** el selector PAPER mantenía dependencia directa de un
+  motor auxiliar, y el informe de decisiones podía calcular hipótesis
+  durante una lectura. El resultado analítico volvía a evaluar la misma
+  captura. Controles de CI aún exigían módulos/servicios antiguos.
+- **FIX:** núcleo de selección PAPER independiente y cierre contrafáctico
+  versionado desde captura factual; topología objetivo de dos servicios;
+  lectores únicamente de cierre publicado. Retiro de rutas/roles sin
+  destruir información de auditoría.
+- **GUARD/TEST:** calendario posrueda con cierre acreditado de cada mercado,
+  idempotencia diaria y prohibición de evaluación en lectura; comparación
+  diferencial de PAPER, test negativo de rutas y referencias retiradas, CI
+  con codec nativo exacto. El manifiesto de pruebas históricas se revisa por
+  identidad y se migran los tests mixtos de seguridad y funcionalidad.
+- **EVIDENCIA:** continuidad en [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8122724777).
+  Candidato todavía en etapa fuente local. CI integral/navegador/artefacto y
+  runtime del retiro completo: NO_VERIFICADO. Predeploy y Deploy en HOLD.
+  El retiro de un módulo no constituye evidencia de baja física ni de ahorro
+  de recursos.
+
+- **Nuevo alcance:** se retira la auditoría de hitos M0–M11, sus productores,
+  contratos UI y regímenes de notificación. La verificación de seguridad y
+  el control físico independiente por familia permanecen. No confundir
+  eliminación de una campaña de auditoría con reducción de calidad.
+  Registro: [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8122888377).
+
+- **ERROR → RCA (autoridad CI/CD):** la fase fuente en HOLD conservaba un
+  disparador de Predeploy vinculado a una rama histórica; el guard exigía
+  ese mismo contrato para no producir builds durante la transición. La
+  eliminación de código también dejó discrepancias de huellas de cuatro
+  workflows y una etapa de host retirada en la lista de scopes permitidos.
+  El problema es de acoplamiento entre transición, autoridad y catálogo,
+  no de un runner que requiera reintentos.
+  **FIX → GUARD:** el workflow de Predeploy en HOLD sólo declara despacho
+  manual con SHA base/candidato explícitos, ningún evento PR/push, y el
+  job de artefacto conserva `if: false`. Quitar el scope exclusivo de la
+  etapa retirada, preservar el mutex de promoción y las huellas originales
+  de compacción, y fijar una revisión de custodia separada para las cuatro
+  modificaciones. El guard rechaza cambios de su propia custodia, la
+  restauración del disparador histórico, el fan-out en main y la activación
+  accidental. **TEST → EVIDENCIA:** 67 regresiones de autoridad workflow
+  exitosas localmente (`ebf603a8b`); CI hospedada del retiro íntegro y
+  activación de release en main todavía NO_VERIFICADO. No se disparó
+  ningún Predeploy, ni se modificó el Droplet.
+- **ERROR → RCA (dependencia transitiva):** un lector/servicio de aprendizaje
+  factual puede importar indirectamente el evaluador contrafáctico a través
+  de funciones de almacenamiento compartidas. La prueba de import directo
+  no detectaba la ruta completa. **GUARD:** frontera estricta de imports
+  posibles desde PAPER incluyendo inicializadores de paquetes e imports
+  dinámicos no resueltos, sin deuda aceptada para llegar a la autoridad
+  posrueda; cada fallo informa un camino testigo. Siete regresiones
+  sintéticas verdes (`f552fdc51`); la prueba de producto es bloqueante y
+  no se certifica hasta que la ruta se elimine. No confundir grafo estático
+  con ejecución física.

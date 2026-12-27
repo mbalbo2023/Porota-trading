@@ -8,7 +8,6 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -27,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, LEGACY
 from rc6_trader_dashboard.projection import Store, TZ
 from rc6_trader_dashboard.routes import build_page
+from fastapi import HTTPException
 from scripts import rc6_dashboard_playwright_postdeploy as visual
 
 RELEASE_PROVIDER = "IOL_REST"
@@ -44,7 +44,7 @@ def release_fixture(temporary):
         raise ValueError(f"Release browser gate requires {RELEASE_PROVIDER}, received {provider!r}")
     environment = {"POROTA_RC6_MARKET_PROVIDER": provider,
                    "POROTA_SHADOW_RUNTIME_ROOT": str(Path(temporary) / "shadow")}
-    # SQLite, the SHADOW publisher and every request use the same weekday OPEN cut.
+    # SQLite and every request use the same weekday OPEN cut.
     with patch.dict(os.environ, environment), patch("rc6_trader_dashboard.routes.Store", partial(Store, now=module.NOW)):
         database = module.database.__wrapped__(Path(temporary))
         with sqlite3.connect(database) as db:
@@ -64,15 +64,15 @@ def release_fixture(temporary):
 
 
 @contextmanager
-def serve_fixture(database, *, slow_navigation=False, validation_script_sent=None):
+def serve_fixture(database, *, slow_navigation=False, safety_script_sent=None):
     delayed = Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
-            if slow_navigation and parsed.path == "/sistema/validacion" and not delayed.is_set():
+            if slow_navigation and parsed.path == "/sistema/evidencia" and not delayed.is_set():
                 # Reproduce an expensive document response after an immediate
-                # menu click, as seen on the installed validation dashboard.
+                # menu click, as seen on the installed safety dashboard.
                 delayed.set()
                 sleep(2.2)
             if parsed.path == "/health":
@@ -83,7 +83,16 @@ def serve_fixture(database, *, slow_navigation=False, validation_script_sent=Non
                 return
             else:
                 params = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
-                payload, headers = build_page(parsed.path, params, database)
+                try:
+                    payload, headers = build_page(parsed.path, params, database)
+                except HTTPException as exc:
+                    body = json.dumps({"detail": exc.detail}).encode()
+                    self.send_response(exc.status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 headers["Content-Type"] = "text/html; charset=utf-8"
             body = payload.encode("utf-8")
             self.send_response(200)
@@ -91,15 +100,15 @@ def serve_fixture(database, *, slow_navigation=False, validation_script_sent=Non
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            if validation_script_sent is not None and self.path == "/sistema/validacion":
-                # The M0 button can be painted before the trailing delegated click handler arrives.
+            if safety_script_sent is not None and self.path == "/sistema/evidencia":
+                # Exercise a partially delivered safety document before its trailing script arrives.
                 controls, tag, script = body.rpartition(b"<script>")
-                assert tag and b"validation-M0-dialog" in controls
+                assert tag and b"evidencia-ordenes-reales" in controls
                 self.wfile.write(controls)
                 self.wfile.flush()
                 sleep(1.6)
                 self.wfile.write(tag + script)
-                validation_script_sent.set()
+                safety_script_sent.set()
             else:
                 self.wfile.write(body)
 
@@ -116,7 +125,7 @@ def serve_fixture(database, *, slow_navigation=False, validation_script_sent=Non
             thread.join()
 
 
-def trading_case(page, database, provider, auth_status, *, shadow=False):
+def trading_case(page, database, provider, auth_status):
     html, _ = build_page("/en-vivo", {}, database)
     page.set_content(html)
     label = "Autenticación IOL REST" if provider == RELEASE_PROVIDER else "Autenticación PPI"
@@ -124,7 +133,7 @@ def trading_case(page, database, provider, auth_status, *, shadow=False):
     assert auth.count() == 1 and auth.is_visible(), f"En Vivo did not display {label}"
     status = auth.locator("[data-status]").get_attribute("data-status")
     assert status == auth_status, f"{label}: {status!r} instead of {auth_status!r}"
-    html, _ = build_page("/trading", {"family_view": "shadow"} if shadow else {}, database)
+    html, _ = build_page("/trading", {}, database)
     page.set_content(html)
     assert page.locator("#operational-strip").count() == 0
     return {"market_provider": provider, "authentication_label": label, "authentication_status": status}
@@ -133,8 +142,8 @@ def trading_case(page, database, provider, auth_status, *, shadow=False):
 def measure_strategy_reason(page, source):
     assert page.locator(".source-line").filter(has_text=source).count() == 1, source
     row = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="ACCIONES", exact=True))
-    assert row.count() == 1 and row.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
-    cell = row.locator("td[data-label='Estado de estrategia'] [data-status='NO_VERIFICADO']")
+    assert row.count() == 1
+    cell = row.locator("td[data-label='Motivo observado del corte']")
     reason = cell.get_by_text(STRATEGY_REASON, exact=True)
     assert reason.count() == 1 and reason.is_visible(), f"Missing visible strategy reason in {source}"
     geometry = []
@@ -155,61 +164,31 @@ def measure_strategy_reason(page, source):
 
 def require_strategy_reason_wrap(page, database, now):
     from co_market_sessions_hf6 import byma_paper_spot_phase
-    from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
-    from rc6_shadow_runtime.selection_measurements import selection_measurements
+    from rc6_trader_dashboard.datasets import paper_family_activity
 
     assert byma_paper_spot_phase(now) == "OPEN"
-    report = {"as_of": now.isoformat(), "phase": "OPEN", "status": "SHADOW_OBSERVING", "mode": "SHADOW",
-              "source_database_effect": "READ_ONLY", "factual_execution": "NOT_CALLED",
-              "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0}
-    stress = {"status": "NO_VERIFICADO", "status_reason": STRATEGY_REASON}
-    archive = {**report, "family_routing": [
-        {"family": "ACCIONES", "strategy": "Equity", "entry_authority": False, **stress},
-        {"family": "BONOS", "strategy": "Debt", "status": "OBSERVE_ONLY", "entry_authority": False},
-    ]}
-    status = {**report, "configuration_fingerprint": "c"*64, "report_digest": digest(archive)}
-    root = database.parent / "strategy-proof"
-    env = {"POROTA_SHADOW_RUNTIME_ROOT": str(root), "POROTA_BUILD_SHA": "a"*40, "POROTA_CANDIDATE_TREE_SHA": "b"*40}
-    with patch.dict(os.environ, env), EvidenceFiles(root) as files:
-        # A legacy live receipt is intentionally NOT a committed SHADOW cut.
-        # It must neither fill the PAPER table nor fabricate SHADOW routing.
-        live = {**report, "engines": {name: {"telemetry": []} for name in ("EQUITY_SPOT", "SCALPING")}}
-        live["selection_measurements"] = selection_measurements(live)
-        equity = next(item for item in live["selection_measurements"]["families"] if item["family"] == "ACCIONES")
-        equity.update(status="HOT", status_reason="LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE")
-        files.write(LIVE_SELECTION_FILE, {"schema": LIVE_SELECTION_SCHEMA, "report": live, "sha256": digest(live),
-                    "source_sha": env["POROTA_BUILD_SHA"], "source_tree": env["POROTA_CANDIDATE_TREE_SHA"]})
+    root = database.parent / "retired-receipt-canary"
+    root.mkdir(exist_ok=True)
+    (root / "CURRENT.json").write_text('{"generation_id":"RETIRED_RECEIPT_CANARY"}')
+    with patch.dict(os.environ, {"POROTA_SHADOW_RUNTIME_ROOT": str(root)}):
         paper = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
         table = page.get_by_role("table", name="Seguimiento PAPER por familia", exact=True)
         assert table.is_visible() and table.locator("td[data-label='Familia']").count() == 10
-        assert page.get_by_text("LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE", exact=True).count() == 0
-        assert page.get_by_role("link", name="Ver observación SHADOW", exact=True).get_attribute("href") == "/trading?family_view=shadow"
-        missing = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
-        heading = "Aptitud del catálogo por familia"
-        note = "El worker SHADOW aún no publicó una generación comprometida. Se muestra la aptitud del catálogo."
-        assert page.get_by_role("heading", name=heading, exact=True).is_visible()
-        assert page.get_by_text(note, exact=True).is_visible()
-        assert page.locator("td[data-label='Estado de estrategia']").count() == 0
-        missing.update(source=heading, reason=note, strategy_cells=0, legacy_live_selection_ignored=True)
+        assert page.get_by_text("RETIRED_RECEIPT_CANARY", exact=True).count() == 0
+        assert page.locator("a[href*='family_view=shadow'],a[href*='family_view=motores']").count() == 0
 
-        # Only the committed analytical receipt owns this view, independently
-        # of the operational provider and of the old live selector receipt.
-        files.write("status.json", status)
-        files.publish_generation(archive, status)
-        with patch.dict(os.environ, {"POROTA_RC6_MARKET_PROVIDER": "PPI"}):
-            ppi = trading_case(page, database, "PPI", "OK")
-            ppi.update(measure_strategy_reason(page, "CURRENT.json · committed SHADOW generation"))
+        # A factual PAPER family receipt deliberately includes the established
+        # long no-authority explanation to exercise text wrapping, not a model.
+        def with_reason(projection):
+            result = paper_family_activity(projection)
+            next(row for row in result.rows if row["family"] == "ACCIONES")["reason"] = STRATEGY_REASON
+            return result
 
-        iol = trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO", shadow=True)
-        iol.update(measure_strategy_reason(page, "CURRENT.json · committed SHADOW generation"))
-        assert page.get_by_text("LEGACY_LIVE_SELECTION_MUST_NOT_OVERRIDE", exact=True).count() == 0
-        bonds = page.locator("tr[data-row]").filter(has=page.get_by_role("cell", name="BONOS", exact=True))
-        status = bonds.locator("td[data-label='Estado de estrategia'] [data-status]")
-        assert status.count() == 1 and status.get_attribute("data-status") == "OBSERVE_ONLY"
-        assert bonds.locator("td[data-label='Autoridad de entrada']").inner_text() == "No"
-        iol["observed_family_control"] = {"family": "BONOS", "status": "OBSERVE_ONLY", "entry_authority": False}
-    return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(), "paper_family_default": paper,
-            "iol_without_committed_shadow": missing, "iol_committed_shadow": iol, "ppi_committed_control": ppi}
+        with patch("rc6_trader_dashboard.views_trading.paper_family_activity", with_reason):
+            trading_case(page, database, RELEASE_PROVIDER, "NO_VERIFICADO")
+            paper.update(measure_strategy_reason(page, "Escáner PAPER IOL y catálogo"))
+    return {"market_provider": RELEASE_PROVIDER, "phase": "OPEN", "as_of": now.isoformat(),
+            "paper_family_default": paper, "retired_receipt_canary_excluded": True}
 
 
 def require_journal_session(page, origin, today):
@@ -311,66 +290,6 @@ def require_daily_volume(page, path, now, proof):
         proof["reconciled"] = True
 
 
-def require_family_execution(page, origin, root):
-    """Compare each opened family dialog with its exact offline worker receipt."""
-    from rc6_shadow_runtime import family_execution
-    from rc6_shadow_runtime.persistence import EvidenceFiles, digest
-
-    reviewed = datetime(2026, 12, 5, 22, tzinfo=timezone.utc)
-    environment = {"POROTA_SHADOW_RUNTIME_ROOT": str(root), "POROTA_BUILD_SHA": "a" * 40,
-                   "POROTA_CANDIDATE_TREE_SHA": "b" * 40}
-    result = {}
-    with patch.dict(os.environ, environment), patch("rc6_trader_dashboard.routes.Store", partial(Store, now=reviewed)):
-        with EvidenceFiles(root) as files:
-            published = family_execution.publish(files, {}, reviewed, "isolated-browser-fixture")
-        page.goto(origin + "/trading", wait_until="domcontentloaded")
-        visual.audit_family_execution(page, origin, result, installed=False)
-        symbol = next(r["instrument"] for r in published["rows"] if r["family"] == "FCI" and r["state"] == "CLOSED")
-        page.set_viewport_size({"width": 360, "height": 780})
-        page.goto(origin + "/universo/familias?family_view=motores&family=FCI")
-        page.get_by_role("searchbox", name="Buscar instrumento", exact=True).fill(symbol)
-        page.get_by_label("Estado de la simulación", exact=True).select_option("CLOSED")
-        with page.expect_navigation(wait_until="domcontentloaded"):
-            page.get_by_role("button", name="Filtrar resultados", exact=True).click()
-        row = page.locator("#family-cases tr[data-row]")
-        assert row.count() == 1 and row.locator("td[data-label='Instrumento']").text_content() == symbol
-        button = row.get_by_role("button", name=f"Detalle fila 1 · {symbol}", exact=True)
-        button.click()
-        dialog = row.get_by_role("dialog")
-        assert dialog.is_visible() and dialog.locator("dd data").count() >= 3
-        assert page.evaluate("Math.max(document.body.scrollWidth,document.documentElement.scrollWidth) <= innerWidth")
-        page.keyboard.press("Escape")
-        assert button.evaluate("b => document.activeElement === b")
-    proof = result["family_execution"]
-    proof["mobile_filter_and_dialog"] = True
-    assert proof["state"] == "ARTEFACTO_VALIDADO"
-    for family, pages in proof["families"].items():
-        assert all((view["date_art"], view["market_phase"], view["generation_id"]) ==
-                   ("2026-12-05", "CLOSED", digest(published)) for view in pages)
-        samples = [sample for view in pages for sample in view["rows"]]
-        assert len(samples) == sum(row["family"] == family for row in published["rows"])
-        for sample in samples:
-            matches = [r for r in published["rows"] if r["family"] == family and r["state"] == sample["state"]
-                       and hashlib.sha256(r["reference"].encode()).hexdigest() == sample["reference_sha256"]]
-            assert len(matches) == 1 and sample["instrument"] == matches[0]["instrument"]
-            for key in ("currency", "reason", "basis", "source_at", "entry_at", "exit_at",
-                        "entry_valuation_date", "exit_valuation_date", "entry_cash", "exit_cash", "net_pnl"):
-                assert sample.get(key) == matches[0].get(key), (family, key)
-            if family == "FCI":
-                for key in ("valuation_basis", "broker_symbol", "broker_symbol_context", "valuation_date",
-                            "observed_nav_known_at", "last_iol_read_at", "expected_valuation_date",
-                            "channel_settlement_days", "class_settlement_days"):
-                    assert sample.get(key) == matches[0].get(key), (sample["instrument"], key)
-        if family == "LETRAS":
-            assert samples and all(s["state"] == "HOLD" and s["reason"] in {
-                "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED", "FI_SHADOW_EXACT_IDENTITY_REQUIRED"} for s in samples)
-            assert all(s.get("entry_cash") is None and s.get("exit_cash") is None and s.get("net_pnl") is None
-                       for s in samples), "Missing letter inputs cannot become a closed economic replay"
-        else:
-            assert any(s["state"] == "CLOSED" and s["basis"] == "HISTORICAL_REPLAY" for s in samples), family
-    return proof
-
-
 def run_exact(output, channel):
     from playwright.sync_api import sync_playwright
 
@@ -380,20 +299,19 @@ def run_exact(output, channel):
               "market_provider": os.environ.get("POROTA_RC6_MARKET_PROVIDER", RELEASE_PROVIDER)}
     try:
         with tempfile.TemporaryDirectory(prefix="porota-trader-ui-") as temporary, release_fixture(temporary) as (database, now):
-            validation_script_sent = Event()
-            with serve_fixture(database, slow_navigation=True, validation_script_sent=validation_script_sent) as base_url:
+            safety_script_sent = Event()
+            with serve_fixture(database, slow_navigation=True, safety_script_sent=safety_script_sent) as base_url:
                 with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
                     require_daily_volume(browser.new_page(), Path(temporary) / "volume.db", now,
                                          result.setdefault("daily_volume", {}))
                     result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)
                     result["strategy_reason_wrap_widths"] = list(REASON_WIDTHS)
                     result["daily_journal_session"] = require_journal_session(browser.new_page(), base_url, now)
-                    result["family_execution_fixture"] = require_family_execution(browser.new_page(), base_url,
-                                                                                   Path(temporary) / "family-models")
+                    result["retired_routes_fixture"] = visual.audit_paper_only_navigation(browser.new_page(), base_url)
                 visual.navigate(base_url, result, channel=channel)
                 visual.require_full_coverage(result)
-                assert validation_script_sent.is_set(), "The partial validation document was never exercised"
-                navigation = result.get("milestone_navigation", {})
+                assert safety_script_sent.is_set(), "The partial safety document was never exercised"
+                navigation = result.get("paper_safety_navigation", {})
                 assert navigation.get("get_status") == 200 and navigation.get("stage") == "VIEW", navigation
         result["state"] = "ARTEFACTO_VALIDADO"
     finally:

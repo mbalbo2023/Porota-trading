@@ -123,3 +123,15 @@ def test_no_automatic_sqlite_or_containerd_mutation() -> None:
     assert p["sqlite"]["automatic_wal_delete_allowed"] is False
     assert p["docker"]["cleanup_mode"] == "OBSERVE_ONLY"
     assert p["docker"]["manual_containerd_mutation_allowed"] is False
+
+
+def test_disk_policy_scope_is_paper_only_without_relaxing_safety() -> None:
+    p = policy()
+    assert p["mode"] == "PAPER_ONLY"
+    assert p["safety"] == {
+        "required_runtime_mode": "PRODUCTION_PAPER",
+        "required_real_orders_sent": 0,
+        "ppi_watch_must_remain_untouched": True,
+        "active_runtime_images_must_remain_untouched": True,
+        "swap_must_remain_untouched": True,
+    }

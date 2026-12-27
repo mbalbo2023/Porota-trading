@@ -13,7 +13,7 @@ from rc6_fund_nav_history import (ARCHIVE_KNOWN_AT, LEGACY_SCHEMA, SCHEMA, daily
                                   observed_iol_redemption_terms, business_date, required_valuation_date)
 from ak_byma_calendar import es_dia_habil_operativo
 from rc6_iol_family_reference import cash_reference_priority, collect, fund_daily_read_due, funds_reference_due
-from iol_shadow_collector_rc6 import CollectionPolicy
+from iol_market_collector_rc6 import CollectionPolicy
 from tests.test_rc6_iol_migration_offhost import iol_gateway, _scheduled_reference_clients
 
 
@@ -166,7 +166,7 @@ def test_native_conflicting_history_retries_only_the_required_valuation_date(
     rejected = tick(AT, funds_only=True)
     assert rejected["fci_nav_reads"][symbol]["state"] == "READ_FAILED"
     assert symbol not in rejected["fci_nav_histories"]
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(tmp_path))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
     store = SimpleNamespace(path=str(tmp_path / "absent.db"))
     summary = _fci_metadata(store, AT)
     assert summary["nav_histories"] == 0
@@ -290,8 +290,10 @@ def test_missing_cafci_file_keeps_archived_native_data_and_collects_new_marks(io
 
 
 @pytest.mark.parametrize("bars", [[], [bar(price="1.23")]], ids=["empty", "new-price"])
-def test_changed_fund_master_keeps_the_old_series_and_holds_the_symbol(iol_gateway, tmp_path, bars):
-    from rc6_shadow_runtime import fund_execution
+def test_changed_fund_master_keeps_the_old_series_and_holds_the_symbol(iol_gateway, tmp_path, bars, monkeypatch):
+    from be_paper_engine import PaperStore
+    import rc6_fund_paper_runtime as runtime
+    import rc6_paper_family_lifecycle as lifecycle
 
     symbol = "PRCPPEB"
     transport, args, tick = setup_collector(iol_gateway, tmp_path, symbol)
@@ -309,9 +311,26 @@ def test_changed_fund_master_keeps_the_old_series_and_holds_the_symbol(iol_gatew
     read = current["fci_nav_reads"][symbol]
     assert (read["state"], read["stage"], read["reason"]) == (
         "READ_FAILED", "DAILY_BARS", "FCI_DAILY_HISTORY_IDENTITY_CHANGED")
-    decisions = [row for row in fund_execution.evaluate({"IOL_FAMILY_REFERENCE": current}, AT)
-                 if row["instrument"] == symbol and row["basis"] != fund_execution.REPLAY]
-    assert decisions and all(row["state"] == "HOLD" and "entry_cash" not in row for row in decisions)
+    # The native receipt owner—not the retired hypothetical evaluator—rejects
+    # the changed master against the preserved old NAV. Test the real local
+    # lifecycle dispatcher after isolating the unrelated operator gate; no
+    # broker route or financial commit is permitted on this input.
+    with pytest.raises(ValueError, match="FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS"):
+        runtime._native_source(current, symbol, AT)
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(tmp_path))
+    monkeypatch.setattr(runtime, "_native_gate", lambda at: None)
+    monkeypatch.setattr(lifecycle, "_now", lambda: AT.isoformat())
+    store = PaperStore(str(tmp_path / "native-identity-rejected.db"))
+    lifecycle.FamilyPaperExecutor(store)
+    report = {}
+    runtime._native_tick(store, AT, current, report)
+    decision, = [row for row in report["instrument_results"] if row["symbol"] == symbol]
+    assert decision["state"] == "HOLD" and decision["code"] == "FCI_NATIVE_IDENTITY_OR_READ_AMBIGUOUS"
+    assert decision["real_routes_used"] == [] and "entry_cash" not in decision
+    assert decision["nav_value"] == old["marks"]["2026-12-04"]["nav"]
+    assert decision["nav_known_at"] == old["marks"]["2026-12-04"]["known_at"]
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM paper_family_lifecycle_events WHERE family='FCI'").fetchone()
 
 
 def test_a_new_native_listing_does_not_dispute_its_price_against_the_former_fund():
@@ -402,7 +421,10 @@ def test_funds_only_initializes_the_actual_cache_on_a_holiday_and_retains_nav_cl
     current = tick(holiday, funds_only=True)
     assert current["collection_scope"] == "FCI_ONLY"
     assert current["rotation"]["fixed_index"] == 7 and current["rotation"]["option_underlying_index"] == 3
-    assert current["fixed_income_shadow_books"] == prior["fixed_income_shadow_books"]
+    # The old hypothetical-book artifact cannot be republished or become
+    # part of the fund-only factual cache. Retained independent facts survive.
+    assert "fixed_income_shadow_books" not in current
+    assert "fixed_income_shadow_books" not in json.loads(path.read_text())
     assert current["cauciones"]["ARS"][0]["observed_at"] == EARLIER.isoformat()
     assert transport.calls == ["token", symbol, "bars"]
     history = current["fci_nav_histories"][symbol]

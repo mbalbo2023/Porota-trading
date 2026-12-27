@@ -84,7 +84,7 @@ def broker(tmp_path, clock, **changes):
         risk_pct="0.005", max_positions=10, participation="1",
         max_position_pct="1", max_total_exposure_pct="1",
         clock_fn=lambda: clock[0], session_policy=None,
-        require_supervisor=False, ai_mode="OFF", economics_mode="SHADOW",
+        require_supervisor=False, ai_mode="OFF", economics_mode="REPORT_ONLY",
         quote_max_age_seconds=120, trade_max_age_seconds=900,
         daily_loss_pct="5", daily_soft_stop_pct="4",
     )

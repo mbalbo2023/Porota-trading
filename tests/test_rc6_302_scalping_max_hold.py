@@ -61,12 +61,10 @@ def test_review_losing_bid_and_hard_deadline_survive_restart(broker):
     assert D(proof["continuation_net"]) > 0
     assert proof["deadline_at"] == (AT + timedelta(minutes=7)).isoformat()
     assert len(proof["snapshots"]) == 8
-    from tests.test_rc6_spot_horizon import shadow_replay
-    closed_as_of = AT.replace(hour=18,minute=0,second=0).isoformat()
-    original_path = shadow_replay(broker,p["paper_id"],closed_as_of)["path"]
+    original_review = proof.copy()
     restarted = PaperBroker(PaperStore(broker.store.path), session_policy=broker.session_policy)
     assert run(restarted, p, q).state == "OPEN"
-    assert shadow_replay(restarted,p["paper_id"],closed_as_of)["path"] == original_path
+    assert assessment(restarted)["max_hold_review"] == {**original_review, "reason": "INTRADAY_REVALIDATED"}
     later = add(restarted, AT + timedelta(minutes=1), "101.4")
     assert run(restarted, p, later).state == "OPEN"
     last = add(restarted, AT + timedelta(minutes=7), "101.8")
@@ -80,8 +78,8 @@ def test_review_losing_bid_and_hard_deadline_survive_restart(broker):
         assert db.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
         assert [row[0] for row in db.execute("SELECT side FROM paper_fills ORDER BY id")] == ["BUY_SIMULATED", "SELL_SIMULATED"]
         assert not db.execute("SELECT 1 FROM paper_events WHERE event_type='PAPER_SPOT_SHADOW_COMPARISON'").fetchone()
-    comparison = shadow_replay(restarted,p["paper_id"],closed_as_of)["comparison"]
-    assert D(comparison["actual_minus_max_hold_mark"]) == D(comparison["actual_net"]) - D(proof["immediate_exit_net"])
+    closed, = restarted.store.recent_closed()
+    assert D(closed["net_pnl"]) == D(closed["gross_pnl"]) - D(closed["entry_cost"]) - D(closed["exit_cost"])
 
 
 @pytest.mark.parametrize("price,cause", [
@@ -284,21 +282,6 @@ def test_eod_records_signal_evidence_for_missing_bids(broker):
     assert proof["bid_evidence"]["required"] == 8
     assert proof["bid_evidence"]["spaced"] == 0
     assert proof["bid_evidence"]["latest_matches"] is True
-
-
-@pytest.mark.parametrize("path", [{"eod_disposition":"REASSESS_AT_EOD"}, {"max_hold_review":{"samples":15}}])
-def test_fixed_clock_replay_does_not_claim_to_reproduce_a_live_review(tmp_path, path):
-    from tests import test_rc6_shadow_lab_runtime as fixture
-
-    db = fixture.source(tmp_path)
-    before = fixture.warm(db)
-    exit_policy = {"mode":"SIMULATED", "stop_loss_price":"98", "take_profit_price":"105",
-                   "end_of_day":True, "max_hold_minutes":360, **path}
-    fixture.add_entry(db, features={"exit_policy":exit_policy})
-    report, _ = fixture.tick(db, fixture.clock(391), before)
-    names = {variant["policy"] for variant in report["entries"][0]["variants"]}
-    assert "FIXED_CLOCK_BASELINE" in names and "FACTUAL_BASELINE" not in names
-    assert report["source_database_effect"] == "READ_ONLY" and report["real_orders_sent"] == 0
 
 
 def test_etf_carry_admission_never_spends_an_uncertain_intraday_rebate(tmp_path, monkeypatch):

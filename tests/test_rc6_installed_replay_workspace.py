@@ -179,28 +179,29 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
                               ("volume", "ls", "--quiet", "--filter", "name=" + VOLUME)]
 
 
-def test_failed_cold_receipt_preserves_codepoint_and_errno_without_private_values(tmp_path):
+def test_failed_native_receipt_preserves_codepoint_and_errno_without_private_values(tmp_path):
     tree = ET.Element("testsuite")
-    case = ET.SubElement(tree, "testcase", classname="tests.test_rc6_shadow_family_execution", name="case[committed]")
+    case = ET.SubElement(tree, "testcase", classname="tests.test_rc6_selection_trace", name="case[committed]")
     message = "OSError: [Errno 95] Operation not supported: /private/customer"
     ET.SubElement(case, "failure", message=message).text = (
-        "tests/test_rc6_shadow_family_execution.py:112: in test_case\n"
+        "tests/test_rc6_selection_trace.py:112: in test_case\n"
         "/sensitive/owner/secret.py:31: OSError\nE   " + message + "\n"
-        "rc6_shadow_runtime/cold_audit.py:223: OSError\n")
+        "rc6_paper_evidence_files.py:223: OSError\n")
     doc = tmp_path / "cases.xml"
     ET.ElementTree(tree).write(doc)
     result = rc6_iol_offhost.summarize_focus(doc, 1, gateway_ipc=True)["failed_cases"][0]
     assert (result["exception"], result["errno"], result["errno_name"]) == ("OSError", 95, errno.errorcode[95])
-    assert result["frames"] == [("tests/test_rc6_shadow_family_execution.py:112", "call"),
-                                ("rc6_shadow_runtime/cold_audit.py:223", "OSError")]
+    assert result["frames"] == [("tests/test_rc6_selection_trace.py:112", "call"),
+                                ("rc6_paper_evidence_files.py:223", "OSError")]
     assert all(word not in json.dumps(result) for word in ("private", "customer", "sensitive", "secret"))
+    # Retired engine error strings are no longer accepted as producer-defined codes.
     failed = ET.Element("failure", message="ValueError: SHADOW_COLD_DISK_ADMISSION_BLOCKED")
-    assert rc6_iol_offhost._failure_details(failed)["code"] == "SHADOW_COLD_DISK_ADMISSION_BLOCKED"
+    assert rc6_iol_offhost._failure_details(failed) == {"exception": "ValueError", "frames": []}
     collection = ET.Element("error", message="collection failure")
-    collection.text = ("tests/test_rc6_shadow_family_execution.py:12: in <module>\n"
+    collection.text = ("tests/test_rc6_selection_trace.py:12: in <module>\n"
                        "E   ModuleNotFoundError: No module named 'private-module'")
     assert rc6_iol_offhost._failure_details(collection) == {
-        "exception": "ModuleNotFoundError", "frames": [("tests/test_rc6_shadow_family_execution.py:12", "call")]}
+        "exception": "ModuleNotFoundError", "frames": [("tests/test_rc6_selection_trace.py:12", "call")]}
 
 
 def test_predeploy_mount_and_cleanup_match_the_installed_replay():
@@ -214,21 +215,36 @@ def test_predeploy_mount_and_cleanup_match_the_installed_replay():
     assert 'docker rm --volumes "$cid"' in body and 'docker volume ls --quiet --filter "name=$replay_workspace"' in body
 
 
-def test_fixture_receipt_requires_both_cold_inode_and_byte_parity(tmp_path):
+def test_fixture_receipt_requires_all_native_storage_guards(tmp_path):
     tree = ET.Element("testsuite")
     cases = []
-    for name in ("test_mutable_capture_has_no_path_and_seal_links_same_inode",
-                 "test_worker_deferred_full_sha_checkpoint_and_business_parity"):
-        cases.append(ET.SubElement(tree, "testcase", classname="tests.test_rc6_shadow_cold_audit", name=name))
+    required = rc6_iol_offhost.DOMAINS["paper_evidence_storage"]
+    assert len(required) == 3
+    for selector in required:
+        path, _, name = selector.partition("::")
+        cases.append(ET.SubElement(tree, "testcase",
+            classname=path.removesuffix(".py").replace("/", "."), name=name))
     doc = tmp_path / "cases.xml"
     def storage_status():
         ET.ElementTree(tree).write(doc)
-        return rc6_iol_offhost.summarize_focus(doc, 0, gateway_ipc=False)["domains"]["cold_fixture_storage"]
+        report = rc6_iol_offhost.summarize_focus(doc, 0, gateway_ipc=False)
+        assert "cold_fixture_storage" not in report["domains"]
+        assert "connected_family_models" not in report["domains"]
+        assert all("worker_shadow_model" not in row for row in report["families"].values())
+        return report["domains"]["paper_evidence_storage"]
     assert storage_status() == "PASS"
-    tree.remove(cases[0])
+    original_name=cases[0].get("name")
+    cases[0].set("name", original_name + "_unrelated")
     assert storage_status() == "FAIL"
-    tree.append(cases[0])
-    ET.SubElement(cases[1], "failure")
+    cases[0].set("name", original_name)
+    for case in cases:
+        tree.remove(case)
+        assert storage_status() == "FAIL"
+        tree.append(case)
+    marked = ET.SubElement(cases[-1], "failure")
+    assert storage_status() == "FAIL"
+    cases[-1].remove(marked)
+    ET.SubElement(cases[-1], "skipped")
     assert storage_status() == "FAIL"
 
 

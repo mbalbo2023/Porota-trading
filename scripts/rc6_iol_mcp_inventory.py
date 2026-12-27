@@ -7,6 +7,7 @@ market, account, order or execution tool.
 """
 from __future__ import annotations
 
+
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,10 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rc6_iol_observation_paths import observation_root
 from iol_mcp_readonly_adapter_rc6 import OAuthStoreReadOnlyMCP, IOLMCPError
 
-ROOT = Path(os.getenv("POROTA_IOL_SHADOW_ROOT", "/opt/porota-trading/data/market"))
+ROOT = observation_root()
 OUTPUT = ROOT / "iol_mcp_tools_latest.json"
 FORBIDDEN_WORDS = ("order", "account", "portfolio", "position", "execute", "trade", "cancel", "withdraw", "deposit")
 
@@ -36,7 +38,7 @@ def main() -> int:
         payload = {
             "schema_version": 1,
             "source": "IOL_MCP",
-            "mode": "SHADOW",
+            "mode": "OBSERVE_ONLY",
             "decision_effect": "OBSERVE_ONLY",
             "real_money_authorized": False,
             "observed_at": datetime.now(timezone.utc).isoformat(),
@@ -69,7 +71,7 @@ def main() -> int:
     payload = {
         "schema_version": 1,
         "source": "IOL_MCP",
-        "mode": "SHADOW",
+        "mode": "OBSERVE_ONLY",
         "decision_effect": "OBSERVE_ONLY",
         "live_decision_authority": False,
         "real_money_authorized": False,

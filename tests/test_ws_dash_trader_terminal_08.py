@@ -14,9 +14,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
-from rc6_trader_dashboard import generation
 from rc6_trader_dashboard.components import badge, fields, table, metric
-from rc6_trader_dashboard.datasets import shadow_rows, logs, contracts, instrument_market, family_summary
+from rc6_trader_dashboard.datasets import selection_rows, logs, contracts, instrument_market, family_summary
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, LEGACY, BY_KEY, resolve
 from rc6_trader_dashboard.projection import Page, Projection, Store, freshness
 from rc6_trader_dashboard.routes import build_page, install
@@ -158,52 +157,8 @@ def test_legacy_urls_keep_shell_and_corresponding_subview(client, path):
     assert bool(soup.select_one("#operational-strip")) == (LEGACY[path] == ("en-vivo", "resumen"))
 
 
-def test_validation_milestones_are_native_and_keep_bookmarks(client, database):
-    assert LEGACY["/validacion"] == ("sistema", "validacion")
-    evidence = BeautifulSoup(client.get("/sistema/evidencia").text, "html.parser")
-    assert evidence.select_one("a.text-link[href='/sistema/validacion']").get_text(strip=True) == "Ver hitos M0–M11"
-    for path in ("/validacion", "/sistema/validacion"):
-        result = client.get(path)
-        assert result.status_code == 200
-        soup = BeautifulSoup(result.text, "html.parser")
-        assert soup.select_one("#terminal-content")["data-view"] == "sistema/validacion"
-        assert len(soup.select("dialog[id^='validation-M']")) == 12
-        assert soup.select_one("button[data-detail-dialog='validation-M1-dialog']").get_text(strip=True).startswith("Detalle M1")
-        assert "Bloqueado por política" in soup.get_text()
 
 
-def test_learning_shows_release_bound_receipts_and_historical_progress(client, monkeypatch):
-    import rc6_validation_projection as projection
-
-    snapshot = {
-        "generated_at": STAMP, "session_date": "2026-10-05", "snapshot_status": "STALE",
-        "freshness_reasons": ["Difiere del release instalado"],
-        "release": {"deployment_sha": "a" * 40}, "installed_deployment_sha": "b" * 40,
-        "summary": {"milestones_green": 0},
-        "milestones": {"M1": {"claim_status": "STALE", "state": "YELLOW", "evidence_ref": "receipt-M1"}},
-        "campaign_days": [{"session_date": "2026-10-05", "records": 12,
-                           "milestones_current": 2, "recorded_at": STAMP}],
-    }
-    monkeypatch.setattr(projection, "read", lambda *, now: snapshot)
-    landing = BeautifulSoup(client.get("/aprendizaje").text, "html.parser")
-    assert landing.select_one("nav.subnav [aria-current='page']").get_text(strip=True) == "Aprendizaje"
-    link = landing.select_one("nav[aria-label='Aprendizaje'] a[href$='?channel=receipts']")
-    assert link.get_text(strip=True) == "Recibos M0 a M11"
-
-    page = BeautifulSoup(client.get(link["href"]).text, "html.parser")
-    assert len(page.select("dialog[id^='validation-M']")) == 12
-    assert "receipt-M1" in page.select_one("#validation-M1-dialog").get_text()
-    assert "Evidencia vencida" in page.select_one("#validation-M1-dialog").parent.get_text()
-    assert "Difiere del release instalado" in page.get_text()
-    assert "Bloqueado por política" in page.select_one("#validation-M11-dialog").parent.get_text()
-
-    progress_link = page.find("a", string="Avance por rueda")
-    assert progress_link["href"].startswith("/analitica/contrafactuales?")
-    history = BeautifulSoup(client.get(progress_link["href"]).text, "html.parser")
-    assert history.find("h2", string="Historial de avances por rueda y versión")
-    row = history.select_one(".terminal-table tr[data-row]")
-    assert row.select_one("td[data-label='Hitos registrados']").get_text(strip=True) == "12"
-    assert row.select_one("td[data-label='Hitos acreditados al corte']").get_text(strip=True) == "2"
 
 
 def test_no_auth_no_mutation_and_token_clean_redirect(client):
@@ -395,7 +350,8 @@ def test_historico_keeps_history_variants_and_canonical_annual_drilldown(client,
     link = page.find("a", string="Abrir serie anual de T000 · ACCIONES · BYMA · USD · A-24HS · RAW · RAW_NO_ADJUSTMENT")
     parts = parse_qs(urlsplit(link["href"]).query)
     assert json.loads(parts["identity"][0]) == ["T000", "ACCIONES", "BYMA", "USD", "A-24HS"]
-    assert client.get(link["href"]).status_code == 200 and len(CANONICAL_PATHS) == 53
+    assert client.get(link["href"]).status_code == 200 and len(CANONICAL_PATHS) == 50
+    assert "/riesgo/event-risk" not in CANONICAL_PATHS
 
 
 def test_learning_monthly_cards_preserve_benchmarks_when_portfolio_publication_is_missing(client, monkeypatch):
@@ -445,7 +401,7 @@ def test_missing_candidate_contract_and_database_fail_closed(database, tmp_path)
         assert p.catalog().rows[0]["readiness"] == "CATALOG_PENDING"
         assert p.catalog().rows[0]["catalog_reason"] == "Falta publicar la evaluación de catálogo de esta variante."
         assert "READY" not in p.counts()
-        assert p.shadow["state"] == generation.AWAITING
+        assert not hasattr(p, "shadow")
     missing = tmp_path / "never-create.db"
     html, _ = build_page("/en-vivo", {}, missing)
     assert not missing.exists()
@@ -570,7 +526,7 @@ def test_canonical_reports_exposes_only_published_paper_action4(database):
     assert "no cumple el contrato de seguridad PAPER" in rejected_boolean and "/api/reports/action4" not in rejected_boolean
 
 
-def test_counterfactual_profiles_render_one_decision_table_and_hide_unverified_actions(database):
+def test_counterfactual_profiles_render_one_decision_table_and_hide_unverified_actions(database, monkeypatch):
     from cg_paper_workspace import artifact_root
     from rc6_trader_dashboard.counterfactuals import profile_decisions
     from rc6_trader_dashboard.views_analytics import _profile_decisions_panel
@@ -583,6 +539,16 @@ def test_counterfactual_profiles_render_one_decision_table_and_hide_unverified_a
                             {"name": "SHADOW_BALANCED_V1", "state": "VERIFIED", "action": "CANDIDATE_OPEN", "reason": "score"},
                             {"name": "SHADOW_AGGRESSIVE_V1", "state": "INSUFFICIENT_EVIDENCE", "action": "BUY", "reason": "api_token=private"}]}]}
     target.write_text(json.dumps(payload))
+    from rc6_trader_dashboard import counterfactuals as cf
+    row = dict(decision_key="fact-1", symbol="YPFD", family="ACCIONES", market="BYMA", currency="ARS", settlement="A-24HS",
+               factual_decision="HOLD", as_of=STAMP, evidence_at=STAMP, entry_authority=False,
+               aggressive=None, aggressive_state="INSUFFICIENT_EVIDENCE", aggressive_reason="api_token=private",
+               balanced="CANDIDATE_OPEN", balanced_state="VERIFIED", balanced_reason="score",
+               conservative_state="INSUFFICIENT_EVIDENCE", native_profile={})
+    committed = dict(close_store=True, source="counterfactual_learning.sqlite",
+                     decision_rows=[row], decision_total=1, state="AVAILABLE", as_of=STAMP,
+                     reason="VERIFIED", session="2026-10-05", rules="v2", revision=1)
+    monkeypatch.setattr(cf, "_profile_page", lambda p: committed)
     with Store(database, now=NOW) as s:
         page = profile_decisions(Projection(s))
         html = _profile_decisions_panel(page)
@@ -596,8 +562,7 @@ def test_counterfactual_profiles_render_one_decision_table_and_hide_unverified_a
     assert soup.select_one("button.detail-trigger").get_text(strip=True) == "Ver evidencia YPFD · 1"
     assert "Balanceado" in html and "Consideraría abrir" in html and "private" not in html
     assert len(soup.select("table")) == 1 and "Autoridad de entrada" in html
-    payload["generated_at"] = (NOW + timedelta(seconds=1)).isoformat()
-    target.write_text(json.dumps(payload))
+    monkeypatch.setattr(cf, "_profile_page", lambda p: {"close_store": False})
     with Store(database, now=NOW) as s:
         assert profile_decisions(Projection(s)).rows == []
 
@@ -667,14 +632,14 @@ def test_source_scope_score_and_trajectory_semantics(database, monkeypatch):
             patrimonial_gate TEXT NOT NULL, final_result TEXT NOT NULL,
             reason TEXT NOT NULL, paper_id TEXT, detail_json TEXT NOT NULL)""")
     root = Path(database).parent
-    (root / "iol_shadow_latest.json").write_text(json.dumps({"refreshed_at": STAMP, "cache_state": "LIVE",
+    (root / "iol_observation_latest.json").write_text(json.dumps({"refreshed_at": STAMP, "cache_state": "LIVE",
         "symbols": [{"state": "LIVE", "source_state": "LIVE_FRESH"},
                     {"state": "CACHE_STALE", "source_state": "EMPTY_UNEXPECTED"}]}))
     (root / "iol_family_reference_latest.json").write_text(json.dumps({"refreshed_at": STAMP,
         "cache_state": "LIVE", "last_known_good_at": STAMP,
         "section_states": {"fci": "LIVE", "fixed_income": "SOURCE_UNAVAILABLE"}}))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(root / "iol_shadow_latest.json"))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(root))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(root / "iol_observation_latest.json"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(root))
     with Store(database, now=NOW) as s:
         p = Projection(s)
         assert p.positions().rows[0]["mfe"] == "NO_MEDIDO"
@@ -726,12 +691,12 @@ def test_buy_without_gate_remains_unverified(database):
 def test_iol_cache_without_current_receipt_never_becomes_live(database, monkeypatch):
     root = Path(database).parent
     old = (NOW - timedelta(minutes=10)).isoformat()
-    (root / "iol_shadow_latest.json").write_text(json.dumps({"refreshed_at": old,
+    (root / "iol_observation_latest.json").write_text(json.dumps({"refreshed_at": old,
         "cache_state": "LIVE", "symbols": [{"state": "LIVE", "source_state": "LIVE_FRESH"}]}))
     (root / "iol_family_reference_latest.json").write_text(json.dumps({"refreshed_at": old,
         "cache_state": "LIVE", "section_states": {"fci": "LIVE"}}))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_CACHE_PATH", str(root / "iol_shadow_latest.json"))
-    monkeypatch.setenv("POROTA_IOL_SHADOW_ROOT", str(root))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_CACHE_PATH", str(root / "iol_observation_latest.json"))
+    monkeypatch.setenv("POROTA_IOL_OBSERVATION_ROOT", str(root))
     with Store(database, now=NOW) as s:
         row = Projection(s).sources().rows[0]
     assert row["observed_state"] == "LIVE" and row["state"] == "STALE"
@@ -757,7 +722,7 @@ def seal_cut(cut):
 
 def paper_cut(*, by_currency=None, blockers=()):
     """Synthetic output of the verified PAPER reader, independent of the SHADOW cut."""
-    from rc6_shadow_runtime.selection_measurements import FIELDS
+    from rc6_paper_selection_measurements import FIELDS
 
     groups = {currency: {**dict.fromkeys(FIELDS, 0), **values}
               for currency, values in (by_currency or {
@@ -782,7 +747,7 @@ def set_paper_cut(p, cut):
     p.__dict__["paper_selection"] = cut
 
 
-def test_adapter_uses_only_canonical_reader_and_never_promotes_shadow(database):
+def test_adapter_uses_only_canonical_paper_reader(database):
     calls = []
     cut = coherent_cut()
     def reader(root, **kwargs):
@@ -791,18 +756,18 @@ def test_adapter_uses_only_canonical_reader_and_never_promotes_shadow(database):
     with Store(database, now=NOW) as s:
         p = Projection(s, generation_reader=reader)
         set_paper_cut(p, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_NOT_PUBLISHED", "report": {}})
-        assert shadow_rows(p, "opportunities").rows == []
-        assert shadow_rows(p, "discovery").rows == []
+        assert selection_rows(p, "opportunities").rows == []
+        assert selection_rows(p, "discovery").rows == []
         assert calls == []  # The operational reader must not consult SHADOW.
-        assert p.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
-        assert shadow_rows(p, "opportunities").rows == []
+        assert not hasattr(p, "shadow")
+        assert selection_rows(p, "opportunities").rows == []
         set_paper_cut(p, paper_cut())
-        page = shadow_rows(p, "opportunities")
+        page = selection_rows(p, "opportunities")
         assert [row["symbol"] for row in page.rows] == ["PAPER01"]  # Not T000 from SHADOW.
         assert page.rows[0]["entry_authority"] is False
         assert page.rows[0]["currency"] == "ARS"
-        assert shadow_rows(p, "discovery").rows == page.rows
-    assert len(calls) == 1 and calls[0][1]["payload_limit"] == generation.PAYLOAD_LIMIT
+        assert selection_rows(p, "discovery").rows == page.rows
+    assert calls == []
 
 
 def test_hot_reason_summary_keeps_all_original_blockers_in_detail(database):
@@ -810,132 +775,18 @@ def test_hot_reason_summary_keeps_all_original_blockers_in_detail(database):
     with Store(database, now=NOW) as s:
         p = Projection(s)
         set_paper_cut(p, paper_cut(blockers=blockers))
-        row = shadow_rows(p, "opportunities").rows[0]
+        row = selection_rows(p, "opportunities").rows[0]
     assert row["state"] == "HOT" and row["entry_authority"] is False
     assert row["reason_summary"] == "SCANNER_CAPACITY · DEPTH_NO_VERIFICADO · +2 motivos (ver detalle)"
     assert all(reason in row["reason"] for reason in blockers)
 
 
-@pytest.mark.parametrize("mutation", ["digest", "manifest_id", "member_id", "watermark", "config", "safety", "sequence", "payload"])
-def test_mixed_or_corrupt_generation_fails_closed(mutation, tmp_path):
-    cut = coherent_cut()
-    if mutation == "digest":
-        cut["pointer"]["manifest_sha256"] = "bad"
-    elif mutation == "manifest_id":
-        cut["manifest"]["generation_id"] = "b" * 32
-    elif mutation == "member_id":
-        cut["checkpoint"]["generation_id"] = "b" * 32
-    elif mutation == "watermark":
-        cut["status"]["source_watermark"] = {"as_of": "old"}
-    elif mutation == "config":
-        cut["status"]["configuration_fingerprint"] = "other"
-    elif mutation == "safety":
-        cut["report"]["real_orders_sent"] = 1
-    elif mutation == "sequence":
-        cut["pointer"]["sequence"] = 2
-    else:
-        cut["report"]["engines"] = {}
-    result = generation.read_shadow(tmp_path, lambda root, **kw: cut)
-    assert result["state"] == "NO_VERIFICADO"
-    assert result["report"] == {}
 
 
-def test_canonical_reader_rejection_has_no_legacy_fallback(tmp_path):
-    (tmp_path / "latest.json").write_text(json.dumps({"HOT": 999}))
-    def rejected(*args, **kwargs):
-        raise ValueError("SHA_MISMATCH private-token")
-    result = generation.read_shadow(tmp_path, rejected)
-    assert result["report"] == {} and result["state"] == "NO_VERIFICADO"
-    assert "private-token" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("tab,kind", [("senales", "signals"), ("experimentos", "experiments")])
-def test_analytics_reuses_verified_archive_only_for_historical_signal_receipts(database, tab, kind):
-    from rc6_trader_dashboard import views_analytics
-
-    cut = coherent_cut()
-    cut["report"]["phase"] = "OPEN"
-    cut["report"]["entry_signal_lab"] = {
-        "as_of": STAMP, "cohort_total": 11, "cohorts": [{"family": "ACCIONES", "currency": "ARS",
-            "strategy_id": "S1", "variant": "observada", "observations": 9, "registry_sha256": "b" * 64,
-            "auc_modeled_net": "0.99", "depth": "999", "entry_authority": True}],
-    }
-    seal_cut(cut)
-    open_now = NOW
-    closed_now = datetime.fromisoformat("2026-10-05T22:00:00+00:00")
-
-    def archived_only(root, *, require_current_status=True, **kwargs):
-        if require_current_status:
-            raise ValueError("GENERATION_IDLE_MARKET_CLOSED")
-        return cut
-
-    with Store(database, now=open_now) as store:
-        fresh = Projection(store, generation_reader=lambda *_, **__: cut)
-        page = shadow_rows(fresh, kind)
-        assert page.rows[0]["cut_state"] == "COMMITTED_COHERENT_SHADOW" and "corte vigente" in page.source
-    with Store(database, now=closed_now) as store:
-        projection = Projection(store, generation_reader=archived_only)
-        page = shadow_rows(projection, kind)
-        assert len(page.rows) == 1 and "Mercado cerrado" in page.source
-        assert "Cohortes del corte: 1/11" in page.reason
-        assert page.as_of == STAMP and page.rows[0]["entry_authority"] is False
-        assert page.rows[0]["cut_state"] == "HISTORICAL_COHERENT_SHADOW"
-        assert page.rows[0]["state"] == "NO_VERIFICADO" and page.rows[0].get("depth") is None
-        assert shadow_rows(projection, "opportunities").rows == []
-        assert shadow_rows(projection, "capacity").rows == []
-        rendered = views_analytics.render(projection, BY_KEY["analitica"], tab)
-        assert "Mercado cerrado · corte histórico" in rendered and "05/10 13:00:00 ART" in rendered
-        assert "0.99" not in rendered and "999" not in rendered
-    cut["report"]["entry_signal_lab"]["cohorts"][0]["observations"] = 1000
-    with Store(database, now=closed_now) as store:
-        rejected = shadow_rows(Projection(store, generation_reader=archived_only), kind)
-        assert not rejected.rows and rejected.state == "NO_VERIFICADO"
-        assert "rechazó la generación SHADOW" in rejected.reason
-        unavailable = shadow_rows(Projection(store, generation_reader=lambda *_a, **_k: {}), kind)
-        assert not unavailable.rows and "Sin publicación verificable" in unavailable.reason
 
 
-@pytest.mark.parametrize("declared, published, valid", [
-    (0, [], True),
-    (1, [], False),
-    (1, None, False),
-    (1, [None], False),
-    (0, [{"strategy_id": "S1"}], False),
-    (False, [], False),
-])
-def test_signal_lab_distinguishes_zero_measured_cohorts_from_unpublished_rows(database, declared, published, valid):
-    from rc6_trader_dashboard import views_analytics
-
-    # Reproduce the #128 denominator at the exact archived lab clock.
-    stamp = "2026-12-09T04:05:40.021972+00:00"
-    now = datetime.fromisoformat("2026-12-09T04:09:12.706720+00:00")
-    cut = coherent_cut()
-    for role in ("report", "manifest", "checkpoint", "status"):
-        cut[role].update(as_of=stamp, source_watermark={"as_of": stamp})
-    lab = {"as_of": stamp, "cohort_total": declared, "native_decisions_observed": 12880}
-    if published is not None:
-        lab["cohorts"] = published
-    cut["report"]["entry_signal_lab"] = lab
-    seal_cut(cut)
-
-    def archived_only(root, *, require_current_status=True, **kwargs):
-        if require_current_status:
-            raise ValueError("GENERATION_IDLE_MARKET_CLOSED")
-        return cut
-
-    with Store(database, now=now) as store:
-        projection = Projection(store, generation_reader=archived_only)
-        for tab, kind in (("senales", "signals"), ("experimentos", "experiments")):
-            page = shadow_rows(projection, kind)
-            assert page.as_of == stamp and "corte histórico" in page.source
-            if valid:
-                assert (page.state, page.total, page.rows) == ("AVAILABLE", 0, [])
-                html = views_analytics.render(projection, BY_KEY["analitica"], tab)
-                assert "cero cohortes con medición" in html and "12880 decisiones nativas" in html
-                assert "libro posterior válido" in html and "Faltan las filas" not in html
-            else:
-                assert (page.state, page.total, page.rows) == ("NO_VERIFICADO", None, [])
-                assert "cero cohortes con medición" not in page.empty_message
 
 
 def test_funnel_uses_one_paper_cohort_not_current_ready_or_other_currency(database):
@@ -1321,7 +1172,7 @@ def test_home_does_not_call_failed_performance_read_an_empty_day(client, monkeyp
     from rc6_trader_dashboard.components import timeline
     assert "Sin registros en este scope (0)" in preview(Page("paper_positions", [], 0, "AVAILABLE"), "Posiciones", "/en-vivo/posiciones")
     assert "NO_VERIFICADO" not in timeline([], verified_empty=True)
-    assert "Falta una generación SHADOW comprometida" in timeline([])
+    assert "Falta una publicación verificada" in timeline([])
     failed = Page("paper_positions", reason="PERFORMANCE_READ_ERROR")
     assert "PERFORMANCE_READ_ERROR" in preview(failed, "Posiciones", "/en-vivo/posiciones")
     monkeypatch.setattr(Projection, "performance", lambda self, today=False: failed)
@@ -1349,15 +1200,14 @@ def test_system_health_and_integrations_keep_distinct_authorities(client, monkey
     assert "source_sync IOL: LIVE_FRESH" in sources.text  # Scoped diagnostic, not live authority.
 
 
-def test_json_detail_redacts_secrets_and_reader_root_matches_canonical_default(database):
+def test_json_detail_redacts_secrets_and_does_not_access_retired_reader(database):
     calls = []
     def reader(root, **kwargs):
         calls.append(str(root))
         return coherent_cut()
     with Store(database, now=NOW) as s:
-        Projection(s, generation_reader=reader).shadow
-    from cg_paper_workspace import artifact_root
-    assert calls == [str(artifact_root(database) / "dynamic-shadow")]
+        assert not hasattr(Projection(s, generation_reader=reader), "shadow")
+    assert calls == []
     page = Page("fixture", [{"features": {"api_key": "do-not-display", "account_id": "private-account", "spread": "0.1"}}], 1, "AVAILABLE")
     html = table(page, "Detail", fields("features|Evidencia"))
     assert "do-not-display" not in html and "private-account" not in html
@@ -1373,19 +1223,18 @@ def test_fresh_or_stale_shadow_cannot_populate_live_cards_or_tables(database):
     with Store(database, now=NOW) as store:
         fresh = Projection(store, generation_reader=lambda root, **kwargs: shadow)
         set_paper_cut(fresh, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_NOT_PUBLISHED", "report": {}})
-        assert fresh.shadow_fresh
+        assert not hasattr(fresh, "shadow_fresh")
         assert fresh.counts()["HOT"] is None and fresh.counts()["SIGNAL"] is None
-        assert shadow_rows(fresh, "opportunities").rows == []
+        assert selection_rows(fresh, "opportunities").rows == []
         set_paper_cut(fresh, paper)
         assert fresh.counts()["HOT"] == 3 and fresh.counts()["SIGNAL"] == 1
-        assert [row["symbol"] for row in shadow_rows(fresh, "opportunities").rows] == ["PAPER01"]
+        assert [row["symbol"] for row in selection_rows(fresh, "opportunities").rows] == ["PAPER01"]
     with Store(database, now=NOW + timedelta(minutes=1)) as store:
         stale = Projection(store, generation_reader=lambda root, **kwargs: shadow)
         set_paper_cut(stale, {"state": "NO_VERIFICADO", "reason": "PAPER_SELECTION_STALE", "report": {}})
-        assert stale.shadow["state"] == "COMMITTED_COHERENT_SHADOW"
-        assert not stale.shadow_fresh
+        assert not hasattr(stale, "shadow")
         assert stale.counts()["HOT"] is None and stale.counts()["SIGNAL"] is None
-        page = shadow_rows(stale, "opportunities")
+        page = selection_rows(stale, "opportunities")
         assert page.rows == [] and page.reason == "PAPER_SELECTION_STALE"
         assert stale.selection_due
         alert_html, count = attention(stale, Page("paper_positions"))

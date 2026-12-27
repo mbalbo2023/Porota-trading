@@ -36,7 +36,7 @@ def net_take_profit(entry, target, quantity, factor, entry_cost, exit_cost,
         "published_costs_note": published,
         "net_pnl_after_published_costs": str(gross - entry_cost - exit_cost),
         "state": "PARTIAL",
-        "effect": "SHADOW_ONLY",
+        "effect": "DIAGNOSTIC_ONLY",
     }
 
 

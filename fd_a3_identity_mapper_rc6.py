@@ -1,4 +1,4 @@
-"""RC6 deterministic A3 identity mapper (offline/shadow only).
+"""RC6 deterministic A3 identity mapper (offline evidence only).
 
 Maps only symbol forms whose equivalence can be proven deterministically.
 Initial scope is A3 US-dollar futures. It performs no network/DB I/O and
@@ -94,7 +94,3 @@ def alignment_or_unverified(*, porota_symbol: str, a3_symbol: str) -> dict:
         return {"status": value.alignment_status, "identity": value, "canonical_write": "DENY"}
     except A3IdentityError as exc:
         return {"status": "ALIGNMENT_UNVERIFIED", "reason": str(exc), "identity": None, "canonical_write": "DENY"}
-
-
-def assert_shadow_only() -> None:
-    assert A3AlignedIdentity.__dataclass_fields__["canonical_write"].default == "DENY"

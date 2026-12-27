@@ -19,7 +19,7 @@ AT = datetime(2026, 11, 24, 14, 30, tzinfo=timezone.utc)
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    monkeypatch.setenv('POROTA_IOL_SHADOW_ROOT', str(tmp_path))
+    monkeypatch.setenv('POROTA_IOL_OBSERVATION_ROOT', str(tmp_path))
     path = tmp_path / 'paper.db'
     def connect():
         db = sqlite3.connect(path)

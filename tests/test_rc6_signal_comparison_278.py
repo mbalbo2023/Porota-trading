@@ -9,8 +9,9 @@ from be_paper_engine import _atomic_admission_snapshot
 import rc6_counterfactual_close as close
 from rc6_counterfactual_learning import read_bounded
 import rc6_decision_evidence_report as report
-from rc6_shadow_profiles import ENTRY_RECEIPT, freeze_at_decision, frozen_profiles
-from rc6_trader_dashboard.counterfactuals import current_profiles, profile_decisions
+from rc6_counterfactual_profiles import DEFERRED_RECEIPT, materialize_deferred, frozen_profiles
+from rc6_deferred_profile_capture_contract import defer_at_decision
+from rc6_trader_dashboard.counterfactuals import profile_decisions
 from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.views_analytics import render
 from test_decision_evidence_snapshots_rc6 import quote
@@ -27,41 +28,29 @@ def test_native_surprises_use_signal_instead_of_postdecision_gate(source, tmp_pa
     path, db = source
     def later(payload):
         spot(payload)
-        payload["inputs_used"].pop(ENTRY_RECEIPT)
+        payload["inputs_used"].pop(DEFERRED_RECEIPT)
         for key in ("signal_at", "decision_at"):
             payload[key] = payload["runtime"][key] = (FIRST + timedelta(seconds=3)).isoformat()
-        freeze_at_decision(payload)
-
+        defer_at_decision(payload)
     add(db, "hold", change=later)
     data = scalping(reason="VALIDATED_SCALPING_CANDIDATE", score=".70")
     insert(db, data)
     db.commit()
-    with Store(path, now=NOW) as store:
-        page = current_profiles(Projection(store))
-        rows = {r["decision_key"]: r for r in page.rows}
-        assert rows["hold"]["aggressive_outcome"] == "WOULD_WARN"
-        assert rows["hold"]["conservative_outcome"] == "WOULD_REJECT"
-        signal = rows[data["decision_key"]]
-        assert signal["factual_decision"] == "OBSERVED_NATIVE_SIGNAL"
-        assert signal["aggressive_outcome"] == "WOULD_CONFIRM"
-        assert signal["conservative_outcome"] == "WOULD_WARN"
-        assert "paper_followup" not in signal
-        html = render(Projection(store, {"channel": "momento"}), None, "contrafactuales")
-        assert "Difiere de la señal observada" in html and "La admisión PAPER se registra por separado" in html
-    compact = report.build(db_path=path)
-    compact["generated_at"] = NOW.isoformat()
-    report.write_counterfactual(compact, root=tmp_path)
-    summary = read_bounded(root=tmp_path, as_of=NOW)
-    report_rows = {r["candidate_id"]: r for r in summary["rows"]}
-    assert report_rows["hold:SHADOW_AGGRESSIVE_V1"]["compared_at"] == (FIRST + timedelta(seconds=3)).isoformat()
+    with Store(path, now=FIRST) as store:
+        assert not profile_decisions(Projection(store)).rows
+    compact = report.build(db_path=path, as_of=FIRST)
+    assert all(not r.get("profiles") for r in compact["decisions"])
     close.materialize(at=NOW)
     cut = close.read_page(as_of=NOW, offset=0)
     assert len(cut["rows"]) == 6
-    for row in cut["rows"]:
-        assert report_rows[row["candidate_id"]]["outcome"] == row["outcome"]
-        assert report_rows[row["candidate_id"]]["compared_at"] == row["compared_at"]
-    assert next(r for r in cut["decision_rows"] if r["decision_key"] == data["decision_key"])[
-        "paper_followup"] == {"state": "PAPER_ADMISSION_UNVERIFIED"}
+    rows = {r["decision_key"]: r for r in cut["decision_rows"]}
+    assert rows["hold"]["aggressive_outcome"] == "WOULD_WARN"
+    assert rows["hold"]["conservative_outcome"] == "WOULD_REJECT"
+    signal = rows[data["decision_key"]]
+    assert signal["factual_decision"] == "OBSERVED_NATIVE_SIGNAL"
+    assert signal["aggressive_outcome"] == "WOULD_CONFIRM"
+    assert signal["conservative_outcome"] == "WOULD_WARN"
+    assert signal["paper_followup"] == {"state": "PAPER_ADMISSION_UNVERIFIED"}
 
 
 def test_current_coverage_distinguishes_nominal_receipts_and_evaluable_profiles(source):
@@ -74,21 +63,21 @@ def test_current_coverage_distinguishes_nominal_receipts_and_evaluable_profiles(
     add(db, "bonds", change=lambda d: d["quote_used"].update(asset_class="BONOS"))
     insert(db, scalping(reason="INSUFFICIENT_INTRADAY_POINTS", count=5))
     db.commit()
-    with Store(path, now=NOW) as store:
-        page = current_profiles(Projection(store))
-        assert page.total == 6 and len(page.rows) == 1
-        assert "0 decisiones con los tres perfiles evaluados" in page.reason
-        assert "DECISION_HASH_MISMATCH (1)" in page.reason and "DECISION_NATIVE_CLOCK_MISMATCH (1)" in page.reason
-        assert "NATIVE_PROFILE_NOT_RECORDED (1)" in page.reason and "ENTRY_PROFILE_FAMILY_NOT_APPLICABLE (2)" in page.reason
-        assert page.rows[0]["aggressive"] is None
-        assert "INSUFFICIENT_INTRADAY_POINTS" in page.rows[0]["aggressive_reason"]
+    with Store(path, now=FIRST) as store:
+        assert not profile_decisions(Projection(store)).rows
+    with pytest.raises(ValueError, match="DECISION_CLOCK_AFTER_CLOSE_CUT"):
+        close.materialize(at=NOW)
     db.execute("DELETE FROM decision_evidence_snapshots WHERE decision_key='future'")
     db.commit()
     close.materialize(at=NOW)
     cut = close.read_page(as_of=NOW, offset=0)
+    rows = {r["decision_key"]: r for r in cut["decision_rows"]}
+    assert rows["hash"]["aggressive_reason"] == "DECISION_HASH_MISMATCH"
+    assert rows["legacy"]["aggressive"] is None
     not_applicable = [r for r in cut["rows"] if r["decision_key"] in {"options", "bonds"}]
     assert len(not_applicable) == 6 and all(r["action"] is None and
         r["reason"] == "ENTRY_PROFILE_FAMILY_NOT_APPLICABLE" for r in not_applicable)
+    assert all(r["entry_authority"] is False for r in cut["rows"])
 
 
 def test_observation_veto_is_not_the_signal_veto_and_presignal_is_not_a_signal(source):
@@ -96,12 +85,12 @@ def test_observation_veto_is_not_the_signal_veto_and_presignal_is_not_a_signal(s
     def observation(payload):
         spot(payload)
         inputs = payload["inputs_used"]
-        inputs.pop(ENTRY_RECEIPT)
+        inputs.pop(DEFERRED_RECEIPT)
         inputs.update(observed_signal={"action": "BUY", "entry_gate_trace": None},
                       entry_gate_trace={"stage": "OBSERVATION_ONLY", "first_veto": "OBSERVATION_ONLY"})
         inputs["candidate"]["score"] = ".77"
-        freeze_at_decision(payload)
-        native = frozen_profiles(payload)
+        defer_at_decision(payload)
+        native = frozen_profiles(materialize_deferred(payload, NOW))
         assert native["signal_veto"] is None and native["first_veto"] == "OBSERVATION_ONLY"
 
     def presignal(payload):
@@ -109,14 +98,15 @@ def test_observation_veto_is_not_the_signal_veto_and_presignal_is_not_a_signal(s
         payload["signal_at"] = payload["runtime"]["signal_at"] = None
         payload["inputs_used"] = {"pre_signal_rejection": True,
             "entry_gate_trace": {"stage": "PRE_SIGNAL", "first_veto": "NOT_READY"}}
-        freeze_at_decision(payload)
-        assert frozen_profiles(payload)["observed_action"] is None
+        defer_at_decision(payload)
+        assert frozen_profiles(materialize_deferred(payload, NOW))["observed_action"] is None
 
     add(db, "obs", change=observation)
     add(db, "pre", change=presignal)
     db.commit()
+    close.materialize(at=NOW)
     with Store(path, now=NOW) as store:
-        rows = {r["decision_key"]: r for r in current_profiles(Projection(store)).rows}
+        rows = {r["decision_key"]: r for r in profile_decisions(Projection(store)).rows}
         assert rows["obs"]["factual_decision"] == "HOLD" and rows["obs"]["aggressive_outcome"] == "WOULD_CONFIRM"
         assert rows["pre"]["aggressive_outcome"] == "INSUFFICIENT_EVIDENCE"
         assert rows["pre"]["aggressive_reason"] == "NOT_READY"
@@ -141,12 +131,12 @@ def paired_ledger(db, *, scalp, closed_at=NOW - timedelta(hours=1)):
             spot(payload)
             payload["decision"].update(final_result="OPENED_SIMULATED", paper_id="PAPER-123", action="BUY")
             inputs = payload["inputs_used"]
-            inputs.pop(ENTRY_RECEIPT)
+            inputs.pop(DEFERRED_RECEIPT)
             inputs.pop("entry_gate_trace")
             inputs["candidate"]["score"] = ".72"
             inputs.update(financial_admission_snapshot_sha256=report._canonical_hash(atomic),
                           financial_admission_snapshot_key=atomic["decision_key"])
-            freeze_at_decision(payload)
+            defer_at_decision(payload)
         add(db, key, change=opening)
     db.executescript("""
         DROP TABLE paper_positions;
@@ -166,7 +156,7 @@ def paired_ledger(db, *, scalp, closed_at=NOW - timedelta(hours=1)):
 
 @pytest.mark.parametrize("scalp", [False, True])
 @pytest.mark.parametrize("case", ["closed", "overnight", "mismatch", "fill_mismatch"])
-def test_followup_exact_paper_fills_no_phantom_shadow_pnl(source, scalp, case):
+def test_followup_exact_paper_fills_no_phantom_counterfactual_pnl(source, scalp, case):
     path, db = source
     paired_ledger(db, scalp=scalp, closed_at=NOW + timedelta(days=1) if case == "overnight" else NOW - timedelta(hours=1))
     if case == "mismatch":
@@ -197,33 +187,30 @@ def test_followup_exact_paper_fills_no_phantom_shadow_pnl(source, scalp, case):
 
 def test_receipt_pagination_and_clock_exclusion_are_consistent_across_readers(source):
     path, db = source
-
     def after_signal(payload):
         spot(payload)
         payload["runtime"]["signal_started_at"] = (FIRST + timedelta(seconds=1)).isoformat()
-
     def stale_legacy(payload):
         after_signal(payload)
-        payload["inputs_used"].pop(ENTRY_RECEIPT)
+        payload["inputs_used"].pop(DEFERRED_RECEIPT)
         payload["quote_used"]["book_at"] = (FIRST + timedelta(seconds=2)).isoformat()
-
     add(db, "hold", change=spot)
     add(db, "bad-start", change=after_signal)
     add(db, "bad-price", change=stale_legacy)
     for key in range(6):
         add(db, key)
     db.commit()
+    close.materialize(at=NOW)
     with Store(path, now=NOW) as store:
-        page = current_profiles(Projection(store))
-        assert page.total == 9 and len(page.rows) == 1
-        assert "DECISION_SIGNAL_CLOCK_INVALID" in page.reason
-        assert "DECISION_INPUT_AFTER_DECISION" in page.reason
-        html = render(Projection(store, {"channel": "momento"}), None, "contrafactuales")
-        assert "Mostrar 10 más" not in html and "1–9 de 9" in html
-        assert "Spot en esta página" in html and "agresivo 1/1" in html
-    rows = {r["decision_key"]: r for r in report.build(db_path=path)["decisions"]}
+        page = profile_decisions(Projection(store))
+        assert page.total == 9 and len(page.rows) == 9
+        rows = {r["decision_key"]: r for r in page.rows}
+        assert rows["bad-start"]["aggressive"] is None
+        assert rows["bad-price"]["aggressive"] is None
+        assert rows["hold"]["aggressive"] == "CANDIDATE_OPEN"
+    rows = {r["decision_key"]: r for r in report.build(db_path=path, as_of=NOW)["decisions"]}
     for key in ("bad-start", "bad-price"):
-        assert rows[key]["state"] == "INSUFFICIENT_EVIDENCE" and rows[key]["profiles"] == []
+        assert not rows[key].get("profiles")
 
 
 def test_scalping_admission_gate_is_not_counted_as_second_signal(source):
@@ -263,7 +250,7 @@ def test_scalping_early_admission_requires_one_exact_completed_cycle(source, cas
         other = json.loads(json.dumps(data))
         book = (FIRST - timedelta(seconds=1)).isoformat()
         other["decision_key"] = data["decision_key"][:-len(FIRST.isoformat())] + book
-        other["inputs_used"][ENTRY_RECEIPT]["decision_key"] = other["decision_key"]
+        other["inputs_used"][DEFERRED_RECEIPT]["decision_key"] = other["decision_key"]
         other["quote_used"]["book_at"] = book
         insert(db, other)
     db.execute("""CREATE TABLE intraday_scalping_iol_cycles(

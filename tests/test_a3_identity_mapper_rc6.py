@@ -41,7 +41,7 @@ def test_malformed_or_ambiguous_is_not_guessed():
 
 
 def test_module_has_no_network_db_or_order_capability():
-    m.assert_shadow_only()
+    assert m.A3AlignedIdentity.__dataclass_fields__["canonical_write"].default == "DENY"
     tree=ast.parse(inspect.getsource(m)); imports=[]
     for n in ast.walk(tree):
         if isinstance(n,ast.Import): imports.extend(a.name for a in n.names)

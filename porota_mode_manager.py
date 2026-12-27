@@ -68,7 +68,7 @@ RC6_FROZEN_PAPER_SETTINGS = {
     "PAPER_MAX_HOLD_MINUTES": "360",
     "PAPER_DAILY_SOFT_STOP_PCT": "1.5",
     "MAX_DAILY_LOSS_PCT": "2.5",
-    "PAPER_ECONOMIC_GATE_MODE": "SHADOW",
+    "PAPER_ECONOMIC_GATE_MODE": PAPER_DEFAULTS["PAPER_ECONOMIC_GATE_MODE"],
     "PAPER_EXPECTANCY_POLICY": "OBSERVATION_ONLY",
     "PAPER_MARKET_REGIME_POLICY": "ALERT_ONLY",
     "PAPER_SECTOR_CONCENTRATION_POLICY": "BINDING",
@@ -99,9 +99,9 @@ RC6_FROZEN_PAPER_SETTINGS = {
 }
 
 
-# Historical selector validator retained for offline contract fixtures only.
-# A retired selector is never forwarded by active environment generation.
-PPI_BUDGET_OBSERVER_SELECTORS = (
+# Exact historical identities are rejection-only. No validator,
+# forwarding or activation path for a retired budget remains here.
+RETIRED_PPI_BUDGET_ENV_KEYS = (
     "POROTA_DYNAMIC_CAPACITY_MODE",
     "POROTA_CAPACITY_POLICY_PATH",
     "POROTA_CAPACITY_REPORT_PATH",
@@ -110,28 +110,6 @@ PPI_BUDGET_OBSERVER_SELECTORS = (
     "POROTA_CAPACITY_SHADOW_PATH",
     "POROTA_PPI_STATIC_SHARED_AUTHORITY_PATH",
 )
-
-
-def ppi_budget_observer_selectors(env):
-    """Forward explicit, validated selectors only; never broker credentials."""
-    values = {}
-    for key in PPI_BUDGET_OBSERVER_SELECTORS:
-        raw = env.get(key)
-        if raw is None:
-            continue
-        if not isinstance(raw, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-            raise RuntimeError("RC6_PPI_BUDGET_SELECTOR_INVALID")
-        value = raw.strip()
-        if not value:
-            continue
-        if key == "POROTA_DYNAMIC_CAPACITY_MODE":
-            value = value.upper()
-            if value not in {"OFF", "SHADOW", "APPROVED"}:
-                raise RuntimeError("RC6_PPI_BUDGET_MODE_INVALID")
-        elif not Path(value).is_absolute():
-            raise RuntimeError("RC6_PPI_BUDGET_PATH_NOT_ABSOLUTE")
-        values[key] = value
-    return values
 
 
 def paper_settings(env):
@@ -352,7 +330,7 @@ def dashboard_env(mode):
         if not key.startswith(forbidden) and key not in {"DASHBOARD_OPERATION_MODE", "PAPER_DB_PATH", DB_ENV,
                 "POROTA_RC6_MARKET_PROVIDER", "EXECUTION_MODE", "REAL_ORDER_CAPABILITY", "ALLOW_REAL_ORDERS",
                 "POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA", *PAPER_DEFAULTS,
-                *PPI_BUDGET_OBSERVER_SELECTORS}:
+                *RETIRED_PPI_BUDGET_ENV_KEYS}:
             safe.append(line)
     safe += [f"DASHBOARD_OPERATION_MODE={mode}",
              "POROTA_RC6_MARKET_PROVIDER=IOL_REST", "EXECUTION_MODE=SIMULATION",
@@ -394,7 +372,7 @@ def simulation(*, _session=None):
 
 
 def sandbox():
-    # PAPER/SHADOW only. The legacy compose sandbox has no authenticated
+    # PAPER only. The legacy compose sandbox has no authenticated
     # birth role, so it must never be started or retired on a shared daemon.
     raise SystemExit(79)
 

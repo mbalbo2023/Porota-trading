@@ -24,7 +24,8 @@ from zoneinfo import ZoneInfo
 
 from bs_instrument_contracts import aware_datetime, decimal_value, family_name, utc_microseconds
 from rc6_operator_family_hold import paper_entry_hold_reason
-from rc6_scalping_clock import closed_minutes, cycle_intervals
+from rc6_scalping_clock import cycle_intervals
+from rc6_sqlite_index_contract import initialize_fresh_indexes, require_schema_owner_ready
 from rc6_signal_contracts import (
     CONFIRMED_INTRADAY_PRICE_STATES,
     CONFIRMED_INTERVAL_VOLUME,
@@ -368,7 +369,7 @@ def _intraday_read_error_code(reader, error, classify_read_error):
     return native
 
 
-def shadow_sampling_plan(catalog, *, at, session_open, frozen, capacity,
+def observation_sampling_plan(catalog, *, at, session_open, frozen, capacity,
                          observations=(), events=(), opened=(), previous=None,
                          phase="OPEN", policy=None, market_provider="PPI", iol_windows=None):
     """Separate dense SHADOW scheduler; no change to the productive 40 policy.
@@ -507,6 +508,7 @@ def init_schema(store):
     evaluation performs only its existing transactional INSERT OR IGNORE.
     """
     with store.connect() as connection:
+        require_schema_owner_ready(connection, "INTRADAY")
         register_exact_time(connection)
         connection.executescript("""
         CREATE TABLE IF NOT EXISTS decision_evidence_snapshots(
@@ -523,8 +525,6 @@ def init_schema(store):
           PRIMARY KEY(symbol,asset_class,market,currency,settlement,event_at));
         CREATE INDEX IF NOT EXISTS idx_intraday_identity_time ON ppi_intraday_points(
           symbol,asset_class,market,currency,settlement,event_at);
-        CREATE INDEX IF NOT EXISTS idx_shadow_intraday_event_jd
-          ON ppi_intraday_points(julianday(event_at) DESC);
         CREATE TABLE IF NOT EXISTS ppi_intraday_contract_state(
           symbol TEXT NOT NULL, asset_class TEXT NOT NULL, market TEXT NOT NULL,
           currency TEXT NOT NULL, settlement TEXT NOT NULL, state TEXT NOT NULL,
@@ -551,8 +551,6 @@ def init_schema(store):
           reason TEXT NOT NULL, economics_json TEXT NOT NULL,
           UNIQUE(symbol,asset_class,market,currency,settlement,evaluated_at));
         CREATE INDEX IF NOT EXISTS idx_scalping_candidates_at ON scalping_candidates(evaluated_at,id);
-        CREATE INDEX IF NOT EXISTS idx_shadow_candidate_evaluated_jd
-          ON scalping_candidates(julianday(evaluated_at),id);
         CREATE TABLE IF NOT EXISTS intraday_scalping_worker_state(
           id INTEGER PRIMARY KEY CHECK(id=1), heartbeat_at TEXT NOT NULL,
           state TEXT NOT NULL, cursor INTEGER NOT NULL, selected INTEGER NOT NULL,
@@ -567,6 +565,7 @@ def init_schema(store):
           ON intraday_scalping_iol_cycles(completed_at) WHERE evaluated_count > 0;
         """)
 
+        initialize_fresh_indexes(connection, "INTRADAY")
 
 def _identity(record):
     return tuple(record[key] for key in
@@ -654,30 +653,9 @@ def select_batch(store, *, limit, cursor=0):
 
 
 def select_runtime_batch(store, *, limit, cursor=0, at, controller=None):
-    """OFF returns the original batch; approved selection has its own gate."""
+    """Native baseline only. Historical/injected controllers confer no authority."""
     baseline, next_cursor, universe = select_batch(store, limit=limit, cursor=cursor)
-    from rc6_dynamic_universe.promotion import capacity_controller_from_environment
-    controller = controller or capacity_controller_from_environment(getattr(store, "path", None))
-    if controller.state(at)["status"] != "APPROVED_DYNAMIC":
-        return baseline, next_cursor, universe, {"dynamic": False}
-    with store.connect() as c:
-        opened = [tuple(r) for r in c.execute("""SELECT symbol,asset_class,market,currency,settlement
-            FROM paper_positions WHERE status='OPEN' AND asset_class IN ('ACCIONES','CEDEARS','ETFS')""")]
-        rows = [dict(r) for r in c.execute("""SELECT c.ticker,c.instrument_type,c.market,c.currency,c.settlement,
-            c.capability,c.status,c.settlement_source,c.metadata_json FROM financial_instrument_catalog c JOIN candidate_identity_v2 r
-            USING(ticker,instrument_type,market,currency,settlement)
-            WHERE c.status='AVAILABLE' AND r.status='AVAILABLE' AND r.can_simulate=1
-              AND c.market='BYMA'
-              AND c.capability LIKE 'READY_PAPER_%' AND c.instrument_type IN ('ACCIONES','CEDEARS','ETFS')""")]
-    selection = controller.selection("SCALPING", baseline, as_of=at, opened=opened)
-    if not selection["dynamic"]:
-        return baseline, next_cursor, universe, selection
-    aliases = {}
-    for row in rows:
-        aliases.setdefault((row["ticker"], row["instrument_type"], row["settlement"]), []).append(row)
-    ready = {_identity(values[0]): values[0] for values in aliases.values() if len(values) == 1}
-    selected = [ready[k] for k in selection["selected"] if k in ready]
-    return selected, cursor, universe, selection
+    return baseline, next_cursor, universe, {"dynamic": False}
 
 
 def _state(store, identity):
@@ -875,10 +853,7 @@ def persist_payload(store, record, points, *, received_at, capability_recovery=N
             "revision_forensics_sampled": sampled, "revision_forensics_capped": capped}
 
 
-SCALPING_PAPER_CAPABILITIES = frozenset({
-    "READY_PAPER_SPOT", "READY_PAPER", "READY_PAPER_SHADOW",
-    "READY_SHADOW", "READY_SHADOW_COMPLEMENTED", "READY_SHADOW_PARTIAL",
-})
+SCALPING_PAPER_CAPABILITIES = frozenset({"READY_PAPER_SPOT", "READY_PAPER"})
 
 
 def _volume_diagnostics(record, volumes, at):
@@ -1010,51 +985,6 @@ def sized_etf_range(connection, quote, policy, entry_notional, *, features, at):
             "entry_notional": str(entry_notional)}
 
 
-def intraday_cost_comparison(quote, costs, *, at, spread, observed_range, net_margin):
-    """Compare both PAPER fees at the same visible lot and decision cut."""
-    from bq_exit_policy import PaperSessionPolicy
-
-    comparison = {"state": "UNAVAILABLE", "entry_authority": False, "observed_at": _stamp(at)}
-    contract = quote.contract
-    policy = PaperSessionPolicy()
-    if contract is None or costs.family not in SCALPING_STRATEGY_FAMILIES:
-        return {**comparison, "reason": "SCALPING_EXACT_LOT_UNAVAILABLE"}
-    reason = costs.binding_error(at) or policy.admission_error(quote, at)
-    if reason:
-        return {**comparison, "reason": reason}
-    if (os.getenv("PAPER_EOD_POLICY", "FORCE_CLOSE").upper() != "FORCE_CLOSE"
-            or os.getenv("PAPER_INTRADAY_FEE_REBATE", "true").strip().lower() not in {"1", "true", "yes", "si", "sí"}
-            or costs.rebate_policy != "COMMISSION_ON_SMALLER_INTRADAY_LEG"):
-        return {**comparison, "reason": "SCALPING_INTRADAY_REBATE_POLICY_UNAVAILABLE"}
-    quantity = contract.minimum_quantity or contract.quantity_step
-    if min(quote.bid_size, quote.ask_size) < quantity:
-        return {**comparison, "reason": "SCALPING_VISIBLE_DEPTH_BELOW_CONTRACT_LOT"}
-
-    buy = quote.ask * quantity * contract.cash_multiplier
-    sell = quote.bid * quantity * contract.cash_multiplier
-    buy_fee = costs.leg_cost(buy, decision_at=at)
-    full_fees = buy_fee + costs.leg_cost(sell, decision_at=at)
-    sale_fee, rebate = costs.sale_cost(buy_notional=buy, sell_notional=sell, buy_quantity=quantity,
-                                      sell_quantity=quantity, bought_at=at, decision_at=at, intraday_eligible=True)
-    intraday_fees = buy_fee + sale_fee
-    slippage = Decimal("0.0004")
-    full_required = full_fees / buy + spread + slippage + net_margin
-    intraday_required = intraday_fees / buy + spread + slippage + net_margin
-    _, close_at = policy.bounds(at, quote)
-    return {**comparison, "state": "SHADOW_COMPARISON", "scope": "SAME_VISIBLE_LOT_AT_CURRENT_BOOK",
-            "policy_version": costs.policy_version, "source": costs.source,
-            "currency": contract.currency, "quantity": str(quantity),
-            "buy_notional": str(buy), "sell_notional": str(sell),
-            "full_fees": str(full_fees), "intraday_fees": str(intraday_fees), "modeled_rebate": str(rebate),
-            "full_required_move_fraction": str(full_required),
-            "intraday_required_move_fraction": str(intraday_required),
-            "observed_range_fraction": str(observed_range), "slippage_fraction": str(slippage),
-            "net_margin_fraction": str(net_margin),
-            "full_range_above_cost": observed_range > full_required,
-            "intraday_range_above_cost": observed_range > intraday_required,
-            "force_close_from": _stamp(close_at - timedelta(minutes=policy.exit_minutes))}
-
-
 def _iol_input_clock_error(snapshot, at, points=()):
     """Guard every native decision input, including samples of rejected signals."""
     try:
@@ -1149,7 +1079,7 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
         reason = "OUTSIDE_SCALPING_PAPER_SESSION"
     elif (record.get("capability") not in SCALPING_PAPER_CAPABILITIES
           and not (iol and _native_etf_reference_eligible(record, at))):
-        reason = record.get("capability") or "CONTRACT_NOT_SIMULATABLE"
+        reason = "SCALPING_CONTRACT_NOT_SIMULATABLE"
     elif freshness_reason:
         reason = freshness_reason
     elif temporal["reason_code"]:
@@ -1192,15 +1122,6 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                 economics["cost_contract"] = costs.diagnostic()
                 if cost_error := costs.binding_error(at):
                     raise ValueError(cost_error)
-            if iol:
-                # A failed diagnostic may never turn an admissible baseline decision into a HOLD.
-                try:
-                    economics["intraday_cost_comparison"] = intraday_cost_comparison(
-                        executable_quote, costs, at=at, spread=spread, observed_range=observed_range,
-                        net_margin=net_margin)
-                except (ValueError, TypeError, ArithmeticError):
-                    economics["intraday_cost_comparison"] = {"state": "UNAVAILABLE", "entry_authority": False,
-                                                             "reason": "SCALPING_DIAGNOSTIC_INPUT_INVALID"}
             if exact_etf:
                 economics.update(quantity_pending=True, minimum_net_margin_fraction=str(net_margin))
             else:
@@ -1226,9 +1147,6 @@ def evaluate_candidate(store, record, *, at, iol_windows=None):
                 economics["passed"] = None if exact_etf else True
         except (ValueError, TypeError, InvalidOperation) as exc:
             reason = str(exc) or type(exc).__name__
-    if iol and window:
-        economics["minute_shadow"] = closed_minutes(
-            window, at, comparison=economics.get("intraday_cost_comparison"))
     evaluated = _stamp(at)
     with store.connect() as connection:
         register_exact_time(connection)
@@ -2029,11 +1947,7 @@ def run_worker(store, stop, *, clock_fn):
                 store, limit=batch_limit, cursor=cursor, at=at)
             rotation = (cursor, paired_recheck, paired_next_cursor)
             phase = "RECHECK" if paired_recheck else "BASELINE"
-            if dynamic_selection["dynamic"]:
-                phase = "APPROVED_DYNAMIC"
-                paired_recheck = False
-                paired_next_cursor = cursor
-            elif paired_recheck:
+            if paired_recheck:
                 cursor = paired_next_cursor
                 paired_recheck = False
             else:
@@ -2071,11 +1985,7 @@ def run_worker(store, stop, *, clock_fn):
                             fingerprint=fingerprint, reason=decision["reason"])
                         _invalidate_intraday_capability(store, record, capability, at=at)
                         reprobes += 1
-                    if dynamic_selection["dynamic"]:
-                        state = dynamic_selection["rows"][key]["state"]
-                        priority = "OPENED_CRITICAL" if key in dynamic_selection["opened_priority"] else {"HOT": "SCALPING_HOT", "WARM": "WARM"}.get(state, "DISCOVERY")
-                    else:
-                        priority = "OPENED_CRITICAL" if key in opened_keys else "DISCOVERY"
+                    priority = "OPENED_CRITICAL" if key in opened_keys else "DISCOVERY"
                     scope = (reader.read_scope(priority=priority, identity=key)
                         if getattr(reader, "budget_enabled", False) is True and hasattr(reader, "read_scope") else nullcontext())
                     with scope:
@@ -2110,9 +2020,7 @@ def run_worker(store, stop, *, clock_fn):
                     candidate_action = "HOLD" if reprobe else evaluate_candidate(store,record,at=received)
                     if candidate_action == "BUY_CANDIDATE":
                         candidates += 1
-                        result_action = ("DISCOVERY_OR_WARMUP_NO_ENTRY_AUTHORITY" if dynamic_selection["dynamic"]
-                            and key not in dynamic_selection["entry_identities"] else
-                            promote_paper_candidate(store,record,at=_stamp(clock_fn())))
+                        result_action = promote_paper_candidate(store,record,at=_stamp(clock_fn()))
                         store.event("SCALPING_PAPER_PROMOTION", f"{record['ticker']}: {result_action}")
                     successful += 1
                 except Exception as exc:
@@ -2180,7 +2088,7 @@ def run_worker(store, stop, *, clock_fn):
                        successful=successful,failed=failed,inserted=inserted,
                        confirmed=confirmed,candidates=candidates,
                        detail=(f"universo={universe}; lote={len(selected)}; scanner activo; "
-                               f"fase_confirmacion={phase}; paired_recheck={int(not dynamic_selection['dynamic'])}; "
+                               f"fase_confirmacion={phase}; paired_recheck=1; "
                                f"intraday_unavailable={unsupported_this_batch}; "
                                f"unsupported_cached={sum(v['warmup_reset_required'] for v in capability_cache.entries.values())}; "
                                f"capability_cache_entries={len(capability_cache.entries)}; "
@@ -2197,7 +2105,7 @@ def run_worker(store, stop, *, clock_fn):
                 reader.close()
                 reader = None
                 next_login = time.monotonic() + 60
-            cadence = dynamic_selection.get("cadence_seconds", interval)
+            cadence = interval
             if provider_hold:
                 observed_wait = metrics.get("native_backoff_remaining_seconds")
                 if type(observed_wait) is not int or not 0 < observed_wait <= 86400:

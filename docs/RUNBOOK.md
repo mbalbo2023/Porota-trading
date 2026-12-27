@@ -169,7 +169,7 @@ como sonda ni reutilizar una respuesta vencida como READY.
 El transporte local AF_UNIX autentica el PID real del peer, el nacimiento del
 proceso y la generación del propietario; tanto éxito como rechazo requieren un
 recibo de identidad válido. Una denegación no autoriza ni modifica el registro.
-Mantener el aislamiento PAPER/SHADOW y la prohibición de órdenes reales.
+Mantener PAPER autónomo y la prohibición de órdenes reales.
 
 Conservar identidad de cinco campos y relojes causales por contrato; no elegir
 identidades ambiguas ni confundir histórico/stale con READY. Registrar el
@@ -212,13 +212,18 @@ cambiar de chat. No acumular nuevos runbooks ni duplicar ese estado en archivos.
 
 ## 9. Aprendizaje de cierre PAPER
 
-El cierre de decisiones publica los criterios SHADOW sobre el input congelado
-de cada variante. `BASELINE_CONSERVATIVE_V1` identifica la referencia factual
-histórica. `SHADOW_CONSERVATIVE_V1` es la hipótesis independiente derivada del
-perfil agresivo: aplica los recíprocos de sus factores de puntaje y spread
-(1,25 y 0,8) y cambia el delta de confirmaciones de −1 a +1. El recibo conserva
-la huella del input, la política, sus umbrales efectivos y su fundamento. La
-evaluación de criterios conserva las compuertas de seguridad del corte.
+El único productor de contrafácticos admite una rueda por día hábil
+auditado, después del cierre BYMA, A3 y US, dentro de la ventana canónica.
+Durante la rueda se registran exclusivamente hechos, configuración nativa,
+zona horaria y huellas del input PAPER; ningún cálculo hipotético se ejecuta.
+El contrato de captura v2 preserva linaje y hashes de política/evaluador.
+La comparación v4 se publica en el almacén de cierre, no en el ledger ni
+en un informe vivo. Los resultados monetarios leen las comparaciones ya
+persistidas y los lotes PAPER reconciliados. No sintetizan un fill, no
+recalculan criterios y no consultan parámetros de hoy para una decisión
+anterior. Las hipótesis de umbral conservan las compuertas de seguridad.
+Sin cierre autenticado, el Dashboard informa NO_VERIFICADO. Las versiones
+anteriores permanecen como evidencia histórica, sin crédito operativo.
 
 Rendimiento real lee el corte mensual de ARS que publica ese mismo cierre. El
 retorno exige marcas de patrimonio válidas de ambos extremos y la base de

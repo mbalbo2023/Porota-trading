@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from co_market_sessions_hf6 import byma_source_session_for
 from cq_contract_readiness_hf6 import canonical_family
 from cy_market_source_arbitration_hf6 import SourceSnapshot, primary_live_source, select_live_snapshot
-import iol_shadow_collector_rc6 as iol_windows
+import iol_market_collector_rc6 as iol_windows
 from scripts import rc6_source_cycle_dispatch as dispatch
 
 

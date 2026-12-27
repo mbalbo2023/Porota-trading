@@ -1,10 +1,11 @@
 """Runtime PAPER: reloj, gateway, escáner, lector y archivo aislados.
 
-PAPER/SHADOW only. Un único gateway IOL REST posee el acceso de mercado.
+PAPER only. Un único gateway IOL REST posee el acceso de mercado.
 Scanner/EXIT/scalping sólo demandan lectura por AF_UNIX; A3 conserva su
 fuente de futuros independiente. No hay ruta de proveedor alternativo.
 """
 from __future__ import annotations
+from rc6_iol_observation_paths import observation_root
 
 # Capture native fatal-signal traceback in the container PID 1 runtime.
 import faulthandler
@@ -67,11 +68,6 @@ def _startup_iol_enabled():
     if os.getenv("POROTA_RC6_MARKET_PROVIDER") != "IOL_REST":
         raise ValueError("RC6_MARKET_PROVIDER_INVALID")
     return True
-
-
-def _performance_enabled(iol):
-    # The capture implementation is not a dependency of unrelated roles.
-    return iol and os.getenv("POROTA_RC6_PERFORMANCE_SHADOW_CAPTURE") == "1"
 
 
 def _make_ppi_gateway_owner(store):
@@ -203,13 +199,12 @@ def iol_reference_inventory(store, *, now=None, routes=None, daily_only=None, id
         # A historical catalog source label is a candidate hint, never an
         # authority for late native collection. Restricted sessions require
         # the exact IOL scanner/collector proof and current negative guards.
-        from iol_shadow_collector_rc6 import exact_t1_observation_phase
+        from iol_market_collector_rc6 import exact_t1_observation_phase
         verified_t1 = frozenset()
         if exact_t1_observation_phase(now):
             from rc6_iol_reference_inventory import native_t1_reference_keys
             path = getattr(store, "path", None)
-            root = (Path(os.getenv("POROTA_IOL_SHADOW_ROOT",
-                             Path(path).parent.parent / "market")) if path else None)
+            root = (observation_root(Path(path).parent.parent / "market") if path else None)
             try:
                 verified_t1 = native_t1_reference_keys(connection, root, now,
                     candidates=reference_keys)
@@ -283,7 +278,7 @@ def _iol_scope_idle(at):
     are the only automatic full-scope windows. A3 has its own gateway/feed.
     """
     from co_market_sessions_hf6 import byma_paper_spot_phase
-    from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
+    from iol_market_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
     try:
         value = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
         if value.tzinfo is None or value.utcoffset() is None:
@@ -298,7 +293,7 @@ def _iol_scope_idle(at):
 def _make_iol_gateway_owner(store, socket_path, *, hints=None, at=None):
     from co_market_sessions_hf6 import byma_paper_spot_open
     from iol_rest_readonly_rc6 import IOLRestReadOnly
-    from iol_shadow_collector_rc6 import CollectionPolicy, RateGovernor
+    from iol_market_collector_rc6 import CollectionPolicy, RateGovernor
     from rc6_iol_market_gateway import IOLMarketGateway
     from rc6_iol_trade_stream import IOLTradeStreamPool
 
@@ -355,7 +350,7 @@ def _quiet_paper_window(at):
     including FCI, still have a separate demand path in any phase.
     """
     from co_market_sessions_hf6 import TZ, byma_paper_spot_phase
-    from iol_shadow_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
+    from iol_market_collector_rc6 import exact_t1_observation_phase, is_operational_market_window
     from rc6_a3_future_contract_policy import paper_session_state
     import ak_byma_calendar as calendar
     try:
@@ -595,7 +590,7 @@ def broker_from_environment(store, **overrides):
         signal_window_minutes=int(os.getenv("PAPER_SIGNAL_WINDOW_MINUTES", "90")),
         score_threshold=os.getenv("PAPER_SCORE_THRESHOLD", "0.62"),
         ai_mode=os.getenv("PAPER_AI_GATE_MODE", "OFF"),
-        economics_mode=os.getenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW"),
+        economics_mode=os.getenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY"),
         min_net_reward_risk=os.getenv("PAPER_MIN_NET_REWARD_RISK", "1.20"),
         stop_loss_pct=os.getenv("PAPER_STOP_LOSS_PCT", "0.02"),
         target_gain_pct=os.getenv("PAPER_TARGET_GAIN_PCT", "0.05"),
@@ -634,10 +629,10 @@ class ChildProcesses:
             "last_exit_at": None, "last_error": None} for name in commands}
         first = self.gateway_role or "scanner"
         # Gateway owns the session first; scanner must still precede the
-        # read-only shadow workload to avoid simultaneous startup SQLite IO.
+        # read-only selection workload to avoid simultaneous startup SQLite IO.
         self.next_start = {
             name: (started if name == first else started + startup_grace_seconds * (
-                2 if name in {"dynamic_shadow", "paper_operational_selector"} and self.gateway_role else 1))
+                2 if name == "paper_operational_selector" and self.gateway_role else 1))
             for name in commands
         }
 
@@ -741,10 +736,8 @@ class ChildProcesses:
                 process.terminate()
         for name, process in self.processes.items():
             try:
-                # A sealed audit must drain within30s before orderly stop.
-                # Signals were sent to ALL children above; financial readers
-                # retain their existing5s rule and are not held by SHADOW.
-                process.wait(timeout=35 if name == 'dynamic_shadow' else 5)
+                # Signals were sent to all children above.
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
@@ -1552,36 +1545,20 @@ def run_reader(store, stop, *, phase_fn=None, store_factory=None):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv not in ([], ['--ppi-gateway-worker'], ['--iol-gateway-worker'], ['--exit-reader'], ['--notification-worker'], ['--candle-worker'], ['--dynamic-shadow-worker'],
-                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--performance-worker'], ['--paper-operational-selector']):
+    if argv not in ([], ['--ppi-gateway-worker'], ['--iol-gateway-worker'], ['--exit-reader'], ['--notification-worker'], ['--candle-worker'],
+                    ['--intraday-scalping-worker'], ['--caucion-cash-sweep-worker'], ['--paper-operational-selector']):
         raise ValueError("Argumentos desconocidos del runtime paper")
     iol = _startup_iol_enabled()
-    performance = _performance_enabled(iol)
     if argv == ['--ppi-gateway-worker']:
         raise ValueError("RC6_WORKER_MARKET_PROVIDER_MISMATCH")
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    if argv == ['--dynamic-shadow-worker']:
-        # Local-only reader: no runtime_store/PaperBroker/schema/provider in
-        # this worker. The rootless service owns its restart when isolated.
-        from rc6_shadow_runtime.worker import run_worker
-        run_worker(database_path(), stop, clock_fn=now_iso, downstream_paper=True)
-        return 0
     if argv == ['--paper-operational-selector']:
         # Local scheduler only. No runtime_store, broker, provider or gateway
         # registration; direct SQLite mode=ro and isolated PAPER evidence.
         from rc6_paper_operational_selector import run_worker
         run_worker(database_path(), stop, clock_fn=now_iso)
-        return 0
-    if argv == ['--performance-worker']:
-        if not performance:
-            raise ValueError("PERFORMANCE_SHADOW_CAPTURE_DISABLED")
-        # Local evidence only. Do not open the trading database through the
-        # writable runtime store or construct a broker for this child.
-        from rc6_performance.capture import run_worker
-        from rc6_performance.segments import SHADOW_DISK_RESERVE_BYTES
-        run_worker(database_path(), stop, minimum_free_bytes=SHADOW_DISK_RESERVE_BYTES)
         return 0
     # Sólo el proceso padre prepara el esquema. Los hijos heredan la marca
     # y deben abrir SQLite sin ejecutar DDL ni reconstruir índices: al borrar
@@ -1637,10 +1614,6 @@ def main(argv=None):
             "iol_gateway": [sys.executable, str(Path(__file__).resolve()), "--iol-gateway-worker"],
             "scanner": [sys.executable, str(ROOT / "bf_production_paper_observer.py")],
             "paper_operational_selector": [sys.executable, str(Path(__file__).resolve()), "--paper-operational-selector"],
-            **({"dynamic_shadow": [sys.executable, str(Path(__file__).resolve()), "--dynamic-shadow-worker"]}
-               if os.getenv("POROTA_RC6_SHADOW_ISOLATED") != "1" else {}),
-            **({"performance": [sys.executable, str(Path(__file__).resolve()), "--performance-worker"]}
-               if performance else {}),
             "exit_reader": [sys.executable, str(Path(__file__).resolve()), "--exit-reader"],
             "notifications": [sys.executable, str(Path(__file__).resolve()), "--notification-worker"],
             "candles": [sys.executable, str(Path(__file__).resolve()), "--candle-worker"],

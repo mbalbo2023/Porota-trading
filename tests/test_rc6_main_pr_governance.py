@@ -309,6 +309,99 @@ class MainPrGovernanceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MAIN_PR_FILES_PAGE_INVALID"):
             changed_paths(many, lambda page: first if page == 1 else [])
 
+    def test_specific_rc6_recovery_large_scope_keeps_exact_ownership_validation(self):
+        namespace = guard()
+        workstream = "RC6_323_RECOVERY_27E0E284_20261227"
+        branch = "ops/rc6-main-architecture-ci-20261227"
+        rows = [{"filename": "scope/file-%04d.py" % i} for i in range(883)]
+        rows[882].update(status="renamed", previous_filename="scope/predecessor.py")
+        paths = {row["filename"] for row in rows} | {"scope/predecessor.py"}
+        owner_url = URL.replace("/732#", "/980#")
+        body = "\n".join((
+            "Workstream ID: " + workstream, "Owner declaration URL: " + owner_url,
+            "Work branch: " + branch, "Base SHA: " + BASE,
+            "Scope paths: " + ", ".join(sorted(paths)),
+        ))
+        e = event(body=body, branch=branch)
+        e["pull_request"].update(number=1456, changed_files=len(rows))
+        pages = []
+        def fetch(page):
+            pages.append(page)
+            return rows[(page - 1) * 100:page * 100]
+        changed = namespace["changed_paths"](e, fetch)
+        self.assertEqual(changed, paths)
+        self.assertEqual(pages, list(range(1, 10)))
+        declaration = receipt(issue="980", url=owner_url,
+                              body=body + "\nOwnership status: ACTIVE\nWRITE_OWNER")
+        declaration["id"] = 10
+        self.assertEqual(namespace["validate"](e, declaration, changed), workstream)
+        namespace["validate_lease"](e, declaration, [declaration], changed)
+        with self.assertRaisesRegex(ValueError, "MAIN_PR_CHANGED_PATHS_OUTSIDE_OWNER_SCOPE"):
+            namespace["validate"](e, declaration, changed - {"scope/predecessor.py"})
+        released = dict(declaration, id=11,
+                        body="Workstream ID: " + workstream + "\nOwnership status: RELEASED")
+        with self.assertRaisesRegex(ValueError, "MAIN_PR_LEASE_LATER_DECISION"):
+            namespace["validate_lease"](e, declaration, [declaration, released], changed)
+
+    def test_rc6_recovery_budget_is_not_generic_or_transferable(self):
+        namespace = guard()
+        workstream = "RC6_323_RECOVERY_27E0E284_20261227"
+        branch = "ops/rc6-main-architecture-ci-20261227"
+        body = BODY.replace("RC6_A281_MAIN_GOVERNANCE", workstream).replace(
+            "fix/rc6-a281-main-pr-governance", branch)
+        e = event(body=body, branch=branch)
+        e["pull_request"].update(number=1456, changed_files=1000)
+        rows = [{"filename": "file-%04d.py" % i} for i in range(1000)]
+        def fetch(page):
+            return rows[(page - 1) * 100:page * 100]
+        self.assertEqual(len(namespace["changed_paths"](e, fetch)), 1000)
+        e["pull_request"]["changed_files"] = 1001
+        def never_fetch(_):
+            self.fail("unapproved pagination")
+        with self.assertRaisesRegex(ValueError, "MAIN_PR_FILES_BUDGET_OR_COUNT_INVALID"):
+            namespace["changed_paths"](e, never_fetch)
+        e["pull_request"]["changed_files"] = 301
+        from copy import deepcopy
+        for changed in ("number", "branch", "base", "workstream", "duplicate"):
+            bad = deepcopy(e)
+            pr = bad["pull_request"]
+            if changed == "number":
+                pr["number"] = 1457
+            elif changed == "branch":
+                pr["head"]["ref"] = "ops/other"
+            elif changed == "base":
+                pr["base"]["ref"] = "other"
+            elif changed == "workstream":
+                pr["body"] = body.replace(workstream, workstream + "_OTHER")
+            else:
+                pr["body"] += "\nWorkstream ID: " + workstream
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                namespace["changed_paths"](bad, never_fetch)
+
+    def test_expanded_rc6_pagination_missing_duplicate_and_truncated_fail_closed(self):
+        changed_paths = guard()["changed_paths"]
+        workstream = "RC6_323_RECOVERY_27E0E284_20261227"
+        branch = "ops/rc6-main-architecture-ci-20261227"
+        body = BODY.replace("RC6_A281_MAIN_GOVERNANCE", workstream)
+        e = event(body=body, branch=branch)
+        e["pull_request"].update(number=1456, changed_files=883)
+        rows = [{"filename": "file-%04d.py" % i} for i in range(883)]
+        for kind, code in (
+                ("missing", "MAIN_PR_FILES_PAGE_INVALID"),
+                ("duplicate", "MAIN_PR_FILES_DUPLICATE"),
+                ("truncated", "MAIN_PR_FILES_PAGINATION_MISMATCH")):
+            def fetch(page):
+                batch = rows[(page - 1) * 100:page * 100]
+                if page == 9:
+                    if kind == "missing":
+                        return []
+                    if kind == "duplicate":
+                        return [rows[0], *batch[1:]]
+                    return batch[:-1]
+                return batch
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, code):
+                changed_paths(e, fetch)
+
     def test_missing_page_duplicate_and_large_pr_fail_closed(self):
         changed_paths = guard()["changed_paths"]
         e = event()

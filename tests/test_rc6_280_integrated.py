@@ -87,32 +87,19 @@ def test_full_lot_path_through_real_supervisor_and_read_only_view(tmp_path, monk
         q = book(time, price)
         broker.store.add_quote(q)
         sup.supervise(p, q, q.observed_at)
-    from tests.test_rc6_spot_horizon import shadow_replay
-    shadow_replay(broker,p["paper_id"])
     with Store(broker.store.path, now=datetime.fromisoformat(at("18:01"))) as store:
         row, = Projection(store).positions(closed=True).rows
     assert row["close_reason"] == "STOP_PAPER" and Decimal(row["net_pnl"]) < 0
     analysis = row["close_analysis"]
     assert Decimal(analysis["margen al mejor bid antes del costo de venta"]) > 0
-    assert Decimal(analysis["neto SHADOW al retroceso"]) > 0
-    assert Decimal(analysis["diferencia del retroceso frente al neto realizado"]) == (
-        Decimal(analysis["neto SHADOW al retroceso"]) - Decimal(row["net_pnl"]))
-    assert Decimal(analysis["neto SHADOW al primer libro posterior"]) < 0
-    assert Decimal(analysis["diferencia del primer libro posterior frente al neto realizado"]) == (
-        Decimal(analysis["neto SHADOW al primer libro posterior"]) - Decimal(row["net_pnl"]))
     field, = [f for f in CLOSE_DETAIL(row) if f.key == "close_analysis"]
     html = value_html(row, field)
-    assert "ARS" in html and "lote" in html and "SHADOW" in html
+    assert "ARS" in html and "lote" in html and "SHADOW" not in html
     with broker.store.connect() as db:
         fills = [dict(f) for f in db.execute("SELECT * FROM paper_fills")]
     assert len(fills) == 2
-    path = row["shadow_exit_replay"]["path"]
-    path["protect_on_first_net_decline"]["evaluated_at"] = at("11:07")
-    _close_analysis(row, fills)
-    assert "neto SHADOW al retroceso" not in row["close_analysis"]
-    path["best_net_before_intent"]["net_mark"] = "100000000"
-    _close_analysis(row, fills)
-    assert "mejor neto SHADOW del lote hasta la intención" not in row["close_analysis"]
+    assert "shadow_exit_replay" not in row
+    assert not any("SHADOW" in key for key in analysis)
 
 
 def test_fee_drag_and_missing_path_are_distinct():
@@ -151,5 +138,5 @@ def test_continuation_distinguishes_improvement_from_absolute_profit(advantage, 
     assert "Sin recibo" in report["continuidad"]
     carry_terms(row, dict(receipt, receipt_json=json.dumps(data)), NOW)
     _exit_mandate(row, report)
-    assert ("lectura SHADOW" in report) is explain
+    assert ("lectura económica" in report) is explain
     assert ("ventaja de continuar tras estrés" in report) is explain

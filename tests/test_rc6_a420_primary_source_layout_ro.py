@@ -531,11 +531,11 @@ class A551ExistingFamilyAggregateTests(unittest.TestCase):
         zero = {name: 0 for name in module.FAMILY_METRICS}
         summary = [{"family": name, **dict(zero)} for name in module.FAMILY_NAMES]
         action = next(row for row in summary if row["family"] == "ACCIONES")
-        for key in ("instrument_count", "paper_shadow_ready", "paper_contract_ready",
+        for key in ("instrument_count", "paper_contract_ready",
                     "catalog_contract_candidates", "ingestion_attempted", "ppi_fresh"):
             action[key] = 1
         counts = {name: 0 for name in module.FAMILY_COUNT_KEYS}
-        for key in ("paper_shadow_ready", "paper_contract_ready", "catalog_contract_candidates",
+        for key in ("paper_contract_ready", "catalog_contract_candidates",
                     "ready_paper_partial_source", "ingestion_attempted", "ppi_fresh"):
             counts[key] = 1
         row = {"family": "ACCIONES", "symbol": self.SECRET, "status": "READY_PAPER_PARTIAL_SOURCE",
@@ -548,7 +548,7 @@ class A551ExistingFamilyAggregateTests(unittest.TestCase):
                    "BYMA": {"freshness": {"state": "UNKNOWN"}}}}
         return {"schema": module.FAMILY_EXPORT_SCHEMA,
                 "generated_at": self.NOW.isoformat(), "decision_effect": "OBSERVE_ONLY",
-                "real_money_authorized": False, "paper_shadow_only": True,
+                "real_money_authorized": False, "paper_only": True,
                 "universe": {"catalog_count": 1, "ledger_count": 1, "ledger_complete": True},
                 "counts": counts, "families": summary, "instruments": [row]}
 
@@ -609,12 +609,22 @@ class A551ExistingFamilyAggregateTests(unittest.TestCase):
             for name in ("catalog_contract_candidates", "pending_specialized_receipt"):
                 row.pop(name)
         baseline["instruments"][0].pop("catalog_contract_candidate")
+        baseline["schema"] = "rc6-full-universe-instrument-evidence-v1"
+        baseline["paper_shadow_only"] = baseline.pop("paper_only")
+        for row in baseline["families"]:
+            row["paper_shadow_ready"] = row["paper_contract_ready"]
+        baseline["counts"]["paper_shadow_ready"] = baseline["counts"]["paper_contract_ready"]
+        baseline["counts"]["ready_paper_shadow"] = baseline["counts"].pop("ready_paper_complemented")
+        baseline["counts"]["ready_shadow_partial"] = baseline["counts"].pop("observation_partial")
+        unchanged = copy.deepcopy(baseline)
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "product-v1.json"
             self.write_fixture(path, baseline)
             observed = self.inspect_root_fixture(path)
         self.assertEqual(observed["status"], "OBSERVED_AGGREGATE")
-        self.assertEqual(observed["source_variant"], "PRODUCT_BASELINE")
+        self.assertEqual(observed["source_variant"], "HISTORICAL_PRODUCT_BASELINE")
+        self.assertEqual(baseline, unchanged)
+        self.assertFalse(observed["paper_ready"])
         self.assertFalse(observed["specialized_receipt_guard_present"])
         self.assertEqual(len(observed["families"]), 10)
         for row in observed["families"]:

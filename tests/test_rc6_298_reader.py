@@ -4,8 +4,8 @@ import sqlite3
 
 import pytest
 
-from rc6_shadow_runtime import preopen
-from tests.test_rc6_shadow_preopen_runtime import (
+import rc6_paper_preopen as preopen
+from tests.test_rc6_paper_preopen_runtime import (
     AS_OF, CUT, _books, _history, _make_database, _payload, _points, _production, _read,
 )
 

@@ -11,7 +11,7 @@ from rc6_dynamic_universe.orchestrator import EnginePolicy, UniverseOrchestrator
 from rc6_iol_intraday import TRADE_SAMPLE_IDENTITY_SQL
 from tests.test_rc6_live_selection_dashboard import KEYS, OPEN, iol_capacity
 from tests.test_rc6_postflight_290 import dispatch, paper_observation_report
-from tests.test_rc6_shadow_preopen_runtime import A, AS_OF, _books, _make_database, _rank, _read, _sessions
+from tests.test_rc6_paper_preopen_runtime import A, AS_OF, _books, _make_database, _rank, _read, _sessions
 
 
 def _archive(tmp_path, *, mutation=None):

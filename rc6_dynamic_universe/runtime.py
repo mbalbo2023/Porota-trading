@@ -1,4 +1,4 @@
-"""Read-only bridge from existing runtime snapshots to SHADOW observation plans."""
+"""Read-only bridge from existing runtime snapshots to read-only PAPER observation plans."""
 from datetime import timedelta
 import sqlite3
 import json
@@ -10,7 +10,7 @@ from .common import identity, stamp
 
 # The catalogue needs its full safety bound. Observation sources can carry
 # tens of thousands of same-day rows, while only the latest bounded slice is
-# used for SHADOW. A source cap reserves time for the following SQLite stages.
+# used for observation planning. A source cap reserves time for the following SQLite stages.
 OBSERVATION_SOURCE_CAP = 3000
 
 

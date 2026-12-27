@@ -10,7 +10,7 @@ import pytest
 
 from bs_instrument_contracts import InstrumentContract
 from rc6_fixed_income_paper_model import nominal_terms
-from rc6_shadow_runtime import debt_execution as debt
+import rc6_fixed_income_terms_contract as debt
 
 
 def spec(key):
@@ -26,12 +26,12 @@ def test_all_archived_negative_reviews_are_causal_and_identity_specific():
     for row in receipts:
         key = tuple(row["identity"])
         known = datetime.fromisoformat(row["known_at"])
-        with pytest.raises(ValueError, match="^FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED$"):
+        with pytest.raises(ValueError, match="^FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED$"):
             nominal_terms(key, spec(key), known - timedelta(microseconds=1), snapshot={})
-        with pytest.raises(ValueError, match="^" + row["reason"] + "$"):
+        with pytest.raises(ValueError, match="^" + debt._archived_reason(row) + "$"):
             nominal_terms(key, spec(key), known, snapshot={})
         other = (key[0], "LETRAS", *key[2:])
-        with pytest.raises(ValueError, match="^FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED$"):
+        with pytest.raises(ValueError, match="^FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED$"):
             nominal_terms(other, spec(other), known, snapshot={})
 
 
@@ -41,18 +41,18 @@ def test_later_archive_can_resolve_a_prior_rejection_only_from_its_actual_captur
                        if "record" in r and debt._coverage().get(k, {}).get("reason"))
     clock = datetime.fromisoformat(update["known_at"])
     before = clock - timedelta(microseconds=1)
-    with pytest.raises(ValueError, match="^" + debt._coverage_at(before)[key]["reason"] + "$"):
+    with pytest.raises(ValueError, match="^" + debt._archived_reason(debt._coverage_at(before)[key]) + "$"):
         nominal_terms(key, spec(key), before, snapshot={})
     verified = nominal_terms(key, spec(key), clock, snapshot={})
     assert verified["reference"] == debt.ADAPTIVE_SHA256 + ":" + key[0]
     assert verified["flows"][-1]["payment_date"] == verified["maturity"]
 
 
-def test_public_review_is_pinned_dated_and_shared_by_shadow_and_paper():
+def test_public_review_is_pinned_dated_and_used_by_paper():
     from scripts.porota_validate_deploy_artifact import is_runtime_relevant
 
     path = debt.REVIEW_FILE
-    assert is_runtime_relevant("rc6_shadow_runtime/" + path.name)
+    assert is_runtime_relevant("reference_data/financial/" + path.name)
     assert sha256(path.read_bytes()).hexdigest() == debt.REVIEW_SHA256
     source = json.loads(path.read_bytes())
     assert source["real_orders_sent"] == 0 and source["entry_authority"] is False
@@ -64,26 +64,19 @@ def test_public_review_is_pinned_dated_and_shared_by_shadow_and_paper():
     assert mismatch["analytics_maturity_date"] == mismatch["simulation_maturity_date"] == "2029-07-02"
     assert mismatch["reason"] == "FI_SHADOW_IOL_MATURITY_MISMATCH" and "record" not in mismatch
     observed = max(datetime.fromisoformat(row["known_at"]) for row in archive.values())
-    cases = {tuple(row["detail"]["identity"]): row for row in debt.evaluate({}, observed)
-             if row["basis"] == debt.OBSERVED and row["detail"].get("identity")}
     for key, receipt in archive.items():
         at = datetime.fromisoformat(receipt["known_at"])
         assert len(bytes.fromhex(receipt["public_receipt_sha256"])) == 32
         assert key not in debt._coverage_at(at - timedelta(microseconds=1))
-        with pytest.raises(ValueError, match="^FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED$"):
+        with pytest.raises(ValueError, match="^FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED$"):
             nominal_terms(key, spec(key), at - timedelta(microseconds=1), snapshot={})
-        assert cases[key]["state"] == "HOLD" and not cases[key]["events"]
-        assert cases[key]["detail"]["investment_review"]["entry_authority"] is False
         if "record" in receipt:
             terms = nominal_terms(key, spec(key), at, snapshot={})
             assert terms["reference"] == debt.REVIEW_SHA256 + ":" + key[0]
             assert terms["flows"][-1]["payment_date"] == terms["maturity"]
-            assert cases[key]["reason"] == "FI_SHADOW_SESSION_CLOSED"
         else:
-            with pytest.raises(ValueError, match="^" + receipt["reason"] + "$"):
+            with pytest.raises(ValueError, match="^" + debt._archived_reason(receipt) + "$"):
                 nominal_terms(key, spec(key), at, snapshot={})
-            assert cases[key]["reason"] == receipt["reason"]
-            assert cases[key]["detail"]["projected_payment"] is None
 
 
 def test_archived_contradiction_vetoes_even_an_older_available_schedule():
@@ -93,13 +86,13 @@ def test_archived_contradiction_vetoes_even_an_older_available_schedule():
     conflict = {**receipt, "reason": "FI_SHADOW_IOL_MATURITY_MISMATCH"}
     del conflict["record"]
     matched = [receipt["record"]]
-    with pytest.raises(ValueError, match="^FI_SHADOW_IOL_MATURITY_MISMATCH$"):
+    with pytest.raises(ValueError, match="^FI_MODEL_IOL_MATURITY_MISMATCH$"):
         debt._schedule(matched, "IOL_MCP", key, None, observed, receipt=conflict)
     conflict["known_at"] = (observed - timedelta(microseconds=1)).isoformat()
     restored = debt._schedule(matched, "IOL_MCP", key, None, observed, receipt=conflict)
     assert restored["flows"]
     conflict["analytics_maturity_date"] = restored["maturity"]
-    with pytest.raises(ValueError, match="^FI_SHADOW_IOL_MATURITY_MISMATCH$"):
+    with pytest.raises(ValueError, match="^FI_MODEL_IOL_MATURITY_MISMATCH$"):
         debt._schedule(matched, "IOL_MCP", key, None, observed, receipt=conflict)
 
 
@@ -118,12 +111,8 @@ def test_rejected_mcp_schedule_must_be_dated_exact_and_from_the_right_source(fam
         with pytest.raises(ValueError, match="^" + code + "$"):
             nominal_terms(key, spec(key), at, snapshot={"records": [candidate]})
 
-    check(row, "FI_SHADOW_PROVIDER_FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED")
-    case, = [case for case in debt.evaluate({"IOL_FAMILY_REFERENCE": {"records": [row]}}, at)
-             if case["instrument"] == key[0]]
-    assert case["reason"] == "FI_SHADOW_PROVIDER_FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED"
-    assert not case["events"]
-    generic = "FI_SHADOW_CASHFLOW_SCHEDULE_REQUIRED"
+    check(row, "FI_MODEL_PROVIDER_FLOW_ROWS_UNAVAILABLE_OR_MISMATCHED")
+    generic = "FI_MODEL_CASHFLOW_SCHEDULE_REQUIRED"
     check({**row, "source": "OTHER"}, generic)
     check({**row, "currency": "USD"}, generic)
     check({**row, "fixed_income_analytics": {**analysis, "provider_flow_reason": "UNTRUSTED"}}, generic)
@@ -182,14 +171,21 @@ def test_exact_t1_observation_remains_ineligible_for_immediate_option(tmp_path, 
                               Decimal(500), Decimal(500), stamp, currency="ARS", market="BYMA",
                               metadata_source="IOL_REST", book_at=stamp, trade_at=stamp,
                               last_kind="TRADE", iol_trade_evidence=receipt))
+    # A forbidden settlement may explain HOLD but must never read the
+    # alternative signal vector or compute a directional counterfactual.
+    monkeypatch.setattr(store, "signal_prices", lambda *a, **k: pytest.fail("T+1 signal vector read"))
     action, score, reason, features = broker._decide_option(q, AT)
     assert (action, score, reason) == ("HOLD", 0, "OPTION_UNDERLYING_SETTLEMENT_OBSERVATION_ONLY")
     assert not features["signal_ready"] and not features["entry_authority"]
     assert features["underlying_identity"] == list(key)
-    assert features["observed_trade_count"] == 8
+    assert features["execution"] == "REFERENCE_ONLY"
+    assert features["underlying_receipt"]["status"] == "UNDERLYING_REFERENCE_SETTLEMENT_ONLY"
+    assert "sample_ids" not in features["underlying_receipt"]
+    assert "observed_trade_count" not in features
     assert features["underlying_receipt"]["required_settlement"] == "INMEDIATA"
     assert features["underlying_receipt"]["observation_only"] is True
-    assert features["underlying_direction_aligned"] is True
+    assert "underlying_direction_aligned" not in features
+    assert "underlying_momentum" not in features
     assert "quantity" not in features and not store.open_positions()
     # A gateway restart must prevent even the reference observation.
     other = replace(q, iol_trade_evidence={**q.iol_trade_evidence, "gateway_generation": "b" * 64})
@@ -203,3 +199,26 @@ def test_exact_t1_observation_remains_ineligible_for_immediate_option(tmp_path, 
     assert action == "HOLD" and "underlying_identity" not in features
     assert reason == features["reason_code"] == "OPTION_UNDERLYING_IDENTITY_MISSING"
     assert features["underlying_receipt"]["status"] == "UNDERLYING_IDENTITY_MISSING"
+
+def test_dated_reason_projection_preserves_all_pinned_negative_receipts(tmp_path):
+    # Scope is the complete finite set of release-pinned historical rejection
+    # codes; unknown archived values never become a recognized native conflict.
+    prior = set()
+    for path, digest in ((debt.SCHEDULE_FILE, debt.SCHEDULE_SHA256), *debt.SUPPLEMENTS):
+        for row in debt._coverage(path, digest).values():
+            if reason := row.get("reason"):
+                prior.add(reason)
+                expected = debt._DATED_REASON_CODES[reason]
+                assert expected.startswith("FI_MODEL_")
+                assert debt._archived_reason(row) == expected
+                assert row["reason"] == reason
+    assert prior == set(debt._DATED_REASON_CODES)
+    assert debt._archived_reason({"reason": "FI_SHADOW_UNREVIEWED"}) == "FI_MODEL_ARCHIVED_REJECTION_UNRECOGNIZED"
+    assert debt._archived_reason({}) is None
+
+    # A future archive pin cannot silently add an unmapped rejection.
+    changed = tmp_path / "unknown-reason.json"
+    changed.write_text(json.dumps({"instruments": [{"identity": ["UNKNOWN", "BONOS", "BYMA", "ARS", "A-24HS"],
+                                                     "reason": "FI_SHADOW_UNREVIEWED"}]}))
+    with pytest.raises(ValueError, match="^FI_MODEL_ARCHIVED_REJECTION_UNRECOGNIZED$"):
+        debt._coverage(changed, sha256(changed.read_bytes()).hexdigest())

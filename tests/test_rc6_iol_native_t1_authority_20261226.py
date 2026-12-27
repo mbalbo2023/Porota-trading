@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from iol_shadow_collector_rc6 import is_verified_t1_reference_window
+from iol_market_collector_rc6 import is_verified_t1_reference_window
 from rc6_iol_catalog_receipt import CatalogReceipt, persist, reject
 from rc6_iol_reference_inventory import (
     SCHEMA, _bucket, native_t1_reference_keys, IOL_NATIVE_IDENTITY_MAX_AGE_SECONDS,

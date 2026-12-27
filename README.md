@@ -1,7 +1,7 @@
 # Porota Trading RC6
 
 Sistema de análisis y simulación para el mercado argentino.
-**PAPER/SHADOW ONLY**: modo esperado `PRODUCTION_PAPER / SIMULATION`, rutas de
+**PAPER ONLY**: modo esperado `PRODUCTION_PAPER / SIMULATION`, rutas de
 órdenes reales bloqueadas y requisito `real_orders_sent=0`.
 
 ## Documentación vigente

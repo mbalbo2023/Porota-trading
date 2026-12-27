@@ -77,7 +77,7 @@ def underlying_opening_reason_code(reason):
 
 
 def iol_underlying_identity(symbol, candidates):
-    """An exact immediate series has priority. T+1 can only feed a SHADOW study."""
+    """An exact immediate series has priority; T+1 is factual reference only."""
     from rc6_byma_option_reference import OPTION_LOT_BY_UNDERLYING_FAMILY, BYMA_OPTION_UNDERLYING_ADMISSION_SETTLEMENT
 
     rows = [tuple(key) for key in candidates if len(key) == 5 and key[0] == symbol
@@ -179,6 +179,15 @@ def evaluate_option_entry(
             return hold("OPTION_UNDERLYING_BOOK_STALE_OR_FUTURE")
         if q.time_error(at, max_age_seconds=120):
             return hold("OPTION_BOOK_STALE_OR_FUTURE")
+        # No alternative signal is calculated for a settlement which cannot
+        # authorize this native option. Even a forged false flag cannot turn
+        # an IOL T+1 reference into an immediate underlying.
+        if u.observation_only or (iol and u.settlement != "INMEDIATA"):
+            features.update(underlying_identity=list((u.symbol, u.family, u.market,
+                                                      u.currency, u.settlement)),
+                            underlying_book_at=aware_datetime(u.book_at).isoformat(),
+                            execution="REFERENCE_ONLY")
+            return hold("OPTION_UNDERLYING_SETTLEMENT_OBSERVATION_ONLY")
         if (not isinstance(max_expiry_days, int) or not isinstance(min_expiry_days, int)
                 or not 1 <= min_expiry_days <= max_expiry_days <= 45):
             return hold("OPTION_EXPIRY_POLICY_INVALID")
@@ -259,12 +268,6 @@ def evaluate_option_entry(
                         # decision features must remain JSON-serializable for
                         # immutable PAPER diagnostic/replay receipts.
                         expires_at=aware_datetime(contract.expires_at).isoformat())
-        if u.observation_only:
-            # A dated T+1 trend is diagnostic. Never use it to price the
-            # required immediate leg or even construct a PAPER candidate.
-            features.update(underlying_direction_aligned=aligned,
-                            execution="SHADOW_OBSERVATION_ONLY")
-            return hold("OPTION_UNDERLYING_SETTLEMENT_OBSERVATION_ONLY")
         if not aligned:
             return hold("OPTION_UNDERLYING_DIRECTIONAL_SIGNAL_NOT_READY")
 

@@ -4,13 +4,12 @@ from datetime import datetime
 from types import SimpleNamespace
 
 
-import rc6_validation_projection as validation
-from rc6_shadow_runtime.persistence import EvidenceFiles, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA, digest
-from rc6_shadow_runtime.selection_measurements import FIELDS
+import json
+from rc6_paper_selection_measurements import FIELDS
 from rc6_trader_dashboard import views_trading, views_universe, views_live, views_instruments, views_risk
 from rc6_trader_dashboard.components import definition_list
 from rc6_trader_dashboard.daily import hold_reasons
-from rc6_trader_dashboard.datasets import shadow_rows
+from rc6_trader_dashboard.datasets import selection_rows
 from rc6_trader_dashboard.navigation import BY_KEY
 from rc6_trader_dashboard.projection import Page, Projection, Store
 from rc6_trader_dashboard.view_common import worker_detail, selection_context
@@ -55,20 +54,6 @@ def test_catalog_cut_and_candidate_status_identical_in_both_routes():
         assert "PPI_SETTLEMENT_NOT_PROVIDER_ATTESTED" in html
 
 
-def test_partial_family_v2_is_not_full_paper_economics():
-    item = dict(family="BONOS", catalog_count=0, status="OBSERVE_ONLY", entry_authority=False)
-    payload = dict(schema="RC6_SHADOW_FAMILY_RUNTIME_V2", families=[item], instruments_scope="FULL_COMPUTED_AUDIT")
-    p = SimpleNamespace(filters={"family_view": "shadow"}, offset=0, shadow_fresh=True,
-                        shadow={"report": {"family_routing": payload, "as_of": FRIDAY}})
-    for view, key, tab in ((views_trading, "trading", "resumen"), (views_universe, "universo", "familias")):
-        html = view.render(p, BY_KEY[key], tab)
-        assert "Recibo parcial" in html and "Inventario del corte SHADOW" in html
-        assert "CURRENT.json · committed SHADOW generation · family_routing" in html
-        assert "PnL neto" not in html and GENERIC not in html
-    item["catalog_count"] = False
-    assert not shadow_rows(p, "families").rows
-    payload["schema"] = "UNRECOGNIZED"
-    assert not shadow_rows(p, "strategies").rows
 
 
 def test_release_mismatch_keeps_history_separate_and_rejects_digest_tampering(tmp_path, monkeypatch):
@@ -81,10 +66,10 @@ def test_release_mismatch_keeps_history_separate_and_rejects_digest_tampering(tm
     report = dict(mode="SHADOW", source_database_effect="READ_ONLY", factual_execution="NOT_CALLED",
                   real_routes="NOT_CALLED", real_orders_sent=0, provider_requests=0, as_of=FRIDAY,
                   phase="OPEN", status="SHADOW_OBSERVING", selection_measurements=data)
-    envelope = dict(schema=LIVE_SELECTION_SCHEMA, report=report, sha256=digest(report),
+    envelope = dict(schema="legacy-experiment-canary", report=report, sha256="invalid",
                     source_sha="c"*40, source_tree="d"*40)
-    with EvidenceFiles(root) as files:
-        files.write(LIVE_SELECTION_FILE, envelope)
+    root.mkdir()
+    (root / "live-selection.json.gz").write_text(json.dumps(envelope))
     db = tmp_path / "paper.db"
     db.touch()
     with Store(db, now=NOW) as store:
@@ -95,10 +80,9 @@ def test_release_mismatch_keeps_history_separate_and_rejects_digest_tampering(tm
         assert "HOT 5" not in selection_context(p) and "cccccccccccc" not in selection_context(p)
         assert p.counts()["HOT"] is None and p.live_cohort == {}
         for kind in ("opportunities", "capacity", "discovery", "tradeability", "exclusions"):
-            assert shadow_rows(p, kind).reason.startswith("PAPER_SELECTION_")
+            assert selection_rows(p, kind).reason.startswith("PAPER_SELECTION_")
         report["real_orders_sent"] = 1
-        with EvidenceFiles(root) as files:
-            files.write(LIVE_SELECTION_FILE, envelope)
+        (root / "live-selection.json.gz").write_text(json.dumps(envelope))
         assert Projection(store).live_cohort == {}
 
 
@@ -138,22 +122,6 @@ def test_gate_and_decision_totals_are_independent(tmp_path):
         assert "HOLD del motor PAPER 4421" in result and "BLOCKED 277 · HOLD 0" in result
 
 
-def test_weekend_previous_campaign_does_not_green_milestones(monkeypatch, tmp_path):
-    marker = dict.fromkeys(validation.IDENTITY, "a"*40)
-    marker.update(recorded_at="2026-12-12T08:00:00+00:00")
-    campaign = dict(schema_version=3, milestones={}, ledger_status="FULLY_VERIFIED", generated_at=FRIDAY,
-                    session_date="2026-12-11", audit_kind="POSTCLOSE_READ_ONLY",
-                    release={**marker, "deployment_sha": "e"*40})
-    monkeypatch.setattr(validation, "bind_deploy", lambda *a, **kw: marker)
-    monkeypatch.setattr(validation, "_read_raw", lambda *a: campaign)
-    monkeypatch.setattr(validation.dynamic, "_observer_evidence", lambda *a: {})
-    for name in ("technical_observations", "_freshness_pulse", "_daily_evidence"):
-        monkeypatch.setattr(validation, name, lambda *a, **kw: {})
-    result = validation.read(tmp_path, now=NOW)
-    assert result["snapshot_status"] == "STALE" and result["real_money_state"] == "BLOCKED"
-    assert "Campaña de release anterior" in result["freshness_reasons"]
-    assert "Sin rueda PAPER normal en la fecha ART" in result["freshness_reasons"]
-    assert set(result["milestones"]) == {"M10", "M11"}
 
 
 def test_five_settled_funds_with_zero_spot_no_cash_double_counting(tmp_path):
@@ -229,3 +197,17 @@ def test_provider_flow_guard_and_option_sample():
     _fixed_income_hold_terms(row, {}, "STRATEGY_NOT_VALIDATED:FI_SHADOW_PROVIDER_FLOW_DATE_OR_PERIOD_MISMATCH")
     assert row["signal"] == "NOT_EVALUATED" and "período de pago" in row["first_filter"]
     assert "features.underlying_receipt.sample_count" in [field.key for field in decision_detail(row)]
+
+
+def test_native_fi_hold_and_exact_historical_label_share_read_only_projection():
+    from rc6_trader_dashboard.paper_evidence import _fixed_income_hold_terms
+    from rc6_trader_dashboard.paper_reason_labels import display_reason_code
+    old = "FI_SHADOW_PROVIDER_CER_PAYMENT_UNVERIFIED"
+    new = "FI_MODEL_PROVIDER_CER_PAYMENT_UNVERIFIED"
+    history, current = {"reason": old}, {"reason": new}
+    _fixed_income_hold_terms(history, {}, "STRATEGY_NOT_VALIDATED:" + old)
+    _fixed_income_hold_terms(current, {}, "STRATEGY_NOT_VALIDATED:" + new)
+    assert history["reason"] == old and current["reason"] == new
+    assert history["first_filter"] == current["first_filter"]
+    assert history["signal"] == current["signal"] == "NOT_EVALUATED"
+    assert display_reason_code("FI_SHADOW_UNKNOWN") == "FI_SHADOW_UNKNOWN"

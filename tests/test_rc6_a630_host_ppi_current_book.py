@@ -1796,7 +1796,7 @@ class TestA630ObserverCommandSQLite(unittest.TestCase):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, event_at TEXT NOT NULL,
                 source TEXT NOT NULL, event_type TEXT NOT NULL, paper_id TEXT,
                 detail TEXT NOT NULL);
-            CREATE INDEX idx_shadow_event_type_at_jd
+            CREATE INDEX idx_rc6_paper_event_type_at_jd
                 ON paper_events(event_type,julianday(event_at));
             """)
         self.environment = {"POROTA_BUILD_SHA": ROOTLESS_CANDIDATE_SHA,

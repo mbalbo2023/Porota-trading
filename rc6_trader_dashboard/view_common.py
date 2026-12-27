@@ -18,7 +18,7 @@ CLOSE_DETAIL += fields("remaining_quantity|Cantidad remanente verificada|number;
 
 def _with_fixed_income_model(detail):
     def displayed(row):
-        extra_analysis = fields("close_analysis|Resultado, costos y alternativas SHADOW") if row.get("close_analysis") else ()
+        extra_analysis = fields("close_analysis|Resultado y costos PAPER") if row.get("close_analysis") else ()
         visible = detail + extra_analysis
         if row.get("entry_economic_scope"):
             visible += fields("entry_economic_scope|Alcance económico acreditado|status;"
@@ -80,23 +80,7 @@ def decision_detail(row):
                      "features.underlying_receipt.available_trades|Negocios disponibles del subyacente;"
                      "features.underlying_receipt.sample_count|Muestras del subyacente|count;"
                      "features.underlying_receipt.sample_ids|Identificadores de la muestra;"
-                     "features.entry_horizon_shadow.clocks.first_clock|Primer reloj previsto SHADOW;"
-                     "features.entry_horizon_shadow.clocks.seconds_to_deadline|Margen hasta el vencimiento (s)|number;"
-                     "features.entry_horizon_shadow.bid_move_to_breakeven|Movimiento hasta equilibrio (fracción);"
-                     "features.entry_horizon_shadow.prior_sessions.net_mean_return|Retorno medio previo SHADOW;"
-                     "features.entry_horizon_shadow.prior_sessions.temporal_count|Salidas temporales previas|count;"
-                     "features.entry_horizon_shadow.stressed_window.shadow_filter|Escenario sin bonificación SHADOW · sin efecto operativo;"
-                     "features.entry_horizon_shadow.stressed_window.sessions|Ruedas comparadas al mismo plazo o menor|count;"
-                     "features.entry_horizon_shadow.stressed_window.missing_cost_rows|Casos sin costos conciliados|count;"
-                     "features.entry_horizon_shadow.prior_sessions.count|Operaciones comparables de ruedas previas|count")
-    debt_capacity = fields("debt_capacity_shadow.state|Replay de capacidad FI SHADOW (sin efecto operativo);"
-                           "debt_capacity_shadow.reason|Motivo del replay FI SHADOW;"
-                           "debt_capacity_shadow.known_at|Reloj de publicación SHADOW|datetime;"
-                           "debt_capacity_shadow.result.state|Resultado contrafactual FI SHADOW;"
-                           "debt_capacity_shadow.result.quantity_vn|Lote contrafactual VN · requiere nueva revisión;"
-                           "debt_capacity_shadow.result.principal_at_risk|Principal contrafactual ARS;"
-                           "debt_capacity_shadow.result.minimum_cash|Efectivo contrafactual mínimo ARS")
-    horizon += debt_capacity
+                     )
     return (_DECISION_STAGE + tuple(field for field in horizon if lookup(row, field.key) is not None) + tuple(field for field in _DECISION_STAGE_DETAIL if row.get(field.key))
             + tuple(field for field in _DECISION_EVIDENCE
                     if field.key not in {"gate_version_id", "gate_version_at", "first_capture_at", "first_capture_sha256"}
@@ -241,7 +225,7 @@ def worker_detail(row):
         elif row.get("variant_results") is not None:
             columns += fields("variant_results|Resultado por variante del corte|variant_results")
         return columns
-    if row.get("worker") in {"Selector operativo PAPER", "Aprendizaje SHADOW"}:
+    if row.get("worker") in {"Selector operativo PAPER"}:
         columns = fields("source|Fuente de la medición;last_attempt_at|Último intento|datetime;"
                          "last_success_at|Última publicación válida|datetime;code|Motivo;detail|Detalle")
         return tuple(field for field in columns if row.get(field.key) is not None)
@@ -286,7 +270,7 @@ PERFORMANCE_DETAIL = fields("family|Familia;gross_pnl|PnL bruto|money;win_rate|W
 
 
 def selection_context(p):
-    """No historical Shadow plan can fill a current PAPER selection gap."""
+    """No historical plan can fill a current PAPER selection gap."""
     from .components import PAGE_REASONS, notice
     if not getattr(p, "selection_due", False):
         return ""
@@ -317,7 +301,7 @@ def selection_scope(p):
 
 
 def committed_funnel(p):
-    """Observational PAPER selection funnel, never SHADOW archive/live learning."""
+    """Observational PAPER selection funnel, never historical archives or live learning."""
     from .components import PAGE_REASONS, e, metric
     if p.filters.get("channel") not in (None, "PAPER_OPERATIONAL_SELECTION"):
         return notice("Embudo sin cohorte PAPER para el canal solicitado.")

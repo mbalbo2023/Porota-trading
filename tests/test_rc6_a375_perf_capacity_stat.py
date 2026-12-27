@@ -2,12 +2,10 @@
 from pathlib import Path
 import inspect
 import json
-import sys
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_market_watch_readonly as watch
+from scripts import rc6_market_watch_readonly as watch
 
 
 def files(root):
@@ -67,7 +65,8 @@ def test_no_runtime_db_open_or_market_mutation_in_probe_contract():
     assert "unlink(" not in source
     assert "write_" not in source
     assert "PPI" not in source
-    assert 'result["performance_evidence_capacity"] = performance_evidence_capacity_stat(root)' in inspect.getsource(watch.probe)
+    assert 'performance_evidence_capacity_stat(' not in inspect.getsource(watch.probe)
+    assert 'read_performance_report(' not in inspect.getsource(watch.probe)
 
 
 def test_limit_must_be_int_positive(tmp_path):

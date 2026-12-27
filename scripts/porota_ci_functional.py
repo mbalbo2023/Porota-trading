@@ -59,7 +59,7 @@ def synthetic_environment(scratch, token):
             "STARTUP_STATE_PATH": str(scratch / "startup.json"),
             "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
             "POROTA_RC6_MARKET_PROVIDER": "IOL_REST",
-            "PAPER_ECONOMIC_GATE_MODE": "SHADOW", "PAPER_AI_GATE_MODE": "OFF",
+            "PAPER_ECONOMIC_GATE_MODE": "REPORT_ONLY", "PAPER_AI_GATE_MODE": "OFF",
             "DASHBOARD_ACCESS_TOKEN": token, "DASHBOARD_HOST": "127.0.0.1",
             "DASHBOARD_PASSWORD": secrets.token_urlsafe(32), "DASHBOARD_PASSWORD_HASH": "",
             "DASHBOARD_SESSION_HOURS": "1", "ENVIRONMENT": "SANDBOX",
@@ -87,7 +87,7 @@ def run_functional(identity):
         from be_paper_engine import PaperBroker, PaperStore
         store = PaperStore(str(paper))
         broker = PaperBroker(store, ai_mode="OFF")
-        if broker.economics_mode != "SHADOW" or broker.daily_risk is None:
+        if broker.economics_mode != "REPORT_ONLY" or broker.daily_risk is None:
             raise ValueError("PAPER_BROKER_POLICY")
         store.event("CI_FUNCTIONAL", "Synthetic PAPER transaction; no provider")
         broker.mark_equity({})

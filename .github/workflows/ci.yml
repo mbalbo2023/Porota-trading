@@ -276,7 +276,7 @@ jobs:
           sudo chown -hR -P root:root -- "$overlay"
           sudo chmod -R a-w,a+rX "$overlay"
           include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
-          launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" rc6_shadow_runtime/_rc6_json_bound.c -o rc6_shadow_runtime/_rc6_json_bound.so
+          launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" _rc6_json_bound.c -o _rc6_json_bound.so
           launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"
           echo 'PRODUCT_SOURCE_TESTS=EXECUTED|image=NOT_BUILT|artifact=NOT_CREATED|native_FCI=NOT_EXECUTED|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
 

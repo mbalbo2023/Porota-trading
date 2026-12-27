@@ -20,6 +20,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 import zipfile
 
 from pip._vendor.packaging.tags import sys_tags
+from pip._vendor.packaging.requirements import Requirement
 from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
 from pip._vendor.packaging.version import Version
 
@@ -36,8 +37,12 @@ ARCHIVE_SOURCE = {
     ("ppi-client", "1.3.0"): ("reviewed_pure_sdist", "a930f7f4cc2531515c4e101c467126bf78d905880475b558ab1444461025d3eb"),
     ("signalrcoreppi", "0.9.2"): ("reviewed_pure_sdist", "d3968eefac13f1c55313987cd77d4633cd2518efe8b341349e8ae8becc6bd091"),
 }
-ARCHIVE_NAMES = frozenset(n for n, _ in ARCHIVE_SOURCE)
-ARCHIVE_PINS = dict(ARCHIVE_SOURCE.keys())
+# Exclusive of retained runtime roots, but required by the pinned PPI fixture SDK.
+ARCHIVE_WHEELS = {
+    "requests-toolbelt": ("1.0.0", "cccfdd665f0a24fcf4726e690f65639d272bb0637b9b92dfd91a5568ccf6bd06"),
+}
+ARCHIVE_PINS = {**dict(ARCHIVE_SOURCE.keys()), **{n: v for n, (v, _) in ARCHIVE_WHEELS.items()}}
+ARCHIVE_NAMES = frozenset(ARCHIVE_PINS)
 ARCHIVE_BUILD_SUPPORT = {
     "packaging": ("26.3", "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c"),
     "setuptools": ("84.2.1", "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
@@ -51,11 +56,18 @@ QUALIFICATION_ANCESTOR = {
 }
 BUILD = ("wheel", "0.48.0", "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab")
 TARGET = "3.12.16"
-RUNTIME_COUNT = 153
+# Exact exclusive closure of the retired graph, calculated from verified
+# CP312 wheel METADATA. A mutated equal-count lock must not reintroduce it.
+RETIRED_GRAPH_NAMES = frozenset({
+    "jsonpatch", "jsonpointer", "langchain-core", "langchain-protocol",
+    "langgraph", "langgraph-checkpoint", "langgraph-prebuilt", "langgraph-sdk",
+    "langsmith", "ormsgpack", "requests-toolbelt", "uuid-utils", "xxhash", "zstandard",
+})
+RUNTIME_COUNT = 139
 PROFILES = {"runtime": ("runtime-no-retired-sdk", RUNTIME_COUNT),
             "archive": ("archive-sdk-fixtures", len(ARCHIVE_NAMES))}
 ARCHIVE_DIR = pathlib.Path("tests/fixtures/archive")
-SDK_MODULES = ("ppi_client", "signalrcore", "signalrcoreppi")
+SDK_MODULES = ("ppi_client", "signalrcore", "signalrcoreppi", "requests_toolbelt")
 
 def sha(path):
     with path.open("rb") as f:
@@ -95,7 +107,7 @@ def _input_records(d, profile):
 
 def _runtime_pins(lock):
     expected = pins(lock)
-    assert len(expected) == RUNTIME_COUNT and ARCHIVE_NAMES.isdisjoint(expected), "RUNTIME_LOCK_PROFILE_MISMATCH"
+    assert len(expected) == RUNTIME_COUNT and (ARCHIVE_NAMES | RETIRED_GRAPH_NAMES).isdisjoint(expected), "RUNTIME_LOCK_PROFILE_MISMATCH"
     return expected
 
 def _archive_pins(lock):
@@ -122,6 +134,8 @@ def manifest(lock, record_path, profile="runtime"):
     assert (tool["name"], tool["version"], tool["sha256"]) == BUILD and tool["kind"] == "wheel"
     assert "wheel" not in records and "wheel" not in support
     if profile == "archive":
+        assert {n: (records[n]["version"], records[n]["sha256"]) for n in ARCHIVE_WHEELS} == ARCHIVE_WHEELS
+        assert all(records[n]["kind"] == "wheel" for n in ARCHIVE_WHEELS)
         assert set(support) == set(ARCHIVE_BUILD_SUPPORT)
         assert {n:(r["version"],r["sha256"]) for n,r in support.items()} == ARCHIVE_BUILD_SUPPORT
         assert all(r["kind"] == "wheel" for r in support.values())
@@ -232,6 +246,7 @@ def verify_runtime(lock):
     expected=_runtime_pins(lock)
     actual=_installed_distributions(importlib.metadata.distributions())
     assert ARCHIVE_NAMES.isdisjoint(actual), "ARCHIVAL_SDK_INSTALLED_IN_RUNTIME"
+    assert RETIRED_GRAPH_NAMES.isdisjoint(actual), "RETIRED_GRAPH_DEPENDENCY_INSTALLED_IN_RUNTIME"
     assert set(actual)-set(expected)<={"pip"}
     assert {n:actual.get(n) for n in expected}==expected
     for module in SDK_MODULES:
@@ -240,16 +255,35 @@ def verify_runtime(lock):
     assert msgpack.Packer.__module__=="msgpack.fallback"
     assert msgpack.unpackb(msgpack.packb({"a":[1,2],"b":True},use_bin_type=True),raw=False)=={"a":[1,2],"b":True}
 
+def verify_archive_transitives(distributions, runtime, archive):
+    """Require each core archive dependency in the exact combined pins."""
+    assert set(runtime).isdisjoint(archive), "ARCHIVE_RUNTIME_LOCK_OVERLAP"
+    combined = {**runtime, **archive}
+    for dist in distributions:
+        for raw in dist.requires or ():
+            requirement = Requirement(raw)
+            if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+                continue
+            name = canonicalize_name(requirement.name)
+            assert name in combined, "ARCHIVE_TRANSITIVE_PIN_MISSING:" + name
+            assert not requirement.url and requirement.specifier.contains(combined[name], prereleases=True), (
+                "ARCHIVE_TRANSITIVE_PIN_INCOMPATIBLE:" + name)
+
+
 def verify_archive(lock, overlay):
     expected=_archive_pins(lock)
     assert overlay.is_dir() and not overlay.is_symlink(), "INVALID_ARCHIVE_OVERLAY"
     overlay = overlay.resolve(strict=True)
     # Inspect only the explicit isolated target directory. Do not install,
     # activate or import the historical packages in the runtime interpreter.
-    actual=_installed_distributions(importlib.metadata.distributions(path=[str(overlay)]))
+    distributions = list(importlib.metadata.distributions(path=[str(overlay)]))
+    actual = _installed_distributions(distributions)
     assert actual==expected, "ARCHIVE_OVERLAY_DISTRIBUTIONS_MISMATCH"
+    runtime = _runtime_pins(pathlib.Path(__file__).resolve().parents[1] / "requirements.lock.txt")
+    verify_archive_transitives(distributions, runtime, expected)
     assert not list(overlay.glob("*.pth")), "ARCHIVE_OVERLAY_PATH_INJECTION"
     assert PathFinder.find_spec("ppi_client",[str(overlay)]) is not None, "ARCHIVE_PPI_SDK_NOT_FOUND"
+    assert PathFinder.find_spec("requests_toolbelt",[str(overlay)]) is not None, "ARCHIVE_SDK_TRANSITIVE_NOT_FOUND"
     assert any(PathFinder.find_spec(module,[str(overlay)]) is not None
                for module in ("signalrcore","signalrcoreppi")), "ARCHIVE_SIGNALR_SDK_NOT_FOUND"
 

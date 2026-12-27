@@ -256,7 +256,11 @@ def load_bounded(path, maximum=MAX_JSON_BYTES):
 
 
 def read_performance_report(path, maximum=MAX_JSON_BYTES):
-    return _read_json_report(path, maximum)
+    """Legacy publication decoder only; a new archive view is never current status."""
+    payload, metadata = _read_json_report(path, maximum)
+    if payload and payload.get("schema") == "rc6.performance-archive-report.v2":
+        return None, {**metadata, "status": "HISTORICAL_ARCHIVE_ONLY"}
+    return payload, metadata
 
 
 def _read_json_report(path, maximum, *, compressed=False):
@@ -323,98 +327,6 @@ def _read_json_report(path, maximum, *, compressed=False):
     except (ValueError, TypeError, RecursionError, OSError, EOFError, zlib.error):
         return failed("MALFORMED")
     return (value, {**record, "status": "VALID"}) if isinstance(value, dict) and value else failed("MALFORMED")
-
-
-def read_shadow_status(path):
-    value = load_bounded(path, 262144)
-    if not value or not isinstance(value.get("payload"), dict):
-        return None
-    try:
-        if value.get("digest") != canonical_digest(value["payload"]):
-            return None
-    except (ValueError, TypeError):
-        return None
-    return value["payload"]
-
-
-def _live_payload(path, maximum, sha, tree):
-    if path.parent.is_symlink():
-        return {}
-    envelope, _ = _read_json_report(path, maximum, compressed=True)
-    payload = (envelope or {}).get("payload")
-    if not isinstance(payload, dict) or payload.get("source_sha") != sha or payload.get("source_tree") != tree:
-        return {}
-    try:
-        return payload if envelope.get("digest") == canonical_digest(payload) else {}
-    except (TypeError, ValueError, RecursionError):
-        return {}
-
-
-def _shadow_zero(report):
-    return (report.get("real_routes") == "NOT_CALLED" and
-            all(type(report.get(key)) is int and report[key] == 0
-                for key in ("real_orders_sent", "provider_requests")))
-
-
-def _live_shadow(directory, at, sha, tree, add, *, live_clock=False):
-    """Independent bounded read of the two IOL OPEN receipts, never their checkpoints."""
-    # The writer publishes selector first. Read the dependent report first so
-    # an intervening tick cannot look like a lab ahead of its own selector.
-    labs = _live_payload(directory / "live-learning.json.gz", MAX_JSON_BYTES, sha, tree)
-    selector = _live_payload(directory / "live-selection.json.gz", 4 * MAX_JSON_BYTES, sha, tree)
-    if live_clock:
-        at = now_utc()
-    if selector.get("status") == "FAIL_CLOSED":
-        if not _shadow_zero(selector):
-            add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
-        if selector.get("failure_digest") == canonical_digest(
-                {k: v for k, v in selector.items() if k != "failure_digest"}):
-            add("DYNAMIC_SHADOW_FAIL_CLOSED", "P1")
-        return {}
-    report = selector.get("report")
-    if (selector.get("schema") != "rc6.live-selection.v1" or not isinstance(report, dict)
-            or selector.get("sha256") != canonical_digest(report)):
-        return {}
-    if (not _shadow_zero(report) or report.get("factual_execution") != "NOT_CALLED"
-            or report.get("mode") != "SHADOW" or report.get("source_database_effect") != "READ_ONLY"):
-        add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
-        return {}
-    cut = timestamp(report.get("as_of"))
-    day = at.astimezone(ART).date()
-    bindings = ("source_identity", "runtime_configuration")
-    if (report.get("status") != "SHADOW_OBSERVING" or report.get("phase") != "OPEN"
-            or report.get("session") != day.isoformat()
-            or any(not isinstance(report.get(k), str) or not re.fullmatch("[0-9a-f]{64}", report[k])
-                   for k in bindings)
-            or cut is None or cut.astimezone(ART).date() != day or not 0 <= (at-cut).total_seconds() <= 120):
-        return {}
-    current = {"source": "LIVE_SELECTION", "as_of": cut.isoformat(), "checked_at": at.isoformat(), "phase": "OPEN",
-               "status": "SHADOW_OBSERVING", "real_orders_sent": 0, "real_routes": "NOT_CALLED",
-               "provider_requests": 0, "learning": {"source": "NO_VERIFICADO"}}
-    # A lab receipt may belong to the previous selector pulse. Bind source,
-    # configuration and session, but preserve each publication's own clock.
-    if labs and (not _shadow_zero(labs) or labs.get("mode") != "SHADOW"
-                 or labs.get("source_database_effect") != "READ_ONLY"
-                 or labs.get("entry_authority") is not False or labs.get("decision_effect") != "NONE"):
-        add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
-        return current
-    measured, parent = timestamp(labs.get("as_of")), timestamp(labs.get("selector_as_of"))
-    entry, exits = labs.get("entry_signal_lab"), labs.get("economic_exit_lab")
-    if (labs.get("schema") != "rc6.live-learning.v1" or labs.get("phase") != "OPEN"
-            or labs.get("session") != day.isoformat() or any(labs.get(k) != report[k] for k in bindings)
-            or measured is None or parent is None or not 0 <= (at-measured).total_seconds() <= 120
-            or parent > cut or not 0 <= (measured-parent).total_seconds() <= 120
-            or parent.astimezone(ART).date() != day
-            or any(not isinstance(lab, dict) or lab.get("as_of") != labs["as_of"]
-                   or type(lab.get("source_read_truncated")) is not bool for lab in (entry, exits))
-            or entry.get("status") not in ("START_AT_CURRENT_TAIL", "PROSPECTIVE_ENTRY_SHADOW_EVALUATED")
-            or exits.get("status") not in ("START_AT_CURRENT_TAIL", "SHADOW_RUNTIME_EVALUATED")):
-        return current
-    current["learning"] = {"source": "LIVE_LEARNING", "as_of": measured.isoformat(),
-                           "age_seconds": age_seconds(measured.isoformat(), at),
-                           "entry_signal_lab_status": entry["status"], "economic_exit_lab_status": exits["status"],
-                           "source_read_truncated": entry["source_read_truncated"] or exits["source_read_truncated"]}
-    return current
 
 
 def finding(code, severity, *, evidence=None):
@@ -783,6 +695,9 @@ def _verify_rootless_item(item, *, cid, role, current, identity):
     if any(env.get(k) != v for k, v in expected.items()):
         raise ValueError("ROOTLESS_PAPER_CONFIG_CHANGED")
     isolated = current.get("shadow_isolated", False)
+    paper_only = current.get("runtime_topology") == "PAPER_ONLY_V1"
+    if paper_only and "shadow_isolated" in current:
+        raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     provider = current.get("market_provider", "PPI")
     iol_observer = provider == "IOL_REST" and role == "observer"
     if (env.get("POROTA_RC6_MARKET_PROVIDER", "PPI") != provider or
@@ -803,7 +718,7 @@ def _verify_rootless_item(item, *, cid, role, current, identity):
                     for option in security) or not network_valid or host.get("PidMode") == "host" or
             type(host.get("PidsLimit")) is not int or not 0 < host["PidsLimit"] <= 512):
         raise ValueError("ROOTLESS_CONTAINER_ISOLATION_CHANGED")
-    if isolated:
+    if isolated or paper_only:
         if (host.get("Init") is not True or host.get("CpuShares") != CPU_SHARES[role] or
                 any(host.get(k, 0) != 0 for k in ("Memory", "NanoCpus", "CpuQuota")) or host.get("CpusetCpus")):
             raise ValueError("ROOTLESS_CONTAINER_ISOLATION_CHANGED")
@@ -919,6 +834,9 @@ def _rootless_context(*, runner=None):
     if not isinstance(current, dict):
         raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     isolated = current.get("shadow_isolated", False)
+    topology = current.get("runtime_topology")
+    if topology not in (None, "PAPER_ONLY_V1") or topology == "PAPER_ONLY_V1" and "shadow_isolated" in current:
+        raise ValueError("ROOTLESS_CURRENT_RELEASE_UNVERIFIED")
     expected_roles = ISOLATED_ROLES if isolated is True else CONTAINERS
     roles = current.get("roles")
     if (current.get("schema") != "porota.rootless.deploy.v1" or
@@ -1212,7 +1130,7 @@ def _ppi_gateway_last_events(db, tables):
     for event in ("PPI_GATEWAY_HOLD", "PPI_GATEWAY_OWNER_OPEN", "PPI_GATEWAY_ATTACHED"):
         try:
             row = db.execute("""SELECT event_at,substr(detail,1,180) AS detail_prefix
-                FROM paper_events INDEXED BY idx_shadow_event_type_at_jd WHERE event_type=?
+                FROM paper_events INDEXED BY idx_rc6_paper_event_type_at_jd WHERE event_type=?
                 ORDER BY julianday(event_at) DESC LIMIT 1""", (event,)).fetchone()
         except sqlite3.Error:
             return events
@@ -1774,11 +1692,6 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
                 add("PPI_MARKETDATA_NOT_FRESH", "P1")
     if release_pending:
         result["release_status"] = "RELEASE_PENDING"
-    if rootless and source_match:
-        result["performance_evidence_capacity"] = performance_evidence_capacity_stat(
-            root, runtime_source_sha=marker_sha)
-    else:
-        result["performance_evidence_capacity"] = performance_evidence_capacity_stat(root)
     if not provenance_fields_valid:
         add("DEPLOY_PROVENANCE_INVALID", "P0")
     elif release_pending:
@@ -1819,106 +1732,6 @@ def probe(*, root=ROOT, expected_sha, expected_tree_sha=None, at=None, inspect=N
             if state.get("restarts", 0) > 0:
                 add("CONTAINER_RESTART_COUNT:" + name, "P2", state["restarts"])
 
-    shadow_path = root / "data/paper_v17/artifacts/observer_v17.db/dynamic-shadow/status.json"
-    shadow = read_shadow_status(shadow_path)
-    result["shadow"] = {k: shadow.get(k) for k in (
-        "as_of", "status", "phase", "entry_signal_lab_status",
-        "operational_funnel_status", "real_orders_sent", "real_routes",
-        "provider_requests", "error_class")} if shadow else {}
-    if shadow:
-        if shadow.get('runtime_read_stage') in {'CATALOG_FULL','OPEN_POSITIONS','SCHEMA_TABLES','INTRADAY_CONTRACTS','INTRADAY_POINTS','MARKET_SNAPSHOTS'}:
-            result['shadow']['runtime_read_stage']=shadow['runtime_read_stage']
-        if type(shadow.get('runtime_deadline_expired')) is bool:
-            result['shadow']['runtime_deadline_expired']=shadow['runtime_deadline_expired']
-        diagnostics=shadow.get('runtime_sql_diagnostics')
-        if isinstance(diagnostics,dict):
-            allowed={'CATALOG_FULL','OPEN_POSITIONS','SCHEMA_TABLES','INTRADAY_CONTRACTS','INTRADAY_POINTS','MARKET_SNAPSHOTS'}
-            safe=[]
-            for stage in diagnostics.get('stages',[])[:6]:
-                if not isinstance(stage,dict) or stage.get('stage') not in allowed:
-                    continue
-                item={'stage':stage['stage']}
-                for key in ('elapsed_ms','remaining_ms','rows'):
-                    value=stage.get(key)
-                    if type(value) in (int,float) and 0<=value<=1000000: item[key]=value
-                for key in ('deadline_elapsed','interrupted_by_deadline'):
-                    if type(stage.get(key)) is bool: item[key]=stage[key]
-                safe.append(item)
-            result['shadow']['runtime_sql_stages']=safe
-        for key in ("sqlite_errorcode", "error_line"):
-            value = shadow.get(key)
-            if type(value) is int and 0 <= value <= 1000000:
-                result["shadow"][key] = value
-        label = shadow.get("sqlite_errorname")
-        if isinstance(label, str) and re.fullmatch(r"SQLITE_[A-Z0-9_]{1,40}", label):
-            result["shadow"]["sqlite_errorname"] = label
-        module = shadow.get("error_module")
-        if isinstance(module, str) and module in {"runtime", "worker", "preopen", "promotion",
-                "stages", "families", "lab", "entry_signals", "funnel", "source_reads",
-                "read_contract", "persistence", "snapshot", "common", "live",
-                "cold_audit"}:
-            result["shadow"]["error_module"] = module
-        if (shadow.get("status") == "FAIL_CLOSED" and
-                shadow.get("error_class") == "EvidencePayloadLimit"):
-            role = shadow.get("evidence_file")
-            measured = shadow.get("evidence_measured_bytes")
-            limit = shadow.get("evidence_limit_bytes")
-            if (type(role) is str and role in {"latest.json.gz", "checkpoint.json.gz", "status.json", "preopen", "other"}
-                    and type(measured) is int and type(limit) is int
-                    and limit == 64 * 1024**2 and limit < measured <= 2 * 1024**3):
-                result["shadow"].update(evidence_file=role,
-                    evidence_measured_bytes=measured, evidence_limit_bytes=limit)
-    if shadow is None:
-        add("DYNAMIC_SHADOW_STATUS_MISSING_OR_INVALID",
-            "P1" if market_freshness_required else "P2")
-    else:
-        if (type(shadow.get("real_orders_sent")) is not int or
-                shadow["real_orders_sent"] != 0 or
-                shadow.get("real_routes") != "NOT_CALLED"):
-            add("DYNAMIC_SHADOW_SAFETY_INVALID", "P0")
-        lag = age_seconds(shadow.get("as_of"), at)
-        result["shadow_age_seconds"] = lag
-        if shadow.get("status") == "FAIL_CLOSED":
-            add("DYNAMIC_SHADOW_FAIL_CLOSED", "P1",
-                result["shadow"].get("error_class"))
-        elif not (iol and market_should_be_open) and (lag is None or lag < -30 or lag > 180):
-            add("DYNAMIC_SHADOW_NOT_PROGRESSING",
-                "P1" if market_freshness_required else "P2")
-    if iol and market_should_be_open:
-        live = _live_shadow(shadow_path.parent, at, marker_sha, tree, add, live_clock=live_clock)
-        # Preserve the archive, including prior safety/failure findings.
-        # A fresh CLOSED timestamp alone cannot prove OPEN progress.
-        result["shadow_archive_age_seconds"] = result.pop("shadow_age_seconds", None)
-        result["shadow_archive"] = result["shadow"]
-        result["shadow"] = live or {"source": "NO_VERIFICADO"}
-        result["shadow_age_seconds"] = age_seconds(live["as_of"], timestamp(live["checked_at"])) if live else None
-        if not live:
-            add("DYNAMIC_SHADOW_NOT_PROGRESSING", "P1")
-        elif live["learning"]["source"] != "LIVE_LEARNING":
-            add("DYNAMIC_SHADOW_LEARNING_UNVERIFIED", "P1")
-
-    perf_path = root / ("data/paper_v17/observer_v17.db.performance.sqlite.latest.json")
-    perf, report_file = read_performance_report(perf_path)
-    result["performance"] = {"present": bool(perf), "report_file": report_file}
-    if not perf:
-        add("PERFORMANCE_REPORT_UNAVAILABLE",
-            "P1" if market_freshness_required else "P2")
-    else:
-        generated = timestamp(perf.get("generated_at"))
-        generated_at = generated.isoformat() if generated is not None else None
-        forward = perf.get("forward_signal_evaluation")
-        forward_status = forward.get("status") if isinstance(forward, dict) else None
-        result["performance"].update(
-            generated_at=generated_at,
-            edge_validated=(perf.get("economic_edge_validated")
-                            if type(perf.get("economic_edge_validated")) is bool else None),
-            forward_status=(forward_status if forward_status == "NO_VERIFICADO" else None))
-        lag = age_seconds(generated_at, at)
-        result["performance_age_seconds"] = lag
-        if lag is None or lag < -30 or lag > 900:
-            add("PERFORMANCE_REPORT_STALE",
-                "P1" if market_freshness_required else "P2")
-
     try:
         resources = _resources()
         result["resources"] = resources
@@ -1944,202 +1757,6 @@ def transport_error():
             "findings": [finding("REMOTE_PROBE_UNAVAILABLE", "P0")],
             "severity": "P0", "data_verified": False, "ppi_watch_accessed": False,
             "real_order_routes_called": 0}
-
-
-def shadow_diagnostic():
-    """Bounded, read-only probes in the existing observer image.
-
-    The result contains only stage names, durations, and SQLite error codes.
-    Exception messages, SQL parameters, paths, and market data never leave
-    the host. This does not invoke ShadowRuntime.tick or any writer.
-    """
-    at = now_utc()
-    database = Path(os.getenv(
-        "PAPER_V17_DB_PATH", "/app/data/paper_v17/observer_v17.db"))
-    result = {"schema": "rc6.shadow-readonly-diagnostic.v1",
-              "generated_at": at.isoformat(), "read_only": True,
-              "stages": []}
-    try:
-        from rc6_dynamic_universe.runtime import read_runtime
-        from rc6_shadow_runtime.worker import ShadowRuntime
-        stages = (
-            ("RUNTIME_INPUT", lambda: read_runtime(
-                database, as_of=at, row_limit=20000, query_budget_seconds=.35)),
-            ("METADATA", lambda: ShadowRuntime._metadata(
-                type("ReadOnlyShadow", (), {"database": database.resolve(strict=True)})(),
-                at, at.isoformat())),
-        )
-        for name, fn in stages:
-            started = time.monotonic()
-            try:
-                fn()
-                stage = {"stage": name, "status": "OK"}
-            except Exception as exc:
-                stage = {"stage": name, "status": "FAIL_CLOSED",
-                         "error_class": type(exc).__name__}
-                if isinstance(exc, sqlite3.Error):
-                    code = getattr(exc, "sqlite_errorcode", None)
-                    label = getattr(exc, "sqlite_errorname", None)
-                    if type(code) is int:
-                        stage["sqlite_errorcode"] = code
-                    if isinstance(label, str) and label.startswith("SQLITE_"):
-                        stage["sqlite_errorname"] = label[:48]
-            stage["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
-            result["stages"].append(stage)
-    except Exception as exc:
-        result["setup_error_class"] = type(exc).__name__
-    return result
-
-
-def shadow_diagnostic_host():
-    """Use the already authorized root Python entry to execute an isolated probe.
-
-    The host never emits Docker stderr, exception messages, paths or SQL. A
-    subprocess timeout bounds the entire container probe independently of SSH.
-    """
-    child = '''import json, os, re, sqlite3, time
-from datetime import datetime, timezone
-from pathlib import Path
-at=datetime.now(timezone.utc)
-db=Path(os.getenv("PAPER_V17_DB_PATH", "/app/data/paper_v17/observer_v17.db"))
-result={"schema":"rc6.shadow-readonly-diagnostic.v1","generated_at":at.isoformat(),"read_only":True,"stages":[]}
-try:
- # The prior probe first executed the entire 1.5-second runtime read and
- # then a second 2-second timing pass. Under live load it exceeded the
- # independent 9-second container guard before producing stage evidence.
- # This isolated mode measures the exact SQL stages only once.
- result["stages"]=[{"stage":"RUNTIME_INPUT","status":"NOT_RUN_STAGE_ONLY"}]
- plans={}
- queries=(
-  ("CATALOG_READY", "SELECT ticker FROM financial_instrument_catalog WHERE status='AVAILABLE' AND capability LIKE 'READY_PAPER%' ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?", (20001,)),
-  ("CATALOG_FULL", "SELECT ticker FROM financial_instrument_catalog ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?", (20001,)),
-  ("INTRADAY", "SELECT event_at FROM ppi_intraday_points WHERE julianday(event_at)>=julianday(?) AND julianday(event_at)<=julianday(?) AND julianday(first_received_at)<=julianday(?) AND julianday(last_verified_at)<=julianday(?) ORDER BY julianday(event_at) DESC LIMIT ?", (at.isoformat(),)*4+(20001,)),
-  ("SNAPSHOTS", "SELECT observed_at FROM market_snapshots WHERE julianday(observed_at)<=julianday(?) AND julianday(observed_at)>=julianday(?) ORDER BY id DESC LIMIT ?", (at.isoformat(),at.isoformat(),20001)),
-  ("EVENTS", "SELECT event_at FROM paper_events WHERE event_type IN ('INTRADAY_SCALPING_UNSUPPORTED','INTRADAY_SCALPING_ERROR') AND julianday(event_at)>=julianday(?) AND julianday(event_at)<=julianday(?) ORDER BY id DESC LIMIT 200", (at.isoformat(),at.isoformat())))
- with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=.005) as c:
-  c.execute("PRAGMA query_only=ON")
-  for name,query,params in queries:
-   try: plans[name]=[str(row[3])[:120] for row in c.execute("EXPLAIN QUERY PLAN "+query,params)]
-   except sqlite3.Error as exc: plans[name]=[getattr(exc,"sqlite_errorname","SQLITE_ERROR")]
-  try:
-   def cadence(detail):
-    try:
-     value=json.loads(detail[detail.index("{"):]).get("active_plan",{}).get("cadence_seconds")
-     return value if type(value) in (int,float) and 0 <= value <= 900 else None
-    except (ValueError,TypeError,AttributeError): return None
-   result["observer_cycles"]=[{"started_at":r[0],"finished_at":r[1],"selected_count":r[2],"duration_seconds":r[3],"planned_cadence_seconds":cadence(r[4])} for r in c.execute("SELECT started_at,finished_at,selected_count,duration_seconds,detail FROM universe_cycle_metrics ORDER BY id DESC LIMIT 16")]
-  except sqlite3.Error: result["observer_cycles_status"]="UNAVAILABLE"
- result["query_plans"]=plans
- # One bounded live timing pass over the production query shapes. No values,
- # SQL parameters, result rows, account data or exception messages are exported.
- floor=at.replace(hour=0,minute=0,second=0,microsecond=0).isoformat()
- # Mirror the deployed runtime's full catalogue and independently bounded
- # observation sources; keep one timing pass within the 2s shared deadline.
- observation_limit=3001
- detailed=(
-  ("CATALOG_FULL", "SELECT ticker,instrument_type,market,currency,settlement,status,capability FROM financial_instrument_catalog ORDER BY instrument_type,market,currency,ticker,settlement LIMIT ?", (20001,)),
-  ("OPEN_POSITIONS", "SELECT symbol,asset_class,market,currency,settlement FROM paper_positions WHERE status='OPEN' ORDER BY paper_id LIMIT ?", (20001,)),
-  ("CONTRACTS", "SELECT * FROM ppi_intraday_contract_state LIMIT ?", (20001,)),
-  ("INTRADAY", "SELECT symbol,asset_class,market,currency,settlement,event_at,first_received_at,last_verified_at,price,volume,source FROM ppi_intraday_points WHERE julianday(event_at)>=julianday(?) AND julianday(event_at)<=julianday(?) AND julianday(first_received_at)<=julianday(?) AND julianday(last_verified_at)<=julianday(?) ORDER BY julianday(event_at) DESC LIMIT ?", (floor,at.isoformat(),at.isoformat(),at.isoformat(),observation_limit)),
-  ("SNAPSHOTS", "SELECT symbol,asset_class,market,currency,settlement,last,trade_at,book_at,observed_at,bid,ask,bid_size,ask_size,last_kind FROM market_snapshots NOT INDEXED WHERE id >= (SELECT MIN(id) FROM market_snapshots WHERE julianday(observed_at)<=julianday(?) AND julianday(observed_at)>=julianday(?)) AND julianday(observed_at)<=julianday(?) AND julianday(observed_at)>=julianday(?) ORDER BY id DESC LIMIT ?", (at.isoformat(),floor,at.isoformat(),floor,observation_limit)))
- budget_start=time.monotonic(); deadline=budget_start+2.0
- measurements=[]
- def expired(): return int(time.monotonic()>deadline)
- c.set_progress_handler(expired,1000)
- for name,sql,params in detailed:
-  if time.monotonic()>deadline:
-   measurements.append({"stage":name,"status":"SKIP_BUDGET"}); continue
-  entry={"stage":name,"status":"OK","rows":0}
-  started=time.monotonic()
-  try:
-   entry["plan"]=[str(p[3])[:120] for p in c.execute("EXPLAIN QUERY PLAN "+sql,params)]
-   for _ in c.execute(sql,params): entry["rows"]+=1
-  except sqlite3.Error as exc:
-   entry["status"]="FAIL_CLOSED"; entry["sqlite_errorname"]=getattr(exc,"sqlite_errorname","SQLITE_UNKNOWN")
-  entry["elapsed_ms"]=round((time.monotonic()-started)*1000,3)
-  entry["deadline_expired"]=time.monotonic()>deadline
-  entry["remaining_ms"]=round(max(0,deadline-time.monotonic())*1000,3)
-  measurements.append(entry)
-  if entry["status"]!="OK": break
- c.set_progress_handler(None,0)
- result["query_stages"]=measurements
- result["query_budget_ms"]=2000
- result["observation_source_limit_with_sentinel"]=observation_limit
- # Probe the later prospective lab's bounded bootstrap read at its deployed
- # deadline and a proposed 2s deadline; never export source rows or values.
- prospective=[]
- try:
-  import rc6_shadow_runtime.entry_signals as entry
-  for seconds in (.25,2.0):
-   entry.QUERY_SECONDS=seconds
-   started=time.monotonic()
-   sample={"budget_ms":int(seconds*1000),"status":"OK"}
-   try:
-    source=entry._read_rows(db,as_of=at,
-      tables=("decision_evidence_snapshots","market_snapshots"),
-      cursors=None,source_key=None)
-    sample["bootstrap"]=source["bootstrap"]
-   except Exception as exc:
-    sample["status"]="FAIL_CLOSED"
-    sample["error_class"]=type(exc).__name__
-    if isinstance(exc,sqlite3.Error):
-     sample["sqlite_errorname"]=getattr(exc,"sqlite_errorname","SQLITE_UNKNOWN")
-   sample["elapsed_ms"]=round((time.monotonic()-started)*1000,3)
-   prospective.append(sample)
- except Exception as exc:
-  prospective.append({"status":"PROBE_UNAVAILABLE","error_class":type(exc).__name__})
- result["prospective_bootstrap_probe"]=prospective
- # A committed failure can be stale even while the observer heartbeat moves.
- # Inspect only the isolated child process state, never argv, env or stacks.
- workers=[]
- for process in Path("/proc").iterdir():
-  if not process.name.isdecimal(): continue
-  try:
-   argv=(process/"cmdline").read_bytes()[:4096].split(b"\\0")
-   if b"--dynamic-shadow-worker" not in argv: continue
-   state=(process/"stat").read_text().split(") ",1)[1].split()[0]
-   wchan=(process/"wchan").read_text().strip()
-   workers.append({"state":state if state in "RSDTZI" else "UNKNOWN",
-                   "wchan":wchan if re.fullmatch(r"[A-Za-z0-9_]{1,64}",wchan) else "UNKNOWN"})
-  except (OSError,IndexError): continue
- result["shadow_worker_process_count"]=min(10,len(workers))
- result["shadow_worker_processes"]=workers[:3]
- try: result["wal_bytes"]=db.with_name(db.name+"-wal").stat().st_size
- except OSError: result["wal_bytes"]=None
-except Exception as exc: result["setup_error_class"]=type(exc).__name__
-print(json.dumps(result,separators=(",",":")))'''
-    try:
-        context = _rootless_context()
-        completed = context.host.docker.command_result(
-            "container", "exec", context.roles["observer"], "python", "-B", "-c", child,
-            timeout=9)
-        if completed.returncode == 0:
-            data = json.loads(completed.stdout)
-            if (data.get("schema") == "rc6.shadow-readonly-diagnostic.v1"
-                    and data.get("read_only") is True):
-                return data
-        status = "CONTAINER_PROBE_FAILED"
-    except subprocess.TimeoutExpired:
-        status = "CONTAINER_PROBE_TIMEOUT"
-    except (OSError, ValueError, TypeError, RuntimeError):
-        status = "CONTAINER_PROBE_UNAVAILABLE"
-    return {"schema": "rc6.shadow-readonly-diagnostic.v1",
-            "status": status, "read_only": True}
-
-
-_GATEWAY_CATALOG_REASONS = frozenset({
-    "PPI_PRIMARY_PAPER_ZERO_UNVERIFIED", "PPI_PRIMARY_CATALOG_TOO_LARGE",
-    "PPI_PRIMARY_CATALOG_UNAVAILABLE", "PPI_PRIMARY_CATALOG_EMPTY_OR_UNVERIFIED",
-})
-_GATEWAY_CONSTRUCTION_REASONS = _GATEWAY_CATALOG_REASONS | frozenset({
-    "PPI_IDENTITY_TICKER_INVALID", "PPI_IDENTITY_TYPE_INVALID",
-    "PPI_IDENTITY_MARKET_INVALID", "PPI_IDENTITY_CURRENCY_INVALID",
-    "PPI_IDENTITY_COMPONENT_INVALID", "PPI_CATALOG_ROWS_MISSING_OR_UNBOUNDED",
-    "PPI_CATALOG_SOURCE_DIGEST_INVALID", "PPI_OBSERVED_DIRECT_BUDGET_NOT_ENABLED",
-})
-_GATEWAY_LOCAL_ROLES = frozenset({"scanner", "exit_reader", "scalping"})
-_GATEWAY_PROBE_SCHEMA = "rc6.ppi-gateway-diagnostic-readonly.v1"
-_PPI_OBSERVATION_ENDPOINTS = ("current", "book", "intraday")
 
 
 def _ppi_intake_reason(value):
@@ -2743,7 +2360,7 @@ def prepare_alert(decision):
         raise ValueError('TRANSITION_ID_REQUIRED')
     body = ("POROTA RC6 | " + decision["notification"] + "\n" +
         ", ".join(codes) + "\n" + decision["generated_at"] +
-        "\nID: " + event_id + "\nPAPER/SHADOW ONLY. Ver evidencia en GitHub Actions.")
+        "\nID: " + event_id + "\nPAPER ONLY. Ver evidencia en GitHub Actions.")
     if decision['notification']=='ALERT' and decision.get('recovered'):
         body+='\nRECOVERY: '+', '.join(decision['recovered'])
     return base64.urlsafe_b64encode(json.dumps({'transition_id':event_id,'body':body},sort_keys=True).encode()).decode()
@@ -2828,14 +2445,12 @@ def main(argv=None):
     remote.add_argument("--root", type=Path, default=ROOT)
     actions.add_parser("workflow-time-gate")
     guarded = actions.add_parser("workflow-ssh")
-    guarded.add_argument("operation", choices=("snapshot", "critical", "gateway", "shadow",
+    guarded.add_argument("operation", choices=("snapshot", "critical", "gateway",
                                               "schedule-api", "lifecycle", "dashboard", "delivery"))
     guarded.add_argument("ssh_arguments", nargs=argparse.REMAINDER)
     actions.add_parser("transport-error")
     transport=actions.add_parser('transport-diagnostic')
     transport.add_argument('--stderr',required=True,type=Path)
-    actions.add_parser("shadow-diagnostic")
-    actions.add_parser("shadow-diagnostic-host")
     gateway = actions.add_parser("ppi-gateway-diagnostic-host")
     gateway.add_argument("--expected-tree-sha", required=True)
     actions.add_parser("schedule-api-host")
@@ -2886,10 +2501,6 @@ def main(argv=None):
         with args.stderr.open('rb') as source:
             raw=source.read(8192).decode('utf-8',errors='replace')
         data=transport_diagnostic(raw,int(os.environ.get('PROBE_EXIT_CODE','255')))
-    elif args.action == "shadow-diagnostic":
-        data = shadow_diagnostic()
-    elif args.action == "shadow-diagnostic-host":
-        data = shadow_diagnostic_host()
     elif args.action == "ppi-gateway-diagnostic-host":
         if not re.fullmatch(r"[0-9a-f]{40}", args.expected_tree_sha):
             raise SystemExit("INVALID_EXPECTED_TREE_SHA")

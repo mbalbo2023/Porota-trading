@@ -14,8 +14,7 @@ import types
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import rc6_a331_host_ppi_history_readonly as a331
+from scripts import rc6_a331_host_ppi_history_readonly as a331
 
 
 class TestA343MountedProviderKeypair(unittest.TestCase):

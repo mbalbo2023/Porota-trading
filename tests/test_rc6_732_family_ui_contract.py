@@ -167,50 +167,48 @@ class FamilyUiContractTests(unittest.TestCase):
         self.assertIn("CATALOG_READ_ERROR", real_error)
         self.assertNotIn("NO_VERIFICADO · CATALOG_READ_ERROR", real_error)
 
-    def test_shadow_family_channel_is_explicit(self):
-        page = Page("committed SHADOW", [{"family": "OBLIGACIONES", "strategy": "OBSERVE_ONLY"}], 1, "AVAILABLE")
-        with patch.object(views_universe, "shadow_rows", return_value=page), \
+    def test_family_channel_distinguishes_catalog_fallback_from_paper_coverage(self):
+        # An unaccredited provider authorizes only catalog evidence, even when
+        # the inventory exists. There is no implied current scanner receipt.
+        projection = SimpleNamespace(filters={}, market_provider=None)
+        catalog = Page("financial_instrument_catalog", [{"family": "BONOS"}], 1, "AVAILABLE")
+        with patch.object(views_universe, "family_summary", return_value=catalog) as summary, \
+             patch.object(views_universe, "paper_family_coverage") as coverage, \
              patch.object(views_universe, "render_table", return_value="rendered") as render:
-            self.assertEqual(views_universe.render(None, None, "familias"), "rendered")
-        self.assertIn("SHADOW experimental", render.call_args.kwargs["note"])
-        self.assertIn("observer PAPER", render.call_args.kwargs["note"])
-        fallback = Page("financial_instrument_catalog", [{"family": "BONOS"}], 1, "AVAILABLE")
-        rejected = Page("SHADOW", reason="COMMITTED_GENERATION_REJECTED")
-        with patch.object(views_universe, "shadow_rows", return_value=rejected), \
-             patch.object(views_universe, "family_summary", return_value=fallback), \
-             patch.object(views_universe, "render_table", return_value="rendered") as render:
-            views_universe.render(None, None, "familias")
-        self.assertEqual(render.call_args.args[4], "Aptitud del catálogo por familia")
-        self.assertIn("La lectura rechazó la generación SHADOW", render.call_args.kwargs["note"])
-        # A valid but empty cut also has no rows. The fallback cannot call
-        # it nonexistent just because the catalog has rows to display.
-        with patch.object(views_universe, "shadow_rows", return_value=Page("committed SHADOW", [], 0, "AVAILABLE")), \
-             patch.object(views_universe, "family_summary", return_value=fallback), \
-             patch.object(views_universe, "render_table", return_value="rendered") as render:
-            views_universe.render(None, None, "familias")
-        self.assertIn("publicó el enrutamiento sin filas", render.call_args.kwargs["note"])
+            self.assertEqual(views_universe.render(projection, None, "familias"), "rendered")
+            summary.assert_called_once_with(projection)
+            coverage.assert_not_called()
+            self.assertIs(render.call_args.args[3], catalog)
+            self.assertEqual(render.call_args.args[4], "Aptitud del catálogo por familia")
+            self.assertIn("Falta acreditar el proveedor operativo PAPER", render.call_args.kwargs["note"])
 
-    def test_signal_cohort_does_not_claim_instrument_score(self):
-        page = Page("committed SHADOW", [], 0, "AVAILABLE")
-        with patch.object(views_analytics, "shadow_rows", return_value=page), \
+        projection.market_provider = "IOL_REST"
+        with patch.object(views_universe, "family_summary") as summary, \
+             patch.object(views_universe, "paper_family_coverage", return_value="coverage") as coverage:
+            self.assertEqual(views_universe.render(projection, None, "familias"), "coverage")
+            summary.assert_not_called()
+            coverage.assert_called_once_with(projection, None, "familias")
+
+    def test_signal_view_requests_only_factual_paper_decisions_and_not_cohort_metrics(self):
+        # The score belongs to the original decision. It is not a prospective
+        # accuracy or economic return estimate from an experimental cohort.
+        page = Page("paper_decisions", [{"symbol": "GGAL", "score": "0.7",
+                    "decision_source": "PRODUCTION_PAPER"}], 1, "AVAILABLE")
+        projection = SimpleNamespace(decisions=None)
+        with patch.object(projection, "decisions", return_value=page) as decisions, \
              patch.object(views_analytics, "render_table", return_value="rendered") as render:
-            self.assertEqual(views_analytics.render(None, None, "senales"), "rendered")
-        columns = render.call_args.args[5]
-        details = render.call_args.args[6]
-        column_keys = [f.key for f in columns]
-        detail_keys = [f.key for f in details]
-        # The immutable lab publishes variant identity and measured rates, not
-        # a score bucket. An obsolete empty column does not prove OOS validity.
-        self.assertIn("cohort", column_keys)
-        self.assertIn("sample_size", column_keys)
-        self.assertIn("hit_rate_gross_pct", column_keys)
-        self.assertIn("net_economic_observations", column_keys)
-        self.assertIn("hit_rate_modeled_net_pct", column_keys)
-        self.assertIn("net_cost_basis", column_keys)
-        for field in ("score", "score_bucket", "symbol"):
-            self.assertNotIn(field, column_keys + detail_keys)
-        self.assertIn("AUC", render.call_args.kwargs["note"])
-        self.assertIn("No comparar con el win rate de cierres PAPER", render.call_args.kwargs["note"])
+            self.assertEqual(views_analytics.render(projection, None, "senales"), "rendered")
+            decisions.assert_called_once_with(paper_only=True)
+        self.assertIs(render.call_args.args[3], page)
+        self.assertEqual(render.call_args.args[4], "Señales factuales PAPER")
+        columns = [f.key for f in render.call_args.args[5]]
+        details = [f.key for f in render.call_args.args[6]]
+        self.assertTrue({"symbol", "family", "signal", "score", "final", "as_of"} <= set(columns))
+        self.assertTrue({"reason", "decision_source", "strategy"} <= set(details))
+        for field in ("cohort", "sample_size", "hit_rate_gross_pct", "hit_rate_modeled_net_pct", "score_bucket"):
+            self.assertNotIn(field, columns + details)
+        self.assertIn("No mide tasa de acierto futura", render.call_args.kwargs["note"])
+        self.assertIn("ni ventaja fuera de muestra", render.call_args.kwargs["note"])
 
 
 if __name__ == "__main__":

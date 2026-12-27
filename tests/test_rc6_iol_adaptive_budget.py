@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 import pytest
 
 import iol_rest_readonly_rc6 as rest
-from iol_shadow_collector_rc6 import CircuitOpenError, CollectionPolicy, RateGovernor
+from iol_market_collector_rc6 import CircuitOpenError, CollectionPolicy, RateGovernor
 from scripts.porota_rootless_host import Hold, validate_iol_rate_receipt
 
 

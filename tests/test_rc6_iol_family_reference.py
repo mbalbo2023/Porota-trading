@@ -357,7 +357,7 @@ def test_collect_builds_fixed_option_fci_and_caucion_evidence_together(tmp_path)
         "rotation":{"fixed_index":0,"option_underlying_index":1},
         "records":[],"fci":[],"cauciones":{}
     }),encoding="utf-8")
-    (tmp_path/"iol_shadow_latest.json").write_text(json.dumps({
+    (tmp_path/"iol_observation_latest.json").write_text(json.dumps({
         "symbols":[{
             "symbol":"GFGC7000OC","market":"BCBA","term":"t1","state":"READY",
             "asset_type":"OPCIONES","currency":"ARS","units_per_lot":1,"order_terms":{"quantity_step":"1","minimum_quantity":"1","source_ref":"fixture:quantity-rule"},"premium_basis":"PER_UNDERLYING_UNIT",

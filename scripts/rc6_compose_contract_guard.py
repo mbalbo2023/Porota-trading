@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 VERIFIED_IMAGE = "${POROTA_IMAGE_ID:?verified_image_id_required}"
 ROLE_COMMANDS = {
     "observer": ["python", "bv_paper_runtime.py"],
-    "shadow": ["python", "bv_paper_runtime.py", "--dynamic-shadow-worker"],
     "dashboard": ["python", "o_dashboard.py"],
 }
 
@@ -65,7 +64,8 @@ def assert_split_contract(legacy, rootless, policy, dockerfile):
     mode = policy["operating_mode"]
     require(mode['required_mode'] == 'PRODUCTION_PAPER', 'PAPER_MODE_REQUIRED')
     require(mode['execution_mode'] == 'SIMULATION', 'PAPER_EXECUTION_REQUIRED')
-    require(mode['shadow_allowed'] is True, 'SHADOW_POLICY_REQUIRED')
+    require(mode['auxiliary_execution_engine_allowed'] is False, 'AUXILIARY_EXECUTION_ENGINE_BLOCKED_REQUIRED')
+    require(mode['counterfactual_schedule'] == 'POSTCLOSE_ONLY', 'COUNTERFACTUAL_POSTCLOSE_ONLY_REQUIRED')
     require(mode['real_trading_allowed'] is False, 'REAL_TRADING_BLOCK_REQUIRED')
     require(type(mode['real_orders_sent_required']) is int and mode['real_orders_sent_required'] == 0, 'REAL_ORDERS_ZERO_REQUIRED')
     deployment = policy["deployment"]
@@ -82,7 +82,7 @@ def assert_split_contract(legacy, rootless, policy, dockerfile):
     require(dockerfile_default_command(dockerfile) == ['python', 'entrypoint.py'], 'LEGACY_DEFAULT_COMMAND_INVALID')
 
     # Deploy V2 uses the verified immutable image, never a tag/rebuild, and
-    # explicitly names three role-specific entrypoints and environments.
+    # explicitly names two role-specific entrypoints and environments.
     services = rootless["services"]
     require(set(services) == set(ROLE_COMMANDS), 'ROOTLESS_ROLE_SET_INVALID')
     for role, command in ROLE_COMMANDS.items():
@@ -96,7 +96,6 @@ def assert_split_contract(legacy, rootless, policy, dockerfile):
         # Mode/capability values are pinned by host-generated role env.
         env = service.get("environment", {})
         require(isinstance(env, dict) and (not set(env) & {'DASHBOARD_OPERATION_MODE', 'EXECUTION_MODE', 'REAL_ORDER_CAPABILITY', 'ALLOW_REAL_ORDERS'}), 'ROOTLESS_MODE_OVERRIDE_DENIED')
-    require(services['shadow'].get('network_mode') == 'none', 'SHADOW_NETWORK_ISOLATION_REQUIRED')
     require(services['dashboard']['ports'] == ['127.0.0.1:8000:8000'], 'DASHBOARD_LOOPBACK_REQUIRED')
 
 

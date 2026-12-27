@@ -2,9 +2,10 @@
 from datetime import timedelta
 
 from bu_instrument_catalog import PAPER_PPI_IDENTITY_LKG_SECONDS
-from rc6_family_readiness import family_role, normalize_family
+from rc6_family_readiness import active_family_role, normalize_family
 from rc6_iol_catalog_receipt import KEY, CLOCKS, DIGESTS
 from rc6_iol_reference_inventory import IOL_CATALOG_UNAMBIGUOUS
+from rc6_reference_observation_status import is_observed_reference, CURRENT_REFERENCE_READ_STATES
 
 from .components import clock_text
 from .projection import UNKNOWN, age, utc_clock
@@ -13,9 +14,9 @@ PRIVATE_CIRCUITS = {
     "FCI": "Tesorería controla clase, fecha de cuotaparte y rescate por símbolo y moneda.",
     "FUTUROS": "El Visor A3 controla el contrato, vencimiento y libro de la serie.",
     "CAUCIONES": "Cauciones controla plazo, vencimiento y libro de cada colocación.",
-    "INDICES": "Referencia de observación SHADOW; benchmark, sin admisión PAPER.",
-    "ACCIONES_USA": "Descubrimiento transfronterizo SHADOW; sin admisión PAPER.",
-    "FCI_EXTERIOR": "Descubrimiento transfronterizo SHADOW; sin admisión PAPER.",
+    "INDICES": "Referencia histórica de mercado; benchmark, sin admisión PAPER.",
+    "ACCIONES_USA": "Referencia transfronteriza; sin admisión PAPER.",
+    "FCI_EXTERIOR": "Referencia transfronteriza; sin admisión PAPER.",
 }
 WINDOW = timedelta(seconds=PAPER_PPI_IDENTITY_LKG_SECONDS)
 CATALOG_CLOCK_NOTE = ("El inventario y la evaluación original de candidatos conservan sus fechas. "
@@ -28,8 +29,8 @@ def reference_family(value):
     normalized = normalize_family(value)
     # Legacy inventory spelling has the same namespace but no PAPER authority.
     normalized = {"ACCIONESUSA": "ACCIONES_USA", "FCIEXTERIOR": "FCI_EXTERIOR"}.get(normalized, normalized)
-    role, _ = family_role(normalized)
-    return normalized if role in {"BENCHMARK_SHADOW_ONLY", "CROSS_BORDER_DISCOVERY_SHADOW"} else None
+    role, _ = active_family_role(normalized)
+    return normalized if role in {"BENCHMARK_REFERENCE_ONLY", "CROSS_BORDER_REFERENCE_ONLY"} else None
 
 
 def _valid(value, now):
@@ -58,8 +59,8 @@ def annotate(p, row, native, review):
     row["catalog_provider"] = p.market_provider
     family = row["family"]
     row["catalog_scope_reason"] = PRIVATE_CIRCUITS.get(reference or family, CATALOG_CLOCK_NOTE)
-    if row.get("status") == "OBSERVED_SHADOW":
-        row["catalog_scope_reason"] += " Variante de observación SHADOW. La ficha no otorga admisión PAPER."
+    if is_observed_reference(row.get("status")):
+        row["catalog_scope_reason"] += " Variante de referencia del catálogo. La ficha no otorga admisión PAPER."
     if (row.get("readiness") == "CATALOG_AMBIGUOUS" or "AMBIG" in str(row.get("catalog_reason")).upper()):
         row["identity_check"] = "Identidad ambigua · revisar variante"
         return
@@ -67,7 +68,7 @@ def annotate(p, row, native, review):
                                       for field in KEY):
         row["identity_check"] = "Datos de identidad incompletos"
         return
-    if row.get("status") not in {"AVAILABLE", "OBSERVED_SHADOW"}:
+    if row.get("status") not in CURRENT_REFERENCE_READ_STATES:
         row["identity_check"] = "Registro histórico · revisar estado de origen"
         return
     if not _valid(row.get("last_seen_at"), p.now):
@@ -103,12 +104,12 @@ def annotate(p, row, native, review):
         row["identity_check"] = ("Ficha corroborada por IOL" if row["iol_catalog_freshness"] == "FRESH"
                                  else "Confirmación IOL anterior al plazo de vigencia")
     elif reference:
-        row["identity_check"] = "Observación SHADOW · sin admisión PAPER"
+        row["identity_check"] = "Referencia de mercado · sin admisión PAPER"
     elif family in PRIVATE_CIRCUITS:
         row["identity_check"] = {"FCI": "Control por cuotaparte", "FUTUROS": "Control por serie A3",
-                                 "CAUCIONES": "Control por colocación", "INDICES": "Observación SHADOW"}[family]
-    elif row.get("status") == "OBSERVED_SHADOW":
-        row["identity_check"] = "Observación SHADOW · sin confirmación IOL exacta"
+                                 "CAUCIONES": "Control por colocación", "INDICES": "Referencia de mercado"}[family]
+    elif is_observed_reference(row.get("status")):
+        row["identity_check"] = "Referencia de mercado · sin confirmación IOL exacta"
     elif row.get("iol_catalog_freshness") == UNKNOWN or review.get("state") == UNKNOWN:
         row["identity_check"] = "Confirmación IOL sin verificar"
     else:
@@ -129,6 +130,8 @@ def _scanner_summary(p):
     if set(KEY + ("detail",)) <= s.columns("candidate_identity_v2"):
         ledger = f"LEFT JOIN candidate_identity_v2 d USING({exact})"
         verified = "AND UPPER(COALESCE(d.detail,'')) NOT LIKE '%AMBIG%'"
+    statuses = {f"ref_status_{i}": value for i, value in enumerate(CURRENT_REFERENCE_READ_STATES)}
+    status_slots = ",".join(":" + name for name in statuses)
     query = f"""WITH scoped AS (
         SELECT i.instrument_type, utc_clock(i.asset_received_at) asset,
                utc_clock(i.settlement_received_at) term,
@@ -139,7 +142,7 @@ def _scanner_summary(p):
                 AND length(i.settlement_sha256)=64 AND i.settlement_sha256 NOT GLOB '*[^a-f0-9]*') digests
           FROM iol_catalog_receipts i
           JOIN financial_instrument_catalog f USING({exact}) {ledger}
-         WHERE f.status IN ('AVAILABLE','OBSERVED_SHADOW') AND utc_clock(f.last_seen_at)<=utc_clock(i.asset_received_at)
+         WHERE f.status IN ({status_slots}) AND utc_clock(f.last_seen_at)<=utc_clock(i.asset_received_at)
            AND i.currency IN ('ARS','USD','USD_MEP','USD_CCL') AND i.market='BYMA'
            AND i.settlement IN ('INMEDIATA','A-24HS') {verified}
            AND {IOL_CATALOG_UNAMBIGUOUS}
@@ -148,7 +151,7 @@ def _scanner_summary(p):
       FROM scoped WHERE n=1 AND digests AND unrejected AND asset<=term AND term<=:at
       GROUP BY instrument_type"""
     before = len(s.errors)
-    rows = s.query(query, {"at": utc_clock(p.now), "since": utc_clock(p.now - WINDOW)})
+    rows = s.query(query, {**statuses, "at": utc_clock(p.now), "since": utc_clock(p.now - WINDOW)})
     return None if before != len(s.errors) else {r["instrument_type"]: r for r in rows}
 
 

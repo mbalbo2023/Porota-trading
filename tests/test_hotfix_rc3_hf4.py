@@ -50,7 +50,7 @@ def test_configuracion_desplegada_no_es_un_noop(tmp_path, reviewed_spot_sectors)
             continue  # La corrección pública observada en octubre no existía en septiembre.
         assert result["passed"], (family, result)
         assert D(result["net_reward_risk"]) >= D("1.20")
-    assert broker.economics_mode == "SHADOW"
+    assert broker.economics_mode == "REPORT_ONLY"
 
     # El observer productivo persiste cada snapshot antes de evaluar la entrada.
     # La regresión debe respetar ese contrato para que DailyRisk pueda marcar
@@ -108,7 +108,7 @@ def test_parametros_de_riesgo_rc6_siguen_congelados():
                           "PAPER_ECONOMIC_GATE_MODE":"SHADOW"})
     assert cfg["PAPER_RISK_PER_TRADE"] == "0.002"
     assert cfg["PAPER_MAX_OPEN_POSITIONS"] == "5"
-    assert cfg["PAPER_ECONOMIC_GATE_MODE"] == "SHADOW"
+    assert cfg["PAPER_ECONOMIC_GATE_MODE"] == "REPORT_ONLY"
 
 
 def test_lector_refresca_latido_durante_el_recorrido(monkeypatch):

@@ -1,4 +1,4 @@
-"""SHADOW clock windows based on the same incremental IOL TS evidence as PAPER."""
+"""Factual closed-minute coverage on the native incremental IOL TS receipt."""
 from datetime import timedelta, timezone
 from decimal import Decimal
 
@@ -11,13 +11,13 @@ COUNT = SCALPING_TEMPORAL_CONTRACT["minimum_samples"]
 SECONDS = SCALPING_TEMPORAL_CONTRACT["minimum_observed_span_seconds"] // (COUNT - 1)
 
 
-def closed_minutes(window, at, *, comparison=None):
-    """Compare observed minute endpoints on (start, end] without forward-filling.
+def closed_minutes(window, at):
+    """Record observed minute endpoints on (start, end] without forward-filling.
 
     TS increments which straddle a grid line cannot be attributed to either
     minute. Keep their count and partial-volume status instead of interpolating.
     """
-    snapshot = {"schema": "rc6.scalping-minute-shadow.v1", "entry_authority": False,
+    snapshot = {"schema": "rc6.scalping-minute-observation.v2", "entry_authority": False,
                 "source": "SAMPLED_IOL_TS", "bar_seconds": SECONDS, "required": COUNT}
     try:
         cut = aware_datetime(at).astimezone(timezone.utc)
@@ -66,19 +66,6 @@ def closed_minutes(window, at, *, comparison=None):
                            for i in sorted(closes)],
                   "volume_scope": "NON_CROSSING_INTERVALS_ONLY", "cross_boundary_minutes": sorted(crossing),
                   "nominals_in_observed_intervals": str(sum(totals.values(), Decimal(0)))}
-        if len(closes) == COUNT:
-            prices = list(closes.values())
-            span = max(prices) / min(prices) - 1
-            result.update(close_range_fraction=str(span),
-                          close_return_fraction=str(prices[-1] / prices[0] - 1),
-                          momentum=str((sum(prices[-3:]) / 3) / (sum(prices) / COUNT) - 1))
-            if (comparison and comparison.get("state") == "SHADOW_COMPARISON"
-                    and comparison.get("entry_authority") is False
-                    and aware_datetime(comparison["observed_at"]) == cut):
-                # Range sensitivity at the current book only, never a fill.
-                for variant in ("full", "intraday"):
-                    hurdle = decimal_value(comparison[variant + "_required_move_fraction"], "cost", nonnegative=True)
-                    result[variant + "_range_above_cost"] = span > hurdle
         return result
     except (KeyError, ValueError, AttributeError, ArithmeticError, TypeError, OverflowError):
         return {**snapshot, "state": "INTERVAL_EVIDENCE_INVALID"}

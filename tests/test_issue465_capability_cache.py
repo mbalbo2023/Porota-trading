@@ -109,9 +109,9 @@ class Harness:
         monkeypatch.setenv("PAPER_SCALPING_MODE", "ACTIVE_PAPER")
         # Independent capability guard tests need economically admissible
         # synthetic Stop/TP, so an unrelated cost veto cannot mask regression.
-        # SCALPING is always BINDING even if the common broker is SHADOW.
+        # SCALPING is always BINDING even if the common broker is REPORT_ONLY.
         monkeypatch.setenv("PAPER_SCALPING_TARGET_GAIN_PCT", ".06")
-        monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+        monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
         monkeypatch.setenv("PAPER_INTRADAY_SCAN_SECONDS", "60")
         monkeypatch.setenv("POROTA_DYNAMIC_CAPACITY_MODE", "OFF")
         # Simulate a valid external T-10 receipt for the historical 05/10
@@ -498,14 +498,24 @@ def test_native_sdk_reprobe_preserves_global_breaker_and_session_semantics(
         assert secret not in text
 
 
-def test_native_negative_event_remains_consumable_by_actual_shadow_metadata(tmp_path, monkeypatch):
-    from rc6_shadow_runtime.worker import ShadowRuntime
+def test_historical_negative_event_is_preserved_without_native_paper_consumption(tmp_path, monkeypatch):
+    from rc6_paper_selector_core import PaperSelectionCore
+
+    # Reproduce the archived event with the offline diagnostic harness, then
+    # verify the native reader preserves history without consuming it into the
+    # current planner. The historical event itself remains intact.
     h = Harness(tmp_path, monkeypatch, times=[DAY], behavior=missing_once).run()
-    shadow = ShadowRuntime(h.store.path, evidence_root=tmp_path / "shadow", source_roots=[])
-    _source_id, failures = shadow._metadata(DAY, (DAY - timedelta(minutes=1)).isoformat())
-    assert len(failures) == 1
-    assert failures[0]["identity"] == list(scalping._identity(h.records[0]))
-    assert failures[0]["native_reason"] == "PPI_INSTRUMENT_NOT_FOUND"
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    core = PaperSelectionCore(h.store.path, source_roots=[])
+    with h.store.connect() as connection:
+        before = connection.execute("SELECT * FROM paper_events ORDER BY id").fetchall()
+        assert any(row["event_type"] == "INTRADAY_SCALPING_UNSUPPORTED" for row in before)
+        before = [tuple(row) for row in before]
+    _source_id, failures = core._metadata(DAY, (DAY - timedelta(minutes=1)).isoformat())
+    assert failures == []
+    with h.store.connect() as connection:
+        assert [tuple(row) for row in connection.execute("SELECT * FROM paper_events ORDER BY id")] == before
+        assert connection.execute("SELECT real_orders_sent FROM observer_state").fetchone()[0] == 0
 
 
 def test_explicit_session_invalid_reprobe_closes_reader_and_obeys_login_cooldown(tmp_path, monkeypatch):

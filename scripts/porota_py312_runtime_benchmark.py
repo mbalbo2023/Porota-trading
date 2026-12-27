@@ -87,15 +87,15 @@ def exercise(*, archive_sdk=False):
 
     from ta.momentum import RSIIndicator
     from ta.trend import EMAIndicator
-    from rc6_shadow_runtime.persistence import _native_json_bound as n
+    from rc6_json_codec import _native_json_bound as n, FrozenJSONDict, _small_json_tree_python, canonical_ascii_chunks
     assert n is not None, "NATIVE_FALLBACK_FORBIDDEN"
     values=[{"actual":1},{"a":"ññ","b":[-10**100,0.0,1.25,True,None,"😀"]},{"nested":[{"x":"same","y":"same"}]*10},[1,2]]
     native=[]
     for v in values:
-        e=n.snapshot_encode(v,n.snapshot_context());assert n.snapshot_decode(e,n.snapshot_context())==v
-        native.append(hashlib.sha256(e).hexdigest())
-    b=n.snapshot_batch([1,2],n.snapshot_context());assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2]
-    q=n.snapshot_context(dict,list,True);n.snapshot_encode([1],q);assert n._snapshot_capture_counts(q)==(0,2)
+        assert n.is_small(v,FrozenJSONDict) == _small_json_tree_python(v)
+        encoded=b"".join(canonical_ascii_chunks(v))
+        assert encoded == json.dumps(v,sort_keys=True,separators=(",",":"),allow_nan=False,default=str).encode("ascii")
+        native.append(hashlib.sha256(encoded).hexdigest())
     f=lambda x:float(x).hex()
     def calc():
         finance=[]
@@ -155,7 +155,7 @@ def verify_semantics(actual, expected, *, archive_sdk=False):
                    "websocket-client":"1.0.0","msgpack":"1.0.2"}.items():
         assert importlib.metadata.version(name)==v
     if archive_sdk:
-        for name, v in {"ppi-client":"1.3.0", "signalrcoreppi":"0.9.2"}.items():
+        for name, v in {"ppi-client":"1.3.0", "signalrcoreppi":"0.9.2","requests-toolbelt":"1.0.0"}.items():
             assert importlib.metadata.version(name)==v
     av,ev=actual["vector"],expected["vector"]
     for k in ("finance","native","broker_wire","aiops_labels","technical_flags"):

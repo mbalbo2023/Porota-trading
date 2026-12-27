@@ -9,7 +9,7 @@
     "url": "https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl",
     "version": "0.48.0"
   },
-  "bytes": 188820068,
+  "bytes": 180506221,
   "compiler_manifest": "sha256:44085b551578963fb7c40f6ed85800e374e9841ba873dfc7855ed2e7ba62fbff",
   "msgpack_backend": "msgpack.fallback",
   "profile": "runtime-no-retired-sdk",
@@ -500,24 +500,6 @@
       "url": "https://files.pythonhosted.org/packages/18/53/84099323c2ec4be98d935f63c033ac4151ee83836ca1050ede3b3aadf155/joblib-1.6.0-py3-none-any.whl",
       "version": "1.6.0"
     },
-    "jsonpatch": {
-      "file": "jsonpatch-1.33-py2.py3-none-any.whl",
-      "kind": "wheel",
-      "name": "jsonpatch",
-      "sha256": "0ae28c0cd062bbd8b8ecc26d7d164fbbea9652a1a3693f3b956c1eae5145dade",
-      "size": 12898,
-      "url": "https://files.pythonhosted.org/packages/73/07/02e16ed01e04a374e644b575638ec7987ae846d25ad97bcc9945a3ee4b0e/jsonpatch-1.33-py2.py3-none-any.whl",
-      "version": "1.33"
-    },
-    "jsonpointer": {
-      "file": "jsonpointer-3.1.1-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "jsonpointer",
-      "sha256": "8ff8b95779d071ba472cf5bc913028df06031797532f08a7d5b602d8b2a488ca",
-      "size": 7659,
-      "url": "https://files.pythonhosted.org/packages/9e/6a/a83720e953b1682d2d109d3c2dbb0bc9bf28cc1cbc205be4ef4be5da709d/jsonpointer-3.1.1-py3-none-any.whl",
-      "version": "3.1.1"
-    },
     "kubernetes": {
       "file": "kubernetes-36.0.3-py2.py3-none-any.whl",
       "kind": "wheel",
@@ -526,69 +508,6 @@
       "size": 4618066,
       "url": "https://files.pythonhosted.org/packages/5b/30/a96d47df739689ac0001ade0afefc16e3b477fc2fb426b568515fdc8afce/kubernetes-36.0.3-py2.py3-none-any.whl",
       "version": "36.0.3"
-    },
-    "langchain-core": {
-      "file": "langchain_core-1.6.5-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langchain-core",
-      "sha256": "54c7b0e9314b9084fb04405bb33dc5d32986d512d92b7b8863899cd5f6267556",
-      "size": 572136,
-      "url": "https://files.pythonhosted.org/packages/59/68/447ac7e734990b7ed9dcfc3b6dee9a4cd4d4169e296429fa71a9a47c1c7b/langchain_core-1.6.5-py3-none-any.whl",
-      "version": "1.6.5"
-    },
-    "langchain-protocol": {
-      "file": "langchain_protocol-0.0.19-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langchain-protocol",
-      "sha256": "4cdf879a492a35980fd859ae792d3c65458ccaae504e183c9a10d7eac1f0720f",
-      "size": 7327,
-      "url": "https://files.pythonhosted.org/packages/80/c9/f6cbf357d48ccbd18bb394433b1fd7ad9be004eed9377ad08bb85777e5e6/langchain_protocol-0.0.19-py3-none-any.whl",
-      "version": "0.0.19"
-    },
-    "langgraph": {
-      "file": "langgraph-1.2.11-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langgraph",
-      "sha256": "8bab70de7b2d00b5300fb289bcf38d8b241400f3184c1e95e8ce706fb0e8686b",
-      "size": 248854,
-      "url": "https://files.pythonhosted.org/packages/0a/7f/c5c30e4be99ff821029c7ac872a480676bb179c9f3df85ea3f38d13f86d4/langgraph-1.2.11-py3-none-any.whl",
-      "version": "1.2.11"
-    },
-    "langgraph-checkpoint": {
-      "file": "langgraph_checkpoint-4.2.0-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langgraph-checkpoint",
-      "sha256": "0547fd228935a0b758865de3a3d6d7a2537c308895d0f9ab092ce9151b5da942",
-      "size": 56833,
-      "url": "https://files.pythonhosted.org/packages/05/71/3b475f09bd57d3a5649792c66353312b4432afd843f301739dfcebd157f0/langgraph_checkpoint-4.2.0-py3-none-any.whl",
-      "version": "4.2.0"
-    },
-    "langgraph-prebuilt": {
-      "file": "langgraph_prebuilt-1.1.0-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langgraph-prebuilt",
-      "sha256": "51e311747d755b751d5c6b39b0c1446124d3a7643d2515017e6714b323508fc9",
-      "size": 41043,
-      "url": "https://files.pythonhosted.org/packages/e9/43/3fe1a700b8490ed02679cdbbc8c915eb23a092faf496c9c1118abcd10be3/langgraph_prebuilt-1.1.0-py3-none-any.whl",
-      "version": "1.1.0"
-    },
-    "langgraph-sdk": {
-      "file": "langgraph_sdk-0.4.5-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langgraph-sdk",
-      "sha256": "e03ef033a20d21288af496e9b6c08ae3afcc1b58dc5abcd37575bfd1a93045de",
-      "size": 162304,
-      "url": "https://files.pythonhosted.org/packages/49/a9/71a6499f3481bc00bf4f42a17cb81caf19a02fce762db356626d7214e2c2/langgraph_sdk-0.4.5-py3-none-any.whl",
-      "version": "0.4.5"
-    },
-    "langsmith": {
-      "file": "langsmith-0.14.0-py3-none-any.whl",
-      "kind": "wheel",
-      "name": "langsmith",
-      "sha256": "1a89e52c24edd6f4c24d8cfb32857814ceb5b9bec344a2850e86ab38475de362",
-      "size": 805011,
-      "url": "https://files.pythonhosted.org/packages/4d/be/d55279f7bfc43763fd479aa526d6f952fa93aaf4d86a40919f78726691cc/langsmith-0.14.0-py3-none-any.whl",
-      "version": "0.14.0"
     },
     "lxml": {
       "file": "lxml-6.1.3-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
@@ -796,15 +715,6 @@
       "size": 131245,
       "url": "https://files.pythonhosted.org/packages/8c/57/80b986ebfecd9c6a177ddf1c2319717f0cd8feffb2b78946595a18a2fc88/orjson-3.12.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
       "version": "3.12.0"
-    },
-    "ormsgpack": {
-      "file": "ormsgpack-1.12.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-      "kind": "wheel",
-      "name": "ormsgpack",
-      "sha256": "58d379d72b6c5e964851c77cfedfb386e474adee4fd39791c2c5d9efb53505cc",
-      "size": 212569,
-      "url": "https://files.pythonhosted.org/packages/7b/ba/795b1036888542c9113269a3f5690ab53dd2258c6fb17676ac4bd44fcf94/ormsgpack-1.12.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-      "version": "1.12.2"
     },
     "overrides": {
       "file": "overrides-7.7.0-py3-none-any.whl",
@@ -1076,15 +986,6 @@
       "url": "https://files.pythonhosted.org/packages/3b/5d/63d4ae3b9daea098d5d6f5da83984853c1bbacd5dc826764b249fe119d24/requests_oauthlib-2.0.0-py2.py3-none-any.whl",
       "version": "2.0.0"
     },
-    "requests-toolbelt": {
-      "file": "requests_toolbelt-1.0.0-py2.py3-none-any.whl",
-      "kind": "wheel",
-      "name": "requests-toolbelt",
-      "sha256": "cccfdd665f0a24fcf4726e690f65639d272bb0637b9b92dfd91a5568ccf6bd06",
-      "size": 54481,
-      "url": "https://files.pythonhosted.org/packages/3f/51/d4db610ef29373b879047326cbf6fa98b6c1969d6f6dc423279de2b1be2c/requests_toolbelt-1.0.0-py2.py3-none-any.whl",
-      "version": "1.0.0"
-    },
     "responses": {
       "file": "responses-0.26.3-py3-none-any.whl",
       "kind": "wheel",
@@ -1292,15 +1193,6 @@
       "url": "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl",
       "version": "2.8.0"
     },
-    "uuid-utils": {
-      "file": "uuid_utils-0.17.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-      "kind": "wheel",
-      "name": "uuid-utils",
-      "sha256": "d45f93f362d39f63ba14bbd9e4e1dd89fbed4de9bbef6bb428a379bd86571da2",
-      "size": 323927,
-      "url": "https://files.pythonhosted.org/packages/02/1e/2abb7d9e3062a7889142818e2a2ae758a54a1c3b6cf8a86877e051b3d1dc/uuid_utils-0.17.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-      "version": "0.17.1"
-    },
     "uvicorn": {
       "file": "uvicorn-0.53.0-py3-none-any.whl",
       "kind": "wheel",
@@ -1364,15 +1256,6 @@
       "url": "https://files.pythonhosted.org/packages/a3/4f/17a89a580cb0082e61b8375074d5c9e5d38e4aa83ee19b6174ee472d17c2/wrapt-2.4.1-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl",
       "version": "2.4.1"
     },
-    "xxhash": {
-      "file": "xxhash-4.0.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
-      "kind": "wheel",
-      "name": "xxhash",
-      "sha256": "237b8f63a2a0fcfb1ffc06e21dad23add44e6d354b2b014364a1d41e419a4dee",
-      "size": 261812,
-      "url": "https://files.pythonhosted.org/packages/83/97/31bd8b8279e6935a0719f6910ced15e9d5a2cd554b253f6027ce1b5a1c2c/xxhash-4.0.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
-      "version": "4.0.1"
-    },
     "yarl": {
       "file": "yarl-1.25.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
       "kind": "wheel",
@@ -1390,15 +1273,6 @@
       "size": 149341,
       "url": "https://files.pythonhosted.org/packages/5f/12/7efaf78fcf63711ad7271704dd22963b4cbe05d95d89b9865a1c5c0bad6f/yfinance-1.7.0-py3-none-any.whl",
       "version": "1.7.0"
-    },
-    "zstandard": {
-      "file": "zstandard-0.25.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-      "kind": "wheel",
-      "name": "zstandard",
-      "sha256": "5a56ba0db2d244117ed744dfa8f6f5b366e14148e00de44723413b2f3938a902",
-      "size": 5546993,
-      "url": "https://files.pythonhosted.org/packages/53/60/7be26e610767316c028a2cbedb9a3beabdbe33e2182c373f71a1c0b88f36/zstandard-0.25.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-      "version": "0.25.0"
     }
   },
   "schema": 1,

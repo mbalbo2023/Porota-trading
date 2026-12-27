@@ -51,9 +51,8 @@ def test_exact_visor_vector_reaches_unchanged_score_without_fabricating_events(t
     assert contract.get("vector_selection") == ("A3_VISOR_MINIMUM_EVENT_SPACING_V1" if offsets != SPACED else None)
 
 
-def test_visor_evidence_reaches_shadow_without_reusing_a_ppi_source(tmp_path, monkeypatch):
+def test_visor_evidence_is_frozen_without_reusing_a_ppi_source(tmp_path, monkeypatch):
     from be_paper_engine import _decision_evidence_payload
-    from rc6_shadow_runtime.entry_signals import _project
 
     broker, q = replay(tmp_path, monkeypatch)
     action, score, reason, features = broker._future_score(q, AT.isoformat(), {}, {})
@@ -61,12 +60,11 @@ def test_visor_evidence_reaches_shadow_without_reusing_a_ppi_source(tmp_path, mo
         "signal_at": AT.isoformat(), "decision_at": AT.isoformat(), "strategy_id": "futures-dlr-paper-v1",
         "strategy_version": "futures-dlr-paper-v1", "configuration_fingerprint": "a" * 64}
     receipt = _decision_evidence_payload(q, "fixture", "NOT_CANDIDATE", "NOT_USED", "NOT_EVALUATED",
-                                         action, reason, None, features, action=action, score=score, include_iol=False)
-    projection = _project(receipt, {"registered_at": (AT - timedelta(hours=1)).isoformat(),
-                                    "max_age_seconds": 120, "registry_sha256": "a" * 64})
-    assert projection["quote"]["source"] == SOURCE
-    assert projection["native_price_samples"] == features["entry_signal_inputs"]["price_samples"]
-    assert projection["baseline_signal"]["action"] == "HOLD"
+                                         action, reason, None, features, action=action, score=score)
+    assert receipt["inputs_used"]["entry_signal_inputs"]["price_samples"] == features["entry_signal_inputs"]["price_samples"]
+    assert receipt["decision"]["action"] == action == "HOLD"
+    assert receipt["quote_used"]["metadata_source"] == SOURCE
+    assert "iol_trade_evidence" not in receipt["quote_used"]
 
 
 @pytest.mark.parametrize("defect", ["identity", "source", "provider", "clock", "known", "id", "revision",

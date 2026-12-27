@@ -4,7 +4,6 @@ import json
 from decimal import Decimal
 
 from be_paper_engine import PaperBroker, PaperStore, Quote
-import iol_shadow_decision_input_rc6 as iol_adapter
 
 
 def quote():
@@ -18,11 +17,7 @@ def quote():
     )
 
 
-def test_gate_evidence_is_contemporaneous_redacted_and_immutable(tmp_path, monkeypatch):
-    monkeypatch.setattr(iol_adapter, "read_for_decision", lambda symbol: {
-        "source": "IOL_MCP", "symbol": symbol, "state": "READY",
-        "freshness": "FRESH", "decision_effect": "NO_FACTUAL_BINDING",
-    })
+def test_gate_evidence_is_contemporaneous_redacted_and_immutable(tmp_path):
     store = PaperStore(str(tmp_path / "paper.db"))
     first = {
         "score": "0.70",
@@ -44,8 +39,7 @@ def test_gate_evidence_is_contemporaneous_redacted_and_immutable(tmp_path, monke
     assert len(row["payload_sha256"]) == 64
     assert payload["quote_used"]["ask"] == "101"
     assert payload["inputs_used"]["api_token"] == "[REDACTED]"
-    assert payload["inputs_used"]["iol"]["state"] == "READY"
-    assert payload["inputs_used"]["iol"]["decision_effect"] == "NO_FACTUAL_BINDING"
+    assert "iol" not in payload["inputs_used"]
     assert payload["runtime"]["real_money_authorized"] is False
 
     # The mutable gate projection may be refreshed on retry, but its first
@@ -73,30 +67,7 @@ def test_evidence_snapshot_does_not_need_a_paper_position(tmp_path):
 
 
 
-def test_iol_adapter_failure_is_captured_as_unavailable(tmp_path, monkeypatch):
-    def unavailable(_symbol):
-        raise OSError("cache unreadable")
-
-    monkeypatch.setattr(iol_adapter, "read_for_decision", unavailable)
-    store = PaperStore(str(tmp_path / "paper.db"))
-    store.record_gates(
-        quote(), "decision-iol-failure", "APPROVE", "NOT_USED", "NOT_EVALUATED",
-        "BLOCKED", "fixture", detail={"samples": 8},
-    )
-    with store.connect() as c:
-        payload = json.loads(c.execute(
-            "SELECT payload_json FROM decision_evidence_snapshots "
-            "WHERE decision_key='decision-iol-failure'"
-        ).fetchone()["payload_json"])
-    assert payload["inputs_used"]["iol"]["state"] == "UNAVAILABLE"
-    assert payload["inputs_used"]["iol"]["reason"] == "DECISION_INPUT_UNAVAILABLE:OSError"
-
-
-def test_hold_snapshot_captures_cached_iol_without_changing_factual_action(tmp_path, monkeypatch):
-    monkeypatch.setattr(iol_adapter, "read_for_decision", lambda symbol: {
-        "source": "IOL_MCP", "symbol": symbol, "state": "READY",
-        "freshness": "FRESH", "decision_effect": "NO_FACTUAL_BINDING",
-    })
+def test_hold_snapshot_captures_only_local_factual_input(tmp_path):
     store = PaperStore(str(tmp_path / "paper.db"))
     assert store.record_decision(
         "decision-hold", quote(), "HOLD", Decimal("0.12"), "no candidate",
@@ -109,8 +80,7 @@ def test_hold_snapshot_captures_cached_iol_without_changing_factual_action(tmp_p
         ).fetchone()["payload_json"])
     assert payload["decision"]["action"] == "HOLD"
     assert payload["decision"]["final_result"] == "HOLD"
-    assert payload["inputs_used"]["iol"]["state"] == "READY"
-    assert payload["inputs_used"]["iol"]["decision_effect"] == "NO_FACTUAL_BINDING"
+    assert "iol" not in payload["inputs_used"]
 
 
 def test_hold_records_only_the_checks_that_ran_and_the_first_veto(tmp_path, monkeypatch):
@@ -120,7 +90,6 @@ def test_hold_records_only_the_checks_that_ran_and_the_first_veto(tmp_path, monk
 
     monkeypatch.setattr(be_paper_engine, "paper_entry_hold_reason", lambda _: "")
     monkeypatch.setattr(be_paper_engine, "_family_operable", lambda _: True)
-    monkeypatch.setattr(iol_adapter, "read_for_decision", lambda _: {})
     q = quote()
     at = datetime.fromisoformat(q.observed_at) + timedelta(seconds=1)
     store = PaperStore(str(tmp_path / "paper.db"))
@@ -167,7 +136,7 @@ def test_hold_records_only_the_checks_that_ran_and_the_first_veto(tmp_path, monk
     assert "hard_safety" not in warmup and "candidate" not in warmup
 
 
-def test_native_a3_future_retains_exact_book_evidence_without_reading_iol_cache(tmp_path, monkeypatch):
+def test_native_a3_future_retains_exact_book_evidence_without_reading_iol_cache(tmp_path):
     from hashlib import sha256
     from contextlib import closing
     from rc6_futures_visor import VisorFuturesFeed
@@ -177,17 +146,9 @@ def test_native_a3_future_retains_exact_book_evidence_without_reading_iol_cache(
     feed.start_session(instant('17:11:00'))
     feed.record(frame(281258, '17:11:01'), instant('17:11:02'))
     q = feed.active_quotes(instant('17:11:03'))['DLR/ENE27']
-    seen = []
-    def cached(symbol):
-        seen.append(symbol)
-        return {'source': 'IOL_MCP', 'state': 'READY', 'symbol': symbol}
-    monkeypatch.setattr(iol_adapter, 'read_for_decision', cached)
-    store = PaperStore(str(tmp_path / 'paper.db'))
+    store = PaperStore(str(tmp_path / "paper.db"))
     assert store.record_decision('a3-native', q, 'HOLD', Decimal('0.12'), 'fixture', {})
-    assert seen == []  # Native A3 has no equivalent IOL symbol/venue cache row.
-    # Keep the ordinary IOL nonbinding evidence path exactly as before.
     assert store.record_decision('spot', quote(), 'HOLD', Decimal('0.12'), 'fixture', {})
-    assert seen == [quote().symbol]
     with closing(store.connect()) as db:
         row = db.execute("SELECT payload_json,payload_sha256 FROM decision_evidence_snapshots WHERE decision_key='a3-native'").fetchone()
         evidence = json.loads(row['payload_json'])
@@ -197,10 +158,7 @@ def test_native_a3_future_retains_exact_book_evidence_without_reading_iol_cache(
         assert evidence['quote_used']['financial_contract']['symbol'] == q.symbol
         assert evidence['decision']['final_result'] == 'HOLD'
         assert evidence['runtime']['real_money_authorized'] is False
-        iol = evidence['inputs_used']['iol']
-        assert iol['state'] == 'NOT_CAPTURED'
-        assert iol['reason'] == 'A3_NATIVE_FUTURES_IOL_CACHE_NOT_APPLICABLE'
-        assert iol['decision_effect'] == 'NO_FACTUAL_BINDING'
+        assert 'iol' not in evidence['inputs_used']
         spot = json.loads(db.execute("SELECT payload_json FROM decision_evidence_snapshots WHERE decision_key='spot'").fetchone()[0])
-        assert spot['inputs_used']['iol']['state'] == 'READY'
+        assert 'iol' not in spot['inputs_used']
         assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0] == 0

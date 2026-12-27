@@ -10,7 +10,7 @@ El Comunicado 19031 rige desde el 2 de noviembre de 2026. PAPER spot usa
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from ak_byma_t1_source_clock import (
@@ -189,6 +189,32 @@ def byma_eod_publication_floor(at: datetime | date) -> datetime:
         raise ValueError("BYMA_EOD_DATE_REQUIRED")
     clock = time(18, 15) if local_day >= BYMA_EOD_FLOOR_EFFECTIVE_DATE else time(17, 15)
     return datetime.combine(local_day, clock, TZ)
+
+
+def postclose_window(day):
+    # Reuse the existing eight-minute cushion after the source's publication
+    # floor, rather than publishing seven minutes before the source is due.
+    floor = byma_eod_publication_floor(day)
+    return floor + timedelta(minutes=8), floor + timedelta(minutes=15)
+
+
+def postclose_phase_status(instant: datetime) -> tuple[bool, str]:
+    """One pure audited global postclose gate, independent of host dispatch."""
+    import ak_byma_calendar as calendar
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        return False, "CLOCK_MISSING_TIMEZONE"
+    local = instant.astimezone(TZ)
+    if local.year not in calendar.ANIOS_AUDITADOS:
+        return False, "CALENDAR_YEAR_UNVERIFIED"
+    try:
+        if not calendar.es_dia_habil_operativo(local.date()):
+            return False, "NON_TRADING_DAY"
+    except (KeyError, TypeError, ValueError, OSError):
+        return False, "CALENDAR_UNVERIFIED"
+    # COM18782/COM19031: single global snapshot after the last verified close.
+    start, end = postclose_window(local.date())
+    allowed = start <= local < end
+    return allowed, "VERIFIED_PPT_CLOSE" if allowed else "PPT_STILL_OPEN_OR_TOO_LATE"
 
 
 def byma_schedule_status() -> dict:

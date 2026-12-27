@@ -907,27 +907,39 @@ def _safety(observer: dict[str, Any], mode: dict[str, Any], deploy: dict[str, An
     api = mode.get("apis") if isinstance(mode.get("apis"), dict) else {}
     route_capability = str(api.get("PPI_ORDERS") or deploy.get("real_order_capability") or "NO_VERIFICADO").upper()
     route_calls = str(deploy.get("real_order_routes") or "NO_VERIFICADO").upper()
+    raw_counter = observer.get("real_orders_sent")
+    # Never convert missing, malformed, false, fractional or negative evidence
+    # into a zero-order proof. SQLite's returned storage class is the receipt.
+    counter = raw_counter if type(raw_counter) is int and raw_counter >= 0 else "NO_VERIFICADO"
     safety = {
         "mode": safe_text(observer.get("mode")),
         "operation_mode": safe_text(mode.get("mode")),
         "execution": safe_text(mode.get("execution")),
-        "real_orders_sent": int(observer.get("real_orders_sent") or 0),
+        "real_orders_sent": counter,
         "real_order_route_capability": safe_text(route_capability),
         "real_order_routes": safe_text(route_calls),
         "paper_shadow_only": True,
     }
+    return safety, _safety_blockers(safety)
+
+
+def _safety_blockers(safety: dict[str, Any]) -> list[str]:
+    """Canonical safety predicates shared by producer and independent decoder."""
     blockers = []
-    if safety["mode"] != "PRODUCTION_PAPER" or safety["operation_mode"] != "PRODUCTION_PAPER":
+    if safety.get("mode") != "PRODUCTION_PAPER" or safety.get("operation_mode") != "PRODUCTION_PAPER":
         blockers.append("NON_PAPER_MODE")
-    if safety["execution"] != "SIMULATED":
+    if safety.get("execution") != "SIMULATED":
         blockers.append("NON_SIMULATED_EXECUTION")
-    if safety["real_orders_sent"] != 0:
+    counter = safety.get("real_orders_sent")
+    if type(counter) is not int or counter < 0:
+        blockers.append("REAL_ORDERS_SENT_NO_VERIFICADO")
+    elif counter != 0:
         blockers.append("REAL_ORDERS_SENT_NONZERO")
-    if safety["real_order_route_capability"] != "BLOCKED":
+    if safety.get("real_order_route_capability") != "BLOCKED":
         blockers.append("REAL_ROUTE_NOT_BLOCKED")
-    if safety["real_order_routes"] not in {"NOT_CALLED", "BLOCKED"}:
+    if safety.get("real_order_routes") not in ("NOT_CALLED", "BLOCKED"):
         blockers.append("REAL_ROUTE_CALL_STATE_UNVERIFIED")
-    return safety, blockers
+    return blockers
 
 
 def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
@@ -996,9 +1008,11 @@ def build_bundle(*, db_path: Path, operation_mode_path: Path | None,
                     gaps.append("CANDIDATE_REFRESH_IN_PROGRESS")
                 elif refresh["state"] == "NO_VERIFICADO":
                     gaps.append("CANDIDATE_REFRESH_STATE_NO_VERIFICADO")
-    if len(observer_rows) != 1 or int(observer_rows[0].get("id") or 0) != 1:
+    if (len(observer_rows) != 1 or type(observer_rows[0].get("id")) is not int
+            or observer_rows[0]["id"] != 1):
         gaps.append("OBSERVER_STATE_CARDINALITY")
-        observer = observer_rows[0] if observer_rows else {}
+        # Do not select an arbitrary row to attest mode or order count.
+        observer = {}
     else:
         observer = observer_rows[0]
     if not catalog:
@@ -1187,6 +1201,24 @@ def validate_bundle(payload: dict[str, Any]) -> None:
             or ppi_watch.get("units") != []
         ):
             raise EvidenceError("PPI_WATCH_FALSE_VERIFIED_ABSENCE")
+    # A matching status label and supplied blockers cannot alone certify
+    # PAPER/zero. Re-evaluate the received safety fields even on historical
+    # v1 envelopes, without rewriting their bytes or crediting unknown counts.
+    safety = payload.get("safety")
+    if not isinstance(safety, dict):
+        raise EvidenceError("BUNDLE_SAFETY_INVALID")
+    counter = safety.get("real_orders_sent")
+    if not ((type(counter) is int and counter >= 0)
+            or (type(counter) is str and counter == "NO_VERIFICADO")):
+        raise EvidenceError("BUNDLE_SAFETY_COUNTER_INVALID")
+    blockers = payload["blockers"]
+    if not isinstance(blockers, list):
+        raise EvidenceError("BUNDLE_SAFETY_BLOCKERS_INVALID")
+    required_blockers = _safety_blockers(safety)
+    if required_blockers and (
+            payload["status"] != "BLOCKED" or
+            any(blocker not in blockers for blocker in required_blockers)):
+        raise EvidenceError("BUNDLE_SAFETY_CONTRADICTION")
     for instrument in payload["instruments"]:
         freshness = [detail.get("freshness", {}).get("state") for detail in instrument.get("sources", {}).values()]
         if instrument.get("readiness", {}).get("status") == "READY_PAPER" and "UNKNOWN" in freshness:

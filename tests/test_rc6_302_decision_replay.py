@@ -131,3 +131,20 @@ def test_optional_cost_diagnostic_failure_does_not_change_paper_admission(tmp_pa
     assert attempted
     assert expected["verdict"] == actual["verdict"] == "BUY_SIMULATED"
     assert actual == expected  # economics, admission gates, exact fill and cash
+
+
+def test_offline_replay_negotiates_exact_revision_token_without_changing_sample_sha():
+    class Archived:
+        def __init__(self, economics_mode="SHADOW"): pass
+
+    class Current:
+        def __init__(self, economics_mode="REPORT_ONLY"): pass
+
+    class Other:
+        def __init__(self, economics_mode="BINDING"): pass
+
+    assert replay.replay_economics_mode(Archived) == "SHADOW"
+    assert replay.replay_economics_mode(Current) == "REPORT_ONLY"
+    with pytest.raises(ValueError, match="REPLAY_ECONOMIC_AUTHORITY"):
+        replay.replay_economics_mode(Other)
+    assert len(replay.sample()) == 186

@@ -64,27 +64,10 @@ INTERNAL_JOBS = (
     InternalJob("SCALPING_IOL", "Scalping IOL PAPER",
                 "Motor intradiario; en IOL selecciona cada min(intervalo, 60 s), con despertar anticipado por confirmación de par persistido.", None,
                 "Sólo rueda operable; heartbeat de espera cada 20 s fuera de rueda. No equivale a evaluación ni orden."),
-    InternalJob("PPI_BACKGROUND_INGEST", "Históricos PPI",
-                "Ingesta histórica/background PPI. En HF6 v2 se complementa con History Store v2 y fuentes batch.",
-                int(os.getenv("PPI_BACKGROUND_INGEST_SECONDS", "7200"))),
-    InternalJob("PPI_PRODUCTION_HISTORY", "Históricos PPI producción",
-                "Actualiza históricos PPI producción read-only; nunca es fuente de órdenes.",
-                int(os.getenv("PPI_BACKGROUND_INGEST_SECONDS", "7200"))),
-    InternalJob("PPI_PRODUCTION_CATALOG", "Catálogo PPI",
-                "Refresco preapertura y cierre de identidad, moneda, lote y reglas PPI.", 24*3600),
-    InternalJob("PPI_FOCUS_QUOTES", "PPI cotizaciones foco",
-                "PPI primario cada minuto para instrumentos/estrategias SHADOW en evaluación.", 60,
-                "Sólo rueda operable; no envía órdenes."),
-    InternalJob("PPI_UNIVERSE_COVERAGE", "PPI cobertura universo",
-                "Barrido rotativo PPI cada 15 min para completar evidencia del universo SHADOW.", 15*60,
-                "Sólo rueda operable; no envía órdenes."),
-    InternalJob("IOL_MISSING_FIELDS", "IOL faltantes",
-                "Consulta IOL sólo cuando PPI no entrega un campo o hay inconsistencia pendiente.", 5*60,
-                "Sólo rueda operable y por demanda de faltantes."),
     InternalJob("BYMA_STRUCTURED_CAPTURE", "BYMA captura estructurada",
-                "Completa sólo campos públicos aún ausentes tras PPI e IOL, incluyendo VWAP.",
-                int(os.getenv("PUBLIC_STRUCTURED_CAPTURE_SECONDS", "900")),
-                "Cada 15 min durante rueda y snapshot de cierre; SHADOW_ONLY."),
+                "Lee la publicación pública compartida; no ejecuta un segundo capturador ni acredita entrada PAPER.",
+                max(900, int(os.getenv("PUBLIC_STRUCTURED_CAPTURE_SECONDS", "900"))),
+                "Durante OPEN y al cierre; referencia de sólo lectura, sin autoridad de ejecución."),
     InternalJob("PAPER_FOCUS_COVERAGE", "Cobertura del universo",
                 "Recalcula cobertura y disponibilidad del universo PAPER sin habilitar familias por inferencia.",
                 int(os.getenv("PAPER_READINESS_CHECK_SECONDS", "300"))),
@@ -100,7 +83,7 @@ INTERNAL_JOBS = (
     InternalJob("CONTRACT_EVIDENCE_DERIVATIVES", "Contrato opciones/futuros", "Series/contratos derivados read-only.", contract_ttl_seconds("DERIVATIVE_SERIES")),
     InternalJob("CONTRACT_EVIDENCE_STATIC", "Contrato estático", "Hash/metadata contractual estática oficial.", contract_ttl_seconds("STATIC_CONTRACT")),
     InternalJob("CONTRACT_EVIDENCE_FULL_BROWSER", "Auditoría browser contractual", "Barrido autenticado read-only fuera del hot path.", contract_ttl_seconds("FULL_BROWSER_AUDIT")),
-    InternalJob("FUNCTIONAL_HEALTH_SNAPSHOT", "Control funcional liviano", "Runtime/PPI/real_orders/marks/riesgo.", 5*60),
+    InternalJob("FUNCTIONAL_HEALTH_SNAPSHOT", "Control funcional liviano", "Runtime/IOL/real_orders/marks/riesgo.", 5*60),
     InternalJob("FUNCTIONAL_DEEP_AUDIT", "Control funcional integral", "Auditoría funcional read-only.", 60*60),
 )
 
@@ -111,7 +94,12 @@ DISABLED_SCOPE_JOB_PREFIXES = (
     "CAUCION_",
     "CONTRACT_EVIDENCE_",
     "SCALP",
+    "PPI_",
 )
+
+# Historic persisted cascade rows remain in SQLite, but have no current
+# scheduler identity. They must also be rejected by the discovery projection.
+RETIRED_SCOPE_JOB_KEYS = frozenset({"IOL_MISSING_FIELDS"})
 
 
 WORKER_RECEIPT_JOBS = {
@@ -125,7 +113,8 @@ def _is_active_scope_job(key: str, worker_keys=()) -> bool:
     normalized=str(key or "").upper()
     if normalized in WORKER_RECEIPT_JOBS:
         return normalized in worker_keys
-    return bool(normalized) and not normalized.startswith(DISABLED_SCOPE_JOB_PREFIXES)
+    return (bool(normalized) and normalized not in RETIRED_SCOPE_JOB_KEYS
+            and not normalized.startswith(DISABLED_SCOPE_JOB_PREFIXES))
 
 
 def active_internal_jobs(worker_keys=()) -> tuple[InternalJob, ...]:

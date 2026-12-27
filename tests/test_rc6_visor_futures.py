@@ -164,7 +164,7 @@ def visor_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("PAPER_INITIAL_CAPITAL_ARS", "50000000")
     monkeypatch.setenv("PAPER_RISK_PER_TRADE", "0.002")
     monkeypatch.setenv("PAPER_AI_GATE_MODE", "OFF")
-    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "SHADOW")
+    monkeypatch.setenv("PAPER_ECONOMIC_GATE_MODE", "REPORT_ONLY")
     store = PaperStore(location)
     with store.connect() as db:
         db.execute("INSERT INTO paper_exit_reader_state VALUES (1,?,'READY','fixture')", (at[0].isoformat(),))
