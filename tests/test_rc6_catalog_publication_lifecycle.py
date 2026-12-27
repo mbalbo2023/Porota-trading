@@ -193,34 +193,54 @@ def test_owner_change_retries_without_publishing_partial_catalog(
     assert observer._source_sync_due(store, source, now + retry)
 
 
-def test_preopen_rechecks_the_scanner_pin_before_publishing_ready(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rotation", ["OWNER_GENERATION", "SCANNER_REGISTRATION", "UNCHANGED"])
+def test_preopen_rechecks_the_scanner_pin_before_publishing_ready(tmp_path, monkeypatch, rotation):
+    import os
+    import rc6_iol_market_gateway as iol_gateway
+    from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
+
     store = prepared(tmp_path, monkeypatch)
-    reason = "PPI_GATEWAY_OWNER_CHANGED"
     start = 100_000
     clock = [start]
-    attachments = []
-    ready = []
+    attachments, ready, requests, readers = [], [], [], []
+    pid = os.getpid()
+    tick = ReadOnlyUnixFeedServer.process_starttime(pid)
+    assert tick is not None
+    generation = ["a" * 64]
+    registered = [True]
 
-    class Reader:
-        def __init__(self, obsolete):
-            self.obsolete = obsolete
-            self.closed = False
+    class Client(iol_gateway.IOLGatewayClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            attachments.append(clock[0])
+            # New attachment is registered by the supervisor.
+            registered[0] = True
 
-        @property
-        def metrics(self):
-            if self.obsolete:
-                raise SharedFeedUnavailable(reason)
-            return {"authenticated": True}
+        def _request(self, packet, *, require_owner_identity=False):
+            # Exercise real pin validation, replacing just the AF_UNIX
+            # wire with a deterministic provider-free receipt.
+            assert packet == {"op": "owner_status"} and require_owner_identity
+            requests.append(clock[0])
+            return {"schema": self.control_schema, "state": "OPEN",
+                    "provider": "IOL_REST", "wire_budget_attached": True,
+                    "owner_pid": pid, "session_generation": generation[0],
+                    "authenticated": False,
+                    "registered_clients": {"scanner": {"pid": pid, "proc_starttime": tick}}
+                    if registered[0] else {}}
 
-        def close(self):
-            self.closed = True
+    class Reader(iol_gateway.IOLGatewayMarketReader):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            readers.append(self)
 
-    readers = [Reader(obsolete=True), Reader(obsolete=False)]
-
-    def attach(database, *, consumer):
-        assert (database, consumer) == (store.path, "scanner")
-        attachments.append(clock[0])
-        return readers[len(attachments) - 1]
+    def broker(*args, **kwargs):
+        # Simulate restart/role revocation during PAPER init, after
+        # attach but before READY_PREOPEN publication.
+        if rotation == "OWNER_GENERATION":
+            generation[0] = "b" * 64
+        elif rotation == "SCANNER_REGISTRATION":
+            registered[0] = False
+        return SimpleNamespace(settle_cauciones=lambda: None)
 
     def sleep(seconds):
         clock[0] += seconds
@@ -233,28 +253,38 @@ def test_preopen_rechecks_the_scanner_pin_before_publishing_ready(tmp_path, monk
             monkeypatch.setattr(observer, "STOP", True)
 
     monkeypatch.delenv("POROTA_RUNTIME_SCHEMA_READY", raising=False)
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setattr(observer, "STOP", False)
     monkeypatch.setattr(observer, "runtime_store", lambda _: store)
     monkeypatch.setattr(observer, "_market_phase", lambda: "PREOPEN")
-    monkeypatch.setattr(observer, "_daily_sync", lambda *_: None)
     monkeypatch.setattr(observer, "_public_probe", lambda *_: None)
-    monkeypatch.setattr(observer, "_periodic_complementary_reconcile", lambda *args: args[2])
     monkeypatch.setattr(observer.operations, "service_tick", lambda *_: None)
     monkeypatch.setattr(observer.signal, "signal", lambda *_: None)
     monkeypatch.setattr(observer, "time", SimpleNamespace(
         time=lambda: clock[0], monotonic=lambda: clock[0], sleep=sleep))
-    monkeypatch.setattr(gateway, "connect_paper_gateway_reader", attach)
-    monkeypatch.setattr(runtime, "broker_from_environment", lambda *args, **kwargs:
-                        SimpleNamespace(settle_cauciones=lambda: None))
+    monkeypatch.setattr(iol_gateway, "IOLGatewayClient", Client)
+    monkeypatch.setattr(iol_gateway, "IOLGatewayMarketReader", Reader)
+    monkeypatch.setattr(gateway, "connect_paper_gateway_reader",
+                        lambda *_a, **_kw: pytest.fail("retired PPI gateway reached"))
+    monkeypatch.setattr(runtime, "broker_from_environment", broker)
 
     assert observer.run() == 0
-    assert readers[0].closed
-    assert attachments == [start, start + observer.GATEWAY_LOCAL_ATTACH_RETRY_SECONDS]
-    assert ready == [("READY_PREOPEN", "OK", 0)]
+    assert all(reader.client is None for reader in readers)
+    expected = [start] if rotation == "UNCHANGED" else [
+        start, start + observer.GATEWAY_LOCAL_ATTACH_RETRY_SECONDS]
+    assert attachments == expected
+    assert len(readers) == len(expected)
+    # Every attach and READY_PREOPEN candidate independently proves the
+    # owner identity. No OAuth or provider GET or false PPI auth.
+    assert len(requests) == 2 * len(expected)
+    assert ready == [("READY_PREOPEN", "NOT_ATTEMPTED", 0)]
     with store.connect() as connection:
-        assert connection.execute("""SELECT detail FROM paper_events
-            WHERE event_type='PPI_GATEWAY_REATTACH_REQUIRED'""").fetchone()[0] == reason
+        reasons = [row[0] for row in connection.execute("""SELECT detail FROM paper_events
+            WHERE event_type='IOL_GATEWAY_REATTACH_REQUIRED'""")]
+    assert reasons == ({"OWNER_GENERATION": ["IOL_GATEWAY_UNAVAILABLE"],
+                        "SCANNER_REGISTRATION": ["IOL_GATEWAY_UNREGISTERED_CLIENT"],
+                        "UNCHANGED": []}[rotation])
 
 
 @pytest.mark.parametrize(("reason", "continue_rotation"), [

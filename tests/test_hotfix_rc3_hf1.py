@@ -32,7 +32,11 @@ def test_selector_operativo_no_activa_ni_exige_gemini():
     assert "observer_ai_env()" not in source
     assert "CRITICAL_DECISION_GATE" not in source
     assert '"PAPER_AI_GATE_MODE": "OFF"' in source
-    assert '"PYTHON_MATH_ENGINE": "ACTIVE"' in source
+    # The retired mode wrapper must not publish a fake ACTIVE engine status.
+    assert "RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2" in source
+    assert '"PYTHON_MATH_ENGINE": "ACTIVE"' not in source
+    # Current runtime constructs the factual broker with the AI gate OFF;
+    # test_runtime_intradiario_no_inicializa_ni_exige_ia exercises it directly.
 
 
 def test_factibilidad_default_supera_minimo_de_muestras():

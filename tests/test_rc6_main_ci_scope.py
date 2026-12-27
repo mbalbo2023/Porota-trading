@@ -123,6 +123,7 @@ class MainCiScopeTests(unittest.TestCase):
         self.assertEqual({job['name'] for job in ci['jobs'].values()}, {
             'Infrastructure preflight',
             'Repository tests / application when present',
+            'Isolated source product regression (no release artifact)',
         })
         ownership = yaml.load((workflows / 'checkpoint-attestation.yml').read_text(),
                               Loader=yaml.BaseLoader)
@@ -450,9 +451,12 @@ class DiffAwareScopeTests(unittest.TestCase):
                   '.github/workflows/ci.yml').read_text(encoding='utf-8')
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'application'})
-        self.assertEqual(workflow['jobs']['application']['needs'], 'infrastructure')
-        steps = workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['application']['steps']
+        self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'application'})
+        self.assertEqual(workflow['jobs']['application']['needs'], ['infrastructure', 'product-source'])
+        self.assertEqual(workflow['jobs']['application']['if'], '${{ always() }}')
+        self.assertEqual(workflow['jobs']['product-source']['needs'], 'infrastructure')
+        steps = (workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['product-source']['steps']
+                 + workflow['jobs']['application']['steps'])
         security = next(step for step in steps if step['name'] == 'Validate repository safety')
         self.assertNotIn('if', security)
         self.assertIn('git ls-files', security['run'])

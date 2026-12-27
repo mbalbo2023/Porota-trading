@@ -53,3 +53,16 @@ def test_autonomous_development_does_not_bypass_exact_release_controls():
     assert policy["deployment"]["single_consolidated_deploy_required"] is True
     assert policy["deployment"]["exact_sha_required"] is True
     assert policy["deployment"]["rollback_allowed"] is False
+
+
+def test_retired_provider_is_not_operational_authority():
+    policy = yaml.safe_load(
+        (ROOT / "ops/policy/porota-policy.yaml").read_text(encoding="utf-8")
+    )
+    deploy = policy["deployment"]
+    assert deploy["operational_market_provider"] == "IOL_REST"
+    assert deploy["external_market_sources"] == ["IOL", "BYMA", "A3", "ROFEX", "OTHER_COMPLEMENTARY_PROVIDERS"]
+    assert deploy["retired_market_provider_routes_allowed"] is False
+    assert deploy["historical_provenance_is_operational_authority"] is False
+    assert policy["development"]["unrelated_services_must_not_be_modified"] is True
+    assert "shared_host_or_other_service_resources" in policy["cleanup"]["forbidden_targets"]

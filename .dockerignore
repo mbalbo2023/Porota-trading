@@ -65,3 +65,6 @@ RC4_MODULE_INVENTORY_STATUS.txt
 RC4_PACKAGE_MANIFEST.json
 RC4_SCRIPT_INVENTORY_STATUS.txt
 RC4_TEST_FILE_MATRIX.tsv
+
+# Historic provider package inputs are verified only in isolated offhost QA.
+tests/fixtures/archive/

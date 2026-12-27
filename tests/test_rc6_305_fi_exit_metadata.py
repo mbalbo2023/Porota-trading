@@ -129,9 +129,17 @@ def test_exit_metadata_invalidated_while_depth_in_flight(gateway, held, fault, m
         return response
 
     monkeypatch.setattr(http, "open", change)
-    with pytest.raises(IOLRestError, match="IOL_FI_EXIT_ASSET_EXPIRED"):
+    # Retiring scope receipts purges reused FI metadata immediately. Scope
+    # invalidation therefore fails at the missing-capture guard rather than
+    # retaining that payload until the later expiry guard.
+    reason = ("IOL_FI_BOOK_ASSET_CAPTURE_MISSING" if fault == "scope"
+              else "IOL_FI_EXIT_ASSET_EXPIRED")
+    with pytest.raises(IOLRestError, match=f"^{reason}$"):
         read()
     assert len(server._fi_exit_books) == 1
+    if fault == "scope":
+        assert "exit_reader" not in server._fi_assets
+        assert not server._fi_exit_assets
     monkeypatch.setattr(http, "open", original)
     server._rest.active["access_token"] = token
     server.refresh_scope(server.allowed, opened=[held.key])

@@ -55,6 +55,8 @@ SCHEDULER_LAUNCHER = "scheduler-dispatch.py"
 LEGACY_LAUNCHER_SHA256 = "b7d04b707d5ee583e82e7f000fc375734953a39a61cb64ba9b8da704a54e0f0a"
 # Successful initial rootless Promote #183, product merge #1144 (642654b7).
 BOOTSTRAP_LAUNCHER_SHA256 = "98a0f7fcbe197743e1d5ab0542b95d14862a7b6a30fdb6b2296beb1bfd9fdca5"
+# Exact #322 writer-intent launcher (reader used O_RDWR in hardened units).
+WRITER_INTENT_V2_LAUNCHER_SHA256 = "05fe298d9b5a9c1a06760ab2328ba1fc69cf589158664c66ab97802db8f116c4"
 # These existing non-privileged units run checkout files rather than the
 # versioned scheduler dispatcher. Install their narrowly scoped sources too.
 PRESERVED_SOURCE_UNITS = {
@@ -75,8 +77,35 @@ IOL_CONTROLLER_CHILDREN = ("iol_gateway", "scanner", "dynamic_shadow", "paper_op
 IOL_CREDENTIAL_MOUNT = "/run/secrets/rc6_iol_rest.env"
 IOL_CREDENTIALS_FILE = "iol-rest.env"
 MARKET_PROVIDER_ENV = "POROTA_RC6_MARKET_PROVIDER"
-PPI_LOCAL_HISTORY = {"PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
-                     "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1"}
+# Immutable historical evidence location; never a live market-data selector.
+ARCHIVE_LOCAL_HISTORY = {
+    "POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
+    "POROTA_ARCHIVE_HISTORY_STORAGE_MODE": "EXTERNAL_EXACT_V1",
+}
+RETIRED_PROVIDER_ENV_PREFIXES = ("PPI_", "POROTA_PPI_", "PAPER_PPI_")
+# Sole deployed predecessor #322, receipt artifact 17910712129.  These old
+# non-secret names are recognized ONLY to identify and retire its exact CIDs.
+# They must not be generated or accepted on any new release.
+_PREDECESSOR_ARCHIVE_IDENTITY = (
+    "1cd1b943057b2f35f17ebff7d7fb11c3e6615582",
+    "b71443d3fcf45095ad6e2bd3df20f7f98e80b732",
+    "sha256:fd93135a37a5b7928654ca5d1b83f8524e42d98c31edc9538ee10b2e9070bfb3",
+    "51943299218-1",
+)
+_PREDECESSOR_ARCHIVE_ENV = {
+    "PPI_HISTORY_EVIDENCE_ROOT": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT"],
+    "PPI_HISTORY_RAW_STORAGE_MODE": ARCHIVE_LOCAL_HISTORY["POROTA_ARCHIVE_HISTORY_STORAGE_MODE"],
+}
+
+
+def _validate_archive_environment(env, *, source_sha, source_tree, image_id, attempt):
+    retired = {key: value for key, value in env.items()
+               if key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    archive = {key: value for key, value in env.items()
+               if key.startswith("POROTA_ARCHIVE_HISTORY_")}
+    if (source_sha, source_tree, image_id, attempt) == _PREDECESSOR_ARCHIVE_IDENTITY:
+        return retired == _PREDECESSOR_ARCHIVE_ENV and not archive
+    return not retired and archive == ARCHIVE_LOCAL_HISTORY
 DOCKER_OPERATIONS = {
     ("image", "load"): "IMAGE_LOAD", ("image", "inspect"): "IMAGE_INSPECT",
     ("image", "ls"): "IMAGE_LS", ("image", "rm"): "IMAGE_RM",
@@ -463,9 +492,10 @@ def download_evidence(raw, release):
     return {"deployment_sha": receipt["deployment_sha"], "download_receipt_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="PPI",
+def publish_release_marker(root, release, *, validated, manifest=None, download=None, provider="IOL_REST",
                            physical_evidence=None):
-    """Keep the existing operator rearm reader compatible and fail closed."""
+    """Write an IOL-only active release marker; keep signed archive readers compatible."""
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     directory = no_alias(root / "data/deploy")
     directory.mkdir(mode=0o755, exist_ok=True)
     frozen = {"candidate_sha": release["source_sha"], "candidate_tree_sha": release["source_tree"],
@@ -484,8 +514,7 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
                       download_receipt_sha256=download["download_receipt_sha256"])
     if validated and physical_evidence is not None:
         marker["physical_evidence"] = physical_evidence
-    if provider == "IOL_REST":
-        marker["market_provider"] = provider
+    marker["market_provider"] = provider
     if manifest is not None:
         require(hashlib.sha256(manifest).hexdigest() ==
                 release["members"]["porota-deploy-bundle-v2-manifest.json"]["sha256"], "MANIFEST_CHANGED")
@@ -494,10 +523,8 @@ def publish_release_marker(root, release, *, validated, manifest=None, download=
         atomic_write(directory / name, (json.dumps(value, sort_keys=True) + "\n").encode(), private=False)
     mode = {"schema_version": 1, "mode": "PRODUCTION_PAPER" if validated else "PENDING_RUNTIME_VALIDATION",
             "engine": "PYTHON", "execution": "SIMULATED",
-            "apis": {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "PPI_ORDERS": "BLOCKED"},
+            "apis": {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"},
             "changed_at": marker["recorded_at"], "telegram_notification": "NOT_SENT"}
-    if provider == "IOL_REST":
-        mode["apis"].update(IOL_REST="MARKET_DATA_READ_ONLY", PPI_PRODUCTION="DISABLED")
     atomic_write(root / "data/operation_mode.json", (json.dumps(mode, sort_keys=True) + "\n").encode(), private=False)
 
 
@@ -554,7 +581,7 @@ def private_lock_fd(path, uid, *, create=False, existing_fd=None):
 
 
 def scheduler_launcher_plan(identity):
-    """Read-only review of installed v1/v2 launcher; exact owner and bytes."""
+    """Read-only review of installed legacy/current launcher; exact owner and bytes."""
     from scripts.porota_rootless_jobs import LAUNCHER
     path = no_alias(identity.state / SCHEDULER_LAUNCHER)
     try:
@@ -574,7 +601,7 @@ def scheduler_launcher_plan(identity):
     target = LAUNCHER.encode()
     observed = hashlib.sha256(raw).hexdigest()
     expected = hashlib.sha256(target).hexdigest()
-    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
+    require(observed in (BOOTSTRAP_LAUNCHER_SHA256, LEGACY_LAUNCHER_SHA256, WRITER_INTENT_V2_LAUNCHER_SHA256, expected), "SCHEDULER_LAUNCHER_UNKNOWN")
     return {"dev": meta.st_dev, "ino": meta.st_ino, "sha256": observed,
             "expected_sha256": expected}, target
 
@@ -583,6 +610,10 @@ def install_scheduler_launcher(identity, plan):
     """Only called under deploy.lock EX after native safety gates/health."""
     observed, target = scheduler_launcher_plan(identity)
     require(observed == plan, "SCHEDULER_LAUNCHER_CHANGED")
+    # Provision the admission inode under the exclusive deployment lock.
+    # Readers must not create it in a systemd read-only mount namespace.
+    admission_fd = private_lock_fd(identity.state / DEPLOY_ADMISSION_LOCK, identity.uid, create=True)
+    os.close(admission_fd)
     updated = plan["sha256"] != plan["expected_sha256"]
     if updated:
         atomic_write(identity.state / SCHEDULER_LAUNCHER, target)
@@ -711,9 +742,10 @@ def parse_env(raw):
     return result
 
 
-def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
-    from porota_mode_manager import paper_settings, ppi_budget_observer_selectors
+def runtime_environments(config, dashboard, sha, tree, *, provider="IOL_REST"):
+    from porota_mode_manager import paper_settings
     from rc6_performance.capture import CAPTURE_ENV
+    require(provider == "IOL_REST", "RELEASE_MARKET_PROVIDER_INVALID")
     for values in (config, dashboard):
         require(str(values.get("ALLOW_REAL_ORDERS", "false")).lower() in ("false", "0", ""),
                 "REAL_ORDERS_CONFIG")
@@ -727,43 +759,37 @@ def runtime_environments(config, dashboard, sha, tree, *, provider="PPI"):
                    "PAPER_T1_FULL_DATE_RELEASE": "true",
                    "DASHBOARD_OPERATION_MODE": "PRODUCTION_PAPER",
                    "EXECUTION_MODE": "SIMULATION", "REAL_ORDER_CAPABILITY": "BLOCKED"})
-    require(provider in {"PPI", "IOL_REST"}, "RELEASE_MARKET_PROVIDER_INVALID")
-    if provider == "IOL_REST":
-        from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
+    from cf_intraday_scalping import DEFAULT_INTRADAY_BATCH_LIMIT
 
-        common = {key: value for key, value in common.items() if not key.startswith("PPI_")}
-        common.update(PPI_LOCAL_HISTORY)
-        common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
-        # The intraday lane still requires FORCE_CLOSE. Only supervised
-        # Equity Spot can earn one bounded continuation on its own evidence.
-        common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
-        common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
-        # Both processes consume the same release-owned PAPER allocation.
-        # Hard stop and per-trade caps stay pinned by paper_settings.
-        common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
-        common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
-        common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
-        common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
+    common = {key: value for key, value in common.items()
+              if not key.startswith(RETIRED_PROVIDER_ENV_PREFIXES)}
+    common.update(ARCHIVE_LOCAL_HISTORY)
+    common["PAPER_INTRADAY_BATCH_LIMIT"] = str(DEFAULT_INTRADAY_BATCH_LIMIT)
+    # The intraday lane still requires FORCE_CLOSE. Only supervised
+    # Equity Spot can earn one bounded continuation on its own evidence.
+    common["PAPER_EOD_POLICY"] = "FORCE_CLOSE"
+    common["PAPER_SPOT_CARRY_POLICY"] = "RISK_CHECKED_NEXT_SESSION"
+    # Both processes consume the same release-owned PAPER allocation.
+    # Hard stop and per-trade caps stay pinned by paper_settings.
+    common["PAPER_DAILY_SOFT_STOP_PCT"] = "2.0"
+    common["PAPER_FCI_MAX_BUDGET_SHARE"] = "0.50"
+    common["PAPER_FCI_TREASURY_POLICY"] = "ARS_CLASSIC_T0_REVIEW_V1"
+    common["PAPER_FI_PROPOSAL_POLICY"] = "PRE_REVIEW_FULL_PRINCIPAL_V1"
     observer = dict(common)
     observer.update({key: config.get(key, "") for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")})
     observer["POROTA_CONTRACT_EVIDENCE_MODE"] = config.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED")
-    if provider == "IOL_REST":
-        observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
-                         CAPTURE_ENV: "1"})
-        reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
-        require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
-                re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
-                "IOL_MARKET_READ_BUDGET_INVALID")
-        observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
-        for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
-            pin = config.get(name, "")
-            if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
-                observer[name] = pin
-        common[MARKET_PROVIDER_ENV] = provider
-    else:
-        observer.update(ppi_budget_observer_selectors(config))
-        observer.update({"PPI_PRODUCTION_SECRET_FILE": "/run/secrets/ppi_production.json",
-                         "POROTA_FI_HISTORICAL_PAPER_SALE": "1"})
+    observer.update({MARKET_PROVIDER_ENV: provider, "POROTA_IOL_REST_CONFIG": IOL_CREDENTIAL_MOUNT,
+                     CAPTURE_ENV: "1"})
+    reads_per_minute = config.get("POROTA_IOL_READS_PER_MINUTE", "AUTO")
+    require(isinstance(reads_per_minute, str) and (reads_per_minute == "AUTO" or
+            re.fullmatch(r"[1-9][0-9]*", reads_per_minute)),
+            "IOL_MARKET_READ_BUDGET_INVALID")
+    observer["POROTA_IOL_READS_PER_MINUTE"] = reads_per_minute
+    for name in ("POROTA_FI_EVIDENCE_MANIFEST_SHA256", "POROTA_FI_IOL_MARKET_POLICY_SHA256"):
+        pin = config.get(name, "")
+        if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin):
+            observer[name] = pin
+    common[MARKET_PROVIDER_ENV] = provider
     safe = {key: value for key, value in dashboard.items()
             if key.startswith(("DASHBOARD_", "COOKIE_", "SESSION_")) and
             not key.startswith(("DASHBOARD_OPERATION_MODE", "DASHBOARD_PORT", "DASHBOARD_HOST"))}
@@ -1565,8 +1591,8 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
     require(market_provider in {"PPI", "IOL_REST"} and env.get(MARKET_PROVIDER_ENV, "PPI") == market_provider,
             "RUNTIME_MARKET_PROVIDER_MISMATCH")
     if market_provider == "IOL_REST":
-        require({key: value for key, value in env.items() if key.startswith(("PPI_", "POROTA_PPI_"))}
-                == PPI_LOCAL_HISTORY and
+        require(_validate_archive_environment(env, source_sha=source_sha, source_tree=source_tree,
+                                              image_id=image_id, attempt=attempt) and
                 {"IOL_USERNAME", "IOL_PASSWORD"}.isdisjoint(env) and
                 env.get("POROTA_IOL_REST_CONFIG") == (IOL_CREDENTIAL_MOUNT if role == "observer" else None),
                 "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY")
@@ -1626,7 +1652,7 @@ def validate_container(item, *, role, image_id, source_sha, source_tree, attempt
 
 def observe_iol_owner(database):
     from rc6_iol_market_gateway import IOLGatewayClient, iol_gateway_socket_path
-    from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer, SharedFeedUnavailable
+    from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer, SharedFeedUnavailable
 
     try:
         owner = IOLGatewayClient(socket_path=iol_gateway_socket_path(database), timeout_seconds=1).owner_status()
@@ -1691,10 +1717,98 @@ def observe_shadow_process():
                 continue
             age = time.clock_gettime(time.CLOCK_BOOTTIME) - int(fields[19]) / os.sysconf("SC_CLK_TCK")
             started = datetime.now(timezone.utc) - timedelta(seconds=max(age, 0))
-            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING", "started_at": started.isoformat()}
+            return {"pid": int(pid), "pid_alive": True, "state": "RUNNING",
+                    "started_at": started.isoformat(), "start_ticks": int(fields[19])}
         except (OSError, ValueError, IndexError):
             continue
     return {}
+
+
+def observe_shadow_parked(root, worker, source_sha, source_tree, *, at=None):
+    """Bound live no-session proof to the current SHADOW process, never CURRENT."""
+    from rc6_shadow_runtime.daily_work import read_parked
+    at = at or datetime.now(timezone.utc)
+    try:
+        started = datetime.fromisoformat(worker["started_at"])
+        pid = worker["pid"]
+        if (worker.get("pid_alive") is not True or worker.get("state") != "RUNNING"
+                or type(pid) is not int or pid <= 0 or started.tzinfo is None):
+            raise ValueError("SHADOW_WORKER_UNVERIFIED")
+        receipt = read_parked(root, source_sha, source_tree, at)
+        heartbeat = datetime.fromisoformat(receipt["observed_at"])
+        if (not started <= heartbeat <= at or receipt.get("worker_pid") != pid
+                or type(receipt.get("worker_start_ticks")) is not int
+                or (worker.get("start_ticks") is not None
+                    and receipt["worker_start_ticks"] != worker["start_ticks"])):
+            raise ValueError("SHADOW_PARKED_RECEIPT_NOT_FROM_CURRENT_WORKER")
+        return {**receipt, "worker_started_at": started.isoformat(), "learning_validated": False}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+
+
+def current_shadow_parked(root, source_sha, source_tree):
+    """Probe within the installed container's PID namespace; fence restart races."""
+    before = observe_shadow_process()
+    receipt = observe_shadow_parked(root, before, source_sha, source_tree)
+    after = observe_shadow_process()
+    if (receipt.get("state") != "PARKED_NOT_DUE"
+            or type(before.get("start_ticks")) is not int
+            or before.get("pid") != after.get("pid")
+            or before.get("start_ticks") != after.get("start_ticks")):
+        return {"state": "NO_VERIFICADO", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+    return receipt
+
+
+def classify_shadow_parked(receipt, previous, *, root, source_sha, source_tree, now, started):
+    """Two advancing calendar/custody-verified heartbeats from the exact worker."""
+    from rc6_shadow_runtime.daily_work import parked_expected, read_parked, read_prior_safety
+    from co_market_sessions_hf6 import TZ
+    pending = {"status": "PENDING", "reason": "SHADOW_PARKED_RECEIPT_UNVERIFIED"}
+    try:
+        observed = datetime.fromisoformat(receipt["observed_at"])
+        worker_started = datetime.fromisoformat(receipt["worker_started_at"])
+        expected_reason = parked_expected(root, now)
+        # Independently re-read the canonical bounded receipt on the host.
+        # A concurrent next heartbeat can race this comparison; retry, never
+        # accept a stale/mismatched or already expired observation.
+        canonical = read_parked(root, source_sha, source_tree, now)
+        if (expected_reason not in {"NO_TRADING_SESSION", "POSTCLOSE_NOT_DUE", "DAILY_BATCH_COMPLETE"}
+                or parked_expected(root, observed) != expected_reason
+                or any(receipt.get(key) != value for key, value in canonical.items())
+                or receipt.get("schema") != "rc6.shadow-parked.v1"
+                or receipt.get("state") != "PARKED_NOT_DUE" or receipt.get("reason") != expected_reason
+                or receipt.get("source_sha") != source_sha or receipt.get("candidate_tree_sha") != source_tree
+                or receipt.get("session_date_ar") != now.astimezone(TZ).date().isoformat()
+                or receipt.get("source_freshness_renewed") is not False
+                or receipt.get("learning_validated") is not False
+                or type(receipt.get("provider_requests")) is not int or receipt["provider_requests"] != 0
+                or type(receipt.get("real_orders_sent")) is not int or receipt["real_orders_sent"] != 0
+                or receipt.get("real_routes") != "NOT_CALLED"
+                or type(receipt.get("worker_pid")) is not int or receipt["worker_pid"] <= 0
+                or type(receipt.get("worker_start_ticks")) is not int or receipt["worker_start_ticks"] <= 0
+                or not started <= observed <= now or not worker_started <= observed
+                or not 0 <= (now - observed).total_seconds() <= 90):
+            return pending
+        if (previous is not None and all(receipt[key] == previous.get(key) for key in
+                ("session_date_ar", "reason", "worker_pid", "worker_start_ticks", "source_sha", "candidate_tree_sha"))):
+            previous_at = datetime.fromisoformat(previous["observed_at"])
+            if observed > previous_at:
+                prior = read_prior_safety(root, now)
+                safety_gate = {"PRIOR_UNSAFE_OBSERVATION": "BLOCKED",
+                               "PRIOR_SAFE_OBSERVATION": "PRIOR_ZERO_OBSERVED",
+                               "PRIOR_SAFETY_UNKNOWN": "NO_VERIFICADO",
+                               "NO_PRIOR_RECEIPT": "NOT_APPLICABLE"}[prior["state"]]
+                return {"status": "READY", "acceptance_mode": "PARKED_NOT_DUE",
+                        "heartbeat_count": 2, "first_heartbeat": previous["observed_at"],
+                        "receipt": receipt, "source_freshness_renewed": False,
+                        "learning_validated": False, "prior_safety": prior,
+                        "prior_safety_gate": safety_gate}
+            if observed < previous_at:
+                return pending
+        return {"status": "PENDING", "reason": "SHADOW_PARKED_SECOND_HEARTBEAT_REQUIRED",
+                "receipt": receipt}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return pending
 
 
 def observe_paper_selector(database, controller):
@@ -1823,6 +1937,15 @@ print(json.dumps(receipt))
 '''
 
 
+SHADOW_PARKED_PROBE = """import json, os
+from cg_paper_workspace import artifact_root
+from scripts.porota_rootless_host import current_shadow_parked
+root = artifact_root() / "dynamic-shadow"
+print(json.dumps(current_shadow_parked(root, os.getenv("POROTA_BUILD_SHA"),
+                                     os.getenv("POROTA_CANDIDATE_TREE_SHA"))))
+"""
+
+
 def read_performance_capture(path):
     """Observe the installed writer's bounded file without exporting raw evidence."""
     from rc6_performance.report import REPORT_FILE_LIMIT_BYTES
@@ -1860,15 +1983,17 @@ def read_performance_capture(path):
 
 
 RUNTIME_PROBE = '''import json,os,sqlite3
-from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
 from scripts.porota_rootless_host import observe_iol_owner,read_controller_health,read_performance_capture,observe_paper_selector
 provider=os.getenv('POROTA_RC6_MARKET_PROVIDER','PPI')
 controller_options={'shadow_isolated':True} if os.getenv('POROTA_RC6_SHADOW_ISOLATED')=='1' else {}
-guard=ReadOnlyTransportGuard()
-for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
-    try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
-    except ReadOnlyPolicyViolation: pass
-    else: raise SystemExit(21)
+if provider!='IOL_REST':
+    # Only an immutable predecessor's historical probe uses its old guard.
+    from bd_ppi_readonly_guard import ReadOnlyTransportGuard,ReadOnlyPolicyViolation
+    guard=ReadOnlyTransportGuard()
+    for path in ('/api/1.0/orders/confirm','/api/1.0/orders/create','/api/1.0/orders/cancel'):
+        try: guard.check('POST','https://clientapi.portfoliopersonal.com'+path)
+        except ReadOnlyPolicyViolation: pass
+        else: raise SystemExit(21)
 c=sqlite3.connect('file:/app/data/paper_v17/observer_v17.db?mode=ro',uri=True,timeout=3)
 c.row_factory=sqlite3.Row
 c.execute('PRAGMA query_only=ON')
@@ -1880,9 +2005,10 @@ if provider=='IOL_REST':
     from iol_rest_readonly_rc6 import IOLRestError,IOLRestReadOnly
     from rc6_fixed_income_sale_authority import deployed_exit_signing_model
     result['controller']=read_controller_health(health_path,provider=provider,**controller_options)
-    try: IOLRestReadOnly('/tmp').call('create_order',{})
-    except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
-    else: raise SystemExit(21)
+    for operation in ('create_order','confirm_order','cancel_order'):
+        try: IOLRestReadOnly('/tmp').call(operation,{})
+        except IOLRestError as exc: assert str(exc)=='IOL_REST_CAPABILITY_UNVERIFIED'
+        else: raise SystemExit(21)
     result['iol_gateway']=observe_iol_owner('/app/data/paper_v17/observer_v17.db')
     result['performance_capture']=read_performance_capture('/app/data/paper_v17/observer_v17.db.performance.sqlite.latest.json')
     result['paper_operational_selection']=observe_paper_selector('/app/data/paper_v17/observer_v17.db',result['controller'])
@@ -2684,7 +2810,7 @@ class Host:
                            "SERVER_TIMEZONE", "DASHBOARD_OPERATION_MODE", "EXECUTION_MODE",
                            "REAL_ORDER_CAPABILITY", "MAX_DAILY_LOSS_PCT", "POROTA_CONTRACT_EVIDENCE_MODE"}
             environments["shadow"] = {key: value for key, value in observer.items()
-                                      if key.startswith("PAPER_") or key in shadow_keys or key in PPI_LOCAL_HISTORY}
+                                      if key.startswith("PAPER_") or key in shadow_keys or key in ARCHIVE_LOCAL_HISTORY}
             observer[SHADOW_ISOLATED_ENV] = "1"
         for role, values in environments.items():
             require(all("\n" not in v and "\r" not in v for v in values.values()), "ENV_INVALID")
@@ -2759,6 +2885,11 @@ class Host:
         provider = document.get("market_provider", "PPI")
         isolated = document.get("shadow_isolated", False)
         deadline = clock() + budget
+        parked_first = None
+        from rc6_shadow_runtime.learning_clock import workload_reason
+        from rc6_shadow_runtime.daily_work import parked_expected
+        db = self.root / DB_RELATIVE
+        parked_root = db.parent / "artifacts" / db.name / "dynamic-shadow"
         while clock() < deadline:
             if guard:
                 guard()
@@ -2815,10 +2946,61 @@ class Host:
                     shadow = self.check_role(document, "shadow")
                     require(shadow["State"].get("Running") is True and not shadow["State"].get("OOMKilled"),
                             "SHADOW_PROCESS_STOPPED")
+                    # Audited non-trading days must prove the actual deployed
+                    # SHADOW has parked twice, without requiring an invented
+                    # fresh analytical cut. Do this before the existing
+                    # resource probes so their work is not repeated per poll.
+                    if provider == "IOL_REST":
+                        phase = workload_reason(now)
+                        try:
+                            expected_parked = parked_expected(parked_root, now)
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                            self.receipt["shadow_parked"] = {"status": "PENDING",
+                                "reason": "SHADOW_PARKED_CUSTODY_UNVERIFIED"}
+                            parked_first = None
+                            sleep(10)
+                            continue
+                        if expected_parked is not None:
+                            parked = self.docker.json("container", "exec", document["roles"]["shadow"],
+                                "python", "-B", "-c", SHADOW_PARKED_PROBE, timeout=10)
+                            parked_gate = classify_shadow_parked(parked, parked_first, root=parked_root,
+                                source_sha=document["source_sha"], source_tree=document["source_tree"],
+                                now=datetime.now(timezone.utc), started=started)
+                            self.receipt["shadow_parked"] = parked_gate
+                            if parked_gate["status"] != "READY":
+                                parked_first = parked_gate.get("receipt")
+                                sleep(10)
+                                continue
+                            require(parked_gate["prior_safety_gate"] != "BLOCKED",
+                                    "SHADOW_PRIOR_SAFETY_INCIDENT")
+                            evidence["shadow_parked"] = parked_gate
+                        elif phase not in {"OPEN_CAPTURE_ONLY", "POSTCLOSE_ELIGIBLE"}:
+                            # Missing completion, missed window or unaudited
+                            # calendar can never receive a false PARKED green.
+                            self.receipt["shadow_parked"] = {"status": "PENDING", "reason": phase,
+                                "source_freshness_renewed": False, "learning_validated": False}
+                            parked_first = None
+                            sleep(10)
+                            continue
+                        else:
+                            parked_first = None
+                            evidence["shadow_parked"] = {"status": "NOT_APPLICABLE", "reason": phase,
+                                "source_freshness_renewed": False, "learning_validated": False}
                     profiles = {role: self.docker.json("container", "exec", document["roles"][role],
                                                       "python", "-B", "-c", RESOURCE_PROBE, role, timeout=10)
                                 for role in runtime_roles(document)}
                     validate_resource_evidence(profiles)
+                    parked_gate = evidence.get("shadow_parked") or {}
+                    if parked_gate.get("status") == "READY":
+                        worker = profiles["shadow"]["worker"]
+                        parked = parked_gate["receipt"]
+                        if (worker.get("pid") != parked["worker_pid"]
+                                or worker.get("start_ticks") != parked["worker_start_ticks"]):
+                            self.receipt["shadow_parked"] = {"status": "PENDING",
+                                "reason": "SHADOW_WORKER_CHANGED_AFTER_PARKED_RECEIPT"}
+                            parked_first = None
+                            sleep(10)
+                            continue
                     evidence["resources"] = profiles
                 return evidence
             sleep(5)

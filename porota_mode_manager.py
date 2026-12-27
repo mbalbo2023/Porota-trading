@@ -3,7 +3,7 @@
 
 Uso:
   python porota_mode_manager.py status
-  python porota_mode_manager.py simulation
+  python porota_mode_manager.py simulation  # HOLD: usar Deploy V2
   python porota_mode_manager.py sandbox
   python porota_mode_manager.py stop
 
@@ -83,9 +83,6 @@ PAPER_DEFAULTS = {
     "PAPER_MIN_NET_REWARD_RISK": "1.20",
     "PAPER_STOP_LOSS_PCT": "0.02", "PAPER_TARGET_GAIN_PCT": "0.05",
     "PAPER_INTRADAY_FEE_REBATE": "true",
-    "PPI_BACKGROUND_INGEST_SECONDS": "7200",
-    "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1",
-    "PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
     "PAPER_NEWS_INGEST_ENABLED": "false",
     # Foco configurable. AAPLD/AAPLC agregan identidades MEP/CCL sin quitar
     # conserva las identidades de foco validadas; catálogo, libro y portones siguen
@@ -139,9 +136,6 @@ RC6_FROZEN_PAPER_SETTINGS = {
     "PAPER_SCALPING_MIN_NET_MARGIN": "0.005",
     "PAPER_SCALPING_MAX_SPREAD": "0.005",
     "PAPER_SCALPING_SCORE_THRESHOLD": "0.68",
-    "PPI_BACKGROUND_INGEST_SECONDS": "7200",
-    "PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1",
-    "PPI_HISTORY_EVIDENCE_ROOT": "/app/data/evidence/ppi_history_exact_v1",
     "PAPER_NEWS_INGEST_ENABLED": "false",
     "PAPER_SCALPING_RISK_PER_TRADE": "0.001",
     "PAPER_SCALPING_MAX_OPEN_POSITIONS": "1",
@@ -154,8 +148,8 @@ RC6_FROZEN_PAPER_SETTINGS = {
 }
 
 
-# Only explicit non-secret selector keys cross the host environment into the
-# PAPER observer. Forwarding a path never approves capacity or creates a ledger.
+# Historical selector validator retained for offline contract fixtures only.
+# A retired selector is never forwarded by active environment generation.
 PPI_BUDGET_OBSERVER_SELECTORS = (
     "POROTA_DYNAMIC_CAPACITY_MODE",
     "POROTA_CAPACITY_POLICY_PATH",
@@ -399,16 +393,19 @@ def dashboard_env(mode):
         raise RuntimeError("Falta el archivo persistente de acceso al dashboard.")
     target = DATA / "diagnosticos" / "dashboard_mode_v17.env"
     safe = []
-    forbidden = ("PPI_", "TELEGRAM_", "GEMINI_", "IOL_", "ROFEX_")
+    forbidden = ("PPI_", "POROTA_PPI_", "PAPER_PPI_", "TELEGRAM_", "GEMINI_", "IOL_", "ROFEX_")
     for line in source.read_text(encoding="utf-8", errors="replace").splitlines():
         if "=" not in line:
             continue
         key = line.split("=", 1)[0].strip()
         if not key.startswith(forbidden) and key not in {"DASHBOARD_OPERATION_MODE", "PAPER_DB_PATH", DB_ENV,
+                "POROTA_RC6_MARKET_PROVIDER", "EXECUTION_MODE", "REAL_ORDER_CAPABILITY", "ALLOW_REAL_ORDERS",
                 "POROTA_BUILD_SHA", "POROTA_CANDIDATE_TREE_SHA", *PAPER_DEFAULTS,
                 *PPI_BUDGET_OBSERVER_SELECTORS}:
             safe.append(line)
     safe += [f"DASHBOARD_OPERATION_MODE={mode}",
+             "POROTA_RC6_MARKET_PROVIDER=IOL_REST", "EXECUTION_MODE=SIMULATION",
+             "REAL_ORDER_CAPABILITY=BLOCKED", "ALLOW_REAL_ORDERS=false",
              f"{DB_ENV}={CONTAINER_DB}",
              "DASHBOARD_REFRESH_SECONDS=30",
              "SERVER_TIMEZONE=America/Argentina/Buenos_Aires"]
@@ -419,25 +416,8 @@ def dashboard_env(mode):
 
 
 def observer_runtime_env():
-    """Archivo 0600 del observador sin IA intradiaria."""
-    env = env_file()
-    budget_selectors = ppi_budget_observer_selectors(env)
-    target = DATA / "diagnosticos" / "observer_runtime_v17.env"
-    values = {
-        "TELEGRAM_BOT_TOKEN": env.get("TELEGRAM_BOT_TOKEN", "").strip(),
-        "TELEGRAM_CHAT_ID": env.get("TELEGRAM_CHAT_ID", "").strip(),
-    }
-    values.update(paper_settings(env))
-    values.update(budget_selectors)
-    # Contract Evidence recolecta PPI read-only para todas las familias auditables.\n    # Nunca habilita decisiones ni órdenes; las familias fuera de alcance siguen fail-closed.\n    values["POROTA_CONTRACT_EVIDENCE_MODE"] = env.get("POROTA_CONTRACT_EVIDENCE_MODE", "ENABLED").strip().upper() or "ENABLED"\n    # RC6 settlement hotfix: autoridad explícita sólo en el observer PAPER.
-    # El módulo de settlement permanece fail-closed fuera de este runtime.
-    values["PAPER_T1_FULL_DATE_RELEASE"] = "true"
-    values[DB_ENV] = CONTAINER_DB
-    target.write_text("\n".join(f"{name}={value}" for name, value in values.items()) + "\n",
-                      encoding="utf-8")
-    os.chmod(target, 0o600)
-    return target
-
+    """Retired wrapper. Only Deploy V2 may construct observer environments."""
+    raise SystemExit(79)
 
 def start_dashboard(mode, image=IMAGE, *, _session=None, _prior_retired=False):
     # Exact image digest, mounts, environment and Docker CLI are rooted in the
@@ -456,27 +436,10 @@ def start_dashboard(mode, image=IMAGE, *, _session=None, _prior_retired=False):
 
 
 def simulation(*, _session=None):
-    # Pure configuration validation can reject an unsafe selector without
-    # touching Docker or writing runtime files, even while custody is absent.
-    ppi_budget_observer_selectors(env_file())
-    session = _custody_session(_session)
-    # A root-owned three-role attempt is required before even inspecting the
-    # image or writing a local env file. No env flag can bypass this gate.
-    image = simulation_image(_session=session)
-    secret = ROOT / ".secrets" / "ppi_production.json"
-    if not secret.exists():
-        raise RuntimeError("Falta el secreto productivo de solo lectura.")
-    observer_runtime_env()
-    stop_engines(_session=session)
-    write_mode("PENDING_CUSTODY_SEAL", "NONE", "NONE",
-               {"PPI_PRODUCTION": "MARKET_DATA_READ_ONLY", "TELEGRAM": "MODE_NOTIFICATIONS_ONLY",
-                "PPI_ORDERS": "BLOCKED", "PYTHON_MATH_ENGINE": "ACTIVE"}, detail="Iniciando")
-    start_dashboard("PRODUCTION_PAPER", image=image, _session=session, _prior_retired=True)
-    session.birth("observer")
-    session.verify_observer_sources()
-    # A1031 DEPLOY_OWNER alone seals and validates all 3 birth roles through
-    # Deploy V2. This manager publishes only an explicit Iniciando/PENDING state;
-    # no activation notification or READY evidence comes from two births.
+    """Legacy launch retired; no secret, environment, custody or Docker access."""
+    del _session
+    print("CAMBIO_DE_MODO=HOLD\nERROR=RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2", file=sys.stderr)
+    raise SystemExit(79)
 
 
 def sandbox():
@@ -498,7 +461,7 @@ def stop(*, _session=None):
     # Helper requires a sealed exact-CID observer, never a name or a pending
     # genesis role. Dashboard and the critical Telegram plane remain intact.
     session.stop_observer()
-    status = notify("⚪ POROTA — MOTORES DETENIDOS\nDashboard 24x7 activo; no se realizan llamadas PPI ni operaciones.")
+    status = notify("⚪ POROTA — MOTORES DETENIDOS\nDashboard 24x7 activo; no se realizan llamadas a mercado ni operaciones.")
     write_mode("DETENIDO", "NONE", "NONE", {}, telegram=status,
                detail="Todos los motores detenidos; dashboard 24x7 activo")
 
@@ -526,6 +489,8 @@ def status():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     action = argv[0].lower() if argv else "status"
+    if action in ("simulation", "simulacion"):
+        simulation()  # before lock, custody helper, env or provider secret
     if action == "sandbox":
         sandbox()  # PAPER-only HOLD before lock-file or Docker side effects.
     if action in ("production", "produccion"):
@@ -536,18 +501,14 @@ def main(argv=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Local mode decisions are serialized *before* invoking the trusted
         # helper. The host helper separately locks and binds its root intent.
-        session = (_begin_custody() if action in
-                   ("simulation", "simulacion", "stop", "detenido") else None)
-        if action in ("simulation", "simulacion"):
-            simulation(_session=session)
-        elif action in ("stop", "detenido"):
+        session = _begin_custody() if action in ("stop", "detenido") else None
+        if action in ("stop", "detenido"):
             stop(_session=session)
         elif action == "status":
             status()
         else:
             raise SystemExit("Uso: porota-mode <status|simulation|sandbox|stop|production>")
-    result = ("PENDING_CUSTODY_SEAL" if action in ("simulation", "simulacion")
-              else "NO_VERIFICADO" if action == "status" else "OK")
+    result = "NO_VERIFICADO" if action == "status" else "OK"
     summary = (f"POROTA_MODE={result}\nACCION={action.upper()}\n"
                f"MANIFIESTO={MODE_FILE}\nDASHBOARD_24X7=NO_VERIFICADO")
     print(summary)

@@ -32,7 +32,7 @@ from rc6_shadow_runtime.persistence import EvidenceFiles
 from rc6_shadow_runtime.timing import (PUBLICATION_COORDINATES, PUBLICATION_HISTORY_FILE,
     PUBLICATION_HISTORY_LIMIT, PUBLICATION_HISTORY_SCHEMA)
 from scripts.porota_rootless_host import (
-    SHADOW_ISOLATED_ENV, controller_roles, observe_iol_owner, observe_shadow_process, read_controller_health,
+    SHADOW_ISOLATED_ENV, controller_roles, observe_iol_owner, observe_shadow_process, observe_shadow_parked, read_controller_health,
 )
 
 HOT = Path('/app/data/paper_v17/observer_v17.db')
@@ -266,7 +266,34 @@ def paper_selection_metrics(root, worker, sha, tree, *, now=None, database=None)
                 expected_source_identity=source_id, worker=worker)}
 
 def shadow_metrics(worker, sha, tree):
-    files = EvidenceFiles(artifact_root(HOT) / 'dynamic-shadow', payload_limit=131072)
+    root = artifact_root(HOT) / 'dynamic-shadow'
+    from rc6_shadow_runtime.learning_clock import workload_reason
+    from rc6_shadow_runtime.daily_work import parked_expected, read_prior_safety
+    now = datetime.now(timezone.utc)
+    phase = workload_reason(now)
+    try:
+        expected = parked_expected(root, now)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {'state': 'NO_VERIFICADO', 'reason': 'SHADOW_PARKED_CUSTODY_UNVERIFIED',
+                'learning_validated': False, 'source_freshness_renewed': False}
+    if expected is not None:
+        # Separate verified liveness from historical analytical publication.
+        # Reading stale CURRENT/status here would falsely renew a prior cut.
+        parked = observe_shadow_parked(root, worker, sha, tree, at=now)
+        verified = parked.get('state') == 'PARKED_NOT_DUE'
+        return {'state': 'PARKED_NOT_DUE' if verified else 'NO_VERIFICADO',
+                'parked': parked, 'learning_validated': False, 'source_freshness_renewed': False,
+                'prior_safety': read_prior_safety(root, now),
+                'idle': {'state': 'NOT_DUE', 'reason': expected},
+                'status': {'state': 'NOT_DUE', 'reason': expected},
+                'publication_window': {'state': 'NOT_DUE', 'reason': expected,
+                                       'open_cycle_samples': 0, 'open_cycle_p95_seconds': None,
+                                       'open_cycle_p95_state': 'NOT_DUE'},
+                'cold_queue': cold_queue(EvidenceFiles(root, payload_limit=131072), {})}
+    if phase not in {'OPEN_CAPTURE_ONLY', 'POSTCLOSE_ELIGIBLE'}:
+        return {'state': 'NO_VERIFICADO', 'reason': phase,
+                'learning_validated': False, 'source_freshness_renewed': False}
+    files = EvidenceFiles(root, payload_limit=131072)
     result = {}
     status = None
     for name in ('idle', 'status'):

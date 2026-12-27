@@ -8,6 +8,8 @@ repository-level SECRET_SCAN policy executable.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import hashlib
 import json
 import re
 import subprocess
@@ -41,6 +43,14 @@ PLACEHOLDER_MARKERS = (
 )
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024
+
+# Independently reviewed legacy-main fixture exceptions, never an arbitrary
+# developer-controlled exclusion list. A full Porota scan requires the exact
+# policy bytes; retirement/migration needs an explicit reviewed new pin.
+LEGACY_FIXTURE_POLICY = "ops/policy/secret-scan-legacy-fixtures-v1.json"
+LEGACY_FIXTURE_SHA256 = "4e7dc12726cadda8dc4ef89d6883b605a8013673d4e4d5cbb8fbf9eea60f048d"
+LEGACY_FIXTURE_ORIGIN = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+LEGACY_FIXTURE_ORIGIN_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
 
 COLON_ASSIGNMENT_SUFFIXES = {
     ".env", ".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf",
@@ -116,33 +126,119 @@ def tracked_files(repo_root: Path) -> list[str]:
     return sorted(x.decode("utf-8") for x in out.split(b"\0") if x)
 
 
+def _finding_key(finding: dict[str, object]) -> tuple:
+    return finding["line"], finding["kind"], finding.get("variable")
+
+
+def _policy_finding(path: str, kind: str) -> dict[str, object]:
+    return {"path": path, "line": 1, "kind": kind}
+
+
+def _legacy_fixtures(repo_root: Path, *, required: bool) -> dict[str, dict]:
+    path = repo_root / LEGACY_FIXTURE_POLICY
+    if not path.exists() and not path.is_symlink() and not required:
+        # A caller scanning explicitly listed standalone files gets the raw
+        # detector, not exceptions. Full Porota scans require the policy.
+        return {}
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_TEXT_BYTES:
+        raise ValueError("LEGACY_FIXTURE_POLICY_INVALID")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != LEGACY_FIXTURE_SHA256:
+        raise ValueError("LEGACY_FIXTURE_POLICY_INVALID")
+    policy = json.loads(raw)
+    if (policy.get("schema") != "rc6.secret-scan-legacy-fixtures.v1"
+            or policy.get("origin_commit") != LEGACY_FIXTURE_ORIGIN
+            or policy.get("origin_tree") != LEGACY_FIXTURE_ORIGIN_TREE):
+        raise ValueError("LEGACY_FIXTURE_POLICY_INVALID")
+    fixtures = {}
+    for fixture in policy["fixtures"]:
+        rel = fixture["path"]
+        if (not rel.startswith("tests/") or Path(rel).suffix != ".py"
+                or ".." in Path(rel).parts or rel in fixtures
+                or not re.fullmatch(r"[a-f0-9]{64}", fixture["sha256"])
+                or not fixture["reason"] or not fixture["findings"]):
+            raise ValueError("LEGACY_FIXTURE_POLICY_INVALID")
+        keys = [_finding_key(f) for f in fixture["findings"]]
+        if len(keys) != len(set(keys)):
+            raise ValueError("LEGACY_FIXTURE_POLICY_INVALID")
+        fixtures[rel] = fixture
+    return fixtures
+
+
 def scan_repository(repo_root: Path, paths: list[str] | None = None) -> dict:
     findings: list[dict[str, object]] = []
+    exempted = 0
     scanned = 0
     skipped_binary_or_large = 0
-    for rel in paths if paths is not None else tracked_files(repo_root):
+    try:
+        fixtures = _legacy_fixtures(repo_root, required=paths is None)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        # Do not include exception text or untrusted policy content in CI logs.
+        fixtures = {}
+        findings.append(_policy_finding(LEGACY_FIXTURE_POLICY, "LEGACY_FIXTURE_POLICY_INVALID"))
+    requested = paths if paths is not None else tracked_files(repo_root)
+    if paths is None:
+        if LEGACY_FIXTURE_POLICY not in requested and fixtures:
+            # Never grant exemptions based on an untracked policy.
+            findings.append(_policy_finding(LEGACY_FIXTURE_POLICY, "LEGACY_FIXTURE_POLICY_INVALID"))
+            fixtures = {}
+        for rel in sorted(fixtures.keys() - set(requested)):
+            findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
+    for rel in requested:
         path = repo_root / rel
+        fixture = fixtures.get(rel)
+        if fixture is not None and (path.is_symlink() or not path.is_file()):
+            findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
+            continue
         if not path.is_file():
             continue
         try:
             if path.stat().st_size > MAX_TEXT_BYTES:
+                if fixture is not None:
+                    findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
                 skipped_binary_or_large += 1
                 continue
             raw = path.read_bytes()
             if b"\0" in raw:
+                if fixture is not None:
+                    findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
                 skipped_binary_or_large += 1
                 continue
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
+            if fixture is not None:
+                findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
             skipped_binary_or_large += 1
             continue
         scanned += 1
-        findings.extend(scan_text(rel, text))
+        detected = scan_text(rel, text)
+        if fixture is not None:
+            if hashlib.sha256(raw).hexdigest() != fixture["sha256"]:
+                findings.append(_policy_finding(rel, "LEGACY_FIXTURE_CONTENT_DRIFT"))
+                # A single changed byte revokes every exception in this file.
+            else:
+                expected = Counter(_finding_key(f) for f in fixture["findings"])
+                observed = Counter(_finding_key(f) for f in detected)
+                if any(observed[key] < count for key, count in expected.items()):
+                    # A changed detector must not silently erase the proof.
+                    findings.append(_policy_finding(rel, "LEGACY_FIXTURE_FINDINGS_DRIFT"))
+                else:
+                    remaining = []
+                    for finding in detected:
+                        key = _finding_key(finding)
+                        if expected[key]:
+                            expected[key] -= 1
+                            exempted += 1
+                        else:
+                            remaining.append(finding)
+                    detected = remaining
+        findings.extend(detected)
     return {
         "schema_version": 1,
         "status": "GREEN" if not findings else "FAILED",
         "scanned_text_files": scanned,
         "skipped_binary_or_large": skipped_binary_or_large,
+        "reviewed_legacy_fixture_findings": exempted,
         "findings": findings,
     }
 

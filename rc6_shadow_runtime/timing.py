@@ -1,7 +1,7 @@
 """Generation liveness budget; never changes quote or entry freshness gates."""
 import math
 
-POLL_SECONDS = 30
+from rc6_observation_clock import POLL_SECONDS
 SOURCE_MAX_AGE_SECONDS = 120  # Existing runtime useful-observation ceiling.
 PUBLICATION_HISTORY_FILE = 'publication-history.json'
 PUBLICATION_HISTORY_SCHEMA = 'rc6.publication-history.v1'

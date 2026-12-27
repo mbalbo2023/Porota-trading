@@ -22,7 +22,7 @@ from bd_ppi_readonly_guard import ProductionMarketReader, ReadOnlyPolicyViolatio
 from be_paper_engine import D, PaperBroker, PaperStore
 from bq_exit_policy import PaperSessionPolicy
 import bf_production_paper_observer as observer
-from bv_paper_runtime import collect_exit_books
+from tests.rc6_archival_ppi_runtime_fixture import collect_archival_exit_books
 from rc6_ppi_global_budget import BudgetBackpressure, GlobalPPIBudget, RuntimePPIBudget, PRIORITIES, budget_policy, validate_policy
 from tests.test_rc6_ppi_global_budget import policy, use
 from tests.test_rc6_ppi_capacity_benchmark import Clock, wire
@@ -1314,7 +1314,8 @@ def test_five_real_positions_stale_scanner_current_fresh_exit_book_independent(w
     exit_reader = ProductionMarketReader("FAKE_KEY", "FAKE_SECRET", budget=budget, consumer="EXIT_READER")
     try:
         exit_reader.login_once()
-        assert collect_exit_books(exit_reader, store, PaperSessionPolicy(), clock.now().isoformat()) == 0
+        assert collect_archival_exit_books(exit_reader, store, PaperSessionPolicy(), clock.now().isoformat(),
+            fake_send=stale_current_send, baseline_send=original_send) == 0
     finally:
         exit_reader.close()
     if not scanner_first:
@@ -1339,6 +1340,7 @@ def test_five_real_positions_stale_scanner_current_fresh_exit_book_independent(w
 
 def test_exact_native_exit_caller_survives_all_five_opened_book_denials(wire, tmp_path, monkeypatch):
     clock, calls, _ = wire
+    fake_send = requests.adapters.HTTPAdapter.send
     store, _ = native_opened_store(tmp_path, clock, monkeypatch)
     monkeypatch.setattr(observer, "now_iso", lambda: clock.now().isoformat())
     budget = GlobalPPIBudget(tmp_path / "budget.sqlite", exit_floor(clock), clock=clock.now)
@@ -1355,7 +1357,8 @@ def test_exact_native_exit_caller_survives_all_five_opened_book_denials(wire, tm
     exit_reader = ProductionMarketReader("FAKE_KEY", "FAKE_SECRET", budget=budget, consumer="EXIT_READER")
     try:
         exit_reader.login_once()
-        assert collect_exit_books(exit_reader, store, PaperSessionPolicy(), clock.now().isoformat()) == 0
+        assert collect_archival_exit_books(exit_reader, store, PaperSessionPolicy(), clock.now().isoformat(),
+            fake_send=fake_send, baseline_send=fake_send) == 0
     finally:
         exit_reader.close()
     assert sum("/Book?" in url for _, url in calls) == 5

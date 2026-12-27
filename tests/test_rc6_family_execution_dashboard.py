@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 import pytest
 
 from rc6_shadow_runtime import family_execution as producer
+from rc6_shadow_runtime.daily_work import DailyWork
 from rc6_shadow_runtime.persistence import EvidenceFiles, digest, LIVE_SELECTION_FILE, LIVE_SELECTION_SCHEMA
 from rc6_trader_dashboard import routes
 from rc6_trader_dashboard.projection import Store
@@ -47,12 +48,12 @@ def sample(stamp=CLOSED):
             "counts": {"FCI": {"CLOSED": 1}}}
 
 
-def cut(root, payload, kind, *, as_of=None):
+def cut(root, payload, kind, *, as_of=None, phase="OPEN"):
     with EvidenceFiles(root) as files:
         if kind == "family":
             files.write(producer.CUT, payload)
             return
-        report = {"as_of": as_of or payload["as_of"], "family_execution": payload, "phase": "OPEN",
+        report = {"as_of": as_of or payload["as_of"], "family_execution": payload, "phase": phase,
                   "mode": "SHADOW", "status": "SHADOW_OBSERVING", "source_database_effect": "READ_ONLY",
                   "real_routes": "NOT_CALLED", "real_orders_sent": 0, "provider_requests": 0,
                   "factual_execution": "NOT_CALLED"}
@@ -104,8 +105,16 @@ def test_latest_verified_cut_wins_without_renewing_a_historical_market_clock(des
     cut(root, sample(later), "family")
     assert page(later).select_one("#family-execution")["data-generation"] == digest(sample(later))
     assert page(CLOSED).select_one("#family-execution")["data-scope"] == "FAMILY_MODEL_ARCHIVE"
-    cut(root, sample(CLOSED), "committed")
-    assert page(CLOSED).select_one("#family-execution")["data-scope"] == "COMMITTED"
+    friday = datetime(2026, 12, 4, 21, 24, tzinfo=timezone.utc)
+    cut(root, sample(friday), "committed", phase="CLOSED")
+    current = page(friday).select_one("#family-execution")
+    assert current["data-scope"] == "COMMITTED"
+    assert current["data-as-of"] == friday.isoformat()
+    DailyWork(root).park(CLOSED)
+    archived = page(CLOSED).select_one("#family-execution")
+    assert archived["data-scope"] == "HISTORICAL"
+    assert archived["data-as-of"] == current["data-as-of"]
+    assert archived["data-generation"] == current["data-generation"]
 
 
 def test_fund_details_show_the_native_daily_value_and_date_of_knowledge(desk):

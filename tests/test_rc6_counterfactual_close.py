@@ -606,3 +606,56 @@ def test_output_interrupt_auto_rollback_preserves_typed_failure_and_old_cut(sour
         assert ledger.execute("SELECT session,revision,manifest FROM closures").fetchall() == [
                     (first["session"],first["revision"],first["manifest"])]
         assert ledger.execute("SELECT error FROM attempts").fetchone()[0] == "COUNTERFACTUAL_PROCESSING_TIME_BUDGET"
+
+@pytest.mark.parametrize("at", [
+    datetime(2026, 12, 26, 21, 23, tzinfo=UTC),  # Saturday
+    datetime(2026, 12, 24, 21, 23, tzinfo=UTC),  # limited/no normal rueda
+    datetime(2026, 12, 25, 21, 23, tzinfo=UTC),  # holiday
+    datetime(2026, 12, 28, 16, 0, tzinfo=UTC),   # market open
+    datetime(2026, 12, 28, 21, 30, tzinfo=UTC),  # window ended
+])
+def test_scheduled_close_parks_before_writer_outside_actual_slot(source, monkeypatch, at):
+    monkeypatch.setattr(close, "_writer", lambda *a: pytest.fail("NOT_DUE touched CF writer"))
+    with pytest.raises(ValueError, match="POSTCLOSE_SESSION_REQUIRED|POSTCLOSE_SCHEDULE_NOT_DUE"):
+        close.materialize(at=at, scheduled=True)
+
+
+def test_scheduled_close_durable_once_per_day_and_prior_actual_rueda_after_holidays(source, monkeypatch):
+    path, db = source
+    monday = datetime(2026, 12, 28, 21, 24, tzinfo=UTC)
+    add(db, "wed_missed", datetime(2026, 12, 23, 14, tzinfo=UTC))
+    add(db, "mon_capture", datetime(2026, 12, 28, 14, tzinfo=UTC))
+    db.commit()
+    first = close.materialize(at=monday, scheduled=True)
+    assert first["daily_admission"] == "PUBLISHED" and first["decisions"] == 1
+    assert first["previous_session"] == {"session": "2026-12-23", "revision": 1}
+    assert read_bounded(as_of=monday, session="2026-12-23")["decision_total"] == 1
+    add(db, "late_mon", datetime(2026, 12, 28, 15, tzinfo=UTC))
+    db.commit()
+    original = close._run
+    monkeypatch.setattr(close, "_run", lambda *a: pytest.fail("completed daily CF was recomputed"))
+    again = close.materialize(at=monday + timedelta(minutes=1), scheduled=True)
+    assert again["daily_admission"] == "ALREADY_PUBLISHED"
+    assert (again["manifest"], again["revision"], again["completed_at"]) == (
+        first["manifest"], first["revision"], first["completed_at"])
+    assert again["previous_session"] == first["previous_session"]
+    db.execute("UPDATE observer_state SET real_orders_sent=1")
+    db.commit()
+    with pytest.raises(ValueError, match="POSTCLOSE_PAPER_STATE_UNVERIFIED"):
+        close.materialize(at=monday + timedelta(minutes=2), scheduled=True)
+    db.execute("UPDATE observer_state SET real_orders_sent=0")
+    db.commit()
+    from uuid import uuid4
+    previous_dataset = db.execute("SELECT dataset_id FROM paper_workspace").fetchone()[0]
+    db.execute("UPDATE paper_workspace SET dataset_id=?", (str(uuid4()),))
+    db.commit()
+    with pytest.raises(ValueError, match="PAPER_SOURCE_REPLACED"):
+        close.materialize(at=monday + timedelta(minutes=2), scheduled=True)
+    db.execute("UPDATE paper_workspace SET dataset_id=?", (previous_dataset,))
+    db.commit()
+    monkeypatch.setattr(close, "_run", original)
+    tuesday = monday + timedelta(days=1)
+    resumed = close.materialize(at=tuesday, scheduled=True)
+    assert resumed["daily_admission"] == "PUBLISHED"
+    assert resumed["previous_session"] == {"session": "2026-12-28", "revision": 2}
+    assert read_bounded(as_of=tuesday, session="2026-12-28")["decision_total"] == 2

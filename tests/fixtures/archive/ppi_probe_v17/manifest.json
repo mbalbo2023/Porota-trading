@@ -1,0 +1,16 @@
+{
+  "schema": "porota.retired-ppi-probe-source.v1",
+  "source_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+  "operational_authority": false,
+  "execution_scope": "OFFHOST_MOCKED_QA_ONLY",
+  "sources": {
+    "scripts/build_v17_ppi_probe.py": {
+      "git_blob": "861feb679763dec349a369f37a040db61ddad9c9",
+      "sha256": "e4261b23e8b41202c2063d4b532e607a053628cebe661e2fa40556957f8a8dea"
+    },
+    "scripts/v17_ppi_public_probe.py": {
+      "git_blob": "e20f8976c8ae351eeeff4c04efd231e26fd9e399",
+      "sha256": "e44e0125bf673083f229ecf7a2683b90bc9d0ab26e62bfd10b88c00337dceb7b"
+    }
+  }
+}

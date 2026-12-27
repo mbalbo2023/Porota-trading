@@ -34,7 +34,7 @@ CONDITIONS = {
     "EXACT_PROVIDER_IDENTITY_IN_PAPER_CATALOG": "identidad exacta del proveedor en el catálogo PAPER",
     "NATIVE_REDEMPTION_EVIDENCE": "evidencia del pago al vencimiento",
     "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED": "comisión específica de ejecución de MERV",
-    "CURRENT_EXACT_PPI_IDENTITY": "identidad exacta vigente de origen PPI",
+    "CURRENT_EXACT_PPI_IDENTITY": "identidad exacta de origen PPI exigida en aquel corte histórico",
     "CURRENT_EXACT_UNDERLYING": "subyacente vigente de la serie",
     "SERIES_ADJUSTMENTS_AND_CONTRACT": "ajustes y términos de cada serie",
     "EXACT_CONTEMPORANEOUS_QUOTE": "cotización contemporánea de la serie y el plazo",

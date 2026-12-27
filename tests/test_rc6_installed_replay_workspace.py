@@ -79,7 +79,8 @@ def test_replay_refuses_an_operational_or_unattributed_mount(case):
 @pytest.mark.parametrize("condition", ["success", "test_failure", "typed_timeout", "invalid_receipt",
                                        "missing_execution", "partial_execution", "forged_timeout_pass",
                                        "foreign_mount", "retained",
-                                       "native_skipped", "native_missing", "native_zero"])
+                                       "native_skipped", "native_missing", "native_zero",
+                                       "sdk_missing", "sdk_legacy", "sdk_bad_count", "sdk_no_archive"])
 def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monkeypatch, condition):
     item = container()
     if condition == "foreign_mount":
@@ -105,6 +106,11 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
                                      "timeout_seconds": rc6_iol_offhost.FIXTURE_TIMEOUT_SECONDS,
                                      "elapsed_seconds": 5.0, "pytest_exit_code": 1 if condition == "test_failure" else 0,
                                      "progress": progress}}
+    # Installed replay is ACTIVE without the retired SDK. The archived
+    # predicates qualify only via the separate offhost exact quorum.
+    receipt["sdk_focus"] = {"scope": "ACTIVE_SDK_ABSENT",
+                           "selection": {"active": count, "archive": 1},
+                           "archive_qualification": "OFFHOST_GLOBAL_EXACT_QUORUM_REQUIRED"}
     receipt["native_fund_paper"] = {"status": "PASS", "collected": native_count, "executed": native_count,
                                    "skipped": 0, "failed": 0}
     if condition == "missing_execution":
@@ -124,6 +130,14 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
         receipt["native_fund_paper"].update(collected=0, executed=0)
     elif condition == "native_missing":
         del receipt["native_fund_paper"]
+    if condition == "sdk_missing":
+        del receipt["sdk_focus"]
+    elif condition == "sdk_legacy":
+        receipt["sdk_focus"]["scope"] = "ARCHIVE"
+    elif condition == "sdk_bad_count":
+        receipt["sdk_focus"]["selection"]["active"] -= 1
+    elif condition == "sdk_no_archive":
+        receipt["sdk_focus"]["selection"]["archive"] = 0
     docker = SimpleNamespace(call=call, command_result=Mock(return_value=SimpleNamespace(
         stdout=json.dumps({} if condition == "invalid_receipt" else receipt), returncode=0)))
     manager = SimpleNamespace(root=tmp_path, identity=SimpleNamespace(store=tmp_path), docker=docker, inspect=lambda cid: item)
@@ -148,6 +162,10 @@ def test_exact_owned_container_removes_only_its_anonymous_volume(tmp_path, monke
             "native_skipped": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
             "native_missing": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
             "native_zero": "REPLAY_NATIVE_FUND_NOT_EXERCISED",
+            "sdk_missing": "REPLAY_ACTIVE_SDK_SCOPE_UNVERIFIED",
+            "sdk_legacy": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
+            "sdk_bad_count": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
+            "sdk_no_archive": "REPLAY_FIXTURE_EXECUTION_UNVERIFIED",
         }[condition]
         with pytest.raises(Hold, match=expected):
             replay.run_host(manager, SHA, TREE, ATTEMPT)

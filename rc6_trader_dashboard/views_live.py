@@ -1,4 +1,6 @@
 """The live wheel: observation, factual decisions, exits and coverage."""
+from copy import copy
+
 from .components import metric, funnel, timeline, notice, fields, definition_list, e
 from .datasets import selection_rows
 from .capacity import capacity_panel
@@ -6,6 +8,81 @@ from .views_home import preview
 from .view_common import (render_table, OPPORTUNITIES, OPPORTUNITY_DETAIL, POSITIONS, POSITION_DETAIL,
                           CLOSES, CLOSE_DETAIL, DECISIONS, decision_detail, capacity_columns, CAPACITY_DETAIL,
                           WORKERS, worker_detail, SOURCES, source_detail, committed_funnel, selection_scope)
+
+
+# Presentation only. Preserve the provider/ledger code in the audited row detail.
+# An unknown code is deliberately not interpreted or relabelled.
+_DECISION_REASON_LABELS = {"LIQUIDITY_BLOCKED": "Bloqueado por liquidez"}
+_CLOSE_REASON_LABELS = {"EOD": "Fin de rueda"}
+
+
+def _reason_display(page, *, decision):
+    result = copy(page)
+    labels = _DECISION_REASON_LABELS if decision else _CLOSE_REASON_LABELS
+    result.rows = []
+    for original in page.rows:
+        row = dict(original)
+        if decision:
+            reason = row.get("first_filter")
+            if isinstance(reason, str) and reason in labels:
+                row["first_filter_code"] = reason
+                row["first_filter"] = labels[reason]
+        # Preview follows the source's existing reason precedence.
+        value = (row.get("reason_display") or row.get("reason_summary") or row.get("reason")
+                 or row.get("exit_reason") or row.get("close_reason"))
+        if isinstance(value, str) and value in labels:
+            row["reason_display"] = labels[value]
+        if not decision and isinstance(row.get("reason"), str) and row["reason"] in labels:
+            row["reason_code"] = row["reason"]
+            row["reason"] = labels[row["reason"]]
+        result.rows.append(row)
+    return result
+
+
+def _decision_detail(row):
+    columns = decision_detail(row)
+    if row.get("first_filter_code"):
+        columns += fields("first_filter_code|Código exacto del primer filtro")
+    return columns
+
+
+def _close_detail(row):
+    columns = CLOSE_DETAIL(row) if callable(CLOSE_DETAIL) else CLOSE_DETAIL
+    if row.get("reason_code") and row.get("reason_code") != row.get("close_reason"):
+        columns += fields("reason_code|Código exacto del motivo de salida")
+    return columns
+
+
+def _workers_display(page):
+    """Keep factual status, source and clocks; shorten only presentation gaps."""
+    result = copy(page)
+    result.rows = []
+    for original in page.rows:
+        row = dict(original)
+        source = row.get("source")
+        if isinstance(source, str):
+            for key, missing, invalid in (
+                ("state_reason", "Sin latido verificable al corte.", "Latido inválido o posterior al corte."),
+                ("as_of_reason", "Sin reloj de latido acreditado.", "Reloj inválido o posterior al corte."),
+                ("age_seconds_reason", "Edad del latido sin acreditar.", "Edad sin acreditar: reloj inválido o futuro."),
+                ("freshness_reason", "Vigencia del latido sin acreditar.", "Vigencia sin acreditar: reloj inválido o futuro."),
+            ):
+                reason = row.get(key)
+                if reason == f"{source} sin un latido verificable para este corte.":
+                    row[key] = missing
+                elif reason == f"{source} publicó un latido inválido o posterior al corte.":
+                    row[key] = invalid
+                elif reason == f"{source} no publicó un estado para el latido.":
+                    row[key] = "Sin estado publicado para el latido."
+        result.rows.append(row)
+    return result
+
+
+def _worker_detail(row):
+    columns = worker_detail(row)
+    if row.get("source") and not any(field.key == "source" for field in columns):
+        columns += fields("source|Fuente exacta de la medición")
+    return columns
 
 
 def render(p, destination, tab):
@@ -42,9 +119,9 @@ def render(p, destination, tab):
         content += "<div class='split-panels'>" + preview(
             p.positions(limit=5, detailed=False), "Operaciones abiertas", "/en-vivo/posiciones",
             clocks=fields("opened_at|Apertura|datetime")) + preview(
-            p.positions(closed=True, today=True, limit=5, detailed=False), "Operaciones cerradas hoy", "/en-vivo/cierres",
+            _reason_display(p.positions(closed=True, today=True, limit=5, detailed=False), decision=False), "Operaciones cerradas hoy", "/en-vivo/cierres",
             clocks=fields("opened_at|Apertura|datetime;closed_at|Cierre|datetime")) + "</div>"
-        content += preview(p.decisions(), "Decisiones en vivo", "/en-vivo/decisiones",
+        content += preview(_reason_display(p.decisions(), decision=True), "Decisiones en vivo", "/en-vivo/decisiones",
                            clocks=fields("decided_at|Decisión|datetime"))
         content += preview(selection_rows(p, "capacity"), "Capacidad & Coverage · selección PAPER", "/en-vivo/capacidad", key="engine")
         content += "<a class='text-link' href='/trading/scalping'>Abrir Scalping en Trading</a>"
@@ -59,7 +136,7 @@ def render(p, destination, tab):
         return (render_table(p, destination, tab, page, "Mesa de oportunidades", OPPORTUNITIES, OPPORTUNITY_DETAIL,
                              note=note) + timeline(events.rows, verified_empty=events.state == "AVAILABLE"))
     if tab == "decisiones":
-        return render_table(p, destination, tab, p.decisions(), "Decisiones y señales observadas PAPER", DECISIONS, decision_detail,
+        return render_table(p, destination, tab, _reason_display(p.decisions(), decision=True), "Decisiones y señales observadas PAPER", DECISIONS, _decision_detail,
                             note="Las observaciones registran la señal y el cupo del scanner. La economía de entrada PAPER requiere llegar a la evaluación de compra. "
                                  "El origen del registro identifica el productor declarado al conservar la decisión; "
                                  "la fuente de identidad y cotización identifica los recibos que acreditan esos datos o sólo el registro si faltan.",
@@ -69,7 +146,7 @@ def render(p, destination, tab):
                             note="La ganancia o pérdida PAPER no realizada usa el bid fresco, la entrada, la cantidad remanente, el multiplicador y el costo histórico. Un fill ejecutable requiere evidencia vigente y coherente. MFE y MAE requieren una trayectoria validada.")
     if tab == "cierres":
         stats = p.close_win_rate_today()
-        detail = (f"{stats['wins']}/{stats['sample']} cierres con PnL neto positivo · empates en la muestra"
+        detail = (f"{stats['wins']}/{stats['sample']} cierres con PnL neto positivo · el denominador incluye los empates"
                   if stats["state"] == "AVAILABLE" else
                   "Sin cierres medidos en el alcance y filtros actuales" if stats["state"] == "EMPTY" else
                   "Revisá el PnL neto o la lectura del ledger para medir los resultados.")
@@ -78,8 +155,8 @@ def render(p, destination, tab):
                           reason=("Porcentaje indefinido con cero cierres." if stats["state"] == "EMPTY" else detail)) +
                    metric("Muestra de cierres hoy", stats["sample"],
                           "Posiciones cerradas PAPER · rueda ART", kind="number", reason=detail) + "</div>")
-        return summary + render_table(p, destination, tab, p.positions(closed=True, today=True),
-                                      "Cierres de la rueda · ART", CLOSES, CLOSE_DETAIL)
+        return summary + render_table(p, destination, tab, _reason_display(p.positions(closed=True, today=True), decision=False),
+                                      "Cierres de la rueda · ART", CLOSES, _close_detail)
     if tab == "capacidad":
         coverage = ("<p class='source-line'><a class='button' href='/universo/familias'>"
                     "Cobertura PAPER por familia</a></p>")
@@ -88,7 +165,7 @@ def render(p, destination, tab):
             identity=False, evidence=False,
             note="Mediciones OPEN por motor de selección PAPER. El cupo de observación no equivale a las variantes efectivamente seleccionadas ni al saldo global de posiciones PAPER. Las decisiones y ejecuciones por instrumento se consultan en Decisiones y Posiciones.")
     if tab == "workers":
-        return render_table(p, destination, tab, p.workers(), "Workers críticos de la rueda", WORKERS, worker_detail,
+        return render_table(p, destination, tab, _workers_display(p.workers()), "Workers críticos de la rueda", WORKERS, _worker_detail,
                             identity=False, evidence=False)
     cohort=p.market_freshness_cohort()
     panel="<section class='panel'><h2>Relojes por identidad · muestra local</h2>"+notice(
@@ -111,6 +188,7 @@ def render(p, destination, tab):
     panel+="</section>"
     return panel+render_table(p, destination, tab, p.sources(), "Fuentes relevantes a la rueda", SOURCES, source_detail,
                         note=("IOL REST aporta los datos operativos de mercado local. Los DLR habilitados usan el Visor A3. "
-                              if getattr(p, "market_provider", "PPI") == "IOL_REST" else "PPI es autoridad primaria. IOL complementa y BYMA público observa. ") +
+                              if getattr(p, "market_provider", None) == "IOL_REST" else
+                              "Fuente operativa no acreditada; el registro de origen no autoriza entradas PAPER. ") +
                             "PAPER_ECONOMIC_GATE_SHADOW muestra la salud del chequeo. La entrada PAPER exige su propio recibo de admisión.",
                         identity=False, evidence=False)

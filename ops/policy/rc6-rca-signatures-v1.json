@@ -1,4 +1,208 @@
 {
   "schema_version": 1,
-  "signatures": []
+  "signatures": [
+    {
+      "dimensions": {
+        "component": "learning_scalping",
+        "contract_version": "rc6.learning-release-failure.v1",
+        "error_code": "SQLITE_INTERRUPT",
+        "failure_phase": "UNSPECIFIED",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOCKED",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:2340017d89d70becf36b9db72937250695610ec2ff00bde8b844ecb94aa62ca6",
+      "fix_commit_sha": "988225493b3f8034341e43f56efb9892cb4796ae",
+      "guard_path": "rc6_scalping_retrospective.py",
+      "provenance": {
+        "fix_pr": 1418,
+        "image_id": "sha256:6da6da0b36ff8a427b3d7d0dfb6c97640b575221195003d4e6f9f3a3cefdce6c",
+        "job_id": 156976074071,
+        "review_comment_id": 8106332208,
+        "run_attempt": 1,
+        "run_id": 50859154228,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "e28e11e3b85bf42b192b043f0ffcdb8b6340a389",
+        "source_tree": "a9eb4b435b3a315be5f51280f2a9af242355bc28",
+        "successor_run_id": 50868748509
+      },
+      "rca_id": "RC6-DEPLOY-310-SCALPING-INTERRUPT",
+      "test_path": "tests/test_rc6_scalping_roster_budget.py"
+    },
+    {
+      "dimensions": {
+        "component": "deferred_learning",
+        "contract_version": "porota.rootless.deploy.v1",
+        "error_code": "DEFERRED_LEARNING_CONTINUITY_BLOCKED",
+        "failure_phase": "DEFERRED_LEARNING_CONTINUITY_PREFLIGHT",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOQUEADO",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:36655da7784188dbc074facf1dd9e3f0208745aec539472d61ee5fc522134015",
+      "fix_commit_sha": "d6f064872cc69e975628df8a92fc812475377581",
+      "guard_path": "scripts/porota_rootless_host.py",
+      "provenance": {
+        "fix_pr": 1423,
+        "image_id": "sha256:01fd796149972a837a6def0cfed9811a8db6b2aa6adf462f106093c44b9068bd",
+        "job_id": 158046039718,
+        "review_comment_id": 8106332208,
+        "run_attempt": 1,
+        "run_id": 51172573605,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "ffb53cd75d677b077bf436c9c47678e8b01c4e55",
+        "source_tree": "9c09ee21a8b1cb27189e32e4c6d50857f14932f2",
+        "successor_run_id": 51192957463
+      },
+      "rca_id": "RC6-DEPLOY-315-CUSTODY",
+      "test_path": "tests/test_rc6_deferred_incomplete_custody.py"
+    },
+    {
+      "dimensions": {
+        "component": "deploy_owner",
+        "contract_version": "porota.rootless.deploy.v1",
+        "error_code": "OWNER_BUSY",
+        "failure_phase": "PREFLIGHT",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOQUEADO",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:381fc933de96f87d0ecbeac98d203834897012d51a0b385d16ea4d3528154801",
+      "fix_commit_sha": "1f5ca15832af6de4e52b414533f7bce579645293",
+      "guard_path": "scripts/porota_rootless_jobs.py",
+      "provenance": {
+        "fix_pr": 1427,
+        "image_id": "sha256:1dd8018849923806e0e9c4999b57869bfed1ec220f76d06c31bb5a13a74d3c0c",
+        "job_id": 158676511749,
+        "review_comment_id": 8106332208,
+        "run_attempt": 1,
+        "run_id": 51359720485,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "86f1ed400fcd08202e0e2441cb3480e8aca2cbc7",
+        "source_tree": "3c19fdc6975afca1b5c39bb19a6285666eceb89a",
+        "successor_run_id": 51387905905
+      },
+      "rca_id": "RC6-DEPLOY-318-OWNER-BUSY",
+      "test_path": "tests/test_porota_rootless_jobs.py"
+    },
+    {
+      "dimensions": {
+        "component": "learning_paper_retrospective",
+        "contract_version": "rc6.learning-release-failure.v1",
+        "error_code": "RETROSPECTIVE_QUERY_TIME_BUDGET",
+        "failure_phase": "OPERATION_RECONCILIATION",
+        "family": "UNSPECIFIED",
+        "process_state": "NO_VERIFICADO",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:2b140bf82a25c5142ee1ac677e689425cb8764867a9bb61dd963312c97e0a88f",
+      "fix_commit_sha": "547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60",
+      "guard_path": "rc6_paper_retrospective.py",
+      "provenance": {
+        "fix_pr": 1428,
+        "image_id": "sha256:fa7fcba5f4160206e1f3507bad32a448a6e3d302f28c5bbecda75f2c67bbbc31",
+        "job_id": 158777332652,
+        "review_comment_id": 8106332208,
+        "run_attempt": 2,
+        "run_id": 51387905905,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "1f5ca15832af6de4e52b414533f7bce579645293",
+        "source_tree": "68c6850bbe3d2c7e10a116ce9df730f45eabd71b",
+        "successor_run_id": 51899140301
+      },
+      "rca_id": "RC6-DEPLOY-319-TIME-BUDGET-PAPER",
+      "test_path": "tests/test_rc6_320_controller_resource.py"
+    },
+    {
+      "dimensions": {
+        "component": "learning_scalping",
+        "contract_version": "rc6.learning-release-failure.v1",
+        "error_code": "SCALPING_RETROSPECTIVE_TIME_BUDGET",
+        "failure_phase": "REPORT_BUILD",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOCKED",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:1d3deb59e68b573fdc831652c1034f3524797cc0ed073cee7aa139f9ee222a83",
+      "fix_commit_sha": "547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60",
+      "guard_path": "rc6_scalping_retrospective.py",
+      "provenance": {
+        "fix_pr": 1428,
+        "image_id": "sha256:fa7fcba5f4160206e1f3507bad32a448a6e3d302f28c5bbecda75f2c67bbbc31",
+        "job_id": 158777332652,
+        "review_comment_id": 8106332208,
+        "run_attempt": 2,
+        "run_id": 51387905905,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "1f5ca15832af6de4e52b414533f7bce579645293",
+        "source_tree": "68c6850bbe3d2c7e10a116ce9df730f45eabd71b",
+        "successor_run_id": 51899140301
+      },
+      "rca_id": "RC6-DEPLOY-319-TIME-BUDGET-SCALPING",
+      "test_path": "tests/test_rc6_scalping_roster_budget.py"
+    },
+    {
+      "dimensions": {
+        "component": "learning_counterfactual",
+        "contract_version": "rc6.learning-release-failure.v1",
+        "error_code": "SQLITE_INTERRUPT",
+        "failure_phase": "UNSPECIFIED",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOCKED",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:a3e5aadde13b1842a6d3dbe71ea6b0948133188dd4a80daa90ff0c01ed17f1d0",
+      "fix_commit_sha": "e6629884cdbcc73d467e4e3e7993488f8db7f226",
+      "guard_path": "rc6_counterfactual_close.py",
+      "provenance": {
+        "fix_pr": 1429,
+        "image_id": "sha256:b159a9b936a3674277dd57b14d0d8726e9b73e15aeea3cb2a44cff9431538442",
+        "job_id": 160458240745,
+        "review_comment_id": 8106332208,
+        "run_attempt": 1,
+        "run_id": 51899140301,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "547e66f64b89e46ca8152e1dc9f7f3d5f28bcf60",
+        "source_tree": "330c0b346dcbf2bcf76e105d2f3ef7790f97ccb0",
+        "successor_run_id": 51943299218
+      },
+      "rca_id": "RC6-DEPLOY-320-CF-INTERRUPT",
+      "test_path": "tests/test_rc6_counterfactual_close.py"
+    },
+    {
+      "dimensions": {
+        "component": "operator_pause",
+        "contract_version": "porota.rootless.deploy.v1",
+        "error_code": "COLD2_ROOTLESS_OPERATOR_PAUSE_UNVERIFIED",
+        "failure_phase": "COLD2_ROOTLESS_PREFLIGHT",
+        "family": "UNSPECIFIED",
+        "process_state": "BLOQUEADO",
+        "schema_identity": "porota.rootless.deploy.v1"
+      },
+      "evidence_state": "EN_GITHUB",
+      "fingerprint": "sha256:7bfcfc14996a689b4b734d60c9e75b734b389c45b1e8388a9c2853f17e458b46",
+      "fix_commit_sha": "1cd1b943057b2f35f17ebff7d7fb11c3e6615582",
+      "guard_path": "scripts/rc6_operator_paper_rearm.py",
+      "provenance": {
+        "fix_pr": 1430,
+        "image_id": "sha256:11f62570f66c6993ced5c5068ae72c637256e9af761a4bb916735f17bd72e5ea",
+        "job_id": 160480655101,
+        "review_comment_id": 8106332208,
+        "run_attempt": 1,
+        "run_id": 51906161069,
+        "schema": "porota.rootless.deploy.v1",
+        "source_sha": "e6629884cdbcc73d467e4e3e7993488f8db7f226",
+        "source_tree": "8315e56f67404185df2572b3e519aa762a0645f3",
+        "successor_run_id": 51943299218
+      },
+      "rca_id": "RC6-DEPLOY-321-COLD2-PAUSE",
+      "test_path": "tests/test_porota_rootless_host.py"
+    }
+  ]
 }

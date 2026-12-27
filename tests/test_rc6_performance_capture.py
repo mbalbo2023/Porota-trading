@@ -28,11 +28,18 @@ def isolate_execution_ledger_from_admission_policy(monkeypatch):
     monkeypatch.setenv("PAPER_SECTOR_CONCENTRATION_POLICY", "OBSERVATION_ONLY")
 
 
-def test_capture_is_read_only_incremental_atomic_and_does_not_backfill(tmp_path):
+def test_capture_is_read_only_incremental_atomic_and_does_not_backfill(tmp_path, monkeypatch):
+    # This tests cursor semantics, not elapsed runtime on a contended CI host.
+    # The 150-ms fail-closed deadline is covered independently by #305 and the
+    # real WAL contention test below; do not enlarge the production budget.
+    from types import SimpleNamespace
+    from rc6_performance import capture as capture_module
+    monkeypatch.setattr(capture_module, "time", SimpleNamespace(monotonic=lambda: 0.0))
     source = PaperStore(str(tmp_path/"source.db"))
     source.add_quote(quote())
     target = EvidenceStore(tmp_path/"evidence.db")
     capture = BoundedCapture(source.path, target)
+    assert capture.seconds == .15
     start = capture.read_batch()
     assert start["rows"] == 0 and start["started_at_tail"]
     source.add_quote(quote(minute=1))

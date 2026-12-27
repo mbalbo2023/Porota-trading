@@ -465,18 +465,18 @@ def _fee_contract(key, at):
 
 
 
-def _scenario(bid, qty, lot, entry, policy, at):
+def _scenario(bid, qty, lot, entry, policy, at, *, native_cost=False):
     result = []
     for name, shock in (("UP_3_PERCENT", "1.03"), ("UNCHANGED", "1"), ("DOWN_3_PERCENT", ".97")):
         gross = (bid * Decimal(shock) * qty / lot).quantize(CENTS)
-        proceeds = gross - policy.leg_cost(gross, decision_at=at, rebated=True)
+        proceeds = gross - policy.leg_cost(gross, decision_at=at, rebated=not native_cost)
         result.append({"scenario": name, "hypothetical_exit_cash": _money(proceeds),
                        "hypothetical_net_pnl": _money(proceeds - entry)})
     return result
 
 
 
-def _step(case, key, terms, at, book, *, propose=None):
+def _step(case, key, terms, at, book, *, propose=None, cost_policy=None):
     """Evaluate the frozen versioned PAPER entry model on one observed IOL book."""
     if case["basis"] != OBSERVED:
         raise ValueError("FI_MODEL_OBSERVED_BASIS_REQUIRED")
@@ -499,7 +499,14 @@ def _step(case, key, terms, at, book, *, propose=None):
     case["source_at"] = book_at.isoformat()
     spread = (ask - bid) / ask * 10000
     lot = terms["lot"]
-    cost, _ = _fee_contract(key, at)
+    if cost_policy is None:
+        cost, _ = _fee_contract(key, at)
+    else:
+        from rc6_iol_public_secondary_cost_model import BASIS
+        if (cost_policy.market_data_identity != key or cost_policy.fee_assumption_basis != BASIS
+                or cost_policy.rebate_policy != "NONE"):
+            raise ValueError("FI_NATIVE_PUBLIC_COST_POLICY_MISMATCH")
+        cost = cost_policy
     costed_at = at
     if cost.binding_error(costed_at):
         raise ValueError("FI_SHADOW_FEE_UNKNOWN")
@@ -510,7 +517,8 @@ def _step(case, key, terms, at, book, *, propose=None):
                 captured_at=book["captured_at"], fee_policy_sha256=cost.diagnostic()["policy_sha256"],
                 fee_known_at=cost.known_at, commission_rate=str(cost.commission), rights_rate=str(cost.rights),
                 custody_costs="EXCLUDED_ACCOUNT_CUSTODY_UNVERIFIED",
-                fee_source=cost.source, vat_basis="EXEMPT_INSTRUMENT_ASSUMPTION_LEY_23576_ART_36_BIS")
+                fee_source=cost.source, vat_basis=("EXEMPT_INSTRUMENT_PAPER_CONVENTION_ACCOUNT_UNVERIFIED"
+                    if cost_policy is not None else "EXEMPT_INSTRUMENT_ASSUMPTION_LEY_23576_ART_36_BIS"))
     if spread > 50:
         raise ValueError("FI_SHADOW_SPREAD_LIMIT")
     if not byma_paper_spot_open(at + HORIZON):
@@ -539,9 +547,9 @@ def _step(case, key, terms, at, book, *, propose=None):
         raise ValueError("FI_SHADOW_ALLOCATION_LIMIT")
     meta.update(quantity_vn=str(qty), entry_book_at=book_at.isoformat(), entry_book_clock_basis=clock_basis,
                 entry_fee=_money(fee), signal_entry_cash=_money(signal_entry),
-                signal_fee_basis="IOL_GOLD_MODEL",
+                signal_fee_basis=("IOL_BYMA_PUBLIC_GOLD_NO_REBATE" if cost_policy is not None else "IOL_GOLD_MODEL"),
                 entry_gross=_money(gross), entry_ask=str(ask),
-                scenarios=_scenario(bid, qty, lot, entered, cost, costed_at))
+                scenarios=_scenario(bid, qty, lot, entered, cost, costed_at, native_cost=cost_policy is not None))
     return {**case, "state": "OPEN", "reason": "FI_SHADOW_LIQUIDITY_ENTRY", "entry_cash": _money(entered),
             "entry_at": at.isoformat(), "events": [{"kind": "SHADOW_BUY", "at": at.isoformat(),
                          "cash": "-" + _money(entered), "currency": key[3]}]}

@@ -11,10 +11,10 @@ import tarfile
 from pathlib import Path
 
 try:
-    from scripts.porota_validate_deploy_artifact import is_runtime_relevant
+    from scripts.porota_validate_deploy_artifact import is_runtime_relevant, RETIRED_PPI_PROBE_RUNTIME_PATHS
     from scripts.porota_testing_scope import require_release_scope
 except ModuleNotFoundError:
-    from porota_validate_deploy_artifact import is_runtime_relevant
+    from porota_validate_deploy_artifact import is_runtime_relevant, RETIRED_PPI_PROBE_RUNTIME_PATHS
     from porota_testing_scope import require_release_scope
 
 METADATA_PREFIXES = ("ops/policy/", "ops/state/")
@@ -28,6 +28,8 @@ def tracked_files(repo_root: Path) -> list[str]:
 
 
 def select_bundle_paths(paths: list[str]) -> list[str]:
+    if set(paths) & RETIRED_PPI_PROBE_RUNTIME_PATHS:
+        raise ValueError("RETIRED_PPI_PROBE_SOURCE_REINTRODUCED")
     return sorted({
         p for p in paths
         if is_runtime_relevant(p) or p.startswith(METADATA_PREFIXES)

@@ -48,7 +48,11 @@ def _selector_capacity(projection, *, iol_profile):
 
 def _operational_strip(projection):
     state = projection.runtime
-    iol_profile = getattr(projection, "market_provider", "PPI") == "IOL_REST"
+    from rc6_operational_market_profile import current_source_scope
+    native_scope = current_source_scope(projection.now)
+    provider = getattr(projection, "market_provider", UNKNOWN if native_scope else "PPI")
+    iol_profile = provider == "IOL_REST"
+    legacy_replay = not native_scope and provider == "PPI"
     selector_html = _selector_capacity(projection, iol_profile=iol_profile)
     real_order_count = state.get("real_orders_sent")
     if type(real_order_count) is int and real_order_count >= 0:
@@ -61,13 +65,25 @@ def _operational_strip(projection):
     orders = (f"<span class='order-status'><span class='badge{order_class}'>{e(order_status)}</span>"
               "<a href='/sistema/evidencia#evidencia-ordenes-reales' "
               "aria-label='Evidencia de órdenes reales'>Evidencia</a></span>")
-    auth = projection.iol_authentication if iol_profile else {"state": state.get("ppi_auth"),
-            "reason": "El registro del observer no aporta estado de autenticación PPI."}
+    if iol_profile:
+        auth = projection.iol_authentication
+        auth_label = "Autenticación IOL REST"
+    elif legacy_replay:
+        auth = {"state": state.get("ppi_auth"),
+                "reason": "El registro histórico del observer no aporta estado de autenticación PPI."}
+        auth_label = "Autenticación PPI"
+    else:
+        auth = {"state": UNKNOWN, "reason": "La configuración de la fuente operativa no está acreditada."}
+        auth_label = "Autenticación de la fuente operativa"
     market_clock = state.get("last_market_data_at")
     market_age = state.get("market_age")
     market_freshness = state["market_freshness"]
     market_gap = "El observer no publica un reloj de mercado utilizable para este corte."
     market_check_html = ""
+    if not iol_profile and not legacy_replay:
+        # A previous observer clock cannot attest current configured data.
+        market_clock, market_age, market_freshness = None, None, UNKNOWN
+        market_gap = "Falta una configuración acreditada de la fuente operativa; el reloj previo no prueba el mercado actual."
     if iol_profile:
         from .projection import freshness
         row = projection.store.one("api_health", "component=?", ("IOL_REST_MARKETDATA",))
@@ -90,7 +106,7 @@ def _operational_strip(projection):
         ("Modo runtime", value_html(state, Field("mode", "Modo runtime"))),
         ("Sesión", value_html(state, Field("session_state", "Fase de rueda"))),
         ("Selector / capacidad", selector_html),
-        ("Autenticación IOL REST" if iol_profile else "Autenticación PPI", badge(auth["state"], reason=auth.get("reason"))),
+        (auth_label, badge(auth["state"], reason=auth.get("reason"))),
         ("Órdenes reales", orders),
         ("Heartbeat", clock_value("Antigüedad del heartbeat", state.get("heartbeat_at"), state.get("heartbeat_age"),
                                   state["heartbeat_freshness"], "El observer no aporta un heartbeat utilizable para este corte.")),

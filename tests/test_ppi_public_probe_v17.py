@@ -1,4 +1,4 @@
-"""Diagnóstico de contrato público: SDK real con transporte y Docker locales falsos."""
+"""Diagnóstico histórico PPI: fuente archivada, transporte y Docker falsos."""
 import base64
 import hashlib
 import importlib.util
@@ -24,8 +24,26 @@ def module(name,path):
     return result
 
 
-probe=module('probe','scripts/v17_ppi_public_probe.py')
-builder=module('builder','scripts/build_v17_ppi_probe.py')
+ARCHIVE_SOURCE = ROOT / "tests/fixtures/archive/ppi_probe_v17"
+probe=module('probe',ARCHIVE_SOURCE/'scripts/v17_ppi_public_probe.py')
+builder=module('builder',ARCHIVE_SOURCE/'scripts/build_v17_ppi_probe.py')
+
+
+@pytest.fixture(scope="module", autouse=True)
+def archive_package_inputs(tmp_path_factory):
+    # Preserve archived builder bytes, historical path/ZIP wire contract and
+    # current guard/version inputs. The archive is mounted read-only in global
+    # code QA; it is absent from the runtime image and deploy-source bundle.
+    root = tmp_path_factory.mktemp("archive-ppi-probe-inputs")
+    for name in ("scripts/v17_ppi_public_probe.py", "bd_ppi_readonly_guard.py", "_version.py"):
+        source = ARCHIVE_SOURCE/name if name.startswith("scripts/") else ROOT/name
+        destination = root/name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(source.read_bytes())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(builder, "ROOT", root)
+        yield
+
 CONFIG={'instrument_types':['ACCIONES','CAUCIONES','BONOS','OPCIONES','FUTUROS','FCI'],
         'markets':['BYMA','ROFEX'],'settlements':['INMEDIATA','A-24HS'],
         'quantity_types':['DINERO','PAPELES','CANTIDAD-TOTAL'],
@@ -429,7 +447,7 @@ def test_zip_reproducible_solo_fuentes_y_cli_sin_sdk_ni_login(tmp_path):
         assert set(z.namelist())=={'__main__.py','bd_ppi_readonly_guard.py','_version.py','MANIFEST.json'}
         manifest=json.loads(z.read('MANIFEST.json'))
         for name,entry in manifest['files'].items():
-            assert z.read(name)==(ROOT/entry['source']).read_bytes()
+            assert z.read(name)==(builder.ROOT/entry['source']).read_bytes()
             assert hashlib.sha256(z.read(name)).hexdigest()==entry['sha256']
     result=subprocess.run([sys.executable,'-S',str(a),'--help'],capture_output=True,text=True)
     assert result.returncode==0 and '--host' in result.stdout

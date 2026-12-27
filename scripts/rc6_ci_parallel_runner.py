@@ -10,6 +10,7 @@ No time-of-day, weekday or market calendar restriction applies.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -27,7 +28,52 @@ import yaml
 
 from rc6_audit_evidence import sqlite_scratch as scratch
 from scripts import rc6_ci_shard_quorum as shards
-from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_parallel
+from scripts import rc6_ci_sdk_partition as sdk
+from scripts.rc6_ci_junit_quorum import JunitQuorumRed, verify_junit, verify_parallel
+from scripts.rc6_ci_pytest_identity import PROPERTY, nodeid_digest
+
+
+FAILED_TEST_BASE_LIMIT = 32
+
+
+def _safe_test_base(value):
+    return (value if type(value) is str
+            and re.fullmatch(r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}", value)
+            and ".." not in Path(value.split("::", 1)[0]).parts else None)
+
+
+def _public_test_details(rows, bases):
+    """Keep only typed static selected identities and allowlisted coordinates."""
+    result = []
+    if type(rows) not in (list, tuple):
+        return result
+    seen = set()
+    for row in rows[:FAILED_TEST_BASE_LIMIT]:
+        if type(row) is not dict:
+            continue
+        base = _safe_test_base(row.get("test_base"))
+        kind, phase = row.get("exception_type"), row.get("phase")
+        if (base not in bases or base in seen or type(kind) is not str
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", kind)
+                or phase not in ("setup", "call", "teardown", "collect")):
+            continue
+        detail = {"test_base": base, "exception_type": kind, "phase": phase}
+        cause = row.get("cause_exception_type")
+        if type(cause) is str and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", cause):
+            detail["cause_exception_type"] = cause
+        for prefix in ("source", "origin", "cause_origin"):
+            path, line = row.get(prefix + "_file"), row.get(prefix + "_line")
+            if (type(path) is not str or not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", path)
+                    or Path(path).is_absolute() or ".." in Path(path).parts
+                    or type(line) is not int or not 1 <= line <= 10000000
+                    or (prefix == "source" and not path.startswith("tests/"))
+                    or (prefix == "origin" and path.startswith("tests/"))
+                    or (prefix == "cause_origin" and "cause_exception_type" not in detail)):
+                continue
+            detail[prefix + "_file"], detail[prefix + "_line"] = path, line
+        result.append(detail)
+        seen.add(base)
+    return result
 
 
 class ParallelRunnerRed(ValueError):
@@ -52,13 +98,15 @@ class ParallelRunnerRed(ValueError):
         "SHARD_PYTEST_INTERNAL_ERROR",
         "SHARD_PROCESS_SIGNAL",
         "JUNIT_QUORUM_INVALID",
-        "SCRATCH_ROOT_INVALID",
+        "SCRATCH_ROOT_INVALID", "SDK_SCOPE_INVALID",
     })
 
     def __init__(self, reason="UNVERIFIED", *, failure_module=None,
                  last_active_module=None, process_exit_code=None,
                  internal_error=None, failed_test_base=None,
-                 test_failure=None):
+                 failed_test_bases=(), failed_test_bases_truncated=False,
+                 test_failure=None, test_failure_details=(),
+                 completed_failed_subset=False):
         self.reason = reason if reason in self.REASONS else "UNVERIFIED"
         # No pytest nodeids/parameters, output, paths outside tracked tests.
         def safe(module):
@@ -73,26 +121,52 @@ class ParallelRunnerRed(ValueError):
             and -255 <= process_exit_code <= 255 else None)
         self.internal_error = internal_error if isinstance(internal_error, dict) else None
         self.test_failure = test_failure if isinstance(test_failure, dict) else None
-        self.failed_test_base = (
-            failed_test_base if type(failed_test_base) is str
-            and re.fullmatch(r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}",
-                             failed_test_base)
-            and ".." not in Path(failed_test_base.split("::", 1)[0]).parts
-            else None)
+        # Keep the first static identity for existing consumers; add a
+        # bounded, ordered and deduplicated list. Never accept a generator or
+        # parameter-bearing string at this public diagnostic boundary.
+        first = _safe_test_base(failed_test_base)
+        raw = failed_test_bases if type(failed_test_bases) in (tuple, list) else ()
+        clean = []
+        if first is not None:
+            clean.append(first)
+        truncated = failed_test_bases_truncated is True or len(raw) > FAILED_TEST_BASE_LIMIT
+        for value in raw[:FAILED_TEST_BASE_LIMIT]:
+            safe = _safe_test_base(value)
+            if safe is not None and safe not in clean:
+                if len(clean) == FAILED_TEST_BASE_LIMIT:
+                    truncated = True
+                    break
+                clean.append(safe)
+        self.failed_test_base = clean[0] if clean else None
+        self.failed_test_bases = clean
+        self.failed_test_bases_truncated = truncated
+        # Details are optional diagnostic evidence; never change quorum/RED.
+        # The shard reader already validates each coordinate and binds it to
+        # an exact selected failed JUnit base. Preserve only known bases.
+        self.test_failure_details = _public_test_details(test_failure_details, clean)
+        # True only after the actual selected identities, XML and SDK custody
+        # of an entire ordinary failed subset have been checked. Not a PASS.
+        self.completed_failed_subset = completed_failed_subset is True
+        self.diagnostic_scan = None
         super().__init__("RC6_PARALLEL_RUNNER_RED")
 
 
 def _red(reason="UNVERIFIED", *, failure_module=None,
          last_active_module=None, process_exit_code=None,
          internal_error=None, failed_test_base=None,
-         test_failure=None) -> None:
+         failed_test_bases=(), failed_test_bases_truncated=False,
+         test_failure=None, test_failure_details=(),
+         completed_failed_subset=False) -> None:
     raise ParallelRunnerRed(
         reason, failure_module=failure_module,
         last_active_module=last_active_module,
         process_exit_code=process_exit_code,
         internal_error=internal_error,
         failed_test_base=failed_test_base,
-        test_failure=test_failure)
+        failed_test_bases=failed_test_bases,
+        failed_test_bases_truncated=failed_test_bases_truncated,
+        test_failure=test_failure, test_failure_details=test_failure_details,
+        completed_failed_subset=completed_failed_subset)
 
 
 def _safe_pytest_module(repo: Path, source: str) -> str | None:
@@ -120,13 +194,24 @@ def _verified_internalerror_sidecar(path: Path, repo: Path) -> dict | None:
         if (type(record) is not dict or
                 record.get("schema") != "rc6.pytest.internalerror.v1" or
                 set(record) - {"schema", "exception_type", "quorum_reason",
-                               "source_file", "source_line"}):
+                               "source_file", "source_line", "phase", "sdk_scope_reason"}):
             return None
         kind = record.get("exception_type")
         if (type(kind) is not str or
                 not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", kind)):
             return None
         result = {"exception_type": kind}
+        if "phase" in record:
+            if record["phase"] != "sessionfinish":
+                return None
+            result["phase"] = record["phase"]
+        if "sdk_scope_reason" in record:
+            from scripts.rc6_ci_pytest_identity import SDK_SCOPE_FINISH_REASONS
+            subtype = record["sdk_scope_reason"]
+            if (record.get("phase") != "sessionfinish" or kind != "SDKPartitionError"
+                    or type(subtype) is not str or subtype not in SDK_SCOPE_FINISH_REASONS):
+                return None
+            result["sdk_scope_reason"] = subtype
         subtype = record.get("quorum_reason")
         if subtype is not None:
             if (kind != "ShardQuorumRed" or
@@ -154,13 +239,31 @@ def _verified_internalerror_sidecar(path: Path, repo: Path) -> dict | None:
         return None
 
 
-def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
-    """Return only a tracked static test function name, NEVER parameter IDs."""
+def _failed_test_bases_from_junit(junit_path: Path, repo: Path, *,
+                                 selected_nodeids=None) -> tuple[list[str], bool]:
+    """Only ordered static test bases, never parameters or failure content.
+
+    When the failed shard's selected identities are available, every reported
+    base must originate there. A partial XML prefix or capped list is
+    diagnostic only; it can never certify a failed test run.
+    """
+    bases = []
+    allowed = None
+    if selected_nodeids is not None:
+        allowed = set()
+        for nodeid in selected_nodeids:
+            if type(nodeid) is not str:
+                continue
+            parts = nodeid.split("[", 1)[0].split("::")
+            if len(parts) >= 2:
+                safe = _safe_test_base(parts[0] + "::" + parts[-1])
+                if safe is not None:
+                    allowed.add(safe)
     try:
         info = junit_path.lstat()
         if (not stat.S_ISREG(info.st_mode)
                 or not 0 < info.st_size <= 64 * 1024 * 1024):
-            return None
+            return [], False
         for _, case in ET.iterparse(junit_path, events=("end",)):
             if case.tag != "testcase":
                 continue
@@ -181,29 +284,91 @@ def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
                     sources.append("/".join(parts[:count]) + ".py")
             for source in sources:
                 safe = _safe_pytest_module(repo, source)
-                if safe is not None:
-                    return safe + "::" + test_name
+                if safe is None:
+                    continue
+                test_base = safe + "::" + test_name
+                if allowed is not None and test_base not in allowed:
+                    continue
+                if test_base not in bases:
+                    if len(bases) == FAILED_TEST_BASE_LIMIT:
+                        return bases, True
+                    bases.append(test_base)
+                break
             case.clear()
     except (OSError, ValueError, TypeError, ET.ParseError):
-        return None
-    return None
+        return bases, bool(bases)
+    return bases, False
 
 
-def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
-    """Validate strictly first failed test metadata, never its traceback."""
+def _verified_completed_failed_subset(executed, xml_path, expected, scope, scope_receipt):
+    """Verify exact ordinary RED subset for diagnostic continuation, not quorum.
+
+    No partial/missing collection, unsafe XML, duplicate/missing identities,
+    unexplained nonzero or unavailable SDK scope can authorize continuation.
+    Raw JUnit, parameter values and byte paths never leave private scratch.
+    """
+    try:
+        info = executed.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128 * 1024 * 1024:
+            return False
+        actual = shards._validate_manifest(json.loads(executed.read_text(encoding="utf-8")))
+        if actual != expected:
+            return False
+        info = xml_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128 * 1024 * 1024:
+            return False
+        root = ET.parse(xml_path).getroot()
+        if root.tag not in ("testsuite", "testsuites"):
+            return False
+        cases = list(root.iter("testcase"))
+        observed = []
+        actual_red = False
+        for case in cases:
+            if case.find("skipped") is not None:
+                return False
+            values = [p.get("value") for p in case.findall("./properties/property")
+                      if p.get("name") == PROPERTY]
+            if len(values) != 1 or type(values[0]) is not str:
+                return False
+            observed.append(values[0])
+            actual_red |= (case.find("failure") is not None or case.find("error") is not None)
+        expected_hashes = sorted(nodeid_digest(n) for n in expected["nodeids"])
+        if not actual_red or sorted(observed) != expected_hashes:
+            return False
+        if scope is not None:
+            sdk.verify_scope_receipt(scope_receipt, scope)
+        return True
+    except (OSError, ValueError, TypeError, UnicodeError, ET.ParseError,
+            shards.ShardQuorumRed):
+        return False
+
+
+def _failed_test_base_from_junit(junit_path: Path, repo: Path) -> str | None:
+    """Compatibility view of the first safe static identity."""
+    bases, _ = _failed_test_bases_from_junit(junit_path, repo)
+    return bases[0] if bases else None
+
+
+def _verified_test_failure_sidecar(path: Path, repo: Path, *,
+                                   expected_test_base=None) -> dict | None:
+    """Validate typed failed-test metadata, never its traceback."""
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or not 1 <= info.st_size <= 1024):
+                or info.st_mode & 0o077 or not 1 <= info.st_size <= (
+                    1536 if expected_test_base is not None else 1024)):
             return None
         record = json.loads(path.read_text(encoding="utf-8"))
+        permitted = {"schema", "exception_type", "phase", "source_file", "source_line",
+                     "origin_file", "origin_line", "cause_exception_type",
+                     "cause_origin_file", "cause_origin_line"}
+        if expected_test_base is not None:
+            permitted.add("test_base")
         if (type(record) is not dict
                 or record.get("schema") != "rc6.pytest.failure.v1"
-                or set(record) - {"schema", "exception_type", "phase",
-                                 "source_file", "source_line",
-                                 "origin_file", "origin_line",
-                                 "cause_exception_type",
-                                 "cause_origin_file", "cause_origin_line"}):
+                or set(record) - permitted
+                or (expected_test_base is not None and
+                    record.get("test_base") != expected_test_base)):
             return None
         kind = record.get("exception_type")
         phase = record.get("phase")
@@ -225,7 +390,8 @@ def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
                 continue
             if (type(source) is not str or
                     not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", source)
-                    or ".." in Path(source).parts or type(line) is not int
+                    or Path(source).is_absolute() or ".." in Path(source).parts
+                    or type(line) is not int
                     or not 1 <= line <= 10000000):
                 continue
             if (prefix == "source" and not source.startswith("tests/")) or (
@@ -241,6 +407,29 @@ def _verified_test_failure_sidecar(path: Path, repo: Path) -> dict | None:
         return result
     except (OSError, ValueError, TypeError, UnicodeError):
         return None
+
+def _verified_test_failure_details(directory: Path, repo: Path, bases) -> list[dict]:
+    """Bind private per-test coordinates to the selected failed JUnit bases."""
+    try:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return []
+    except OSError:
+        return []
+    details = []
+    seen = set()
+    for value in bases[:FAILED_TEST_BASE_LIMIT]:
+        base = _safe_test_base(value)
+        if base is None or base in seen:
+            continue
+        seen.add(base)
+        path = directory / (hashlib.sha256(base.encode("utf-8")).hexdigest() + ".json")
+        detail = _verified_test_failure_sidecar(path, repo, expected_test_base=base)
+        if detail is not None:
+            details.append({"test_base": base, **detail})
+    return details
+
 
 def _failed_module_from_junit(junit_path: Path, repo: Path) -> str | None:
     """Read bounded JUnit locally, emit only safe source path, no test names."""
@@ -446,8 +635,10 @@ def _test_args(repo: Path) -> list[str]:
             if not all(entry.get(key) for key in ("classification", "reason", "owner")):
                 _red("TEST_POLICY_INVALID")
             args.append(f"--ignore={path.as_posix()}")
+        from scripts import rc6_dual_suite_plan as dual
+        args.extend(dual.collection_args(repo, scope))
         return args
-    except (OSError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, yaml.YAMLError):
         _red("TEST_POLICY_INVALID")
 
 
@@ -475,7 +666,7 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         shard_count: int, output_junit: Path,
         max_workers: int | None = None,
         retired_nodeids: list[str] | tuple[str, ...] = (),
-        progress=None) -> dict:
+        progress=None, sdk_profiles=False, diagnostic_progress=None) -> dict:
     """Discover globally, execute exact IDs concurrently, attest actual XML."""
     repo = Path(repo).resolve(strict=True)
     output_junit = Path(output_junit)
@@ -491,7 +682,8 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             not isinstance(item, str) or "[" in item
             for item in retired):
         _red()
-    if progress is not None and not callable(progress):
+    if (progress is not None and not callable(progress)
+            or diagnostic_progress is not None and not callable(diagnostic_progress)):
         _red("SUBPROCESS_INVALID")
 
     def notify(stage: str, index: int = -1, completed: int = 0) -> None:
@@ -506,6 +698,10 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
     env_base.pop("PYTEST_ADDOPTS", None)
     env_base.pop("PYTEST_PLUGINS", None)
     env_base.pop("RC6_CI_MODULE_TRACE", None)
+    # Nested runner tests may inherit their parent's active scope. Only
+    # this invocation's explicit profiles own a new process receipt.
+    env_base.pop("RC6_CI_SDK_SCOPE", None)
+    env_base.pop("RC6_CI_SDK_SCOPE_RECEIPT", None)
     env_base["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env_base["RC6_CI_IDENTITY_PROOF"] = "1"
     env_base["RC6_CI_SOURCE_SHA"] = candidate_sha
@@ -520,11 +716,21 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         notify("COLLECTION")
         collected = temp_dir / "collected.json"
         collect_env = {**env_base, "RC6_CI_MANIFEST_PATH": str(collected)}
+        if sdk_profiles:
+            try:
+                collect_env = sdk.scope_environment(collect_env, repo, "ARCHIVE_DISCOVERY", temp_dir / "discovery-scope.json")
+            except (ValueError, OSError):
+                _red("SDK_SCOPE_INVALID")
         collect = _invoke([python, "-m", "pytest", *plugin,
                            "--collect-only", "-q", *args],
                           cwd=repo, env=collect_env)
         if collect.returncode != 0:
             _red(_collection_failure_reason(collect))
+        if sdk_profiles:
+            try:
+                sdk.verify_scope_receipt(temp_dir / "discovery-scope.json", "ARCHIVE_DISCOVERY")
+            except (ValueError, OSError):
+                _red("SDK_SCOPE_INVALID")
         if collected.is_symlink():
             _red("COLLECTION_MANIFEST_ALIAS")
         if not collected.is_file():
@@ -554,6 +760,11 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
             retired_testcases = discovered_total - len(selected)
             if not selected or retired_testcases < len(retired):
                 _red("COLLECTION_INVALID")
+            if sdk_profiles:
+                try:
+                    active_ids, archive_ids, sdk_policy_sha = sdk.policy_partition(repo, parsed["nodeids"], selected)
+                except (ValueError, OSError):
+                    _red("SDK_SCOPE_INVALID")
             if retired:
                 parsed = shards.manifest(candidate_sha, source_tree_sha, selected)
             groups = shards.partition(parsed, shard_count)
@@ -566,25 +777,36 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         progress_lock = threading.Lock()
         finished_shards = 0
 
-        def run_one(i: int) -> dict:
-            nonlocal finished_shards
-            with progress_lock:
-                notify("SHARD_RUNNING", i, finished_shards)
-            runner_dir = temp_dir / f"shard-{i}"
+        def run_subset(i: int, runner_dir: Path, ids: list[str], scope=None) -> dict:
             runner_dir.mkdir(mode=0o700)
             executed = runner_dir / "executed.json"
             xml_path = runner_dir / "junit.xml"
-            isolated_base = runner_dir / "basetemp"
+            # Keep tmp_path below the same private, disk-backed run root,
+            # but do not spend Linux's 107-byte pathname AF_UNIX budget on
+            # the nested shard/SDK evidence directories. Every shard/scope
+            # owns a distinct basetemp and the outer TemporaryDirectory
+            # cleans it together with the evidence.
+            scope_code = {None: "n", "ACTIVE": "a", "ARCHIVE_FIXTURES": "h"}[scope]
+            isolated_base = temp_dir / f"t{i:02d}{scope_code}"
             internal_error_file = runner_dir / "internalerror.json"
             test_failure_file = runner_dir / "first-failure.json"
+            test_failures_dir = runner_dir / "failure-details"
+            test_failures_dir.mkdir(mode=0o700)
             env = {**env_base, "RC6_CI_MANIFEST_PATH": str(executed),
                    "RC6_CI_MODULE_TRACE": "1",
                    "RC6_CI_INTERNAL_ERROR_PATH": str(internal_error_file),
-                   "RC6_CI_FAILURE_PATH": str(test_failure_file)}
+                   "RC6_CI_FAILURE_PATH": str(test_failure_file),
+                   "RC6_CI_FAILURES_DIR": str(test_failures_dir)}
+            scope_receipt = runner_dir / "sdk-scope.json"
+            if scope is not None:
+                try:
+                    env = sdk.scope_environment(env, repo, scope, scope_receipt)
+                except (ValueError, OSError):
+                    _red("SDK_SCOPE_INVALID")
             result = _invoke([python, "-m", "pytest", *plugin, "-q",
                               "-o", "xfail_strict=true",
                               f"--junitxml={xml_path}", f"--basetemp={isolated_base}",
-                              "--", *groups[i]], cwd=repo, env=env)
+                              "--", *ids], cwd=repo, env=env)
             # Inspect the actual process outcome FIRST. A missing collection
             # receipt after SIGKILL or pytest failure must not hide the signal
             # or nonzero exit behind SHARD_REPORT_INVALID.
@@ -594,20 +816,39 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 failure_module = (missing_module or
                     _failed_module_from_junit(xml_path, repo)
                     or _failed_module_from_pytest_summary(result, repo))
+                detail = (_verified_internalerror_sidecar(internal_error_file, repo)
+                          if result.returncode in (1, 3) else None)
+                # A sessionfinish failure may unwind pytest with code 1
+                # after every test passed; accept only its typed private
+                # receipt, never infer it from stdout or change the RED exit.
+                if result.returncode == 1 and (not detail or detail.get("phase") != "sessionfinish"):
+                    detail = None
                 reason = ("SHARD_PROCESS_SIGNAL" if type(result.returncode) is int
                           and result.returncode < 0 else
                           "SHARD_PYTEST_NODEID_NOT_FOUND" if missing_module
-                          else "SHARD_PYTEST_INTERNAL_ERROR" if result.returncode == 3
+                          else "SHARD_PYTEST_INTERNAL_ERROR" if result.returncode == 3 or detail
                           else "SHARD_PYTEST_NONZERO")
-                detail = (_verified_internalerror_sidecar(internal_error_file, repo)
-                          if result.returncode == 3 else None)
                 test_failure = (_verified_test_failure_sidecar(
                     test_failure_file, repo) if result.returncode > 0 else None)
+                failure_bases, failure_bases_truncated = _failed_test_bases_from_junit(
+                    xml_path, repo, selected_nodeids=ids)
+                failure_details = (_verified_test_failure_details(
+                    test_failures_dir, repo, failure_bases)
+                    if result.returncode > 0 else [])
+                completed_red = (
+                    max_workers == 1 and result.returncode == 1
+                    and reason == "SHARD_PYTEST_NONZERO"
+                    and _verified_completed_failed_subset(
+                        executed, xml_path,
+                        shards.manifest(candidate_sha, source_tree_sha, ids),
+                        scope, scope_receipt))
                 _red(reason, failure_module=failure_module,
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode, internal_error=detail,
-                     failed_test_base=_failed_test_base_from_junit(xml_path, repo),
-                     test_failure=test_failure)
+                     failed_test_bases=failure_bases,
+                     failed_test_bases_truncated=failure_bases_truncated,
+                     test_failure=test_failure, test_failure_details=failure_details,
+                     completed_failed_subset=completed_red)
             if not executed.is_file() or executed.is_symlink():
                 _red("SHARD_REPORT_INVALID",
                      last_active_module=_last_active_module_from_output(result, repo),
@@ -618,21 +859,114 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
                 _red("SHARD_REPORT_INVALID",
                      last_active_module=_last_active_module_from_output(result, repo),
                      process_exit_code=result.returncode)
+            if scope is not None:
+                try:
+                    sdk.verify_scope_receipt(scope_receipt, scope)
+                    # The part must match its declared subset, not merely
+                    # any valid subset of globally discovered nodeids.
+                    if actual["nodeids"] != sorted(ids):
+                        _red("SDK_SCOPE_INVALID")
+                except (ValueError, OSError, KeyError):
+                    _red("SDK_SCOPE_INVALID")
+            return {"shard_index": i, "manifest": actual, "junit_file": xml_path,
+                    "pytest_exit_code": result.returncode}
+
+        diagnostic_rows = []
+        ordinary_failures = []
+
+        def diagnostic_scan(complete):
+            return {"schema": "rc6.ci.red-diagnostic-scan.v1",
+                    "status": "RED", "complete": complete,
+                    "shard_count": shard_count,
+                    "attempted_shards": len({row["index"] for row in diagnostic_rows}),
+                    "subsets": list(diagnostic_rows)}
+
+        def publish_red_progress():
+            if ordinary_failures and diagnostic_progress is not None:
+                diagnostic_progress(diagnostic_scan(False))
+
+        def serial_subset(i, runner_dir, ids, scope=None):
+            try:
+                result = run_subset(i, runner_dir, ids, scope)
+                # Check a successful subset before starting the next one.
+                # A RED elsewhere must not conceal corrupt SUCCESS evidence.
+                try:
+                    verify_junit(parsed, result["manifest"], result["junit_file"],
+                                 result["pytest_exit_code"], required_nodeids=ids)
+                except (OSError, ValueError, JunitQuorumRed):
+                    _red("JUNIT_QUORUM_INVALID")
+            except ParallelRunnerRed as error:
+                row = {"index": i, "scope": scope or "ALL", "status": "RED",
+                       "reason": error.reason,
+                       "completed_failed_subset": error.completed_failed_subset,
+                       "failed_test_bases": error.failed_test_bases,
+                       "failed_test_bases_truncated": error.failed_test_bases_truncated,
+                       "test_failure_details": error.test_failure_details}
+                diagnostic_rows.append(row)
+                if not error.completed_failed_subset:
+                    publish_red_progress()
+                    raise
+                # Retain bounded diagnostics, not traceback frames holding
+                # subprocess output or private execution buffers.
+                ordinary_failures.append(error.with_traceback(None))
+                publish_red_progress()
+                # Never continue from a mutated checkout even if test XML
+                # looked complete. New subset always runs a fresh pytest.
+                _verify_checkout(repo, candidate_sha, source_tree_sha)
+                return None
+            diagnostic_rows.append({"index": i, "scope": scope or "ALL", "status": "PASS"})
+            publish_red_progress()
+            return result
+
+        def run_one(i: int) -> dict | None:
+            nonlocal finished_shards
+            with progress_lock:
+                notify("SHARD_RUNNING", i, finished_shards)
+            runner_dir = temp_dir / f"shard-{i}"
+            execute = serial_subset if max_workers == 1 else run_subset
+            if sdk_profiles:
+                runner_dir.mkdir(mode=0o700)
+                pieces = []
+                for scope, allowed in (("ACTIVE", active_ids), ("ARCHIVE_FIXTURES", archive_ids)):
+                    ids = [n for n in groups[i] if n in allowed]
+                    if ids:
+                        pieces.append(execute(i, runner_dir / scope.lower(), ids, scope))
+                if any(piece is None for piece in pieces):
+                    return None  # RED shard: no combined XML or success receipt.
+                xml_path = runner_dir / "junit-combined.xml"
+                try:
+                    actual = sdk.combine_verified_shard(parsed, groups[i], pieces, xml_path)
+                except (OSError, ValueError, JunitQuorumRed, shards.ShardQuorumRed):
+                    _red("JUNIT_QUORUM_INVALID")
+                out = {"shard_index": i, "manifest": actual, "junit_file": xml_path, "pytest_exit_code": 0}
+            else:
+                out = execute(i, runner_dir, groups[i])
+                if out is None:
+                    return None
             with progress_lock:
                 finished_shards += 1
                 notify("SHARD_COMPLETE", i, finished_shards)
-            return {"shard_index": i, "manifest": actual, "junit_file": xml_path,
-                    "pytest_exit_code": result.returncode}
+            return out
 
         started_parallel = time.monotonic()
         receipts = []
         if max_workers == 1:
-            # A serial CI shard must complete successfully before the next
-            # is launched. Submitting all futures first can mask the initial
-            # error behind ThreadPoolExecutor.shutdown(wait=True) and the
-            # outer 2500-second deadline. Keep identical global JUnit quorum.
-            for i in range(shard_count):
-                receipts.append(run_one(i))
+            # Execute one fresh pytest child at a time. Continue only after
+            # fully accounted ordinary test REDs; integrity/infra errors
+            # still stop immediately. No failed scan can reach quorum/export.
+            try:
+                for i in range(shard_count):
+                    item = run_one(i)
+                    if item is not None:
+                        receipts.append(item)
+            except ParallelRunnerRed as error:
+                if ordinary_failures:
+                    error.diagnostic_scan = diagnostic_scan(False)
+                raise
+            if ordinary_failures:
+                error = ordinary_failures[0]
+                error.diagnostic_scan = diagnostic_scan(True)
+                raise error
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [executor.submit(run_one, i) for i in range(shard_count)]
@@ -654,6 +988,25 @@ def run(candidate_sha: str, source_tree_sha: str, *, repo: Path,
         receipt["retired"] = sorted(retired)
         receipt["retired_testcases"] = retired_testcases
         receipt["execution_workers"] = max_workers
+        if sdk_profiles:
+            from scripts.rc6_iol_offhost import _fixture_selection
+            focused_archive = {n for n in archive_ids if any(sdk.selector_matches(n, selector)
+                               for selector in _fixture_selection())}
+            if not focused_archive:
+                _red("SDK_SCOPE_INVALID")
+            receipt["sdk_partition"] = {
+                "schema": "rc6.ci.sdk-partition.v1",
+                "policy_sha256": sdk_policy_sha,
+                "active_collected_executed": len(active_ids),
+                "archive_collected_executed": len(archive_ids),
+                "active_collection_sha256": shards.manifest(candidate_sha, source_tree_sha, sorted(active_ids))["collection_sha256"],
+                "archive_collection_sha256": shards.manifest(candidate_sha, source_tree_sha, sorted(archive_ids))["collection_sha256"],
+                "focused_archive_collected_executed": len(focused_archive),
+                "focused_archive_sha256": sdk.nodeid_set_digest(focused_archive),
+                "discovery_scope_verified": "ARCHIVE_DISCOVERY_ONLY",
+                "active_scope_verified": "SDK_ABSENT",
+                "archive_scope_verified": "PINNED_OFFHOST_OVERLAY_ONLY",
+            }
         return receipt
 
 
@@ -664,10 +1017,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--shards", required=True, type=int)
     parser.add_argument("--output-junit", required=True, type=Path)
+    parser.add_argument("--source-engineering", action="store_true",
+                        help="source-only exact product regression; never a release receipt")
     args = parser.parse_args(argv)
     try:
-        proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
-                    shard_count=args.shards, output_junit=args.output_junit)
+        if args.source_engineering:
+            from scripts import rc6_dual_suite_plan as dual
+            retired = dual.source_engineering_retired(args.repo)
+            proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
+                        shard_count=args.shards, max_workers=1, output_junit=args.output_junit,
+                        retired_nodeids=retired, sdk_profiles=True)
+            proof["status"] = "SOURCE_ENGINEERING_PRODUCT_QUORUM_GREEN"
+            proof["artifact_admission"] = False
+            proof["automatic_go"] = False
+        else:
+            proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
+                        shard_count=args.shards, output_junit=args.output_junit)
     except (ParallelRunnerRed, OSError, ValueError):
         print("RC6_PARALLEL_PILOT=RED|automatic_go=NO", file=sys.stderr)
         return 2

@@ -58,7 +58,7 @@ def _native_asset_currency(asset, identity):
 def create_iol_book(identity, *, asset, asset_at, depth, depth_at, depth_monotonic_ns,
                     generation, consumer, depth_sha256):
     """Capture provider fields at the authenticated IOL Gateway boundary."""
-    from rc6_ppi_shared_feed import _sha, _canonical_bytes
+    from rc6_readonly_unix_transport import _sha, _canonical_bytes
 
     book = {"schema": BOOK_SCHEMA, "source": PROVIDER, "consumer": consumer,
             "identity": list(identity), "session_fingerprint": generation,
@@ -94,7 +94,7 @@ def iol_native_book_fields(book, identity):
     """Verify captured identity, frame digest, venue clock and two-sided depth."""
     from rc6_iol_market_data import MARKETS, TERMS, _best_level, _capture
     from rc6_multisource_discovery import canonical_family
-    from rc6_ppi_shared_feed import _sha, _canonical_bytes
+    from rc6_readonly_unix_transport import _sha, _canonical_bytes
     from iol_rest_readonly_rc6 import IOLRestError
 
     if (not isinstance(book, dict) or book.get("schema") != BOOK_SCHEMA
@@ -223,7 +223,7 @@ def iol_entry_market_evidence(quote, identity, at):
 def iol_reviewed_policy(store, identity, contract, at):
     """Require reviewed IOL price and VN depth units for the exact variant."""
     from rc6_fixed_income_sale_authority import sale_release_anchor
-    from rc6_performance.costs import paper_cost_contract
+    from rc6_iol_public_secondary_cost_model import native_debt_review_cost
 
     reason = iol_contract_reason(identity, contract)
     if reason:
@@ -264,10 +264,10 @@ def iol_reviewed_policy(store, identity, contract, at):
     for key in ("cash_multiplier", "minimum_quantity", "quantity_step"):
         if decimal_value(source.get(key), key, positive=True) != getattr(contract, key):
             raise ValueError("FI_IOL_PRICE_OR_DEPTH_CONTRACT_CONFLICT")
-    costs = paper_cost_contract(identity[1], identity[3], at, symbol=identity[0],
-                                market=identity[2], settlement=identity[4])
+    costs = native_debt_review_cost(identity, at)
     if costs.binding_error(at):
         raise ValueError("FI_MARKET_SALE_PAPER_COST_UNVERIFIED")
-    row = {"minimum_post_ack_ms": 0, "fee_policy_sha256": costs.diagnostic()["policy_sha256"],
+    diagnostic = costs.diagnostic()
+    row = {"minimum_post_ack_ms": 0, "fee_policy_sha256": diagnostic.get("schedule_sha256", diagnostic["policy_sha256"]),
            "economic_policy_authority": ECONOMICS_AUTHORITY, "release_sha256": release}
     return row, costs, pin

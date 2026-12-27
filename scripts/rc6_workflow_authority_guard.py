@@ -86,10 +86,10 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "b74f47345697d9d00f38e4c1ce710bbbcc62e841fd291d91c6d0029a1c42f7e7"
+COMPACT_RETAINED_PINS_SHA256 = "6a0dc40a306843ceedfed13a2948a02c1662e23d845b432fde1f58441676d826"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
-    "CI_OFFHOST": {"infrastructure", "application"},
+    "CI_OFFHOST": {"infrastructure", "product-source", "application"},
     "EXACT_PREDEPLOY": {"artifact-gate", "release-evidence-required"},
     "PROMOTE": {"promote"},
     "HOST_MAINTENANCE": {"host"},
@@ -338,7 +338,52 @@ def _compact_role(role, doc):
                 "EVENT_SET_INVALID")
         require(jobs["infrastructure"].get("name") == "Infrastructure preflight"
                 and jobs["application"].get("name") == "Repository tests / application when present"
-                and jobs["application"].get("needs") == "infrastructure", "REQUIRED_CI_CONTEXT_INVALID")
+                and jobs["application"].get("needs") == ["infrastructure", "product-source"]
+                and _expression(jobs["application"].get("if")) == "always()",
+                "REQUIRED_CI_CONTEXT_INVALID")
+        exact_ref = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+        infra = jobs["infrastructure"]["steps"]
+        product = jobs["product-source"]
+        source = product["steps"]
+        application = jobs["application"]["steps"]
+        require(infra[0].get("with") == {"ref": exact_ref, "persist-credentials": False}
+                and infra[-1].get("name") == "Verify exact tracked source credential policy"
+                and infra[-1].get("env") == {"EXPECTED_SHA": exact_ref}
+                and "if" not in infra[-1] and "continue-on-error" not in infra[-1],
+                "CI_SOURCE_SCANNER_REQUIRED")
+        require(product.get("name") == "Isolated source product regression (no release artifact)"
+                and product.get("needs") == "infrastructure"
+                and "if" not in product and "continue-on-error" not in product
+                and product.get("runs-on") == "ubuntu-24.04"
+                and product.get("timeout-minutes") == 80
+                and product.get("env") == {"EXPECTED_CANDIDATE_SHA": exact_ref}
+                and product.get("outputs") == {"scope": "${{ steps.scope.outputs.scope }}"}
+                and len(source) == 4
+                and source[0].get("with") == {"ref": "${{ env.EXPECTED_CANDIDATE_SHA }}",
+                                               "persist-credentials": False, "fetch-depth": 0}
+                and source[1].get("id") == "scope" and "if" not in source[1]
+                and source[2].get("uses") == "actions/setup-python@v5"
+                and source[2].get("with") == {"python-version": "3.12.16"}
+                and source[2].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
+                and source[3].get("name") == "Execute exact source product quorum in isolated hosted runner"
+                and source[3].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
+                and all("continue-on-error" not in row for row in source),
+                "CI_SOURCE_PRODUCT_REQUIRED")
+        require(application[0].get("name") == "Require infrastructure and source regression success"
+                and application[0].get("env") == {
+                    "INFRA_RESULT": "${{ needs.infrastructure.result }}",
+                    "PRODUCT_RESULT": "${{ needs['product-source'].result }}",
+                    "PRODUCT_SCOPE": "${{ needs['product-source'].outputs.scope }}",
+                }
+                and "if" not in application[0] and "continue-on-error" not in application[0]
+                and application[1].get("with") == {"ref": exact_ref, "persist-credentials": False}
+                and application[2].get("name") == "Bind control and product source scope"
+                and application[2].get("env") == {
+                    "EXPECTED_SHA": exact_ref,
+                    "PRODUCT_SCOPE": "${{ needs['product-source'].outputs.scope }}",
+                }
+                and "if" not in application[2] and "continue-on-error" not in application[2],
+                "CI_SOURCE_AGGREGATE_REQUIRED")
     elif role == "SCHEDULER_CANARY":
         require(set(events) == {"schedule", "workflow_dispatch"}
                 and events["schedule"] == [{"cron": "23,53 13-21 * * 1-5"}], "CANARY_EVENT_INVALID")

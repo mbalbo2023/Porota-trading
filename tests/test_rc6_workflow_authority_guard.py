@@ -254,3 +254,39 @@ def test_checkpoint_history_custody_cannot_be_unpinned_or_bypassed(repo, mutate)
     edit(repo, "checkpoint-attestation.yml",
          lambda d: mutate(d["jobs"]["checkpoint-attestation"]["steps"]))
     check_red(repo, "CHECKPOINT_HISTORY_CUSTODY")
+
+
+@pytest.mark.parametrize("mutate,code", [
+    (lambda jobs: jobs["product-source"].update({"if": "false"}), "CI_SOURCE_PRODUCT_REQUIRED"),
+    (lambda jobs: jobs["product-source"]["steps"][0]["with"].update(ref="main"), "CI_SOURCE_PRODUCT_REQUIRED"),
+    (lambda jobs: jobs["product-source"]["steps"][2]["with"].update({"python-version": "3.11"}), "CI_SOURCE_PRODUCT_REQUIRED"),
+    (lambda jobs: jobs["product-source"]["steps"][3].update({"continue-on-error": True}), "CI_SOURCE_PRODUCT_REQUIRED"),
+    (lambda jobs: jobs["application"].update(needs="infrastructure"), "REQUIRED_CI_CONTEXT_INVALID"),
+    (lambda jobs: jobs["application"].pop("if"), "REQUIRED_CI_CONTEXT_INVALID"),
+    (lambda jobs: jobs["application"]["steps"][0].update({"if": "false"}), "CI_SOURCE_AGGREGATE_REQUIRED"),
+    (lambda jobs: jobs["infrastructure"]["steps"][-1].update({"if": "false"}), "CI_SOURCE_SCANNER_REQUIRED"),
+])
+def test_source_product_required_context_cannot_skip_or_retarget(repo, mutate, code):
+    edit(repo, "ci.yml", lambda d: mutate(d["jobs"]))
+    check_red(repo, code)
+
+
+def test_actual_aggregate_shell_rejects_red_cancelled_and_skipped():
+    import os
+    import subprocess
+    doc = guard._yaml(ROOT / ".github/workflows/ci.yml")
+    command = doc["jobs"]["application"]["steps"][0]["run"]
+    for infra, product, scope, expected in (
+        ("success", "success", "APPLICATION", True),
+        ("success", "success", "CONTROL_PLANE_ONLY", True),
+        ("success", "success", "", False),
+        ("success", "failure", "APPLICATION", False),
+        ("success", "cancelled", "APPLICATION", False),
+        ("success", "skipped", "CONTROL_PLANE_ONLY", False),
+        ("failure", "success", "APPLICATION", False),
+        ("skipped", "success", "APPLICATION", False),
+    ):
+        result = subprocess.run(["bash", "-c", command], env={**os.environ,
+                                "INFRA_RESULT": infra, "PRODUCT_RESULT": product,
+                                "PRODUCT_SCOPE": scope}, capture_output=True, text=True)
+        assert (result.returncode == 0) == expected

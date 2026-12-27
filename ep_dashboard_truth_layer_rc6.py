@@ -48,6 +48,9 @@ def runtime_truth() -> dict:
         "session_state": session,
         "market_open": session_permits_market_activity(session),
         "ppi_auth": ppi_auth,
+        "ppi_auth_scope": row["ppi_auth_scope"],
+        "market_provider": row["market_provider"],
+        "market_authentication": row["market_authentication"],
         "real_orders_sent": real_orders,
         "open_positions": open_count,
         "heartbeat_at": row.get("heartbeat_at"),
@@ -88,11 +91,15 @@ def _truth_banner() -> str:
     else:
         session_label = "MERCADO CERRADO / SIN EJECUCIÓN DE MERCADO"
     css = "paper-notice" if truth["real_orders_sent"] == 0 else "paper-warning"
+    authentication = truth["market_authentication"]
+    provider = authentication.get("provider")
+    auth_label = ("Autenticación IOL REST" if provider == "IOL_REST" else
+                  "PPI auth" if provider == "PPI" else "Autenticación de mercado")
     return (
         f"<div id='porota-runtime-truth' class='{css}'>"
         f"<b>Verdad runtime:</b> modo {bg._e(truth['mode'])} · ejecución {bg._e(truth['execution'])} · "
         f"proceso {bg._e(truth['process_state'])} · sesión {bg._e(truth['session_state'])} ({session_label}) · "
-        f"PPI auth {bg._e(truth['ppi_auth'])} · posiciones abiertas {truth['open_positions']} · "
+        f"{bg._e(auth_label)} {bg._e(authentication['state'])} · posiciones abiertas {truth['open_positions']} · "
         f"órdenes reales observadas <b>{truth['real_orders_sent']}</b>. "
         f"<span class='paper-muted'>Fuente: observer_state · pulso {bg._local_time(truth['heartbeat_at'])}.</span>"
         "</div>"

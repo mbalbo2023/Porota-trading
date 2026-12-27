@@ -244,3 +244,25 @@ SHA/tree y entorno exactos. Transición `main`/exclusividad de host pendiente.
 - FIX/GUARD: catálogo exacto de roles y estados `PENDING_CUTOVER`, `SOURCE_BRIDGE_HOLD`, `CONFIGURED_MAIN`; `scripts/rc6_workflow_authority_guard.py` antes del build y aceptación docs en candidato de seis workflows. Puente main requiere catálogo unido, HOLD de todas las rutas host/PPI retiradas y verificación independiente posterior de credenciales y reruns históricos. Guard RCA exige seis controles y recibo físico positivos; ningún GO automático.
 - TEST: 598 pruebas +172 subpruebas locales, cero fallos/skips (tree `d3b2917c6391dfb139101e1017ad6d587ac82118` previo a esta nota), [recibo](https://github.com/mbalbo2023/Porota-trading/blob/0674ae95998badd0211c2a32266536a0eed83870/docs/audit/handoff_2026-12-26_323/followup-proposals/rc6_devops_integrated_local_summary_v3.json). [PR #1432](https://github.com/mbalbo2023/Porota-trading/pull/1432), [CI #1389](https://github.com/mbalbo2023/Porota-trading/actions/runs/52041719063) 2676 pruebas +2794 subpruebas sin omisiones, scope control-plane.
 - Estado DESARROLLADO (guard seis workflows), EN_GITHUB (prep DRAFT), NO_VERIFICADO (unión completa, exclusividad remota, arquitectura simplificada, artefacto/runtime). La admisión de release requiere cerrar ingeniería primero.
+
+## Retirement boundary — legacy PPI Watch publication (SOURCE_ONLY)
+
+[RCA/owner boundary #1093/8110710042](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110710042).
+The old #322 source producer (`dbcc2dac8dd5c522cc57ffbcb2d1f98d6997607e`)
+was still doing read-only `systemctl` discovery on the verified publisher's
+default path, although PPI Watch is retired. A zero-match synthetic run on the
+exact old source produced `INCOMPLETE` and only `PPI_WATCH_NO_VERIFICADO`; its
+otherwise identical explicit skipped run was `COMPLETE`. This proves the
+source-level false scope gap and query attempt, not the physical absence of a
+unit, nor the cause of any previous timer exit1. Fix: remove the executable
+probe, enforce nested contract v2 retired/no-query/no-mutation, keep the
+compatible wire enum `NO_VERIFICADO` with explicit
+`RETIRED_NOT_QUERIED_BY_POLICY` and no operational gap. Keep all historical
+v1 states under pinned receipt validation without reproducing the query. Guard
+and regressions: default/legacy CLI and injected/tampered policy deny process
+execution and false absence; historical and current pinned receivers preserve
+semantics; real PAPER/DB/provenance blockers remain. Exact historical synthetic
+fixture SHA256 `c38c4e47973eed05bbb64dd26adb9d08e61a4478b98259f2107dea0ca1e634d5`.
+This change is local candidate preparation, not runtime validation; IOL native
+identity and orders routes untouched. Physical publication success and timer
+behavior still require the later authorized audit.

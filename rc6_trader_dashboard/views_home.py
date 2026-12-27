@@ -60,20 +60,20 @@ def paper_close_card(now):
     from ak_byma_calendar import ANIOS_AUDITADOS, es_dia_habil_operativo
     from co_market_sessions_hf6 import BYMA_PAPER_SPOT, TZ
 
-    title = "Cierre de rueda PAPER"
+    title = "Cierre de rueda spot BYMA (PAPER)"
     local = now.astimezone(TZ)
     day = local.date()
     if day.year not in ANIOS_AUDITADOS:
-        return metric(title, None, reason="El calendario PAPER no acredita el año de esta rueda.")
+        return metric(title, None, reason="El calendario spot BYMA no acredita el año de esta rueda.")
     if not es_dia_habil_operativo(day):
-        return metric(title, "Sin rueda", "Día inhábil para el simulador spot.")
+        return metric(title, "Sin rueda", "Día inhábil para spot BYMA; otras familias tienen sus propias ventanas.")
     closing = datetime.combine(day, BYMA_PAPER_SPOT.regular_close, TZ)
-    stamp = clock_text(closing)
+    stamp = f"{clock_text(closing)} · Horario regular spot BYMA; otras familias tienen sus propias ventanas."
     if local >= closing:
-        return metric(title, "Rueda PAPER cerrada", stamp)
+        return metric(title, "Rueda spot PAPER cerrada", stamp)
     opening = datetime.combine(day, BYMA_PAPER_SPOT.regular_open, TZ)
     if local < opening:
-        return metric(title, "Rueda PAPER pendiente", stamp)
+        return metric(title, "Rueda spot PAPER pendiente", stamp)
     minutes = int((closing - local).total_seconds()) // 60
     return metric(title, f"{minutes // 60} h {minutes % 60:02d} min", stamp)
 
@@ -102,11 +102,16 @@ def attention(p, positions, daily_risk=None):
     alerts = []
     # Put safety and primary-source uncertainty before per-position detail so
     # the five-item preview cannot hide a current operational incident.
-    iol_profile = getattr(p, "market_provider", "PPI") == "IOL_REST"
+    from rc6_operational_market_profile import current_source_scope
+    native_scope = current_source_scope(p.now)
+    provider = getattr(p, "market_provider", UNKNOWN if native_scope else "PPI")
+    iol_profile = provider == "IOL_REST"
+    legacy_replay = not native_scope and provider == "PPI"
     if iol_profile and getattr(p, "selection_due", False) and p.paper_selection.get("state") != "PAPER_OPERATIONAL_SELECTION":
         alerts.append(("Selección operativa PAPER sin corte vigente", "Ver corte", "/en-vivo/capacidad"))
-    market = p.store.query("SELECT state,checked_at FROM api_health WHERE component=? LIMIT 1",
-                           ("IOL_REST_MARKETDATA" if iol_profile else "PPI_PRODUCTION_MARKETDATA",))
+    market = (p.store.query("SELECT state,checked_at FROM api_health WHERE component=? LIMIT 1",
+                            ("IOL_REST_MARKETDATA" if iol_profile else "PPI_PRODUCTION_MARKETDATA",))
+              if iol_profile or legacy_replay else [])
     health = market[0] if market else {}
     check_current = freshness(health.get("checked_at"), p.now, 180) == "FRESH"
     if iol_profile:
@@ -121,12 +126,15 @@ def attention(p, positions, daily_risk=None):
             data_label = (f"último negocio fresco · {clock_text(sample.get('provider_clock'))}"
                           if sample_current else "último negocio sin vigencia acreditada")
             alerts.append((f"IOL REST · {health_label} · {data_label}", "IOL REST", "/en-vivo/fuentes"))
-    elif not check_current or health.get("state") != "VERDE":
-        alerts.append(("PPI market data sin verificación fresca", "PPI", "/sistema/integraciones"))
+    elif legacy_replay:
+        if not check_current or health.get("state") != "VERDE":
+            alerts.append(("PPI market data sin verificación fresca", "PPI", "/sistema/integraciones"))
+    else:
+        alerts.append(("Fuente operativa sin configuración acreditada", "Integraciones", "/sistema/integraciones"))
     if iol_profile and p.iol_authentication.get("state") != "VERDE":
         alerts.append((p.iol_authentication.get("reason") or "Autenticación IOL REST sin vigencia acreditada",
                        "IOL REST", "/sistema/integraciones"))
-    if not iol_profile and p.runtime.get("ppi_auth") != "OK":
+    if legacy_replay and p.runtime.get("ppi_auth") != "OK":
         alerts.append(("Autenticación PPI sin estado OK", "PPI", "/sistema/integraciones"))
     if p.runtime["heartbeat_freshness"] != "FRESH":
         alerts.append(("Heartbeat runtime sin verificación fresca", "Workers", "/sistema/workers"))

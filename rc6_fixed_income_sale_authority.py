@@ -21,7 +21,7 @@ from rc6_fixed_income_iol_evidence import (
     iol_native_book_fields, iol_quote_book_fields, iol_reviewed_policy,
 )
 import rc6_paper_causal_decision_receipt as causal
-from rc6_ppi_shared_feed import NATIVE_READ_SCHEMA, ReadOnlyUnixFeedClient, _sha as native_sha
+from rc6_readonly_unix_transport import _sha as native_sha
 
 
 SALE_FAMILIES = frozenset({"BONOS", "LETRAS", "OBLIGACIONES"})
@@ -253,6 +253,11 @@ def native_book_fields(receipt, identity):
         if receipt.get("consumer") != "exit_reader":
             raise ValueError("FI_IOL_BOOK_NOT_EXIT_READER")
         return iol_native_book_fields(receipt, identity)
+    if not isinstance(receipt, dict) or receipt.get("source") != "PPI":
+        raise ValueError("FI_MARKET_SALE_NATIVE_BOOK_INVALID")
+    # A retained PPI receipt has its own frozen wire schema; it is archival
+    # parsing only. Native IOL never imports this historical route.
+    from rc6_ppi_shared_feed import NATIVE_READ_SCHEMA
     from bf_production_paper_observer import _level, _levels
 
     if (not isinstance(receipt, dict) or receipt.get("schema") != NATIVE_READ_SCHEMA
@@ -358,7 +363,13 @@ def _read_first_book2(db_path, intent, cut_at, cut_ns):
         client = IOLGatewayClient(socket_path=iol_gateway_socket_path(db_path), timeout_seconds=2)
         client.owner_status()
         return client.first_sale_book2(book1, cutoff_at=cut_at, cutoff_ns=cut_ns)
+    if (book1.get("source") != "PPI"
+            or os.getenv("POROTA_RC6_MARKET_PROVIDER", "").strip().upper() == IOL_PROVIDER):
+        raise ValueError("FI_MARKET_SALE_ACTIVE_PROVIDER_MISMATCH")
+    # Historical fixture lane only; preserve its original transport/wire
+    # behavior without importing it for active IOL.
     from rc6_ppi_gateway_reader_adapter import gateway_socket_path
+    from rc6_ppi_shared_feed import ReadOnlyUnixFeedClient
 
     client = ReadOnlyUnixFeedClient(socket_path=gateway_socket_path(db_path), timeout_seconds=2)
     status = client.owner_status()

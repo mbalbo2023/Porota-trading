@@ -15,19 +15,53 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 from scripts.rc6_ci_shard_quorum import manifest, ShardQuorumRed, _NODEID_REASON_CODES
 
 
 PROPERTY = "rc6_nodeid_sha256"
+FAILURE_DETAIL_LIMIT = 32
+# Only fixed local SDK scope guard codes; never an exception message from
+# arbitrary test/plugin code or an untrusted path/credential.
+SDK_SCOPE_FINISH_REASONS = frozenset({
+    "SDK_ACTIVE_OVERLAY_PATH", "SDK_ACTIVE_DISTRIBUTION_PRESENT",
+    "SDK_ACTIVE_MODULE_PRESENT", "SDK_SCOPE_INVALID",
+    "SDK_ARCHIVE_OVERLAY_REQUIRED", "SDK_ARCHIVE_DISTRIBUTION_SCOPE",
+    "SDK_ARCHIVE_MODULE_SCOPE", "SDK_SCOPE_RECEIPT_TARGET",
+})
 _LAST_ACTIVE_MODULE = None
 
 
 def _enabled() -> bool:
     return os.environ.get("RC6_CI_IDENTITY_PROOF") == "1"
+
+
+def pytest_configure(config):
+    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE"):
+        from scripts.rc6_ci_sdk_partition import begin_scope
+        begin_scope()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    # Prove SDK custody on an ordinary RED session as well as a GREEN one.
+    # An exit 1 is never promoted; the receipt merely permits the governed
+    # serial diagnostic scan to continue safely to other isolated subsets.
+    if _enabled() and os.environ.get("RC6_CI_SDK_SCOPE") and int(exitstatus) in (0, 1):
+        from scripts.rc6_ci_sdk_partition import finish_scope
+        try:
+            finish_scope()
+        except Exception as error:
+            # Pytest can exit 1 from sessionfinish without invoking either
+            # pytest_exception_interact or pytest_internalerror. Preserve a
+            # bounded source-only diagnostic and the original nonzero exit.
+            _record_internalerror(SimpleNamespace(type=type(error), value=error),
+                                  phase="sessionfinish")
+            raise
 
 
 def nodeid_digest(nodeid: str) -> str:
@@ -54,16 +88,74 @@ def pytest_runtest_logstart(nodeid, location):
 
 
 
+def _publish_failure_record(path, receipt):
+    """Atomically keep the first typed record at an owner-only destination."""
+    staged = None
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
+            return
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=".rc6-failure-", delete=False) as output:
+            staged = Path(output.name)
+            os.chmod(staged, 0o600)
+            json.dump(receipt, output, sort_keys=True, separators=(",", ":"))
+            output.write("\n")
+        os.link(staged, path)
+    except Exception:
+        # Diagnostic capture cannot change pytest's outcome or expose data.
+        pass
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _publish_per_test_failure(directory, report, receipt):
+    """One bounded, private record per static test base (never parameters)."""
+    nodeid = getattr(report, "nodeid", None)
+    if not isinstance(nodeid, str):
+        return
+    parts = nodeid.split("[", 1)[0].split("::")
+    if len(parts) < 2:
+        return
+    base = parts[0] + "::" + parts[-1]
+    if (not re.fullmatch(
+            r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}", base)
+            or ".." in Path(parts[0]).parts):
+        return
+    try:
+        root = Path(directory)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return
+        # The sole pytest child owns this private directory. The same base,
+        # including a later parameter/phase, must not replace the first.
+        path = root / (nodeid_digest(base) + ".json")
+        if path.exists() or path.is_symlink():
+            return
+        with os.scandir(root) as entries:
+            for index, _ in enumerate(entries):
+                if index >= FAILURE_DETAIL_LIMIT - 1:
+                    return
+        _publish_failure_record(path, {**receipt, "test_base": base})
+    except (OSError, ValueError, TypeError):
+        return
+
+
 def pytest_exception_interact(node, call, report):
-    """Keep only first failed pytest phase, exception type, and safe coordinate.
+    """Keep first failed phase and bounded per-test safe coordinate records.
 
     This is source-only evidence, not an authority to skip any failing nodeid.
     Neither traceback strings nor assertion values enter the sidecar.
     """
     target = os.environ.get("RC6_CI_FAILURE_PATH", "")
-    if not (_enabled() and target and getattr(report, "failed", False)):
+    directory = os.environ.get("RC6_CI_FAILURES_DIR", "")
+    if not (_enabled() and (target or directory) and getattr(report, "failed", False)):
         return
-    staged = None
     try:
         failure = getattr(call, "excinfo", None)
         if failure is None:
@@ -127,34 +219,21 @@ def pytest_exception_interact(node, call, report):
                         except (OSError, ValueError, RuntimeError):
                             pass
                     cause_tb = cause_tb.tb_next
-        path = Path(target)
-        if path.is_symlink() or path.parent.is_symlink() or not path.parent.is_dir():
-            return
-        with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent,
-                prefix=".rc6-failure-", delete=False) as output:
-            staged = Path(output.name)
-            os.chmod(staged, 0o600)
-            json.dump(receipt, output, sort_keys=True, separators=(",", ":"))
-            output.write("\n")
-        # First failure wins; later failures cannot overwrite attribution.
-        os.link(staged, path)
-    except (FileExistsError, Exception):
+        if target:
+            _publish_failure_record(Path(target), receipt)
+        if directory:
+            _publish_per_test_failure(directory, report, receipt)
+    except Exception:
         # This hook cannot cause an additional CI failure or print private data.
         pass
-    finally:
-        if staged is not None:
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 def pytest_internalerror(excrepr, excinfo):
-    """Persist a PRIVATE sanitized pytest INTERNAL_ERROR cause, fail-closed.
+    """Persist a PRIVATE sanitized pytest INTERNAL_ERROR cause, fail-closed."""
+    _record_internalerror(excinfo)
 
-    Never copy raw traceback, credentials, parameters or node IDs. The hook
-    itself must not create another Python exception during emergency handling.
-    """
+
+def _record_internalerror(excinfo, *, phase=None):
+    """Never copy raw traceback, credentials, parameters or node IDs."""
     target = os.environ.get("RC6_CI_INTERNAL_ERROR_PATH", "")
     if not (_enabled() and target):
         return
@@ -169,6 +248,11 @@ def pytest_internalerror(excrepr, excinfo):
         # Reuse an existing fixed reason identifier, not arbitrary exception
         # text or private nodeid values. Do not relax any length/UTF8 rule.
         error = getattr(excinfo, "value", None)
+        if phase == "sessionfinish":
+            receipt["phase"] = phase
+            from scripts.rc6_ci_sdk_partition import SDKPartitionError
+            if isinstance(error, SDKPartitionError) and str(error) in SDK_SCOPE_FINISH_REASONS:
+                receipt["sdk_scope_reason"] = str(error)
         if isinstance(error, ShardQuorumRed):
             marker = "RC6_SHARD_QUORUM_RED:"
             msg = str(error)

@@ -12,7 +12,7 @@ from co_market_sessions_hf6 import byma_paper_spot_phase
 
 DAY = '2026-12-23'
 EPOCH = 'a'*64
-CLOSED = datetime(2026,12,23,12,29,tzinfo=timezone.utc)
+CLOSED = datetime(2026,12,23,21,23,tzinfo=timezone.utc)
 A3_PREOPEN = datetime(2026,12,23,12,30,tzinfo=timezone.utc)
 POST_SPOT = datetime(2026,12,23,20,10,tzinfo=timezone.utc)
 US_ONLY = datetime(2026,12,8,18,0,tzinfo=timezone.utc)

@@ -25,8 +25,8 @@ def _legacy(path):
 
 def test_migrate_and_reconstruct_exact(tmp_path):
     db=tmp_path/'legacy.db'; _legacy(db)
-    env={'PPI_HISTORY_RAW_STORAGE_MODE':'EXTERNAL_EXACT_V1',
-         'PPI_HISTORY_EVIDENCE_ROOT':str(tmp_path/'evidence')}
+    env={'POROTA_ARCHIVE_HISTORY_STORAGE_MODE':'EXTERNAL_EXACT_V1',
+         'POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT':str(tmp_path/'evidence')}
     result=m.migrate_legacy(str(db), env, progress_every=0)
     assert result['checked']==3
     assert result['missing']==0
@@ -38,8 +38,8 @@ def test_migrate_and_reconstruct_exact(tmp_path):
 
 
 def test_future_write_roundtrips_without_legacy_db(tmp_path):
-    env={'PPI_HISTORY_RAW_STORAGE_MODE':'EXTERNAL_EXACT_V1',
-         'PPI_HISTORY_EVIDENCE_ROOT':str(tmp_path/'evidence')}
+    env={'POROTA_ARCHIVE_HISTORY_STORAGE_MODE':'EXTERNAL_EXACT_V1',
+         'POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT':str(tmp_path/'evidence')}
     wrapper={'symbol':'AL30','asset_class':'BONOS','settlement':'A-24HS',
              'date_from':'2026-01-01','date_to':'2026-09-01','metadata':{},
              'valid_rows':1,'payload_json':'[{"price":1.25, "date":"2026-09-01"}]'}
@@ -49,3 +49,17 @@ def test_future_write_roundtrips_without_legacy_db(tmp_path):
     with sqlite3.connect(m.manifest_path(env)) as c:
         row=c.execute('select wrapper_json,inner_sha256 from exact_attempts_v1').fetchone()
     assert m.reconstruct(row[0],row[1],env)==m.canonical(wrapper)
+
+
+def test_retired_config_environment_does_not_select_or_move_archive(tmp_path):
+    import fa_raw_evidence_store_rc6 as legacy_archive
+    retired = {"PPI_HISTORY_RAW_STORAGE_MODE": "EXTERNAL_EXACT_V1",
+               "PPI_HISTORY_EVIDENCE_ROOT": str(tmp_path / "untrusted"),
+               "PPI_HISTORY_COORDINATOR_MODE": "EXTERNAL_V1",
+               "DATA_DIR": str(tmp_path / "data")}
+    assert not m.enabled(retired)
+    assert m.root(retired) == tmp_path / "data/evidence/ppi_history_exact_v1"
+    assert legacy_archive.raw_storage_mode(retired) == legacy_archive.LEGACY
+    assert legacy_archive.coordinator_mode(retired) == legacy_archive.LEGACY
+    assert legacy_archive.evidence_root(retired) == tmp_path / "data/evidence/ppi_history_v1"
+    assert not (tmp_path / "untrusted").exists()

@@ -33,6 +33,29 @@ EXPLICIT_ROLE_REASON={
     "rc6_contract_dom_importer":"Importer DOM RC6 invocado por el wrapper host Contract Evidence para materializar evidencia PPI_AUTHENTICATED_WEB sanitizada; no posee capacidad de órdenes.",
 }
 
+_ASCII_WORD = re.compile(r'[A-Za-z0-9_]+')
+
+def _reference_index(modules):
+    words = set()
+    fallback = {}
+    for mod in modules:
+        if _ASCII_WORD.fullmatch(mod):
+            words.add(mod)
+        else:
+            # Preserve the old literal matcher for non-ASCII or punctuated
+            # stems. Python's Unicode word boundaries would change the census.
+            fallback[mod] = re.compile(
+                r'(?<![A-Za-z0-9_])' + re.escape(mod) + r'(?:\.py)?(?![A-Za-z0-9_])')
+    return words, fallback
+
+def _referenced_modules(text, words, fallback):
+    # For an ASCII word stem the historic regex matches precisely one maximal
+    # ASCII word token. The optional .py may be omitted (or backtracked), so
+    # even a following .py<word> never changes whether the stem was referenced.
+    found = words.intersection(_ASCII_WORD.findall(text))
+    found.update(mod for mod, pattern in fallback.items() if pattern.search(text))
+    return found
+
 def build(root=ROOT):
     root=Path(root); modules={p.stem:p for p in root.glob('*.py') if p.name!='__init__.py'}
     imported_by=defaultdict(set); imports=defaultdict(set)
@@ -49,11 +72,12 @@ def build(root=ROOT):
                 name=n.module.split('.')[0]
                 if name in modules: imports[mod].add(name); imported_by[name].add(mod)
     text_refs=defaultdict(set)
+    words, fallback = _reference_index(modules)
     for p in list((root/'scripts').glob('*'))+list((root/'systemd').glob('*'))+list((root/'tests').glob('*.py')):
         if not p.is_file(): continue
         txt=p.read_text(encoding='utf-8',errors='replace')
-        for mod in modules:
-            if re.search(r'(?<![A-Za-z0-9_])'+re.escape(mod)+r'(?:\.py)?(?![A-Za-z0-9_])',txt): text_refs[mod].add(str(p.relative_to(root)))
+        for mod in _referenced_modules(txt, words, fallback):
+            text_refs[mod].add(str(p.relative_to(root)))
     entry={'o_dashboard','bf_production_paper_observer','bg_paper_dashboard','entrypoint'}
     runtime=set(); stack=list(entry & modules.keys())
     while stack:

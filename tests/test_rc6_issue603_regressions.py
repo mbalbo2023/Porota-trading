@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,8 +147,14 @@ consolidate(sys.argv[1],sys.argv[2],as_of=sys.argv[3],free_bytes=RESERVE,before_
 
 def test_eod_combined_near_deadline_stages_exceed_old_service_budget_safely(source,tmp_path,monkeypatch):
     sample(source)
-    clock=local.time.monotonic;origin=clock();shift=[0]
-    monkeypatch.setattr(local.time,'monotonic',lambda:clock()+shift[0])
+    # Exercise exact, independent stage budgets, not the CI runner's
+    # scheduling latency. A real monotonic clock plus injected elapsed time
+    # could exhaust the intended 0.2 s source margin / 0.5 s COLD margin
+    # under contention, despite the production deadline working correctly.
+    # Patch only the archive's clock dependency (SQLite remains real), not
+    # time.monotonic globally for unrelated tests or threads.
+    shift=[0.0]
+    monkeypatch.setattr(local,'time',SimpleNamespace(monotonic=lambda:shift[0]))
     admission=local._runtime_block;calls=[0]
     def runtime(read,at):
         result=admission(read,at);calls[0]+=1
@@ -162,7 +169,8 @@ def test_eod_combined_near_deadline_stages_exceed_old_service_budget_safely(sour
     result=local.consolidate(source.path,tmp_path/'cold.db',as_of=NOW,
         free_bytes=local.RESERVE,before_commit=publication)
     assert result['state']=='LOCAL_EOD_READY' and result['imported']==1
-    assert 30<local.time.monotonic()-origin<45
+    assert local.time.monotonic()==pytest.approx(32.5)
+    assert 30<local.time.monotonic()<45
 
 
 def test_eod_backlog_is_success_only_after_committed_batch(monkeypatch,capsys):

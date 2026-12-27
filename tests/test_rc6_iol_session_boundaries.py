@@ -48,10 +48,11 @@ def test_december_limited_and_closed_sessions_by_exact_key():
         for family, expected in (("ACCIONES", equities), ("CEDEARS", equities), ("BONOS", bonds),
                                  ("LETRAS", bonds), ("OBLIGACIONES", bonds), ("OPCIONES", options)):
             assert windows.is_verified_t1_reference_window(instant, family=family, market="BYMA",
-                settlement="A-24HS", settlement_source="PPI_FIELD") is expected
-        for term, source in (("INMEDIATA", "PPI_FIELD"), ("A-24HS", "REQUEST_CANDIDATE")):
+                settlement="A-24HS", native_receipt=True) is expected
+        for term, source, proven in (("INMEDIATA", "", True), ("A-24HS", "PPI_FIELD", False),
+                                      ("A-24HS", "REQUEST_CANDIDATE", False)):
             assert not windows.is_verified_t1_reference_window(instant, family="ACCIONES", market="BYMA",
-                settlement=term, settlement_source=source)
+                settlement=term, settlement_source=source, native_receipt=proven)
     for day in (7, 8):
         assert not es_dia_habil_operativo(at(day, 12).date())
         assert not byma_paper_spot_open(at(day, 12))
@@ -156,13 +157,23 @@ def test_timer_through_collector_publication_and_attributed_http(tmp_path, tmp_p
                                                                day, hour, minute):
     market, db = tmp_path / "market", tmp_path / "catalog.db"
     market.mkdir()
+    from rc6_iol_catalog_receipt import CatalogReceipt, persist
+    when = at(day, hour, minute)
+    received = when - timedelta(hours=20)
+    lineage = (received - timedelta(seconds=1)).isoformat()
     with sqlite3.connect(db) as con:
         con.execute("CREATE TABLE financial_instrument_catalog(ticker, instrument_type, market, currency, "
-                    "settlement, settlement_source, status)")
-        con.executemany("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?)", [
-            (*GGAL, "PPI_FIELD", "AVAILABLE"),
-            ("CI", *GGAL[1:4], "INMEDIATA", "PPI_FIELD", "AVAILABLE"),
-            ("UNVERIFIED", *GGAL[1:], "REQUEST_CANDIDATE", "AVAILABLE")])
+                    "settlement, settlement_source, status, last_seen_at)")
+        con.executemany("INSERT INTO financial_instrument_catalog VALUES(?,?,?,?,?,?,?,?)", [
+            (*GGAL, "PPI_FIELD", "AVAILABLE", lineage),
+            ("CI", *GGAL[1:4], "INMEDIATA", "PPI_FIELD", "AVAILABLE", lineage),
+            ("UNVERIFIED", *GGAL[1:], "PPI_FIELD", "AVAILABLE", lineage)])
+        con.execute("""CREATE TABLE iol_catalog_receipts(
+            ticker, instrument_type, market, currency, settlement, asset_received_at,
+            settlement_received_at, asset_sha256, settlement_sha256, rejected_at,
+            PRIMARY KEY(ticker,instrument_type,market,currency,settlement))""")
+        persist(con, CatalogReceipt(GGAL, received.isoformat(), received.isoformat(),
+                                    "a"*64, "b"*64), when)
     monkeypatch.setattr(collector, "DEFAULT_ROOT", market)
     monkeypatch.setattr(collector, "DEFAULT_DB", str(db))
     monkeypatch.setattr(collector, "_primary_snapshot", lambda: ({}, {}))

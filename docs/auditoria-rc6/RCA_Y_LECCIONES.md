@@ -14,12 +14,36 @@
 | Fanout del puente #1433: 15 checks antiguos fallidos, 24 instancias / 23 nodos distintos ([RCA](https://github.com/mbalbo2023/Porota-trading/pull/1433#issuecomment-8109973602)) | Los mismos tests históricos se ejecutaban en la CI central y en 22 workflows PR/push redundantes contra un árbol nuevo para otro plano de control. | #1434 particiona los 41 nodos exactos y conserva su ejecución en el árbol inmutable; #1435 verifica la convergencia con sólo tres runs y sin skips. El catálogo compacto amplía el inventario exacto a 104 nodos; conserva pruebas históricas, no confunde el resultado con aplicación o runtime. |
 | Atestación de ownership #1454 ([run RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755710/job/160934531789), [CI central GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755723)) | El checkout superficial del trusted base no contiene el blob histórico df91d7de2f792e7c88f3093f3f1e2d1069e21ac7; el test de catálogo 36 pide historia antes de validar el ownership. No es una falla de permisos ni de la aplicación. | Resolver la dependencia por checkout histórico de commit/árbol exactos, verificación de integridad y regresión de checkout limpio; no desactivar el control ni modificar la evidencia previa. Estado: RED del intento original; reproducción en checkout shallow real (17/18 + 17 gobernanza, 1 error), corrección local 18/18 + 17/17 en la misma base shallow con historia exacta; 86 pruebas y 125 subtests locales. Python 3.11 y lock verificable alineados con CI. Falta nuevo recibo GitHub de ambos checks. |
 | Limpieza de refs ([verificación](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110633953)) | La antigüedad, una coincidencia de nombre o ser ancestro no bastan para descartar un ref de custodia. | Conservar anclaje al mismo SHA, comprobar consumidores/PR/runs, proteger evidencia única, excluir REVIEW/protegidas y verificar por API después de borrar. Diez aliases retirados; consumidores externos no indexados y artefactos expirados no acreditados. |
+| PPI retirado seguía produciendo falso gap ([RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110710042)) | El publicador por defecto enumeraba un servicio fuera de alcance; cero coincidencias causaba INCOMPLETE, aun cuando el resto del bundle estaba completo. Reproducción del productor #322 con fixtures, no una lectura física nueva. | Eliminación de llamada y lógica de enumeración activa, compatibilidad de recibos v1 y nuevo contrato nested v2 RETIRED_NOT_QUERIED_BY_POLICY, rechazo de policy que intenta reactivar, sin inventar ausencia física ni ocultar otros gaps. 104 pruebas locales únicas exitosas; candidato exacto todavía requiere CI y runtime. |
+| Ciclo nuevo en los ejecutores CI ([guard que bloqueó el candidato](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110859218)) | El particionado dual introducía imports recíprocos entre porota_ci y rc6_ci_parallel_runner; el AST guard rechazó dos aristas nuevas antes de CI/Predeploy. | Extraer parser de retiros al módulo neutral rc6_dual_suite_plan. Guard integrado posterior PASS, cero ciclos/aristas nuevas, sin alterar allowlist. La deuda previa de 16 SCC posibles (incluye 2 heredados de main) y 10 aristas directas PAPER→SHADOW no está resuelta. |
+| Bloqueo tipado del control de release sin código admitido (Stage2 local) | El productor de receipt rechazaba la nueva fase DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED antes de escribir su fallo tipado; el lector RCA también tenía una enumeración cerrada. La regresión del productor real lo detectó. | Reconciliar ambas enumeraciones, emitir FAIL antes de subprocess, mantener RCA UNKNOWN hasta causa probada. Prueba del productor, fase-only UNKNOWN y casos negativos del lector: 32 casos focalizados locales y otros tests de productor/guard. No inferir autoridad de promoción a partir de este receipt. |
+| Escáner de secretos frente al corpus de control histórico | 13 detecciones de 8 archivos de tests byte-idénticos al main histórico: cinco cabeceras privadas sintéticas/truncadas, seis canarios no válidos de formato Telegram, dos expresiones Python keyword no literales. No claves reales detectadas en esas coincidencias. | Política exacta por path/bytes/row/kind con digest fijado; cualquier archivo o fila cambiada, ausente o extra, o tamper de policy, falla cerrada. Sin ignorar carpeta tests. 18 regresiones locales y full scan integrado GREEN 2008 textos/13 excepciones exactas/4 binarios excluidos de scanner; extracción offline de esos cuatro revisada sin coincidencias, no equivale a análisis universal de secretos. |
 | Autoridad GitHub distinta de la fuente ([RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8109752899)) | HOLD y main en el árbol nuevo no revocan por sí solos refs antiguos, runs reejecutables ni credenciales de alcance de repositorio. | No autorizar release hasta exclusividad externa, credenciales segregadas, prueba negativa de refs viejos y positiva de main, sin cambios de host fuera del DEPLOY_OWNER. Registro de configuración y evidencia física por separado. BLOQUEADO. |
 
 El resultado de una CI no equivale a Predeploy, aprobación de un artefacto o
 validación física: no trasladar resultados al SHA siguiente aunque se parezcan
 los árboles. En particular, no utilizar reintentos de Predeploy para localizar
 errores de tests, scope, runner ni dependencias del repositorio.
+
+### Deuda de separación PAPER/SHADOW (no certificada)
+
+En el candidato de fuente se retiró una arista directa mediante reloj neutral;
+quedan diez. No convertir PASS de no-ampliación en independencia física. El
+censo distingue tres helpers de cálculo/serialización relativamente puros, un
+camino diagnóstico histórico, dos bindings de aprendizaje dentro de la
+transacción de decisión, tres dependencias de contratos/economía (renta fija
+y términos), y el selector PAPER que todavía usa ShadowRuntime para ejecutar
+selección PREOPEN/OPEN. Cohortes: extraer invariantes con paridad exacta;
+aislar diagnóstico histórico; capturar evidencia causal con registro inmutable
+sin importar ni ejecutar aprendizaje; separar DTOs de economía revisada de
+hipótesis; finalmente selector PAPER propietario y kernel neutral. Cada cohorte
+requiere pruebas con SHADOW ausente, envenenado o apagado, mismos inputs, decisión,
+lote/caja/ledger, cronología, restart/cierre, sin escrituras de SHADOW ni nuevas
+consultas a proveedor. Los dos SCC de control heredados conservan ocho aristas:
+sin workflow/systemd consumidor directo, pero algunos tests vigentes de
+custodia/instalación requieren sus módulos; no retirar en forma aislada sin
+transición a archivo histórico exacto y sustituto probado. Estado: pendiente.
+No cambio de host, no nuevos procesos, no resize.
 
 ## Datos, preopen y Gateway del 25/11
 

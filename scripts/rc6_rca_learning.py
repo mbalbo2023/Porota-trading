@@ -8,7 +8,8 @@ proof that two failures have the same root cause.
 Input format: {"schema_version": 1, "events": [structured_event, ...]}.
 No free-text messages, stack traces, account IDs, or runtime data are accepted.
 The registry is a separately reviewed mapping from signatures to RCA, fix,
-guard and regression test; the default registry deliberately has no entries.
+guard and regression test. Provenanced entries require a typed observation;
+matching a symptom does not establish its original or current cause.
 """
 
 from __future__ import annotations
@@ -37,11 +38,17 @@ STATES = frozenset({"PROPUESTO", "DESARROLLADO", "COMMITTEADO",
 EVENT_FIELDS = frozenset({"component", "error_code", "contract_version",
                           "failure_phase", "family", "process_state",
                           "schema_identity", "run_id", "source_sha",
-                          "timestamp_utc", "test_nodeid", "evidence_sha256"})
+                          "timestamp_utc", "test_nodeid", "evidence_sha256", "receipt_provenance", "pytest_failure"})
 REQUIRED_EVENT_FIELDS = frozenset({"component", "failure_phase", "run_id",
                                    "source_sha", "timestamp_utc"})
 REGISTRY_FIELDS = frozenset({"fingerprint", "rca_id", "fix_commit_sha",
                              "guard_path", "test_path", "evidence_state"})
+DIMENSION_FIELDS = frozenset({"component", "error_code", "contract_version", "failure_phase",
+                              "family", "process_state", "schema_identity"})
+TYPED_PROVENANCE_KEYS = frozenset({"schema", "job_id", "run_attempt", "source_tree", "image_id"})
+RECEIPT_SCHEMAS = frozenset({"porota.rootless.deploy.v1", "porota.code-tests.v1"})
+HISTORY_KEYS = frozenset({"schema", "run_id", "run_attempt", "job_id", "source_sha", "source_tree",
+                          "image_id", "review_comment_id", "fix_pr", "successor_run_id"})
 REGISTRY_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -79,6 +86,96 @@ def _utc(value: object) -> tuple[str, str]:
     return iso_utc, source.astimezone(ART).isoformat()
 
 
+def _positive(value: object, ceiling: int = 10**17) -> int:
+    if type(value) is not int or not 0 < value < ceiling:
+        _reject()
+    return value
+
+
+def _receipt_provenance(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) != TYPED_PROVENANCE_KEYS:
+        _reject()
+    schema = value["schema"]
+    if not isinstance(schema, str) or schema not in RECEIPT_SCHEMAS:
+        _reject()
+    return {"schema": schema, "job_id": _positive(value["job_id"]),
+            "run_attempt": _positive(value["run_attempt"], 10**6),
+            "source_tree": _hex(value["source_tree"], 40),
+            "image_id": _checked(value["image_id"], r"sha256:[0-9a-f]{64}", limit=71)}
+
+
+PYTEST_SUBSET_SCOPES = frozenset({"ACTIVE", "ARCHIVE_FIXTURES", "ALL"})
+PYTEST_PHASES = frozenset({"setup", "call", "teardown", "collect"})
+PYTEST_BASE_PATTERN = r"tests/[A-Za-z0-9_./-]{1,220}\.py::test_[A-Za-z0-9_]{1,120}"
+PYTEST_DETAIL_FIELDS = frozenset({"test_base", "exception_type", "phase",
+                                  "source_file", "source_line", "origin_file", "origin_line",
+                                  "cause_exception_type", "cause_origin_file", "cause_origin_line"})
+PYTEST_SUBSET_FIELDS = frozenset({"scan_complete", "subset_index", "subset_scope",
+                                  "completed_failed_subset", "failed_test_bases_truncated"})
+
+
+def _relative_python_file(value: object, *, source=False, origin=False) -> str:
+    path = _checked(value, r"[A-Za-z0-9_./-]{1,220}\.py", limit=224)
+    if (path.startswith("/") or any(part in {"", ".", ".."} for part in path.split("/"))
+            or source and not path.startswith("tests/")
+            or origin and path.startswith("tests/")):
+        _reject()
+    return path
+
+
+def _pytest_base(value: object) -> str:
+    base = _checked(value, PYTEST_BASE_PATTERN, limit=360)
+    _relative_python_file(base.split("::", 1)[0], source=True)
+    return base
+
+
+def _pytest_failure(value: object) -> dict:
+    """Static typed source coordinates, not pytest nodeid params or traceback."""
+    if (not isinstance(value, dict) or not PYTEST_SUBSET_FIELDS <= value.keys()
+            or set(value) - (PYTEST_SUBSET_FIELDS | PYTEST_DETAIL_FIELDS)):
+        _reject()
+    if any(type(value[k]) is not bool for k in
+           ("scan_complete", "completed_failed_subset", "failed_test_bases_truncated")):
+        _reject()
+    index = value["subset_index"]
+    scope = value["subset_scope"]
+    if type(index) is not int or not 0 <= index < 64 or not isinstance(scope, str) or scope not in PYTEST_SUBSET_SCOPES:
+        _reject()
+    if value["scan_complete"] and not value["completed_failed_subset"]:
+        _reject()
+    result = {k: value[k] for k in PYTEST_SUBSET_FIELDS}
+    if "test_base" not in value:
+        if set(value) & PYTEST_DETAIL_FIELDS:
+            _reject()
+        return result  # subset RED without typed source details
+    if not value["completed_failed_subset"]:
+        _reject()
+    result["test_base"] = _pytest_base(value["test_base"])
+    if "exception_type" not in value or "phase" not in value:
+        if set(value) & (PYTEST_DETAIL_FIELDS - {"test_base"}):
+            _reject()
+        return result  # failed selected base, no exception/phase attestation
+    result["exception_type"] = _checked(value["exception_type"], r"[A-Za-z_][A-Za-z0-9_]{0,79}", limit=80)
+    if not isinstance(value["phase"], str) or value["phase"] not in PYTEST_PHASES:
+        _reject()
+    result["phase"] = value["phase"]
+    if "cause_exception_type" in value:
+        result["cause_exception_type"] = _checked(value["cause_exception_type"], r"[A-Za-z_][A-Za-z0-9_]{0,79}", limit=80)
+    for prefix in ("source", "origin", "cause_origin"):
+        filekey, linekey = prefix + "_file", prefix + "_line"
+        if filekey in value or linekey in value:
+            if (filekey not in value or linekey not in value
+                    or prefix == "cause_origin" and "cause_exception_type" not in result):
+                _reject()
+            line = value[linekey]
+            if type(line) is not int or not 1 <= line <= 10_000_000:
+                _reject()
+            result[filekey] = _relative_python_file(value[filekey],
+                source=prefix == "source", origin=prefix == "origin")
+            result[linekey] = line
+    return result
+
+
 def _event(event: object) -> tuple[dict, dict]:
     if not isinstance(event, dict) or not REQUIRED_EVENT_FIELDS <= event.keys():
         _reject()
@@ -108,6 +205,24 @@ def _event(event: object) -> tuple[dict, dict]:
     if digest is not None:
         digest = _hex(digest, 64)
 
+    provenance = None
+    if "receipt_provenance" in event:
+        provenance = _receipt_provenance(event["receipt_provenance"])
+        if digest is None:
+            _reject()
+
+    pytest_failure = None
+    if "pytest_failure" in event:
+        # These source-only records attest symptoms, not cause codes. Do not
+        # let even a future registry turn a generic exception into a match.
+        if (provenance is None or provenance["schema"] != "porota.code-tests.v1"
+                or schema != "porota.code-tests.v1" or component != "predeploy_code_tests"
+                or error_code != "UNKNOWN"):
+            _reject()
+        pytest_failure = _pytest_failure(event["pytest_failure"])
+        if nodeid != pytest_failure.get("test_base"):
+            _reject()
+
     # Preserve distinctions that change meaning (family, process state, schema).
     # Exclude SHA and test name so repeats across releases/tests are visible.
     dimensions = {"component": component, "error_code": error_code,
@@ -128,6 +243,10 @@ def _event(event: object) -> tuple[dict, dict]:
                    "timestamp_utc": when_utc, "timestamp_art": when_art,
                    "test_nodeid_sha256": nodeid_hash,
                    "evidence_sha256": digest}
+    if provenance is not None:
+        observation["receipt_provenance"] = provenance
+    if pytest_failure is not None:
+        observation["pytest_failure"] = pytest_failure
     return {"fingerprint": fingerprint, **dimensions}, observation
 
 
@@ -158,7 +277,7 @@ def _registry(data: object) -> dict[str, dict]:
         _reject()
     indexed = {}
     for raw in entries:
-        if not isinstance(raw, dict) or set(raw) != REGISTRY_FIELDS:
+        if not isinstance(raw, dict) or set(raw) not in (REGISTRY_FIELDS, REGISTRY_FIELDS | {"dimensions", "provenance"}):
             _reject()
         signature = _checked(raw["fingerprint"], r"sha256:[0-9a-f]{64}", limit=71)
         if signature in indexed:
@@ -170,6 +289,26 @@ def _registry(data: object) -> dict[str, dict]:
                  "evidence_state": raw["evidence_state"]}
         if not isinstance(value["evidence_state"], str) or value["evidence_state"] not in STATES:
             _reject()
+        if "provenance" in raw:
+            history = raw["provenance"]
+            dimensions = raw["dimensions"]
+            if (not isinstance(history, dict) or set(history) != HISTORY_KEYS
+                    or not isinstance(dimensions, dict) or set(dimensions) != DIMENSION_FIELDS):
+                _reject()
+            source = _receipt_provenance({key: history[key] for key in TYPED_PROVENANCE_KEYS})
+            prior_sha = _hex(history["source_sha"], 40)
+            prior_run = _positive(history["run_id"])
+            successor = _positive(history["successor_run_id"])
+            if prior_run >= successor or dimensions["error_code"] == "UNKNOWN":
+                _reject()
+            observed, _ = _event({**dimensions, "run_id": prior_run,
+                                  "source_sha": prior_sha, "timestamp_utc": "2000-01-01T00:00:00Z"})
+            if observed["fingerprint"] != signature or dimensions["schema_identity"] != source["schema"]:
+                _reject()
+            value["provenance"] = {**source, "run_id": prior_run, "source_sha": prior_sha,
+                                   "review_comment_id": _positive(history["review_comment_id"]),
+                                   "fix_pr": _positive(history["fix_pr"]),
+                                   "successor_run_id": successor}
         indexed[signature] = value
     return indexed
 
@@ -205,9 +344,16 @@ def analyze(data: object, registry: object | None = None) -> dict:
                 seen.add(key)
                 retained.append(item)
         retained.sort(key=lambda x: (x["timestamp_utc"], x["run_id"],
-                                     x["source_sha"], x["test_nodeid_sha256"] or ""))
+                                     x["source_sha"], x["test_nodeid_sha256"] or "",
+                                     json.dumps(x, sort_keys=True)))
         unique_reports += len(retained)
         match = known.get(fingerprint) if record["signature"]["error_code"] != "UNKNOWN" else None
+        # Historical typed signatures require the same receipt schema and
+        # a bound job/run attempt, not merely a manually supplied symptom.
+        if match and "provenance" in match and not all(
+                item.get("receipt_provenance", {}).get("schema") == match["provenance"]["schema"]
+                and item["evidence_sha256"] is not None for item in retained):
+            match = None
         groups.append({"fingerprint": fingerprint,
                        "dimensions": {k: v for k, v in record["signature"].items()
                                       if k != "fingerprint"},

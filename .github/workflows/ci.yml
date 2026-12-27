@@ -30,6 +30,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Validate repository safety
@@ -54,16 +55,176 @@ jobs:
 
           echo "Infrastructure preflight: OK"
 
+      - name: Verify exact tracked source credential policy
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 -B scripts/porota_secret_scan.py --repo-root .
+
+  product-source:
+    name: Isolated source product regression (no release artifact)
+    runs-on: ubuntu-24.04
+    needs: infrastructure
+    timeout-minutes: 80
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+    steps:
+      - name: Checkout exact candidate source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Identify exact application source scope
+        id: scope
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          if test -f requirements.txt && test -f entrypoint.py; then
+            echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
+          elif test ! -e requirements.txt && test ! -e entrypoint.py; then
+            echo "scope=CONTROL_PLANE_ONLY" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Partial application source"
+            exit 1
+          fi
+
+      - name: Setup locked source regression Python
+        if: steps.scope.outputs.scope == 'APPLICATION'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+
+      - name: Execute exact source product quorum in isolated hosted runner
+        if: steps.scope.outputs.scope == 'APPLICATION'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(python -c 'import platform; print(platform.python_version())')" = 3.12.16
+          repo="$(pwd -P)"
+          sha="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test "$sha" = "$EXPECTED_CANDIDATE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          uid="$(id -u)"; gid="$(id -g)"
+          test "$uid" -gt 0; test "$gid" -gt 0
+          scratch="$(mktemp -d /var/tmp/r6.XXXXXX)"
+          overlay=/run/rc6-archive-sdk
+          overlay_created=false
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if "$overlay_created"; then
+              sudo rm -rf -- "$overlay" || rc=1
+            fi
+            case "$scratch" in /var/tmp/r6.??????) rm -rf -- "$scratch" || rc=1;; *) rc=1;; esac
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          test "$(findmnt -n -o FSTYPE -T "$scratch")" = ext4
+          test "$(df -PB1 "$scratch" | awk 'END {print $4}')" -ge 4697620480
+          mkdir -m 700 "$scratch/home" "$scratch/home/cache" "$scratch/home/config" "$scratch/home/runtime"
+          py="$(command -v python)"
+          pybin="$(dirname "$py")"
+          # Root is used only to configure a transient runner namespace and
+          # drop privileges before invoking candidate Python/compilers.
+          launch() {
+            mode="$1"; shift
+            envargs=(HOME="$scratch/home" PATH="$pybin:/usr/bin:/bin"
+              RUNNER_TEMP="$scratch" TMPDIR="$scratch"
+              GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=mbalbo2023/Porota-trading
+              PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHASHSEED=0 TZ=UTC
+              OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+              XDG_CACHE_HOME="$scratch/home/cache" XDG_CONFIG_HOME="$scratch/home/config"
+              XDG_RUNTIME_DIR="$scratch/home/runtime" MPLCONFIGDIR="$scratch/home/cache"
+              POROTA_MODE=PRODUCTION_PAPER POROTA_EXECUTION_MODE=SIMULATION)
+            drop=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all
+              /usr/bin/env -i "${envargs[@]}")
+            if test "$mode" = offline; then
+              sudo unshare --net --fork /bin/bash -ceu 'ip link set lo up; exec "$@"' bash "${drop[@]}" "$@"
+            elif test "$mode" = download; then
+              sudo "${drop[@]}" "$@"
+            else
+              return 2
+            fi
+          }
+          # Only manifest-pinned input downloads may use the network.
+          launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile runtime --root "$scratch/runtime"
+          launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$scratch/archive"
+          launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile runtime --root "$scratch/runtime"
+          launch offline "$py" -B scripts/porota_dependency_wheelhouse.py build --profile archive --root "$scratch/archive"
+          launch offline "$py" -m venv "$scratch/venv"
+          vpy="$scratch/venv/bin/python"
+          launch offline "$vpy" -m pip uninstall --yes wheel setuptools
+          launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --no-cache-dir -r "$scratch/runtime/hashed.lock" -c requirements.lock.txt
+          launch offline "$vpy" -m pip check
+          launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile runtime
+          # Canonical archival overlay is unique to this disposable runner.
+          test ! -e "$overlay" && test ! -L "$overlay"
+          sudo install -d -m 0755 -o "$uid" -g "$gid" "$overlay"
+          overlay_created=true
+          launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --target "$overlay" -r "$scratch/archive/hashed.lock"
+          launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
+          test -z "$(find "$overlay" -type l -print -quit)"
+          sudo chown -hR root:root "$overlay"
+          sudo chmod -R a-w,a+rX "$overlay"
+          include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
+          launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" rc6_shadow_runtime/_rc6_json_bound.c -o rc6_shadow_runtime/_rc6_json_bound.so
+          launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"
+          echo 'PRODUCT_SOURCE_TESTS=EXECUTED|image=NOT_BUILT|artifact=NOT_CREATED|native_FCI=NOT_EXECUTED|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
+
   application:
     name: Repository tests / application when present
     runs-on: ubuntu-latest
-    needs: infrastructure
+    needs: [infrastructure, product-source]
+    if: ${{ always() }}
     timeout-minutes: 10
     steps:
+      - name: Require infrastructure and source regression success
+        env:
+          INFRA_RESULT: ${{ needs.infrastructure.result }}
+          PRODUCT_RESULT: ${{ needs['product-source'].result }}
+          PRODUCT_SCOPE: ${{ needs['product-source'].outputs.scope }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$INFRA_RESULT" = success
+          test "$PRODUCT_RESULT" = success
+          case "$PRODUCT_SCOPE" in APPLICATION|CONTROL_PLANE_ONLY) ;; *) exit 2;; esac
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - name: Bind control and product source scope
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          PRODUCT_SCOPE: ${{ needs['product-source'].outputs.scope }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          if test -f requirements.txt && test -f entrypoint.py; then
+            test "$PRODUCT_SCOPE" = APPLICATION
+          elif test ! -e requirements.txt && test ! -e entrypoint.py; then
+            test "$PRODUCT_SCOPE" = CONTROL_PLANE_ONLY
+          else
+            exit 2
+          fi
 
       - name: Checkout immutable historical control tests for application-tree transition
         uses: actions/checkout@v4
@@ -101,5 +262,5 @@ jobs:
       - name: Record scope of this result
         run: |
           echo 'CONTROL_PLANE_TESTS=EXECUTED|application_build=NOT_APPLICABLE|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Application-tree transition: historical controls separately tested; no host or product readiness proven.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Application-tree transition: historical controls and source product regression separately tested; no host or release readiness proven.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Release images are built and tested by Predeploy on the application candidate.' >> "$GITHUB_STEP_SUMMARY"

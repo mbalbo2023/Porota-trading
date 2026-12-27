@@ -140,14 +140,14 @@ class ShadowIdleResidencyTests(unittest.TestCase):
                  patch.object(reader, 'read_paper_operational_selection', side_effect=AssertionError('PAPER read forbidden')):
                 runtime.run_worker(root/'paper.db', Stop(), clock_fn=lambda:native_at, downstream_paper=True)
             self.assertEqual(waits, [runtime.POLL_SECONDS]*4)
-            self.assertEqual(trims, [0])
+            self.assertEqual(trims, []) # no analytical worker constructed
 
 
     def test_deferred_receipt_released_before_wait_and_boundary_not_redated(self):
         for crossed in (False, True):
             with self.subTest(crossed=crossed), TemporaryDirectory() as temp:
                 root = Path(temp)
-                closed_at = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)
+                closed_at = datetime(2026, 12, 23, 21, 23, tzinfo=timezone.utc)
                 self.assertTrue(runtime.downstream_learning_closed(closed_at))
                 now = [closed_at]
                 refs, waits, trims, publications = [], [], [], []
@@ -159,7 +159,7 @@ class ShadowIdleResidencyTests(unittest.TestCase):
                                       results=bytearray(1024*1024))
                     refs.append(weakref.ref(article))
                     if crossed:
-                        now[0] = closed_at.replace(hour=13, minute=30)
+                        now[0] = datetime(2026,12,28,13,30,tzinfo=timezone.utc)
                     return article
 
                 def publish(_worker, result, *, clock, phase):

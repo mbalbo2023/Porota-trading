@@ -11,8 +11,8 @@ from rc6_paper_selection_contract import FILE, PAYLOAD_LIMIT, failure, root, led
 from rc6_paper_selector_schedule import Ledger, ledger_exists, ERRORS as SCHEDULE_ERRORS
 from rc6_paper_selector_timing import PROFILE_TIMING_SCHEMA, validated_phase_profile
 from co_market_sessions_hf6 import TZ
-from rc6_shadow_runtime.worker import ShadowRuntime, session_context
-from rc6_shadow_runtime.timing import POLL_SECONDS
+from rc6_observation_clock import session_context, POLL_SECONDS
+from rc6_shadow_runtime.worker import ShadowRuntime
 
 LOG = logging.getLogger("paper_operational_selector")
 

@@ -25,7 +25,8 @@ from tests.test_rc6_iol_migration_offhost import open_fixture_iol_gateway, regis
 
 @pytest.mark.parametrize('term', ['INMEDIATA','A-24HS'])
 @pytest.mark.parametrize('minimum, expected', [(1, 'OPENED_SIMULATED'), (1000000, 'BLOCKED:IOL_ETF_MINIMUM_INVESTMENT_NOTIONAL_INSUFFICIENT'),
-                                             (1, 'IOL_CATALOG_IDENTITY_NOT_ELIGIBLE')])
+                                             (1, 'IOL_CATALOG_IDENTITY_NOT_ELIGIBLE'),
+                                             (1, 'BLOCKED:ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT')])
 def test_native_merv_worker_uses_reference_and_full_paper_guards(tmp_path, tmp_path_factory, monkeypatch, term, minimum, expected):
     key=('MERV','ETFS','BYMA','ARS',term)
     store=PaperStore(str(tmp_path / 'paper.db'))
@@ -34,6 +35,14 @@ def test_native_merv_worker_uses_reference_and_full_paper_guards(tmp_path, tmp_p
     store.state(mode='PRODUCTION_PAPER', real_orders_sent=0)
     monkeypatch.setenv('POROTA_RC6_MARKET_PROVIDER','IOL_REST')
     monkeypatch.setenv('PAPER_SCALPING_MODE','ACTIVE_PAPER')
+    # Keep actual economic authority binding. The default 2% target is
+    # tested separately; only the hypothetical positive/minimum paths use
+    # the synthetic 5% profile to reach the intended downstream guards.
+    monkeypatch.setenv('PAPER_ECONOMIC_GATE_MODE','BINDING')
+    monkeypatch.setenv('PAPER_SCALPING_TARGET_GAIN_PCT',
+                       '0.02' if expected == 'BLOCKED:ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT' else '0.05')
+    monkeypatch.setenv('PAPER_SCALPING_STOP_LOSS_PCT','0.008')
+    monkeypatch.setenv('PAPER_MIN_NET_REWARD_RISK','1.20')
     monkeypatch.setenv('PAPER_SECTOR_CONCENTRATION_POLICY','OBSERVATION_ONLY')
     monkeypatch.setattr(Clock,'value',AT)
     monkeypatch.setattr(admission,'datetime',Clock)
@@ -107,10 +116,14 @@ def test_native_merv_worker_uses_reference_and_full_paper_guards(tmp_path, tmp_p
             with store.connect() as db:
                 assert db.execute('SELECT COUNT(*) FROM paper_fills').fetchone()[0]==0
                 assert db.execute('SELECT real_orders_sent FROM observer_state').fetchone()[0]==0
+                if expected == 'BLOCKED:ECONOMICS_BINDING_NET_REWARD_RISK_INSUFFICIENT':
+                    gate=json.loads(db.execute('SELECT detail_json FROM trade_gate_evaluations').fetchone()[0])
+                    assert gate['economics_mode']=='BINDING' and gate['economics']['passed'] is False
             return
         position,=store.open_positions()
         features=json.loads(position['features_json'])
         assert features['execution_style']=='SCALPING_PAPER'
+        assert features['economics_mode']=='BINDING' and features['economics']['passed'] is True
         assert features['economics']['cost_contract']['paper_model']==manifest()
         assert features['scalping_range_screen']['passed'] is True
         assert features['native_etf_minimum_locked']==features['native_etf_minimum_preview']

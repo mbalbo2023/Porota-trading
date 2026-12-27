@@ -510,7 +510,7 @@ class RootlessContracts(unittest.TestCase):
 
     def test_iol_preopen_observes_configured_pool_before_trading_and_preserves_registry(self):
         from rc6_iol_market_gateway import IOLGatewayClient
-        from rc6_ppi_shared_feed import ReadOnlyUnixFeedServer
+        from rc6_readonly_unix_transport import ReadOnlyUnixFeedServer
 
         current = {"owner_pid": 120, "authenticated": False, "wire_attempts": 0,
                    "registered_clients": {"scanner": {"pid": 121, "proc_starttime": "1000"},
@@ -605,7 +605,8 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(observer["PAPER_MAX_OPEN_POSITIONS"], "5")
         self.assertEqual(observer["PAPER_V17_DB_PATH"], "/app/data/paper_v17/observer_v17.db")
         self.assertEqual(observer["REAL_ORDER_CAPABILITY"], "BLOCKED")
-        self.assertEqual(observer["POROTA_FI_HISTORICAL_PAPER_SALE"], "1")
+        self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", observer)
+        self.assertEqual(observer["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
         self.assertEqual(dashboard["DASHBOARD_OPERATION_MODE"], "PRODUCTION_PAPER")
         self.assertEqual(observer["PAPER_T1_FULL_DATE_RELEASE"], dashboard["PAPER_T1_FULL_DATE_RELEASE"])
         self.assertEqual(dashboard["PAPER_T1_FULL_DATE_RELEASE"], "true")
@@ -614,6 +615,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertNotIn("TELEGRAM_BOT_TOKEN", dashboard)
         self.assertNotIn("PYTHONPATH", dashboard)
         self.assertNotIn("POROTA_FI_HISTORICAL_PAPER_SALE", dashboard)
+
+    def test_new_release_cannot_select_a_retired_provider(self):
+        for provider in ("PPI", "", None, "UNKNOWN"):
+            with self.subTest(provider=provider), self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+                host.runtime_environments({}, {"DASHBOARD_ACCESS_TOKEN": "auth"}, SHA, TREE, provider=provider)
 
     def test_iol_release_mounts_only_its_minimal_readonly_secret(self):
         config = {"PPI_API_KEY": "legacy", "IOL_PASSWORD": "literal$()!", "IOL_USERNAME": "fixture",
@@ -625,6 +631,9 @@ class RootlessContracts(unittest.TestCase):
         for env in (observer, dashboard):
             self.assertEqual(env["POROTA_RC6_MARKET_PROVIDER"], "IOL_REST")
             self.assertTrue(config.keys().isdisjoint(env))
+            self.assertFalse(any(key.startswith(host.RETIRED_PROVIDER_ENV_PREFIXES) for key in env))
+            self.assertEqual({k: v for k, v in env.items() if k.startswith("POROTA_ARCHIVE_HISTORY_")},
+                             host.ARCHIVE_LOCAL_HISTORY)
         attempts = self.base / "attempts"
         (attempts / "next").mkdir(parents=True, mode=0o700)
         secret = attempts / "next" / host.IOL_CREDENTIALS_FILE
@@ -645,6 +654,25 @@ class RootlessContracts(unittest.TestCase):
         item["Config"]["Env"].append("POROTA_PPI_DIRECT_REST_RECOVERY=1")
         with self.assertRaisesRegex(host.Hold, "RUNTIME_PROVIDER_CREDENTIALS_BOUNDARY"):
             validate()
+
+    def test_exact_predecessor_archive_environment_is_read_only_compatibility(self):
+        source, tree, image, attempt = host._PREDECESSOR_ARCHIVE_IDENTITY
+        identity = dict(source_sha=source, source_tree=tree, image_id=image, attempt=attempt)
+        predecessor = dict(host._PREDECESSOR_ARCHIVE_ENV)
+        current = dict(host.ARCHIVE_LOCAL_HISTORY)
+        self.assertTrue(host._validate_archive_environment(predecessor, **identity))
+        self.assertFalse(host._validate_archive_environment(current, **identity))
+        for key, value in (("source_sha", SHA), ("source_tree", TREE), ("image_id", IMAGE),
+                           ("attempt", "next")):
+            revised = dict(identity, **{key: value})
+            self.assertFalse(host._validate_archive_environment(predecessor, **revised))
+            self.assertTrue(host._validate_archive_environment(current, **revised))
+        self.assertFalse(host._validate_archive_environment(
+            dict(predecessor, PPI_API_KEY="ci-not-real"), **identity))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, PAPER_PPI_CALL_BUDGET_SECONDS="2"), **dict(identity, attempt="next")))
+        self.assertFalse(host._validate_archive_environment(
+            dict(current, POROTA_ARCHIVE_HISTORY_EVIDENCE_ROOT="/elsewhere"), **dict(identity, attempt="next")))
 
     def test_iol_nominal_market_policy_pins_reach_only_the_observer(self):
         values = {"POROTA_FI_EVIDENCE_MANIFEST_SHA256": "a" * 64,
@@ -1054,7 +1082,11 @@ class RootlessContracts(unittest.TestCase):
 
     def test_isolated_postflight_executes_the_bounded_resource_probes(self):
         manager = host.Host(self.base, host.Identity(os.getuid(), os.getgid(), "test", self.base))
-        now = datetime.now(timezone.utc)
+        now = datetime(2026, 12, 28, 21, 24, tzinfo=timezone.utc)
+        class Clock(datetime):
+            @classmethod
+            def now(cls, _=None):
+                return now
         started = now - timedelta(seconds=2)
         children = {role: {"state": "RUNNING", "pid": number + 10, "alive": True,
                            "started_at": now.isoformat()}
@@ -1096,7 +1128,10 @@ class RootlessContracts(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, json.dumps(resources[role]))
 
         manager.docker.run = run
-        with patch.object(manager, "check_role", return_value={
+        # This test exercises the existing resource branch independently of
+        # the calendar on the CI runner; the parked branch has separate tests.
+        with patch.object(host, "datetime", Clock), \
+             patch.object(manager, "check_role", return_value={
                 "State": {"Running": True, "OOMKilled": False, "Health": {"Status": "healthy"}}}):
             result = manager.postflight(document, started, budget=1)
         self.assertEqual(observed, [(role, 10) for role in roles])
@@ -1181,8 +1216,11 @@ class RootlessContracts(unittest.TestCase):
         self.assertEqual(frozen["image_tar_sha256"], "e" * 64)
         self.assertEqual(frozen["real_orders_sent_required"], 0)
         mode = json.loads((self.base / "data/operation_mode.json").read_text())
-        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["PPI_ORDERS"]),
+        self.assertEqual((mode["mode"], mode["execution"], mode["apis"]["ORDER_ROUTES"]),
                          ("PRODUCTION_PAPER", "SIMULATED", "BLOCKED"))
+        self.assertEqual(mode["apis"], {"IOL_REST": "MARKET_DATA_READ_ONLY", "ORDER_ROUTES": "BLOCKED"})
+        with self.assertRaisesRegex(host.Hold, "RELEASE_MARKET_PROVIDER_INVALID"):
+            host.publish_release_marker(self.base, release, validated=True, provider="PPI")
 
     def test_private_release_state_rechecks_hash_identity_policy_and_directory_custody(self):
         identity = host.Identity(os.getuid(), os.getgid(), "test", self.base)
@@ -1447,7 +1485,21 @@ class DeploymentFailureTests(unittest.TestCase):
         self.persistence.start()
         self.addCleanup(self.persistence.stop)
 
-    def manager(self, *, failure=None, previous=False):
+    def iol_container_fixture(self, role, **kwargs):
+        """Current fake Docker role: no credential material or provider calls."""
+        item = container_fixture(self.root, self.identity.operator, role, **kwargs)
+        env = item["Config"]["Env"]
+        env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST",
+                    *[f"{k}={v}" for k,v in host.ARCHIVE_LOCAL_HISTORY.items()]])
+        if role == "observer":
+            env.append(f"POROTA_IOL_REST_CONFIG={host.IOL_CREDENTIAL_MOUNT}")
+            item["Mounts"][-1].update(
+                Destination=host.IOL_CREDENTIAL_MOUNT,
+                Source=str(self.identity.state / "attempts" /
+                           item["Config"]["Labels"]["io.porota.attempt"] / host.IOL_CREDENTIALS_FILE))
+        return item
+
+    def manager(self, *, failure=None, previous=False, legacy_previous=False):
         test = self
         class FakeDocker:
             def __init__(self):
@@ -1471,7 +1523,9 @@ class DeploymentFailureTests(unittest.TestCase):
                 if args[:2] == ("container", "ls"):
                     selected = self.containers.values()
                     if "--filter" in args:
-                        selected = [x for x in selected if x["Config"]["Labels"]["io.porota.attempt"] == "next"]
+                        attempt = next(arg.removeprefix("label=io.porota.attempt=")
+                                       for arg in args if arg.startswith("label=io.porota.attempt="))
+                        selected = [x for x in selected if x["Config"]["Labels"]["io.porota.attempt"] == attempt]
                     return "\n".join(x["Id"] for x in selected)
                 if args[:2] == ("container", "start"):
                     self.containers[args[-1]]["State"].update(Running=True, Pid=123, Status="running")
@@ -1496,14 +1550,18 @@ class DeploymentFailureTests(unittest.TestCase):
             def boundary(self):
                 return "daemon"
             def prepare_environment(self, directory, release):
-                return None
+                # The production owner always records the native IOL source
+                # before marker publication. Skip only external preparation.
+                self.receipt["market_provider"] = "IOL_REST"
             def effective_mapping_probe(self, image_id, attempt):
                 return {"fake_test_mapping": True}
+            def universe_preflight(self, image_id, attempt):
+                return {"state": "VERIFIED_FIXTURE"}
             def compose(self, release_dir, directory, *args):
                 if args[0] == "create":
                     for role in host.runtime_roles(self.receipt):
-                        item = container_fixture(self.root, self.identity.operator, role, attempt=directory.name,
-                                                 shadow_isolated=self.receipt["shadow_isolated"])
+                        item = test.iol_container_fixture(role, attempt=directory.name,
+                                                          shadow_isolated=self.receipt["shadow_isolated"])
                         item["State"].update(Running=False, Pid=0, Status="created")
                         docker.containers[item["Id"]] = item
                         if failure == "partial_create" and role == "shadow":
@@ -1518,8 +1576,12 @@ class DeploymentFailureTests(unittest.TestCase):
         if previous:
             old = {"source_sha": SHA, "source_tree": TREE, "image_id": "sha256:" + "d" * 64,
                    "attempt": "old", "roles": {}, "state": "VALIDADO_RUNTIME", "daemon_id": "daemon"}
+            if not legacy_previous:
+                old["market_provider"] = "IOL_REST"
             for role, token in (("observer", "3"), ("dashboard", "4")):
-                item = container_fixture(self.root, self.identity.operator, role, attempt="old", image=old["image_id"], cid=token * 64)
+                kwargs = {"attempt": "old", "image": old["image_id"], "cid": token * 64}
+                item = (container_fixture(self.root, self.identity.operator, role, **kwargs)
+                        if legacy_previous else self.iol_container_fixture(role, **kwargs))
                 docker.containers[item["Id"]] = item
                 old["roles"][role] = item["Id"]
             docker.images.add(old["image_id"])
@@ -1533,8 +1595,8 @@ class DeploymentFailureTests(unittest.TestCase):
         old["shadow_isolated"] = True
         old["roles"]["shadow"] = "6" * 64
         for role, cid in old["roles"].items():
-            item = container_fixture(self.root, self.identity.operator, role, attempt="old", image=old["image_id"],
-                                     cid=cid, shadow_isolated=True)
+            item = self.iol_container_fixture(role, attempt="old", image=old["image_id"],
+                                              cid=cid, shadow_isolated=True)
             item["Config"]["Env"] = [f"POROTA_BUILD_SHA={old['source_sha']}" if value.startswith("POROTA_BUILD_SHA=")
                                      else f"POROTA_CANDIDATE_TREE_SHA={old['source_tree']}"
                                      if value.startswith("POROTA_CANDIDATE_TREE_SHA=") else value
@@ -1552,26 +1614,6 @@ class DeploymentFailureTests(unittest.TestCase):
         from tests.test_rc6_cold2_quarantine import put
         previous = self.isolated_previous(manager)
         previous["market_provider"] = manager.receipt["market_provider"] = "IOL_REST"
-        def iol(item):
-            env = item["Config"]["Env"]
-            env.extend([f"{host.MARKET_PROVIDER_ENV}=IOL_REST", *[f"{k}={v}" for k,v in host.PPI_LOCAL_HISTORY.items()]])
-            if item["Config"]["Labels"]["io.porota.role"] == "observer":
-                env.append(f"POROTA_IOL_REST_CONFIG={host.IOL_CREDENTIAL_MOUNT}")
-                item["Mounts"][-1].update(Destination=host.IOL_CREDENTIAL_MOUNT,
-                    Source=str(self.identity.state / "attempts" / item["Config"]["Labels"]["io.porota.attempt"] / host.IOL_CREDENTIALS_FILE))
-        for cid in previous["roles"].values():
-            iol(manager.docker.containers[cid])
-        compose = manager.compose
-        def create(*args):
-            result = compose(*args)
-            if args[2] == "create":
-                for item in manager.docker.containers.values():
-                    if item["Config"]["Labels"]["io.porota.attempt"] == "next":
-                        iol(item)
-            return result
-        manager.compose = create
-        manager.universe_preflight = lambda *_: {"state":"VERIFIED_FIXTURE"}
-        manager.effective_mapping_probe = lambda *_: {"fake_test_mapping": True}
         with sqlite3.connect(self.root / host.DB_RELATIVE) as conn:
             conn.execute("ALTER TABLE observer_state ADD COLUMN session_state TEXT")
             conn.execute("UPDATE observer_state SET session_state='MARKET_CLOSED'")
@@ -2061,7 +2103,9 @@ class DeploymentFailureTests(unittest.TestCase):
     def test_cutover_preserves_active_observer_and_marker_when_exit_is_outstanding(self):
         with sqlite3.connect(self.root / host.DB_RELATIVE) as ledger:
             ledger.execute("INSERT INTO paper_family_lifecycle VALUES('FCI', 'REDEEM_REQUESTED')")
-        manager = self.manager(previous=True, failure="postflight")
+        # This is deliberately the historical cross-provider predecessor;
+        # the replacement remains the native IOL candidate.
+        manager = self.manager(previous=True, failure="postflight", legacy_previous=True)
         current = self.identity.state / "current.json"
         previous = current.read_bytes()
         marker = self.root / "data/deploy/CURRENT_STATE_V2.json"
@@ -2185,6 +2229,15 @@ class DeploymentFailureTests(unittest.TestCase):
         self.assertTrue(all(manager.docker.containers[cid]["State"]["Running"] for cid in current["roles"].values()))
         self.assertEqual(current["cleanup_pending"]["attempt"], "old")
         self.assertEqual(current["source_sha"], SHA)
+        self.assertEqual(current["market_provider"], "IOL_REST")
+        marker = json.loads((self.root / "data/deploy/CURRENT_STATE_V2.json").read_text())
+        self.assertEqual(marker["market_provider"], "IOL_REST")
+        self.assertEqual(marker["validation_status"], "VALIDATED_RUNTIME")
+        self.assertEqual(marker["real_orders_sent"], 0)
+        self.assertTrue(any(command[:2] == ("container", "rm") and command[-1] in {"3"*64, "4"*64}
+                            for command in manager.docker.calls))
+        self.assertTrue(all(not manager.docker.containers[cid]["State"]["Running"]
+                            for cid in current["cleanup_pending"]["roles"].values()))
         phases = current["deployment_phases"]
         self.assertEqual(phases["physical_installation"]["state"], "DESPLEGADO")
         self.assertEqual(phases["initial_health"]["state"], "VALIDADO_RUNTIME")

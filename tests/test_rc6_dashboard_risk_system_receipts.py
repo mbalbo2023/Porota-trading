@@ -254,7 +254,7 @@ def test_daily_risk_detail_explains_an_empty_cut_and_runtime_keeps_factual_zero(
     assert "Órdenes reales" not in risk
     assert runtime.find("dt", string="Órdenes reales").find_next_sibling("dd").get_text(strip=True) == "0"
     supervisor = soup.find(id=buttons["Supervisor de salidas"]["aria-controls"]).get_text(" ", strip=True)
-    assert "paper_supervisor_state" in supervisor and "sin un latido verificable" in supervisor
+    assert "paper_supervisor_state" in supervisor and "Estado sin acreditar: Sin reloj de latido" in supervisor
     assert all(key not in supervisor for key in ("Órdenes reales", "Posiciones supervisadas", "Último éxito"))
 
 
@@ -402,8 +402,9 @@ def test_shadow_card_distinguishes_market_feed_from_legacy_comparison(dashboard,
     html = page(dashboard, path, **({"channel": channel} if channel else {}))
     assert "IOL REST es la fuente operativa de mercado" in html
     assert "PPI conserva la autoridad primaria" not in html
-    assert "Comparación histórica PPI/IOL" in html
-    assert "no acredita M2" in html and "no puede cambiar READY/HOLD" in html
+    assert "Contraste histórico archivado" in html
+    assert "El contraste archivado no acredita una fuente operativa vigente ni M2." in html
+    assert "no puede cambiar READY/HOLD" in html
     assert "La ausencia de IOL no bloquea" not in html
 
 

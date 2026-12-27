@@ -23,6 +23,20 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
+# These two legacy provider/host diagnostic entrypoints were retired from
+# packaged source. Their byte-exact archive is only mounted by offhost code QA.
+RETIRED_PPI_PROBE_RUNTIME_PATHS = frozenset({
+    "scripts/build_v17_ppi_probe.py", "scripts/v17_ppi_public_probe.py",
+})
+RETIRED_PPI_PROBE_ARCHIVE = "tests/fixtures/archive/ppi_probe_v17/"
+
+
+def retired_ppi_probe_artifact_paths(paths):
+    """Find forbidden original paths or archival source in an artifact."""
+    return sorted(p for p in paths if p in RETIRED_PPI_PROBE_RUNTIME_PATHS
+                  or p.startswith(RETIRED_PPI_PROBE_ARCHIVE))
+
+
 RUNTIME_SUFFIXES = {".py", ".c", ".h", ".so", ".sh", ".service", ".timer"}
 RUNTIME_METADATA_PREFIXES = ("ops/policy/", "ops/state/")
 SENSITIVE_EXTRA_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".p8", ".jks", ".kdbx"}
@@ -796,6 +810,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
             tracked_aliases.append(rel)
 
     image = artifact_files(artifact_root)
+    retired_probes = retired_ppi_probe_artifact_paths((set(tracked) & RETIRED_PPI_PROBE_RUNTIME_PATHS) | image)
     # `rglob` does not traverse a symlinked directory: inspect the directory
     # entries themselves so a policy path redirected outside /app fails rather
     # than silently appearing missing (or being skipped by the blob checker).
@@ -841,7 +856,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
                                       untracked_runtime or untracked_image_runtime or
                                       untracked_sensitive or ignored_sensitive or
                                       untracked_image_sensitive or
-                                      tracked_aliases or image_aliases or not verified) else "FAILED",
+                                      tracked_aliases or image_aliases or retired_probes or not verified) else "FAILED",
         "candidate_sha": candidate_sha,
         "source": "COMMITTED_GIT_BLOB_NOT_WORKTREE",
         "verified_tracked_image_files": verified,
@@ -854,6 +869,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
         "untracked_image_sensitive_files": untracked_image_sensitive,
         "runtime_gitlinks_or_symlinks": sorted(set(tracked_aliases)),
         "image_symlink_paths": image_aliases,
+        "retired_ppi_probe_artifact_paths": retired_probes,
     }
 
 
@@ -884,6 +900,7 @@ def validate(repo_root: Path, artifact_root: Path, expected: list[str]) -> dict:
     _preflight_artifact_tree(artifact_root)
     present = artifact_files(artifact_root)
     missing_runtime = sorted(p for p in expected if p not in present)
+    retired_probes = retired_ppi_probe_artifact_paths(set(expected) | present)
 
     local_modules = root_local_modules(repo_root, expected)
     missing_imports: list[dict[str, str]] = []
@@ -918,10 +935,11 @@ def validate(repo_root: Path, artifact_root: Path, expected: list[str]) -> dict:
     result = {
         "schema_version": 1,
         "status": "GREEN"
-        if not (missing_runtime or missing_imports or parse_errors or missing_native)
+        if not (missing_runtime or missing_imports or parse_errors or missing_native or retired_probes)
         else "FAILED",
         "expected_runtime_files": len(expected),
         "artifact_runtime_files": len(manifest_files),
+        "retired_ppi_probe_artifact_paths": retired_probes,
         "missing_runtime_files": missing_runtime,
         "missing_local_imports": missing_imports,
         "parse_errors": parse_errors,
@@ -1020,6 +1038,8 @@ def main() -> int:
         print("POROTA_ARTIFACT_INTEGRITY=GREEN")
         return 0
 
+    if result["retired_ppi_probe_artifact_paths"]:
+        print("POROTA_ARTIFACT_INTEGRITY=FAILED_RETIRED_PPI_PROBE", file=sys.stderr)
     if result["missing_runtime_files"]:
         print("POROTA_ARTIFACT_INTEGRITY=FAILED_MISSING_RUNTIME_FILES", file=sys.stderr)
     if result["missing_local_imports"]:

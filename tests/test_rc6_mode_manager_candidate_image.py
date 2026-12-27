@@ -4,7 +4,7 @@ All tests use a fake process boundary. No Docker daemon, sudo, Telegram or PPI
 call is allowed during the suite. The helper itself has separate A1092 tests.
 """
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
 import fcntl
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import porota_mode_manager as manager
 
@@ -333,116 +333,87 @@ class ImmutableCandidateTests(unittest.TestCase):
 
 
 class ManagerPaperModeTests(unittest.TestCase):
-    def test_two_births_remain_pending_until_separate_critical_seal(self):
+    def test_old_valid_candidate_and_secret_do_not_authorize_retired_births(self):
         session = fake_session()
         with tempfile.TemporaryDirectory(prefix="rc6-manager-tdd-") as folder:
             root = Path(folder)
             (root / ".secrets").mkdir()
             (root / ".secrets/ppi_production.json").write_text("{}")
-            out = StringIO()
             with patch.dict(os.environ, {
                      "POROTA_DEPLOY_CANDIDATE_IMAGE": TAG,
                      "POROTA_DEPLOY_CANDIDATE_IMAGE_ID": IMAGE_ID,
                  }, clear=True), patch.object(manager, "ROOT", root), \
-                 patch.object(manager, "env_file", return_value={}), \
-                 patch.object(manager, "observer_runtime_env",
-                              return_value=root / "observer.env"), \
-                 patch.object(manager, "dashboard_env",
-                              return_value=root / "dashboard.env"), \
+                 patch.object(manager, "env_file", return_value={}) as environment, \
+                 patch.object(manager, "observer_runtime_env") as observer_env, \
+                 patch.object(manager, "dashboard_env") as dashboard_env, \
                  patch.object(manager, "write_mode") as write_mode, \
                  patch.object(manager, "notify") as notification, \
-                 patch("subprocess.run") as process, redirect_stdout(out):
-                manager.simulation(_session=session)
-        session.verify_candidate.assert_called_once_with(TAG, IMAGE_ID)
-        self.assertEqual(session.retire.call_args_list,
-                         [call("observer"), call("dashboard")])
-        self.assertEqual(session.birth.call_args_list,
-                         [call("dashboard"), call("observer")])
-        session.verify_observer_sources.assert_called_once_with()
-        self.assertEqual(write_mode.call_args.args[:3],
-                         ("PENDING_CUSTODY_SEAL", "NONE", "NONE"))
-        self.assertEqual(write_mode.call_args.kwargs["detail"], "Iniciando")
+                 patch("subprocess.run") as process, redirect_stderr(StringIO()) as out:
+                with self.assertRaises(SystemExit) as raised:
+                    manager.simulation(_session=session)
+        self.assertEqual(raised.exception.code, 79)
+        self.assertIn("RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2", out.getvalue())
+        session.verify_candidate.assert_not_called()
+        session.retire.assert_not_called()
+        session.birth.assert_not_called()
+        session.verify_observer_sources.assert_not_called()
+        environment.assert_not_called()
+        observer_env.assert_not_called()
+        dashboard_env.assert_not_called()
+        write_mode.assert_not_called()
         notification.assert_not_called()
         process.assert_not_called()
-        self.assertNotIn("POROTA_MODE=OK", out.getvalue())
 
-    def test_missing_secret_holds_before_retire_or_birth(self):
+    def test_missing_secret_also_holds_before_retire_or_birth(self):
         session = fake_session()
         with tempfile.TemporaryDirectory(prefix="rc6-manager-nosecret-") as folder:
-            with patch.dict(os.environ, {
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE": TAG,
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE_ID": IMAGE_ID,
-                 }, clear=True), patch.object(manager, "ROOT", Path(folder)), \
-                 patch.object(manager, "env_file", return_value={}):
-                with self.assertRaisesRegex(RuntimeError, "secreto productivo"):
+            with patch.object(manager, "ROOT", Path(folder)), \
+                 patch.object(manager, "env_file") as env:
+                with self.assertRaises(SystemExit) as raised:
                     manager.simulation(_session=session)
+        self.assertEqual(raised.exception.code, 79)
+        env.assert_not_called()
+        session.verify_candidate.assert_not_called()
         session.retire.assert_not_called()
         session.birth.assert_not_called()
 
-    def test_invalid_budget_selector_fails_before_host_birth(self):
+    def test_archival_budget_selector_still_rejects_invalid_values_without_birth(self):
+        # The configuration reader is retained for historical fixture and
+        # host contract compatibility, not as an executable legacy launch.
+        with self.assertRaisesRegex(RuntimeError, "RC6_PPI_BUDGET_MODE_INVALID"):
+            manager.ppi_budget_observer_selectors({"POROTA_DYNAMIC_CAPACITY_MODE": "LIVE"})
         session = fake_session()
-        with patch.object(manager, "env_file",
-                          return_value={"POROTA_DYNAMIC_CAPACITY_MODE": "LIVE"}):
-            with self.assertRaisesRegex(RuntimeError, "RC6_PPI_BUDGET_MODE_INVALID"):
-                manager.simulation(_session=session)
+        with patch.object(manager, "env_file") as env, self.assertRaises(SystemExit) as raised:
+            manager.simulation(_session=session)
+        self.assertEqual(raised.exception.code, 79)
+        env.assert_not_called()
         session.verify_candidate.assert_not_called()
         session.birth.assert_not_called()
 
-    def test_source_hash_failure_does_not_publish_ready_or_trigger_cleanup(self):
+    def test_retired_launch_never_reaches_source_hash_or_cleanup(self):
         session = fake_session()
         session.verify_observer_sources.side_effect = SystemExit(79)
-        with tempfile.TemporaryDirectory(prefix="rc6-manager-hash-") as folder:
-            root = Path(folder)
-            (root / ".secrets").mkdir()
-            (root / ".secrets/ppi_production.json").write_text("{}")
-            with patch.dict(os.environ, {
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE": TAG,
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE_ID": IMAGE_ID,
-                 }, clear=True), patch.object(manager, "ROOT", root), \
-                 patch.object(manager, "env_file", return_value={}), \
-                 patch.object(manager, "observer_runtime_env",
-                              return_value=root / "observer.env"), \
-                 patch.object(manager, "dashboard_env",
-                              return_value=root / "dashboard.env"), \
-                 patch.object(manager, "write_mode"), \
-                 patch.object(manager, "notify") as notification:
-                with self.assertRaises(SystemExit) as raised:
-                    manager.simulation(_session=session)
+        with patch.object(manager, "notify") as notification, self.assertRaises(SystemExit) as raised:
+            manager.simulation(_session=session)
         self.assertEqual(raised.exception.code, 79)
-        self.assertEqual(session.birth.call_count, 2)
-        session.retire.assert_any_call("observer")
+        session.birth.assert_not_called()
+        session.retire.assert_not_called()
+        session.verify_observer_sources.assert_not_called()
         notification.assert_not_called()
 
-    def test_error_after_both_births_persists_only_pending_not_paper_ready(self):
+    def test_retired_launch_persists_neither_pending_nor_paper_ready(self):
         session = fake_session()
-        session.verify_observer_sources.side_effect = SystemExit(79)
         with tempfile.TemporaryDirectory(prefix="rc6-pending-after-error-") as folder:
-            root = Path(folder)
-            data = root / "data"
-            data.mkdir()
-            (root / ".secrets").mkdir()
-            (root / ".secrets/ppi_production.json").write_text("{}")
+            data = Path(folder)
             mode_file = data / "operation_mode.json"
-            with patch.dict(os.environ, {
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE": TAG,
-                     "POROTA_DEPLOY_CANDIDATE_IMAGE_ID": IMAGE_ID,
-                 }, clear=True), patch.object(manager, "ROOT", root), \
-                 patch.object(manager, "DATA", data), \
+            with patch.object(manager, "DATA", data), \
                  patch.object(manager, "MODE_FILE", mode_file), \
-                 patch.object(manager, "env_file", return_value={}), \
-                 patch.object(manager, "observer_runtime_env",
-                              return_value=root / "observer.env"), \
-                 patch.object(manager, "dashboard_env",
-                              return_value=root / "dashboard.env"), \
-                 patch.object(manager, "notify") as notification:
-                with self.assertRaises(SystemExit) as raised:
-                    manager.simulation(_session=session)
-                persisted = json.loads(mode_file.read_text())
+                 patch.object(manager, "notify") as notification, \
+                 self.assertRaises(SystemExit) as raised:
+                manager.simulation(_session=session)
+            self.assertFalse(mode_file.exists())
         self.assertEqual(raised.exception.code, 79)
-        self.assertEqual(persisted["mode"], "PENDING_CUSTODY_SEAL")
-        self.assertEqual(persisted["execution"], "NONE")
-        self.assertEqual(persisted["apis"]["PPI_ORDERS"], "BLOCKED")
-        self.assertEqual(persisted["detail"], "Iniciando")
+        session.birth.assert_not_called()
         notification.assert_not_called()
 
     def test_sandbox_holds_without_spawning_compose_or_creating_lock(self):
@@ -462,13 +433,13 @@ class ManagerPaperModeTests(unittest.TestCase):
                 manager.main(["production"])
         process.assert_not_called()
 
-    def test_helper_missing_holds_before_local_mutation_lock(self):
+    def test_stop_missing_helper_holds_before_operational_mutation(self):
         with tempfile.TemporaryDirectory(prefix="rc6-helper-hold-") as folder:
             data = Path(folder)
             with patch.object(manager, "DATA", data), \
                  patch.object(manager, "_begin_custody", side_effect=SystemExit(79)):
                 with self.assertRaises(SystemExit) as raised:
-                    manager.main(["simulation"])
+                    manager.main(["stop"])
             self.assertEqual(raised.exception.code, 79)
             # A harmless local lock file may remain, but no operational state
             # may be written when the independent host helper is missing.
@@ -484,24 +455,27 @@ class ManagerPaperModeTests(unittest.TestCase):
                 with patch.object(manager, "DATA", data), \
                      patch.object(manager, "_begin_custody") as begin:
                     with self.assertRaises(BlockingIOError):
-                        manager.main(["simulation"])
+                        manager.main(["stop"])
                 begin.assert_not_called()
 
-    def test_main_reports_pending_not_ready_after_two_births(self):
-        session = fake_session()
+    def test_main_retired_simulation_never_reports_pending_or_ready(self):
         with tempfile.TemporaryDirectory(prefix="rc6-pending-mode-") as folder:
+            data = Path(folder)
             out = StringIO()
-            with patch.object(manager, "DATA", Path(folder)), \
-                 patch.object(manager, "_begin_custody", return_value=session), \
-                 patch.object(manager, "simulation") as simulation, \
-                 patch.object(manager, "copy_output"), redirect_stdout(out):
-                result = manager.main(["simulation"])
-        self.assertEqual(result, 0)
-        simulation.assert_called_once_with(_session=session)
-        self.assertIn("POROTA_MODE=PENDING_CUSTODY_SEAL", out.getvalue())
+            error = StringIO()
+            with patch.object(manager, "DATA", data), \
+                 patch.object(manager, "_begin_custody") as begin, \
+                 patch.object(manager, "copy_output") as copy, \
+                 redirect_stdout(out), redirect_stderr(error):
+                with self.assertRaises(SystemExit) as raised:
+                    manager.main(["simulation"])
+            self.assertEqual(raised.exception.code, 79)
+            begin.assert_not_called()
+            copy.assert_not_called()
+            self.assertFalse((data / "diagnosticos" / "porota_mode.lock").exists())
+        self.assertIn("RC6_LEGACY_MODE_MANAGER_DISABLED_USE_DEPLOY_V2", error.getvalue())
+        self.assertNotIn("POROTA_MODE=PENDING_CUSTODY_SEAL", out.getvalue())
         self.assertNotIn("POROTA_MODE=OK", out.getvalue())
-        self.assertIn("DASHBOARD_24X7=NO_VERIFICADO", out.getvalue())
-        self.assertNotIn("DASHBOARD_24X7=SI", out.getvalue())
 
     def test_main_status_does_not_assert_docker_runtime_from_local_manifest(self):
         with tempfile.TemporaryDirectory(prefix="rc6-readonly-status-") as folder:
