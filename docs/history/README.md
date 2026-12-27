@@ -3,7 +3,11 @@
 Estos enlaces fijan versiones de Git anteriores a la consolidación documental.
 Conservan código citado, decisiones, RCA y evidencia de su fecha. No son instrucciones
 vigentes, autorización de operación ni una lista de tareas que deba repetirse.
-Para trabajar, usar [AGENTS.md](../../AGENTS.md) y [RUNBOOK.md](../RUNBOOK.md).
+Para trabajar, usar el [índice de autoridad vigente](../ACTIVE_DOCUMENTATION.md),
+[AGENTS.md](../../AGENTS.md) y [RUNBOOK.md](../RUNBOOK.md).
+El índice anterior de main se conserva en [su versión exacta](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/history/README.md);
+los documentos recuperados de ambas historias tienen clase explícita en el índice
+de autoridad y no recuperan vigencia por aparecer en el mismo árbol.
 
 ## Fuentes preservadas
 

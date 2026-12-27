@@ -1,5 +1,12 @@
 # RCA y lecciones de Porota RC6
 
+## Índice de aprendizaje y seguimiento (no autoridad operativa)
+
+- [Índice de autoridad actual](../ACTIVE_DOCUMENTATION.md); [original exacto del índice de noviembre](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/RCA_Y_LECCIONES.md).
+- [Auditoría de fallos y aprendizaje tipado de diciembre](../audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md) — causa observada, alcance y estado de defensa. No convierte una causa desconocida en verificada.
+- [Continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093), [ownership #980](https://github.com/mbalbo2023/Porota-trading/issues/980) y recibos aplicables del SHA/árbol/artefacto/runtime.
+- ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT → EVIDENCIA. Registrar cada incidente repetible con prueba permanente; una propuesta, un guard escrito o una prueba parcial no cierran por sí solos un incidente. La evidencia que sigue acredita su corte, no la salud actual ni la vigencia de autoridades retiradas.
+
 ## Datos, preopen y Gateway del 25/11
 
 - El 429 prueba una limitación observada. La cuota pública o de cuenta y la concurrencia se acreditan por separado. La telemetría guarda el reloj del límite y la cola de EXIT. Scalping vuelve a su rotación después del backoff real.
@@ -19,7 +26,7 @@
 | Diagnóstico de Gateway transitoriamente sin recibo al arranque | El primer chequeo registró `CONTAINER_PROBE_UNAVAILABLE` en el probe acotado. El reporte agrupa fallos de longitud, JSON, subprocess y plazo. La causa de esa lectura puntual queda acotada al diagnóstico. | La lectura estabilizada acreditó dueño, roles y construcción sin login adicional en el mismo árbol. Conservar ambos recibos y la distinción entre diagnóstico local y una ronda EXIT en mercado. [#460](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537926257/artifacts/14987483063) · [#461](https://github.com/mbalbo2023/Porota-trading/actions/runs/45538260228/artifacts/14988041697) |
 | Interpretación de READY y del dato más reciente | Un fixture puede pasar el guard sin fill y una cotización archivada puede ser fresca sólo al recibir. | Conservar primera barrera, ciclo de caja y ledger de prueba por clave, y tres cortes de reloj. La verificación física enlaza identidad, reloj, primer libro o NAV/TNA, riesgo y asiento. |
 
-La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criterio de cierre de las causas dependientes de la rueda y los proveedores. El [manifiesto](RECIBOS_PAPER_2026-11-25.json) fija bases, archivos de prueba, fuentes, relojes y digests. [PR #1272](https://github.com/mbalbo2023/Porota-trading/pull/1272) · [Predeploy exacto](https://github.com/mbalbo2023/Porota-trading/actions/runs/45535126618/artifacts/14986798842) · [Promote #207](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537154370)
+La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criterio de cierre de las causas dependientes de la rueda y los proveedores. El [manifiesto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/auditoria-rc6/RECIBOS_PAPER_2026-11-25.json) fija bases, archivos de prueba, fuentes, relojes y digests. [PR #1272](https://github.com/mbalbo2023/Porota-trading/pull/1272) · [Predeploy exacto](https://github.com/mbalbo2023/Porota-trading/actions/runs/45535126618/artifacts/14986798842) · [Promote #207](https://github.com/mbalbo2023/Porota-trading/actions/runs/45537154370)
 
 ## Lecciones verificadas del cierre #205 y #206
 
@@ -28,9 +35,9 @@ La [auditoría](BACKTEST_PAPER_2026-11-25.md) conserva la evidencia y el criteri
 - **Aislar el release de las pruebas y comprobar el real en runtime.** El fixture de firma ahora fija sus SHAs; el test adversarial conserva el rechazo por identidad distinta. Vincular el artefacto primario de Predeploy con el recibo del mismo código, árbol e imagen. Comprobar GO, EXIT y frescura aparte. [CI inicial](https://github.com/mbalbo2023/Porota-trading/actions/runs/45520005231) · [Predeploy corregido](https://github.com/mbalbo2023/Porota-trading/actions/runs/45521938932/artifacts/14980649015) · [Promote #206](https://github.com/mbalbo2023/Porota-trading/actions/runs/45523776489/artifacts/14980838451)
 - **Conservar el reloj que responde cada pregunta.** El dashboard #1269 usa `market_snapshots.observed_at` para recepción. El replay usa esa hora como corte y retiene trade y libro con relojes propios. Para velas e históricos, probar además qué estaba publicado en `known_at` al evaluar. [Recepción #1269](https://github.com/mbalbo2023/Porota-trading/pull/1269) · [Replay físico](https://github.com/mbalbo2023/Porota-trading/actions/runs/45508220641/artifacts/14975086071)
 
-## RCA vigente de la rueda del 24/11
+## RCA histórico de la rueda del 24/11
 
-El [RCA completo](RCA_RUEDA_2026-11-24.md) contiene la evidencia por fase y el criterio de cierre de cada frente. El [handoff vigente](HANDOFF.md) resume el camino crítico.
+El [RCA completo](RCA_RUEDA_2026-11-24.md) contiene la evidencia por fase y el criterio de cierre de cada frente. El [handoff histórico de noviembre](HANDOFF.md) resume el camino crítico.
 
 - **Release y admisión.** El T−10 de la mañana habilitó el SHA de la mañana. El release nuevo rechazó el recibo anterior. Acreditar siempre la identidad vigente, READY por instrumento y capacidad de EXIT antes de abrir nuevas posiciones PAPER. [Postflight](https://github.com/mbalbo2023/Porota-trading/actions/runs/45457257511/artifacts/14951650853)
 - **Relojes PPI y sesión.** Conservar por separado último attach, HTTP, breaker, último par Current/Book válido, reloj global y sesión independiente. El censo de las 16:50 ya informó Auth OK con 0 READY. El reporte de las 16:35 había dado OK durante el desacuerdo de sesión porque la regla sólo evalúa alertas de PPI en `MARKET_OPEN`. Incorporar esa combinación a la prueba de regresión de alertas. [Censo de las 16:50](https://github.com/mbalbo2023/Porota-trading/commit/e9e35204b02b2e0da8092d31726aa4ce511e671e) · [Introspección de las 16:35](https://github.com/mbalbo2023/Porota-trading/blob/3ec1d8c1bce01b18af6712e5f1d7c044a4e996f3/runtime/introspection/latest.json)

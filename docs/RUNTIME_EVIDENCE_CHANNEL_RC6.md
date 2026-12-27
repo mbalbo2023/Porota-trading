@@ -1,10 +1,14 @@
 # RC6 runtime evidence channel
 
+Scope: [índice de autoridad y vigencia](ACTIVE_DOCUMENTATION.md).
+
 Technical reference for the existing evidence producer and consumer. The
 deployment procedure is [RUNBOOK.md](RUNBOOK.md). Verify the relevant source
 and current receipts before relying on a service or publisher described below;
 this reference does not establish that it is installed or active, and does not
-require installing this channel for an unrelated task.
+require installing this channel for an unrelated task. The channel retains
+legacy PPI-specific projections and wire fields for compatibility. It is not the
+native IOL instrument-readiness authority of the current PAPER release.
 
 ## Contract
 
@@ -39,10 +43,21 @@ in force.
   route is not blocked, or the route-call state is not evidenced as
   `NOT_CALLED`/`BLOCKED`.
 
-PPI Watch remains a separate owner and is never mutated. Its evidence contract
-is versioned in `ops/policy/host-control-plane-reconciliation-v2.json`. The
-repository currently has no authoritative PPI Watch systemd unit name and does
-not assert that such a unit must be absent. Consequently:
+PPI and PPI Watch are retired from the operational scope by the owner's current
+decision. Do not install, activate or require them for IOL PAPER readiness or a
+release. GitHub Market Watch READ_ONLY was distinct (its host job was on
+HOLD during the source bridge); A358 observed its cadence using GitHub only,
+with notification disabled in HOLD. Both executable definitions are absent
+from this compact source tree; the [retirement manifest](../ops/policy/retired-workflows.json)
+preserves their source identities and historical provenance, not proof of
+remote disablement, payload custody or replacement. A386 observes native
+scheduled event metadata only, not host activity, market health or restored
+alert coverage. Physical monitoring and alert replacement remain NO_VERIFICADO.
+This channel's description does not authorize inspection or publication by
+a held host job.
+The legacy PPI Watch evidence contract in
+`ops/policy/host-control-plane-reconciliation-v2.json` and its existing wire
+states are preserved unchanged for compatibility:
 
 - one exact unit can be `VERIFIED_READ_ONLY` only when a future versioned
   contract names it and read-only checks prove it enabled, active and hashed;
@@ -50,20 +65,30 @@ not assert that such a unit must be absent. Consequently:
 - multiple matches are `AMBIGUOUS`;
 - enumeration, permissions or metadata failures are `NO_VERIFICADO`;
 - absence can be `VERIFIED_ABSENT` only if a versioned contract explicitly
-  changes the presence expectation to `ABSENT`.
+  changes the presence expectation to `ABSENT` and an authorized read-only
+  enumeration proves zero matches.
 
-An instrument can be `READY_PAPER` only with a PPI-primary identity, fresh PPI
-evidence, an AVAILABLE catalog row, an explicit `READY_PAPER_*` capability,
-no ambiguity and exactly one coherent candidate-ledger row. Unknown freshness
-never becomes READY. IOL/BYMA/A3/ROFEX are complementary only and cannot
-replace the PPI identity.
+An unqueried or untouched flag proves its stated scope, not absence. For
+example, Deploy #322 reports `ppi_watch_queried=false` and
+`ppi_watch_touched=false`; it does not claim a global PPI Watch enumeration.
+Do not reinterpret those fields or require a synthetic GREEN result.
 
+For the current RC6 release, readiness is determined by the native IOL identity,
+family-specific source and freshness contracts, and its own PAPER ledger and
+gates. Historical data, ambiguous identities and unknown freshness cannot grant
+READY. BYMA/A3/ROFEX may complement IOL with verified native evidence; PPI
+history is preserved without operational authority.
+
+The legacy channel's `READY_PAPER`/PPI-primary identity checks in
+`ops_runtime_evidence_rc6.py` describe the audited historical PPI contract;
+do not treat that projection as the current IOL gate or reinterpret its values.
 `candidate_universe` remains a legacy ticker/family/market summary so existing
 read-only consumers keep their schema. Reconciliation rebuilds it inside the
 caller's transaction: identities removed or reclassified in the catalog cannot
 survive as ghosts. `can_simulate=1` is allowed only when the summary maps to one
-complete, fresh PPI-primary identity with no retry ambiguity. Catalog status and
-capability remain visible for historical consumers even when this gate is zero.
+complete, fresh PPI-primary identity with no retry ambiguity under that legacy
+contract. Catalog status and capability remain visible for historical consumers
+even when this gate is zero.
 
 The bundle reports `catalog_rows` and `candidate_rows` separately. The legacy
 `ledger_rows` field is retained as a compatibility alias for `candidate_rows`;
@@ -72,6 +97,9 @@ sanitized settlement, gate, status, detail and check timestamp are included for
 RCA without exposing provider payloads.
 
 ### Per-instrument evidence
+
+The following names and meanings belong to the existing compatibility wire
+schema; they do not introduce new operational dependencies on PPI.
 
 - `identity.settlement` is the normalized key. `catalog.settlement_source`
   reports `PPI_FIELD`, `REQUEST_CANDIDATE` or `NO_VERIFICADO` for every key.
@@ -123,4 +151,6 @@ implicitly install or enable this channel.
 Merely merging this code does not prove that a current runtime bundle exists.
 After a change to the producer or publisher, verify the affected behavior and
 its pinned evidence. Unrelated releases do not require reinstalling this
-channel or repeating its historical checks. PPI Watch remains untouched.
+channel or repeating its historical checks. PPI Watch is retired from the
+operational scope; preserve its historical receipt schema without reactivation
+or an unsupported claim of physical absence.

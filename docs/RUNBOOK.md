@@ -1,6 +1,7 @@
 # Porota RC6 — procedimiento de trabajo y release
 
-Este procedimiento aplica al alcance autorizado por el usuario. Las reglas
+Este procedimiento aplica al alcance autorizado por el usuario. Consultar el
+[índice de autoridad y vigencia](ACTIVE_DOCUMENTATION.md). Las reglas
 estables están en [AGENTS.md](../AGENTS.md) y la
 [política estructurada](../ops/policy/porota-policy.yaml). El historial sirve para
 investigar un problema concreto; sus checkpoints, aprobaciones y pendientes no
@@ -10,8 +11,12 @@ se convierten en puertas automáticas de una tarea nueva.
 
 1. Identificar objetivo, criterio de éxito, componentes afectados y exclusiones.
 2. Consultar HEAD de las ramas relevantes, candidato, runs y ownership vigentes.
-   `main` es plano de control; producto es la rama protegida RC6 que indiquen las
-   referencias actuales. Ninguna de ellas prueba por sí sola el runtime.
+   `main` es la rama por defecto. El objetivo del corte aprobado es que sea la
+   única rama canónica de release. Este árbol está en `SOURCE_BRIDGE_HOLD`,
+   sin ref de release admitido, aunque conserve un filtro histórico de rama.
+   Consultar el [índice vigente](ACTIVE_DOCUMENTATION.md) y los
+   [antecedentes de convergencia](audit/RC6_REPOSITORY_HYGIENE_20261226.md);
+   ninguna rama prueba por sí sola el runtime.
 3. Reusar implementación y evidencia aplicables. Buscar antecedentes donde haya
    una duplicación o duda concreta; no reconstruir el proyecto en cada chat.
 4. Declarar `READ_ONLY` o registrar `WRITE_OWNER` con rama, SHA base y scope.
@@ -22,8 +27,10 @@ micropasos ni rondas ficticias de unanimidad. Una decisión que cambie alcance,
 acceso o efecto operativo requiere tratar ese cambio concreto, no reiniciar el
 proceso entero.
 
-Si una operación ya está disponible en Actions, ejecutarla por su workflow:
-no crear una rama o un PR para disparar una inspección, pausa o despliegue.
+Cuando una operación esté expresamente admitida por la política/workflow y
+ownership vigente, ejecutarla por su workflow: no crear una rama o un PR para
+disparar una inspección, pausa o despliegue. Un job histórico en HOLD no está
+disponible; no circunvalarlo mediante otro ref o SSH.
 Las ramas aíslan cambios de código; los frentes paralelos se integran en un
 único candidato y se retiran después de conservar sus commits.
 
@@ -45,6 +52,15 @@ entorno y falta de evidencia. No borrar una regresión útil para obtener verde.
 
 ## 3. Un candidato, dos workflows de release
 
+**Estado de fuente: SOURCE_BRIDGE_HOLD.** Esta sección describe el
+procedimiento de release *después* de la transición verificada; no autoriza
+construir, promover, rearmar ni tocar host durante el puente. Ninguna rama
+está admitida en esta configuración. Antes de configurar main: CI offhost
+y catálogo convergidos, protección y custodia verificadas, refs concordantes,
+exclusividad remota de routes/secretos históricos demostrada, sin otra
+autoridad de release concurrente. El contenido HOLD no revoca ejecuciones
+desde commits/refs anteriores ni acredita una revocación de credenciales.
+
 | Workflow | Responsabilidad | Evidencia |
 |---|---|---|
 | [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml) | Clasificar impacto; construir una vez; probar código y comportamiento funcional en la misma imagen; empaquetar | SHA, imagen/digest, manifest, resultados y artefacto inmutable |
@@ -55,9 +71,10 @@ el release, revisar su diff, pruebas y dependencias y fijar el SHA final.
 No reconstruir en el Droplet ni cambiar el contenido después de probarlo.
 El manifest debe derivarse del checkout y describir el paquete real.
 
-Predeploy corre al actualizar el PR. Tras fusionar el mismo árbol probado,
-ejecutar Promote por `workflow_dispatch` desde la rama de producto, indicando
-SHA y run de Predeploy. Usar `migrate` una sola vez para la transición inicial
+Cuando el ref canónico futuro esté admitido, Predeploy corre al actualizar
+el PR. Tras fusionar el mismo árbol probado, ejecutar Promote por
+`workflow_dispatch` solamente desde ese ref autorizado, indicando SHA y run
+de Predeploy. Usar `migrate` una sola vez para la transición inicial
 rootless y `deploy` para las siguientes. Fusionar documentación o abrir un chat
 no inicia automáticamente un deploy.
 
@@ -73,6 +90,10 @@ regresiones equivalentes. La documentación no acredita por sí sola ese retiro.
 
 ## 4. Preparación rootless separada
 
+Durante SOURCE_BRIDGE_HOLD tampoco se ejecutan bootstrap ni operaciones de
+mantenimiento/inspección de host por el flujo retenido; no reactivar
+procedimientos anteriores sin contrato actual.
+
 El bootstrap prepara el daemon y las rutas rootless exclusivos de Porota bajo
 la cuenta SSH destinada a operarlo, su transporte de Actions y configuración
 mínima. No se ejecuta por cada release. Su existencia e identidad se verifican
@@ -85,10 +106,15 @@ acceso y cualquier migración inicial de datos se realizan en su scope separado
 por Actions, con privilegios acotados cuando sean necesarios; las credenciales
 nunca van en el repo o en sus recibos públicos.
 
-PPI Watch, otros servicios, volúmenes y datos ajenos permanecen fuera del scope.
-La coexistencia debe comprobarse antes de sustituir el runtime de Porota.
+Otros servicios, volúmenes y datos ajenos permanecen fuera del scope. PPI y
+PPI Watch están retirados del alcance operativo por decisión del propietario:
+no reinstalarlos, reactivarlos ni exigir su presencia como condición de release.
+La propiedad de los recursos debe comprobarse antes de sustituir el runtime de
+Porota; un recibo de no intervención no demuestra por sí solo ausencia física.
 
 ## 5. Promover y verificar
+
+Sólo tras el corte de autoridad comprobado de la sección 3:
 
 1. Reconciliar el release autorizado y tomar `DEPLOY_OWNER` antes del primer
    cambio host. Mantenerlo hasta terminar la verificación y limpieza.
@@ -122,38 +148,37 @@ y referencias antes de borrar; medir espacio antes/después. Prohibidos prune
 global, force, volúmenes/DB y cualquier recurso ajeno. Si algo debe conservarse,
 registrar identidad y motivo. El espacio libre no demuestra que hubo limpieza.
 
-## 7. PPI Current/Book — una sesión y evidencia por instrumento
+## 7. IOL REST/stream — propietario único y evidencia por instrumento
 
-PPI no se sustituyó por otro proveedor: el SDK de PPI llama a sus endpoints
-REST/HTTP. El observador es propietario de la sesión autenticada de mercado;
-un diagnóstico no debe crear otro `ProductionMarketReader`, llamar otra vez a
-`login_once()` ni abrir un proceso que autentique por separado. El
-`ScannerLoginInterlock` separa intentos de autenticación; el presupuesto REST
-y su lock serializan lecturas. **Ninguno es un candado comercial de PPI ni
-acredita por sí mismo frescura, cuotas o capacidad EXIT.**
+IOL REST y el stream de negocios IOL son el camino operativo del release PAPER.
+El gateway de mercado es propietario de su sesión autenticada; scanner y
+consumidores deben obtener la evidencia por el contrato read-only, con prioridad
+EXIT y límites de presupuesto. No instanciar un segundo cliente autenticado
+como sonda ni reutilizar una respuesta vencida como READY.
 
-La función nativa `bf_production_paper_observer._ppi_direct_rest_observe_only`
-reutiliza la sesión y el guard HTTP existentes. Para una muestra fuera de rueda,
-la solicitud debe llegar al mismo scanner mediante un comando cerrado de la
-cola `observer_commands` y un emisor de GitHub Actions autorizado. El comando
-caduca en la fecha/ventana ART declarada; no se reintenta automáticamente si
-una ejecución previa quedó parcial o `RUNNING`. Un SDK que reintenta o intenta
-reautenticar dentro del ámbito de evidencia no recibe un segundo envío HTTP.
-No introducir un servicio, parser, cliente, presupuesto o PR duplicado.
+El transporte local AF_UNIX autentica el PID real del peer, el nacimiento del
+proceso y la generación del propietario; tanto éxito como rechazo requieren un
+recibo de identidad válido. Una denegación no autoriza ni modifica el registro.
+Mantener el aislamiento PAPER/SHADOW y la prohibición de órdenes reales.
 
-Cada familia debe aportar una identidad PPI inequívoca de cinco campos y
-recibos independientes de Current y Book con estado HTTP, fecha de mercado y
-huella del cuerpo nativo. Registrar la causa exacta de cualquier `HOLD`:
-identidad inexistente/ambigua, sesión no disponible, ventana vencida, prioridad
-EXIT, presupuesto/breaker o respuesta/Book inválido. Una falta de testigo no
-demuestra que PPI carezca de información. Permitir simulación PAPER con datos
-históricos o stale debidamente etiquetados **no** convierte el instrumento en
-`READY` para decisiones basadas en cotización actual. Ninguna sonda autoriza
-órdenes ni modifica la postura de posiciones.
+Conservar identidad de cinco campos y relojes causales por contrato; no elegir
+identidades ambiguas ni confundir histórico/stale con READY. Registrar el
+motivo exacto del HOLD, según evidencia de sesión, calendario, presupuesto,
+stream/REST y contrato nativo. Toda simulación conserva origen y fecha.
 
-Este apartado fija el contrato de trabajo; **no certifica que el comando, su
-workflow emisor o la captura física estén desplegados**. Sólo SHA, CI, artifact
-y recibos del runtime podrán elevar esos estados.
+El procedimiento PPI Current/Book anterior se preserva en el
+[SHA histórico](https://github.com/mbalbo2023/Porota-trading/blob/f7cdd37b0c8d73d7ad56a4572742714acb1141d3/docs/RUNBOOK.md#7-ppi-currentbook--una-sesión-y-evidencia-por-instrumento);
+no describe el camino operativo actual. Los campos y recibos históricos PPI
+conservan su semántica de compatibilidad, no constituyen una autoridad de
+mercado vigente. PPI Watch está retirado; el monitor GitHub Market Watch
+READ_ONLY y su watchdog A358 eran independientes de ese retiro. Sus definiciones
+se conservan en el [manifiesto histórico de fuente](../ops/policy/retired-workflows.json)
+y no forman parte del catálogo ejecutable compacto de este árbol. No reactivarlas
+por un incidente de cadencia ni inferir su deshabilitación remota; el canario
+A386 sólo observa entrega nativa de GitHub y no restablece vigilancia física.
+Antes de autorizar un sustituto IOL-safe, probar paridad de observación y alertas
+sin duplicar rutas de credenciales. Este apartado no certifica por sí solo
+configuración del host, vigilancia física ni rueda abierta.
 
 ## 8. Evidencia, incidentes y cierre
 
@@ -165,6 +190,10 @@ workflow, una instalación o cero errores de import no sustituyen las otras capa
 Para un incidente significativo: síntoma verificable → RCA → corrección mínima →
 defensa permanente → prueba pertinente → enlace de evidencia. Si no puede
 automatizarse la defensa, explicar el límite sin inventar otro control.
+El [registro de aprendizaje tipado](audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md)
+reconoce síntomas revisados mediante recibos y publica su diagnóstico sin
+autoridad de promoción. UNKNOWN exige investigación; ninguna firma reemplaza
+RCA, regresión ni evidencia del runtime.
 
 Cerrar con un delta breve en la fuente de continuidad vigente: resultado,
 SHA/PR/run/artefacto/recibo aplicables, pruebas reutilizadas o nuevas, incertidumbre

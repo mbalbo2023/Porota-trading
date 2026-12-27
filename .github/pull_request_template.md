@@ -1,5 +1,7 @@
 ## Cambio y motivo
 
+[Autoridad y alcance actuales](../docs/ACTIVE_DOCUMENTATION.md).
+
 Describir el problema, el cambio y el comportamiento resultante.
 
 ## Ownership
@@ -28,14 +30,22 @@ siguiente acción y plazo. Ningún PR queda sin responsable ni se elimina por ed
 ## Evidencia y revisión
 
 Indicar qué se verificó, con su SHA y resultado, y qué sigue NO_VERIFICADO.
-Explicar limitaciones y riesgos que afecten la revisión. La CI de main prueba
-el plano de control; Predeploy certifica su paquete exacto y Promote registra
-el resultado de runtime. Un cambio de documentación no requiere deploy.
+Explicar limitaciones y riesgos que afecten la revisión. Distinguir SHA/árbol,
+CI de control y aplicación, paquete/manifest/digest exactos, y evidencia física
+de instalación, salud y comportamiento. No inferir uno de otro. Durante
+SOURCE_BRIDGE_HOLD no se autoriza construir, promover ni tocar el host; la
+restauración de autoridad de release requiere su revisión y evidencia propias.
+Un cambio puramente Markdown no construye ni despliega.
+
+Si corrige un incidente: ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT →
+EVIDENCIA; enlazar la causa demostrada, la regresión permanente y su resultado
+exacto. Con causa o prueba pendiente, declarar NO_VERIFICADO y el próximo paso.
 
 Se mantienen PAPER/SHADOW ONLY, PRODUCTION_PAPER / SIMULATION, bloqueo de órdenes
-reales y FIX-FORWARD. PPI Watch **no es intocable por regla del usuario**:
-indicar expresamente si integra o no el scope y acreditar ownership y aislamiento
-antes de mutar componentes. No imponer cuotas PPI supuestas. Los valores
+reales y FIX-FORWARD. PPI y PPI Watch están retirados del alcance operativo;
+no reactivar rutas/credenciales legacy. IOL REST es fuente operativa; preservar
+nomenclatura histórica como compatibilidad, no como autoridad. Toda acción
+sobre el host exige DEPLOY_OWNER exclusivo y el flujo autorizado. Los valores
 observados de runtime requieren evidencia actual; esta plantilla no los certifica.
 Mercado cerrado no veta deploy técnico 24×7, pero identidad contenedor/controlador,
 manifest, PAPER/0 y health siguen bloqueantes. Current/Book frescos de la próxima

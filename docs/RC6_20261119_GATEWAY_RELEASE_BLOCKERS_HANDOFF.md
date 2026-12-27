@@ -1,5 +1,7 @@
 # POROTA RC6 — Handoff integral de bloqueantes y camino al siguiente Deploy V2
 
+> **EVIDENCIA HISTÓRICA; no vigente.** Los estados, instrucciones y prioridades que siguen corresponden a la fecha de este corte. No reabrir trabajos ni reactivar rutas retiradas por esta evidencia. Consultar el [índice de autoridad actual](ACTIVE_DOCUMENTATION.md), [continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y [original exacto](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/docs/RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md).
+
 ## Fix-forward de #1203 — 21-Nov-2026
 
 Se reconcilió [#1203](https://github.com/mbalbo2023/Porota-trading/pull/1203) sobre el producto `e0cf4944f7f0b780ce8712b1679fa113527a1aca`. Head `8b73250af5d121a53e3ba3306f5c0873bbdf3e48`, árbol `4f28dc2cbbd54c8108e3e96a8689f42c23a61746`. La causa en código era doble. El selector descartaba todo fragmento que terminase antes del corte y conservaba un objeto por serie. La llamada de reparación omitía el ID de contrato que la ingesta sabe validar. El cambio procesa tramos internos de la misma identidad, conserva velas ya atestadas en fechas superpuestas y pasa el ID archivado al validador existente. Una regresión adicional comprobó que un fragmento EXTERNAL_EXACT puede coexistir con otro complementario en `historical_raw_archive`. La lista de contratos PPI aprobados sigue vacía.
