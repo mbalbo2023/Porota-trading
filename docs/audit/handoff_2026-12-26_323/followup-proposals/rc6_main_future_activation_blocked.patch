@@ -1,0 +1,336 @@
+diff --git a/tests/test_rc6_main_activation_specimen.py b/tests/test_rc6_main_activation_specimen.py
+new file mode 100644
+index 00000000..e03e6b77
+--- /dev/null
++++ b/tests/test_rc6_main_activation_specimen.py
+@@ -0,0 +1,109 @@
++"""Future activation specimen blocked independently before build/SSH.
++Not a runtime or external credential authority proof."""
++import hashlib
++import json
++import subprocess
++import zipfile
++from pathlib import Path
++
++import pytest
++
++from scripts import porota_actions_host as host
++from scripts import porota_actions_release as release
++from scripts import rc6_canonical_product_ref as custody
++from scripts import rc6_workflow_authority_guard as guard
++from tests.test_rc6_canonical_product_ref import dispatch_env, event, predeploy_env, predeploy_run, merged_pr, promote_run
++from tests.test_porota_release import ReleaseTests
++
++ROOT=Path(__file__).resolve().parents[1]
++
++
++def test_local_activation_specimen_never_publishes_or_connects():
++    pre=guard._yaml(ROOT/guard.WORKFLOWS/"porota-predeploy-v2.yml")
++    promote=guard._yaml(ROOT/guard.WORKFLOWS/"porota-deploy-v2-promote.yml")
++    for job in (pre["jobs"]["artifact-gate"],promote["jobs"]["promote"]):
++        first=job["steps"][0]
++        assert "MAIN_REMOTE_CUSTODY_NOT_IMPLEMENTED" in first["run"]
++        assert "exit 1" in first["run"] and "if" not in first and "continue-on-error" not in first
++    steps=pre["jobs"]["artifact-gate"]["steps"]
++    names=[s["name"] for s in steps]
++    binding=names.index("Bind the exact canonical PR context to passing code receipt")
++    assert binding<names.index("Observe typed RCA evidence (diagnostic only)")<names.index("Export and validate the immutable release")
++    assert "scripts.rc6_canonical_product_ref" in steps[binding]["run"]
++
++
++def test_cli_host_hard_blocks_external_authority_even_when_identity_valid(tmp_path,monkeypatch):
++    called=[]
++    monkeypatch.setattr(custody,"current_product_checkout",lambda *a,**k:called.append("identity") or ("a"*40,99))
++    monkeypatch.setattr(host,"execute",lambda *a,**k:pytest.fail("external HOLD reached host"))
++    monkeypatch.setattr("sys.argv",["host","deploy","--receipt",str(tmp_path/"receipt.json")])
++    with pytest.raises(SystemExit) as e:
++        host.main()
++    assert e.value.code==1 and called==["identity"]
++    row=json.loads((tmp_path/"receipt.json").read_text())
++    assert row["state"]=="BLOQUEADO" and row["transport_failure"]=="MAIN_REMOTE_CUSTODY_NOT_IMPLEMENTED"
++    assert row["real_orders_sent"] is None
++
++
++@pytest.mark.parametrize("historical",[True,False])
++def test_canonical_main_acquisition_reuses_verified_zip_and_requires_context(tmp_path,monkeypatch,historical):
++    f=ReleaseTests("test_exact_bytes_and_real_checkout_identity_are_accepted");f.setUp()
++    try:
++        src,tree=f.sha,f.tree
++        git=f.git
++        base=git("-c","user.name=CI","-c","user.email=ci@example.invalid","commit-tree",tree,"-m","base")
++        if not historical:
++            custody.bind_predeploy_receipt(f.output/"code-tests.json",f.repo,event(src,base),predeploy_env(),
++                                          candidate=src,base=base,tree=tree)
++        f.create();historical_manifest=f.verify()
++        archive=tmp_path/"artifact.zip"
++        with zipfile.ZipFile(archive,"w") as z:
++            for member in release.MEMBERS:
++                z.write(f.output/member,member)
++        raw=archive.read_bytes()
++        artifact={"id":456,"name":"porota-predeploy-v2-"+src,"expired":False,
++                  "size_in_bytes":len(raw),"digest":"sha256:"+hashlib.sha256(raw).hexdigest(),
++                  "workflow_run":{"id":71,"head_sha":src}}
++        deploy=git("-c","user.name=CI","-c","user.email=ci@example.invalid","commit-tree",tree,
++                   "-p",base,"-p",src,"-m","main merge exact tree")
++        git("update-ref","HEAD",deploy)
++        requests=[]
++        def api(path):
++            requests.append(path)
++            if path=="/branches/main":
++                return {"name":"main","protected":True,"commit":{"sha":deploy}}
++            if path=="/actions/runs/99":
++                return promote_run(deploy)
++            if path=="/actions/runs/71":
++                return predeploy_run(src)
++            if path=="/actions/runs/71/artifacts?per_page=100":
++                return {"artifacts":[artifact]}
++            if path=="/pulls/123":
++                return merged_pr(src,base,deploy)
++            pytest.fail("Unexpected API "+path)
++        real_run=subprocess.run
++        def invoke(args,*a,**k):
++            if args[:2]==["gh","api"]:
++                assert args[-1].endswith("/actions/artifacts/456/zip")
++                k["stdout"].write(raw)
++                return subprocess.CompletedProcess(args,0)
++            return real_run(args,*a,**k)
++        monkeypatch.setattr(release,"api",api)
++        monkeypatch.setattr(release.subprocess,"run",invoke)
++        with pytest.raises(ValueError,match="OWNER_PRODUCT_DISPATCH_REQUIRED"):
++            release.acquire(tmp_path/"blocked"/"release",f.repo,src,71,canonical_main=True,
++                            env=dispatch_env(deploy)|{"GITHUB_RUN_ATTEMPT":"2"})
++        assert requests==[]
++        path=tmp_path/"download"/"release"
++        if historical:
++            with pytest.raises(ValueError,match="CANONICAL_PREDEPLOY_CONTEXT_REQUIRED"):
++                release.acquire(path,f.repo,src,71,canonical_main=True,env=dispatch_env(deploy))
++            assert f.verify()==historical_manifest
++            assert not (path.parent/"download.json").exists()
++        else:
++            receipt=release.acquire(path,f.repo,src,71,canonical_main=True,env=dispatch_env(deploy))
++            assert receipt["source_sha"]==src and receipt["source_tree"]==tree
++            assert receipt["deployment_sha"]==deploy and receipt["artifact_digest"]==artifact["digest"]
++            assert requests.count("/branches/main")==2 and "/pulls/123" in requests
++    finally:
++        f.doCleanups()
+diff --git a/.github/workflows/porota-deploy-v2-promote.yml b/.github/workflows/porota-deploy-v2-promote.yml
+index 4ea797c1..528eeabe 100644
+--- a/.github/workflows/porota-deploy-v2-promote.yml
++++ b/.github/workflows/porota-deploy-v2-promote.yml
+@@ -46,11 +46,21 @@ concurrency:
+ jobs:
+   promote:
+     name: Promote the tested artifact and verify runtime
+-    if: false
++    if: >-
++      github.repository == 'mbalbo2023/Porota-trading' &&
++      github.ref == 'refs/heads/main' &&
++      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
++      github.run_attempt == 1
+     environment: production
+     runs-on: ubuntu-24.04
+     timeout-minutes: 60
+     steps:
++      - name: HOLD until independent remote custody and host replay admission exists
++        shell: bash
++        run: |
++          echo '::error::MAIN_REMOTE_CUSTODY_NOT_IMPLEMENTED'
++          exit 1
++
+       - name: Checkout exact product revision
+         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+         with:
+diff --git a/.github/workflows/porota-predeploy-v2.yml b/.github/workflows/porota-predeploy-v2.yml
+index 666c19e0..1dca6ee2 100644
+--- a/.github/workflows/porota-predeploy-v2.yml
++++ b/.github/workflows/porota-predeploy-v2.yml
+@@ -18,7 +18,12 @@ jobs:
+     permissions:
+       contents: read
+       actions: read
+-    if: false
++    if: >-
++      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
++          github.base_ref == 'main' &&
++          github.event.pull_request.base.repo.full_name == github.repository &&
++          github.event.pull_request.head.repo.full_name == github.repository &&
++          github.event.pull_request.draft == false }}
+     runs-on: ubuntu-24.04
+     timeout-minutes: 60
+     env:
+@@ -33,6 +38,11 @@ jobs:
+       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+     steps:
++      - name: HOLD until reviewed main release authority is externally reconciled
++        run: |
++          echo '::error::MAIN_REMOTE_CUSTODY_NOT_IMPLEMENTED'
++          exit 1
++
+       - name: Checkout exact candidate
+         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+         with:
+@@ -337,6 +347,12 @@ jobs:
+           test "$functional_result" -eq 0
+           test "$(docker inspect -f '{{.State.ExitCode}}|{{.State.OOMKilled}}' "$functional")" = '0|false'
+ 
++      - name: Bind the exact canonical PR context to passing code receipt
++        if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
++        run: |
++          python3 -B -m scripts.rc6_canonical_product_ref --receipt "$RELEASE_DIR/code-tests.json" \
++            --repository . --candidate-sha "$CANDIDATE_SHA" --base-sha "$BASE_SHA" --source-tree "$CANDIDATE_TREE_SHA"
++
+       - name: Exercise the candidate dashboard in Chromium on synthetic data
+         if: steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+         id: trader_browser
+@@ -467,12 +483,14 @@ jobs:
+           EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+           BASE_SHA: ${{ needs.artifact-gate.outputs.base_sha }}
+           EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
++          BASE_REF: ${{ github.base_ref }}
+           CLASSIFICATION: ${{ needs.artifact-gate.outputs.classification }}
+           DOCUMENTATION_VALIDATED: ${{ needs.artifact-gate.outputs.documentation_validated }}
+           ARTIFACT_ID: ${{ needs.artifact-gate.outputs.artifact_id }}
+           ARTIFACT_DIGEST: ${{ needs.artifact-gate.outputs.artifact_digest }}
+         run: |
+           set -Eeuo pipefail
++          test "$BASE_REF" = main
+           test "$RESULT" = success
+           test "$SOURCE_SHA" = "$EXPECTED_SHA"
+           test "$BASE_SHA" = "$EXPECTED_BASE_SHA"
+diff --git a/docs/ACTIVE_DOCUMENTATION.md b/docs/ACTIVE_DOCUMENTATION.md
+index 74587d37..ed9792eb 100644
+--- a/docs/ACTIVE_DOCUMENTATION.md
++++ b/docs/ACTIVE_DOCUMENTATION.md
+@@ -29,9 +29,9 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+   alcance operativo; conservar origen/campos históricos y no reactivarlos.
+   Market Watch READ_ONLY de GitHub es distinto. No acreditar ausencia
+   física con un marcador de no intervención.
+-- Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
+-  No hay rama canónica configurada para un nuevo release durante este HOLD.
+-  Antes de activar main, verificar custodia, protección y exclusividad remota. La configuración del repo no acredita por sí
++- Rama objetivo: `main`. Estado de configuración: `CONFIGURED_MAIN`.
++  El ref configurado en fuente es main. La admisión externa requiere prueba
++  independiente de custodia, protección y exclusividad remota. La configuración del repo no acredita por sí
+   sola el estado remoto ni lo instalado.
+ - Release: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
+   construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
+diff --git a/ops/policy/porota-policy.yaml b/ops/policy/porota-policy.yaml
+index 3dc4b41a..acd5281a 100644
+--- a/ops/policy/porota-policy.yaml
++++ b/ops/policy/porota-policy.yaml
+@@ -80,8 +80,8 @@ deployment:
+   artifact_hashes_required: true
+   manual_partial_runtime_file_lists_allowed: false
+   # Source configuration only; remote exclusivity and runtime require independent evidence.
+-  release_authority_state: SOURCE_BRIDGE_HOLD
+-  canonical_release_ref: null
++  release_authority_state: CONFIGURED_MAIN
++  canonical_release_ref: main
+   canonical_predeploy_workflow: .github/workflows/porota-predeploy-v2.yml
+   canonical_deploy_workflow: .github/workflows/porota-deploy-v2-promote.yml
+   concurrency_group: rc6-unified-paper-deploy
+diff --git a/scripts/porota_actions_host.py b/scripts/porota_actions_host.py
+index ffa07921..d5ea7b0e 100644
+--- a/scripts/porota_actions_host.py
++++ b/scripts/porota_actions_host.py
+@@ -1076,6 +1076,13 @@ def main():
+         print(json.dumps(result['deployment_phases'], sort_keys=True))
+         raise SystemExit(0 if ok else 1)
+     try:
++        # Future main specimen: stop before *any* SSH/credential connection.
++        # Identity alone is insufficient until external custody, exclusive
++        # current owner intent and host-side replay admission are implemented.
++        from scripts.rc6_canonical_product_ref import current_product_checkout, require_external_admission
++        from scripts.porota_actions_release import api, git
++        current_product_checkout(args.repository, os.environ, api=api, git=git)
++        require_external_admission()
+         from scripts.porota_rootless_host import fi_admin_request, Hold
+         try:
+             fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
+@@ -1085,7 +1092,7 @@ def main():
+         result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin,
+                          shadow_maintenance_pause_sha256=args.shadow_maintenance_pause_sha256 or None)
+         code = 0
+-    except (ValueError, OSError, KeyError) as exc:
++    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as exc:
+         # No raw command, connection value, credential or stderr is published.
+         reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r'[A-Z_]+', str(exc)) else type(exc).__name__
+         result = exc.receipt if isinstance(exc, HostFailure) else {}
+diff --git a/scripts/porota_actions_release.py b/scripts/porota_actions_release.py
+index b4f5ac9c..8b0bd303 100644
+--- a/scripts/porota_actions_release.py
++++ b/scripts/porota_actions_release.py
+@@ -128,7 +128,12 @@ def promotion_source(repository, requested_sha=None):
+     return source, tree
+ 
+ 
+-def acquire(directory, repository, candidate_sha=None, run_id=None):
++def acquire(directory, repository, candidate_sha=None, run_id=None, *, canonical_main=False, env=None):
++    env = os.environ if env is None else env
++    deployment = None
++    if canonical_main:
++        from scripts.rc6_canonical_product_ref import current_product_checkout
++        deployment, _ = current_product_checkout(repository, env, api=api, git=git)
+     source, tree = promotion_source(repository, candidate_sha)
+     if run_id:
+         run = api("/actions/runs/" + str(run_id))
+@@ -145,6 +150,10 @@ def acquire(directory, repository, candidate_sha=None, run_id=None):
+         require(len(valid) == 1, "SELECT_EXACT_PREDEPLOY_RUN")
+         run = valid[0]
+     validate_run(run, source)
++    if canonical_main:
++        from scripts.rc6_canonical_product_ref import PREDEPLOY_WORKFLOW_ID
++        require(run.get("event") == "pull_request" and run.get("workflow_id") == PREDEPLOY_WORKFLOW_ID,
++                "CANONICAL_PREDEPLOY_WORKFLOW_REQUIRED")
+     artifacts = api("/actions/runs/" + str(run["id"]) + "/artifacts?per_page=100")["artifacts"]
+     matches = [item for item in artifacts if item.get("name") == "porota-predeploy-v2-" + source]
+     require(len(matches) == 1, "EXACT_ARTIFACT_NOT_UNIQUE")
+@@ -164,6 +173,16 @@ def acquire(directory, repository, candidate_sha=None, run_id=None):
+         from porota_release import verify_release
+     release = verify_release(directory, expected_sha=source, expected_tree=tree, repository=Path(repository))
+     validate_release_run(release, run)
++    if canonical_main:
++        from scripts.rc6_canonical_product_ref import CONTEXT_FIELD, current_product_checkout, verify_promotion_context
++        context = json.loads((directory / "code-tests.json").read_text()).get(CONTEXT_FIELD)
++        require(isinstance(context, dict) and type(context.get("pr_number")) is int
++                and context["pr_number"] > 0, "CANONICAL_PREDEPLOY_CONTEXT_REQUIRED")
++        pr = api("/pulls/" + str(context["pr_number"]))
++        verify_promotion_context(context, release, run, pr, deployment_sha=deployment)
++        subprocess.run(["git", "-C", str(repository), "merge-base", "--is-ancestor",
++                        context["base_sha"], deployment], check=True)
++        current_product_checkout(repository, env, api=api, git=git)
+     extract_source_bundle(directory)
+     receipt = {"schema": "porota.release.download.v1", "source_sha": source, "source_tree": tree,
+                "image_id": release["image_id"], "run_id": run["id"], "run_attempt": run["run_attempt"],
+@@ -180,7 +199,8 @@ def main():
+     parser.add_argument("--candidate-sha")
+     parser.add_argument("--run-id", type=int)
+     args = parser.parse_args()
+-    print(json.dumps(acquire(args.directory, args.repository, args.candidate_sha, args.run_id), sort_keys=True))
++    print(json.dumps(acquire(args.directory, args.repository, args.candidate_sha, args.run_id,
++                             canonical_main=True), sort_keys=True))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/rc6_canonical_product_ref.py b/scripts/rc6_canonical_product_ref.py
+index 4d6990c1..ec462632 100644
+--- a/scripts/rc6_canonical_product_ref.py
++++ b/scripts/rc6_canonical_product_ref.py
+@@ -93,6 +93,16 @@ def current_product_checkout(repository, env, *, api, git):
+     return product, run
+ 
+ 
++def require_external_admission():
++    """Deliberate hard blocker in offline activation specimen.
++
++    No bool, file, user input or environment variable may override this.
++    Replace only through separately reviewed external settings/host replay
++    admission implementation. This placeholder is not a GO mechanism.
++    """
++    raise ValueError("MAIN_REMOTE_CUSTODY_NOT_IMPLEMENTED")
++
++
+ def capture_predeploy(event, env, *, candidate, base, tree):
+     """Source identity from the exact Actions event, not later PR state."""
+     require(all(sha(value) for value in (candidate, base, tree)), "PREDEPLOY_REF_SHA_INVALID")
