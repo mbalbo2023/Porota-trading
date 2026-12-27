@@ -154,99 +154,146 @@ class ParallelRunnerRed(ValueError):
 
 SOURCE_RED_PREFIX = "RC6_SOURCE_PRODUCT_DIAGNOSTIC="
 SOURCE_RED_MAX_BYTES = 256 * 1024
+SOURCE_RED_TRUNCATION_REASONS = frozenset({
+    "MODULE_UNVERIFIED", "PROCESS_EXIT_CODE_INVALID", "TEST_BASE_UNVERIFIED",
+    "TEST_BASE_LIMIT", "DETAIL_INVALID", "COORDINATE_UNVERIFIED",
+    "SCAN_INVALID", "PAYLOAD_LIMIT",
+})
 
 
-def _source_diagnostic(repo, tree, value):
-    """Canonical public RED fields only; verify paths/names in the frozen Git tree."""
+def _source_diagnostic(repo, tree, value, *, salvage=False):
+    """Producer salvages independently verified fields; consumer requires canonical input."""
     import ast
 
     def deny():
         raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
 
+    base_keys = {"schema", "status", "source_sha", "source_tree_sha", "reason",
+                 "artifact_admission", "automatic_go"}
+    optional = {"failure_module", "last_active_module", "process_exit_code",
+                "failed_test_bases", "failed_test_bases_truncated", "test_failure_details",
+                "diagnostic_scan", "diagnostic_truncated", "diagnostic_truncation_reasons"}
+    if (type(value) is not dict or not base_keys <= set(value) <= base_keys | optional
+            or value["schema"] != "rc6.source-product-red.v1" or value["status"] != "RED"
+            or type(value["source_sha"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{40}", value["source_sha"])
+            or type(tree) is not str or value["source_tree_sha"] != tree
+            or not re.fullmatch(r"[0-9a-f]{40}", tree)
+            or type(value["reason"]) is not str or value["reason"] not in ParallelRunnerRed.REASONS
+            or value["artifact_admission"] is not False or value["automatic_go"] is not False):
+        deny()
+    reasons = value.get("diagnostic_truncation_reasons", [])
+    if (type(reasons) is not list or not all(type(r) is str and r in SOURCE_RED_TRUNCATION_REASONS for r in reasons)
+            or reasons != sorted(set(reasons))
+            or ("diagnostic_truncated" in value and value["diagnostic_truncated"] is not True)
+            or bool(reasons) != ("diagnostic_truncated" in value)):
+        deny()
+    dropped = set(reasons)
+    clean = {key: value[key] for key in base_keys}
     cache = {}
     declared = {}
 
     def source(path):
         if (type(path) is not str or not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", path)
                 or Path(path).is_absolute() or ".." in Path(path).parts):
-            deny()
+            return None
         if path not in cache:
-            result = subprocess.run(["git", "show", f"{tree}:{path}"], cwd=repo,
-                                    capture_output=True, timeout=10, check=False)
-            if result.returncode or len(result.stdout) > 4 * 1024**2:
-                deny()
             try:
-                text = result.stdout.decode("utf-8")
-            except UnicodeError:
-                deny()
-            cache[path] = text
+                result = subprocess.run(["git", "show", f"{tree}:{path}"], cwd=repo,
+                                        capture_output=True, timeout=10, check=False)
+                cache[path] = (result.stdout.decode("utf-8") if not result.returncode
+                               and len(result.stdout) <= 4 * 1024**2 else None)
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                cache[path] = None
         return cache[path]
 
-    def module(path):
-        if not isinstance(path, str) or not path.startswith("tests/"):
-            deny()
-        source(path)
-        return path
+    def declaration_names(nodes):
+        # JUnit producer flattens class qualification from selected node IDs.
+        # Include class methods (including nested classes), not function locals.
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield node.name
+            elif isinstance(node, ast.ClassDef):
+                yield from declaration_names(node.body)
+
+    def identity(base):
+        if _safe_test_base(base) is None:
+            return False
+        path, name = base.split("::", 1)
+        if path not in declared:
+            content = source(path)
+            try:
+                declared[path] = set(declaration_names(ast.parse(content).body)) if content is not None else set()
+            except (SyntaxError, ValueError, RecursionError):
+                declared[path] = set()
+        return name in declared[path]
 
     def identities(values):
-        if type(values) is not list or len(values) > FAILED_TEST_BASE_LIMIT:
-            deny()
-        if len(set(v for v in values if type(v) is str)) != len(values):
-            deny()
-        for value in values:
-            if _safe_test_base(value) is None:
-                deny()
-            path, name = value.split("::", 1)
-            if path not in declared:
-                try:
-                    nodes = ast.parse(source(path)).body
-                except SyntaxError:
-                    deny()
-                declared[path] = {node.name for node in nodes
-                                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-            if name not in declared[path]:
-                deny()
-        return values
+        result = []
+        truncated = False
+        if type(values) is not list:
+            dropped.add("TEST_BASE_UNVERIFIED")
+            return result, True
+        if len(values) > FAILED_TEST_BASE_LIMIT:
+            dropped.add("TEST_BASE_LIMIT")
+            truncated = True
+        for base in values[:FAILED_TEST_BASE_LIMIT]:
+            if not identity(base) or base in result:
+                dropped.add("TEST_BASE_UNVERIFIED")
+                truncated = True
+                continue
+            result.append(base)
+        return result, truncated
 
     def details(rows, bases):
-        if type(rows) is not list or len(rows) > FAILED_TEST_BASE_LIMIT:
-            deny()
-        clean = _public_test_details(rows, bases)
-        if clean != rows:
-            deny()
-        for row in clean:
+        if type(rows) is not list:
+            dropped.add("DETAIL_INVALID")
+            return []
+        result = _public_test_details(rows, bases)
+        if result != rows:
+            dropped.add("DETAIL_INVALID")
+        for row in result:
             for prefix in ("source", "origin", "cause_origin"):
-                key = prefix + "_file"
-                if key in row and row[prefix + "_line"] > len(source(row[key]).splitlines()):
-                    deny()
-        return clean
+                key, line = prefix + "_file", prefix + "_line"
+                if key in row:
+                    content = source(row[key])
+                    if content is None or row[line] > len(content.splitlines()):
+                        dropped.add("COORDINATE_UNVERIFIED")
+                        del row[key], row[line]
+        return result
 
-    base_keys = {"schema", "status", "source_sha", "source_tree_sha", "reason",
-                 "artifact_admission", "automatic_go"}
-    optional = {"failure_module", "last_active_module", "process_exit_code",
-                "failed_test_bases", "failed_test_bases_truncated", "test_failure_details",
-                "diagnostic_scan", "diagnostic_truncated"}
-    if (type(value) is not dict or not base_keys <= set(value) <= base_keys | optional
-            or value["schema"] != "rc6.source-product-red.v1" or value["status"] != "RED"
-            or not re.fullmatch(r"[0-9a-f]{40}", value.get("source_sha", ""))
-            or value["source_tree_sha"] != tree
-            or not re.fullmatch(r"[0-9a-f]{40}", tree)
-            or type(value["reason"]) is not str or value["reason"] not in ParallelRunnerRed.REASONS
-            or value["artifact_admission"] is not False or value["automatic_go"] is not False):
-        deny()
-    for name in ("failure_module", "last_active_module"):
-        if name in value:
-            module(value[name])
-    if "process_exit_code" in value and (type(value["process_exit_code"]) is not int
-                                         or not -255 <= value["process_exit_code"] <= 255):
-        deny()
-    for name in ("failed_test_bases_truncated", "diagnostic_truncated"):
-        if name in value and type(value[name]) is not bool:
-            deny()
-    bases = identities(value.get("failed_test_bases", []))
-    details(value.get("test_failure_details", []), bases)
-    if "diagnostic_scan" in value:
-        scan = value["diagnostic_scan"]
+    def copy_failure(row, target, *, required=False):
+        bases, truncated = identities(row.get("failed_test_bases", []))
+        if required or "failed_test_bases" in row:
+            target["failed_test_bases"] = bases
+        flag = row.get("failed_test_bases_truncated", False)
+        if type(flag) is not bool:
+            dropped.add("TEST_BASE_UNVERIFIED")
+            truncated = True
+            flag = False
+        if required or "failed_test_bases_truncated" in row or truncated:
+            target["failed_test_bases_truncated"] = flag or truncated
+        if required or "test_failure_details" in row:
+            target["test_failure_details"] = details(row.get("test_failure_details", []), bases)
+
+    for field in ("failure_module", "last_active_module"):
+        if field in value:
+            path = value[field]
+            if type(path) is str and path.startswith("tests/") and source(path) is not None:
+                clean[field] = path
+            else:
+                dropped.add("MODULE_UNVERIFIED")
+    if "process_exit_code" in value:
+        code = value["process_exit_code"]
+        if type(code) is int and -255 <= code <= 255:
+            clean["process_exit_code"] = code
+        else:
+            dropped.add("PROCESS_EXIT_CODE_INVALID")
+    copy_failure(value, clean)
+
+    def scan_geometry(scan):
+        # Invalid scan geometry cannot be repaired into a complete scan. Keep
+        # top-level verified identities instead, and emit a typed truncation.
         if (type(scan) is not dict or set(scan) != {"schema", "status", "complete",
                 "shard_count", "attempted_shards", "subsets"}
                 or scan["schema"] != "rc6.ci.red-diagnostic-scan.v1" or scan["status"] != "RED"
@@ -254,7 +301,7 @@ def _source_diagnostic(repo, tree, value):
                 or not 1 <= scan["shard_count"] <= 16 or type(scan["attempted_shards"]) is not int
                 or not 1 <= scan["attempted_shards"] <= scan["shard_count"]
                 or type(scan["subsets"]) is not list or not 1 <= len(scan["subsets"]) <= 32):
-            deny()
+            return False
         seen = set()
         for row in scan["subsets"]:
             base = {"index", "scope", "status"}
@@ -265,31 +312,73 @@ def _source_diagnostic(repo, tree, value):
                     or type(row["index"]) is not int or not 0 <= row["index"] < scan["shard_count"]
                     or row["scope"] not in ("ALL", "ACTIVE", "ARCHIVE_FIXTURES")
                     or (row["index"], row["scope"]) in seen):
-                deny()
+                return False
             seen.add((row["index"], row["scope"]))
-            if row["status"] == "RED":
-                if (type(row["reason"]) is not str or row["reason"] not in ParallelRunnerRed.REASONS
-                        or type(row["completed_failed_subset"]) is not bool
-                        or type(row["failed_test_bases_truncated"]) is not bool
-                        or (scan["complete"] and not row["completed_failed_subset"])):
-                    deny()
-                details(row["test_failure_details"], identities(row["failed_test_bases"]))
-        if (len({i for i, _ in seen}) != scan["attempted_shards"]
-                or (scan["complete"] and scan["attempted_shards"] != scan["shard_count"])
-                or not any(row["status"] == "RED" for row in scan["subsets"])):
+            if row["status"] == "RED" and (
+                    type(row["reason"]) is not str or row["reason"] not in ParallelRunnerRed.REASONS
+                    or type(row["completed_failed_subset"]) is not bool
+                    or (scan["complete"] and not row["completed_failed_subset"])):
+                return False
+        return (len({i for i, _ in seen}) == scan["attempted_shards"]
+                and (not scan["complete"] or scan["attempted_shards"] == scan["shard_count"])
+                and any(row["status"] == "RED" for row in scan["subsets"]))
+
+    if "diagnostic_scan" in value:
+        scan = value["diagnostic_scan"]
+        if not scan_geometry(scan):
+            dropped.add("SCAN_INVALID")
+        else:
+            result = {key: item for key, item in scan.items() if key != "subsets"}
+            result["subsets"] = []
+            for row in scan["subsets"]:
+                if row["status"] == "PASS":
+                    result["subsets"].append(dict(row))
+                    continue
+                current = {key: row[key] for key in ("index", "scope", "status", "reason", "completed_failed_subset")}
+                copy_failure(row, current, required=True)
+                result["subsets"].append(current)
+            clean["diagnostic_scan"] = result
+
+    def mark_dropped():
+        if dropped:
+            clean["diagnostic_truncated"] = True
+            clean["diagnostic_truncation_reasons"] = sorted(dropped)
+
+    def encoded_size():
+        return len(json.dumps(clean, separators=(",", ":"), sort_keys=True).encode())
+
+    mark_dropped()
+    if encoded_size() > SOURCE_RED_MAX_BYTES:
+        # Keep scan geometry and static failure bases first. If needed, cap
+        # each list deterministically without changing execution completeness.
+        dropped.add("PAYLOAD_LIMIT")
+        failure_rows = [clean] + [r for r in clean.get("diagnostic_scan", {}).get("subsets", [])
+                                  if r["status"] == "RED"]
+        for row in failure_rows:
+            if "test_failure_details" in row:
+                row["test_failure_details"] = []
+        mark_dropped()
+        if encoded_size() > SOURCE_RED_MAX_BYTES:
+            for row in failure_rows:
+                bases = row.get("failed_test_bases", [])
+                if len(bases) > 8:
+                    row["failed_test_bases"] = bases[:8]
+                    row["failed_test_bases_truncated"] = True
+        if encoded_size() > SOURCE_RED_MAX_BYTES:
             deny()
-    if len(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()) > SOURCE_RED_MAX_BYTES:
+    # Never repair untrusted child output at the consumer boundary.
+    if not salvage and json.dumps(clean, sort_keys=True, separators=(",", ":")) != json.dumps(
+            value, sort_keys=True, separators=(",", ":")):
         deny()
-    return value
+    return clean
 
 
 def source_red_diagnostic(error, repo, sha, tree):
-    """Emit only independently checked static diagnostics, never exception text."""
+    """Emit independently checked static RED fields, never exception text."""
     reason = error.reason if isinstance(error, ParallelRunnerRed) else "UNVERIFIED"
-    fixed = {"schema": "rc6.source-product-red.v1", "status": "RED",
+    value = {"schema": "rc6.source-product-red.v1", "status": "RED",
              "source_sha": sha, "source_tree_sha": tree, "reason": reason,
              "artifact_admission": False, "automatic_go": False}
-    value = dict(fixed)
     if isinstance(error, ParallelRunnerRed):
         for name in ("failure_module", "last_active_module", "process_exit_code",
                      "failed_test_bases", "failed_test_bases_truncated", "test_failure_details",
@@ -297,12 +386,7 @@ def source_red_diagnostic(error, repo, sha, tree):
             data = getattr(error, name)
             if data is not None and data != []:
                 value[name] = data
-    try:
-        return _source_diagnostic(repo, tree, value)
-    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
-        # Corrupt/oversized diagnostics never swallow the typed RED or
-        # synthesize a success/quorum. Do not echo unvalidated details.
-        return _source_diagnostic(repo, tree, {**fixed, "diagnostic_truncated": True})
+    return _source_diagnostic(repo, tree, value, salvage=True)
 
 
 def parse_source_red_diagnostic(stderr, repo, sha, tree):

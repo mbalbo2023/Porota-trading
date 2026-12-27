@@ -1,4 +1,8 @@
 {
+  "added_dual_coverage": [
+    "tests/test_porota_docs_authority.py",
+    "tests/test_rc6_workflow_authority_guard.py"
+  ],
   "application_discovery": {
     "automatic": true,
     "exclusions_activated": false,
@@ -317,7 +321,8 @@
   },
   "historical_commit": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
   "historical_tree": "303f21ea304929bf3fdae3e903a46b1ecbe157f9",
-  "product_commit": "d0911f446675160323b03c0e1f294a86f0902c27",
+  "previous_plan_sha256": "e62b9950cf66df5ec9495e05e545c63f0340fb07342d502b1f8e0d84e1619888",
+  "product_commit": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
   "product_retired_contracts_sha256": "881da38c5c2e2e1f893701ff943af313bc760c8ae819ac8ee47c2efa43d44d7f",
   "product_shared_preserved": [
     "tests/test_porota_actions_host.py",
@@ -327,9 +332,9 @@
     "tests/test_rc6_r163_artifact_byte_verifier.py",
     "tests/test_rc6_workflow_authority_guard.py"
   ],
-  "product_tree": "e9ed47e6b48bc6e8996c4e79688c125642424277",
+  "product_tree": "b71443d3fcf45095ad6e2bd3df20f7f98e80b732",
   "release_receipt_trust": "PENDING_TRUSTED_EXACT_PREDEPLOY_ISSUER",
-  "schema": "rc6.dual-suite-plan.v2",
+  "schema": "rc6.dual-suite-plan.v3",
   "source_collection_partition_applied": true,
   "source_inventory": [
     {
@@ -1004,11 +1009,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 27,
-      "declared_selector_sha256": "a9f01417a5d96a3120e5bda0043b73ddae482a15237f8c14550c0b0f2a704e34",
+      "declared_selector_sha256": "af18ffca6761121988a2db2563b2906b889bbbd6adb1b23e3c76631784b0a32b",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_ci_scope.py",
-      "source_blob": "d2928a66f62d12b3463f38c8ca9170fea283135b",
-      "source_sha256": "211bdcc896a07876968f5bca4c8a63d938a9775e73f43e987eae895776ce8344",
+      "source_blob": "b9f456b15fe5b46e6f3799b8e45f82255060ccc5",
+      "source_sha256": "88bad25d55594d73659ebd1336d2eca314d4b89382c65295aef68fa5eddcb9db",
       "whole_historical": false
     },
     {
@@ -1023,12 +1028,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 20,
-      "declared_selector_sha256": "327081a1768373cee1bd6a41154b31849763caf90193e043130e5f832a2b8983",
+      "declared_selector_count": 21,
+      "declared_selector_sha256": "358c6d7b0f7b9db14f5feae7500986f315e0faa4c9bfcda00a0dab3c7e2d4754",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "55c6f103b735ff51f8e797c50d7992d80a3efeb3",
-      "source_sha256": "1bd949493b9af04524fe80667b8990c3a9070a919db49361e9df31b87136ef49",
+      "source_blob": "663415d767b591c37464d09f02e453d4dd811072",
+      "source_sha256": "a108e4aba3adb2f46c250c6e5052a0aaeeeca30a3a19beec561b77d7f0475ba0",
       "whole_historical": false
     },
     {
@@ -1345,11 +1350,11 @@
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
       "declared_selector_count": 32,
-      "declared_selector_sha256": "c3c4b6ed03ebf716565a3d06f2a8b610b3c4c4f33cb03cb7e29c27f016dde273",
+      "declared_selector_sha256": "717451e4e4df65d8c0f26375a6a014d33d36fce015a72f4b79e35a32edc79aa6",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "c0b462473d6fb1a2128333f83a6145cc241848ab",
-      "source_sha256": "1f4fbc3e77dcd928639859e8cdb85d063711c6d556740f153fd263b02bd03913",
+      "source_blob": "31e922e10e6a59b0f23310f57ff9be2e5cf147b8",
+      "source_sha256": "405760591eb3db51f4610018dd984c5c0418ccaf8affa2381060f05a11286abf",
       "whole_historical": false
     },
     {
@@ -1423,7 +1428,7 @@
       "whole_historical": false
     }
   ],
-  "stage2_local_base": "315d2b5527f32aab325bc365b0da8b5110536fab",
-  "stage2_local_base_tree": "ea6de58289a9843da6292856df39709e4eb5fe0c",
+  "stage2_github_base": "9c763a93659d5dd8e11d33af1f7f40ca71ae5251",
+  "stage2_github_base_tree": "fe7a083c97a02a33fb767c8b48a805e03e109791",
   "state": "SOURCE_BRIDGE_HOLD_PROPOSAL"
 }

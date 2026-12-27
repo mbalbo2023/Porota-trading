@@ -2956,7 +2956,7 @@
     "external_authority": "HOLD_UNTIL_INDEPENDENT_CUSTODY",
     "retained_sha256": {
       "checkpoint-attestation.yml": "9690066a750a32647fd1c4e15970a71c90f492a91d95014b50a4b784bc87d771",
-      "ci.yml": "6d86b5cfd58c4346ab38e321a88eb0129b7ee4d622c49df75ecc77f2755e6dc0",
+      "ci.yml": "828d7e510eba3241b74242f86f35dd3c34fa67740676cfaba86b10c53506b344",
       "porota-deploy-v2-promote.yml": "cf19994e07d5b50dc3660d63b7dbd0b784d0d029b14827abc3e15dec79e245c9",
       "porota-predeploy-v2.yml": "dbcff822033fce61ea80567ae6fceafedc9ab9ae2e61515106d1f9d13936fcb4",
       "porota-rootless-host.yml": "564da8d1c8d04891f5d041a409650665582bfbdd67488bdb450d147f1b81094c",

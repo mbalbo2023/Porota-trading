@@ -355,21 +355,76 @@ runpy.run_path(script,run_name='__main__')
                 self.mod.validate_result({**result, key: value}, authorization, 0)
         self.mod.validate_result({**result, 'run_id': 899, 'idempotent': True}, authorization, 0)
 
-    def test_workflow_dispatch_and_shell_syntax(self):
-        import yaml
-        path = Path(__file__).resolve().parents[1] / '.github/workflows/rc6-paper-rearm.yml'
-        document = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    def assert_intent_workflow_contract(self, document, deployment):
+        # A dormant source bridge must retain the audited shell and dispatch
+        # definition, but must not admit the owner (or anyone) to a host route.
+        # Configured authority, by contrast, needs the exact owner/ref gate.
+        stage = deployment['release_authority_state']
+        expected_refs = {
+            'PENDING_CUTOVER': 'deploy/rc6-pr69-isolated-20260915',
+            'SOURCE_BRIDGE_HOLD': None,
+            'CONFIGURED_MAIN': 'main',
+        }
+        self.assertIn(stage, expected_refs)
+        self.assertEqual(deployment['canonical_release_ref'], expected_refs[stage])
         self.assertEqual(set(document['on']), {'workflow_dispatch'})
         self.assertEqual(document['concurrency'], {'group': 'rc6-unified-paper-deploy',
-                                                  'cancel-in-progress': 'false'})
+                                                  'cancel-in-progress': False})
+        self.assertIs(document['concurrency']['cancel-in-progress'], False)
+        self.assertEqual(set(document['jobs']), {'intent'})
         for job in document['jobs'].values():
-            self.assertIn("github.actor == 'mbalbo2023'", job['if'])
-            self.assertIn("github.triggering_actor == 'mbalbo2023'", job['if'])
+            if stage == 'SOURCE_BRIDGE_HOLD':
+                self.assertIs(job['if'], False)
+            else:
+                expression = job['if']
+                self.assertIsInstance(expression, str)
+                expression = expression.strip()
+                if expression.startswith('${{') and expression.endswith('}}'):
+                    expression = expression[3:-2].strip()
+                expected = (
+                    "github.repository == 'mbalbo2023/Porota-trading' && "
+                    f"github.ref == 'refs/heads/{expected_refs[stage]}' && "
+                    "github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+                )
+                self.assertEqual(' '.join(expression.split()), expected)
             for step in job['steps']:
                 if 'run' in step:
                     subprocess.run(['bash', '-n'], input=step['run'], text=True, check=True)
                 if 'authorize' in step.get('run', ''):
                     self.assertFalse(any('secrets.' in value for value in step.get('env', {}).values()))
+
+    def test_workflow_dispatch_and_shell_syntax(self):
+        from scripts.rc6_workflow_authority_guard import _yaml
+        root = Path(__file__).resolve().parents[1]
+        self.assert_intent_workflow_contract(
+            _yaml(root / '.github/workflows/rc6-paper-rearm.yml'),
+            _yaml(root / 'ops/policy/porota-policy.yaml')['deployment'],
+        )
+
+    def test_intent_workflow_hold_and_configured_guards_are_not_interchangeable(self):
+        from scripts.rc6_workflow_authority_guard import _yaml
+        root = Path(__file__).resolve().parents[1]
+        document = _yaml(root / '.github/workflows/rc6-paper-rearm.yml')
+        hold = {'release_authority_state': 'SOURCE_BRIDGE_HOLD', 'canonical_release_ref': None}
+        configured = {'release_authority_state': 'CONFIGURED_MAIN', 'canonical_release_ref': 'main'}
+        owner = ("github.repository == 'mbalbo2023/Porota-trading' && "
+                 "github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && "
+                 "github.triggering_actor == 'mbalbo2023'")
+        for deployment, gate in (
+            (hold, True), (hold, 'false'), (hold, owner),
+            ({**hold, 'canonical_release_ref': 'main'}, False),
+            (configured, False), (configured, owner + ' || true'),
+            (configured, owner.replace('refs/heads/main', 'refs/heads/legacy')),
+            ({**configured, 'release_authority_state': 'UNKNOWN'}, owner),
+        ):
+            with self.subTest(stage=deployment['release_authority_state'], gate=gate):
+                candidate = copy.deepcopy(document)
+                candidate['jobs']['intent']['if'] = gate
+                with self.assertRaises(AssertionError):
+                    self.assert_intent_workflow_contract(candidate, deployment)
+        candidate = copy.deepcopy(document)
+        candidate['jobs']['intent']['if'] = owner
+        self.assert_intent_workflow_contract(candidate, configured)
 
 
 if __name__ == '__main__':

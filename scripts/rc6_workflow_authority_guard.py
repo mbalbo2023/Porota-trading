@@ -86,10 +86,10 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "8e706523db881e5d581456223b7e2c5cf8186a0868bbabf1c9992ece6cdf6719"
+COMPACT_RETAINED_PINS_SHA256 = "2886c247ce20b4d6f6ab8a848b9692701755a9cc049ee9867b3ac0eb44305ab3"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
-    "CI_OFFHOST": {"infrastructure", "product-source", "application"},
+    "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},
     "EXACT_PREDEPLOY": {"artifact-gate", "release-evidence-required"},
     "PROMOTE": {"promote"},
     "HOST_MAINTENANCE": {"host"},
@@ -338,14 +338,21 @@ def _compact_role(role, doc):
                 "EVENT_SET_INVALID")
         require(jobs["infrastructure"].get("name") == "Infrastructure preflight"
                 and jobs["application"].get("name") == "Repository tests / application when present"
-                and jobs["application"].get("needs") == ["infrastructure", "product-source"]
+                and jobs["application"].get("needs") == ["infrastructure", "product-source", "control-source"]
                 and _expression(jobs["application"].get("if")) == "always()",
                 "REQUIRED_CI_CONTEXT_INVALID")
         exact_ref = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
         infra = jobs["infrastructure"]["steps"]
         product = jobs["product-source"]
         source = product["steps"]
+        control = jobs["control-source"]
+        control_steps = control["steps"]
         application = jobs["application"]["steps"]
+        scope_outputs = {
+            "scope": "${{ steps.scope.outputs.scope }}",
+            "source_sha": "${{ steps.scope.outputs.source_sha }}",
+            "source_tree": "${{ steps.scope.outputs.source_tree }}",
+        }
         require(infra[0].get("with") == {"ref": exact_ref, "persist-credentials": False}
                 and infra[-1].get("name") == "Verify exact tracked source credential policy"
                 and infra[-1].get("env") == {"EXPECTED_SHA": exact_ref}
@@ -357,7 +364,7 @@ def _compact_role(role, doc):
                 and product.get("runs-on") == "ubuntu-24.04"
                 and product.get("timeout-minutes") == 80
                 and product.get("env") == {"EXPECTED_CANDIDATE_SHA": exact_ref}
-                and product.get("outputs") == {"scope": "${{ steps.scope.outputs.scope }}"}
+                and product.get("outputs") == scope_outputs
                 and len(source) == 4
                 and source[0].get("with") == {"ref": "${{ env.EXPECTED_CANDIDATE_SHA }}",
                                                "persist-credentials": False, "fetch-depth": 0}
@@ -370,20 +377,53 @@ def _compact_role(role, doc):
                 and "LC_ALL=C.UTF-8 LANG=C.UTF-8" in source[3].get("run", "")
                 and all("continue-on-error" not in row for row in source),
                 "CI_SOURCE_PRODUCT_REQUIRED")
-        require(application[0].get("name") == "Require infrastructure and source regression success"
+        require(control.get("name") == "Independent current and historical control regression"
+                and control.get("needs") == "infrastructure"
+                and "if" not in control and "continue-on-error" not in control
+                and control.get("runs-on") == "ubuntu-latest"
+                and control.get("timeout-minutes") == 10
+                and control.get("env") == {"EXPECTED_CANDIDATE_SHA": exact_ref}
+                and control.get("outputs") == scope_outputs
+                and len(control_steps) == 10
+                and control_steps[0].get("with") == {
+                    "ref": "${{ env.EXPECTED_CANDIDATE_SHA }}", "persist-credentials": False}
+                and control_steps[1] == source[1]
+                and control_steps[2].get("with") == {
+                    "ref": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+                    "path": "tmp/rc6-control-history", "persist-credentials": False}
+                and control_steps[3].get("uses") == "actions/setup-python@v5"
+                and control_steps[3].get("with") == {
+                    "python-version": "3.11", "cache": "pip",
+                    "cache-dependency-path": ".github/requirements-control-ci.txt"}
+                and control_steps[8].get("run") == "python -m scripts.rc6_main_ci_scope test-control"
+                and control_steps[8].get("env") == {
+                    "RC6_CONTROL_HISTORICAL_ROOT": "${{ github.workspace }}/tmp/rc6-control-history"}
+                and all("if" not in row and "continue-on-error" not in row for row in control_steps),
+                "CI_SOURCE_CONTROL_REQUIRED")
+        require(len(application) == 1
+                and application[0].get("name") == "Require independent source regression quorum"
                 and application[0].get("env") == {
+                    "EXPECTED_SHA": exact_ref,
                     "INFRA_RESULT": "${{ needs.infrastructure.result }}",
                     "PRODUCT_RESULT": "${{ needs['product-source'].result }}",
+                    "CONTROL_RESULT": "${{ needs['control-source'].result }}",
                     "PRODUCT_SCOPE": "${{ needs['product-source'].outputs.scope }}",
+                    "CONTROL_SCOPE": "${{ needs['control-source'].outputs.scope }}",
+                    "PRODUCT_SHA": "${{ needs['product-source'].outputs.source_sha }}",
+                    "CONTROL_SHA": "${{ needs['control-source'].outputs.source_sha }}",
+                    "PRODUCT_TREE": "${{ needs['product-source'].outputs.source_tree }}",
+                    "CONTROL_TREE": "${{ needs['control-source'].outputs.source_tree }}",
                 }
                 and "if" not in application[0] and "continue-on-error" not in application[0]
-                and application[1].get("with") == {"ref": exact_ref, "persist-credentials": False}
-                and application[2].get("name") == "Bind control and product source scope"
-                and application[2].get("env") == {
-                    "EXPECTED_SHA": exact_ref,
-                    "PRODUCT_SCOPE": "${{ needs['product-source'].outputs.scope }}",
-                }
-                and "if" not in application[2] and "continue-on-error" not in application[2],
+                and "continue-on-error" not in jobs["application"]
+                and all(line in application[0].get("run", "").splitlines() for line in (
+                    'test "$INFRA_RESULT" = success',
+                    'test "$PRODUCT_RESULT" = success',
+                    'test "$CONTROL_RESULT" = success',
+                    'test "$CONTROL_SCOPE" = "$PRODUCT_SCOPE"',
+                    'test "$PRODUCT_SHA" = "$EXPECTED_SHA"',
+                    'test "$CONTROL_SHA" = "$EXPECTED_SHA"',
+                    'test "$CONTROL_TREE" = "$PRODUCT_TREE"')),
                 "CI_SOURCE_AGGREGATE_REQUIRED")
     elif role == "SCHEDULER_CANARY":
         require(set(events) == {"schedule", "workflow_dispatch"}

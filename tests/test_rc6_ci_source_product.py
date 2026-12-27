@@ -267,10 +267,171 @@ def test_diagnostic_extra_raw_line_and_duplicate_json_are_rejected():
 
 
 def test_invalid_producer_detail_degrades_to_typed_red_not_success():
-    repo, tree, error, _ = _native_source_diagnostic()
+    repo, tree, error, base = _native_source_diagnostic()
     error.test_failure_details[0]["source_line"] = 999999
-    assert guard.parallel.source_red_diagnostic(error, repo, SHA, tree) == {
-        "schema": "rc6.source-product-red.v1", "status": "RED",
-        "source_sha": SHA, "source_tree_sha": tree, "reason": "SHARD_PYTEST_NONZERO",
-        "artifact_admission": False, "automatic_go": False, "diagnostic_truncated": True,
-    }
+    result = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    assert result["status"] == "RED" and result["artifact_admission"] is False
+    assert result["failed_test_bases"] == [base]
+    assert result["test_failure_details"] == [{"test_base": base, "exception_type": "AssertionError", "phase": "call"}]
+    assert result["diagnostic_truncated"] is True
+    assert result["diagnostic_truncation_reasons"] == ["COORDINATE_UNVERIFIED"]
+    assert result["diagnostic_scan"]["complete"] is True
+    assert result["diagnostic_scan"]["subsets"][0]["test_failure_details"][0]["source_line"] == 1
+    _assert_roundtrip(result, repo, tree)
+
+
+def _assert_roundtrip(value, repo, tree, sha=SHA):
+    import json
+    raw = guard.parallel.SOURCE_RED_PREFIX + json.dumps(value, sort_keys=True, separators=(",", ":"))
+    assert guard.parallel.parse_source_red_diagnostic(raw, repo, sha, tree) == value
+
+
+def test_actual_junit_class_method_base_and_archival_scope_are_retained(tmp_path):
+    repo, tree, _, _ = _native_source_diagnostic()
+    active_path = "tests/test_rc6_ci_parallel_runner.py"
+    class_name = "TestParallelProofRunner"
+    method = "test_automatic_global_discovery_then_exact_parallel_shards"
+    archive_path = "tests/test_rc6_ppi_capacity_benchmark.py"
+    archive_name = "test_ambiguous_full_identity_excluded_before_sdk_read"
+    ids = [f"{active_path}::{class_name}::{method}", f"{archive_path}::{archive_name}"]
+    # This is the actual JUnit producer path and selected identities, not a
+    # manually flattened synthetic identity unavailable to the real runner.
+    source = tmp_path / "junit.xml"
+    source.write_text(
+        f'<testsuite><testcase classname="tests.test_rc6_ci_parallel_runner.{class_name}" name="{method}">'
+        f'<failure message="PRIVATE_VALUE_DO_NOT_RELAY"/></testcase>'
+        f'<testcase classname="tests.test_rc6_ppi_capacity_benchmark" name="{archive_name}">'
+        f'<failure message="PRIVATE_ARCHIVE_VALUE"/></testcase></testsuite>')
+    bases, truncated = guard.parallel._failed_test_bases_from_junit(source, repo, selected_nodeids=ids)
+    assert bases == [f"{active_path}::{method}", f"{archive_path}::{archive_name}"] and not truncated
+    error = guard.parallel.ParallelRunnerRed("SHARD_PYTEST_NONZERO", failed_test_bases=bases,
+                                             process_exit_code=1, completed_failed_subset=True)
+    rows = []
+    for scope, base in zip(("ACTIVE", "ARCHIVE_FIXTURES"), bases):
+        rows.append({"index": 0, "scope": scope, "status": "RED", "reason": error.reason,
+                     "completed_failed_subset": True, "failed_test_bases": [base],
+                     "failed_test_bases_truncated": False, "test_failure_details": []})
+    error.diagnostic_scan = {"schema": "rc6.ci.red-diagnostic-scan.v1", "status": "RED",
+                             "complete": True, "shard_count": 1, "attempted_shards": 1, "subsets": rows}
+    receipt = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    assert receipt["failed_test_bases"] == bases
+    assert receipt["diagnostic_scan"]["subsets"] == rows
+    assert "diagnostic_truncated" not in receipt
+    assert "PRIVATE" not in str(receipt)
+    _assert_roundtrip(receipt, repo, tree)
+
+
+def test_producer_drops_only_unverified_identity_and_generated_coordinate(tmp_path):
+    repo, tree, error, good = _native_source_diagnostic()
+    absent = "tests/test_rc6_ci_source_product.py::test_missing_private_identity"
+    error.failed_test_bases.insert(0, absent)
+    error.failure_module = "tests/test_private_generated_module.py"
+    error.test_failure_details[0]["origin_file"] = "scripts/private_generated_runtime.py"
+    error.test_failure_details[0]["origin_line"] = 1
+    result = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    assert result["failed_test_bases"] == [good] and result["failed_test_bases_truncated"]
+    assert result["test_failure_details"][0]["source_line"] == 1
+    assert "origin_file" not in result["test_failure_details"][0]
+    assert result["diagnostic_scan"]["complete"] is True
+    assert result["diagnostic_truncation_reasons"] == [
+        "COORDINATE_UNVERIFIED", "MODULE_UNVERIFIED", "TEST_BASE_UNVERIFIED"]
+    assert "private" not in str(result)
+    _assert_roundtrip(result, repo, tree)
+
+
+def test_bad_scan_geometry_never_fabricates_complete_scan():
+    repo, tree, error, base = _native_source_diagnostic()
+    error.diagnostic_scan["attempted_shards"] = 2
+    result = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    assert result["failed_test_bases"] == [base]
+    assert "diagnostic_scan" not in result
+    assert result["diagnostic_truncation_reasons"] == ["SCAN_INVALID"]
+    _assert_roundtrip(result, repo, tree)
+
+
+def _fixture_git_tree(tmp_path, path, content):
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tracked = repo / path
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text(content)
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    git("init", "-q")
+    git("add", "--", path)
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+    return repo, git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+
+
+def test_nested_class_methods_and_pinned_source_coordinate_not_worktree(tmp_path):
+    path = "tests/test_nested.py"
+    repo, sha, tree = _fixture_git_tree(
+        tmp_path, path,
+        "class TestOuter:\n    class TestInner:\n        def test_nested(self):\n            pass\n"
+        "def helper():\n    def test_local():\n        pass\n")
+    # A generated file and post-pin line exist in worktree, not the frozen tree.
+    (repo / path).write_text((repo / path).read_text() + "\n" * 30)
+    (repo / "tests/generated.py").write_text("def helper(): pass\n")
+    good, local = path + "::test_nested", path + "::test_local"
+    error = guard.parallel.ParallelRunnerRed(
+        "SHARD_PYTEST_NONZERO", failed_test_bases=[good, local],
+        test_failure_details=[{"test_base": good, "exception_type": "AssertionError", "phase": "call",
+                               "source_file": path, "source_line": 30,
+                               "cause_exception_type": "ValueError",
+                               "cause_origin_file": "tests/generated.py", "cause_origin_line": 1}])
+    receipt = guard.parallel.source_red_diagnostic(error, repo, sha, tree)
+    assert receipt["failed_test_bases"] == [good]
+    assert receipt["test_failure_details"] == [
+        {"test_base": good, "exception_type": "AssertionError", "phase": "call",
+         "cause_exception_type": "ValueError"}]
+    assert receipt["diagnostic_truncation_reasons"] == ["COORDINATE_UNVERIFIED", "TEST_BASE_UNVERIFIED"]
+    _assert_roundtrip(receipt, repo, tree, sha)
+
+
+def test_oversized_complete_scan_retains_geometry_and_bounded_static_cases(tmp_path):
+    import json
+    path = "tests/test_" + "a" * 160 + ".py"
+    names = ["test_" + "b"*105 + f"{i:02d}" for i in range(32)]
+    repo, sha, tree = _fixture_git_tree(tmp_path, path, "\n".join(f"def {name}(): pass" for name in names))
+    bases = [path + "::" + name for name in names]
+    details = [{"test_base": base, "exception_type": "AssertionError", "phase": "call",
+                "source_file": path, "source_line": i+1} for i, base in enumerate(bases)]
+    error = guard.parallel.ParallelRunnerRed("SHARD_PYTEST_NONZERO", failed_test_bases=bases,
+                                             test_failure_details=details, completed_failed_subset=True)
+    rows = [{"index": i, "scope": scope, "status": "RED", "reason": error.reason,
+             "completed_failed_subset": True, "failed_test_bases": bases,
+             "failed_test_bases_truncated": False, "test_failure_details": details}
+            for i in range(16) for scope in ("ACTIVE", "ARCHIVE_FIXTURES")]
+    error.diagnostic_scan = {"schema": "rc6.ci.red-diagnostic-scan.v1", "status": "RED",
+                             "complete": True, "shard_count": 16, "attempted_shards": 16, "subsets": rows}
+    receipt = guard.parallel.source_red_diagnostic(error, repo, sha, tree)
+    assert receipt["diagnostic_truncation_reasons"] == ["PAYLOAD_LIMIT"]
+    assert receipt["diagnostic_scan"]["complete"] is True
+    assert receipt["diagnostic_scan"]["attempted_shards"] == 16
+    assert len(receipt["diagnostic_scan"]["subsets"]) == 32
+    for row in receipt["diagnostic_scan"]["subsets"]:
+        assert row["failed_test_bases"] == bases[:8] and row["failed_test_bases_truncated"] is True
+        assert row["test_failure_details"] == []
+    assert len(json.dumps(receipt, separators=(",", ":")).encode()) <= guard.parallel.SOURCE_RED_MAX_BYTES
+    assert receipt["artifact_admission"] is False and receipt["automatic_go"] is False
+    _assert_roundtrip(receipt, repo, tree, sha)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda r: r.update(diagnostic_truncated=True, diagnostic_truncation_reasons=["PRIVATE_REASON"]),
+    lambda r: r.update(diagnostic_truncated=False, diagnostic_truncation_reasons=["PAYLOAD_LIMIT"]),
+    lambda r: r.update(diagnostic_truncated=True, diagnostic_truncation_reasons=["PAYLOAD_LIMIT", "PAYLOAD_LIMIT"]),
+    lambda r: r.update(diagnostic_truncated=True, diagnostic_truncation_reasons=["TEST_BASE_UNVERIFIED"],
+                       failed_test_bases_truncated=1),
+])
+def test_consumer_rejects_forged_truncation_or_noncanonical_boolean(mutation):
+    import json
+    repo, tree, error, _ = _native_source_diagnostic()
+    result = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    mutation(result)
+    with pytest.raises(ValueError):
+        guard.parallel.parse_source_red_diagnostic(
+            guard.parallel.SOURCE_RED_PREFIX + json.dumps(result), repo, SHA, tree)

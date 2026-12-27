@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.event.number > 0 }}
 
-# Preserve established required check contexts while keeping main control-only.
+# Keep the established required aggregate while testing source planes independently.
 jobs:
   infrastructure:
     name: Infrastructure preflight
@@ -73,6 +73,8 @@ jobs:
       EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
+      source_sha: ${{ steps.scope.outputs.source_sha }}
+      source_tree: ${{ steps.scope.outputs.source_tree }}
     steps:
       - name: Checkout exact candidate source
         uses: actions/checkout@v4
@@ -89,6 +91,8 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           if test -f requirements.txt && test -f entrypoint.py; then
             echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
           elif test ! -e requirements.txt && test ! -e entrypoint.py; then
@@ -186,45 +190,41 @@ jobs:
           launch offline "$vpy" -B -m scripts.rc6_ci_source_product --repo "$repo" --source-sha "$sha" --source-tree-sha "$tree"
           echo 'PRODUCT_SOURCE_TESTS=EXECUTED|image=NOT_BUILT|artifact=NOT_CREATED|native_FCI=NOT_EXECUTED|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
 
-  application:
-    name: Repository tests / application when present
+  control-source:
+    name: Independent current and historical control regression
     runs-on: ubuntu-latest
-    needs: [infrastructure, product-source]
-    if: ${{ always() }}
+    needs: infrastructure
     timeout-minutes: 10
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      source_sha: ${{ steps.scope.outputs.source_sha }}
+      source_tree: ${{ steps.scope.outputs.source_tree }}
     steps:
-      - name: Require infrastructure and source regression success
-        env:
-          INFRA_RESULT: ${{ needs.infrastructure.result }}
-          PRODUCT_RESULT: ${{ needs['product-source'].result }}
-          PRODUCT_SCOPE: ${{ needs['product-source'].outputs.scope }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test "$INFRA_RESULT" = success
-          test "$PRODUCT_RESULT" = success
-          case "$PRODUCT_SCOPE" in APPLICATION|CONTROL_PLANE_ONLY) ;; *) exit 2;; esac
-
-      - name: Checkout
+      - name: Checkout exact candidate source for control tests
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
           persist-credentials: false
 
-      - name: Bind control and product source scope
-        env:
-          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          PRODUCT_SCOPE: ${{ needs['product-source'].outputs.scope }}
+      - name: Identify exact application source scope
+        id: scope
         shell: bash
         run: |
           set -Eeuo pipefail
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           if test -f requirements.txt && test -f entrypoint.py; then
-            test "$PRODUCT_SCOPE" = APPLICATION
+            echo "scope=APPLICATION" >> "$GITHUB_OUTPUT"
           elif test ! -e requirements.txt && test ! -e entrypoint.py; then
-            test "$PRODUCT_SCOPE" = CONTROL_PLANE_ONLY
+            echo "scope=CONTROL_PLANE_ONLY" >> "$GITHUB_OUTPUT"
           else
-            exit 2
+            echo "::error::Partial application source"
+            exit 1
           fi
 
       - name: Checkout immutable historical control tests for application-tree transition
@@ -265,3 +265,38 @@ jobs:
           echo 'CONTROL_PLANE_TESTS=EXECUTED|application_build=NOT_APPLICABLE|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"
           echo 'Application-tree transition: historical controls and source product regression separately tested; no host or release readiness proven.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Release images are built and tested by Predeploy on the application candidate.' >> "$GITHUB_STEP_SUMMARY"
+
+
+  application:
+    name: Repository tests / application when present
+    runs-on: ubuntu-latest
+    needs: [infrastructure, product-source, control-source]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    steps:
+      - name: Require independent source regression quorum
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          INFRA_RESULT: ${{ needs.infrastructure.result }}
+          PRODUCT_RESULT: ${{ needs['product-source'].result }}
+          CONTROL_RESULT: ${{ needs['control-source'].result }}
+          PRODUCT_SCOPE: ${{ needs['product-source'].outputs.scope }}
+          CONTROL_SCOPE: ${{ needs['control-source'].outputs.scope }}
+          PRODUCT_SHA: ${{ needs['product-source'].outputs.source_sha }}
+          CONTROL_SHA: ${{ needs['control-source'].outputs.source_sha }}
+          PRODUCT_TREE: ${{ needs['product-source'].outputs.source_tree }}
+          CONTROL_TREE: ${{ needs['control-source'].outputs.source_tree }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$INFRA_RESULT" = success
+          test "$PRODUCT_RESULT" = success
+          test "$CONTROL_RESULT" = success
+          case "$PRODUCT_SCOPE" in APPLICATION|CONTROL_PLANE_ONLY) ;; *) exit 2;; esac
+          test "$CONTROL_SCOPE" = "$PRODUCT_SCOPE"
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+          test "$PRODUCT_SHA" = "$EXPECTED_SHA"
+          test "$CONTROL_SHA" = "$EXPECTED_SHA"
+          test "$CONTROL_TREE" = "$PRODUCT_TREE"
+          echo 'SOURCE_REGRESSION_QUORUM=GREEN|release=NO_VERIFICADO|runtime=NO_VERIFICADO' >> "$GITHUB_STEP_SUMMARY"

@@ -540,6 +540,45 @@ class SourceBridgeControlTests(unittest.TestCase):
             with self.assertRaisesRegex(dual.PartitionHold, "EXCLUSIONS_ACTIVATED_OR_DRIFT"):
                 dual.verify_source(fixture)
 
+    def test_dual_suite_repin_uses_durable_origins_and_preserves_partition(self):
+        from scripts import rc6_dual_suite_plan as dual
+        root = Path(__file__).resolve().parents[1]
+        plan = dual.strict_json((root / dual.POLICY).read_bytes())
+        historical = {row["path"]: row["source_blob"] for row in plan["source_inventory"]}
+        # Real GitHub #322 product overlap is four paths; two reviewed current
+        # control guards deliberately have dual coverage. A repin must not
+        # alter either set, even if the previous ephemeral workspace is lost.
+        product = {path: "a" * 40 for path in dual.OVERLAP - dual.ADDED_DUAL_COVERAGE}
+        compact = {path: "b" * 40 for path in dual.OVERLAP}
+        previous = deepcopy(plan)
+        previous["schema"] = "rc6.dual-suite-plan.v2"
+        origins = {
+            (dual.HISTORY, dual.HISTORY_TREE): historical,
+            (dual.PRODUCT, dual.PRODUCT_TREE): product,
+            (dual.COMPACT, dual.COMPACT_TREE): compact,
+            (dual.SOURCE, dual.SOURCE_TREE): {},
+        }
+        self.assertEqual(dual.PRODUCT, "f7cdd37b0c8d73d7ad56a4572742714acb1141d3")
+        self.assertEqual(dual.COMPACT, "825e0de344424d472569d41fbe764f8a823b77af")
+        self.assertEqual(dual.SOURCE, "9c763a93659d5dd8e11d33af1f7f40ca71ae5251")
+        def regenerate(prior):
+            with patch.object(dual, "_tree", side_effect=lambda _, sha, tree: origins[(sha, tree)]) as trees, \
+                    patch.object(dual, "_git", return_value=json.dumps(prior).encode()) as git, \
+                    patch.object(dual, "PREVIOUS_PLAN_SHA256", dual.canonical_digest(prior)), \
+                    patch.object(dual, "_source_bound_plan", return_value=plan):
+                result = dual.build_plan(root)
+                self.assertEqual(trees.call_count, 4)
+                git.assert_called_once_with(root, "show", dual.SOURCE + ":" + dual.POLICY)
+                return result
+        self.assertEqual(regenerate(previous), plan)
+        altered = deepcopy(previous)
+        altered["future_control"]["current_modules"].pop()
+        with self.assertRaisesRegex(dual.PartitionHold, "PRIOR_SCOPE_CHANGED"):
+            regenerate(altered)
+        product["tests/test_rc6_main_pr_governance.py"] = "f" * 40
+        with self.assertRaisesRegex(dual.PartitionHold, "PRODUCT_OVERLAP_CHANGED"):
+            regenerate(previous)
+
     def test_partition_custody_first_and_both_attempted_with_no_false_green(self):
         from scripts import rc6_main_ci_scope as scope
         from unittest.mock import patch

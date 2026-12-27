@@ -261,6 +261,11 @@ def test_checkpoint_history_custody_cannot_be_unpinned_or_bypassed(repo, mutate)
     (lambda jobs: jobs["product-source"]["steps"][0]["with"].update(ref="main"), "CI_SOURCE_PRODUCT_REQUIRED"),
     (lambda jobs: jobs["product-source"]["steps"][2]["with"].update({"python-version": "3.11"}), "CI_SOURCE_PRODUCT_REQUIRED"),
     (lambda jobs: jobs["product-source"]["steps"][3].update({"continue-on-error": True}), "CI_SOURCE_PRODUCT_REQUIRED"),
+    (lambda jobs: jobs["control-source"].update(needs="product-source"), "CI_SOURCE_CONTROL_REQUIRED"),
+    (lambda jobs: jobs["control-source"].update({"if": "false"}), "CI_SOURCE_CONTROL_REQUIRED"),
+    (lambda jobs: jobs["control-source"]["steps"][2]["with"].update(ref="main"), "CI_SOURCE_CONTROL_REQUIRED"),
+    (lambda jobs: jobs["control-source"]["steps"][8].update({"continue-on-error": True}), "CI_SOURCE_CONTROL_REQUIRED"),
+    (lambda jobs: jobs["application"].update(needs=["infrastructure", "product-source"]), "REQUIRED_CI_CONTEXT_INVALID"),
     (lambda jobs: jobs["application"].update(needs="infrastructure"), "REQUIRED_CI_CONTEXT_INVALID"),
     (lambda jobs: jobs["application"].pop("if"), "REQUIRED_CI_CONTEXT_INVALID"),
     (lambda jobs: jobs["application"]["steps"][0].update({"if": "false"}), "CI_SOURCE_AGGREGATE_REQUIRED"),
@@ -271,24 +276,31 @@ def test_source_product_required_context_cannot_skip_or_retarget(repo, mutate, c
     check_red(repo, code)
 
 
-def test_actual_aggregate_shell_rejects_red_cancelled_and_skipped():
+def test_actual_aggregate_shell_rejects_red_cancelled_skipped_and_mismatched_scope(tmp_path):
     import os
     import subprocess
     doc = guard._yaml(ROOT / ".github/workflows/ci.yml")
     command = doc["jobs"]["application"]["steps"][0]["run"]
-    for infra, product, scope, expected in (
-        ("success", "success", "APPLICATION", True),
-        ("success", "success", "CONTROL_PLANE_ONLY", True),
-        ("success", "success", "", False),
-        ("success", "failure", "APPLICATION", False),
-        ("success", "cancelled", "APPLICATION", False),
-        ("success", "skipped", "CONTROL_PLANE_ONLY", False),
-        ("failure", "success", "APPLICATION", False),
-        ("skipped", "success", "APPLICATION", False),
-    ):
-        result = subprocess.run(["bash", "-c", command], env={**os.environ,
-                                "INFRA_RESULT": infra, "PRODUCT_RESULT": product,
-                                "PRODUCT_SCOPE": scope}, capture_output=True, text=True)
+    good = {
+        "INFRA_RESULT": "success", "PRODUCT_RESULT": "success", "CONTROL_RESULT": "success",
+        "PRODUCT_SCOPE": "APPLICATION", "CONTROL_SCOPE": "APPLICATION",
+        "EXPECTED_SHA": "a" * 40, "PRODUCT_SHA": "a" * 40, "CONTROL_SHA": "a" * 40,
+        "PRODUCT_TREE": "b" * 40, "CONTROL_TREE": "b" * 40,
+    }
+    cases = [({}, True), ({"PRODUCT_SCOPE": "CONTROL_PLANE_ONLY",
+                           "CONTROL_SCOPE": "CONTROL_PLANE_ONLY"}, True)]
+    cases += [({name: result}, False)
+              for name in ("INFRA_RESULT", "PRODUCT_RESULT", "CONTROL_RESULT")
+              for result in ("failure", "cancelled", "skipped", "")]
+    cases += [({name: value}, False) for name, value in (
+        ("PRODUCT_SCOPE", ""), ("CONTROL_SCOPE", "CONTROL_PLANE_ONLY"),
+        ("PRODUCT_SHA", "c" * 40), ("CONTROL_SHA", "c" * 40),
+        ("EXPECTED_SHA", ""), ("PRODUCT_TREE", ""), ("CONTROL_TREE", "c" * 40),
+    )]
+    for changes, expected in cases:
+        result = subprocess.run(["bash", "-c", command], env={
+            **os.environ, **good, **changes, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")},
+            capture_output=True, text=True)
         assert (result.returncode == 0) == expected
 
 

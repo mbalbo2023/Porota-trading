@@ -22,12 +22,18 @@ class PartitionHold(ValueError):
 
 HISTORY = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
 HISTORY_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
-PRODUCT = "d0911f446675160323b03c0e1f294a86f0902c27"
-PRODUCT_TREE = "e9ed47e6b48bc6e8996c4e79688c125642424277"
-SOURCE = "315d2b5527f32aab325bc365b0da8b5110536fab"
-SOURCE_TREE = "ea6de58289a9843da6292856df39709e4eb5fe0c"
+# Durable GitHub product and previous source candidate, not local-only commits.
+PRODUCT = "f7cdd37b0c8d73d7ad56a4572742714acb1141d3"  # physically evidenced #322 source
+PRODUCT_TREE = "b71443d3fcf45095ad6e2bd3df20f7f98e80b732"
+SOURCE = "9c763a93659d5dd8e11d33af1f7f40ca71ae5251"  # exact previous PR1455 candidate
+SOURCE_TREE = "fe7a083c97a02a33fb767c8b48a805e03e109791"
+PREVIOUS_PLAN_SHA256 = "e62b9950cf66df5ec9495e05e545c63f0340fb07342d502b1f8e0d84e1619888"
+# These two current control guards also run in product discovery by policy.
+# They were not in #322's physical product tree; do not mislabel as historical overlap.
+ADDED_DUAL_COVERAGE = frozenset({
+    "tests/test_porota_docs_authority.py", "tests/test_rc6_workflow_authority_guard.py",
+})
 COMPACT = "825e0de344424d472569d41fbe764f8a823b77af"  # GitHub PR1454
-COMPACT_LOCAL = "d90733a80da6d82b83b4bd69cde8ebca8e588066"
 COMPACT_TREE = "6d14629d6dea443f679e3a511c9ecc9c4a857c60"
 DOCS_SHARED = "tests/test_porota_docs_authority.py"
 PARTITION_KEY = "source_control_partition"
@@ -215,11 +221,13 @@ def _source_bound_plan(root):
     for name, expected in scope._RESTORED_PRODUCT_BLOBS.items():
         _require(scope._git_blob_sha(_read_regular(root, name)) == expected,
                  "DUAL_SUITE_RESTORED_PRODUCT_BLOB_DRIFT")
-    return {"schema": "rc6.dual-suite-plan.v2", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
+    return {"schema": "rc6.dual-suite-plan.v3", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
             "historical_commit": HISTORY, "historical_tree": HISTORY_TREE,
             "product_commit": PRODUCT, "product_tree": PRODUCT_TREE,
             "compact_github_commit": COMPACT, "compact_tree": COMPACT_TREE,
-            "stage2_local_base": SOURCE, "stage2_local_base_tree": SOURCE_TREE,
+            "stage2_github_base": SOURCE, "stage2_github_base_tree": SOURCE_TREE,
+            "previous_plan_sha256": PREVIOUS_PLAN_SHA256,
+            "added_dual_coverage": sorted(ADDED_DUAL_COVERAGE),
             "control_manifest_sha256": digest(raw),
             "product_retired_contracts_sha256": digest(_read_regular(root, "ops/policy/retired-release-tests.json")),
             "application_discovery": {"roots": ["."], "automatic": True,
@@ -237,12 +245,27 @@ def build_plan(root):
     root = Path(root)
     old = _tree(root, HISTORY, HISTORY_TREE)
     product = _tree(root, PRODUCT, PRODUCT_TREE)
-    _tree(root, COMPACT_LOCAL, COMPACT_TREE)  # equivalent GitHub PR1454 tree
+    compact = _tree(root, COMPACT, COMPACT_TREE)
     _tree(root, SOURCE, SOURCE_TREE)
+    previous = strict_json(_git(root, "show", SOURCE + ":" + POLICY))
+    _require(canonical_digest(previous) == PREVIOUS_PLAN_SHA256,
+             "DUAL_SUITE_PREVIOUS_PLAN_UNVERIFIED")
     plan = _source_bound_plan(root)
     paths = {r["path"] for r in plan["source_inventory"]}
-    _require(paths & product.keys() == OVERLAP and len(paths - product.keys()) == 91,
+    _require(paths & product.keys() == OVERLAP - ADDED_DUAL_COVERAGE
+             and ADDED_DUAL_COVERAGE <= compact.keys()
+             and len(paths - (product.keys() | ADDED_DUAL_COVERAGE)) == 91,
              "DUAL_SUITE_PRODUCT_OVERLAP_CHANGED")
+    # A repin can refresh current source bytes and selectors, not silently
+    # reclassify or remove an existing control/product test scope.
+    stable = ("control_manifest_sha256", "product_retired_contracts_sha256",
+              "application_discovery", "product_shared_preserved", "future_control")
+    classify = lambda row: (row["path"], row["classification"],
+                            row["whole_historical"], row["historical_exact_nodes"])
+    _require(all(previous[name] == plan[name] for name in stable)
+             and [classify(row) for row in previous["source_inventory"]]
+                 == [classify(row) for row in plan["source_inventory"]],
+             "DUAL_SUITE_PRIOR_SCOPE_CHANGED")
     from scripts import rc6_main_ci_scope as scope
     for row in plan["source_inventory"]:
         path = row["path"]

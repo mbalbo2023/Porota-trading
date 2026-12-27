@@ -294,3 +294,66 @@ wrapper. Salida malformada, duplicada, mezclada, paramétrica o sobredimensionad
 queda RED genérico; nunca se retransmiten stderr/stdout crudos, traceback,
 JUnit, parámetros de casos ni valores de credenciales. Un diagnóstico RED
 no es quórum y no proporciona admisión de artifact ni autorización.
+
+## Source-only CI — pérdida de diagnóstico tipado (PR #1455)
+
+EVIDENCE: source-only CI run 52053736762, job 160950667068, exact SHA
+9c763a93659d5dd8e11d33af1f7f40ca71ae5251/tree
+fe7a083c97a02a33fb767c8b48a805e03e109791 emitted
+`SHARD_PYTEST_NONZERO` with `diagnostic_truncated=true`. Actual failing pytest
+identities and causes are NO_VERIFICADO: raw JUnit/pytest output was not
+retained and must not be reconstructed or exposed.
+
+RCA reproducible in the exact source: the JUnit producer deliberately
+flattens a selected class-method nodeid into module::method; the previous
+validator accepted only top-level AST functions, rejecting real static class
+methods. Any one rejected coordinate (sidecar verifies current files rather
+than pinned Git blobs), invalid identity or oversized scan likewise discarded
+all independently valid fields. This establishes deterministic diagnostic
+loss mechanisms, not which one occurred in the unavailable hosted receipt.
+
+FIX/GUARD: static declaration traversal includes class methods (nested test
+classes, never function-local declarations). Producer salvages independently
+verified identities/coordinate pairs, carries an enumerated bounded list of
+truncation causes, and retains complete scan geometry untouched when valid;
+invalid scan geometry is omitted, not repaired into a purported complete scan.
+Size limits first remove details and then cap per-subset identities with
+explicit truncation flags. The receiver revalidates canonical receipt bytes
+against the exact Git tree; it does not salvage malformed child output. Raw
+stdout/stderr, traceback, params, secret values and nonstatic paths remain
+nonpublic. RED remains nonzero; no artifact admission or automatic GO.
+
+
+## Source-only CI — rearm contract drift, independent scopes and durable plans
+
+LESSON_ID RC6-CI-20261227-REARM-PHASE: exact source 9c763a93, active
+`tests/test_porota_actions_intent.py::ActionsIntentTests::test_workflow_dispatch_and_shell_syntax`
+reproduced RED in locked Python 3.12.16 / pytest 9.1.1 at line 366: expected
+the old actor expression but SOURCE_BRIDGE_HOLD requires literal false.
+REGRESION: preserve dispatch/shell validation, demand literal false during
+HOLD and exact repository/actor/triggering actor/ref conjunction in any
+configured stage; reject alternative, malformed or unknown phase. 19 focused
+passes; 242 adjacent passes +16 subtests (37 explicitly pre-existing retired
+selectors). Actual hosted failing identities remain NO_VERIFICADO.
+
+LESSON_ID RC6-CI-20261227-PARALLEL-PLANES: both source RED runs skipped
+current/historical control tests because the control job depended on product
+success. Move unchanged test execution to separate credential-free control
+job after infrastructure, in parallel with source product; both pin exact
+candidate SHA/tree/scope. REGRESION: established required aggregate always
+runs and denies missing, failed, cancelled, skipped, mismatched scope or
+identity. This is source-level CI only, not a trusted release receipt.
+
+LESSON_ID RC6-CI-20261227-DURABLE-REPINS: a restarted workspace cannot
+regenerate the old local-only source plan (DUAL_SUITE_IMMUTABLE_GIT_UNVERIFIED).
+The old v2 plan remains immutable at 9c763a93, digest e62b9950cf66df5ec9495e05e545c63f0340fb07342d502b1f8e0d84e1619888.
+New v3 pins GitHub #322 source f7cdd37b, #1454 825e0de3 and previous
+candidate 9c763a93, all exact trees; verify previous plan digest and immutable
+historical node/module bytes, 4 actual #322 overlaps plus the two explicit
+current dual-coverage controls, preserving all 91 control-only modules and
+all scopes. REGRESION: clean checkout generator, positive and negative
+scope/overlap tests. A lost local commit is not durable custody; do not
+attach earlier test results to reconstructed bytes without re-verification.
+
+No Predeploy/Deploy/host change from these source repairs. Release remains
+HOLD pending exact CI, independent receipt issuer and remote exclusivity.
