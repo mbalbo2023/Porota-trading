@@ -20,7 +20,7 @@ REPO = "mbalbo2023/Porota-trading"
 OWNER = "mbalbo2023"
 WORKSTREAM = "RC6_MAIN_BASELINE322_BRIDGE_V1"
 MARKER = WORKSTREAM
-BRANCH = "transition/rc6-baseline322-main"
+BRANCH = "transition/rc6-baseline322-main-v2"
 PRODUCT_REF = "deploy/rc6-pr69-isolated-20260915"
 PRODUCT = "f7cdd37b0c8d73d7ad56a4572742714acb1141d3"
 PRODUCT_TREE = "b71443d3fcf45095ad6e2bd3df20f7f98e80b732"
@@ -225,6 +225,56 @@ WORKFLOW_CATALOG = {
             'intent': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
         }),
     },
+}
+# During SOURCE_BRIDGE_HOLD the canonical CI already verifies all current
+# and historical control test nodes. These old diagnostic workflows must
+# neither fan out automatically on every bridge PR/push nor execute their
+# historical active-route assertions on a held worktree. Keep their exact
+# definitions in the parent Git objects; preserve manual/schedule declarations
+# and job bodies in the bridge, but make every job explicitly dormant.
+# A627's historical 04-Nov-2026 metadata audit depends on the old tests and
+# is also held. Canonical CI, attestation, watchdog and canary are not dormant.
+BRIDGE_DORMANT_DIAGNOSTICS = frozenset({
+    ".github/workflows/rc6-a311-history-pit-replay-offhost.yml",
+    ".github/workflows/rc6-a385-ten-family-snapshot-readonly.yml",
+    ".github/workflows/rc6-a408-source-cache-headers-readonly.yml",
+    ".github/workflows/rc6-a410-byma-catalog-join-readonly.yml",
+    ".github/workflows/rc6-a420-primary-source-layout-readonly.yml",
+    ".github/workflows/rc6-a491-retention-metadata-readonly.yml",
+    ".github/workflows/rc6-a500-retention-history-copy-only.yml",
+    ".github/workflows/rc6-a536-daily-t10-receipt-readonly.yml",
+    ".github/workflows/rc6-a617-ppi-origin-selector-readonly.yml",
+    ".github/workflows/rc6-a626-financial-contract-host-readonly.yml",
+    ".github/workflows/rc6-a627-schedule-causality-offhost.yml",
+    ".github/workflows/rc6-a652-catalog-eod-readonly.yml",
+    ".github/workflows/rc6-a652-watch-budget-micro-readonly.yml",
+    ".github/workflows/rc6-a655-gap-gate-histogram-readonly.yml",
+    ".github/workflows/rc6-a665-cold-queue-readonly.yml",
+    ".github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml",
+    ".github/workflows/rc6-a669-ppi-current-book-20261105.yml",
+    ".github/workflows/rc6-a729-db-backup-inventory-readonly.yml",
+    ".github/workflows/rc6-history-fresh-offhost-evidence.yml",
+    ".github/workflows/rc6-market-watch-readonly.yml",
+    ".github/workflows/rc6-observer-online-custody-once.yml",
+    ".github/workflows/rc6-r1-docker-capacity-readonly.yml",
+})
+# Explicit survivors of automatic dispatch. Product-only workflows retain
+# their exact old non-main event selectors; no bridge job gains a trigger.
+BRIDGE_AUTO_CONTROL_EVENTS = {
+    ".github/workflows/checkpoint-attestation.yml": frozenset({"pull_request"}),
+    ".github/workflows/ci.yml": frozenset({"pull_request", "push", "workflow_dispatch"}),
+    ".github/workflows/rc6-a386-schedule-canary-readonly.yml":
+        frozenset({"pull_request", "push", "workflow_dispatch", "schedule"}),
+    ".github/workflows/rc6-schedule-watchdog.yml":
+        frozenset({"pull_request", "push", "workflow_dispatch", "schedule"}),
+}
+BRIDGE_LEGACY_AUTO_EVENTS = {
+    ".github/workflows/porota-predeploy-v2.yml":
+        b"  pull_request:\n    branches: [deploy/rc6-pr69-isolated-20260915]\n"
+        b"    types: [opened, synchronize, reopened, ready_for_review]\n",
+    ".github/workflows/rc6-iol-offhost-testing.yml":
+        b"  push:\n"
+        b"    branches: [qa-rc6-iol-migration-20261126, fix/rc6-iol-primary-wiring-20261126]\n",
 }
 SHA = re.compile(r"[a-f0-9]{40}\Z")
 PATH = re.compile(r"[A-Za-z0-9_./@ -]{1,500}\Z")
@@ -483,6 +533,70 @@ def github_only_watchdog(raw):
         WATCHDOG_NOTIFY, b"      NOTIFY_REQUESTED: 'false'\n", 1)
 
 
+def workflow_event_regions(raw):
+    """Exact top-level event map parser for reviewed, pinned workflow bytes."""
+    on = list(re.finditer(rb"(?m)^on:[ \t]*(?:#[^\n]*)?\n", raw))
+    require(len(on) == 1, "WORKFLOW_EVENTS_SECTION")
+    start = on[0].end()
+    following = re.search(rb"(?m)^[^ \t#\n][^:\n]*:", raw[start:])
+    end = start + following.start() if following else len(raw)
+    heads = list(re.finditer(rb"(?m)^  ([A-Za-z0-9_-]+):[ \t]*(?:#[^\n]*)?\n", raw[start:end]))
+    require(bool(heads), "WORKFLOW_EVENT_TOPOLOGY")
+    regions = {}
+    for index, match in enumerate(heads):
+        name = match.group(1).decode("ascii")
+        require(name not in regions, "WORKFLOW_EVENT_TOPOLOGY")
+        begin = start + match.start()
+        finish = start + heads[index + 1].start() if index + 1 < len(heads) else end
+        # Keep separators outside the removed event; all body lines are nested.
+        body = raw[start + match.end():finish]
+        for line in body.splitlines():
+            require(not line.strip() or line.lstrip().startswith(b"#")
+                    or line.startswith(b"    "), "WORKFLOW_EVENT_TOPOLOGY")
+        trim = len(body) - len(body.rstrip(b"\n"))
+        # A final newline belongs to the event's last content line.
+        finish -= max(0, trim - 1)
+        regions[name] = (begin, finish)
+    prefix = raw[start:start + heads[0].start()]
+    require(all(not line.strip() or line.lstrip().startswith(b"#")
+                for line in prefix.splitlines()), "WORKFLOW_EVENT_TOPOLOGY")
+    return regions
+
+
+def suppress_diagnostic_auto_events(raw):
+    """Remove only auto PR/push trigger declarations, never add an event."""
+    regions = workflow_event_regions(raw)
+    auto = {"pull_request", "push"} & regions.keys()
+    require(bool(auto) and "workflow_dispatch" in regions
+            and set(regions) <= {"pull_request", "push", "workflow_dispatch", "schedule"},
+            "WORKFLOW_DIAGNOSTIC_EVENTS")
+    remaining = set(regions) - auto
+    for begin, end in sorted((regions[name] for name in auto), reverse=True):
+        raw = raw[:begin] + raw[end:]
+    require(set(workflow_event_regions(raw)) == remaining, "WORKFLOW_AUTO_FANOUT")
+    return raw
+
+
+def validate_bridge_event_authority(path, raw):
+    """No unclassified automatic dispatch path may sneak into the bridge."""
+    events = workflow_event_regions(raw)
+    if path in BRIDGE_DORMANT_DIAGNOSTICS:
+        require("workflow_dispatch" in events and set(events) <= {"workflow_dispatch", "schedule"},
+                "WORKFLOW_AUTO_FANOUT")
+    elif path in BRIDGE_AUTO_CONTROL_EVENTS:
+        require(set(events) == BRIDGE_AUTO_CONTROL_EVENTS[path], "WORKFLOW_AUTO_CONTROL_EVENTS")
+    elif path in BRIDGE_LEGACY_AUTO_EVENTS:
+        require(len(events) == 1, "WORKFLOW_LEGACY_EVENT_SCOPE")
+        begin, end = next(iter(events.values()))
+        require(raw[begin:end] == BRIDGE_LEGACY_AUTO_EVENTS[path], "WORKFLOW_LEGACY_EVENT_SCOPE")
+    else:
+        require(set(events) == {"workflow_dispatch"}, "WORKFLOW_UNCLASSIFIED_AUTO_EVENT")
+
+
+def workflow_job_is_held(path, disposition):
+    return path in BRIDGE_DORMANT_DIAGNOSTICS or disposition in {"HOLD", "ALREADY_HOLD"}
+
+
 def workflow_inventory(tree):
     return {path for path in tree if path.startswith(".github/workflows/")}
 
@@ -492,6 +606,7 @@ def bridge_transformed_blobs(base, product, read_blob):
     trees = {"base": base, "product": product}
     changes = {}
     selected = set()
+    dormant = set()
     for source, tree in trees.items():
         catalog = WORKFLOW_CATALOG[source]
         require(workflow_inventory(tree) == set(catalog), "WORKFLOW_INVENTORY")
@@ -508,19 +623,25 @@ def bridge_transformed_blobs(base, product, read_blob):
                     "WORKFLOW_DISPOSITION")
             selected.add(path)
             transformed = raw
+            if path in BRIDGE_DORMANT_DIAGNOSTICS:
+                require(source == "base", "WORKFLOW_DORMANT_SOURCE")
+                transformed = suppress_diagnostic_auto_events(transformed)
+                dormant.add(path)
             for job, (disposition, _, _) in jobs.items():
                 if disposition == "ALREADY_HOLD":
                     require(literal_job_hold(transformed, job), "WORKFLOW_MISSING_HOLD")
-                elif disposition == "HOLD":
+                elif workflow_job_is_held(path, disposition):
                     transformed = hold_workflow(transformed, job)
-                if disposition in {"HOLD", "ALREADY_HOLD"}:
+                if workflow_job_is_held(path, disposition):
                     require(literal_job_hold(transformed, job), "WORKFLOW_MISSING_HOLD")
             if path == WATCHDOG:
                 transformed = github_only_watchdog(transformed)
             validate_workflow(transformed, jobs, path)
+            validate_bridge_event_authority(path, transformed)
             if transformed != raw:
                 changes[path] = transformed
     require(selected == workflow_inventory(base) | workflow_inventory(product), "WORKFLOW_INVENTORY")
+    require(dormant == BRIDGE_DORMANT_DIAGNOSTICS, "WORKFLOW_DORMANT_INVENTORY")
     require(POLICY_PATH in product and product[POLICY_PATH][0] == "100644", "SOURCE_POLICY_MISSING")
     raw = read_blob(product[POLICY_PATH][1])
     require(git_blob_sha(raw) == product[POLICY_PATH][1], "SOURCE_BLOB_DIGEST")
