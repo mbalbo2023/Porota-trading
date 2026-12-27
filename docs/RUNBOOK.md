@@ -10,8 +10,11 @@ se convierten en puertas automáticas de una tarea nueva.
 
 1. Identificar objetivo, criterio de éxito, componentes afectados y exclusiones.
 2. Consultar HEAD de las ramas relevantes, candidato, runs y ownership vigentes.
-   `main` es plano de control; producto es la rama protegida RC6 que indiquen las
-   referencias actuales. Ninguna de ellas prueba por sí sola el runtime.
+   `main` es la rama por defecto. El objetivo del corte aprobado es que sea la
+   única rama canónica de release. Hasta completar el corte verificado, la rama
+   de producto indicada por el workflow vigente sigue siendo la única admitida.
+   Consultar el [inventario y plan de convergencia](audit/RC6_REPOSITORY_HYGIENE_20261226.md);
+   ninguna rama prueba por sí sola el runtime.
 3. Reusar implementación y evidencia aplicables. Buscar antecedentes donde haya
    una duplicación o duda concreta; no reconstruir el proyecto en cada chat.
 4. Declarar `READ_ONLY` o registrar `WRITE_OWNER` con rama, SHA base y scope.
@@ -122,38 +125,28 @@ y referencias antes de borrar; medir espacio antes/después. Prohibidos prune
 global, force, volúmenes/DB y cualquier recurso ajeno. Si algo debe conservarse,
 registrar identidad y motivo. El espacio libre no demuestra que hubo limpieza.
 
-## 7. PPI Current/Book — una sesión y evidencia por instrumento
+## 7. IOL REST/stream — propietario único y evidencia por instrumento
 
-PPI no se sustituyó por otro proveedor: el SDK de PPI llama a sus endpoints
-REST/HTTP. El observador es propietario de la sesión autenticada de mercado;
-un diagnóstico no debe crear otro `ProductionMarketReader`, llamar otra vez a
-`login_once()` ni abrir un proceso que autentique por separado. El
-`ScannerLoginInterlock` separa intentos de autenticación; el presupuesto REST
-y su lock serializan lecturas. **Ninguno es un candado comercial de PPI ni
-acredita por sí mismo frescura, cuotas o capacidad EXIT.**
+IOL REST y el stream de negocios IOL son el camino operativo del release PAPER.
+El gateway de mercado es propietario de su sesión autenticada; scanner y
+consumidores deben obtener la evidencia por el contrato read-only, con prioridad
+EXIT y límites de presupuesto. No instanciar un segundo cliente autenticado
+como sonda ni reutilizar una respuesta vencida como READY.
 
-La función nativa `bf_production_paper_observer._ppi_direct_rest_observe_only`
-reutiliza la sesión y el guard HTTP existentes. Para una muestra fuera de rueda,
-la solicitud debe llegar al mismo scanner mediante un comando cerrado de la
-cola `observer_commands` y un emisor de GitHub Actions autorizado. El comando
-caduca en la fecha/ventana ART declarada; no se reintenta automáticamente si
-una ejecución previa quedó parcial o `RUNNING`. Un SDK que reintenta o intenta
-reautenticar dentro del ámbito de evidencia no recibe un segundo envío HTTP.
-No introducir un servicio, parser, cliente, presupuesto o PR duplicado.
+El transporte local AF_UNIX autentica el PID real del peer, el nacimiento del
+proceso y la generación del propietario; tanto éxito como rechazo requieren un
+recibo de identidad válido. Una denegación no autoriza ni modifica el registro.
+Mantener el aislamiento PAPER/SHADOW y la prohibición de órdenes reales.
 
-Cada familia debe aportar una identidad PPI inequívoca de cinco campos y
-recibos independientes de Current y Book con estado HTTP, fecha de mercado y
-huella del cuerpo nativo. Registrar la causa exacta de cualquier `HOLD`:
-identidad inexistente/ambigua, sesión no disponible, ventana vencida, prioridad
-EXIT, presupuesto/breaker o respuesta/Book inválido. Una falta de testigo no
-demuestra que PPI carezca de información. Permitir simulación PAPER con datos
-históricos o stale debidamente etiquetados **no** convierte el instrumento en
-`READY` para decisiones basadas en cotización actual. Ninguna sonda autoriza
-órdenes ni modifica la postura de posiciones.
+Conservar identidad de cinco campos y relojes causales por contrato; no elegir
+identidades ambiguas ni confundir histórico/stale con READY. Registrar el
+motivo exacto del HOLD, según evidencia de sesión, calendario, presupuesto,
+stream/REST y contrato nativo. Toda simulación conserva origen y fecha.
 
-Este apartado fija el contrato de trabajo; **no certifica que el comando, su
-workflow emisor o la captura física estén desplegados**. Sólo SHA, CI, artifact
-y recibos del runtime podrán elevar esos estados.
+El procedimiento PPI Current/Book anterior se preserva en el
+[SHA histórico](https://github.com/mbalbo2023/Porota-trading/blob/f7cdd37b0c8d73d7ad56a4572742714acb1141d3/docs/RUNBOOK.md#7-ppi-currentbook--una-sesión-y-evidencia-por-instrumento);
+no describe el camino operativo actual. PPI Watch queda fuera del alcance.
+Este apartado no certifica por sí solo configuración del host ni rueda abierta.
 
 ## 8. Evidencia, incidentes y cierre
 
@@ -165,6 +158,10 @@ workflow, una instalación o cero errores de import no sustituyen las otras capa
 Para un incidente significativo: síntoma verificable → RCA → corrección mínima →
 defensa permanente → prueba pertinente → enlace de evidencia. Si no puede
 automatizarse la defensa, explicar el límite sin inventar otro control.
+El [registro de aprendizaje tipado](audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md)
+reconoce síntomas revisados mediante recibos y publica su diagnóstico sin
+autoridad de promoción. UNKNOWN exige investigación; ninguna firma reemplaza
+RCA, regresión ni evidencia del runtime.
 
 Cerrar con un delta breve en la fuente de continuidad vigente: resultado,
 SHA/PR/run/artefacto/recibo aplicables, pruebas reutilizadas o nuevas, incertidumbre

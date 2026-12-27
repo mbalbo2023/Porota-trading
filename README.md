@@ -16,6 +16,7 @@ Sistema de análisis y simulación para el mercado argentino.
 | [Evidencia contractual](docs/HF6_CONTRACT_EVIDENCE_POLICY.md) | Identidad y procedencia por instrumento |
 | [Canal de evidencia](docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md) | Referencia del productor de evidencia |
 | [Historia](docs/history/README.md) | Versiones exactas de documentos retirados |
+| [Higiene y convergencia](docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md) | Inventario documental, deuda y transición segura a main |
 
 ## Trabajo y operación
 

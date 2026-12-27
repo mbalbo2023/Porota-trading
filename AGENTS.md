@@ -111,6 +111,10 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
   activo, otro trabajo no despliega, reinicia, modifica systemd/DB ni limpia Docker.
 - No escribir desarrollo directamente en `main` ni en la rama productiva.
   Usar branches y PRs, reconciliados contra HEAD real.
+- Objetivo aprobado: `main` como único release canónico, mediante corte
+  comprobado de contratos de workflow, protección, historial y custodia. Antes
+  del corte, no promover desde una rama no admitida por el workflow vigente.
+  Ver [inventario de convergencia](docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md).
 - Integrar en el candidato vigente; conservar historia y heads con evidencia
   única. No abrir PRs de almacenamiento ni cerrar, fusionar o borrar por edad.
 - Mantener `group: rc6-unified-paper-deploy` y `cancel-in-progress: false`.

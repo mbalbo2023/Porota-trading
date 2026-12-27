@@ -160,6 +160,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      - name: Observe typed runtime RCA evidence (diagnostic only)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          report="$RUNNER_TEMP/rc6-rca-observation"
+          mkdir -m 700 -p "$report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$report/jobs.json" || echo '{}' > "$report/jobs.json"
+          candidate_tree=""
+          if [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            candidate_tree="$(git rev-parse "$CANDIDATE_SHA^{tree}" 2>/dev/null || true)"
+          fi
+          python3 -B -m scripts.rc6_rca_workflow_observation --kind deploy \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --jobs "$report/jobs.json" \
+            --receipt "$RUNNER_TEMP/porota/runtime.json" --source "$CANDIDATE_SHA" \
+            --tree "$candidate_tree" --download "$RUNNER_TEMP/porota/download.json" > "$report/rca.json"
+          rm -f "$report/jobs.json"
+
+      - name: Preserve sanitized runtime RCA diagnostic (not a release artifact)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-deploy-rca-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-rca-observation/rca.json
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Report observed state
         if: always()
         shell: bash

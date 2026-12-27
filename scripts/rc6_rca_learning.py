@@ -8,7 +8,8 @@ proof that two failures have the same root cause.
 Input format: {"schema_version": 1, "events": [structured_event, ...]}.
 No free-text messages, stack traces, account IDs, or runtime data are accepted.
 The registry is a separately reviewed mapping from signatures to RCA, fix,
-guard and regression test; the default registry deliberately has no entries.
+guard and regression test. Provenanced entries require a typed observation;
+matching a symptom does not establish its original or current cause.
 """
 
 from __future__ import annotations
@@ -37,11 +38,17 @@ STATES = frozenset({"PROPUESTO", "DESARROLLADO", "COMMITTEADO",
 EVENT_FIELDS = frozenset({"component", "error_code", "contract_version",
                           "failure_phase", "family", "process_state",
                           "schema_identity", "run_id", "source_sha",
-                          "timestamp_utc", "test_nodeid", "evidence_sha256"})
+                          "timestamp_utc", "test_nodeid", "evidence_sha256", "receipt_provenance"})
 REQUIRED_EVENT_FIELDS = frozenset({"component", "failure_phase", "run_id",
                                    "source_sha", "timestamp_utc"})
 REGISTRY_FIELDS = frozenset({"fingerprint", "rca_id", "fix_commit_sha",
                              "guard_path", "test_path", "evidence_state"})
+DIMENSION_FIELDS = frozenset({"component", "error_code", "contract_version", "failure_phase",
+                              "family", "process_state", "schema_identity"})
+TYPED_PROVENANCE_KEYS = frozenset({"schema", "job_id", "run_attempt", "source_tree", "image_id"})
+RECEIPT_SCHEMAS = frozenset({"porota.rootless.deploy.v1", "porota.code-tests.v1"})
+HISTORY_KEYS = frozenset({"schema", "run_id", "run_attempt", "job_id", "source_sha", "source_tree",
+                          "image_id", "review_comment_id", "fix_pr", "successor_run_id"})
 REGISTRY_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -79,6 +86,24 @@ def _utc(value: object) -> tuple[str, str]:
     return iso_utc, source.astimezone(ART).isoformat()
 
 
+def _positive(value: object, ceiling: int = 10**17) -> int:
+    if type(value) is not int or not 0 < value < ceiling:
+        _reject()
+    return value
+
+
+def _receipt_provenance(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) != TYPED_PROVENANCE_KEYS:
+        _reject()
+    schema = value["schema"]
+    if not isinstance(schema, str) or schema not in RECEIPT_SCHEMAS:
+        _reject()
+    return {"schema": schema, "job_id": _positive(value["job_id"]),
+            "run_attempt": _positive(value["run_attempt"], 10**6),
+            "source_tree": _hex(value["source_tree"], 40),
+            "image_id": _checked(value["image_id"], r"sha256:[0-9a-f]{64}", limit=71)}
+
+
 def _event(event: object) -> tuple[dict, dict]:
     if not isinstance(event, dict) or not REQUIRED_EVENT_FIELDS <= event.keys():
         _reject()
@@ -108,6 +133,12 @@ def _event(event: object) -> tuple[dict, dict]:
     if digest is not None:
         digest = _hex(digest, 64)
 
+    provenance = None
+    if "receipt_provenance" in event:
+        provenance = _receipt_provenance(event["receipt_provenance"])
+        if digest is None:
+            _reject()
+
     # Preserve distinctions that change meaning (family, process state, schema).
     # Exclude SHA and test name so repeats across releases/tests are visible.
     dimensions = {"component": component, "error_code": error_code,
@@ -128,6 +159,8 @@ def _event(event: object) -> tuple[dict, dict]:
                    "timestamp_utc": when_utc, "timestamp_art": when_art,
                    "test_nodeid_sha256": nodeid_hash,
                    "evidence_sha256": digest}
+    if provenance is not None:
+        observation["receipt_provenance"] = provenance
     return {"fingerprint": fingerprint, **dimensions}, observation
 
 
@@ -158,7 +191,7 @@ def _registry(data: object) -> dict[str, dict]:
         _reject()
     indexed = {}
     for raw in entries:
-        if not isinstance(raw, dict) or set(raw) != REGISTRY_FIELDS:
+        if not isinstance(raw, dict) or set(raw) not in (REGISTRY_FIELDS, REGISTRY_FIELDS | {"dimensions", "provenance"}):
             _reject()
         signature = _checked(raw["fingerprint"], r"sha256:[0-9a-f]{64}", limit=71)
         if signature in indexed:
@@ -170,6 +203,26 @@ def _registry(data: object) -> dict[str, dict]:
                  "evidence_state": raw["evidence_state"]}
         if not isinstance(value["evidence_state"], str) or value["evidence_state"] not in STATES:
             _reject()
+        if "provenance" in raw:
+            history = raw["provenance"]
+            dimensions = raw["dimensions"]
+            if (not isinstance(history, dict) or set(history) != HISTORY_KEYS
+                    or not isinstance(dimensions, dict) or set(dimensions) != DIMENSION_FIELDS):
+                _reject()
+            source = _receipt_provenance({key: history[key] for key in TYPED_PROVENANCE_KEYS})
+            prior_sha = _hex(history["source_sha"], 40)
+            prior_run = _positive(history["run_id"])
+            successor = _positive(history["successor_run_id"])
+            if prior_run >= successor or dimensions["error_code"] == "UNKNOWN":
+                _reject()
+            observed, _ = _event({**dimensions, "run_id": prior_run,
+                                  "source_sha": prior_sha, "timestamp_utc": "2000-01-01T00:00:00Z"})
+            if observed["fingerprint"] != signature or dimensions["schema_identity"] != source["schema"]:
+                _reject()
+            value["provenance"] = {**source, "run_id": prior_run, "source_sha": prior_sha,
+                                   "review_comment_id": _positive(history["review_comment_id"]),
+                                   "fix_pr": _positive(history["fix_pr"]),
+                                   "successor_run_id": successor}
         indexed[signature] = value
     return indexed
 
@@ -205,9 +258,16 @@ def analyze(data: object, registry: object | None = None) -> dict:
                 seen.add(key)
                 retained.append(item)
         retained.sort(key=lambda x: (x["timestamp_utc"], x["run_id"],
-                                     x["source_sha"], x["test_nodeid_sha256"] or ""))
+                                     x["source_sha"], x["test_nodeid_sha256"] or "",
+                                     json.dumps(x, sort_keys=True)))
         unique_reports += len(retained)
         match = known.get(fingerprint) if record["signature"]["error_code"] != "UNKNOWN" else None
+        # Historical typed signatures require the same receipt schema and
+        # a bound job/run attempt, not merely a manually supplied symptom.
+        if match and "provenance" in match and not all(
+                item.get("receipt_provenance", {}).get("schema") == match["provenance"]["schema"]
+                and item["evidence_sha256"] is not None for item in retained):
+            match = None
         groups.append({"fingerprint": fingerprint,
                        "dimensions": {k: v for k, v in record["signature"].items()
                                       if k != "fingerprint"},

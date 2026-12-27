@@ -15,6 +15,9 @@ concurrency:
 jobs:
   artifact-gate:
     name: Exact artifact predeploy gate
+    permissions:
+      contents: read
+      actions: read
     if: >-
       ${{ github.repository == 'mbalbo2023/Porota-trading' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
@@ -353,6 +356,33 @@ jobs:
           command -v google-chrome >/dev/null
           python3 -m pip install --disable-pip-version-check -r requirements.lock.txt playwright==1.55.0
           python3 -B tests/ci_trader_terminal_browser.py --exact --output "$RUNNER_TEMP/porota-browser-proof"
+
+      - name: Observe typed RCA evidence (diagnostic only)
+        if: always() && steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          report="$RUNNER_TEMP/rc6-rca-observation"
+          mkdir -m 700 -p "$report"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$report/jobs.json" || echo '{}' > "$report/jobs.json"
+          python3 -B -m scripts.rc6_rca_workflow_observation --kind predeploy \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --jobs "$report/jobs.json" \
+            --receipt "${RELEASE_DIR:-/nonexistent}/code-tests.json" --source "$CANDIDATE_SHA" \
+            --tree "${CANDIDATE_TREE_SHA:-}" --image "${IMAGE_ID:-}" > "$report/rca.json"
+          rm -f "$report/jobs.json"
+
+      - name: Preserve sanitized RCA diagnostic (not a release artifact)
+        if: always() && steps.impact.outputs.classification == 'APPLICATION_RELEASE'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-predeploy-rca-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-rca-observation/rca.json
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Preserve exact-image Python runtime parity receipt
         if: always() && env.PYTHON_PARITY_RECEIPT != ''
