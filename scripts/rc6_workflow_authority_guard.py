@@ -86,7 +86,7 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "c8706054e1274e255efc28415df4f2b562a6ca4b1304059259429094a87d7796"
+COMPACT_RETAINED_PINS_SHA256 = "b74f47345697d9d00f38e4c1ce710bbbcc62e841fd291d91c6d0029a1c42f7e7"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "application"},
@@ -290,9 +290,48 @@ def _compact_role(role, doc):
         require(set(events) == {"pull_request"} and "pull_request_target" not in events,
                 "EVENT_SET_INVALID")
         # Preserve trusted base checkout, rather than executing proposed validation code with token.
-        step = jobs["checkpoint-attestation"]["steps"][0]
+        steps = jobs["checkpoint-attestation"]["steps"]
+        step = steps[0]
         require(step.get("with", {}).get("ref") == "${{ github.event.pull_request.base.sha }}"
                 and step["with"].get("persist-credentials") is False, "CHECKPOINT_TRUST_BOUNDARY")
+        # The trusted base is intentionally shallow; historical blobs are
+        # available via a separate exact checkout, never candidate code,
+        # mutable refs or a new authority decision.
+        require(len(steps) == 7, "CHECKPOINT_HISTORY_CUSTODY")
+        history, custody, setup, install, fixtures = steps[1:6]
+        history_env = {"RC6_CONTROL_HISTORICAL_ROOT":
+                       "${{ github.workspace }}/trusted-control-history"}
+        condition = "github.event.pull_request.base.ref == 'main'"
+        require(history.get("uses") == "actions/checkout@v4"
+                and history.get("if") == condition
+                and history.get("with") == {
+                    "ref": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee",
+                    "path": "trusted-control-history",
+                    "persist-credentials": False,
+                    "fetch-depth": 1,
+                }
+                and "env" not in history
+                and custody.get("name") == "Verify immutable historical fixture custody"
+                and custody.get("if") == condition
+                and custody.get("shell") == "bash"
+                and custody.get("env") == history_env
+                and setup.get("uses") == "actions/setup-python@v5"
+                and setup.get("if") == condition
+                and setup.get("with") == {
+                    "python-version": "3.11",
+                    "cache": "pip",
+                    "cache-dependency-path": "trusted-base/.github/requirements-control-ci.txt",
+                }
+                and "env" not in setup
+                and install.get("name") == "Validate and install trusted-base control dependencies"
+                and install.get("if") == condition
+                and install.get("working-directory") == "trusted-base"
+                and "env" not in install
+                and fixtures.get("name") == "Test main PR metadata guard fixtures"
+                and fixtures.get("if") == condition
+                and fixtures.get("working-directory") == "trusted-base"
+                and fixtures.get("env") == history_env,
+                "CHECKPOINT_HISTORY_CUSTODY")
     elif role == "CI_OFFHOST":
         require(set(events) == {"push", "pull_request", "workflow_dispatch"} and
                 events["push"].get("branches") == events["pull_request"].get("branches") == ["main"],

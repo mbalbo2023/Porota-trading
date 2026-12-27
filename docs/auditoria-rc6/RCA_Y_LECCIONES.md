@@ -7,6 +7,20 @@
 - [Continuidad #1093](https://github.com/mbalbo2023/Porota-trading/issues/1093), [ownership #980](https://github.com/mbalbo2023/Porota-trading/issues/980) y recibos aplicables del SHA/árbol/artefacto/runtime.
 - ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT → EVIDENCIA. Registrar cada incidente repetible con prueba permanente; una propuesta, un guard escrito o una prueba parcial no cierran por sí solos un incidente. La evidencia que sigue acredita su corte, no la salud actual ni la vigencia de autoridades retiradas.
 
+## Lecciones de ingeniería CI/CD — 26–27/12/2026
+
+| Incidente y evidencia | Causa demostrada | Defensa permanente y estado al corte |
+| --- | --- | --- |
+| Fanout del puente #1433: 15 checks antiguos fallidos, 24 instancias / 23 nodos distintos ([RCA](https://github.com/mbalbo2023/Porota-trading/pull/1433#issuecomment-8109973602)) | Los mismos tests históricos se ejecutaban en la CI central y en 22 workflows PR/push redundantes contra un árbol nuevo para otro plano de control. | #1434 particiona los 41 nodos exactos y conserva su ejecución en el árbol inmutable; #1435 verifica la convergencia con sólo tres runs y sin skips. El catálogo compacto amplía el inventario exacto a 104 nodos; conserva pruebas históricas, no confunde el resultado con aplicación o runtime. |
+| Atestación de ownership #1454 ([run RED](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755710/job/160934531789), [CI central GREEN](https://github.com/mbalbo2023/Porota-trading/actions/runs/52048755723)) | El checkout superficial del trusted base no contiene el blob histórico df91d7de2f792e7c88f3093f3f1e2d1069e21ac7; el test de catálogo 36 pide historia antes de validar el ownership. No es una falla de permisos ni de la aplicación. | Resolver la dependencia por checkout histórico de commit/árbol exactos, verificación de integridad y regresión de checkout limpio; no desactivar el control ni modificar la evidencia previa. Estado: RED del intento original; reproducción en checkout shallow real (17/18 + 17 gobernanza, 1 error), corrección local 18/18 + 17/17 en la misma base shallow con historia exacta; 86 pruebas y 125 subtests locales. Python 3.11 y lock verificable alineados con CI. Falta nuevo recibo GitHub de ambos checks. |
+| Limpieza de refs ([verificación](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8110633953)) | La antigüedad, una coincidencia de nombre o ser ancestro no bastan para descartar un ref de custodia. | Conservar anclaje al mismo SHA, comprobar consumidores/PR/runs, proteger evidencia única, excluir REVIEW/protegidas y verificar por API después de borrar. Diez aliases retirados; consumidores externos no indexados y artefactos expirados no acreditados. |
+| Autoridad GitHub distinta de la fuente ([RCA](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8109752899)) | HOLD y main en el árbol nuevo no revocan por sí solos refs antiguos, runs reejecutables ni credenciales de alcance de repositorio. | No autorizar release hasta exclusividad externa, credenciales segregadas, prueba negativa de refs viejos y positiva de main, sin cambios de host fuera del DEPLOY_OWNER. Registro de configuración y evidencia física por separado. BLOQUEADO. |
+
+El resultado de una CI no equivale a Predeploy, aprobación de un artefacto o
+validación física: no trasladar resultados al SHA siguiente aunque se parezcan
+los árboles. En particular, no utilizar reintentos de Predeploy para localizar
+errores de tests, scope, runner ni dependencias del repositorio.
+
 ## Datos, preopen y Gateway del 25/11
 
 - El 429 prueba una limitación observada. La cuota pública o de cuenta y la concurrencia se acreditan por separado. La telemetría guarda el reloj del límite y la cola de EXIT. Scalping vuelve a su rotación después del backoff real.

@@ -235,3 +235,22 @@ def test_changing_source_and_manifest_pin_cannot_self_authorize(repo):
     data["post_bridge_compaction"]["retained_sha256"]["ci.yml"] = hashlib.sha256(file.read_bytes()).hexdigest()
     manifest.write_text(json.dumps(data))
     check_red(repo, "RETAINED_PIN_SET_INVALID")
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda rows: rows[1]["with"].update(ref="main"),
+    lambda rows: rows[1]["with"].update({"persist-credentials": True}),
+    lambda rows: rows[1]["with"].update(path="trusted-base"),
+    lambda rows: rows[1]["with"].update({"fetch-depth": 0}),
+    lambda rows: rows.pop(2),
+    lambda rows: rows[2].update(env={}),
+    lambda rows: rows[3]["with"].update({"python-version": "3.14"}),
+    lambda rows: rows[3]["with"].update({"cache-dependency-path": ".github/requirements-control-ci.txt"}),
+    lambda rows: rows[4].update({"working-directory": "trusted-control-history"}),
+    lambda rows: rows[5].update({"working-directory": "trusted-control-history"}),
+    lambda rows: rows[5].update(env={}),
+])
+def test_checkpoint_history_custody_cannot_be_unpinned_or_bypassed(repo, mutate):
+    edit(repo, "checkpoint-attestation.yml",
+         lambda d: mutate(d["jobs"]["checkpoint-attestation"]["steps"]))
+    check_red(repo, "CHECKPOINT_HISTORY_CUSTODY")
