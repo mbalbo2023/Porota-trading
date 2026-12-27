@@ -1299,7 +1299,7 @@ def _record_native_entry_snapshot(connection, record, points, quote, contract, *
         score=str(score), reason=reason, strategy_id="SCALPING_BASELINE", strategy_version=config["version"],
         signal_at=evaluated, decision_at=evaluated, configuration_fingerprint=digest(config),
         entry_signal_inputs=inputs, economics=economics, git_sha=os.getenv("POROTA_BUILD_SHA"))
-    from rc6_shadow_profiles import defer_at_decision
+    from rc6_deferred_profile_capture_contract import defer_at_decision
     defer_at_decision(snapshot, scalping_config=config)
     encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     connection.execute("""INSERT OR IGNORE INTO decision_evidence_snapshots

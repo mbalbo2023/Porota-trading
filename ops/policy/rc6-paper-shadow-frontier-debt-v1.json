@@ -107,7 +107,6 @@
     "rc6_reference_identity.py": "REVIEW_REQUIRED",
     "rc6_scanner_login_interlock.py": "REVIEW_REQUIRED",
     "rc6_sector_coverage.py": "REVIEW_REQUIRED",
-    "rc6_shadow_profiles.py": "SHADOW_ENGINE",
     "rc6_shadow_runtime/__init__.py": "SHADOW_ENGINE",
     "rc6_shadow_runtime/cold_audit.py": "SHADOW_ENGINE",
     "rc6_shadow_runtime/daily_work.py": "SHADOW_ENGINE",
@@ -185,10 +184,6 @@
           "historical_candle_shadow_rc6.py"
         ],
         [
-          "be_paper_engine.py",
-          "rc6_shadow_profiles.py"
-        ],
-        [
           "bi_operational_services.py",
           "rc6_counterfactual_close.py"
         ],
@@ -199,10 +194,6 @@
         [
           "bv_paper_runtime.py",
           "rc6_shadow_runtime/worker.py"
-        ],
-        [
-          "cf_intraday_scalping.py",
-          "rc6_shadow_profiles.py"
         ],
         [
           "rc6_caucion_repo_book.py",
@@ -448,10 +439,6 @@
           "historical_candle_shadow_rc6.py"
         ],
         [
-          "be_paper_engine.py",
-          "rc6_shadow_profiles.py"
-        ],
-        [
           "bi_operational_services.py",
           "rc6_counterfactual_close.py"
         ],
@@ -462,10 +449,6 @@
         [
           "bv_paper_runtime.py",
           "rc6_shadow_runtime/worker.py"
-        ],
-        [
-          "cf_intraday_scalping.py",
-          "rc6_shadow_profiles.py"
         ],
         [
           "rc6_caucion_repo_book.py",
@@ -716,10 +699,6 @@
           "historical_candle_shadow_rc6.py"
         ],
         [
-          "be_paper_engine.py",
-          "rc6_shadow_profiles.py"
-        ],
-        [
           "bi_operational_services.py",
           "rc6_counterfactual_close.py"
         ],
@@ -730,10 +709,6 @@
         [
           "bv_paper_runtime.py",
           "rc6_shadow_runtime/worker.py"
-        ],
-        [
-          "cf_intraday_scalping.py",
-          "rc6_shadow_profiles.py"
         ],
         [
           "rc6_caucion_repo_book.py",

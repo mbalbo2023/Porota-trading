@@ -63,14 +63,17 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   [antecedentes de observabilidad](audit/RC6_REPOSITORY_HYGIENE_20261226.md)
   describen el timer de silencio local y sus riesgos de cambio, no una
   autorización para modificarlo.
-- Corte de fuente observado: [PR #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435),
-  commit [8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1](https://github.com/mbalbo2023/Porota-trading/commit/8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1),
-  [CI de control #1396](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184484)
-  exitoso en ambos jobs requeridos y
-  [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
-  exitoso sobre ese mismo SHA. Esta evidencia corresponde al puente de fuente,
-  no al catálogo compacto aún en desarrollo; no acredita pruebas de aplicación,
-  release autorizado, Predeploy, Deploy #323, runtime, ni retiro remoto de A358.
+- Corte de fuente integrado observado: [PR #1455](https://github.com/mbalbo2023/Porota-trading/pull/1455),
+  merge `d53f34648ca5a295f104b424c3d7f89b8d1edf05`,
+  árbol `e1eb2ef78a3d97bf17900512eccf944ba3e84f69`; [CI de fuente main](https://github.com/mbalbo2023/Porota-trading/actions/runs/52106392832)
+  verde (14.883 producto, 5.660 controles históricos/actuales, cero fallos/skips).
+  El [PR #1456](https://github.com/mbalbo2023/Porota-trading/pull/1456)
+  prepara la siguiente cohorte de ingeniería; su CI propia debe certificar el
+  SHA exacto antes de integrar. Ninguno de estos recibos acredita imagen,
+  release, runtime, retiro remoto de credenciales o mercado. La autorización
+  de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
+  y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
+  son historia, no pruebas actuales de actividad.
 - Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
   construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
   lo verifica, promueve y acredita física e integralmente. No reconstruir en

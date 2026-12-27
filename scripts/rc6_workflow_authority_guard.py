@@ -86,7 +86,7 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "e25e4d929ccae5f3216eafd1b5b3ac5ac7f9a182427e1f368936d3f459ae3e40"
+COMPACT_RETAINED_PINS_SHA256 = "a2b6aa11e3b937cff09e50e2105dbf5cd8283aa408269d7df6d66a6d37e1c320"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},
@@ -366,8 +366,9 @@ def _compact_role(role, doc):
                 and product.get("env") == {"EXPECTED_CANDIDATE_SHA": exact_ref}
                 and product.get("outputs") == scope_outputs
                 and len(source) == 4
+                and source[0].get("timeout-minutes") == 5
                 and source[0].get("with") == {"ref": "${{ env.EXPECTED_CANDIDATE_SHA }}",
-                                               "persist-credentials": False, "fetch-depth": 0}
+                                               "persist-credentials": False, "fetch-depth": 1}
                 and source[1].get("id") == "scope" and "if" not in source[1]
                 and source[2].get("uses") == "actions/setup-python@v5"
                 and source[2].get("with") == {"python-version": "3.12.16"}
@@ -378,7 +379,14 @@ def _compact_role(role, doc):
                     "LC_ALL=C.UTF-8 LANG=C.UTF-8",
                     "uid=1000; gid=1000",
                     "clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules",
-                    'copy_candidate "$repo" "$scratch/repo" "$sha" "$tree"',
+                    'custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee)',
+                    'timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"',
+                    'SOURCE_GIT_CUSTODY_FETCH_FAILED|exit=%s',
+                    'timeout --kill-after=5s 45s "${git_clean[@]}" -C "$target" fetch',
+                    'copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"',
+                    'fetch --no-tags --depth=1 -- "$original" "$pin"',
+                    'update-ref "refs/rc6-custody/$pin" "$pin"',
+                    'cat-file -t "$pin")" = commit || return 2',
                     'repo="$scratch/repo"',
                     'sudo chown -hR -P "$uid:$gid" -- "$scratch"',
                     '/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs',

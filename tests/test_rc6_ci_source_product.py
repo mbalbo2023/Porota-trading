@@ -543,3 +543,80 @@ def test_consumer_rejects_forged_truncation_or_noncanonical_boolean(mutation):
     with pytest.raises(ValueError):
         guard.parallel.parse_source_red_diagnostic(
             guard.parallel.SOURCE_RED_PREFIX + json.dumps(result), repo, SHA, tree)
+
+
+def test_shallow_copy_retains_disconnected_historical_object(tmp_path):
+    import subprocess
+
+    def git(repo, *args):
+        return subprocess.check_output(['git', '-C', str(repo), *args],
+                                       text=True, stderr=subprocess.PIPE).strip()
+    def commit(repo, text):
+        (repo / 'tracked').write_text(text)
+        git(repo, 'add', 'tracked')
+        git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            'commit', '-qm', text)
+        return git(repo, 'rev-parse', 'HEAD')
+
+    origin = tmp_path / 'origin'
+    origin.mkdir()
+    git(origin, 'init', '-q', '-b', 'main')
+    candidate = commit(origin, 'candidate')
+    tree = git(origin, 'rev-parse', 'HEAD^{tree}')
+    git(origin, 'checkout', '--orphan', 'history')
+    pin = commit(origin, 'historic')
+    git(origin, 'checkout', 'main')
+    original = tmp_path / 'runner'
+    git(tmp_path, 'clone', '-q', '--depth=1', '--no-tags', '--branch', 'main',
+        origin.as_uri(), str(original))
+    git(original, 'checkout', '--detach', candidate)
+    git(original, 'fetch', '--depth=1', '--no-tags', 'origin', pin)
+    assert git(original, 'rev-parse', '--is-shallow-repository') == 'true'
+    assert git(original, 'cat-file', '-t', pin) == 'commit'
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(mode=0o700)
+    (scratch / 'home').mkdir(mode=0o700)
+    _, source = _actual_source_workflow()
+    start = source.index('copy_candidate() {')
+    helper = source[start:source.index('\n}\n', start)+3]
+    def copy(dest, ref):
+        return subprocess.run(['bash', '-ceu', 'umask 077; scratch=$1; ' + helper +
+            '\ncopy_candidate "$2" "$3" "$4" "$5" "$6"', 'bash', str(scratch),
+            str(original), str(dest), candidate, tree, ref], capture_output=True,
+            text=True, timeout=20)
+    target = scratch / 'repo'
+    result = copy(target, pin)
+    assert result.returncode == 0, result.stderr
+    assert git(target, 'cat-file', '-t', pin) == 'commit'
+    assert git(target, 'rev-parse', f'refs/rc6-custody/{pin}') == pin
+    assert git(target, 'show', f'{pin}:tracked') == 'historic'
+    assert git(target, 'rev-parse', 'HEAD^{tree}') == tree
+    assert git(target, 'remote') == ''
+    assert git(target, 'status', '--porcelain') == ''
+    assert copy(scratch / 'missing', 'f'*40).returncode != 0
+    assert copy(scratch / 'invalid', 'main').returncode != 0
+
+
+def test_source_checkout_custody_is_exact_not_all_branches():
+    from scripts import rc6_dual_suite_plan as dual
+    from scripts import rc6_workflow_authority_guard as workflow_guard
+    from tests.test_rc6_a138_transition_replay import A138
+    doc, source = _actual_source_workflow()
+    assert doc['jobs']['product-source']['steps'][0]['with']['fetch-depth'] == 1
+    assert doc['jobs']['product-source']['steps'][0]['timeout-minutes'] == 5
+    assert 'timeout --kill-after=15s 180s git fetch' in source
+    assert 'timeout --kill-after=5s 45s' in source
+    assert f'custody_pins=({A138} {dual.HISTORY})' in source
+    assert 'fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"' in source
+    assert 'copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"' in source
+    for altered in (source.replace(A138, 'f'*40), source.replace('"${custody_pins[@]}"', '')):
+        doc['jobs']['product-source']['steps'][3]['run'] = altered
+        with pytest.raises(workflow_guard.WorkflowAuthorityRed, match='CI_SOURCE_PRODUCT_REQUIRED'):
+            workflow_guard._compact_role('CI_OFFHOST', doc)
+
+def test_source_checkout_step_timeout_cannot_be_removed():
+    from scripts import rc6_workflow_authority_guard as workflow_guard
+    doc, _ = _actual_source_workflow()
+    del doc['jobs']['product-source']['steps'][0]['timeout-minutes']
+    with pytest.raises(workflow_guard.WorkflowAuthorityRed, match='CI_SOURCE_PRODUCT_REQUIRED'):
+        workflow_guard._compact_role('CI_OFFHOST', doc)

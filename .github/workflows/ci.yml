@@ -78,10 +78,11 @@ jobs:
     steps:
       - name: Checkout exact candidate source
         uses: actions/checkout@v4
+        timeout-minutes: 5
         with:
           ref: ${{ env.EXPECTED_CANDIDATE_SHA }}
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Identify exact application source scope
         id: scope
@@ -121,6 +122,26 @@ jobs:
           tree="$(git rev-parse 'HEAD^{tree}')"
           test "$sha" = "$EXPECTED_CANDIDATE_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
+          # Source-only product tests require exact replay objects, not all refs.
+          custody_pins=(dd22a1b0761cc4f231813edb6b502d1dd21bb8de 5116bd6a51f06c34d5d238bc8ab5fae019e026ee)
+          case "$(git remote get-url origin)" in
+            https://github.com/mbalbo2023/Porota-trading|https://github.com/mbalbo2023/Porota-trading.git) ;;
+            *) exit 2 ;;
+          esac
+          if timeout --kill-after=15s 180s git fetch --no-tags --depth=1 -- origin "${custody_pins[@]}"; then
+            :
+          else
+            rc=$?
+            printf '::error::SOURCE_GIT_CUSTODY_FETCH_FAILED|exit=%s\n' "$rc"
+            exit "$rc"
+          fi
+          for pin in "${custody_pins[@]}"; do
+            test "$(git cat-file -t "$pin")" = commit
+            git update-ref "refs/rc6-custody/$pin" "$pin"
+          done
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+          test -z "$(git status --porcelain --untracked-files=all)"
           # Match the production UID/GID contract on actual test files, not the
           # hosted runner account (whose numeric identity is not contractual).
           uid=1000; gid=1000
@@ -152,7 +173,9 @@ jobs:
           # original checkout's ignored files, config, remotes or hardlinks.
           # All Git commands here execute as the original non-root runner.
           copy_candidate() {
-            local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual
+            local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual pin
+            shift 4
+            local -A seen_pins=()
             test ! -e "$target"
             test ! -L "$target"
             local -a git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin
@@ -160,6 +183,17 @@ jobs:
               /usr/bin/git -c core.hooksPath=/dev/null)
             "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
             "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
+            # A shallow clone may omit disconnected commits despite --local.
+            for pin in "$@"; do
+              [[ "$pin" =~ ^[a-f0-9]{40}$ ]] || return 2
+              test -z "${seen_pins[$pin]:-}" || return 2
+              seen_pins[$pin]=1
+              test "$("${git_clean[@]}" -C "$original" cat-file -t "$pin")" = commit || return 2
+              timeout --kill-after=5s 45s "${git_clean[@]}" -C "$target" fetch --no-tags --depth=1 -- "$original" "$pin" || return 2
+              "${git_clean[@]}" -C "$target" update-ref "refs/rc6-custody/$pin" "$pin" || return 2
+              test "$("${git_clean[@]}" -C "$target" rev-parse "refs/rc6-custody/$pin")" = "$pin" || return 2
+              test "$("${git_clean[@]}" -C "$target" cat-file -t "$pin")" = commit || return 2
+            done
             "${git_clean[@]}" -C "$target" remote remove origin
             actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
             test "$actual" = "$expected_sha"
@@ -183,7 +217,7 @@ jobs:
             links="$(find -P "$target" -type f -links +1 -print -quit)"
             test -z "$links"
           }
-          copy_candidate "$repo" "$scratch/repo" "$sha" "$tree"
+          copy_candidate "$repo" "$scratch/repo" "$sha" "$tree" "${custody_pins[@]}"
           repo="$scratch/repo"
           # Root must never execute the candidate. Transfer only this fresh,
           # validated private scratch (never the original checkout).

@@ -876,3 +876,123 @@ def test_candle_latest_digest_failure_does_not_revive_previous_revision(tmp_path
     with s.connect() as c:
         c.execute("UPDATE candle_versions SET body_json='malformed' WHERE id=(SELECT max(id) FROM candle_versions)")
     assert shadow._candle_features(s,Q,NOW)=={"state":"CANDLE_VERSION_PAYLOAD_INVALID","observations":0}
+
+
+# Exact baseline f05e9e67, run before changing the source connection path:
+# 15 committed bars, an eligible revision to 115 and a later future
+# revision to 200; DELETE and non-checkpointed WAL have identical JSON.
+CANDLE_READ_GOLDEN_SHA256 = "dd00421a5783c496616a12390528b8dffe6179d571036c8901fcdabba9e837cb"
+
+
+def _physical_candle_members(path):
+    import hashlib
+    # Inspect without changing source atime; SQLite must not create source
+    # sidecars, checkpoint, acquire writer-owned handles or touch source bytes.
+    members = {}
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        member = Path(str(path) + suffix)
+        if not member.exists():
+            continue
+        with os.fdopen(os.open(member, os.O_RDONLY | os.O_NOATIME), "rb") as raw:
+            digest = hashlib.sha256(raw.read()).hexdigest()
+        info = member.stat()
+        members[suffix] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                           info.st_size, info.st_atime_ns, info.st_mtime_ns,
+                           info.st_ctime_ns, digest)
+    return members
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL", "WAL_NO_SHM"])
+def test_legacy_candle_read_matches_frozen_goldens_without_source_sqlite(tmp_path, monkeypatch, journal):
+    import hashlib
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    anchor = sqlite3.connect(store.path)
+    try:
+        expected_mode = "DELETE" if journal == "DELETE" else "WAL"
+        assert anchor.execute("PRAGMA journal_mode=" + expected_mode).fetchone()[0].upper() == expected_mode
+        anchor.execute("PRAGMA wal_autocheckpoint=0")
+        if expected_mode == "WAL":
+            # Keep an old read view open. Latest eligible bars below live
+            # in WAL, not in checkpointed main bytes.
+            anchor.execute("BEGIN")
+            assert anchor.execute("SELECT COUNT(*) FROM candle_versions").fetchone()[0] == 0
+        archive = candles.CandleArchive(store)
+        ser = series()
+        for i in range(15):
+            start = NOW - timedelta(minutes=5 * (16 - i))
+            archive.put(ser, bar(100 + i, start=history.utc(start)),
+                        known_at=history.utc(start + timedelta(minutes=5, seconds=1)))
+        start = NOW - timedelta(minutes=10)
+        archive.put(ser, bar(115, start=history.utc(start)), known_at=history.utc(NOW - timedelta(minutes=2)))
+        archive.put(ser, bar(200, start=history.utc(start)), known_at=history.utc(NOW + timedelta(minutes=1)))
+        if expected_mode == "WAL":
+            assert Path(store.path + "-wal").stat().st_size > 0
+            assert anchor.execute("SELECT COUNT(*) FROM candle_versions").fetchone()[0] == 0
+        if journal == "WAL_NO_SHM":
+            # A frozen standalone source without a writer-owned SHM must
+            # reconstruct the index ONLY on the private copy, never source.
+            detached = Store(tmp_path / "detached.sqlite")
+            for suffix in ("", "-wal"):
+                Path(detached.path + suffix).write_bytes(Path(store.path + suffix).read_bytes())
+            store = detached
+            assert not Path(store.path + "-shm").exists()
+        before = _physical_candle_members(store.path)
+        source = Path(store.path).absolute()
+        opened = []
+        real_connect = sqlite3.connect
+
+        def deny_writer(*args, **kwargs):
+            pytest.fail("legacy SHADOW attempted write-capable Store.connect")
+
+        def track_sqlite(database, *args, **kwargs):
+            assert str(source) not in str(database), "SQLite opened source bytes"
+            assert kwargs.get("uri") is True and str(database).endswith("?mode=ro")
+            opened.append(str(database))
+            return real_connect(database, *args, **kwargs)
+
+        with monkeypatch.context() as probe:
+            probe.setattr(store, "connect", deny_writer)
+            probe.setattr(sqlite3, "connect", track_sqlite)
+            found = shadow._candle_features(store, Q, NOW)
+        assert len(opened) == 1
+        encoded = json.dumps(found, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        assert hashlib.sha256(encoded.encode()).hexdigest() == CANDLE_READ_GOLDEN_SHA256
+        assert found["state"] == "READY" and found["last_bar_close"] == "115"
+        assert _physical_candle_members(store.path) == before
+    finally:
+        anchor.close()
+
+
+def test_legacy_candle_read_unavailable_path_is_never_created(tmp_path):
+    missing = Store(tmp_path / "not-created.sqlite")
+    assert shadow._candle_features(missing, Q, NOW) == {"state": "CANDLES_UNAVAILABLE", "observations": 0}
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
+def test_legacy_candle_read_rejects_source_alias_without_opening_or_touching(tmp_path, alias_kind):
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    alias = tmp_path / "alias.sqlite"
+    if alias_kind == "symlink":
+        alias.symlink_to(store.path)
+    else:
+        os.link(store.path, alias)
+    before = _physical_candle_members(store.path)
+    assert shadow._candle_features(Store(alias), Q, NOW) == {"state": "CANDLES_UNAVAILABLE", "observations": 0}
+    assert _physical_candle_members(store.path) == before
+
+
+def test_legacy_candle_read_fails_closed_if_snapshot_custody_unavailable(tmp_path, monkeypatch):
+    store = Store(tmp_path / "source.sqlite")
+    candles.init_schema(store)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append("snapshot")
+        raise shadow.SnapshotError("SOURCE_SNAPSHOT_BUSY")
+
+    monkeypatch.setattr(shadow, "readonly_copy", unavailable)
+    assert shadow._candle_features(store, Q, NOW) == {"state": "CANDLES_UNAVAILABLE", "observations": 0}
+    assert calls == ["snapshot"]

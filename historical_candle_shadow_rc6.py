@@ -181,10 +181,16 @@ CANDLE_VERSION_ROW_BUDGET = 100000
 CANDLE_BODY_BYTES = 65536
 
 
-def _candle_features(store, q, at):
-    try:
-        with store.connect() as connection:
-            rows = connection.execute(
+def _read_candle_rows(path, q, at):
+    """Read the same as-of rows from verified private bytes, not a PAPER store.
+
+    SQLite mode=ro alone may create/modify the Source WAL/SHM index. The
+    existing bounded snapshot opens Source files O_RDONLY and builds any
+    WAL index only on a private copy. Capture/verification errors propagate;
+    the historical diagnostic owns the existing unavailable classification.
+    """
+    with readonly_copy(path, validate=False, consumer="legacy_historical_candles") as connection:
+        return connection.execute(
                 """SELECT v.*,s.identity_json
                    FROM candle_versions v
                    JOIN candle_series s ON s.series_id=v.series_id
@@ -200,6 +206,11 @@ def _candle_features(store, q, at):
                 (q.symbol, q.asset_class, q.market, q.currency, q.settlement,
                  utc(at), utc(at), CANDLE_VERSION_ROW_BUDGET+1),
             ).fetchall()
+
+
+def _candle_features(store, q, at):
+    try:
+        rows = _read_candle_rows(store.path, q, at)
         if len(rows)>CANDLE_VERSION_ROW_BUDGET:
             return {'state':'CANDLE_READER_ROW_BUDGET_EXHAUSTED','observations':0}
     except Exception:

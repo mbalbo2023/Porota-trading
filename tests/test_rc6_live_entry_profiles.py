@@ -103,6 +103,7 @@ def test_observation_turn_defers_profiles_without_altering_the_hold(tmp_path, mo
         pytest.fail("PAPER attempted SHADOW computation")
     with monkeypatch.context() as m:
         m.setattr("rc6_shadow_profiles.evaluate_profiles", no_replay)
+        m.setattr("rc6_shadow_profiles.defer_at_decision", no_replay)
         broker.record_observation_rejection(q, "OBSERVATION_ONLY",
             observed_signal=("BUY", Decimal(".75"), "OK", details))
     with s.connect() as db:
@@ -111,6 +112,12 @@ def test_observation_turn_defers_profiles_without_altering_the_hold(tmp_path, mo
     data = json.loads(raw["payload_json"])
     assert _canonical_hash(data) == raw["payload_sha256"]
     assert data["decision"]["final_result"] == "HOLD"
+    # Rebuild only the frozen capture receipt, not the native decision.
+    control = deepcopy(data)
+    control["inputs_used"].pop(DEFERRED_RECEIPT)
+    defer_at_decision(control)
+    assert json.dumps(control, ensure_ascii=False, sort_keys=True, separators=(",", ":")) == raw["payload_json"]
+    assert _canonical_hash(control) == raw["payload_sha256"]
     assert ENTRY_RECEIPT not in data["inputs_used"]
     assert data["inputs_used"][DEFERRED_RECEIPT]["entry_authority"] is False
     with pytest.raises(ValueError, match="OUTSIDE_POSTCLOSE"):
@@ -158,6 +165,9 @@ def test_writer_native_scalping_receipt_is_signed_in_original_snapshot(tmp_path,
     points = [dict(event_at=(FIRST - timedelta(minutes=i)).isoformat(), price="100", volume=100,
                    first_received_at=stamp, last_verified_at=stamp, source="PPI") for i in reversed(range(16))]
     record = dict(ticker="AMAT", instrument_type="CEDEARS", market="BYMA", currency="ARS", settlement="A-24HS")
+    def no_historical_capture(*args, **kwargs):
+        pytest.fail("Scalping attempted historical SHADOW capture")
+    monkeypatch.setattr("rc6_shadow_profiles.defer_at_decision", no_historical_capture)
     with s.connect() as db:
         _record_native_entry_snapshot(db, record, points, data["quote_used"], {}, action="HOLD",
             score=Decimal(".62"), reason="SCALPING_SCORE_BELOW_THRESHOLD",
@@ -165,6 +175,12 @@ def test_writer_native_scalping_receipt_is_signed_in_original_snapshot(tmp_path,
         raw = db.execute("SELECT * FROM decision_evidence_snapshots").fetchone()
     assert close.inspect_live_decision(raw, NOW) == (None, "DEFERRED_UNTIL_POSTCLOSE")
     payload = json.loads(raw["payload_json"])
+    control = deepcopy(payload)
+    config = control["inputs_used"].pop(DEFERRED_RECEIPT)["scalping_config"]
+    # Local alias is the immutable v1 control, not the active writer.
+    defer_at_decision(control, scalping_config=config)
+    assert json.dumps(control, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) == raw["payload_json"]
+    assert _canonical_hash(control) == raw["payload_sha256"]
     receipt = frozen_profiles(materialize_deferred(payload, NOW))
     assert receipt["profiles"][SHADOW_AGGRESSIVE_V1]["action"] == "CANDIDATE_OPEN"
     assert receipt["profiles"][SHADOW_CONSERVATIVE_V1]["action"] == "HOLD"
@@ -248,3 +264,132 @@ def test_deferred_manifest_rejects_evaluator_drift():
     native["inputs_used"][DEFERRED_RECEIPT]["evaluator_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="MANIFEST_INVALID"):
         materialize_deferred(native, NOW)
+
+
+# The original evaluator is retained as immutable v1 custody. The producer
+# contract below must have no runtime dependency on the evaluator.
+FROZEN_EVALUATOR_V1_SHA256 = "b1c6a0022e7c8742b50062bf1e24e60df09894848f027d64d7100befbe9009d9"
+
+
+def _capture_input(strategy="SPOT_MOMENTUM_BASELINE"):
+    stamp = FIRST.isoformat()
+    return {"schema": "rc6.decision-inputs.v1", "decision_key": "evidence:1",
+            "decision_at": stamp, "captured_at": stamp,
+            "runtime": {"strategy_id": strategy, "clock_mode": "NATIVE",
+                        "real_money_authorized": False,
+                        "execution_mode": "PRODUCTION_PAPER_SIMULATED"},
+            "quote_used": {"asset_class": "CEDEARS"}, "inputs_used": {}}
+
+
+def _capture_cases():
+    payload = _capture_input()
+    yield payload, None
+    payload = _capture_input("SCALPING_BASELINE")
+    config = {"version": "SCALPING_HF3_NATIVE_V2", "samples": 15}
+    payload["runtime"].update(strategy_version=config["version"], configuration_fingerprint=digest(config))
+    yield payload, config
+    yield payload, None
+    for field, value in (("clock_mode", "LEGACY"), ("real_money_authorized", True),
+                         ("execution_mode", "REAL"), ("strategy_id", []),
+                         ("strategy_id", "FI_NATIVE")):
+        payload = _capture_input()
+        payload["runtime"][field] = value
+        yield payload, None
+    for phase in ("ADMISSION", "PRE_SIGNAL"):
+        yield dict(_capture_input(), capture_phase=phase), None
+    for key, value in (("signal_snapshot_key", "native:prior"), (ENTRY_RECEIPT, {}),
+                       (DEFERRED_RECEIPT, {"retained": "immutable"})):
+        yield dict(_capture_input(), inputs_used={key: value}), None
+    yield dict(_capture_input(), quote_used={"asset_class": "BONOS"}), None
+    yield dict(_capture_input(), schema="invalid"), None
+    yield dict(_capture_input(), inputs_used=[]), None
+    yield dict(_capture_input(), runtime=None), None
+    yield dict(_capture_input(), quote_used=None), None
+
+
+@pytest.mark.parametrize("payload,config", list(_capture_cases()))
+def test_neutral_capture_exact_v1_wire_and_digest(payload, config):
+    from rc6_deferred_profile_capture_contract import defer_at_decision as capture
+    from rc6_shadow_profiles import deferred_status
+    before = deepcopy(payload)
+    legacy, current = deepcopy(payload), deepcopy(payload)
+    defer_at_decision(legacy, scalping_config=config)
+    capture(current, scalping_config=config)
+    assert json.dumps(legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")) == json.dumps(
+        current, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert _canonical_hash(legacy) == _canonical_hash(current)
+    assert deferred_status(legacy) == deferred_status(current)
+    if DEFERRED_RECEIPT not in before.get("inputs_used", {}):
+        if isinstance(current["inputs_used"], dict) and DEFERRED_RECEIPT in current["inputs_used"]:
+            receipt = current["inputs_used"].pop(DEFERRED_RECEIPT)
+            assert receipt["evaluator_sha256"] == FROZEN_EVALUATOR_V1_SHA256
+            assert receipt["entry_authority"] is False
+            assert "action" not in receipt
+    assert current == before
+
+
+def test_neutral_capture_is_frozen_generated_v1_contract():
+    import ast
+    import hashlib
+    from pathlib import Path
+    import rc6_deferred_profile_capture_contract as capture
+    import rc6_shadow_profiles as frozen
+    raw = Path(frozen.__file__).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == FROZEN_EVALUATOR_V1_SHA256
+    assert frozen.DEFERRED_EVALUATOR_SHA256 == capture.DEFERRED_EVALUATOR_SHA256 == FROZEN_EVALUATOR_V1_SHA256
+    assert capture._profile_policy_hashes() == frozen._profile_policy_hashes()
+    # This is frozen v1 capture code, not a separately edited hypothesis
+    # implementation. No imports, evaluator access, dynamic policy/IO path.
+    old_tree = ast.parse(raw)
+    new_tree = ast.parse(Path(capture.__file__).read_bytes())
+    assert not [node for node in ast.walk(new_tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert {node.name for node in new_tree.body if isinstance(node, ast.FunctionDef)} == {
+        "profile_scope_error", "_profile_policy_hashes", "defer_at_decision"}
+    for name in ("profile_scope_error", "defer_at_decision"):
+        old = next(node for node in old_tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        new = next(node for node in new_tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        assert ast.dump(old) == ast.dump(new)
+    for name in ("ENTRY_RECEIPT", "DEFERRED_RECEIPT", "DEFERRED_SCHEMA", "ENTRY_FAMILIES", "ENTRY_STRATEGIES"):
+        assert getattr(capture, name) == getattr(frozen, name)
+
+
+def test_neutral_capture_no_import_of_historical_evaluator():
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from importlib.abc import MetaPathFinder
+class DenyEvaluator(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'rc6_shadow_profiles':
+            raise RuntimeError('SHADOW evaluator forbidden during PAPER capture')
+sys.meta_path.insert(0, DenyEvaluator())
+from rc6_deferred_profile_capture_contract import defer_at_decision, DEFERRED_RECEIPT
+from be_paper_engine import _insert_evidence_snapshot
+import cf_intraday_scalping
+import sqlite3
+payload = {'schema': 'rc6.decision-inputs.v1', 'decision_at':'2026-12-17T13:00:00+00:00',
+ 'captured_at':'2026-12-17T13:00:00+00:00', 'decision_key':'key',
+ 'runtime': {'strategy_id':'SPOT_MOMENTUM_BASELINE','clock_mode':'NATIVE',
+ 'real_money_authorized':False,'execution_mode':'PRODUCTION_PAPER_SIMULATED'},
+ 'quote_used':{'asset_class':'CEDEARS'},'inputs_used':{}}
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE decision_evidence_snapshots (decision_key TEXT PRIMARY KEY, captured_at TEXT, schema_version TEXT, payload_sha256 TEXT, payload_json TEXT)')
+_insert_evidence_snapshot(conn,payload)
+assert DEFERRED_RECEIPT in payload['inputs_used']
+assert conn.execute('SELECT count(*) FROM decision_evidence_snapshots').fetchone()[0] == 1
+stamp=payload['decision_at']
+record=dict(ticker='AMAT', instrument_type='CEDEARS', market='BYMA', currency='ARS', settlement='A-24HS')
+quote=dict(symbol='AMAT', asset_class='CEDEARS', market='BYMA', currency='ARS', settlement='A-24HS',
+           observed_at=stamp,book_at=stamp)
+from decimal import Decimal
+cf_intraday_scalping._record_native_entry_snapshot(conn,record,[],quote,{},action='HOLD',
+    score=Decimal('.1'),reason='INSUFFICIENT_INTRADAY_POINTS',economics={},evaluated=stamp)
+import json
+rows=[json.loads(row[0]) for row in conn.execute('SELECT payload_json FROM decision_evidence_snapshots')]
+assert len(rows)==2
+assert {row['inputs_used'][DEFERRED_RECEIPT]['strategy_id'] for row in rows} == {'SPOT_MOMENTUM_BASELINE','SCALPING_BASELINE'}
+assert 'rc6_shadow_profiles' not in sys.modules
+"""], cwd=root, check=True)

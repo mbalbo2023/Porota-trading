@@ -177,6 +177,7 @@
         "rc6_fixed_income_scenario_contract.py",
         "rc6_market_quote_contract.py",
         "rc6_a3_book_contract.py",
+        "rc6_deferred_profile_capture_contract.py",
         "rc6_runtime_default_contract.py",
         "rc6_source_authority_contract.py"
       ],
@@ -440,7 +441,6 @@
         ["be_paper_engine.py", "rc6_paper_causal_decision_receipt.py"],
         ["be_paper_engine.py", "rc6_paper_family_lifecycle.py"],
         ["be_paper_engine.py", "rc6_paper_runtime_safety.py"],
-        ["be_paper_engine.py", "rc6_shadow_profiles.py"],
         ["be_paper_engine.py", "rc6_spot_carry.py"],
         ["be_paper_engine.py", "rc6_spot_exit_facts.py"],
         ["be_paper_engine.py", "rc6_spot_horizon.py"],
@@ -583,7 +583,6 @@
         ["cf_intraday_scalping.py", "rc6_iol_market_gateway.py"],
         ["cf_intraday_scalping.py", "rc6_paper_admission_gate.py"],
         ["cf_intraday_scalping.py", "rc6_ppi_gateway_reader_adapter.py"],
-        ["cf_intraday_scalping.py", "rc6_shadow_profiles.py"],
         ["cg_paper_workspace.py", "be_paper_engine.py"],
         ["cr_contract_evidence_v2_mass_hf6.py", "bu_instrument_catalog.py"],
         ["cr_contract_evidence_v2_mass_hf6.py", "rc6_ppi_option_contract_policy.py"],
@@ -1296,16 +1295,6 @@
     {
       "id": "ARCH-PAPER-SHADOW-001",
       "edge": ["be_paper_engine.py", "historical_candle_shadow_rc6.py"],
-      "reason": "Existing direct static PAPER-to-SHADOW dependency in the pinned tree; review authority and extract or isolate without altering economics."
-    },
-    {
-      "id": "ARCH-PAPER-SHADOW-003",
-      "edge": ["be_paper_engine.py", "rc6_shadow_profiles.py"],
-      "reason": "Existing direct static PAPER-to-SHADOW dependency in the pinned tree; review authority and extract or isolate without altering economics."
-    },
-    {
-      "id": "ARCH-PAPER-SHADOW-005",
-      "edge": ["cf_intraday_scalping.py", "rc6_shadow_profiles.py"],
       "reason": "Existing direct static PAPER-to-SHADOW dependency in the pinned tree; review authority and extract or isolate without altering economics."
     },
     {
