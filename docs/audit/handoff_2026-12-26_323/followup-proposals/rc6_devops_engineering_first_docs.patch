@@ -1,0 +1,41 @@
+diff --git a/docs/adr/0001-modular-monolith-capabilities-authority.md b/docs/adr/0001-modular-monolith-capabilities-authority.md
+index 2da6ed35..318cc0f8 100644
+--- a/docs/adr/0001-modular-monolith-capabilities-authority.md
++++ b/docs/adr/0001-modular-monolith-capabilities-authority.md
+@@ -110,8 +110,9 @@ a no ampliar deuda estática; no cero ciclos ni VALIDADO_RUNTIME.
+ Inventario: `python -B scripts/rc6_architecture_guard.py --detail`.
+ Sin --detail: conteos por owner/capa, dinámicos y nuevos/retirados.
+ 
+-## Fases post #323 y criterios
++## Fases de ingeniería anteriores al nuevo candidato y criterios
+ 
++0. Consolidar `main` como única autoridad de código y release, con CI protegido y catálogo exacto de workflows; no promover hasta demostrar exclusividad remota. Conservar historia y evidencia.
+ 1. ADR, mapa, ledger y WRITE_OWNER por capacidad; inventariar consumidores.
+ 2. Invariantes puras y referencias congeladas en cohortes pequeñas, shims
+    temporales, tests/digest iguales; sin modificar parámetros.
+@@ -123,7 +124,8 @@ Sin --detail: conteos por owner/capa, dinámicos y nuevos/retirados.
+    permisos, mutex, Predeploy/Promote build-once y rootless; main mediante
+    historia, protección y contrato migratorio explícito sin perder CI/Watch.
+ 6. Único candidato integrado, CI completa y mismo artefacto postflight. No
+-   desplegar cada rename ni crear workers por paquete.
++   desplegar cada rename ni crear workers por paquete. La secuencia precede
++   al único Predeploy de release; no se cierra deuda sin evidencia.
+ 
+ Gates: no nuevos ciclos/fronteras, deuda decreciente y trazas por rol, objetivo
+ cero ciclos entre capacidades; negativos de proveedor/credenciales/escrituras
+diff --git a/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md b/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
+index e2e82a78..d665afb0 100644
+--- a/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
++++ b/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
+@@ -236,3 +236,11 @@ de un nuevo Predeploy. [Mandato](https://github.com/mbalbo2023/Porota-trading/is
+ Dos subsets no acreditan PASS individual (#1697, #1702); no cerrar por
+ ausencia del nodo en un receipt RED. Todos los resultados deben atarse al
+ SHA/tree y entorno exactos. Transición `main`/exclusividad de host pendiente.
++
++
++### Lecciones DevOps de la transición hacia main (26/12)
++
++- RCA: autoridad dividida entre main control-only y rama productiva. Market Watch tiene entrega Telegram y escrituras SQLite; una etiqueta READ_ONLY no prueba ausencia de efectos. El wrapper de checkpoint en pull_request no es una barrera adversarial frente a una edición del propio wrapper.
++- FIX/GUARD: catálogo exacto de roles y estados `PENDING_CUTOVER`, `SOURCE_BRIDGE_HOLD`, `CONFIGURED_MAIN`; `scripts/rc6_workflow_authority_guard.py` antes del build y aceptación docs en candidato de seis workflows. Puente main requiere catálogo unido, HOLD de todas las rutas host/PPI retiradas y verificación independiente posterior de credenciales y reruns históricos. Guard RCA exige seis controles y recibo físico positivos; ningún GO automático.
++- TEST: 598 pruebas +172 subpruebas locales, cero fallos/skips (tree `d3b2917c6391dfb139101e1017ad6d587ac82118` previo a esta nota), [recibo](https://github.com/mbalbo2023/Porota-trading/blob/0674ae95998badd0211c2a32266536a0eed83870/docs/audit/handoff_2026-12-26_323/followup-proposals/rc6_devops_integrated_local_summary_v3.json). [PR #1432](https://github.com/mbalbo2023/Porota-trading/pull/1432), [CI #1389](https://github.com/mbalbo2023/Porota-trading/actions/runs/52041719063) 2676 pruebas +2794 subpruebas sin omisiones, scope control-plane.
++- Estado DESARROLLADO (guard seis workflows), EN_GITHUB (prep DRAFT), NO_VERIFICADO (unión completa, exclusividad remota, arquitectura simplificada, artefacto/runtime). La admisión de release requiere cerrar ingeniería primero.
