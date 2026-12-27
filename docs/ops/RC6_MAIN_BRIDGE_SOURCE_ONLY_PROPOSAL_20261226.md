@@ -34,7 +34,7 @@ change or PPI Watch modification.**
    guard unchanged; no bypass/protection changes. Re-read actual HEAD.
 2. Only after prep is reviewed/merged, assemble deterministic two-parent
    bridge (`[current main, f7cdd37b]`) as a **DRAFT** PR
-   `transition/rc6-baseline322-main` targeting main, workstream
+   `transition/rc6-baseline322-main-v2` targeting main, workstream
    `RC6_MAIN_BASELINE322_BRIDGE_V1`. Product has 1689 product-only paths;
    main has 227 main-only paths; 25 paths overlap. The guard requires
    exact product mode/blob on all product paths, retaining main-only
@@ -42,25 +42,29 @@ change or PPI Watch modification.**
    CI, promote, rootless host workflow, AGENTS, SECURITY, gitignore,
    main OFFHOST R252/R251 evidence-verifier scripts and their tests.
    Product host/runtime modules remain unchanged (rc6_preopen and
-   iol_rest_readonly import porota_rootless_host). Preserve current main
+   iol_rest_readonly import porota_rootless_host).
    Market Watch current observations are explicitly HOLD during the bridge:
    even its SSH read-only label does not prove host nonmutation (delivery
    may write a host-local SQLite receipt and send notifications). PPI/PPI
    Watch retired; historical #322 receipt flags are history only.
    Both parents' complete workflow inventories, source blob hashes and job
    topology are pinned: 34 main + 6 product paths, 4 overlaps, resulting
-   in 36 workflows and 77 selected jobs. Exactly 41 new literal-false
-   HOLD jobs + 1 already-false A669 sample; 35 offhost/GitHub-only jobs
-   retained. Every SSH/host, PPI external/capture credential, public
+   in 36 workflows and 77 selected jobs. V2: exactly 65 new literal-false
+   HOLD jobs + 1 already-false A669 sample; 11 offhost/GitHub-only jobs
+   retained. Within that total the 22 redundant diagnostic workflows
+   have no pull_request/push event and all their jobs are literal HOLD
+   (including the dated A627 audit). Their original manual/schedule
+   declarations and job bodies remain; no new trigger or job is added. Every SSH/host, PPI external/capture credential, public
    BYMA external observation and OIDC write job is HOLD. Existing four
    release gates stay HOLD. GitHub-only watchdog/canary remain bounded;
    watchdog issues permission changes write to read and NOTIFY_REQUESTED
    literal false, preserving scheduled Actions inspection and sanitized
    evidence. No host market observation/Telegram is run by the bridge.
-   Exact deterministic transformations only: 30 workflow blobs changed
+   Exact deterministic transformations only: 31 workflow blobs changed
    and the product policy receives deployment.release_authority_state
    SOURCE_BRIDGE_HOLD and deployment.canonical_release_ref null.
-   Preserve all workflow definitions and unrelated bytes. Authenticated
+   Preserve all historical workflow definitions through pinned parent Git objects
+   and preserve unrelated bridge bytes. Authenticated
    parent blob bytes and Git objects, unknown path/job/credential scopes
    rejected, explicit reviewed R295 YAML-alias raw/effective scope.
    No old-main policy overlay or new image/host provenance claim.
@@ -144,19 +148,80 @@ in A331, A516 and A617; all four passed at historical 5116bd6. They are
 added to the explicit historical partition. No functional/SQLite fixture
 is moved, and no local failure or sandbox skip is considered GREEN.
 
-The manifest explicitly records those 37 node IDs. In SOURCE_BRIDGE_HOLD
+V1 manifest explicitly recorded those 37 node IDs; V2 adds four proven historical
+A500/A502/A503 static nodes after removing auto event selectors and holding the
+retention WAL-copy job, yielding 41. All four passed on historical 5116bd6. In SOURCE_BRIDGE_HOLD
 only, the runner verifies exact historical/current test source equality
 and AST identity, then executes those nodes in the historical suite
 (alongside the existing four historical modules) **before** current tests.
 The active current suite still includes all 90 current files and new
-transition tests; collection removes only those exact 37 IDs (not prefix
+transition tests; collection removes only those exact 41 IDs (not prefix
 matches), verifies each is actually collected once, and reports the
 historical admission/count. Both suites are fail-closed with no skip
 allowance, and neither can compensate for the other's failure. Actual
-bridge worktree regression proves all 36 workflows/77 jobs and 42 literal
-host/market HOLDs independently of the historical assertions.
+bridge worktree regression proves all 36 workflows/77 jobs and literal
+HOLDs independently of the historical assertions.
 Do not confuse historical contract results with active host/workflow
 authority. Local environment limitations remain visible.
+
+## Hosted v1 source-bridge incident and permanent consolidation
+
+Actual DRAFT PR #1433 (closed unmerged; exact head
+`269f7542f5e64312e981b656f17673a6fb676181`, tree
+`a25e9640830263e00b80b0d7df2b39cbdffa40f4`, main base
+`1d1394648c72c99d9a6d36979e9d8a1923255fde`) never deployed.
+Canonical CI run 52045272137 / job 160923330198 was GREEN:
+2497 current tests +2612 subtests =5109, historical suite 422,
+total 5531, skipped=0; ownership run 52045272155 / job 160923264257
+verified the exact source-only bridge with deploy_authorized=false,
+runtime=NO_VERIFICADO. All host/external capture jobs were skipped.
+
+However the actual PR triggered 22 auxiliary diagnostics: 15 RED and
+seven GREEN. The 15 RED job logs conclusively identified the legacy
+unittest/pytest calls outside canonical CI, expecting the old active
+host-job condition strings deliberately replaced by if:false.
+
+| Job ID | Workflow / historical assertion scope |
+|---|---|
+| 160923265386 | A617 host namespace/gate (wrapper) |
+| 160923265421 | A652 watch budget micro, same A617 wrapper |
+| 160923265210 | A500 retention, A330 manual main capture |
+| 160923265356 | A410 main-only host join |
+| 160923264857 | A420 A551/A580 old active metadata gates |
+| 160923265427 | history-fresh A331 manual host condition |
+| 160923264623 | A536 owner actor gate |
+| 160923264913 | Market Watch schedule/manual active job |
+| 160923264423 | A669 manual and observer queue gates (3 static tests) |
+| 160923264683 | R1 rootless capability/dedicated exclusive mode (2 tests) |
+| 160923264798 | A729 inventory/source locator mode gates (2 tests) |
+| 160923265286 | A665 host manual main gate |
+| 160923265321 | A626 aggregate opt-in/main gate plus A516 budget metadata (4 tests) |
+| 160923313382 | A491 push/manual condition (2 tests) |
+| 160923335391 | Observer writer manual owner condition |
+
+24 failed-test occurrences, 23 unique exact nodes from those logs, all belonged to the exact 37
+historical static node inventory. These are not new product regressions,
+and neither central GREEN nor host-job SKIPPED makes the old auxiliary
+checks GREEN. The failed workflow run IDs and logs are preserved on
+closed PR #1433. The root cause is duplicate PR/push auto-dispatch and
+direct test invocation outside the reviewed typed test partition.
+
+V2 permanently consolidates the **source-bridge** automatic control
+plane: deterministic byte transform removes existing pull_request/push
+event blocks from 22 explicitly catalogued diagnostic workflows, checks
+exact remaining topology (manual, optional schedule), and sets every
+diagnostic job literal false. The historical manual/schedule definitions
+and jobs remain auditable in immutable parents. Scheduled dormant
+diagnostics may create skipped records, not run a runner/provider/host.
+A627's dated audit is also dormant; the GitHub-only canary/watchdog and
+canonical CI/ownership remain live, with watchdog notifications denied.
+Product Predeploy/IOL QA workflow ref filters are not broadened to main.
+No test node is waived; canonical historical and current suites retain
+their full inventory. Workflow-specific inline historical observations
+remain historical, not claimed as newly run by canonical CI.
+No force update: bridge v2 gets a separate branch and new reconciled
+owner declaration under the same one-time V1 scope schema. Old v1 ref
+must fail the exact bridge branch guard.
 
 A later CONFIGURED_MAIN candidate is intentionally rejected by this
 source-bridge CI partition until an explicit reviewed test/control

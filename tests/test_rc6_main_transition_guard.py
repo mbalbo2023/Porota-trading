@@ -37,6 +37,18 @@ def fixture():
         tree = base if source == "base" else product
         for path, (_, jobs) in workflow_set.items():
             raw = b"permissions:\n  issues: write\n" if path == g.WATCHDOG else b""
+            if path in g.BRIDGE_DORMANT_DIAGNOSTICS:
+                raw += (b"on:\n  pull_request:\n    branches: [main]\n"
+                        b"  push:\n    paths: [fixture.py]\n"
+                        b"  workflow_dispatch:\n    inputs:\n      exact:\n        type: string\n"
+                        b"  schedule:\n    - cron: '0 1 * * *'\n")
+            elif path in g.BRIDGE_AUTO_CONTROL_EVENTS:
+                raw += b"on:\n" + b"".join(f"  {event}:\n".encode()
+                                             for event in sorted(g.BRIDGE_AUTO_CONTROL_EVENTS[path]))
+            elif path in g.BRIDGE_LEGACY_AUTO_EVENTS:
+                raw += b"on:\n" + g.BRIDGE_LEGACY_AUTO_EVENTS[path]
+            else:
+                raw += b"on:\n  workflow_dispatch:\n"
             raw += b"jobs:\n"
             for job, (disposition, credentials, id_token) in jobs.items():
                 raw += f"  {job}:\n".encode()
@@ -182,7 +194,7 @@ class BridgeTests(unittest.TestCase):
         event, _, api = fixture()
         selected = {path: (source, jobs) for source, rows in api["__test_catalog__"].items()
                     for path, (_, jobs) in rows.items() if any(v[0] != "NOT_SELECTED" for v in jobs.values())}
-        paths = {g.POLICY_PATH, g.WATCHDOG}
+        paths = {g.POLICY_PATH, g.WATCHDOG} | g.BRIDGE_DORMANT_DIAGNOSTICS
         paths.update(path for path, (_, jobs) in selected.items() if any(v[0] == "HOLD" for v in jobs.values()))
         for path in sorted(paths):
             altered = deepcopy(api)
@@ -205,6 +217,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len({p for p, _, _ in selected}), 36)
         self.assertEqual(len(selected), 77)
         self.assertEqual(sum(v[0] in {"HOLD", "ALREADY_HOLD"} for _, _, v in selected), 42)
+        self.assertEqual(len(g.BRIDGE_DORMANT_DIAGNOSTICS), 22)
+        self.assertEqual(sum(g.workflow_job_is_held(p, v[0]) for p, _, v in selected), 66)
         for attack in ("unknown_path", "missing_path", "unknown_job", "wrong_secret", "dynamic_secret",
                        "oidc", "global_secret", "untrusted_blob"):
             event, _, api = fixture()
@@ -235,6 +249,45 @@ class BridgeTests(unittest.TestCase):
         change_fixture_blob(api, "base", p, lambda raw: raw.replace(b"    if: false\n", b"    if: true\n"))
         with self.assertRaisesRegex(ValueError, "WORKFLOW_MISSING_HOLD"):
             validate_fixture_source(event, api)
+
+    def test_dormant_diagnostics_remove_only_auto_event_blocks_and_fail_closed(self):
+        old = (b"name: fixture\non:\n  pull_request:\n    branches: [main]\n"
+               b"    paths: [fixture.py]\n  workflow_dispatch:\n    inputs:\n"
+               b"      exact:\n        type: string\n  push:\n    branches: [main]\n"
+               b"  schedule:\n    - cron: '0 1 * * *'\n\n"
+               b"permissions:\n  contents: read\njobs:\n  tests:\n"
+               b"    runs-on: ubuntu-latest\n")
+        expected = (b"name: fixture\non:\n  workflow_dispatch:\n    inputs:\n"
+                    b"      exact:\n        type: string\n  schedule:\n"
+                    b"    - cron: '0 1 * * *'\n\n"
+                    b"permissions:\n  contents: read\njobs:\n  tests:\n"
+                    b"    runs-on: ubuntu-latest\n")
+        self.assertEqual(g.suppress_diagnostic_auto_events(old), expected)
+        for attacked in (
+                old.replace(b"  push:", b"  pull_request_target:"),
+                old.replace(b"  workflow_dispatch:", b"  repository_dispatch:"),
+                old.replace(b"  push:", b"  pull_request:"),
+                old.replace(b"  push:", b"  push: [main]"),
+                expected,
+        ):
+            with self.subTest(attack=attacked.splitlines()[:4]), self.assertRaisesRegex(
+                    ValueError, "WORKFLOW_(?:EVENT|DIAGNOSTIC_EVENTS)"):
+                g.suppress_diagnostic_auto_events(attacked)
+        event, _, api = fixture()
+        missing = ".github/workflows/rc6-a311-history-pit-replay-offhost.yml"
+        with patch.object(g, "BRIDGE_DORMANT_DIAGNOSTICS", g.BRIDGE_DORMANT_DIAGNOSTICS - {missing}):
+            with self.assertRaisesRegex(ValueError, "WORKFLOW_UNCLASSIFIED_AUTO_EVENT"):
+                validate_fixture_source(event, api)
+        for path, event_bytes in g.BRIDGE_LEGACY_AUTO_EVENTS.items():
+            drifted = b"on:\n" + event_bytes.replace(b"branches: [", b"branches: [main, ")
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "WORKFLOW_LEGACY_EVENT_SCOPE"):
+                g.validate_bridge_event_authority(path, drifted)
+        with self.assertRaisesRegex(ValueError, "WORKFLOW_UNCLASSIFIED_AUTO_EVENT"):
+            g.validate_bridge_event_authority(".github/workflows/porota-rootless-host.yml", old)
+        altered = deepcopy(event)
+        altered["pull_request"]["head"]["ref"] = "transition/rc6-baseline322-main"
+        with self.assertRaisesRegex(ValueError, "PR_IDENTITY"):
+            validate_fixture_source(altered, api)
 
     def test_untrusted_or_changed_owner_and_active_competitor_fail(self):
         event, receipt, _ = fixture()
@@ -429,11 +482,33 @@ class SourceBridgeControlTests(unittest.TestCase):
         for path, jobs in selected.items():
             raw = (root / path).read_bytes()
             g.validate_workflow(raw, jobs, path)
+            g.validate_bridge_event_authority(path, raw)
+            if path in g.BRIDGE_DORMANT_DIAGNOSTICS:
+                transformed_doc = yaml.safe_load(raw)
+                events = transformed_doc[True]
+                self.assertIn("workflow_dispatch", events)
+                self.assertLessEqual(set(events), {"workflow_dispatch", "schedule"})
+                self.assertFalse(set(events) & {"pull_request", "push"}, path)
+                pin = g.WORKFLOW_CATALOG["base"][path][0]
+                history = os.environ.get("RC6_CONTROL_HISTORICAL_ROOT")
+                original = ((Path(history) / path).read_bytes() if history else
+                            subprocess.check_output(["git", "cat-file", "blob", pin], cwd=root))
+                self.assertEqual(g.git_blob_sha(original), pin, path)
+                original_doc = yaml.safe_load(original)
+                self.assertEqual(events, {event: config for event, config in
+                                           original_doc[True].items()
+                                           if event not in {"pull_request", "push"}}, path)
+                # Independently compare entire YAML documents after removing
+                # only the reviewed event keys and replacing job-level if.
+                original_doc[True] = events
+                for name in jobs:
+                    original_doc["jobs"][name]["if"] = False
+                self.assertEqual(original_doc, transformed_doc, path)
             for job, (disposition, _, _) in jobs.items():
-                if disposition in {"HOLD", "ALREADY_HOLD"}:
+                if g.workflow_job_is_held(path, disposition):
                     self.assertTrue(g.literal_job_hold(raw, job), (path, job))
                     holds += 1
-        self.assertEqual(holds, 42)
+        self.assertEqual(holds, 66)
         self.assertEqual(len(selected), 36)
         watchdog = yaml.safe_load((root / g.WATCHDOG).read_text())
         self.assertEqual(watchdog["permissions"]["issues"], "read")
@@ -444,8 +519,8 @@ class SourceBridgeControlTests(unittest.TestCase):
         from types import SimpleNamespace
         import json
         nodes = scope._HISTORICAL_WORKFLOW_CASES
-        self.assertEqual(len(nodes), 37)
-        self.assertEqual(len(set(nodes)), 37)
+        self.assertEqual(len(nodes), 41)
+        self.assertEqual(len(set(nodes)), 41)
         manifest = json.loads((Path(__file__).resolve().parents[1] /
                                ".github/control-ci-scopes.json").read_text())
         self.assertEqual(manifest["historical_workflow_contracts"], list(nodes))
@@ -508,7 +583,7 @@ class SourceBridgeControlTests(unittest.TestCase):
         with patch.object(scope, "classify", return_value="APPLICATION"), \
              patch.object(scope, "control_scope_inventory", return_value=(["current"], ["historical"])), \
              patch.object(scope, "historical_workflow_cases", return_value=nodes), \
-             patch.object(scope, "_run_control_suite", side_effect=[37, 500]) as run:
-            self.assertEqual(scope.run_control_tests(root, old), 537)
+             patch.object(scope, "_run_control_suite", side_effect=[41, 500]) as run:
+            self.assertEqual(scope.run_control_tests(root, old), 541)
             self.assertEqual(run.call_args_list[0].args, (old, ["historical"] + list(nodes)))
             self.assertEqual(run.call_args_list[1].kwargs["moved"], nodes)
