@@ -448,3 +448,29 @@ suite: 140 testcase elements +98 subtests (238 tests), zero fail/error/skip,
 3 already-retired exact selectors in existing policy (no added exclusions),
 JUnit SHA256 `367aecb96e9fbcd795f4956b9fb3cea1162789eb58257b9aa3a3c30f650d117d`.
 This is focused source evidence, not a new hosted CI or release gate.
+
+VOLUME-UID FIX/GUARD implementation: the hosted source-only CI creates a
+fresh detached local Git copy in bounded `/var/tmp/r6.XXXXXX/repo` (exact
+candidate SHA/tree, clean, private 0700 repo and .git, no remotes, local HTTP
+auth configuration, alternates or hardlinked regular files); original
+checkout is never chowned or executed under the synthetic identity. Only
+the fresh scratch is transferred to fixed 1000:1000, rootless test execution
+with env-i, empty supplementary groups, no-new-privs, zero capabilities,
+loopback-only namespace, no Docker and no provider/credential scope.
+Independent preflight logs actual bounded numeric UID/GID and rejects any
+other identity before the tests. Cleanup binds scratch path and inode and
+uses one-filesystem; archive overlay remains root-owned/read-only. Exact
+workflow authority bytes repinned, no gate widened / no tests retired.
+Isolated 144 source-wrapper/workflow-authority tests PASS, real clone with
+umask077 validates custody and original unchanged, bash syntax and credential
+scan pass. Hosted sudo/chown/network namespace end-to-end still NO_VERIFICADO
+until exact integrated CI. No Predeploy or actual Droplet access.
+
+Final integrated changed-scope local suite (manifest/CI wrapper/authority,
+scanner/assertion, SHADOW resource and phase, volume actual UID1000, Actions
+intent): 303 testcase elements +143 subtests (446), zero fail/error/skip,
+three pre-existing exact retired selectors, no new exclusion. JUnit SHA256
+`dc6ad35edaf34fb12bfb43fcb95904a732c636f5ccf84e5fd28cd3824203cd11`.
+Independent review confirms v4 scope and workflow pin exact, no conflict.
+Source-only candidate remains HOLD; next hosted run must verify both
+independent planes and aggregate, never a Predeploy.

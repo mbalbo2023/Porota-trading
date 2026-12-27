@@ -35,6 +35,7 @@ def test_environment_denies_extra_credentials_and_context(changes):
 
 @pytest.mark.parametrize("status,uid,gid,groups", [
     (STATUS, 0, 1000, []), (STATUS, 1000, 0, []), (STATUS, 1000, 1000, [999]),
+    (STATUS, 1001, 1001, []), (STATUS, 1000, 1001, []), (STATUS, 1001, 1000, []),
     (STATUS.replace("NoNewPrivs:\t1", "NoNewPrivs:\t0"), 1000, 1000, []),
     (STATUS.replace("CapBnd:\t00000000", "CapBnd:\t00000001"), 1000, 1000, []),
     (STATUS.replace("CapEff:\t00000000\n", ""), 1000, 1000, []),
@@ -174,6 +175,113 @@ def test_actual_ci_env_i_cpython_locale_does_not_inject_an_unlisted_key():
     assert launch(envargs.replace("LC_ALL=C.UTF-8 LANG=C.UTF-8", "")).returncode != 0
     assert launch(envargs.replace("LANG=C.UTF-8", "LANG=C")).returncode != 0
     assert launch(envargs.replace("LANG=C.UTF-8", "LANG=C.UTF-8 LC_CTYPE=C.UTF-8")).returncode != 0
+
+
+def _actual_source_workflow():
+    from scripts import rc6_workflow_authority_guard as workflow_guard
+    repo = Path(__file__).resolve().parents[1]
+    doc = workflow_guard._yaml(repo / ".github/workflows/ci.yml")
+    return doc, doc["jobs"]["product-source"]["steps"][3]["run"]
+
+
+def test_exact_source_checkout_copy_does_not_inherit_runner_files_or_config(tmp_path):
+    import subprocess
+
+    original = tmp_path / "runner"
+    original.mkdir()
+
+    def git(repo, *args):
+        return subprocess.check_output(["git", "-C", str(repo), *args],
+                                       text=True, stderr=subprocess.PIPE).strip()
+
+    git(original, "init", "-q")
+    (original / ".gitignore").write_text("local-only\n")
+    (original / "tracked").write_text("approved candidate")
+    git(original, "add", ".gitignore", "tracked")
+    git(original, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "first")
+    historical = git(original, "rev-parse", "HEAD")
+    (original / "tracked").write_text("exact second candidate")
+    git(original, "add", "tracked")
+    git(original, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "second")
+    git(original, "checkout", "--detach", "HEAD")
+    sha = git(original, "rev-parse", "HEAD")
+    tree = git(original, "rev-parse", "HEAD^{tree}")
+    git(original, "config", "fixture.local-marker", "not-in-copy")
+    (original / "local-only").write_text("ignored original-only data")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    (scratch / "home").mkdir(mode=0o700)
+    target = scratch / "repo"
+    _, source = _actual_source_workflow()
+    start = source.index("copy_candidate() {")
+    end = source.index("\n}\n", start) + len("\n}\n")
+    helper = source[start:end]
+
+    def copy(dest, expected_tree):
+        return subprocess.run(["bash", "-ceu", "umask 077; scratch=$1; "
+                               + helper + '\ncopy_candidate "$2" "$3" "$4" "$5"',
+                               "bash", str(scratch), str(original), str(dest), sha, expected_tree],
+                              capture_output=True, text=True, timeout=20)
+
+    result = copy(target, tree)
+    assert result.returncode == 0, result.stderr
+    assert git(target, "rev-parse", "HEAD") == sha
+    assert git(target, "rev-parse", "HEAD^{tree}") == tree
+    assert git(target, "cat-file", "-t", historical) == "commit"
+    assert git(target, "status", "--porcelain", "--untracked-files=all") == ""
+    assert git(target, "remote") == ""
+    assert git(original, "config", "fixture.local-marker") == "not-in-copy"
+    assert "fixture.local-marker" not in git(target, "config", "--local", "--list")
+    assert not (target / "local-only").exists()
+    assert (original / "local-only").is_file()
+    assert (target / "tracked").stat().st_ino != (original / "tracked").stat().st_ino
+    assert all(f.stat().st_nlink == 1 for f in target.rglob("*") if f.is_file())
+    # Actual copy custody and negative cases, with no fake UID.
+    guard.check_source_copy(target, scratch)
+    with pytest.raises(guard.SourceProductRed, match="COPY_CUSTODY"):
+        guard.check_source_copy(original, scratch)
+    target.chmod(0o755)
+    with pytest.raises(guard.SourceProductRed, match="COPY_CUSTODY"):
+        guard.check_source_copy(target, scratch)
+    target.chmod(0o700)
+    git(target, "remote", "add", "unexpected", str(original))
+    with pytest.raises(guard.SourceProductRed, match="COPY_CUSTODY"):
+        guard.check_source_copy(target, scratch)
+    git(target, "remote", "remove", "unexpected")
+    git(target, "config", "http.fixture.example.invalid.extraheader", "synthetic")
+    with pytest.raises(guard.SourceProductRed, match="COPY_CUSTODY"):
+        guard.check_source_copy(target, scratch)
+    git(target, "config", "--unset", "http.fixture.example.invalid.extraheader")
+    (target / ".git/objects/info/alternates").symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(guard.SourceProductRed, match="COPY_CUSTODY"):
+        guard.check_source_copy(target, scratch)
+    (target / ".git/objects/info/alternates").unlink()
+    guard.check_source_copy(target, scratch)
+    assert copy(target, tree).returncode != 0
+    assert copy(scratch / "wrong", "0"*40).returncode != 0
+
+
+@pytest.mark.parametrize("fragment", [
+    "uid=1000; gid=1000",
+    "--no-hardlinks",
+    'sudo chown -hR -P "$uid:$gid" -- "$scratch"',
+    '--chdir="$repo"',
+    "--clear-groups --no-new-privs",
+    "--bounding-set=-all",
+    "sudo unshare --net --fork",
+    'test "$actual_uid" = 1000',
+    'test "$actual_gid" = 1000',
+    'sudo rm -rf --one-file-system -- "$scratch"',
+])
+def test_workflow_authority_rejects_source_identity_or_custody_drift(fragment):
+    from scripts import rc6_workflow_authority_guard as workflow_guard
+    doc, source = _actual_source_workflow()
+    assert fragment in source
+    doc["jobs"]["product-source"]["steps"][3]["run"] = source.replace(fragment, "")
+    with pytest.raises(workflow_guard.WorkflowAuthorityRed, match="CI_SOURCE_PRODUCT_REQUIRED"):
+        workflow_guard._compact_role("CI_OFFHOST", doc)
 
 
 def _native_source_diagnostic():

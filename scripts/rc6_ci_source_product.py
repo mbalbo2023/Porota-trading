@@ -70,6 +70,7 @@ def check_env(env):
 def check_privileges(status, uid, gid, groups):
     fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
     require(uid > 0 and gid > 0 and not groups, "SOURCE_PRODUCT_NONROOT_REQUIRED")
+    require(uid == gid == 1000, "SOURCE_PRODUCT_UID_GID_REQUIRED")
     require(fields.get("NoNewPrivs", "").strip() == "1", "SOURCE_PRODUCT_PRIVILEGE_SCOPE_DENIED")
     for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
         require(bool(re.fullmatch(r"0+", fields.get(name, "").strip())),
@@ -99,12 +100,36 @@ def check_scratch(repo, env):
             "SOURCE_PRODUCT_SHORT_SCRATCH_REQUIRED")
     info = path.lstat()
     require(path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
-            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+            and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+            and stat.S_IMODE(info.st_mode) == 0o700
             and repo not in path.parents, "SOURCE_PRODUCT_SCRATCH_CUSTODY_DENIED")
     require(sqlite_scratch._storage_type(path) == "ext4", "SOURCE_PRODUCT_DISK_BACKED_SCRATCH_REQUIRED")
     require(shutil.disk_usage(path).free >= FREE_FLOOR, "SOURCE_PRODUCT_DISK_RESERVE_REQUIRED")
     require(len(os.fsencode(path / SOCKET_SUFFIX)) <= 107, "SOURCE_PRODUCT_SOCKET_PATH_TOO_LONG")
     return path
+
+
+def check_source_copy(repo, scratch):
+    # The normal runner checkout is never chowned or executed by the fixed
+    # test identity. Require a detached, privately owned, independent copy.
+    require(repo == scratch / "repo" and repo.resolve(strict=True) == repo,
+            "SOURCE_PRODUCT_COPY_CUSTODY_DENIED")
+    for path in (repo, repo / ".git"):
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 1000
+                and stat.S_IMODE(info.st_mode) == 0o700,
+                "SOURCE_PRODUCT_COPY_CUSTODY_DENIED")
+    for name in ("alternates", "http-alternates"):
+        path = repo / ".git/objects/info" / name
+        require(not path.exists() and not path.is_symlink(), "SOURCE_PRODUCT_COPY_CUSTODY_DENIED")
+    remotes = quiet(repo, ["git", "remote"])
+    head = quiet(repo, ["git", "symbolic-ref", "-q", "HEAD"])
+    keys = quiet(repo, ["git", "config", "--local", "--name-only", "--list"])
+    require(remotes.returncode == 0 and not remotes.stdout.strip() and head.returncode == 1
+            and keys.returncode == 0 and not any(
+                re.match(r"^(http\.|credential\.|url\.|core\.sshcommand$)", key, re.IGNORECASE)
+                for key in keys.stdout.splitlines()),
+            "SOURCE_PRODUCT_COPY_CUSTODY_DENIED")
 
 
 def probe_sockets(path):
@@ -186,6 +211,7 @@ def preflight(repo, sha, tree):
                   Path("/proc/net/ipv6_route").read_text())
     check_docker_access(os.geteuid(), Path(os.environ["HOME"]))
     scratch = check_scratch(repo, os.environ)
+    check_source_copy(repo, scratch)
     probe_sockets(scratch)
     parallel._verify_checkout(repo, sha, tree)
     dual.verify_source(repo)

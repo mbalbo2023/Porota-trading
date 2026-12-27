@@ -121,24 +121,73 @@ jobs:
           tree="$(git rev-parse 'HEAD^{tree}')"
           test "$sha" = "$EXPECTED_CANDIDATE_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
-          uid="$(id -u)"; gid="$(id -g)"
-          test "$uid" -gt 0; test "$gid" -gt 0
+          # Match the production UID/GID contract on actual test files, not the
+          # hosted runner account (whose numeric identity is not contractual).
+          uid=1000; gid=1000
           scratch="$(mktemp -d /var/tmp/r6.XXXXXX)"
+          [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]]
+          test "$(realpath -e -- "$scratch")" = "$scratch"
+          scratch_identity="$(stat -c '%d:%i' -- "$scratch")"
           overlay=/run/rc6-archive-sdk
           overlay_created=false
           cleanup() {
             rc=$?
             trap - EXIT
             if "$overlay_created"; then
-              sudo rm -rf -- "$overlay" || rc=1
+              sudo rm -rf --one-file-system -- "$overlay" || rc=1
             fi
-            case "$scratch" in /var/tmp/r6.??????) rm -rf -- "$scratch" || rc=1;; *) rc=1;; esac
+            if [[ "$scratch" =~ ^/var/tmp/r6\.[A-Za-z0-9]{6}$ ]] && ! test -L "$scratch" &&
+               test "$(sudo stat -c '%d:%i' -- "$scratch")" = "$scratch_identity"; then
+              sudo rm -rf --one-file-system -- "$scratch" || rc=1
+            else
+              rc=1
+            fi
             exit "$rc"
           }
           trap cleanup EXIT
           test "$(findmnt -n -o FSTYPE -T "$scratch")" = ext4
           test "$(df -PB1 "$scratch" | awk 'END {print $4}')" -ge 4697620480
           mkdir -m 700 "$scratch/home" "$scratch/home/cache" "$scratch/home/config" "$scratch/home/runtime"
+          # Re-create tracked bytes and local Git objects without copying the
+          # original checkout's ignored files, config, remotes or hardlinks.
+          # All Git commands here execute as the original non-root runner.
+          copy_candidate() {
+            local original="$1" target="$2" expected_sha="$3" expected_tree="$4" links actual
+            test ! -e "$target"
+            test ! -L "$target"
+            local -a git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin
+              HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+              /usr/bin/git -c core.hooksPath=/dev/null)
+            "${git_clean[@]}" clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules -- "$original" "$target"
+            "${git_clean[@]}" -C "$target" checkout --detach "$expected_sha"
+            "${git_clean[@]}" -C "$target" remote remove origin
+            actual="$("${git_clean[@]}" -C "$target" rev-parse HEAD)"
+            test "$actual" = "$expected_sha"
+            actual="$("${git_clean[@]}" -C "$target" rev-parse 'HEAD^{tree}')"
+            test "$actual" = "$expected_tree"
+            actual="$("${git_clean[@]}" -C "$target" status --porcelain --untracked-files=all)"
+            test -z "$actual"
+            actual="$("${git_clean[@]}" -C "$target" remote)"
+            test -z "$actual"
+            # Only key names: never disclose the values of Git settings.
+            actual="$("${git_clean[@]}" -C "$target" config --local --name-only --list)"
+            if grep -Eiq '^(http\.|credential\.|url\.|core\.sshcommand$)' <<< "$actual"; then
+              return 1
+            fi
+            test -d "$target/.git"
+            test ! -L "$target/.git"
+            for name in alternates http-alternates; do
+              test ! -e "$target/.git/objects/info/$name"
+              test ! -L "$target/.git/objects/info/$name"
+            done
+            links="$(find -P "$target" -type f -links +1 -print -quit)"
+            test -z "$links"
+          }
+          copy_candidate "$repo" "$scratch/repo" "$sha" "$tree"
+          repo="$scratch/repo"
+          # Root must never execute the candidate. Transfer only this fresh,
+          # validated private scratch (never the original checkout).
+          sudo chown -hR -P "$uid:$gid" -- "$scratch"
           py="$(command -v python)"
           pybin="$(dirname "$py")"
           # Root is used only to configure a transient runner namespace and
@@ -156,7 +205,7 @@ jobs:
               POROTA_MODE=PRODUCTION_PAPER POROTA_EXECUTION_MODE=SIMULATION)
             drop=(/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs
               --bounding-set=-all --inh-caps=-all --ambient-caps=-all
-              /usr/bin/env -i "${envargs[@]}")
+              /usr/bin/env -i --chdir="$repo" "${envargs[@]}")
             if test "$mode" = offline; then
               sudo unshare --net --fork /bin/bash -ceu 'ip link set lo up; exec "$@"' bash "${drop[@]}" "$@"
             elif test "$mode" = download; then
@@ -165,6 +214,11 @@ jobs:
               return 2
             fi
           }
+          actual_uid="$(launch offline /usr/bin/id -u)"
+          actual_gid="$(launch offline /usr/bin/id -g)"
+          test "$actual_uid" = 1000
+          test "$actual_gid" = 1000
+          printf 'SOURCE_PRODUCT_EXECUTION_IDENTITY|uid=%s|gid=%s\n' "$actual_uid" "$actual_gid"
           # Only manifest-pinned input downloads may use the network.
           launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile runtime --root "$scratch/runtime"
           launch download "$py" -B scripts/porota_dependency_wheelhouse.py download --profile archive --root "$scratch/archive"
@@ -177,13 +231,15 @@ jobs:
           launch offline "$vpy" -m pip check
           launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile runtime
           # Canonical archival overlay is unique to this disposable runner.
-          test ! -e "$overlay" && test ! -L "$overlay"
+          test ! -e "$overlay"
+          test ! -L "$overlay"
           sudo install -d -m 0755 -o "$uid" -g "$gid" "$overlay"
           overlay_created=true
           launch offline "$vpy" -m pip install --disable-pip-version-check --no-index --no-deps --require-hashes --no-compile --target "$overlay" -r "$scratch/archive/hashed.lock"
           launch offline "$vpy" -B scripts/porota_dependency_wheelhouse.py verify --profile archive --overlay "$overlay"
-          test -z "$(find "$overlay" -type l -print -quit)"
-          sudo chown -hR root:root "$overlay"
+          overlay_links="$(sudo find -P "$overlay" -type l -print -quit)"
+          test -z "$overlay_links"
+          sudo chown -hR -P root:root -- "$overlay"
           sudo chmod -R a-w,a+rX "$overlay"
           include="$(launch offline "$vpy" -c 'import sysconfig;print(sysconfig.get_path("include"))')"
           launch offline /usr/bin/cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC -I"$include" rc6_shadow_runtime/_rc6_json_bound.c -o rc6_shadow_runtime/_rc6_json_bound.so

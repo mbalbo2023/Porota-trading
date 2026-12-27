@@ -86,7 +86,7 @@ COMPACT_PATHS = frozenset({
 })
 PRIOR_RETIREMENTS_SHA256 = "7cac4741687f88191eb6e3c4e4eca6bc9f75deb31ff0feca9614d4c7f5c7cb46"
 COMPACT_RETIREMENTS_SHA256 = "7b57b394c611faec154ade2abfeae9eab90b6a4984383c3fe845699e1f7a8be4"
-COMPACT_RETAINED_PINS_SHA256 = "2886c247ce20b4d6f6ab8a848b9692701755a9cc049ee9867b3ac0eb44305ab3"
+COMPACT_RETAINED_PINS_SHA256 = "e25e4d929ccae5f3216eafd1b5b3ac5ac7f9a182427e1f368936d3f459ae3e40"
 COMPACT_JOBS = {
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
     "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "application"},
@@ -374,7 +374,24 @@ def _compact_role(role, doc):
                 and source[2].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
                 and source[3].get("name") == "Execute exact source product quorum in isolated hosted runner"
                 and source[3].get("if") == "steps.scope.outputs.scope == 'APPLICATION'"
-                and "LC_ALL=C.UTF-8 LANG=C.UTF-8" in source[3].get("run", "")
+                and all(fragment in source[3].get("run", "") for fragment in (
+                    "LC_ALL=C.UTF-8 LANG=C.UTF-8",
+                    "uid=1000; gid=1000",
+                    "clone --local --no-hardlinks --no-checkout --no-tags --template= --no-recurse-submodules",
+                    'copy_candidate "$repo" "$scratch/repo" "$sha" "$tree"',
+                    'repo="$scratch/repo"',
+                    'sudo chown -hR -P "$uid:$gid" -- "$scratch"',
+                    '/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs',
+                    "--bounding-set=-all --inh-caps=-all --ambient-caps=-all",
+                    '/usr/bin/env -i --chdir="$repo"',
+                    'sudo unshare --net --fork',
+                    'actual_uid="$(launch offline /usr/bin/id -u)"',
+                    'actual_gid="$(launch offline /usr/bin/id -g)"',
+                    'test "$actual_uid" = 1000',
+                    'test "$actual_gid" = 1000',
+                    "SOURCE_PRODUCT_EXECUTION_IDENTITY|uid=%s|gid=%s",
+                    'sudo rm -rf --one-file-system -- "$scratch"',
+                ))
                 and all("continue-on-error" not in row for row in source),
                 "CI_SOURCE_PRODUCT_REQUIRED")
         require(control.get("name") == "Independent current and historical control regression"
