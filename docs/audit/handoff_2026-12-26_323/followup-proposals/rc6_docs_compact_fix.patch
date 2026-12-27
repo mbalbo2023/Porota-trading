@@ -1,0 +1,262 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 320c9dc3..c0acc6ce 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -103,12 +103,17 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
+   nombres y campos PPI conservados en recibos, fixtures, código archivado o
+   históricos mantienen únicamente su significado de compatibilidad. Un
+   marcador `ppi_watch_touched=false` prueba no intervención, no una
+-  enumeración física de ausencia. Market Watch READ_ONLY de GitHub y sus
+-  controles de cadencia A358/A386 son componentes distintos: A358 GitHub-only
+-  consulta slots/runs sin host y en el puente sin notificación; A386 observa
+-  el evento del scheduler nativo. No interpretar ninguno como evidencia de
+-  mercado, salud, ni un PPI Watch vivo. Evaluar su vigencia por función y
+-  evidencia antes de sustituirlos o retirarlos.
++  enumeración física de ausencia. Market Watch READ_ONLY de GitHub y los
++  controles de cadencia A358/A386 son componentes distintos de PPI Watch.
++  A358 consultaba slots/runs de Market Watch sin host y, en el puente,
++  sin notificación. El catálogo compacto de este árbol retira las dos
++  definiciones de fuente A358 y Market Watch (ver
++  [manifiesto](ops/policy/retired-workflows.json)); no certifica retiro remoto
++  ni deshabilita sus refs históricos. A386 conserva sólo el evento del
++  scheduler nativo. No interpretarlo como evidencia de mercado, salud del
++  host o sustitución de vigilancia física. Exigir prueba de paridad y
++  autoridad antes de autorizar un sustituto IOL-safe; hasta entonces, cobertura
++  física y de alertas NO_VERIFICADO.
+ - FIX-FORWARD ONLY: no rollback de runtime.
+ - GitHub y GitHub Actions son el control normal. SSH/manual es break-glass;
+   Codespaces no es el entorno operativo. Evitar tareas manuales rutinarias para
+diff --git a/README.md b/README.md
+index a1b08eed..d504fbe1 100644
+--- a/README.md
++++ b/README.md
+@@ -30,8 +30,11 @@ IOL REST es la integración operativa de mercado. PPI y PPI Watch fueron
+ retirados del alcance operativo por decisión del propietario; no se reactivan
+ ni se requieren para validar un release. Sus referencias históricas y campos
+ de compatibilidad no prueban un proceso activo. Market Watch READ_ONLY de
+-GitHub es un monitor distinto cuyo job de host queda HOLD en el puente.
+-A358/A386 mantienen la observación acotada de cadencia de GitHub, sin acreditar
+-host o mercado. Los cambios son fix-forward; la documentación
++GitHub era un monitor distinto: sus definiciones y las de A358 se conservan en
++el [manifiesto de retiro de fuente](ops/policy/retired-workflows.json),
++fuera del catálogo ejecutable compacto de este árbol. A386 conserva sólo la
++observación del scheduler nativo de GitHub, no de host o mercado; la sustitución
++física y de alertas queda NO_VERIFICADO. Esto no revoca rutas de refs históricos
++ni acredita retiro remoto. Los cambios son fix-forward; la documentación
+ por sí sola no instala servicios, acredita ausencias físicas ni autoriza
+ operaciones reales.
+diff --git a/docs/ACTIVE_DOCUMENTATION.md b/docs/ACTIVE_DOCUMENTATION.md
+index c0a12bcb..7d654ec5 100644
+--- a/docs/ACTIVE_DOCUMENTATION.md
++++ b/docs/ACTIVE_DOCUMENTATION.md
+@@ -28,8 +28,9 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+ - IOL REST (`IOL_REST`) es la fuente operativa de mercado. BYMA/A3/ROFEX
+   complementan con evidencia válida. PPI y PPI Watch están retirados del
+   alcance operativo; conservar origen/campos históricos y no reactivarlos.
+-  Market Watch READ_ONLY de GitHub es distinto. No acreditar ausencia
+-  física con un marcador de no intervención.
++  Market Watch READ_ONLY de GitHub era un monitor distinto, no PPI Watch.
++  La compactación de fuente no acredita retiro físico, deshabilitación
++  remota ni ausencia de procesos.
+ - Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
+   Este árbol de convergencia sólo conserva código e historias. Ningún ref
+   de release se admite en esta configuración: policy `canonical_release_ref: null`,
+@@ -39,18 +40,30 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+   exclusividad remota de rutas/credenciales, además de ambos refs concordantes.
+   HOLD en source no revoca rutas de refs antiguos, ejecuciones históricas
+   ni credenciales ya disponibles, ni prueba estado instalado.
+-- [A358](../.github/workflows/rc6-schedule-watchdog.yml) y
+-  [A386](../.github/workflows/rc6-a386-schedule-canary-readonly.yml) conservan
+-  observación de cadencia de GitHub sin host. A358 inspecciona slots/runs
+-  de Market Watch, con permisos de lectura y notificación desactivada;
+-  A386 acredita metadatos del scheduler independiente, no salud del Droplet.
+-  El job de host del [Market Watch READ_ONLY](../.github/workflows/rc6-market-watch-readonly.yml)
+-  queda HOLD (sin SSH, consulta de host ni aviso Telegram por este job);
+-  no es PPI Watch. Un run omitido no acredita recuperación/ausencia de riesgo.
+-  Conservar los contratos y evaluar paridad antes de sustituirlos. Los
++- El catálogo compacto de este árbol conserva el
++  [canario A386](../.github/workflows/rc6-a386-schedule-canary-readonly.yml):
++  observa metadatos del scheduler nativo de GitHub sin host; no acredita
++  cadencia de Market Watch, actividad del Droplet, CPU/RAM, mercado ni alertas.
++  Las definiciones [A358 históricas](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-schedule-watchdog.yml)
++  (slots/runs de Market Watch, notificación desactivada en el puente) y
++  [Market Watch READ_ONLY histórico](https://github.com/mbalbo2023/Porota-trading/blob/5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/rc6-market-watch-readonly.yml)
++  (job de host en HOLD en el puente) quedan fuera del catálogo ejecutable
++  de este árbol. El [manifiesto de retiro de fuente](../ops/policy/retired-workflows.json)
++  preserva SHA/blob/digest, consumidores y metadatos de evidencia; no acredita
++  archivo del payload, revocación de secretos, deshabilitación remota ni
++  equivalencia de un sucesor. Cobertura física y de alertas: NO_VERIFICADO;
++  recuperar un sustituto IOL-safe antes de autorizarlo. Los
+   [antecedentes de observabilidad](audit/RC6_REPOSITORY_HYGIENE_20261226.md)
+   describen el timer de silencio local y sus riesgos de cambio, no una
+   autorización para modificarlo.
++- Corte de fuente observado: [PR #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435),
++  commit [8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1](https://github.com/mbalbo2023/Porota-trading/commit/8b9b3ed97fe4161917e30d8333d3b130cfcdd6c1),
++  [CI de control #1396](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184484)
++  exitoso en ambos jobs requeridos y
++  [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
++  exitoso sobre ese mismo SHA. Esta evidencia corresponde al puente de fuente,
++  no al catálogo compacto aún en desarrollo; no acredita pruebas de aplicación,
++  release autorizado, Predeploy, Deploy #323, runtime, ni retiro remoto de A358.
+ - Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
+   construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
+   lo verifica, promueve y acredita física e integralmente. No reconstruir en
+@@ -109,6 +122,7 @@ histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo i
+ - [docs/audit/RC6_CAPACIDAD_IOL_2026-12-04.md](audit/RC6_CAPACIDAD_IOL_2026-12-04.md) — EVIDENCE
+ - [docs/audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md](audit/RC6_COMPLEXITY_ARCHITECTURE_20261226.md) — EVIDENCE
+ - [docs/audit/RC6_PORTFOLIO_RISK_HORIZONS_20261226.md](audit/RC6_PORTFOLIO_RISK_HORIZONS_20261226.md) — EVIDENCE
++- [docs/audit/RC6_POST_BRIDGE_WORKFLOW_CATALOG_PROPOSAL_20261226.md](audit/RC6_POST_BRIDGE_WORKFLOW_CATALOG_PROPOSAL_20261226.md) — PROPOSAL
+ - [docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md](audit/RC6_REPOSITORY_HYGIENE_20261226.md) — EVIDENCE
+ - [docs/audit/RC6_SCALPING_CALIBRATION_20261226.md](audit/RC6_SCALPING_CALIBRATION_20261226.md) — EVIDENCE
+ - [docs/auditoria-rc6/ADMISION_PAPER_FCI_DASHBOARD_20261211.md](auditoria-rc6/ADMISION_PAPER_FCI_DASHBOARD_20261211.md) — EVIDENCE
+diff --git a/docs/RUNBOOK.md b/docs/RUNBOOK.md
+index 071154dc..26a9be82 100644
+--- a/docs/RUNBOOK.md
++++ b/docs/RUNBOOK.md
+@@ -171,8 +171,14 @@ El procedimiento PPI Current/Book anterior se preserva en el
+ no describe el camino operativo actual. Los campos y recibos históricos PPI
+ conservan su semántica de compatibilidad, no constituyen una autoridad de
+ mercado vigente. PPI Watch está retirado; el monitor GitHub Market Watch
+-READ_ONLY y sus controles de cadencia son independientes de ese retiro.
+-Este apartado no certifica por sí solo configuración del host ni rueda abierta.
++READ_ONLY y su watchdog A358 eran independientes de ese retiro. Sus definiciones
++se conservan en el [manifiesto histórico de fuente](../ops/policy/retired-workflows.json)
++y no forman parte del catálogo ejecutable compacto de este árbol. No reactivarlas
++por un incidente de cadencia ni inferir su deshabilitación remota; el canario
++A386 sólo observa entrega nativa de GitHub y no restablece vigilancia física.
++Antes de autorizar un sustituto IOL-safe, probar paridad de observación y alertas
++sin duplicar rutas de credenciales. Este apartado no certifica por sí solo
++configuración del host, vigilancia física ni rueda abierta.
+ 
+ ## 8. Evidencia, incidentes y cierre
+ 
+diff --git a/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md b/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
+index ff6fdf1a..180309e3 100644
+--- a/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
++++ b/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
+@@ -45,11 +45,16 @@ in force.
+ 
+ PPI and PPI Watch are retired from the operational scope by the owner's current
+ decision. Do not install, activate or require them for IOL PAPER readiness or a
+-release. This is distinct from GitHub Market Watch READ_ONLY (host job on
+-HOLD during the source bridge). A358 is a read-only, GitHub-only cadence
+-observer with notification disabled in HOLD; A386 observes native scheduled
+-event metadata. Neither proves host activity or market health. This channel's
+-description does not authorize inspection or publication by a held host job.
++release. GitHub Market Watch READ_ONLY was distinct (its host job was on
++HOLD during the source bridge); A358 observed its cadence using GitHub only,
++with notification disabled in HOLD. Both executable definitions are absent
++from this compact source tree; the [retirement manifest](../ops/policy/retired-workflows.json)
++preserves their source identities and historical provenance, not proof of
++remote disablement, payload custody or replacement. A386 observes native
++scheduled event metadata only, not host activity, market health or restored
++alert coverage. Physical monitoring and alert replacement remain NO_VERIFICADO.
++This channel's description does not authorize inspection or publication by
++a held host job.
+ The legacy PPI Watch evidence contract in
+ `ops/policy/host-control-plane-reconciliation-v2.json` and its existing wire
+ states are preserved unchanged for compatibility:
+diff --git a/scripts/porota_docs_authority.py b/scripts/porota_docs_authority.py
+index 265be348..a8300e28 100644
+--- a/scripts/porota_docs_authority.py
++++ b/scripts/porota_docs_authority.py
+@@ -30,6 +30,7 @@ NONACTIVE_EXACT = {
+     "docs/auditoria-rc6/README.md": "EVIDENCE_INDEX",
+     "docs/history/README.md": "HISTORY_INDEX",
+     "docs/ops/RC6_MAIN_BRIDGE_SOURCE_ONLY_PROPOSAL_20261226.md": "PROPOSAL",
++    "docs/audit/RC6_POST_BRIDGE_WORKFLOW_CATALOG_PROPOSAL_20261226.md": "PROPOSAL",
+ }
+ DESIGN_PREFIX = "docs/adr/"
+ EVIDENCE_PREFIXES = ("docs/audit/", "docs/auditoria-rc6/", "docs/history/",
+@@ -143,13 +144,13 @@ def _read(root: Path, name: str, maximum=MAX_MARKDOWN) -> str:
+     return path.read_text(encoding="utf-8")
+ 
+ 
+-def _tracked_markdown(root: Path) -> set[str]:
++def _tracked_paths(root: Path) -> set[str]:
+     try:
+         contents = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"],
+                                            stderr=subprocess.DEVNULL).decode("utf-8")
+     except (subprocess.CalledProcessError, UnicodeError):
+         raise AuthorityError("DOC_AUTHORITY_GIT_QUERY_FAILED") from None
+-    return {path for path in contents.split("\0") if PurePosixPath(path).suffix.lower() == ".md"}
++    return {path for path in contents.split("\0") if path}
+ 
+ 
+ def nonactive_kind(path: str) -> str | None:
+@@ -313,7 +314,8 @@ def _policy_and_workflows(root: Path, state: str):
+ 
+ def verify(root: Path) -> dict:
+     active, classified, state = parse_index(_read(root, INDEX, MAX_INDEX))
+-    tracked = _tracked_markdown(root)
++    tracked_paths = _tracked_paths(root)
++    tracked = {path for path in tracked_paths if PurePosixPath(path).suffix.lower() == ".md"}
+     _require(active <= tracked, "DOC_AUTHORITY_ACTIVE_NOT_TRACKED")
+     _require(classified.keys() <= tracked, "DOC_AUTHORITY_CLASSIFIED_NOT_TRACKED")
+     design = {path for path, kind in classified.items() if kind == "DESIGN"}
+@@ -336,6 +338,19 @@ def verify(root: Path) -> dict:
+             _require(any(re.fullmatch(r"[A-Za-z0-9_./-]+", link) and
+                          _resolve_link(path, link) == INDEX for link in links
+                          if not link.startswith("/")), "DOC_AUTHORITY_BACKLINK_MISSING:" + path)
++        if path in active:
++            # Retired workflow paths cannot masquerade as live source links.
++            # Immutable https history links and historical indexes are not
++            # current local workflow references.
++            for link in re.findall(r"\[[^\]\n]+\]\(([^)\n]+)\)", text):
++                target = link.split("#", 1)[0]
++                if not re.fullmatch(r"[A-Za-z0-9_./-]+", target) or target.startswith("/"):
++                    continue
++                resolved = _resolve_link(path, target)
++                if resolved.startswith(".github/workflows/"):
++                    _require(resolved in tracked_paths and (root / resolved).is_file()
++                             and not (root / resolved).is_symlink(),
++                             "DOC_AUTHORITY_WORKFLOW_LINK_MISSING:" + path + ":" + resolved)
+         errors = list(contradictions(text, state)) if path in active else []
+         if errors:
+             line, rule = errors[0]
+diff --git a/tests/test_porota_docs_authority.py b/tests/test_porota_docs_authority.py
+index 58809be7..a6cfd905 100644
+--- a/tests/test_porota_docs_authority.py
++++ b/tests/test_porota_docs_authority.py
+@@ -23,6 +23,8 @@ def repository(tmp_path):
+         target = tmp_path / name
+         target.parent.mkdir(parents=True, exist_ok=True)
+         shutil.copyfile(ROOT / name, target)
++    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
++        shutil.copyfile(workflow, tmp_path / ".github/workflows" / workflow.name)
+     evidence = ("docs/history/old.md", "docs/audit/dated.md",
+                 "docs/auditoria-rc6/pending.md", "POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md")
+     for name in evidence:
+@@ -137,6 +139,32 @@ def test_active_index_cannot_reclassify_evidence_or_omit_required_doc(repository
+         authority.verify(repository)
+ 
+ 
++def test_active_workflow_link_requires_tracked_local_source_not_an_archived_path(repository):
++    active_path = "docs/ACTIVE_DOCUMENTATION.md"
++    append(repository, active_path, "[retired](../.github/workflows/retired-historical.yml)")
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_WORKFLOW_LINK_MISSING"):
++        authority.verify(repository)
++    # Local untracked file does not restore source authority.
++    workflow = repository / ".github/workflows/retired-historical.yml"
++    workflow.write_text("name: not-an-active-workflow")
++    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_WORKFLOW_LINK_MISSING"):
++        authority.verify(repository)
++
++
++def test_immutable_historical_workflow_link_is_not_current_local_source(repository):
++    append(repository, "docs/ACTIVE_DOCUMENTATION.md", "[historical link]"
++           "(https://github.com/mbalbo2023/Porota-trading/blob/"
++           "5116bd6a51f06c34d5d238bc8ab5fae019e026ee/.github/workflows/retired-historical.yml)")
++    assert authority.verify(repository)["evidence_or_history"] == 4
++
++
++def test_compaction_design_is_proposal_not_an_active_or_generic_audit_document():
++    path = "docs/audit/RC6_POST_BRIDGE_WORKFLOW_CATALOG_PROPOSAL_20261226.md"
++    assert authority.nonactive_kind(path) == "PROPOSAL"
++    # No broad reclassification of unrelated dated audits.
++    assert authority.nonactive_kind("docs/audit/unrelated-dated-audit.md") == "EVIDENCE"
++
++
+ def test_structured_authority_cannot_silently_allow_real_orders(repository):
+     path = repository / authority.POLICY
+     value = yaml.safe_load(path.read_text())
