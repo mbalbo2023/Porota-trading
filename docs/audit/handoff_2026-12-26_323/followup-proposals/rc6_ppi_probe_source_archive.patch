@@ -1,0 +1,271 @@
+diff --git a/scripts/porota_build_deploy_bundle_v2.py b/scripts/porota_build_deploy_bundle_v2.py
+index d1c44d97..1ab4893e 100644
+--- a/scripts/porota_build_deploy_bundle_v2.py
++++ b/scripts/porota_build_deploy_bundle_v2.py
+@@ -11,10 +11,10 @@ import tarfile
+ from pathlib import Path
+ 
+ try:
+-    from scripts.porota_validate_deploy_artifact import is_runtime_relevant
++    from scripts.porota_validate_deploy_artifact import is_runtime_relevant, RETIRED_PPI_PROBE_RUNTIME_PATHS
+     from scripts.porota_testing_scope import require_release_scope
+ except ModuleNotFoundError:
+-    from porota_validate_deploy_artifact import is_runtime_relevant
++    from porota_validate_deploy_artifact import is_runtime_relevant, RETIRED_PPI_PROBE_RUNTIME_PATHS
+     from porota_testing_scope import require_release_scope
+ 
+ METADATA_PREFIXES = ("ops/policy/", "ops/state/")
+@@ -28,6 +28,8 @@ def tracked_files(repo_root: Path) -> list[str]:
+ 
+ 
+ def select_bundle_paths(paths: list[str]) -> list[str]:
++    if set(paths) & RETIRED_PPI_PROBE_RUNTIME_PATHS:
++        raise ValueError("RETIRED_PPI_PROBE_SOURCE_REINTRODUCED")
+     return sorted({
+         p for p in paths
+         if is_runtime_relevant(p) or p.startswith(METADATA_PREFIXES)
+diff --git a/scripts/porota_validate_deploy_artifact.py b/scripts/porota_validate_deploy_artifact.py
+index 078dac98..ae7063bc 100644
+--- a/scripts/porota_validate_deploy_artifact.py
++++ b/scripts/porota_validate_deploy_artifact.py
+@@ -23,6 +23,20 @@ import sys
+ from pathlib import Path
+ from typing import Iterable
+ 
++# These two legacy provider/host diagnostic entrypoints were retired from
++# packaged source. Their byte-exact archive is only mounted by offhost code QA.
++RETIRED_PPI_PROBE_RUNTIME_PATHS = frozenset({
++    "scripts/build_v17_ppi_probe.py", "scripts/v17_ppi_public_probe.py",
++})
++RETIRED_PPI_PROBE_ARCHIVE = "tests/fixtures/archive/ppi_probe_v17/"
++
++
++def retired_ppi_probe_artifact_paths(paths):
++    """Find forbidden original paths or archival source in an artifact."""
++    return sorted(p for p in paths if p in RETIRED_PPI_PROBE_RUNTIME_PATHS
++                  or p.startswith(RETIRED_PPI_PROBE_ARCHIVE))
++
++
+ RUNTIME_SUFFIXES = {".py", ".c", ".h", ".so", ".sh", ".service", ".timer"}
+ RUNTIME_METADATA_PREFIXES = ("ops/policy/", "ops/state/")
+ SENSITIVE_EXTRA_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".p8", ".jks", ".kdbx"}
+@@ -796,6 +810,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
+             tracked_aliases.append(rel)
+ 
+     image = artifact_files(artifact_root)
++    retired_probes = retired_ppi_probe_artifact_paths((set(tracked) & RETIRED_PPI_PROBE_RUNTIME_PATHS) | image)
+     # `rglob` does not traverse a symlinked directory: inspect the directory
+     # entries themselves so a policy path redirected outside /app fails rather
+     # than silently appearing missing (or being skipped by the blob checker).
+@@ -841,7 +856,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
+                                       untracked_runtime or untracked_image_runtime or
+                                       untracked_sensitive or ignored_sensitive or
+                                       untracked_image_sensitive or
+-                                      tracked_aliases or image_aliases or not verified) else "FAILED",
++                                      tracked_aliases or image_aliases or retired_probes or not verified) else "FAILED",
+         "candidate_sha": candidate_sha,
+         "source": "COMMITTED_GIT_BLOB_NOT_WORKTREE",
+         "verified_tracked_image_files": verified,
+@@ -854,6 +869,7 @@ def exact_git_image_bytes(repo_root: Path, artifact_root: Path,
+         "untracked_image_sensitive_files": untracked_image_sensitive,
+         "runtime_gitlinks_or_symlinks": sorted(set(tracked_aliases)),
+         "image_symlink_paths": image_aliases,
++        "retired_ppi_probe_artifact_paths": retired_probes,
+     }
+ 
+ 
+@@ -884,6 +900,7 @@ def validate(repo_root: Path, artifact_root: Path, expected: list[str]) -> dict:
+     _preflight_artifact_tree(artifact_root)
+     present = artifact_files(artifact_root)
+     missing_runtime = sorted(p for p in expected if p not in present)
++    retired_probes = retired_ppi_probe_artifact_paths(set(expected) | present)
+ 
+     local_modules = root_local_modules(repo_root, expected)
+     missing_imports: list[dict[str, str]] = []
+@@ -918,10 +935,11 @@ def validate(repo_root: Path, artifact_root: Path, expected: list[str]) -> dict:
+     result = {
+         "schema_version": 1,
+         "status": "GREEN"
+-        if not (missing_runtime or missing_imports or parse_errors or missing_native)
++        if not (missing_runtime or missing_imports or parse_errors or missing_native or retired_probes)
+         else "FAILED",
+         "expected_runtime_files": len(expected),
+         "artifact_runtime_files": len(manifest_files),
++        "retired_ppi_probe_artifact_paths": retired_probes,
+         "missing_runtime_files": missing_runtime,
+         "missing_local_imports": missing_imports,
+         "parse_errors": parse_errors,
+@@ -1020,6 +1038,8 @@ def main() -> int:
+         print("POROTA_ARTIFACT_INTEGRITY=GREEN")
+         return 0
+ 
++    if result["retired_ppi_probe_artifact_paths"]:
++        print("POROTA_ARTIFACT_INTEGRITY=FAILED_RETIRED_PPI_PROBE", file=sys.stderr)
+     if result["missing_runtime_files"]:
+         print("POROTA_ARTIFACT_INTEGRITY=FAILED_MISSING_RUNTIME_FILES", file=sys.stderr)
+     if result["missing_local_imports"]:
+diff --git a/tests/fixtures/archive/ppi_probe_v17/manifest.json b/tests/fixtures/archive/ppi_probe_v17/manifest.json
+new file mode 100644
+index 00000000..f398cf93
+--- /dev/null
++++ b/tests/fixtures/archive/ppi_probe_v17/manifest.json
+@@ -0,0 +1,16 @@
++{
++  "schema": "porota.retired-ppi-probe-source.v1",
++  "source_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
++  "operational_authority": false,
++  "execution_scope": "OFFHOST_MOCKED_QA_ONLY",
++  "sources": {
++    "scripts/build_v17_ppi_probe.py": {
++      "git_blob": "861feb679763dec349a369f37a040db61ddad9c9",
++      "sha256": "e4261b23e8b41202c2063d4b532e607a053628cebe661e2fa40556957f8a8dea"
++    },
++    "scripts/v17_ppi_public_probe.py": {
++      "git_blob": "e20f8976c8ae351eeeff4c04efd231e26fd9e399",
++      "sha256": "e44e0125bf673083f229ecf7a2683b90bc9d0ab26e62bfd10b88c00337dceb7b"
++    }
++  }
++}
+diff --git a/scripts/build_v17_ppi_probe.py b/tests/fixtures/archive/ppi_probe_v17/scripts/build_v17_ppi_probe.py
+similarity index 100%
+rename from scripts/build_v17_ppi_probe.py
+rename to tests/fixtures/archive/ppi_probe_v17/scripts/build_v17_ppi_probe.py
+diff --git a/scripts/v17_ppi_public_probe.py b/tests/fixtures/archive/ppi_probe_v17/scripts/v17_ppi_public_probe.py
+similarity index 100%
+rename from scripts/v17_ppi_public_probe.py
+rename to tests/fixtures/archive/ppi_probe_v17/scripts/v17_ppi_public_probe.py
+diff --git a/tests/test_ppi_public_probe_v17.py b/tests/test_ppi_public_probe_v17.py
+index 2fad7d5c..ce68575a 100644
+--- a/tests/test_ppi_public_probe_v17.py
++++ b/tests/test_ppi_public_probe_v17.py
+@@ -1,4 +1,4 @@
+-"""Diagnóstico de contrato público: SDK real con transporte y Docker locales falsos."""
++"""Diagnóstico histórico PPI: fuente archivada, transporte y Docker falsos."""
+ import base64
+ import hashlib
+ import importlib.util
+@@ -24,8 +24,26 @@ def module(name,path):
+     return result
+ 
+ 
+-probe=module('probe','scripts/v17_ppi_public_probe.py')
+-builder=module('builder','scripts/build_v17_ppi_probe.py')
++ARCHIVE_SOURCE = ROOT / "tests/fixtures/archive/ppi_probe_v17"
++probe=module('probe',ARCHIVE_SOURCE/'scripts/v17_ppi_public_probe.py')
++builder=module('builder',ARCHIVE_SOURCE/'scripts/build_v17_ppi_probe.py')
++
++
++@pytest.fixture(scope="module", autouse=True)
++def archive_package_inputs(tmp_path_factory):
++    # Preserve archived builder bytes, historical path/ZIP wire contract and
++    # current guard/version inputs. The archive is mounted read-only in global
++    # code QA; it is absent from the runtime image and deploy-source bundle.
++    root = tmp_path_factory.mktemp("archive-ppi-probe-inputs")
++    for name in ("scripts/v17_ppi_public_probe.py", "bd_ppi_readonly_guard.py", "_version.py"):
++        source = ARCHIVE_SOURCE/name if name.startswith("scripts/") else ROOT/name
++        destination = root/name
++        destination.parent.mkdir(parents=True, exist_ok=True)
++        destination.write_bytes(source.read_bytes())
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setattr(builder, "ROOT", root)
++        yield
++
+ CONFIG={'instrument_types':['ACCIONES','CAUCIONES','BONOS','OPCIONES','FUTUROS','FCI'],
+         'markets':['BYMA','ROFEX'],'settlements':['INMEDIATA','A-24HS'],
+         'quantity_types':['DINERO','PAPELES','CANTIDAD-TOTAL'],
+@@ -429,7 +447,7 @@ def test_zip_reproducible_solo_fuentes_y_cli_sin_sdk_ni_login(tmp_path):
+         assert set(z.namelist())=={'__main__.py','bd_ppi_readonly_guard.py','_version.py','MANIFEST.json'}
+         manifest=json.loads(z.read('MANIFEST.json'))
+         for name,entry in manifest['files'].items():
+-            assert z.read(name)==(ROOT/entry['source']).read_bytes()
++            assert z.read(name)==(builder.ROOT/entry['source']).read_bytes()
+             assert hashlib.sha256(z.read(name)).hexdigest()==entry['sha256']
+     result=subprocess.run([sys.executable,'-S',str(a),'--help'],capture_output=True,text=True)
+     assert result.returncode==0 and '--host' in result.stdout
+diff --git a/tests/test_rc6_retired_ppi_probe_archive.py b/tests/test_rc6_retired_ppi_probe_archive.py
+new file mode 100644
+index 00000000..f9bdb5b6
+--- /dev/null
++++ b/tests/test_rc6_retired_ppi_probe_archive.py
+@@ -0,0 +1,81 @@
++"""Retired probe source is offhost fixture material, not deployable authority."""
++import hashlib
++import json
++from pathlib import Path
++import subprocess
++
++import pytest
++
++from scripts import porota_build_deploy_bundle_v2 as bundle
++from scripts import porota_validate_deploy_artifact as artifact
++
++ROOT = Path(__file__).resolve().parents[1]
++ARCHIVE = ROOT / artifact.RETIRED_PPI_PROBE_ARCHIVE
++PINS = {
++    "scripts/build_v17_ppi_probe.py": (
++        "861feb679763dec349a369f37a040db61ddad9c9",
++        "e4261b23e8b41202c2063d4b532e607a053628cebe661e2fa40556957f8a8dea"),
++    "scripts/v17_ppi_public_probe.py": (
++        "e20f8976c8ae351eeeff4c04efd231e26fd9e399",
++        "e44e0125bf673083f229ecf7a2683b90bc9d0ab26e62bfd10b88c00337dceb7b"),
++}
++
++
++def test_archive_pins_and_sources_unchanged_and_excluded_from_product_bundle():
++    manifest = json.loads((ARCHIVE / "manifest.json").read_text())
++    assert manifest == {
++        "schema": "porota.retired-ppi-probe-source.v1",
++        "source_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
++        "operational_authority": False,
++        "execution_scope": "OFFHOST_MOCKED_QA_ONLY",
++        "sources": {name: {"git_blob": blob, "sha256": digest} for name, (blob, digest) in PINS.items()},
++    }
++    tracked = set(bundle.tracked_files(ROOT))
++    selected = set(bundle.select_bundle_paths(sorted(tracked)))
++    assert artifact.RETIRED_PPI_PROBE_RUNTIME_PATHS == PINS.keys()
++    for path, (blob, digest) in PINS.items():
++        source = ARCHIVE / path
++        archived_rel = source.relative_to(ROOT).as_posix()
++        content = source.read_bytes()
++        assert not source.is_symlink()
++        assert hashlib.sha256(content).hexdigest() == digest
++        assert hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest() == blob
++        assert path not in tracked and not (ROOT / path).exists()
++        assert archived_rel in tracked and archived_rel not in selected
++    assert not any(p.startswith(artifact.RETIRED_PPI_PROBE_ARCHIVE) for p in selected)
++    assert "tests/fixtures/archive/" in (ROOT / ".dockerignore").read_text().splitlines()
++    workflow = (ROOT / ".github/workflows/porota-predeploy-v2.yml").read_text()
++    assert "src=$PWD/tests/fixtures/archive,dst=/app/tests/fixtures/archive,readonly" in workflow
++
++
++@pytest.mark.parametrize("path", sorted(PINS))
++def test_source_bundle_rejects_reintroduced_runtime_entrypoint(path):
++    with pytest.raises(ValueError, match="RETIRED_PPI_PROBE_SOURCE_REINTRODUCED"):
++        bundle.select_bundle_paths(["other.py", path])
++
++
++@pytest.mark.parametrize("path", [*sorted(PINS),
++    "tests/fixtures/archive/ppi_probe_v17/scripts/v17_ppi_public_probe.py"])
++def test_physical_artifact_rejects_retired_probe_even_if_tracked(tmp_path, path):
++    repo, image = tmp_path/"repo", tmp_path/"image"
++    repo.mkdir(); image.mkdir()
++    for root in (repo, image):
++        (root / "ok.py").write_text("x = 1\n")
++        item = root / path
++        item.parent.mkdir(parents=True, exist_ok=True)
++        item.write_text("x = 1\n")
++    subprocess.run(["git", "init", "-q", str(repo)], check=True)
++    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
++    subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=t@example.invalid",
++                    "commit", "-qm", "fixture"], check=True)
++    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
++    preflight = artifact.validate(repo, image, ["ok.py"])
++    provenance = artifact.exact_git_image_bytes(repo, image, sha)
++    assert preflight["status"] == provenance["status"] == "FAILED"
++    assert preflight["retired_ppi_probe_artifact_paths"] == provenance["retired_ppi_probe_artifact_paths"] == [path]
++
++
++def test_artifact_without_retired_probe_passes(tmp_path):
++    (tmp_path / "ok.py").write_text("x = 1\n")
++    result = artifact.validate(tmp_path, tmp_path, ["ok.py"])
++    assert result["status"] == "GREEN" and result["retired_ppi_probe_artifact_paths"] == []
