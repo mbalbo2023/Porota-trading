@@ -31,14 +31,13 @@ def root(database):
 
 def ledger_source_identity(database):
     """Canonical current PAPER identity, read-only with bounded lock wait."""
-    from rc6_workspace_identity_contract import checked_path, identity_from_connection
+    from rc6_workspace_identity_contract import checked_path, identity_from_connection, exact_paper_ledger_zero
     path = checked_path(database)
     before = path.stat()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.005)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        row = db.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if row is None or tuple(row) != ("PRODUCTION_PAPER", 0):
+        if not exact_paper_ledger_zero(db):
             raise ValueError("PAPER_SELECTION_LEDGER_SAFETY_INVALID")
         dataset = identity_from_connection(db)["dataset_id"]
     after = checked_path(path).stat()

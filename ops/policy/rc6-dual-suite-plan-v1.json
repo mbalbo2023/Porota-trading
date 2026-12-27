@@ -1040,7 +1040,7 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 144,
-      "declared_selector_sha256": "91ceba722fb4233581fe119482f2ef181b80e02525fc56c48c139f2ca5e9c475",
+      "declared_selector_sha256": "07f119e7fcfe2e850dd5f08f225bb3e20b596d16b22048dc5741d6003b16d374",
       "historical_exact_nodes": [
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_actions_monitor_drops_sudo_and_push_is_non_delivering",
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_closing_while_workflow_runs_preserves_evidence_and_keeps_delivery_pending",
@@ -1048,8 +1048,8 @@
         "tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_workflow_guards_all_eight_transports_and_requires_a_snapshot_for_consumers"
       ],
       "path": "tests/test_rc6_market_watch_readonly.py",
-      "source_blob": "676a4650af5063a53b051bd0a6b09d3f25266608",
-      "source_sha256": "5252354ccb8d972b6fb0aa316d6e60ca8082541c0fc1c467c29de52f6907e16c",
+      "source_blob": "896a1229b33e8bfeaa19339eb198ba47fbddaaaf",
+      "source_sha256": "2ae6bb7f4ab13f83e0a7be2de628bbddd49f34f461c0153054d032a8f9d9906a",
       "whole_historical": false
     },
     {

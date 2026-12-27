@@ -585,3 +585,42 @@ def test_paper_evidence_writer_never_overwrites_protected_or_aliased_source(tmp_
         with pytest.raises(ValueError, match='ALIAS_FORBIDDEN'):
             files.write('status.json', {'other': True})
     assert source.read_bytes() == b'{"immutable":true}'
+
+
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 1)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 1)],
+    [(2, "PRODUCTION_PAPER", 0)],
+])
+def test_read_runtime_requires_exact_ledger_zero(tmp_path, rows):
+    from tests.rc6_paper_selector_fixtures import make_store
+    store, _ = make_store(tmp_path, count=1)
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE observer_state")
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+    with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
+        read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+
+
+@pytest.mark.parametrize("safety", [
+    {"mode": "PRODUCTION_PAPER", "real_orders_sent": value, "real_routes": "NOT_CALLED"}
+    for value in (False, True, 0.0, "0", None, -1, 1)
+] + [{"mode": "PRODUCTION_PAPER", "real_routes": "NOT_CALLED"}, None, []])
+def test_plan_observations_requires_exact_direct_zero(safety):
+    with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
+        plan_observations({"safety": safety, "market_provider": "IOL_REST"})
+
+
+def test_read_runtime_integer_affinity_preserves_valid_report(tmp_path):
+    from tests.rc6_paper_selector_fixtures import make_store
+    store, _ = make_store(tmp_path, count=1)
+    expected = read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE observer_state SET real_orders_sent=?", ("0",))
+        assert db.execute("SELECT typeof(real_orders_sent) FROM observer_state").fetchone() == ("integer",)
+    actual = read_runtime(store.path, as_of=OPEN, market_provider="IOL_REST", live_selection=True)
+    assert actual == expected
+    assert actual["safety"] == {"mode": "PRODUCTION_PAPER", "real_orders_sent": 0, "real_routes": "NOT_CALLED"}

@@ -1759,6 +1759,21 @@ def transport_error():
             "real_order_routes_called": 0}
 
 
+_GATEWAY_CATALOG_REASONS = frozenset({
+    "PPI_PRIMARY_PAPER_ZERO_UNVERIFIED", "PPI_PRIMARY_CATALOG_TOO_LARGE",
+    "PPI_PRIMARY_CATALOG_UNAVAILABLE", "PPI_PRIMARY_CATALOG_EMPTY_OR_UNVERIFIED",
+})
+_GATEWAY_CONSTRUCTION_REASONS = _GATEWAY_CATALOG_REASONS | frozenset({
+    "PPI_IDENTITY_TICKER_INVALID", "PPI_IDENTITY_TYPE_INVALID",
+    "PPI_IDENTITY_MARKET_INVALID", "PPI_IDENTITY_CURRENCY_INVALID",
+    "PPI_IDENTITY_COMPONENT_INVALID", "PPI_CATALOG_ROWS_MISSING_OR_UNBOUNDED",
+    "PPI_CATALOG_SOURCE_DIGEST_INVALID", "PPI_OBSERVED_DIRECT_BUDGET_NOT_ENABLED",
+})
+_GATEWAY_LOCAL_ROLES = frozenset({"scanner", "exit_reader", "scalping"})
+_GATEWAY_PROBE_SCHEMA = "rc6.ppi-gateway-diagnostic-readonly.v1"
+_PPI_OBSERVATION_ENDPOINTS = ("current", "book", "intraday")
+
+
 def _ppi_intake_reason(value):
     # Same symbolic code boundary enforced by the Gateway native RPC.
     if isinstance(value, str) and (re.fullmatch(r"PPI_[A-Z0-9_]{1,100}", value) or

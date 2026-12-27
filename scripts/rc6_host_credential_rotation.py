@@ -114,7 +114,8 @@ def check_plan(plan):
             and all(hex_digest(plan[k], HEX40) for k in ("main_sha", "main_tree_sha"))
             and all(hex_digest(plan[k]) for k in ("workflow_sha256", "migration_id_sha256", "host_identity_sha256",
                                                   "authorized_keys_policy_sha256", "legacy_key_fingerprint_sha256"))
-            and plan["host_account"] == "porotaadmin" and positive(plan["host_account_uid"])
+            and plan["host_account"] == "porotaadmin" and type(plan["host_account_uid"]) is int
+            and plan["host_account_uid"] == 1000
             and plan["provisioning_mode"] == PAT
             and type(plan["max_probe_age_seconds"]) is int and 1 <= plan["max_probe_age_seconds"] <= 3600,
             "EXTERNAL_PLAN")

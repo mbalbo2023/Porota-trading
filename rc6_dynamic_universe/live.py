@@ -12,8 +12,9 @@ def plan_observations(bundle, *, previous=None, frozen_only=False, owned_frozen=
     if type(owned_frozen) is not bool or (owned_frozen and not frozen_only):
         raise ValueError("OWNED_FREEZE_PRIVATE_BUILD_ONLY")
     safety = bundle.get("safety", {})
-    if (safety.get("mode") not in {"PRODUCTION_PAPER", "SIMULATION"} or
-            safety.get("real_orders_sent") != 0 or safety.get("real_routes") != "NOT_CALLED"):
+    if (not isinstance(safety, dict) or safety.get("mode") not in ("PRODUCTION_PAPER", "SIMULATION")
+            or type(safety.get("real_orders_sent")) is not int or safety["real_orders_sent"] != 0
+            or safety.get("real_routes") != "NOT_CALLED"):
         raise ValueError("PAPER_SAFETY_REQUIRED")
     if bundle.get("market_provider") != "IOL_REST":
         raise ValueError("PAPER_SELECTION_REQUIRES_IOL")

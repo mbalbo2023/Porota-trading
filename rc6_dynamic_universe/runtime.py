@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from time import monotonic
 from rc6_signal_contracts import CONFIRMED_INTRADAY_PRICE_STATES, CONFIRMED_INTERVAL_VOLUME
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 from .common import identity, stamp
 
 
@@ -89,8 +90,7 @@ def read_runtime(database, *, as_of, row_limit=20000, query_budget_seconds=0.5,
             return row["packed_payload"]
 
         connection.set_progress_handler(progress, 1000)
-        state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-        if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
+        if not exact_paper_ledger_zero(connection):
             raise ValueError("PAPER_SAFETY_REQUIRED")
         # The live planner consumes the READY projection. Only the archive
         # uses the full catalogue, so it derives READY from its single read.

@@ -26,6 +26,7 @@ import ak_byma_calendar as calendar
 from co_market_sessions_hf6 import BYMA_PAPER_SPOT_CLOSE, BYMA_PAPER_SPOT_OPEN, byma_source_session_for
 from cu_history_store_v2_hf6 import SOURCE_REPORTED, source_rank
 from rc6_dynamic_universe.common import identity, stamp
+from rc6_workspace_identity_contract import exact_paper_ledger_zero
 
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 IDENTITY_FIELDS = ("ticker", "instrument_type", "market", "currency", "settlement")
@@ -869,8 +870,7 @@ def build_preopen_inputs(database, history_database=None, *, as_of, session_open
         indexes = None
         with _stage(quality, "trading", "catalog", deadline):
             tables = _tables(connection)
-            state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-            if not state or state["mode"] != "PRODUCTION_PAPER" or state["real_orders_sent"] != 0:
+            if not exact_paper_ledger_zero(connection):
                 raise ValueError("PAPER_SAFETY_REQUIRED")
             catalog = _fetch(connection, """SELECT ticker,instrument_type,market,currency,settlement
               FROM financial_instrument_catalog WHERE status='AVAILABLE' AND capability LIKE 'READY_PAPER%'

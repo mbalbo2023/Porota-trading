@@ -1,4 +1,4 @@
-"""Read-only PAPER coverage. The two SHADOW selection plans keep their own table."""
+"""Read-only PAPER coverage. The operational selection plans keep their own table."""
 from collections import Counter
 from datetime import datetime
 import os
@@ -297,7 +297,7 @@ def _paper_release_verified(p):
 def current_position_capacity(p):
     """Advisory global occupancy from one RO snapshot and the release's common PAPER configuration.
 
-    This is deliberately independent of scanner and SHADOW slots.  It is not
+    This is deliberately independent of scanner and selector slots.  It is not
     the broker's locked admission check. Only the active ledger inventory is
     counted; historic admission receipts retain their own clocks.
     """
@@ -385,7 +385,7 @@ def sector_capacity_context(p):
     existing session index as decision history; no new provider calls/scan of
     the full gate ledger. Count only matching native PAPER BUY decisions.
     """
-    from ck_policy_gate_hf6 import active_policies, SECTOR_ENV, SECTOR_LIMIT_ENV
+    from ck_policy_gate_hf6 import AUTHORITY_MODES, active_policies, SECTOR_ENV, SECTOR_LIMIT_ENV
 
     row = {"reason": "Sin configuración sectorial acreditada del release.",
            "history_reason": "Sin inspección acreditada de los bloqueos sectoriales de hoy."}
@@ -395,8 +395,13 @@ def sector_capacity_context(p):
         if SECTOR_ENV in os.environ and SECTOR_LIMIT_ENV in os.environ:
             policy = active_policies()
             authority, limit = policy["sector_concentration"], policy["sector_limit"]
-            if authority in {"BINDING", "OBSERVATION_ONLY", "ALERT_ONLY", "SHADOW"} and limit > 0:
+            if authority in AUTHORITY_MODES - {"OFF"} and limit > 0:
                 row.update(authority=authority, limit=limit, reason="")
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        # An invalid current policy must not erase the independently observed
+        # PAPER decisions at this historical cut.
+        pass
+    try:
         c = p.store.connection
         if not c.execute("""SELECT 1 FROM sqlite_master WHERE type='index' AND
                     tbl_name='trade_gate_evaluations' AND name='idx_gate_hold_session'""").fetchone():

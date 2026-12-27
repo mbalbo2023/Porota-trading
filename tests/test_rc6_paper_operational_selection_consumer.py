@@ -259,3 +259,22 @@ def test_cycle_scope_uses_exact_current_release_even_without_legacy_bound_dispat
         assert cap.safe_iol_capacity(current, as_of=AT)["safe_limit"] == 0
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 5)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 5)],
+    [(2, "PRODUCTION_PAPER", 0)],
+])
+def test_selection_consumer_requires_exact_ledger_zero(tmp_path, rows):
+    from cg_paper_workspace import mark_new_database
+    from rc6_paper_selection_reader import paper_selection_source_identity
+    path = tmp_path / "paper.db"
+    with sqlite3.connect(path) as db:
+        mark_new_database(db)
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+        with pytest.raises(ValueError, match="^PAPER_SELECTION_RUNTIME_UNVERIFIED$"):
+            paper_selection_source_identity(path, db)

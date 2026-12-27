@@ -1,0 +1,1245 @@
+{
+  "allowed_effect": "DISABLE_EXACT_APPROVED_IDS_ONLY",
+  "automatic_go": false,
+  "cancel_in_progress": false,
+  "mutation_authority": false,
+  "mutex_group": "rc6-unified-paper-deploy",
+  "non_target_catalog_floor": [
+    {
+      "id": 351103888,
+      "observed_state": "active",
+      "path": ".github/workflows/validate-rc5-candidate.yml"
+    },
+    {
+      "id": 351162575,
+      "observed_state": "active",
+      "path": ".github/workflows/validate-rc5-release.yml"
+    },
+    {
+      "id": 351278070,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-telegram-policy.yml"
+    },
+    {
+      "id": 351278670,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-shadow-validation-view.yml"
+    },
+    {
+      "id": 351279633,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-a3-history.yml"
+    },
+    {
+      "id": 351284328,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-full-candidate.yml"
+    },
+    {
+      "id": 351284525,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ghcr-archive-proof.yml"
+    },
+    {
+      "id": 351289846,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-runtime-safety-fixes.yml"
+    },
+    {
+      "id": 351299440,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-restore-canonical-risk-default.yml"
+    },
+    {
+      "id": 351300937,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-host-fix-hf6-export-permissions.yml"
+    },
+    {
+      "id": 351303810,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-diagnostic-failures.yml"
+    },
+    {
+      "id": 351526634,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-write-probe.yml"
+    },
+    {
+      "id": 351535366,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-apply-active-tests.yml"
+    },
+    {
+      "id": 351545224,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-probe-now.yml"
+    },
+    {
+      "id": 351825617,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-hotfix-cedear-labor-day.yml"
+    },
+    {
+      "id": 352350774,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-paper-t1-settlement-hotfix.yml"
+    },
+    {
+      "id": 352499931,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-scalping-intraday-contract-validation-20260907.yml"
+    },
+    {
+      "id": 352657123,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-history-partial-semantics-generate-20260907.yml"
+    },
+    {
+      "id": 352657452,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-history-partial-semantics-validate-20260907.yml"
+    },
+    {
+      "id": 353506200,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave1b-sla-scraping-validate-20260908.yml"
+    },
+    {
+      "id": 353522989,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave2-ppi130-runtime-validate-20260908.yml"
+    },
+    {
+      "id": 353540861,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave6-history-web-shadow-validate-20260908.yml"
+    },
+    {
+      "id": 353541294,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave7-event-risk-binding-validate-20260908.yml"
+    },
+    {
+      "id": 353541353,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave8-learning-ux-validate-20260908.yml"
+    },
+    {
+      "id": 353640571,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave4-definitive-patch-20260909.yml"
+    },
+    {
+      "id": 353645569,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave6-8-convergence-20260909.yml"
+    },
+    {
+      "id": 353985977,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-wave8-final-ux-closure-20260909.yml"
+    },
+    {
+      "id": 354033351,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-byma-calendar-failclosed-hotfix-20260909.yml"
+    },
+    {
+      "id": 354034257,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-byma-calendar-failclosed-hotfix-v2-20260909.yml"
+    },
+    {
+      "id": 354107922,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-legacy-control-plane-retirement-20260909.yml"
+    },
+    {
+      "id": 354191146,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-dashboard-operator-ux-v2-nav-autopatch-20260909.yml"
+    },
+    {
+      "id": 354193534,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-dashboard-operator-ux-v2-index-autopatch-20260909.yml"
+    },
+    {
+      "id": 354218085,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave9-currentbase-readiness-20260909.yml"
+    },
+    {
+      "id": 354219164,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave11-currentbase-readiness-20260909.yml"
+    },
+    {
+      "id": 354224042,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave13-materialize-currentbase-20260909.yml"
+    },
+    {
+      "id": 354226155,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave14-materialize-currentbase-20260909.yml"
+    },
+    {
+      "id": 354226417,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave15-materialize-currentbase-20260909.yml"
+    },
+    {
+      "id": 354236345,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-sector-binding-static-proof-20260909.yml"
+    },
+    {
+      "id": 354236967,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave18-materialize-safe-control-plane-20260909.yml"
+    },
+    {
+      "id": 354237294,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave16-materialize-safe-housekeeping-20260909.yml"
+    },
+    {
+      "id": 354269342,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave18-materialize-safe-control-plane-v2-20260909.yml"
+    },
+    {
+      "id": 354269554,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-sector-binding-semantic-proof-20260909.yml"
+    },
+    {
+      "id": 354270707,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave16-currentbase-final-readiness-20260909.yml"
+    },
+    {
+      "id": 354276546,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-sector-binding-semantic-proof-v2-20260909.yml"
+    },
+    {
+      "id": 354278595,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave16-currentbase-final-readiness-v2-20260909.yml"
+    },
+    {
+      "id": 354279495,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-sector-binding-focused-proof-20260909.yml"
+    },
+    {
+      "id": 354279814,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave18-materialize-safe-control-plane-v3-20260909.yml"
+    },
+    {
+      "id": 354283967,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-materialize-binding-policy-20260909.yml"
+    },
+    {
+      "id": 354284757,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave18-materialize-safe-control-plane-v4-20260909.yml"
+    },
+    {
+      "id": 354489112,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-storage-headroom-policy-gate-20260909.yml"
+    },
+    {
+      "id": 354504708,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-audit-take-profit-regression-20260910.yml"
+    },
+    {
+      "id": 354972363,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w10-forward-fix-validation-20260910.yml"
+    },
+    {
+      "id": 354977799,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-post-w10-next-failure-rca-20260910.yml"
+    },
+    {
+      "id": 354983564,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-dashboard-workers-forward-fix-20260910.yml"
+    },
+    {
+      "id": 354991311,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-clean-integrated-suite-after-dashboard-fix-20260910.yml"
+    },
+    {
+      "id": 354995253,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-economic-binding-forward-fix-20260910.yml"
+    },
+    {
+      "id": 355002957,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-paperbroker-binding-forwardfix-20260910.yml"
+    },
+    {
+      "id": 355006247,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-active-legacy-reference-audit-20260910.yml"
+    },
+    {
+      "id": 355008552,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-canonical-binding-source-fix-20260910.yml"
+    },
+    {
+      "id": 355012044,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-persist-canonical-binding-and-diag-20260910.yml"
+    },
+    {
+      "id": 355028077,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-canonicalize-historical-sector-expectation-20260910.yml"
+    },
+    {
+      "id": 355041668,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-isolate-legacy-ledger-fixtures-from-w10-20260910.yml"
+    },
+    {
+      "id": 355071582,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-public-probe-caucion-contract-forwardfix-20260910.yml"
+    },
+    {
+      "id": 355079874,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-public-probe-caucion-contract-forwardfix-v2-20260910.yml"
+    },
+    {
+      "id": 355083333,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-paper-cycle-binding-composition-forwardfix-20260910.yml"
+    },
+    {
+      "id": 355091144,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-paper-open-fixtures-binding-forwardfix-20260910.yml"
+    },
+    {
+      "id": 355110837,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-retire-intraday-ai-regression-20260910.yml"
+    },
+    {
+      "id": 355191547,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-fix-stale-eod-acceptance-20260910.yml"
+    },
+    {
+      "id": 355214630,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-fix-problem1-sector-map-test-20260910.yml"
+    },
+    {
+      "id": 355288623,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-w12-permission-boundary-hotfix-proof-20260910.yml"
+    },
+    {
+      "id": 355294000,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-history-partial-semantics-fix-20260910.yml"
+    },
+    {
+      "id": 355309213,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-policy-sector-convergence-20260910.yml"
+    },
+    {
+      "id": 355315470,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-final-candidate-certify-20260910.yml"
+    },
+    {
+      "id": 355319613,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-final-shadow-test-alignment-20260910.yml"
+    },
+    {
+      "id": 355346305,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-functional-health-enable-20260910.yml"
+    },
+    {
+      "id": 355383736,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-runner-probe-20260911.yml"
+    },
+    {
+      "id": 355965458,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp3-dom-shape-cp4-overlay-forwardfix-20260911.yml"
+    },
+    {
+      "id": 355967327,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp4-a3-overlay-forwardfix-v2-20260911.yml"
+    },
+    {
+      "id": 355968159,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp4-a3-overlay-verify-v3-20260911.yml"
+    },
+    {
+      "id": 355972056,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp3-dom-evidence-forwardfix-20260911.yml"
+    },
+    {
+      "id": 355997695,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp4-a3-final-green-proof-v4-20260911.yml"
+    },
+    {
+      "id": 356125749,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-cp4-a3-zero-candle-forwardfix-20260911.yml"
+    },
+    {
+      "id": 358341518,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-dashboard-trading-7d-readonly-20260915.yml"
+    },
+    {
+      "id": 360062048,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-pr76-candidate-preflight.yml"
+    },
+    {
+      "id": 360464016,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-iol-shadow-observation-tests.yml"
+    },
+    {
+      "id": 360620616,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-candle-inmarket-evidence-tests.yml"
+    },
+    {
+      "id": 360733236,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-iol-shadow-runtime-tests.yml"
+    },
+    {
+      "id": 360900338,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-unified-candidate-tests.yml"
+    },
+    {
+      "id": 370703447,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-ws-integ-03-runtime-http-rca-20260930.yml"
+    },
+    {
+      "id": 371156871,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-deploy-rca-scalping-health-readonly-20260930.yml"
+    },
+    {
+      "id": 371654398,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-ws-ops-preopen-closure-20260930.yml"
+    },
+    {
+      "id": 371662729,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-ops-focused-regression-20260930.yml"
+    },
+    {
+      "id": 371690723,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-instrumentation-09-oct01.yml"
+    },
+    {
+      "id": 371692930,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-dash-06-oct01.yml"
+    },
+    {
+      "id": 371701484,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-dash-07-history-truth.yml"
+    },
+    {
+      "id": 371703363,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-instrumentation-10.yml"
+    },
+    {
+      "id": 371737954,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-ws-tests-12-current-contract.yml"
+    },
+    {
+      "id": 371743001,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-integ-13-reconciled.yml"
+    },
+    {
+      "id": 371747478,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-tests-15-governed-root.yml"
+    },
+    {
+      "id": 372390811,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-consolidated-iol-oauth-tests.yml"
+    },
+    {
+      "id": 372392597,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-consolidated-controlplane-tests.yml"
+    },
+    {
+      "id": 372393090,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-iol-oauth-proactive-live-smoke.yml"
+    },
+    {
+      "id": 372397314,
+      "observed_state": "disabled_manually",
+      "path": ".github/workflows/rc6-iol-fixed-income-readonly-20261001.yml"
+    },
+    {
+      "id": 384354765,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-market-watch-readonly.yml"
+    },
+    {
+      "id": 403499721,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-history-fresh-offhost-evidence.yml"
+    },
+    {
+      "id": 403770180,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a311-history-pit-replay-offhost.yml"
+    },
+    {
+      "id": 403843343,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-retention-private-rehearsal.yml"
+    },
+    {
+      "id": 404660121,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-schedule-watchdog.yml"
+    },
+    {
+      "id": 404923747,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a385-ten-family-snapshot-readonly.yml"
+    },
+    {
+      "id": 404980791,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a408-source-cache-headers-readonly.yml"
+    },
+    {
+      "id": 405130085,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a410-byma-catalog-join-readonly.yml"
+    },
+    {
+      "id": 405161305,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a420-primary-source-layout-readonly.yml"
+    },
+    {
+      "id": 405292486,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a491-retention-metadata-readonly.yml"
+    },
+    {
+      "id": 405675602,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a500-retention-history-copy-only.yml"
+    },
+    {
+      "id": 405953787,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a536-daily-t10-receipt-readonly.yml"
+    },
+    {
+      "id": 406204272,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a617-ppi-origin-selector-readonly.yml"
+    },
+    {
+      "id": 406222638,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a626-financial-contract-host-readonly.yml"
+    },
+    {
+      "id": 406230817,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a627-schedule-causality-offhost.yml"
+    },
+    {
+      "id": 407374712,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a652-watch-budget-micro-readonly.yml"
+    },
+    {
+      "id": 407423241,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a652-catalog-eod-readonly.yml"
+    },
+    {
+      "id": 407485526,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a655-gap-gate-histogram-readonly.yml"
+    },
+    {
+      "id": 407513183,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a665-cold-queue-readonly.yml"
+    },
+    {
+      "id": 407532314,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml"
+    },
+    {
+      "id": 407536423,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a669-ppi-current-book-20261105.yml"
+    },
+    {
+      "id": 408764761,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-r1-docker-capacity-readonly.yml"
+    },
+    {
+      "id": 409657877,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-a729-db-backup-inventory-readonly.yml"
+    },
+    {
+      "id": 416718034,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-r295-host-bootstrap-trusted.yml"
+    },
+    {
+      "id": 416750266,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-r302-bootstrap-receipt-preflight.yml"
+    },
+    {
+      "id": 417896450,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-r321-root-install-approved.yml"
+    },
+    {
+      "id": 423736610,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-observer-online-custody-once.yml"
+    },
+    {
+      "id": 431971166,
+      "observed_state": "deleted",
+      "path": ".github/workflows/rc6-iol-offhost-testing.yml"
+    }
+  ],
+  "observation": {
+    "branch_count": 2162,
+    "catalog_complete": false,
+    "date_utc": "2026-12-27",
+    "evidence_sha256": "33f1dcf3e669b590197de639204a80363024998643802225d610cb38eb3978be",
+    "live_push_subset_count": 11,
+    "observed_main_sha": "7acec79ac43f5f1f3104459d77c0a578491c04da",
+    "observed_product_sha": "f7cdd37b0c8d73d7ad56a4572742714acb1141d3",
+    "retired_active_count": 136,
+    "retired_active_unclassified_count": 77,
+    "retired_deleted_count": 30,
+    "retired_direct_legacy_count": 59,
+    "retired_disabled_manually_count": 24,
+    "retired_unresolved_count": 3,
+    "source_candidate_tree_sha": "97294a465ee93b35ca3a498f29cf56311753d0dd",
+    "source_retired_count": 193,
+    "unique_branch_head_count": 2126
+  },
+  "owner_issue": 980,
+  "preserve": [
+    {
+      "id": 339026861,
+      "observed_state": "active",
+      "path": ".github/workflows/ci.yml"
+    },
+    {
+      "id": 357459012,
+      "observed_state": "active",
+      "path": ".github/workflows/checkpoint-attestation.yml"
+    },
+    {
+      "id": 366199103,
+      "observed_state": "active",
+      "path": ".github/workflows/porota-predeploy-v2.yml"
+    },
+    {
+      "id": 404918197,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-a386-schedule-canary-readonly.yml"
+    }
+  ],
+  "repository": "mbalbo2023/Porota-trading",
+  "schema": "rc6.legacy-workflow-freeze.proposal.v1",
+  "source_scope_comment": 8131381652,
+  "state": "PROPUESTO_HOLD_NO_EXECUTION",
+  "targets": [
+    {
+      "id": 351279841,
+      "live_push_ref": {
+        "ref": "candidate/v17.0.0-rc6-weekend-20260905",
+        "sha": "5d1a53fc51ca234224c70322967c1de51d32eb1b"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-host-readonly-inventory.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 351284187,
+      "live_push_ref": {
+        "ref": "candidate/v17.0.0-rc6-weekend-20260905",
+        "sha": "5d1a53fc51ca234224c70322967c1de51d32eb1b"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-host-legacy-timer-forensics.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 351300491,
+      "live_push_ref": {
+        "ref": "candidate/v17.0.0-rc6-weekend-20260905",
+        "sha": "5d1a53fc51ca234224c70322967c1de51d32eb1b"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-host-enabled-failures-forensics.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 351301067,
+      "live_push_ref": {
+        "ref": "candidate/v17.0.0-rc6-weekend-20260905",
+        "sha": "5d1a53fc51ca234224c70322967c1de51d32eb1b"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-host-backup-autocheck-deep-forensics.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 351632758,
+      "live_push_ref": {
+        "ref": "candidate/v17.0.0-rc6-weekend-20260905",
+        "sha": "5d1a53fc51ca234224c70322967c1de51d32eb1b"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-host-legacy-source-forensics.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354023577,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave8-live-css-diagnostic-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354269796,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave17-currentbase-live-ux-proof-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354279157,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave17-currentbase-live-ux-proof-v2-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354280893,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-live-sector-policy-config-proof-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354340082,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-wave10-sector-binding-proof-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 354481087,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-storage-capacity-recalibration-20260909.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355042371,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-current-host-contract-evidence-readonly-audit-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355098486,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-current-service-failure-readonly-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355112675,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-runtime-wiring-readonly-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355115659,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-parallel-rca-w12-orphans-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355116513,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-postpath-and-orphan-proof-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355119333,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-exact-blocked-post-readonly-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355119882,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-fresh-import-green-proof-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355193307,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-auth-lifecycle-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355194686,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-import-rc1-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355195786,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-import-source-schema-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355196275,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-import-candidate-ce-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355197017,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-import-stage-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355198358,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-w12-capture-permission-rca-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355316109,
+      "live_push_ref": {
+        "ref": "fix/rc6-w10-sector-map-binding-20260910",
+        "sha": "be5e7f06209e5590ff62d2dd3e5d5d9213c5f406"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-final-host-readonly-preflight-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355319865,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-final-w12-health-wiring-readonly-20260910.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355365164,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-audit-waves-01-18-subsystems-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355366184,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-audit-waves-runtime-v2-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355368369,
+      "live_push_ref": {
+        "ref": "fix/rc6-w10-sector-map-binding-20260910",
+        "sha": "be5e7f06209e5590ff62d2dd3e5d5d9213c5f406"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-audit-gap-proof-v3-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355372997,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp1-parallel-runtime-audit-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355376320,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp2-cp5-exact-rca-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355378625,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-cp4-final-readonly-proof-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355433531,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp2-cp5-parallel-next-proof-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355438343,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-collector-shape-proof-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355767403,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-blocked-nonread-rca-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355767532,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp4-a3-dlr-runtime-discovery-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355851864,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-cp4-semantic-gates-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355853137,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-freshness-root-cause-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355897614,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-postbackoff-cp4-runtime-probe-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355970420,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-runtime-layout-inspect-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355995332,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-dom-failure-rca-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 355996560,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp3-final-green-proof-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 356003093,
+      "live_push_ref": {
+        "ref": "fix/rc6-w10-sector-map-binding-20260910",
+        "sha": "be5e7f06209e5590ff62d2dd3e5d5d9213c5f406"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp1-cp2-cp5-final-runtime-proof-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 356004285,
+      "live_push_ref": {
+        "ref": "fix/rc6-w10-sector-map-binding-20260910",
+        "sha": "be5e7f06209e5590ff62d2dd3e5d5d9213c5f406"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp1-cp2-cp5-runtime-rca-v2-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 356005687,
+      "live_push_ref": {
+        "ref": "fix/rc6-w10-sector-map-binding-20260910",
+        "sha": "be5e7f06209e5590ff62d2dd3e5d5d9213c5f406"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp1-cp2-cp5-final-runtime-proof-v2-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 356006391,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp5-final-runtime-proof-v3-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 356123945,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-cp4-a3-junjul-rca-20260911.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 367852515,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/porota-deploy-v2-promote.yml",
+      "scope": "SHARED_CANONICAL_LEGACY_GLOBAL_BINDING",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+    },
+    {
+      "id": 371656335,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-ops-dashboard-exact-probe-20260930.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371659700,
+      "live_push_ref": {
+        "ref": "ops/ws-ops-preopen-closure-20260930",
+        "sha": "b01b28a937e9e30c5fcca29d5b794f3944486955"
+      },
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-ops-history-exact-probe-20260930.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371660878,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-history-cutoff-repair-authorized-20260930.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371693232,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-runtime-07-oct01-truth.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371693535,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-history-08-oct01.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371735131,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-history-09-progress.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371741427,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-caucion-11-reconciled.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 371765977,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-ws-controlplane-16-bounded-probe.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 372376095,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-consolidated-iol-sourcepath-readonly.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 372388710,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-iol-oauth-store-readonly-audit-20261001.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 372396129,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-iol-runtime-state-readonly-20261001.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 401188487,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-paper-rearm.yml",
+      "scope": "SHARED_CANONICAL_LEGACY_GLOBAL_BINDING",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+    },
+    {
+      "id": 402182148,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/rc6-a205-paper-book-readonly.yml",
+      "scope": "SOURCE_RETIRED_LEGACY_GLOBAL_BINDING",
+      "source_sha": "0e7577fc6112406794ffbc392c902904481f8ca0"
+    },
+    {
+      "id": 418814242,
+      "live_push_ref": null,
+      "observed_state": "active",
+      "path": ".github/workflows/porota-rootless-host.yml",
+      "scope": "SHARED_CANONICAL_LEGACY_GLOBAL_BINDING",
+      "source_sha": "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+    }
+  ],
+  "unresolved_historical_paths": [
+    ".github/workflows/rc6-consolidated-bounded-runtime-progress.yml",
+    ".github/workflows/rc6-ppi-capacity-shadow.yml",
+    ".github/workflows/rc6-r305-root-manifest-witness.yml"
+  ]
+}

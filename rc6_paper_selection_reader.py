@@ -77,11 +77,10 @@ def _retention(receipt, cut):
 
 def paper_selection_source_identity(database, connection):
     """Bind selection to the actual verified PAPER dataset in the caller's read snapshot."""
-    from rc6_workspace_identity_contract import checked_path, identity_from_connection
+    from rc6_workspace_identity_contract import checked_path, identity_from_connection, exact_paper_ledger_zero
     path = checked_path(database)
     dataset = identity_from_connection(connection)["dataset_id"]
-    state = connection.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-    if state is None or tuple(state) != ("PRODUCTION_PAPER", 0):
+    if not exact_paper_ledger_zero(connection):
         raise ValueError("PAPER_SELECTION_RUNTIME_UNVERIFIED")
     info = path.stat()
     return digest({"dataset": dataset, "path": str(path), "inode": info.st_ino, "device": info.st_dev})

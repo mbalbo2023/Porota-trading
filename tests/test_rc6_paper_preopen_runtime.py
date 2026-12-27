@@ -511,3 +511,20 @@ def test_daily_publication_before_close_and_malformed_intraday_clocks_are_reject
     assert inputs["intraday_history"] == []
     assert inputs["quality"]["rejected_inputs"]["INTRADAY_AVAILABILITY_CLOCK_ORDER_INVALID"] == 10
     assert _rank(inputs)["rows"][0]["components"]["activity20"]["value"] is None
+
+
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 1)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 1)],
+    [(2, "PRODUCTION_PAPER", 0)],
+])
+def test_preopen_source_requires_exact_ledger_zero(tmp_path, rows):
+    source = _make_database(tmp_path / "trading.db")
+    with sqlite3.connect(source) as db:
+        db.execute("DROP TABLE observer_state")
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+    with pytest.raises(ValueError, match="^PAPER_SAFETY_REQUIRED$"):
+        _read(source)

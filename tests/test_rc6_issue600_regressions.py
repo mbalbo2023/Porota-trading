@@ -15,7 +15,7 @@ from cv_history_store_adapter_hf6 import HistoricalStore
 from rc6_local_eod_history import consolidate, RESERVE
 from rc6_paper_evidence_files import EvidenceFiles
 from rc6_dynamic_universe.common import digest
-from rc6_paper_selection_contract import FILE, envelope, failure, operational_report
+from rc6_paper_selection_contract import CAPACITY_READY, FILE, envelope, failure, operational_report
 from rc6_paper_selection_measurements import retain_live_receipt
 from rc6_paper_selection_reader import read_paper_operational_selection
 from scripts import rc6_history_cutoff_repair_once as repair
@@ -374,9 +374,27 @@ SELECTION_AT = datetime.fromisoformat("2026-12-23T14:24:00-03:00")
 SHA, TREE, SOURCE = "a" * 40, "b" * 40, "c" * 64
 
 
-def committed_selection(root):
+def native_capacity_fixture(key):
+    """Synthetic IOL envelope for writer/reader tests, not a live measurement."""
+    measured = [key, ["YPFD", "ACCIONES", "BYMA", "ARS", "CI"]]
+    clock = SELECTION_AT.isoformat()
+    return {"status": CAPACITY_READY, "mode": "PRODUCTION_PAPER", "source": "IOL_REST",
+            "safe_limit": 1, "shared_global_slots": 1, "slots_by_endpoint": dict.fromkeys(
+                ("current", "book", "intraday"), 1),
+            "reason_codes": [], "production_limit_modified": False,
+            "real_orders_sent": 0, "real_routes": "NOT_CALLED",
+            "configuration_fingerprint": digest({"fixture": "issue600-native-capacity-config"}),
+            "evidence_digest": digest({"fixture": "issue600-native-capacity-cycles", "measured": measured}),
+            "generated_at": clock, "expires_at": (SELECTION_AT + timedelta(seconds=60)).isoformat(),
+            "measured_identities": measured, "completed_cycles": 3,
+            "measured_clocks": {digest(value): [clock, clock, clock] for value in measured}}
+
+
+def committed_selection(root, *, capacity=None):
     key = ["GGAL", "ACCIONES", "BYMA", "ARS", "CI"]
-    plan = {"selected": [key], "opened_priority": [], "phase": "OPEN", "capacity": {},
+    if capacity is None:
+        capacity = native_capacity_fixture(key)
+    plan = {"selected": [key], "opened_priority": [], "phase": "OPEN", "capacity": capacity,
             "telemetry": [{"identity": key, "entry_authority": False}]}
     report = operational_report({"as_of": SELECTION_AT.isoformat(), "session": "2026-12-23",
         "mode": "OBSERVE_ONLY", "status": "OBSERVATION_PLAN_READY", "phase": "OPEN",
@@ -400,6 +418,8 @@ def test_real_selection_writer_reader_and_failure_revocation(tmp_path, monkeypat
     current = read(SELECTION_AT)
     assert current["state"] == "PAPER_OPERATIONAL_SELECTION" and current["report"] == report
     assert current["report"]["entry_authority"] is False and current["retained_receipt"] == receipt
+    for engine in current["report"]["engines"].values():
+        assert engine["capacity"] == native_capacity_fixture(engine["selected"][0])
     # A stale or weekend receipt can never be represented as live authority.
     stale = read(SELECTION_AT + timedelta(seconds=121))
     assert stale["state"] == "NO_VERIFICADO" and stale["reason"] == "PAPER_SELECTION_STALE"
@@ -442,6 +462,18 @@ def test_selection_tamper_and_missing_artifact_never_invent_data(tmp_path, monke
     (root / FILE).unlink()
     (root / "CURRENT.json").write_text(json.dumps({"payload": {"file": "../../other"}}))
     assert read()["report"] == {} and read()["reason"] == "PAPER_SELECTION_NOT_PUBLISHED"
+
+
+@pytest.mark.parametrize("capacity", [
+    {}, {"status": CAPACITY_READY}, {"mode": "PRODUCTION_PAPER"},
+    {"status": CAPACITY_READY, "mode": "SIMULATION"},
+    {"status": "UNVERIFIED", "mode": "PRODUCTION_PAPER"},
+])
+def test_issue600_invalid_native_capacity_never_publishes_selection(tmp_path, capacity):
+    root = tmp_path / "paper-operational-selection"
+    with pytest.raises(ValueError, match="^PAPER_SELECTION_CAPACITY_NATIVE_REQUIRED$"):
+        committed_selection(root, capacity=capacity)
+    assert not root.exists()
 
 
 def test_sql_deadline_is_not_spent_allocating_thousands_of_catalog_rows(tmp_path,monkeypatch):

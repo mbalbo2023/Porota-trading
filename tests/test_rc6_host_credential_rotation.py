@@ -13,7 +13,7 @@ def sha(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def fixture(mode="TEMP_ENVIRONMENT_WRITE_PAT"):
+def fixture(mode="TEMP_ENVIRONMENT_WRITE_PAT", *, host_uid=1000):
     names = sorted(rotation.PRODUCTION_NAMES)
     legacy = sorted(rotation.LEGACY_REPOSITORY_NAMES)
     initial_env = [rotation.TEMP_TOKEN_NAME] if mode == "TEMP_ENVIRONMENT_WRITE_PAT" else []
@@ -26,14 +26,14 @@ def fixture(mode="TEMP_ENVIRONMENT_WRITE_PAT"):
     plan = {"schema": rotation.PLAN_SCHEMA, "repository": rotation.REPO, "owner_issue": 980,
             "owner_lease_comment": 8129927222, "main_sha": "a"*40, "main_tree_sha": "b"*40,
             "workflow_sha256": sha("workflow"), "migration_id_sha256": sha("rotation-id"),
-            "host_identity_sha256": sha("host"), "host_account": "porotaadmin", "host_account_uid": 1000,
+            "host_identity_sha256": sha("host"), "host_account": "porotaadmin", "host_account_uid": host_uid,
             "authorized_keys_policy_sha256": sha("policy"), "legacy_key_fingerprint_sha256": old,
             "initial_authorizations": before, "initial_environment_names": initial_env,
             "initial_repository_names": initial_repo, "provisioning_mode": mode, "max_probe_age_seconds": 600}
     env, clean_repo = sorted(initial_env + names), ["UNRELATED_METADATA"]
     def host(entries):
         return {"host_identity_sha256": plan["host_identity_sha256"], "host_account": "porotaadmin",
-                "host_account_uid": 1000, "authorized_keys_policy_sha256": plan["authorized_keys_policy_sha256"],
+                "host_account_uid": host_uid, "authorized_keys_policy_sha256": plan["authorized_keys_policy_sha256"],
                 "authorizations": entries}
     def probe(entries, environment):
         return {"host": host(entries), "new_key_fingerprint_sha256": new, "environment": "production",
@@ -107,6 +107,17 @@ def test_complete_and_prefix_match_only_never_grant_authority():
             assert result["credential_custody"]=="NO_VERIFICADO"
             for k in ("automatic_go","release_authority","runtime_authority","mutation_authority"):
                 assert result[k] is False
+
+@pytest.mark.parametrize("uid", [1001, 0, -1, True, 1000.0, "1000", None])
+def test_exact_fixed_account_uid_rejects_coherently_resealed_chain(uid):
+    # Change both the external plan and every host observation, then reseal
+    # all receipt/anchor digests. The physical guest contract is still UID 1000.
+    plan, facts = fixture(host_uid=uid)
+    with pytest.raises(rotation.RotationHold, match="ROTATION_EXTERNAL_PLAN"):
+        verify(plan, facts)
+    with pytest.raises(rotation.RotationHold, match="ROTATION_EXTERNAL_PLAN"):
+        verify(plan, [])
+
 
 @pytest.mark.parametrize("index,key,new_value",[
     (0,"security_cutover_approved",False),(0,"legacy_routes_quiescent",False),(0,"legacy_routes_frozen",False),

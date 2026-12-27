@@ -283,7 +283,7 @@ class PaperSelectionCore:
             "capacity": str(self.capacity_path)})
 
     def _metadata(self, at, since):
-        from rc6_workspace_identity_contract import checked_path, identity_from_connection
+        from rc6_workspace_identity_contract import checked_path, identity_from_connection, exact_paper_ledger_zero
         expected = checked_path(self.database).stat()
         c = sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True, timeout=.005)
         c.row_factory = sqlite3.Row
@@ -292,8 +292,7 @@ class PaperSelectionCore:
             end = time.monotonic() + .75
             c.set_progress_handler(lambda: int(time.monotonic() > end), 1000)
             c.execute("BEGIN")
-            safety = c.execute("SELECT mode,real_orders_sent FROM observer_state WHERE id=1").fetchone()
-            if safety is None or tuple(safety) != ("PRODUCTION_PAPER", 0):
+            if not exact_paper_ledger_zero(c):
                 raise ValueError("PAPER_SELECTION_LEDGER_SAFETY_INVALID")
             dataset = identity_from_connection(c)["dataset_id"]
             info = self.database.stat()

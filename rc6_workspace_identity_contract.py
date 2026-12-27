@@ -48,6 +48,22 @@ def artifact_root_for_path(path):
     return _artifact_root_for_checked_path(checked_path(path))
 
 
+def exact_paper_ledger_zero(connection):
+    """Verify the sole observer row in the caller's existing SQLite snapshot.
+
+    The returned storage class is the proof, not a coercion of a missing or
+    malformed value. LIMIT 2 is sufficient to reject ambiguous cardinality,
+    including a second row with a different ID. No transaction or schema
+    changes are made by this read predicate.
+    """
+    rows = connection.execute(
+        "SELECT id,mode,real_orders_sent FROM observer_state LIMIT 2"
+    ).fetchall()
+    return (len(rows) == 1 and type(rows[0][0]) is int and rows[0][0] == 1
+            and rows[0][1] == "PRODUCTION_PAPER"
+            and type(rows[0][2]) is int and rows[0][2] == 0)
+
+
 def identity_from_connection(connection):
     try:
         rows = connection.execute('SELECT * FROM paper_workspace').fetchall()

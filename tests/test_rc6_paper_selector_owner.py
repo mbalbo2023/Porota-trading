@@ -262,3 +262,47 @@ def test_live_trace_failure_remains_observability_only(tmp_path,monkeypatch):
     assert producer.last_live_selector_profile["selector_digest"]==digest(report)
     assert producer.last_live_selector_profile["profile"]["trace_state"]=="FAILED"
     assert EvidenceFiles(paper,payload_limit=4*1024**2).read(FILE)["sha256"]==digest(report)
+
+
+@pytest.mark.parametrize("boundary", ["owner", "publication"])
+@pytest.mark.parametrize("rows", [
+    [(1, "PRODUCTION_PAPER", 0.0)],
+    [(1.0, "PRODUCTION_PAPER", 0)],
+    [(1, "PRODUCTION_PAPER", 0), (1, "PRODUCTION_PAPER", 7)],
+    [(1, "PRODUCTION_PAPER", 0), (2, "PRODUCTION_PAPER", 7)],
+    [(2, "PRODUCTION_PAPER", 0)],
+    [],
+    [(1, "PRODUCTION_PAPER", None)],
+    [(1, "PRODUCTION_PAPER", "0")],
+    [(1, "PRODUCTION_PAPER", 1)],
+    [(1, "SIMULATION", 0)],
+])
+def test_exact_ledger_zero_required_by_selector_owner_and_publication(tmp_path, monkeypatch, rows, boundary):
+    from rc6_paper_selection_contract import ledger_source_identity
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, _ = make_store(tmp_path, count=1)
+    producer = PaperSelectionCore(store.path, evidence_root=root(store.path), source_roots=[])
+    with sqlite3.connect(store.path) as db:
+        db.execute("DROP TABLE observer_state")
+        db.execute("CREATE TABLE observer_state(id, mode, real_orders_sent)")
+        db.executemany("INSERT INTO observer_state VALUES(?,?,?)", rows)
+    check = (lambda: producer._metadata(PRE, PRE.isoformat())) if boundary == "owner" else (
+        lambda: ledger_source_identity(store.path))
+    with pytest.raises(ValueError, match="^PAPER_SELECTION_LEDGER_SAFETY_INVALID$"):
+        check()
+
+
+def test_exact_ledger_zero_integer_affinity_preserves_selector_identity(tmp_path, monkeypatch):
+    from rc6_paper_selection_contract import ledger_source_identity
+    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
+    store, _ = make_store(tmp_path, count=1)
+    producer = PaperSelectionCore(store.path, evidence_root=root(store.path), source_roots=[])
+    expected = ledger_source_identity(store.path)
+    assert producer._metadata(PRE, PRE.isoformat()) == (expected, [])
+    with sqlite3.connect(store.path) as db:
+        # Exactly convertible values are canonically stored as INTEGER; the
+        # ledger can attest that storage class, not the original writer type.
+        db.execute("UPDATE observer_state SET real_orders_sent=?", (0.0,))
+        assert db.execute("SELECT typeof(id), typeof(real_orders_sent) FROM observer_state").fetchone() == ("integer", "integer")
+    assert ledger_source_identity(store.path) == expected
+    assert producer._metadata(PRE, PRE.isoformat()) == (expected, [])
