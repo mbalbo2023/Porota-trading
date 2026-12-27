@@ -282,3 +282,15 @@ pines, cambiar el locale o inyectar `LC_CTYPE`. Catálogo y digest de workflow
 reconciliados. Este arreglo no relaja UID/capabilities, aislamiento de red,
 custodia de dependencias ni quórum; no autoriza Predeploy, imagen, artifact,
 Deploy o verificación física.
+
+## Source-only CI — diagnóstico RED acotado (prevención)
+
+ERROR sistémico: el subprocess paralelo ya preservaba razones y casos
+estáticos, pero el entrypoint source-only y el wrapper los colapsaban en
+RED genérico. FIX/GUARD: contrato RED versionado, razón del enum existente,
+casos estáticos declarados en el árbol Git exacto, coordenadas acotadas al
+archivo, scan estructurado validado, límite de tamaño y revalidación en el
+wrapper. Salida malformada, duplicada, mezclada, paramétrica o sobredimensionada
+queda RED genérico; nunca se retransmiten stderr/stdout crudos, traceback,
+JUnit, parámetros de casos ni valores de credenciales. Un diagnóstico RED
+no es quórum y no proporciona admisión de artifact ni autorización.

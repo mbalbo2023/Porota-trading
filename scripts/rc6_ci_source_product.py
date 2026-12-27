@@ -263,8 +263,19 @@ def run(repo, sha, tree):
                               "--repo", str(repo), "--shards", "16", "--output-junit", str(junit)],
                        timeout=3600)
         # No raw output or JUnit leaves the private runner.
-        require(result.returncode == 0 and len(result.stdout) <= 256 * 1024,
-                "SOURCE_PRODUCT_RUNNER_RED")
+        if result.returncode != 0:
+            # Revalidate the bounded child receipt against the exact source;
+            # never relay raw output or treat a red diagnostic as quorum.
+            try:
+                require(result.returncode == 2 and not result.stdout.strip(),
+                        "SOURCE_PRODUCT_RUNNER_RED")
+                diagnostic = parallel.parse_source_red_diagnostic(result.stderr, repo, sha, tree)
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+                raise SourceProductRed("SOURCE_PRODUCT_RUNNER_RED") from None
+            print(parallel.SOURCE_RED_PREFIX + json.dumps(diagnostic, sort_keys=True, separators=(",", ":")),
+                  file=sys.stderr)
+            raise SourceProductRed("SOURCE_PRODUCT_RUNNER_RED")
+        require(len(result.stdout) <= 256 * 1024, "SOURCE_PRODUCT_RUNNER_RED")
         lines = result.stdout.splitlines()
         require(len(lines) == 1 and lines[0].startswith("RC6_PARALLEL_PILOT="),
                 "SOURCE_PRODUCT_QUORUM_INVALID")

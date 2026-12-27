@@ -151,6 +151,176 @@ class ParallelRunnerRed(ValueError):
         super().__init__("RC6_PARALLEL_RUNNER_RED")
 
 
+
+SOURCE_RED_PREFIX = "RC6_SOURCE_PRODUCT_DIAGNOSTIC="
+SOURCE_RED_MAX_BYTES = 256 * 1024
+
+
+def _source_diagnostic(repo, tree, value):
+    """Canonical public RED fields only; verify paths/names in the frozen Git tree."""
+    import ast
+
+    def deny():
+        raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
+
+    cache = {}
+    declared = {}
+
+    def source(path):
+        if (type(path) is not str or not re.fullmatch(r"[A-Za-z0-9_./-]{1,220}\.py", path)
+                or Path(path).is_absolute() or ".." in Path(path).parts):
+            deny()
+        if path not in cache:
+            result = subprocess.run(["git", "show", f"{tree}:{path}"], cwd=repo,
+                                    capture_output=True, timeout=10, check=False)
+            if result.returncode or len(result.stdout) > 4 * 1024**2:
+                deny()
+            try:
+                text = result.stdout.decode("utf-8")
+            except UnicodeError:
+                deny()
+            cache[path] = text
+        return cache[path]
+
+    def module(path):
+        if not isinstance(path, str) or not path.startswith("tests/"):
+            deny()
+        source(path)
+        return path
+
+    def identities(values):
+        if type(values) is not list or len(values) > FAILED_TEST_BASE_LIMIT:
+            deny()
+        if len(set(v for v in values if type(v) is str)) != len(values):
+            deny()
+        for value in values:
+            if _safe_test_base(value) is None:
+                deny()
+            path, name = value.split("::", 1)
+            if path not in declared:
+                try:
+                    nodes = ast.parse(source(path)).body
+                except SyntaxError:
+                    deny()
+                declared[path] = {node.name for node in nodes
+                                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            if name not in declared[path]:
+                deny()
+        return values
+
+    def details(rows, bases):
+        if type(rows) is not list or len(rows) > FAILED_TEST_BASE_LIMIT:
+            deny()
+        clean = _public_test_details(rows, bases)
+        if clean != rows:
+            deny()
+        for row in clean:
+            for prefix in ("source", "origin", "cause_origin"):
+                key = prefix + "_file"
+                if key in row and row[prefix + "_line"] > len(source(row[key]).splitlines()):
+                    deny()
+        return clean
+
+    base_keys = {"schema", "status", "source_sha", "source_tree_sha", "reason",
+                 "artifact_admission", "automatic_go"}
+    optional = {"failure_module", "last_active_module", "process_exit_code",
+                "failed_test_bases", "failed_test_bases_truncated", "test_failure_details",
+                "diagnostic_scan", "diagnostic_truncated"}
+    if (type(value) is not dict or not base_keys <= set(value) <= base_keys | optional
+            or value["schema"] != "rc6.source-product-red.v1" or value["status"] != "RED"
+            or not re.fullmatch(r"[0-9a-f]{40}", value.get("source_sha", ""))
+            or value["source_tree_sha"] != tree
+            or not re.fullmatch(r"[0-9a-f]{40}", tree)
+            or type(value["reason"]) is not str or value["reason"] not in ParallelRunnerRed.REASONS
+            or value["artifact_admission"] is not False or value["automatic_go"] is not False):
+        deny()
+    for name in ("failure_module", "last_active_module"):
+        if name in value:
+            module(value[name])
+    if "process_exit_code" in value and (type(value["process_exit_code"]) is not int
+                                         or not -255 <= value["process_exit_code"] <= 255):
+        deny()
+    for name in ("failed_test_bases_truncated", "diagnostic_truncated"):
+        if name in value and type(value[name]) is not bool:
+            deny()
+    bases = identities(value.get("failed_test_bases", []))
+    details(value.get("test_failure_details", []), bases)
+    if "diagnostic_scan" in value:
+        scan = value["diagnostic_scan"]
+        if (type(scan) is not dict or set(scan) != {"schema", "status", "complete",
+                "shard_count", "attempted_shards", "subsets"}
+                or scan["schema"] != "rc6.ci.red-diagnostic-scan.v1" or scan["status"] != "RED"
+                or type(scan["complete"]) is not bool or type(scan["shard_count"]) is not int
+                or not 1 <= scan["shard_count"] <= 16 or type(scan["attempted_shards"]) is not int
+                or not 1 <= scan["attempted_shards"] <= scan["shard_count"]
+                or type(scan["subsets"]) is not list or not 1 <= len(scan["subsets"]) <= 32):
+            deny()
+        seen = set()
+        for row in scan["subsets"]:
+            base = {"index", "scope", "status"}
+            red = {"reason", "completed_failed_subset", "failed_test_bases",
+                   "failed_test_bases_truncated", "test_failure_details"}
+            if (type(row) is not dict or row.get("status") not in ("PASS", "RED")
+                    or set(row) != (base | red if row["status"] == "RED" else base)
+                    or type(row["index"]) is not int or not 0 <= row["index"] < scan["shard_count"]
+                    or row["scope"] not in ("ALL", "ACTIVE", "ARCHIVE_FIXTURES")
+                    or (row["index"], row["scope"]) in seen):
+                deny()
+            seen.add((row["index"], row["scope"]))
+            if row["status"] == "RED":
+                if (type(row["reason"]) is not str or row["reason"] not in ParallelRunnerRed.REASONS
+                        or type(row["completed_failed_subset"]) is not bool
+                        or type(row["failed_test_bases_truncated"]) is not bool
+                        or (scan["complete"] and not row["completed_failed_subset"])):
+                    deny()
+                details(row["test_failure_details"], identities(row["failed_test_bases"]))
+        if (len({i for i, _ in seen}) != scan["attempted_shards"]
+                or (scan["complete"] and scan["attempted_shards"] != scan["shard_count"])
+                or not any(row["status"] == "RED" for row in scan["subsets"])):
+            deny()
+    if len(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()) > SOURCE_RED_MAX_BYTES:
+        deny()
+    return value
+
+
+def source_red_diagnostic(error, repo, sha, tree):
+    """Emit only independently checked static diagnostics, never exception text."""
+    reason = error.reason if isinstance(error, ParallelRunnerRed) else "UNVERIFIED"
+    fixed = {"schema": "rc6.source-product-red.v1", "status": "RED",
+             "source_sha": sha, "source_tree_sha": tree, "reason": reason,
+             "artifact_admission": False, "automatic_go": False}
+    value = dict(fixed)
+    if isinstance(error, ParallelRunnerRed):
+        for name in ("failure_module", "last_active_module", "process_exit_code",
+                     "failed_test_bases", "failed_test_bases_truncated", "test_failure_details",
+                     "diagnostic_scan"):
+            data = getattr(error, name)
+            if data is not None and data != []:
+                value[name] = data
+    try:
+        return _source_diagnostic(repo, tree, value)
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+        # Corrupt/oversized diagnostics never swallow the typed RED or
+        # synthesize a success/quorum. Do not echo unvalidated details.
+        return _source_diagnostic(repo, tree, {**fixed, "diagnostic_truncated": True})
+
+
+def parse_source_red_diagnostic(stderr, repo, sha, tree):
+    if type(stderr) is not str or len(stderr.encode()) > SOURCE_RED_MAX_BYTES + len(SOURCE_RED_PREFIX) + 1:
+        raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
+    lines = stderr.splitlines()
+    if len(lines) != 1 or not lines[0].startswith(SOURCE_RED_PREFIX):
+        raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
+        return result
+    value = json.loads(lines[0][len(SOURCE_RED_PREFIX):], object_pairs_hook=unique)
+    if type(value) is not dict or value.get("source_sha") != sha:
+        raise ValueError("SOURCE_RED_DIAGNOSTIC_INVALID")
+    return _source_diagnostic(repo, tree, value)
+
 def _red(reason="UNVERIFIED", *, failure_module=None,
          last_active_module=None, process_exit_code=None,
          internal_error=None, failed_test_base=None,
@@ -1023,7 +1193,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.source_engineering:
             from scripts import rc6_dual_suite_plan as dual
-            retired = dual.source_engineering_retired(args.repo)
+            try:
+                retired = dual.source_engineering_retired(args.repo)
+            except (ValueError, OSError):
+                raise _red("TEST_POLICY_INVALID") from None
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
                         shard_count=args.shards, max_workers=1, output_junit=args.output_junit,
                         retired_nodeids=retired, sdk_profiles=True)
@@ -1033,8 +1206,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             proof = run(args.source_sha, args.source_tree_sha, repo=args.repo,
                         shard_count=args.shards, output_junit=args.output_junit)
-    except (ParallelRunnerRed, OSError, ValueError):
-        print("RC6_PARALLEL_PILOT=RED|automatic_go=NO", file=sys.stderr)
+    except (ParallelRunnerRed, OSError, ValueError) as error:
+        if args.source_engineering:
+            try:
+                receipt = source_red_diagnostic(error, args.repo, args.source_sha, args.source_tree_sha)
+                print(SOURCE_RED_PREFIX + json.dumps(receipt, separators=(",", ":"), sort_keys=True),
+                      file=sys.stderr)
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+                print("RC6_PARALLEL_PILOT=RED|automatic_go=NO", file=sys.stderr)
+        else:
+            print("RC6_PARALLEL_PILOT=RED|automatic_go=NO", file=sys.stderr)
         return 2
     print("RC6_PARALLEL_PILOT=" + json.dumps(proof, separators=(",", ":"), sort_keys=True))
     return 0

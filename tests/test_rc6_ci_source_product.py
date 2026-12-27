@@ -174,3 +174,103 @@ def test_actual_ci_env_i_cpython_locale_does_not_inject_an_unlisted_key():
     assert launch(envargs.replace("LC_ALL=C.UTF-8 LANG=C.UTF-8", "")).returncode != 0
     assert launch(envargs.replace("LANG=C.UTF-8", "LANG=C")).returncode != 0
     assert launch(envargs.replace("LANG=C.UTF-8", "LANG=C.UTF-8 LC_CTYPE=C.UTF-8")).returncode != 0
+
+
+def _native_source_diagnostic():
+    import subprocess
+    repo = Path(__file__).resolve().parents[1]
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+    base = "tests/test_rc6_ci_source_product.py::test_socket_environment_failure_is_red_not_skip"
+    detail = {"test_base": base, "exception_type": "AssertionError", "phase": "call",
+              "source_file": "tests/test_rc6_ci_source_product.py", "source_line": 1}
+    error = guard.parallel.ParallelRunnerRed("SHARD_PYTEST_NONZERO", failed_test_base=base,
+                                            completed_failed_subset=True,
+                                            test_failure_details=[detail])
+    error.diagnostic_scan = {"schema": "rc6.ci.red-diagnostic-scan.v1", "status": "RED",
+                             "complete": True, "shard_count": 1, "attempted_shards": 1,
+                             "subsets": [{"index": 0, "scope": "ACTIVE", "status": "RED",
+                                          "reason": error.reason, "completed_failed_subset": True,
+                                          "failed_test_bases": [base], "failed_test_bases_truncated": False,
+                                          "test_failure_details": [detail]}]}
+    return repo, tree, error, base
+
+
+def test_source_cli_and_wrapper_preserve_static_typed_red_without_raw_output(tmp_path, monkeypatch, capsys):
+    import json
+    repo, tree, error, base = _native_source_diagnostic()
+    monkeypatch.setattr(guard.dual, "source_engineering_retired", lambda _: [])
+    def red(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(guard.parallel, "run", red)
+    argv = ["--source-engineering", "--source-sha", SHA, "--source-tree-sha", tree,
+            "--repo", str(repo), "--shards", "16", "--output-junit", str(tmp_path / "unused.xml")]
+    assert guard.parallel.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    value = guard.parallel.parse_source_red_diagnostic(captured.err, repo, SHA, tree)
+    assert value["reason"] == "SHARD_PYTEST_NONZERO"
+    assert value["failed_test_bases"] == [base]
+    assert value["diagnostic_scan"]["complete"] is True
+    assert value["test_failure_details"][0]["exception_type"] == "AssertionError"
+    assert value["artifact_admission"] is False
+
+    monkeypatch.setattr(guard, "preflight", lambda *args: tmp_path)
+    monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
+        returncode=2, stdout="", stderr=captured.err))
+    with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
+        guard.run(repo, SHA, tree)
+    wrapper = capsys.readouterr()
+    assert wrapper.out == ""
+    assert guard.parallel.parse_source_red_diagnostic(wrapper.err, repo, SHA, tree) == value
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda d: d.update(reason="PRIVATE_UNVALIDATED_REASON"),
+    lambda d: d.update(source_sha="f"*40),
+    lambda d: d.update(failed_test_bases=["tests/test_rc6_ci_source_product.py::test_secret_not_a_real_function"]),
+    lambda d: d.update(failed_test_bases=["tests/test_rc6_ci_source_product.py::test_socket_environment_failure_is_red_not_skip[SECRET]"]),
+    lambda d: d.update(raw_trace="PRIVATE_NOT_PUBLIC"),
+    lambda d: d["test_failure_details"][0].update(source_line=999999),
+    lambda d: d["diagnostic_scan"]["subsets"].append(d["diagnostic_scan"]["subsets"][0]),
+    lambda d: d["diagnostic_scan"]["subsets"][0].update(completed_failed_subset=False),
+    lambda d: d["diagnostic_scan"]["subsets"][0].update(raw_stdout="SECRET"),
+    lambda d: d["diagnostic_scan"].update(attempted_shards=2),
+    lambda d: d["diagnostic_scan"]["subsets"][0].update(scope="SECRET"),
+])
+def test_malformed_child_diagnostics_rejected_not_echoed(tmp_path, monkeypatch, capsys, mutation):
+    import json
+    repo, tree, error, _ = _native_source_diagnostic()
+    value = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    mutation(value)
+    stderr = guard.parallel.SOURCE_RED_PREFIX + json.dumps(value)
+    monkeypatch.setattr(guard, "preflight", lambda *args: tmp_path)
+    monkeypatch.setattr(guard, "quiet", lambda *args, **kwargs: SimpleNamespace(
+        returncode=2, stdout="", stderr=stderr))
+    with pytest.raises(guard.SourceProductRed, match="SOURCE_PRODUCT_RUNNER_RED"):
+        guard.run(repo, SHA, tree)
+    assert capsys.readouterr().err == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_diagnostic_extra_raw_line_and_duplicate_json_are_rejected():
+    import json
+    repo, tree, error, _ = _native_source_diagnostic()
+    value = guard.parallel.source_red_diagnostic(error, repo, SHA, tree)
+    raw = json.dumps(value)
+    for payload in (raw + "\nSECRET_RAW_LINE",
+                    raw[:-1] + ',"reason":"UNVERIFIED"}',
+                    "x" * (guard.parallel.SOURCE_RED_MAX_BYTES + 1)):
+        with pytest.raises(ValueError):
+            guard.parallel.parse_source_red_diagnostic(
+                guard.parallel.SOURCE_RED_PREFIX + payload, repo, SHA, tree)
+
+
+def test_invalid_producer_detail_degrades_to_typed_red_not_success():
+    repo, tree, error, _ = _native_source_diagnostic()
+    error.test_failure_details[0]["source_line"] = 999999
+    assert guard.parallel.source_red_diagnostic(error, repo, SHA, tree) == {
+        "schema": "rc6.source-product-red.v1", "status": "RED",
+        "source_sha": SHA, "source_tree_sha": tree, "reason": "SHARD_PYTEST_NONZERO",
+        "artifact_admission": False, "automatic_go": False, "diagnostic_truncated": True,
+    }
