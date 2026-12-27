@@ -1,0 +1,187 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index f99e72cc..697a5388 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -95,6 +95,14 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
+   BYMA/A3/ROFEX sólo complementan con evidencia nativa válida. No iniciar,
+   autorizar ni recurrir a proveedores retirados. La procedencia histórica no
+   constituye autoridad operativa. No alterar servicios ajenos al ownership.
++- PPI y PPI Watch están retirados del alcance operativo por decisión vigente
++  del propietario: no reactivarlos ni exigir su presencia como gate. Los
++  nombres y campos PPI conservados en recibos, fixtures, código archivado o
++  históricos mantienen únicamente su significado de compatibilidad. Un
++  marcador `ppi_watch_touched=false` prueba no intervención, no una
++  enumeración física de ausencia. Market Watch READ_ONLY de GitHub y sus
++  controles de cadencia son componentes distintos; evaluar su vigencia por
++  función y evidencia antes de sustituirlos o retirarlos.
+ - FIX-FORWARD ONLY: no rollback de runtime.
+ - GitHub y GitHub Actions son el control normal. SSH/manual es break-glass;
+   Codespaces no es el entorno operativo. Evitar tareas manuales rutinarias para
+diff --git a/README.md b/README.md
+index d79cb17f..1c9c9751 100644
+--- a/README.md
++++ b/README.md
+@@ -33,5 +33,10 @@ estado: [Actions](https://github.com/mbalbo2023/Porota-trading/actions),
+ [continuidad](https://github.com/mbalbo2023/Porota-trading/issues/1093) y
+ [ownership](https://github.com/mbalbo2023/Porota-trading/issues/980).
+ 
+-PPI Watch queda fuera del alcance. Los cambios son fix-forward; la documentación
+-por sí sola no instala servicios ni autoriza operaciones reales.
++IOL REST es la integración operativa de mercado. PPI y PPI Watch fueron
++retirados del alcance operativo por decisión del propietario; no se reactivan
++ni se requieren para validar un release. Sus referencias históricas y campos
++de compatibilidad no prueban un proceso activo. Market Watch READ_ONLY de
++GitHub es un monitor distinto. Los cambios son fix-forward; la documentación
++por sí sola no instala servicios, acredita ausencias físicas ni autoriza
++operaciones reales.
+diff --git a/docs/HF6_CONTRACT_EVIDENCE_POLICY.md b/docs/HF6_CONTRACT_EVIDENCE_POLICY.md
+index acbebe72..55407ab8 100644
+--- a/docs/HF6_CONTRACT_EVIDENCE_POLICY.md
++++ b/docs/HF6_CONTRACT_EVIDENCE_POLICY.md
+@@ -4,6 +4,12 @@ Referencia técnica de identidad y procedencia. Las instrucciones de trabajo
+ están en [AGENTS.md](../AGENTS.md); este documento no acredita readiness ni
+ establece pasos de despliegue adicionales.
+ 
++La nomenclatura de estados PPI que sigue pertenece al contrato HF6 histórico
++y se conserva para interpretar sus recibos, sin redefinir los flags ni exigir
++soporte de un proveedor retirado. La autoridad operativa actual es IOL REST,
++según AGENTS y el runbook. Los requisitos generales de procedencia financiera
++y evidencia de cauciones siguen siendo válidos.
++
+ Every financial field used to make a PAPER instrument operable must retain provider, field, and timestamp provenance. Search results or ticker parsing do not constitute a financial contract. Unsupported or undocumented fields remain fail-closed.
+ 
+ Status ownership:
+diff --git a/docs/RUNBOOK.md b/docs/RUNBOOK.md
+index f2a540a5..12cb280b 100644
+--- a/docs/RUNBOOK.md
++++ b/docs/RUNBOOK.md
+@@ -88,8 +88,11 @@ acceso y cualquier migración inicial de datos se realizan en su scope separado
+ por Actions, con privilegios acotados cuando sean necesarios; las credenciales
+ nunca van en el repo o en sus recibos públicos.
+ 
+-PPI Watch, otros servicios, volúmenes y datos ajenos permanecen fuera del scope.
+-La coexistencia debe comprobarse antes de sustituir el runtime de Porota.
++Otros servicios, volúmenes y datos ajenos permanecen fuera del scope. PPI y
++PPI Watch están retirados del alcance operativo por decisión del propietario:
++no reinstalarlos, reactivarlos ni exigir su presencia como condición de release.
++La propiedad de los recursos debe comprobarse antes de sustituir el runtime de
++Porota; un recibo de no intervención no demuestra por sí solo ausencia física.
+ 
+ ## 5. Promover y verificar
+ 
+@@ -145,7 +148,10 @@ stream/REST y contrato nativo. Toda simulación conserva origen y fecha.
+ 
+ El procedimiento PPI Current/Book anterior se preserva en el
+ [SHA histórico](https://github.com/mbalbo2023/Porota-trading/blob/f7cdd37b0c8d73d7ad56a4572742714acb1141d3/docs/RUNBOOK.md#7-ppi-currentbook--una-sesión-y-evidencia-por-instrumento);
+-no describe el camino operativo actual. PPI Watch queda fuera del alcance.
++no describe el camino operativo actual. Los campos y recibos históricos PPI
++conservan su semántica de compatibilidad, no constituyen una autoridad de
++mercado vigente. PPI Watch está retirado; el monitor GitHub Market Watch
++READ_ONLY y sus controles de cadencia son independientes de ese retiro.
+ Este apartado no certifica por sí solo configuración del host ni rueda abierta.
+ 
+ ## 8. Evidencia, incidentes y cierre
+diff --git a/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md b/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
+index c19ae444..138b32ee 100644
+--- a/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
++++ b/docs/RUNTIME_EVIDENCE_CHANNEL_RC6.md
+@@ -4,7 +4,9 @@ Technical reference for the existing evidence producer and consumer. The
+ deployment procedure is [RUNBOOK.md](RUNBOOK.md). Verify the relevant source
+ and current receipts before relying on a service or publisher described below;
+ this reference does not establish that it is installed or active, and does not
+-require installing this channel for an unrelated task.
++require installing this channel for an unrelated task. The channel retains
++legacy PPI-specific projections and wire fields for compatibility. It is not the
++native IOL instrument-readiness authority of the current PAPER release.
+ 
+ ## Contract
+ 
+@@ -39,10 +41,12 @@ in force.
+   route is not blocked, or the route-call state is not evidenced as
+   `NOT_CALLED`/`BLOCKED`.
+ 
+-PPI Watch remains a separate owner and is never mutated. Its evidence contract
+-is versioned in `ops/policy/host-control-plane-reconciliation-v2.json`. The
+-repository currently has no authoritative PPI Watch systemd unit name and does
+-not assert that such a unit must be absent. Consequently:
++PPI and PPI Watch are retired from the operational scope by the owner's current
++decision. Do not install, activate or require them for IOL PAPER readiness or a
++release. This is distinct from GitHub Market Watch READ_ONLY and its schedule
++monitors. The legacy PPI Watch evidence contract in
++`ops/policy/host-control-plane-reconciliation-v2.json` and its existing wire
++states are preserved unchanged for compatibility:
+ 
+ - one exact unit can be `VERIFIED_READ_ONLY` only when a future versioned
+   contract names it and read-only checks prove it enabled, active and hashed;
+@@ -50,20 +54,30 @@ not assert that such a unit must be absent. Consequently:
+ - multiple matches are `AMBIGUOUS`;
+ - enumeration, permissions or metadata failures are `NO_VERIFICADO`;
+ - absence can be `VERIFIED_ABSENT` only if a versioned contract explicitly
+-  changes the presence expectation to `ABSENT`.
+-
+-An instrument can be `READY_PAPER` only with a PPI-primary identity, fresh PPI
+-evidence, an AVAILABLE catalog row, an explicit `READY_PAPER_*` capability,
+-no ambiguity and exactly one coherent candidate-ledger row. Unknown freshness
+-never becomes READY. IOL/BYMA/A3/ROFEX are complementary only and cannot
+-replace the PPI identity.
+-
++  changes the presence expectation to `ABSENT` and an authorized read-only
++  enumeration proves zero matches.
++
++An unqueried or untouched flag proves its stated scope, not absence. For
++example, Deploy #322 reports `ppi_watch_queried=false` and
++`ppi_watch_touched=false`; it does not claim a global PPI Watch enumeration.
++Do not reinterpret those fields or require a synthetic GREEN result.
++
++For the current RC6 release, readiness is determined by the native IOL identity,
++family-specific source and freshness contracts, and its own PAPER ledger and
++gates. Historical data, ambiguous identities and unknown freshness cannot grant
++READY. BYMA/A3/ROFEX may complement IOL with verified native evidence; PPI
++history is preserved without operational authority.
++
++The legacy channel's `READY_PAPER`/PPI-primary identity checks in
++`ops_runtime_evidence_rc6.py` describe the audited historical PPI contract;
++do not treat that projection as the current IOL gate or reinterpret its values.
+ `candidate_universe` remains a legacy ticker/family/market summary so existing
+ read-only consumers keep their schema. Reconciliation rebuilds it inside the
+ caller's transaction: identities removed or reclassified in the catalog cannot
+ survive as ghosts. `can_simulate=1` is allowed only when the summary maps to one
+-complete, fresh PPI-primary identity with no retry ambiguity. Catalog status and
+-capability remain visible for historical consumers even when this gate is zero.
++complete, fresh PPI-primary identity with no retry ambiguity under that legacy
++contract. Catalog status and capability remain visible for historical consumers
++even when this gate is zero.
+ 
+ The bundle reports `catalog_rows` and `candidate_rows` separately. The legacy
+ `ledger_rows` field is retained as a compatibility alias for `candidate_rows`;
+@@ -73,6 +87,9 @@ RCA without exposing provider payloads.
+ 
+ ### Per-instrument evidence
+ 
++The following names and meanings belong to the existing compatibility wire
++schema; they do not introduce new operational dependencies on PPI.
++
+ - `identity.settlement` is the normalized key. `catalog.settlement_source`
+   reports `PPI_FIELD`, `REQUEST_CANDIDATE` or `NO_VERIFICADO` for every key.
+   `catalog.ppi_settlement_literal` carries a safe native literal when known.
+@@ -123,4 +140,6 @@ implicitly install or enable this channel.
+ Merely merging this code does not prove that a current runtime bundle exists.
+ After a change to the producer or publisher, verify the affected behavior and
+ its pinned evidence. Unrelated releases do not require reinstalling this
+-channel or repeating its historical checks. PPI Watch remains untouched.
++channel or repeating its historical checks. PPI Watch is retired from the
++operational scope; preserve its historical receipt schema without reactivation
++or an unsupported claim of physical absence.
+diff --git a/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md b/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
+index afdd289b..f30323e5 100644
+--- a/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
++++ b/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
+@@ -38,7 +38,7 @@ manuales/externos y probar equivalencia, integridad y colección antes de retira
+    12 QA contienen el nombre anterior. Verificar que el ref viejo no pueda promover.
+ 3. Cinco workflows cron del main anterior figuran active (a386, a617, a627,
+    market-watch-readonly, schedule-watchdog). Inventariar dependencias; no
+-   ejecutar ni reactivar; no tocar PPI Watch.
++   ejecutar ni reactivar; PPI retirado, no reactivar rutas legacy ni PPI Watch.
+ 4. Comprobar protección, exactitud SHA/árbol, autoridad y mutex sin cancelación.
+    Verificar rama anterior con custodia antes de retiro; no dos rutas de promote.
+ 5. Poda únicamente con ancestry, PR, evidencia, consumidores y ownership

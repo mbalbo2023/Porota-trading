@@ -1,0 +1,492 @@
+diff --git a/.github/workflows/porota-deploy-v2-promote.yml b/.github/workflows/porota-deploy-v2-promote.yml
+index 0f16f9dc..bb8cf963 100644
+--- a/.github/workflows/porota-deploy-v2-promote.yml
++++ b/.github/workflows/porota-deploy-v2-promote.yml
+@@ -176,10 +176,15 @@ jobs:
+           if [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+             candidate_tree="$(git rev-parse "$CANDIDATE_SHA^{tree}" 2>/dev/null || true)"
+           fi
++          product_head=""
++          if [[ "$(git rev-parse HEAD 2>/dev/null || true)" == "$GITHUB_SHA" ]]; then
++            product_head="$GITHUB_SHA"
++          fi
+           python3 -B -m scripts.rc6_rca_workflow_observation --kind deploy \
+             --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --jobs "$report/jobs.json" \
+             --receipt "$RUNNER_TEMP/porota/runtime.json" --source "$CANDIDATE_SHA" \
+-            --tree "$candidate_tree" --download "$RUNNER_TEMP/porota/download.json" > "$report/rca.json"
++            --tree "$candidate_tree" --job-head "$product_head" \
++            --download "$RUNNER_TEMP/porota/download.json" > "$report/rca.json"
+           rm -f "$report/jobs.json"
+ 
+       - name: Preserve sanitized runtime RCA diagnostic (not a release artifact)
+diff --git a/.github/workflows/porota-predeploy-v2.yml b/.github/workflows/porota-predeploy-v2.yml
+index 0a2630e7..afb940aa 100644
+--- a/.github/workflows/porota-predeploy-v2.yml
++++ b/.github/workflows/porota-predeploy-v2.yml
+@@ -371,7 +371,8 @@ jobs:
+           python3 -B -m scripts.rc6_rca_workflow_observation --kind predeploy \
+             --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --jobs "$report/jobs.json" \
+             --receipt "${RELEASE_DIR:-/nonexistent}/code-tests.json" --source "$CANDIDATE_SHA" \
+-            --tree "${CANDIDATE_TREE_SHA:-}" --image "${IMAGE_ID:-}" > "$report/rca.json"
++            --tree "${CANDIDATE_TREE_SHA:-}" --job-head "$CANDIDATE_SHA" \
++            --image "${IMAGE_ID:-}" > "$report/rca.json"
+           rm -f "$report/jobs.json"
+ 
+       - name: Preserve sanitized RCA diagnostic (not a release artifact)
+diff --git a/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md b/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
+index 833af9d4..c2a6948a 100644
+--- a/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
++++ b/docs/audit/RC6_323_RCA_TYPED_LEARNING_2026-12-26.md
+@@ -146,6 +146,31 @@ El primer run real de este bridge, incluyendo recepción del artefacto, queda
+ NO_VERIFICADO hasta ejecutar el candidato. El registry revisado se amplía
+ mediante PR y defensa permanente, nunca mediante automerge ni auto-GO.
+ 
++### Defensa del scope de observación (patch local posterior a fc94ecd)
++
++El schema `rc6.rca.workflow-observation.v2` agrega alcance y custodia del
++recibo (incluso con cero eventos), y conserva `run_conclusion=NOT_OBSERVED`.
++El step ocurre antes del resultado final de workflow: un code-tests PASS no
++afirma que funcional, Dashboard, export o promoción terminen GREEN. El
++bridge obliga la correspondencia kind→schema, workflow_name y job/head SHA
++exactos; en Predeploy el head es candidato, en Promote es la revisión
++productiva checked-out y puede ser distinta del source del paquete.
++`LOCAL_RECEIPT_BOUND` expresa custodia de bytes locales, no autenticación
++independiente del artefacto (`NOT_ATTESTED_BY_BRIDGE`).
++
++Una instalación física saludable y un audit integral RED son estados
++distintos. Cuando el runtime.json registra integral_audit BLOQUEADO, se
++emiten incidentes UNKNOWN por checks fallidos allowlisted, o UNKNOWN
++genérico si la evidencia de fallo integral carece de desglose. Un host
++RED propagado al audit sin checks independientes no se cuenta dos veces.
++Ninguna coincidencia pasa a ser causalidad automáticamente.
++
++Consultar y conservar la conclusión del run completo, sumar otros
++recibos (funcional/dashboard/export), y recuperar el fichero original de
++un RED son tareas de revisión posterior separadas. Este patch no consulta
++conclusión futura, no modifica gates y queda DESARROLLADO hasta integración
++y prueba real en el próximo corte autorizado.
++
+ ### Lecciones y pendientes conservados
+ 
+ Conservar el principio ERROR → RCA → FIX → GUARD → TEST → EVIDENCIA.
+diff --git a/scripts/rc6_rca_typed_receipts.py b/scripts/rc6_rca_typed_receipts.py
+index abd24420..4b4d0f42 100644
+--- a/scripts/rc6_rca_typed_receipts.py
++++ b/scripts/rc6_rca_typed_receipts.py
+@@ -43,6 +43,9 @@ RUNNER_PHASES = frozenset({"SOURCE_PRECHECK_PENDING", "PYTEST_PRECHECK_PENDING",
+                            "PYTEST_FINAL_RECEIPT_ABSENT", "PYTEST_IN_PROGRESS",
+                            "GOVERNED_SHARD_QUORUM_REJECTED", "GOVERNED_SHARD_IN_PROGRESS"})
+ KNOWN_DEPLOY_PHASES = frozenset({key[0] for key in DEPLOY_SIGNATURES} | {"COMPLETE"})
++INTEGRAL_CHECKS = frozenset({"physical_and_initial_health", "installed_inventory",
++                             "critical_scheduler_bindings", "isolated_replay",
++                             "dashboard_playwright", "release_evidence"})
+ 
+ 
+ def _object(pairs):
+@@ -61,15 +64,10 @@ def _finite(value):
+     return number
+ 
+ 
+-def normalize(receipt_bytes: bytes, metadata: object) -> dict:
+-    """Purely parse one exact receipt. Reject malformed or mismatched evidence."""
+-    if not isinstance(metadata, dict) or set(metadata) != META_FIELDS:
+-        rca._reject()
++def decode_receipt(receipt_bytes: bytes) -> dict:
++    """Bounded strict decoder, shared by the adapter and workflow scope view."""
+     if not isinstance(receipt_bytes, bytes) or not 0 < len(receipt_bytes) <= MAX_RECEIPT_BYTES:
+         rca._reject()
+-    digest = hashlib.sha256(receipt_bytes).hexdigest()
+-    if digest != rca._hex(metadata["evidence_sha256"], 64):
+-        rca._reject()
+     try:
+         receipt = json.loads(receipt_bytes, object_pairs_hook=_object,
+                              parse_constant=lambda _: rca._reject(), parse_float=_finite)
+@@ -77,6 +75,42 @@ def normalize(receipt_bytes: bytes, metadata: object) -> dict:
+         rca._reject()
+     if not isinstance(receipt, dict) or receipt.get("schema") not in (DEPLOY, CODE_TESTS):
+         rca._reject()
++    return receipt
++
++
++def integral_audit(receipt: dict) -> tuple[str, tuple[str, ...]]:
++    """Only a bounded scope/state and allowlisted false predicates, never causes."""
++    phases = receipt.get("deployment_phases", {})
++    if not isinstance(phases, dict):
++        rca._reject()
++    if "integral_audit" not in phases:
++        return "NOT_OBSERVED", ()
++    row = phases["integral_audit"]
++    if not isinstance(row, dict):
++        rca._reject()
++    state = row.get("state")
++    if state not in ("BLOQUEADO", "VALIDADO_RUNTIME", "NO_VERIFICADO"):
++        rca._reject()
++    checks = row.get("checks", {})
++    if not isinstance(checks, dict) or any(
++            type(checks[k]) is not bool for k in checks if k in INTEGRAL_CHECKS):
++        rca._reject()
++    failed = tuple(sorted(k for k in INTEGRAL_CHECKS if checks.get(k) is False))
++    if state == "VALIDADO_RUNTIME" and failed:
++        rca._reject()
++    return state, failed
++
++
++def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | None = None) -> dict:
++    """Purely parse one exact receipt. Reject malformed or mismatched evidence."""
++    if not isinstance(metadata, dict) or set(metadata) != META_FIELDS:
++        rca._reject()
++    receipt = decode_receipt(receipt_bytes)
++    if expected_schema is not None and receipt["schema"] != expected_schema:
++        rca._reject()
++    digest = hashlib.sha256(receipt_bytes).hexdigest()
++    if digest != rca._hex(metadata["evidence_sha256"], 64):
++        rca._reject()
+     schema = receipt["schema"]
+     provenance = rca._receipt_provenance({"schema": schema, **{
+         key: metadata[key] for key in ("run_attempt", "job_id", "source_tree", "image_id")}})
+@@ -158,6 +192,17 @@ def normalize(receipt_bytes: bytes, metadata: object) -> dict:
+                                             row["reason"] if typed else "UNKNOWN", LEARNING))
+             if not events:
+                 events.append(event("deploy", phase, state))
++        integral_state, failed = integral_audit(receipt)
++        # Physical success and integral success are independent. A blocked
++        # audit of a physically installed release must never disappear into
++        # an empty RCA report. A host failure propagated into the final audit
++        # without independent failed checks is already represented above.
++        if integral_state == "BLOQUEADO":
++            if failed:
++                for check in failed:
++                    events.append(event("integral_" + check, "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
++            elif state in ("VALIDADO_RUNTIME", "DESPLEGADO"):
++                events.append(event("deploy_integral_audit", "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
+     return {"schema_version": 1, "events": events}
+ 
+ 
+diff --git a/scripts/rc6_rca_workflow_observation.py b/scripts/rc6_rca_workflow_observation.py
+index 43376b9a..b6e89998 100644
+--- a/scripts/rc6_rca_workflow_observation.py
++++ b/scripts/rc6_rca_workflow_observation.py
+@@ -1,4 +1,8 @@
+-"""Non-authoritative Actions bridge for the typed RCA receipt analyzer."""
++"""Non-authoritative, receipt-scoped Actions bridge for the typed RCA analyzer.
++
++This step executes before workflow conclusion. Final run outcome is deliberately
++not inferred from receipt status, job status, or number of matched signatures.
++"""
+ from __future__ import annotations
+ import argparse
+ from datetime import datetime, timezone
+@@ -11,11 +15,24 @@ from scripts import rc6_rca_typed_receipts as typed
+ 
+ JOB_NAMES = {"predeploy": "Exact artifact predeploy gate",
+              "deploy": "Promote the tested artifact and verify runtime"}
++WORKFLOW_NAMES = {"predeploy": "Porota Predeploy V2", "deploy": "Porota Deploy V2 Promote"}
++SCHEMAS = {"predeploy": typed.CODE_TESTS, "deploy": typed.DEPLOY}
++RUN_SCOPES = {"predeploy": "PREDEPLOY_V2", "deploy": "DEPLOY_V2_PROMOTE"}
++OBSERVATION_SCHEMA = "rc6.rca.workflow-observation.v2"
+ 
+ 
+-def metadata(*, kind, jobs, run, attempt, source, tree, image, receipt, observed_at):
++def metadata(*, kind, jobs, run, attempt, source, tree, image, receipt, observed_at, job_head_sha):
+     if kind not in JOB_NAMES or not isinstance(jobs, dict):
+         rca._reject()
++    run = rca._positive(run)
++    attempt = rca._positive(attempt, 10**6)
++    source = rca._hex(source, 40)
++    head = rca._hex(job_head_sha, 40)
++    # Pull-request job head is the candidate, not the synthetic merge SHA.
++    # Promote runs on the exact checked-out product revision; this SHA may
++    # differ from the candidate source of the downloaded immutable artifact.
++    if kind == "predeploy" and head != source:
++        rca._reject()
+     rows = jobs.get("jobs")
+     if not isinstance(rows, list):
+         rca._reject()
+@@ -23,16 +40,51 @@ def metadata(*, kind, jobs, run, attempt, source, tree, image, receipt, observed
+     if len(found) != 1:
+         rca._reject()
+     job = found[0]
+-    if job.get("run_id") != run or job.get("run_attempt") != attempt:
++    if (rca._positive(job.get("run_id")) != run
++            or rca._positive(job.get("run_attempt"), 10**6) != attempt
++            or job.get("workflow_name") != WORKFLOW_NAMES[kind]
++            or job.get("head_sha") != head):
+         rca._reject()
+-    return {"run_id": rca._positive(run), "run_attempt": rca._positive(attempt),
+-            "job_id": rca._positive(job.get("id")), "source_sha": rca._hex(source, 40),
+-            "source_tree": rca._hex(tree, 40), "image_id": image,
++    return {"run_id": run, "run_attempt": attempt,
++            "job_id": rca._positive(job.get("id")), "source_sha": source,
++            "source_tree": rca._hex(tree, 40),
++            "image_id": rca._checked(image, r"sha256:[0-9a-f]{64}", limit=71),
+             "timestamp_utc": rca._utc(observed_at)[0],
+             "evidence_sha256": hashlib.sha256(receipt).hexdigest()}
+ 
+ 
+-def main():
++def scope(kind, *, identity=None, receipt=None):
++    """A receipt observation is never a conclusion about the whole run."""
++    primary = "CODE_TESTS" if kind == "predeploy" else "ROOTLESS_DEPLOY"
++    coverage = [{"receipt_scope": primary, "receipt_state": "NOT_OBSERVED"}]
++    if receipt is not None:
++        state = receipt["status"] if kind == "predeploy" else receipt["state"]
++        coverage[0]["receipt_state"] = state
++    if kind == "deploy":
++        audit_state = typed.integral_audit(receipt)[0] if receipt is not None else "NOT_OBSERVED"
++        coverage.append({"receipt_scope": "INTEGRAL_AUDIT", "receipt_state": audit_state})
++    return {"schema": OBSERVATION_SCHEMA, "run_scope": RUN_SCOPES[kind],
++            "run_conclusion": "NOT_OBSERVED", "analysis_scope": "RECEIPTS_ONLY",
++            "identity": identity,
++            "receipt_identity_status": "LOCAL_RECEIPT_BOUND" if identity else "NO_VERIFICADO",
++            "artifact_authentication": "NOT_ATTESTED_BY_BRIDGE",
++            "coverage": coverage}
++
++
++def observe(*, kind, jobs, run, attempt, source, tree, image, receipt, observed_at, job_head_sha, registry):
++    meta = metadata(kind=kind, jobs=jobs, run=run, attempt=attempt, source=source, tree=tree,
++                    image=image, receipt=receipt, observed_at=observed_at, job_head_sha=job_head_sha)
++    data = typed.normalize(receipt, meta, expected_schema=SCHEMAS[kind])
++    result = rca.analyze(data, registry)
++    # Preserve custody even for an empty incident list (e.g. a PASS code
++    # receipt, which says nothing about other predeploy steps).
++    identity = {**meta, "job_head_sha": job_head_sha, "workflow_name": WORKFLOW_NAMES[kind],
++                "receipt_schema": SCHEMAS[kind]}
++    result["workflow_observation"] = scope(kind, identity=identity, receipt=typed.decode_receipt(receipt))
++    return result
++
++
++def main(argv=None):
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument("--kind", choices=JOB_NAMES, required=True)
+     p.add_argument("--run", type=int, required=True)
+@@ -41,9 +93,10 @@ def main():
+     p.add_argument("--receipt", type=Path, required=True)
+     p.add_argument("--source", required=True)
+     p.add_argument("--tree", required=True)
++    p.add_argument("--job-head", required=True)
+     p.add_argument("--image", default="")
+     p.add_argument("--download", type=Path)
+-    args = p.parse_args()
++    args = p.parse_args(argv)
+     try:
+         if args.download is not None:
+             if args.kind != "deploy":
+@@ -61,18 +114,18 @@ def main():
+         if (not args.receipt.is_file() or args.receipt.is_symlink()
+                 or args.receipt.stat().st_size > typed.MAX_RECEIPT_BYTES):
+             rca._reject()
+-        receipt = args.receipt.read_bytes()
+-        meta = metadata(kind=args.kind, jobs=rca._json_file(args.jobs, 2*1024*1024),
+-                        run=args.run, attempt=args.attempt, source=args.source,
+-                        tree=args.tree, image=image, receipt=receipt,
+-                        observed_at=datetime.now(timezone.utc).isoformat())
+-        result = rca.analyze(typed.normalize(receipt, meta),
+-                             rca._json_file(rca.REGISTRY_ROOT / "ops/policy/rc6-rca-signatures-v1.json",
+-                                            rca.MAX_REGISTRY_BYTES))
++        result = observe(kind=args.kind, jobs=rca._json_file(args.jobs, 2*1024*1024),
++                         run=args.run, attempt=args.attempt, source=args.source,
++                         tree=args.tree, image=image, receipt=args.receipt.read_bytes(),
++                         observed_at=datetime.now(timezone.utc).isoformat(), job_head_sha=args.job_head,
++                         registry=rca._json_file(rca.REGISTRY_ROOT / "ops/policy/rc6-rca-signatures-v1.json",
++                                                 rca.MAX_REGISTRY_BYTES))
+     except (rca.UnsafeRCAInput, OSError, ValueError, TypeError, AttributeError, RecursionError):
+         print(json.dumps({"schema_version": 1, "status": "NO_VERIFICADO",
+                           "reason": "TYPED_CUSTODY_UNAVAILABLE_OR_REJECTED",
+-                          "automatic_go": False, "auto_deploy": False, "auto_trade": False}))
++                          "go_decision": "NO_AUTOMATIC_GO", "automatic_go": False,
++                          "auto_merge": False, "auto_deploy": False, "auto_trade": False,
++                          "workflow_observation": scope(args.kind)}))
+         return 0
+     print(json.dumps(result, sort_keys=True, allow_nan=False))
+     return 0
+diff --git a/tests/test_rc6_rca_workflow_observation.py b/tests/test_rc6_rca_workflow_observation.py
+index 87563940..8bff77c6 100644
+--- a/tests/test_rc6_rca_workflow_observation.py
++++ b/tests/test_rc6_rca_workflow_observation.py
+@@ -1,12 +1,16 @@
++import json
+ import pytest
+ from scripts import rc6_rca_learning as rca
+-from scripts.rc6_rca_workflow_observation import metadata, JOB_NAMES
++from scripts import rc6_rca_typed_receipts as typed
++from scripts.rc6_rca_workflow_observation import metadata, JOB_NAMES, WORKFLOW_NAMES, observe, main
+ 
+ def args(kind="predeploy"):
++    head = ("a" if kind == "predeploy" else "d") * 40
+     return dict(kind=kind, jobs={"jobs": [{"name": JOB_NAMES[kind], "id": 33,
+-                "run_id": 10, "run_attempt": 2}]}, run=10, attempt=2,
++                "run_id": 10, "run_attempt": 2, "workflow_name": WORKFLOW_NAMES[kind],
++                "head_sha": head}]}, run=10, attempt=2,
+                 source="a"*40, tree="b"*40, image="sha256:"+"c"*64,
+-                receipt=b"{}", observed_at="2026-12-26T23:00:00Z")
++                receipt=b"{}", observed_at="2026-12-26T23:00:00Z", job_head_sha=head)
+ 
+ @pytest.mark.parametrize("kind", list(JOB_NAMES))
+ def test_exact_actions_job_and_receipt_digest(kind):
+@@ -15,7 +19,9 @@ def test_exact_actions_job_and_receipt_digest(kind):
+     assert result["evidence_sha256"] == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+ 
+ @pytest.mark.parametrize("field,value", [("run_id",11),("run_attempt",1),
+-                                        ("name","wrong"),("id",True)])
++                                        ("name","wrong"),("id",True),
++                                        ("workflow_name","OTHER"),("head_sha","e"*40),
++                                        ("run_id",10.0),("run_attempt",2.0)])
+ def test_unverified_job_rejected(field,value):
+     data=args()
+     data["jobs"]["jobs"][0][field]=value
+@@ -47,8 +53,155 @@ def test_workflow_observation_has_no_gate_authority(filename,job,step,artifact):
+     assert a["continue-on-error"] is True and b["continue-on-error"] is True
+     assert "rc6_rca_workflow_observation" in a["run"]
+     assert "attempts/$GITHUB_RUN_ATTEMPT/jobs" in a["run"]
++    assert "--job-head" in a["run"]
++    if job == "artifact-gate":
++        assert '--job-head "$CANDIDATE_SHA"' in a["run"]
++    else:
++        assert '--job-head "$product_head"' in a["run"]
++        assert '"$GITHUB_SHA"' in a["run"]
+     assert "rca.json" in b["with"]["path"] and "rca-" in b["with"]["name"]
+     assert "id" not in a and "id" not in b
+     permissions = workflow["jobs"][job].get("permissions", workflow["permissions"])
+     assert permissions["actions"] == "read"
+     assert all(level == "read" for level in permissions.values())
++
++
++REGISTRY = json.loads((rca.REGISTRY_ROOT / "ops/policy/rc6-rca-signatures-v1.json").read_text())
++
++
++def raw_receipt(data, schema, **values):
++    row = {"schema": schema, "source_sha": data["source"], "source_tree": data["tree"],
++           "image_id": data["image"]}
++    if schema == typed.DEPLOY:
++        row.update(attempt="10-2", state="BLOQUEADO", phase="PREFLIGHT",
++                   failure_signature="OWNER_BUSY", transport_failure="HOST_COMMAND_FAILED")
++    else:
++        row.update(status="PASS")
++    row.update(values)
++    return json.dumps(row).encode()
++
++
++def test_predeploy_head_must_equal_candidate_even_if_jobs_row_agrees():
++    data = args()
++    data["job_head_sha"] = "d" * 40
++    data["jobs"]["jobs"][0]["head_sha"] = "d" * 40
++    with pytest.raises(rca.UnsafeRCAInput):
++        metadata(**data)
++
++
++@pytest.mark.parametrize("kind,wrong_schema", [("predeploy", typed.DEPLOY), ("deploy", typed.CODE_TESTS)])
++def test_wrong_kind_schema_rejected_before_any_possible_registry_match(kind, wrong_schema):
++    data = args(kind)
++    data["receipt"] = raw_receipt(data, wrong_schema)
++    with pytest.raises(rca.UnsafeRCAInput):
++        observe(**data, registry=REGISTRY)
++
++
++def test_deploy_product_head_distinct_from_source_and_known_match_stays_advisory():
++    data = args("deploy")
++    assert data["job_head_sha"] != data["source"]
++    data["receipt"] = raw_receipt(data, typed.DEPLOY)
++    result = observe(**data, registry=REGISTRY)
++    known, = result["groups"]
++    assert known["classification"] == "REGISTRY_MATCH_REVIEW_REQUIRED"
++    assert known["registry_rca"]["rca_id"] == "RC6-DEPLOY-318-OWNER-BUSY"
++    assert result["confirmed_rca_count"] == 0 and result["go_decision"] == "NO_AUTOMATIC_GO"
++    observation = result["workflow_observation"]
++    assert observation["identity"]["job_head_sha"] == data["job_head_sha"]
++    assert observation["identity"]["source_sha"] == data["source"]
++    assert observation["run_conclusion"] == "NOT_OBSERVED"
++
++
++def test_green_code_receipt_keeps_identity_and_never_reports_global_success():
++    data = args()
++    data["receipt"] = raw_receipt(data, typed.CODE_TESTS)
++    result = observe(**data, registry=REGISTRY)
++    assert result["input_failures"] == 0
++    obs = result["workflow_observation"]
++    assert obs["analysis_scope"] == "RECEIPTS_ONLY" and obs["run_conclusion"] == "NOT_OBSERVED"
++    assert obs["coverage"] == [{"receipt_scope": "CODE_TESTS", "receipt_state": "PASS"}]
++    assert obs["identity"]["job_id"] == 33 and obs["identity"]["evidence_sha256"]
++    assert result["evidence_state"] == "NO_VERIFICADO" and result["go_decision"] == "NO_AUTOMATIC_GO"
++
++
++@pytest.mark.parametrize("state", ["VALIDADO_RUNTIME", "DESPLEGADO"])
++def test_physical_success_integral_red_is_explicit_unknown_not_disappearing(state):
++    data = args("deploy")
++    data["receipt"] = raw_receipt(data, typed.DEPLOY, state=state,
++                                 deployment_phases={"integral_audit": {
++                                     "state": "BLOQUEADO",
++                                     "checks": {"isolated_replay": False, "dashboard_playwright": False,
++                                                "release_evidence": True,
++                                                "DO_NOT_EMIT_PRIVATE": False}}})
++    result = observe(**data, registry=REGISTRY)
++    assert result["input_failures"] == 2
++    assert {g["classification"] for g in result["groups"]} == {"UNKNOWN"}
++    assert {g["dimensions"]["component"] for g in result["groups"]} == {
++        "integral_isolated_replay", "integral_dashboard_playwright"}
++    obs = result["workflow_observation"]
++    assert obs["coverage"] == [{"receipt_scope": "ROOTLESS_DEPLOY", "receipt_state": state},
++                               {"receipt_scope": "INTEGRAL_AUDIT", "receipt_state": "BLOQUEADO"}]
++    assert obs["run_conclusion"] == "NOT_OBSERVED"
++    assert "DO_NOT_EMIT_PRIVATE" not in json.dumps(result)
++
++
++def test_blocked_audit_no_check_details_still_unknown():
++    data = args("deploy")
++    data["receipt"] = raw_receipt(data, typed.DEPLOY, state="VALIDADO_RUNTIME",
++                                 deployment_phases={"integral_audit": {"state": "BLOQUEADO"}})
++    result = observe(**data, registry=REGISTRY)
++    group, = result["groups"]
++    assert group["classification"] == "UNKNOWN"
++    assert group["dimensions"]["component"] == "deploy_integral_audit"
++
++
++def test_host_red_propagated_to_integral_not_counted_twice_without_independent_check():
++    data = args("deploy")
++    data["receipt"] = raw_receipt(data, typed.DEPLOY, deployment_phases={
++        "integral_audit": {"state": "BLOQUEADO", "reason": "HOST_PROCEDURE_INCOMPLETE", "checks": {}}})
++    result = observe(**data, registry=REGISTRY)
++    assert result["input_failures"] == 1
++    assert result["groups"][0]["classification"] == "REGISTRY_MATCH_REVIEW_REQUIRED"
++    assert result["workflow_observation"]["coverage"][1]["receipt_state"] == "BLOQUEADO"
++
++
++@pytest.mark.parametrize("audit", [{"state": "VALIDADO_RUNTIME", "checks": {"isolated_replay": False}},
++                                  {"state": "BLOQUEADO", "checks": {"isolated_replay": 0}},
++                                  {"state": "BLOQUEADO", "checks": []}])
++def test_contradictory_audit_rejected(audit):
++    data = args("deploy")
++    data["receipt"] = raw_receipt(data, typed.DEPLOY, state="VALIDADO_RUNTIME",
++                                 deployment_phases={"integral_audit": audit})
++    with pytest.raises(rca.UnsafeRCAInput):
++        observe(**data, registry=REGISTRY)
++
++
++def test_cli_missing_receipt_returns_explicit_scope_without_go(tmp_path, capsys):
++    data = args()
++    jobs = tmp_path / "jobs.json"
++    jobs.write_text(json.dumps(data["jobs"]))
++    assert main(["--kind", "predeploy", "--run", "10", "--attempt", "2", "--jobs", str(jobs),
++                 "--receipt", str(tmp_path / "missing.json"), "--source", data["source"],
++                 "--tree", data["tree"], "--job-head", data["job_head_sha"],
++                 "--image", data["image"]]) == 0
++    result = json.loads(capsys.readouterr().out)
++    obs = result["workflow_observation"]
++    assert result["status"] == "NO_VERIFICADO" and obs["run_conclusion"] == "NOT_OBSERVED"
++    assert obs["coverage"] == [{"receipt_scope": "CODE_TESTS", "receipt_state": "NOT_OBSERVED"}]
++    assert obs["identity"] is None and not (result["auto_merge"] or result["auto_deploy"] or result["auto_trade"])
++
++
++@pytest.mark.parametrize("audit,expected", [(None, "NOT_OBSERVED"),
++    ({"state": "NO_VERIFICADO"}, "NO_VERIFICADO"),
++    ({"state": "VALIDADO_RUNTIME", "checks": {"isolated_replay": True}}, "VALIDADO_RUNTIME")])
++def test_deploy_empty_incidents_still_has_distinct_receipt_scope(audit, expected):
++    data = args("deploy")
++    phases = {"integral_audit": audit} if audit is not None else {}
++    data["receipt"] = raw_receipt(data, typed.DEPLOY, state="VALIDADO_RUNTIME", deployment_phases=phases)
++    result = observe(**data, registry=REGISTRY)
++    assert result["input_failures"] == 0
++    obs = result["workflow_observation"]
++    assert obs["coverage"][1]["receipt_state"] == expected
++    assert obs["run_conclusion"] == "NOT_OBSERVED"
++    assert obs["receipt_identity_status"] == "LOCAL_RECEIPT_BOUND"
++    assert obs["artifact_authentication"] == "NOT_ATTESTED_BY_BRIDGE"
