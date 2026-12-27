@@ -17,6 +17,8 @@ from ak_byma_calendar import es_dia_habil_operativo
 from cg_paper_workspace import checked_path, database_path, identity_from_connection
 from rc6_audit_evidence.sqlite_scratch import SnapshotError
 from rc6_postclose_source_contract import ART
+from rc6_spot_carry import (GAP_INPUT_SCHEMA, KEY as CARRY_IDENTITY, POLICY as CARRY_POLICY,
+                            MAX_GAP_INPUTS, MAX_GAP_DECIMAL_DIGITS, MAX_GAP_DECIMAL_EXPONENT)
 from rc6_counterfactual_profiles import (PROFILE_ORDER, CF_CONSERVATIVE_V1, comparison_outcome,
                                  frozen_profiles, policy_parameters, profile_scope_error,
                                  deferred_status, materialize_deferred)
@@ -44,6 +46,9 @@ MAX_SESSION_DECISIONS = 20000
 # individually bounded and all share the same processing deadline.
 MAX_SESSION_SECONDS = 20
 MAX_CLOSE_WALL_SECONDS = 75
+MAX_CARRY_LEDGER_ROWS = 20000
+MAX_CARRY_SESSION_ROWS = 512
+MAX_CARRY_SOURCE_BYTES = 8 * 1024 * 1024
 COUNTERFACTUAL_FAILURE_PHASES = frozenset({
     "SOURCE_GUARD", "SOURCE_MANIFEST_CLOCKS", "SOURCE_MANIFEST_HASHES",
     "SOURCE_DECISION_PAYLOADS", "DECISION_PROJECTION", "SOURCE_FACTUAL_FOLLOWUP",
@@ -89,6 +94,11 @@ CREATE TABLE IF NOT EXISTS close_revisions(
  auxiliary INTEGER NOT NULL, counts TEXT NOT NULL, PRIMARY KEY(closure_id,revision)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS attempts(
  id INTEGER PRIMARY KEY CHECK(id=1), session TEXT NOT NULL, attempted_at TEXT NOT NULL, error TEXT);
+-- Independent learning only; no PAPER runtime consumer or entry revision change.
+CREATE TABLE IF NOT EXISTS carry_gap_evaluations(
+ closure_id INTEGER NOT NULL REFERENCES closures(id), paper_id TEXT NOT NULL,
+ source_hash TEXT NOT NULL, captured_at TEXT NOT NULL, published_at TEXT NOT NULL,
+ source_receipt_json TEXT NOT NULL, result_json TEXT NOT NULL, PRIMARY KEY(closure_id,paper_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scheduled_daily_receipts(
  dataset TEXT NOT NULL, session TEXT NOT NULL, source_dev INTEGER NOT NULL, source_inode INTEGER NOT NULL,
  closure_id INTEGER NOT NULL, revision INTEGER NOT NULL, previous_session TEXT, previous_revision INTEGER,
@@ -226,6 +236,236 @@ def _manifest(read, output, day, at, budget):
                 count += 1
     budget.check("SOURCE_MANIFEST_HASHES")
     return count, digest.hexdigest()
+
+
+def _carry_clock(value):
+    try:
+        if not isinstance(value, str) or len(value) > 80:
+            raise ValueError
+        return _clock(value)
+    except (ValueError, TypeError, OverflowError):
+        raise SnapshotError("CARRY_CLOCK_UNVERIFIED") from None
+
+
+def _carry_payload(raw):
+    def unique(pairs):
+        result = {}
+        for key,value in pairs:
+            if key in result:
+                raise ValueError("duplicate")
+            result[key] = value
+        return result
+    try:
+        value = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise SnapshotError("CARRY_RECEIPT_JSON_INVALID") from None
+    if not isinstance(value, dict):
+        raise SnapshotError("CARRY_RECEIPT_JSON_INVALID")
+    return value
+
+
+def _capture_carry(read, day, at, budget):
+    """Same bounded, read-only source snapshot as the entry manifest.
+
+    Older datasets may have no carry table; old receipts have no new inputs.
+    A new receipt must bind an exact native PAPER lot and duplicate event.
+    The hash protects later reconciliation, not a hostile writer who could
+    alter both source copies before first publication.
+    """
+    phase = "SOURCE_MANIFEST_HASHES"
+    total = 0
+
+    def charge(*values):
+        nonlocal total
+        total += sum(len(v.encode("utf-8")) for v in values)
+        if total > MAX_CARRY_SOURCE_BYTES:
+            raise SnapshotError("CARRY_SOURCE_BYTE_BUDGET")
+
+    current = {}
+    with budget.reading(phase):
+        tables = {r[0] for r in read.execute("""SELECT name FROM sqlite_master WHERE type='table'
+                     AND name IN ('paper_spot_carry','paper_events')""")}
+        # Scan small metadata, not lexical time filtering: offsets may move a
+        # native timestamp across a calendar boundary. No index assumption.
+        selected = []
+        rows = read.execute("""SELECT CASE WHEN length(CAST(paper_id AS BLOB))<=256 THEN paper_id END,
+            CASE WHEN length(CAST(evaluated_at AS BLOB))<=80 THEN evaluated_at END
+            FROM paper_spot_carry LIMIT ?""", (MAX_CARRY_LEDGER_ROWS + 1,)) if "paper_spot_carry" in tables else read.execute("SELECT NULL,NULL WHERE 0")
+        with closing(rows):
+            for index, (key, raw_clock) in enumerate(rows):
+                budget.check(phase)
+                if index >= MAX_CARRY_LEDGER_ROWS:
+                    raise SnapshotError("CARRY_LEDGER_ROW_BUDGET")
+                if not isinstance(key, str) or not key:
+                    raise SnapshotError("CARRY_SOURCE_KEY_UNVERIFIED")
+                clock = _carry_clock(raw_clock)
+                charge(key, raw_clock)
+                if clock.astimezone(ART).date() == day:
+                    if clock > at:
+                        raise SnapshotError("CARRY_CLOCK_AFTER_CLOSE_CUT")
+                    if len(selected) >= MAX_CARRY_SESSION_ROWS:
+                        raise SnapshotError("CARRY_SESSION_ROW_BUDGET")
+                    selected.append((key, raw_clock))
+        for key, raw_clock in selected:
+            budget.check(phase)
+            row = read.execute("""SELECT evaluated_at, decision, resume_at, deadline_at, reference_net,
+                CASE WHEN length(CAST(receipt_json AS BLOB))<=? THEN receipt_json END AS receipt
+                FROM paper_spot_carry WHERE paper_id=? AND length(decision)<=16
+                AND length(COALESCE(resume_at,''))<=80 AND length(COALESCE(deadline_at,''))<=80
+                AND length(COALESCE(reference_net,''))<=256""", (min(MAX_INPUT_BYTES, MAX_CARRY_SOURCE_BYTES-total), key)).fetchone()
+            if not row or not isinstance(row["receipt"], str):
+                raise SnapshotError("CARRY_SOURCE_RECEIPT_BUDGET_OR_SCHEMA")
+            raw = row["receipt"]
+            charge(raw, *(str(row[k]) for k in ("evaluated_at","decision","resume_at","deadline_at","reference_net")
+                          if row[k] is not None))
+            receipt = _carry_payload(raw)
+            if "gap_inputs" not in receipt:
+                # Legacy comparison or early factual rejection; do not
+                # evaluate/rewrite these. Published new inputs cannot vanish.
+                continue
+            identity = receipt.get("identity")
+            if ("gap_sensitivity" in receipt or receipt.get("schema") != "rc6.paper-spot-carry.v1"
+                    or receipt.get("policy") != CARRY_POLICY or not isinstance(identity, dict)
+                    or set(identity) != set(CARRY_IDENTITY)
+                    or any(not isinstance(v, str) or not v or len(v)>256 for v in identity.values())
+                    or identity.get("paper_id") != key or identity.get("asset_class") not in {"ACCIONES", "CEDEARS"} or identity.get("market") != "BYMA"
+                    or row["decision"] not in {"CARRY", "EXIT"} or row["evaluated_at"] != raw_clock
+                    or any(row[k] != receipt.get(k) for k in ("evaluated_at", "decision", "resume_at",
+                                                                "deadline_at", "reference_net"))):
+                raise SnapshotError("CARRY_RECEIPT_BINDING_INVALID")
+            if not (_carry_clock(identity.get("opened_at")) <= _carry_clock(receipt.get("book_at"))
+                    <= _carry_clock(raw_clock) < _carry_clock(receipt.get("resume_at"))
+                    < _carry_clock(receipt.get("deadline_at"))):
+                raise SnapshotError("CARRY_CLOCK_UNVERIFIED")
+            if _carry_clock(identity["opened_at"]).astimezone(ART).date() != day:
+                raise SnapshotError("CARRY_CLOCK_UNVERIFIED")
+            # Status/quantity may legitimately change after the decision.
+            conditions = " AND ".join(f"length(CAST({k} AS BLOB))<=256" for k in CARRY_IDENTITY)
+            position = read.execute(f"SELECT {','.join(CARRY_IDENTITY)},source FROM paper_positions"
+                                    f" WHERE paper_id=? AND {conditions} AND length(source)<=32",
+                                    (key,)).fetchone()
+            if not position or position["source"] != "PRODUCTION_PAPER" or any(
+                    position[k] != identity[k] for k in CARRY_IDENTITY):
+                raise SnapshotError("CARRY_SOURCE_POSITION_DIVERGED")
+            charge(*(position[k] for k in CARRY_IDENTITY),position["source"])
+            current[key] = (raw, receipt)
+        seen = set()
+        if "paper_events" in tables:
+            if total + sum(len(raw.encode("utf-8")) for raw,_ in current.values()) > MAX_CARRY_SOURCE_BYTES:
+                raise SnapshotError("CARRY_SOURCE_BYTE_BUDGET")
+            # One event-type metadata scan, using the canonical event_type
+            # index when present. Parse actual clocks; fetch payloads by PK.
+            # Also catch a current frozen event whose ledger row disappeared.
+            events = read.execute("""SELECT id,
+                CASE WHEN length(CAST(paper_id AS BLOB))<=256 THEN paper_id END AS key,
+                CASE WHEN length(CAST(event_at AS BLOB))<=80 THEN event_at END AS event_at,
+                CASE WHEN length(CAST(source AS BLOB))<=32 THEN source END AS source
+                FROM paper_events WHERE event_type='PAPER_SPOT_CARRY' LIMIT ?""",
+                (MAX_CARRY_LEDGER_ROWS + 1,))
+            event_count = 0
+            with closing(events):
+                for index,event in enumerate(events):
+                    budget.check(phase)
+                    if index >= MAX_CARRY_LEDGER_ROWS:
+                        raise SnapshotError("CARRY_EVENT_ROW_BUDGET")
+                    key, source, stamp = event["key"],event["source"],event["event_at"]
+                    if not isinstance(key,str) or not key or not isinstance(source,str):
+                        raise SnapshotError("CARRY_SOURCE_EVENT_INVALID")
+                    clock = _carry_clock(stamp)
+                    charge(key,source,stamp)
+                    if key not in current and clock.astimezone(ART).date() != day:
+                        continue
+                    event_count += 1
+                    if event_count > MAX_CARRY_SESSION_ROWS:
+                        raise SnapshotError("CARRY_EVENT_SESSION_ROW_BUDGET")
+                    detail = read.execute("""SELECT CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END,
+                        length(CAST(detail AS BLOB)) FROM paper_events WHERE id=?""",
+                        (min(MAX_INPUT_BYTES, MAX_CARRY_SOURCE_BYTES-total),event["id"])).fetchone()
+                    if not detail or not isinstance(detail[0],str):
+                        raise SnapshotError("CARRY_SOURCE_BYTE_BUDGET" if detail and detail[1] and
+                            detail[1]>MAX_CARRY_SOURCE_BYTES-total else "CARRY_SOURCE_EVENT_BUDGET_OR_SCHEMA")
+                    charge(detail[0])
+                    if key not in current:
+                        if "gap_inputs" in _carry_payload(detail[0]):
+                            raise SnapshotError("CARRY_SOURCE_EVENT_ORPHANED")
+                        continue  # legacy or early factual event
+                    raw, receipt = current[key]
+                    if (key in seen or source != "PRODUCTION_PAPER" or stamp != receipt["evaluated_at"]
+                            or detail[0] != raw):
+                        raise SnapshotError("CARRY_SOURCE_EVENT_DIVERGED")
+                    seen.add(key)
+        if seen != set(current):
+            raise SnapshotError("CARRY_SOURCE_EVENT_MISSING")
+    frozen = {}
+    for key,(raw,receipt) in current.items():
+        budget.check(phase)
+        frozen[key] = (sha256(raw.encode("utf-8")).hexdigest(),raw,receipt)
+    budget.check(phase)
+    return frozen
+
+
+def _carry_decimal(value):
+    if not isinstance(value, str) or len(value) > 256 or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+        raise SnapshotError("CARRY_DECIMAL_INVALID")
+    try:
+        net = Decimal(value)
+    except ArithmeticError:
+        raise SnapshotError("CARRY_DECIMAL_INVALID") from None
+    if (not net.is_finite() or len(net.as_tuple().digits) > MAX_GAP_DECIMAL_DIGITS
+            or abs(net.as_tuple().exponent) > MAX_GAP_DECIMAL_EXPONENT):
+        raise SnapshotError("CARRY_DECIMAL_INVALID")
+    return net
+
+
+def _carry_gap_evaluation(receipt):
+    """No broker, mutable configuration or additional market data."""
+    inputs = receipt["gap_inputs"]
+    if not isinstance(inputs, dict) or inputs.get("schema") != GAP_INPUT_SCHEMA:
+        raise SnapshotError("CARRY_INPUT_SCHEMA_INVALID")
+    count = inputs.get("observed_sessions")
+    pairs = receipt.get("gap_pairs")
+    if type(count) is not int or count <= 0 or not isinstance(pairs, list) or len(pairs) != count:
+        raise SnapshotError("CARRY_INPUT_COUNT_INVALID")
+    result = {"decision_effect": "OBSERVE_ONLY", "decision": "NO_VERIFICADO",
+              "paper_decision": receipt["decision"], "observed_sessions": count}
+    if inputs.get("reason") == "CARRY_GAP_INPUT_BUDGET_EXCEEDED" and set(inputs) == {
+            "schema", "observed_sessions", "reason"}:
+        return dict(result, reason=inputs["reason"])
+    nets = inputs.get("scenario_nets")
+    if (set(inputs) != {"schema", "observed_sessions", "scenario_nets"}
+            or count > MAX_GAP_INPUTS or not isinstance(nets, list) or len(nets) != count):
+        raise SnapshotError("CARRY_INPUT_COUNT_INVALID")
+    scenarios = [_carry_decimal(value) for value in nets]
+    reference, immediate, mean, stress, advantage = map(
+        _carry_decimal, (receipt.get(k) for k in ("reference_net", "immediate_exit_net",
+            "modeled_gap_net_mean", "gap_downside", "net_advantage_after_stress")))
+    if (mean != sum(scenarios)/count or stress != max(Decimal(0),reference-min(scenarios))
+            or advantage != mean-immediate-stress):
+        raise SnapshotError("CARRY_FACTUAL_ARITHMETIC_DIVERGED")
+    result["flat_gap_minus_immediate"] = str(reference-immediate)
+    if count >= 2:
+        lower_mean = (sum(scenarios)-max(scenarios))/(count-1)
+        lower_edge = lower_mean-immediate-stress
+        result.update(leave_one_session_out_min_net=str(lower_mean),
+                      leave_one_session_out_min_advantage=str(lower_edge),
+                      decision="CARRY" if min(lower_mean,lower_edge)>0 else "EXIT")
+    return result
+
+
+def _publish_carry(out, cid, current, at, budget):
+    """Append only in the same learning transaction; entry digest unchanged."""
+    previous = dict(out.execute("SELECT paper_id,source_hash FROM carry_gap_evaluations WHERE closure_id=? LIMIT ?",
+                                (cid,MAX_CARRY_SESSION_ROWS+1)))
+    if len(previous)>MAX_CARRY_SESSION_ROWS or any(key not in current or current[key][0] != old for key,old in previous.items()):
+        raise SnapshotError("CARRY_IMMUTABLE_SOURCE_DIVERGED")
+    for key,(fingerprint,raw,receipt) in current.items():
+        budget.check("PUBLICATION")
+        if key not in previous:
+            result = _carry_gap_evaluation(receipt)
+            out.execute("INSERT INTO carry_gap_evaluations VALUES(?,?,?,?,?,?,?)",
+                        (cid,key,fingerprint,receipt["evaluated_at"],at.isoformat(),raw,
+                         json.dumps(result,sort_keys=True,separators=(",",":"))))
 
 
 def _classify(payload, source_row):
@@ -578,6 +818,7 @@ def _run(source, out, at, day, deadline):
                     or guard[2] not in {"CLOSED", "MARKET_CLOSED"}):
                 raise SnapshotError("POSTCLOSE_PAPER_STATE_UNVERIFIED")
             expected, digest = _manifest(read, out, day, at, budget)
+            carry = _capture_carry(read, day, at, budget)
         finally:
             read.rollback()
         out.execute("""INSERT INTO closures(dataset,session,rules,source_dev,source_inode) VALUES(?,?,?,?,?)
@@ -600,6 +841,7 @@ def _run(source, out, at, day, deadline):
                 if published["policy_json"] != policy:
                     raise SnapshotError("LEARNING_POLICY_VERSION_DIVERGED")
         from rc6_counterfactual_results import materialize_cut
+        _publish_carry(out, cid, carry, at, budget)
         if cut["manifest"] == digest:
             materialize_cut(read, out, cut, at, budget=budget)
             budget.check("PUBLICATION")

@@ -22,7 +22,7 @@ from rc6_ppi_scanner_provenance import (
     native_trade_book_ready, primary_records as scanner_primary_records,
 )
 from rc6_source_authority_contract import native_time, receipt_time, source_rank
-from rc6_source_consolidation import consolidate, _fold_source
+from rc6_source_consolidation import consolidate_observation, _fold_source
 
 ROOT = Path(os.getenv("POROTA_EVIDENCE_ROOT", "/opt/porota-trading/data/market"))
 DB = os.getenv("POROTA_OBSERVER_DB", "/opt/porota-trading/data/paper_v17/observer_v17.db")
@@ -383,7 +383,8 @@ def build() -> dict[str, Any]:
         ppi_row, iol_row, byma_row = ppi.get(key) if key else ppi.get(symbol), iol.get(key) if key else iol.get(symbol), byma.get(key) if key else byma.get(symbol)
         sources = {name: source_view(row, name, current, expected_identity=key or (None,)*5)
                    for name, row in (("PPI", ppi_row), ("IOL", iol_row), ("BYMA", byma_row))}
-        joined = consolidate([ppi_row] if ppi_row else [], [iol_row] if iol_row else [], [byma_row] if byma_row else [], as_of=current)
+        joined = consolidate_observation([ppi_row] if ppi_row else [], [iol_row] if iol_row else [],
+                                        [byma_row] if byma_row else [], as_of=current)
         source_conflict = any(row["review_status"] == "CONFLICT_REVIEW_REQUIRED" for row in joined["rows"])
 
         available = [name for name, detail in sources.items()

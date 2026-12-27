@@ -324,7 +324,8 @@ def test_identical_eod_loss_can_carry_only_with_supporting_gap_and_risk(broker, 
     if decision == "CARRY":
         assert result.state == "OPEN" and result.cause is None
         assert D(receipt["modeled_gap_net_mean"]) > 0 and D(receipt["net_advantage_after_stress"]) > 0
-        assert receipt["gap_sensitivity"]["decision"] == "CARRY"
+        assert "gap_sensitivity" not in receipt
+        assert len(receipt["gap_inputs"]["scenario_nets"]) == 2
     else:
         assert result.cause == "EOD_PAPER"
         assert receipt["reason"] == "CARRY_NET_AFTER_GAP_INSUFFICIENT"

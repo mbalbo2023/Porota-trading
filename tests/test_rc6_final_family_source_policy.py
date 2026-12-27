@@ -191,6 +191,15 @@ def test_full_evidence_preserves_currency_catalog_and_native_source_identity(tmp
     assert prices == {"ARS": 100, "USD": 10}
     assert all(not row["entry_authority"] for row in report["instruments"])
     assert all(row["sources"]["PPI"]["identity"] == row["canonical_identity"] for row in report["instruments"])
+    for row in report["instruments"]:
+        joined = row["source_reconciliation"]
+        assert joined["schema"] == "rc6-consolidated-source-comparison-v2"
+        assert joined["rows"]
+        assert joined["decision_effect"] == "OBSERVE_ONLY" and joined["entry_authority"] is False
+        for comparison in joined["rows"]:
+            assert "shadow_promotion" not in comparison
+            assert comparison["comparison_conflict_free"] is (comparison["review_status"] == "NO_CURRENT_CONFLICT")
+            assert comparison["live_decision_authority"] is comparison["entry_authority"] is comparison["real_money_authorized"] is False
 
 
 def test_full_evidence_public_capture_is_not_freshness_or_paper_authority(tmp_path, monkeypatch):

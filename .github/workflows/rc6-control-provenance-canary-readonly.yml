@@ -1,0 +1,49 @@
+name: RC6 synthetic control provenance canary (HOLD)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: rc6-synthetic-control-provenance-canary-hold
+  cancel-in-progress: false
+
+# Inert source specimen only. No tokens, checkout, uploads, candidate tests,
+# production environment, release bytes or guest access. Never dispatch as proof.
+jobs:
+  synthetic-historical:
+    name: Synthetic historical transport
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Synthetic historical transport placeholder
+        run: exit 79
+  synthetic-current:
+    name: Synthetic current transport
+    needs: synthetic-historical
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Synthetic current transport placeholder
+        run: exit 79
+  synthetic-issuer:
+    name: Synthetic receipt transport issuer
+    needs: [synthetic-historical, synthetic-current]
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Synthetic issuer transport placeholder
+        run: exit 79
+  synthetic-consumer:
+    name: Synthetic transport consumer HOLD
+    needs: synthetic-issuer
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Synthetic consumer HOLD placeholder
+        run: exit 79

@@ -27,6 +27,7 @@ def repo(tmp_path):
         shutil.copyfile(ROOT / "ops/policy" / name, policy / name)
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
+    shutil.copyfile(ROOT / guard.CONTROL_CANARY_SCRIPT, tmp_path / guard.CONTROL_CANARY_SCRIPT)
     # Exact reviewed compact source HOLD, not simulated active authority.
     return tmp_path
 
@@ -53,7 +54,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 8
+    assert evidence["catalog_size"] == 9
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"

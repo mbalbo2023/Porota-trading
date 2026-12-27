@@ -1,7 +1,7 @@
 """Evidencia consolidada PPI -> IOL -> fuentes públicas para RC6.
 
 Los valores conservan su procedencia. IOL y BYMA sólo rellenan ausencias de la
-fuente anterior y la salida queda limitada a PAPER/SHADOW, sin rutas reales.
+fuente anterior y la salida queda limitada a observación, sin rutas reales.
 """
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ from urllib.request import BaseHandler, Request, build_opener, urlopen
 from rc6_dynamic_universe.common import digest, stamp
 from rc6_source_authority_contract import (VERSION as AUTHORITY_VERSION, native_time, receipt_time, resolve_field, source_rank)
 
+# The public capture and historical comparison API retain their exact v1 IDs.
 SCHEMA = "rc6-consolidated-source-evidence-v1"
+COMPARISON_SCHEMA = "rc6-consolidated-source-comparison-v2"
 MAX_BYTES = 2_000_000
 # Production public capture is limited to BYMA and CNV. Research callers can
 # request other sources explicitly and keep their original provenance.
@@ -160,9 +162,9 @@ def _attach_bound_references(groups, references):
                 sources.setdefault(source, []).extend(records)
 
 
-def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
-                official_rows: list[dict[str, Any]] | None = None, *, as_of=None) -> dict[str, Any]:
-    """Five-part identity joins; unbound legacy comparisons stay references.
+def consolidate_observation(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
+                            official_rows: list[dict[str, Any]] | None = None, *, as_of=None) -> dict[str, Any]:
+    """Active v2 comparison; unbound legacy comparisons stay references.
 
     Diagnostic effective_fields preserve the previous comparison interface.
     validated_effective_fields additionally require native clocks, availability,
@@ -258,17 +260,35 @@ def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
             "review_status": "CONFLICT_REVIEW_REQUIRED" if review else "NO_CURRENT_CONFLICT",
             "freshness": {source: _age_status(native_time(value), now=freshness_cut)
                           for source, value in folded.items()},
-            "decision_effect": "OBSERVE_ONLY", "shadow_promotion": not review,
+            "decision_effect": "OBSERVE_ONLY", "comparison_conflict_free": not review,
             "selection_eligible": bool(primary_authoritative and not review and validated["last"]["value"] is not None
                                        and validated["last"]["value"] > 0),
             "live_decision_authority": False, "entry_authority": False, "real_money_authorized": False,
         })
-    return {"schema": SCHEMA, "source_authority_policy": AUTHORITY_VERSION,
+    return {"schema": COMPARISON_SCHEMA, "source_authority_policy": AUTHORITY_VERSION,
         "source_order": "PPI_PRIMARY_IOL_COMPLEMENTARY_BYMA_PUBLIC_COMPLEMENTARY", "collected_at": collected,
         "rows": rows, "identity_reviews": identity_reviews,
         "counts": {"ppi": len(ppi_rows), "iol": len(iol_rows), "consolidated": len(rows), "official": len(official_rows or [])},
         "provider_available": {"PPI": None, "IOL": None, "BYMA": None},
         "decision_effect": "OBSERVE_ONLY", "entry_authority": False, "real_money_authorized": False}
+
+
+def consolidate(ppi_rows: list[dict[str, Any]], iol_rows: list[dict[str, Any]],
+                official_rows: list[dict[str, Any]] | None = None, *, as_of=None) -> dict[str, Any]:
+    """Historical v1 comparison projection, preserving the pinned API and digests.
+
+    New observation output uses consolidate_observation; this compatibility
+    projection changes only the envelope version and its historical field name.
+    Preserve the original field order as well as values in historical output.
+    """
+    report = consolidate_observation(ppi_rows, iol_rows, official_rows, as_of=as_of)
+    report["schema"] = SCHEMA
+    report["rows"] = [
+        {("shadow_promotion" if key == "comparison_conflict_free" else key): value
+         for key, value in row.items()}
+        for row in report["rows"]
+    ]
+    return report
 
 
 class _TableParser(HTMLParser):

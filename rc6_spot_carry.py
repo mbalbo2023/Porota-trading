@@ -17,6 +17,24 @@ TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
 KEY = ("paper_id", "symbol", "asset_class", "market", "currency", "settlement", "opened_at", "entry_price")
 POLICY = "RISK_CHECKED_NEXT_SESSION"
+GAP_INPUT_SCHEMA = "rc6.carry-gap-inputs.v1"
+MAX_GAP_INPUTS = 512
+MAX_GAP_DECIMAL_DIGITS = 128
+MAX_GAP_DECIMAL_EXPONENT = 128
+
+
+def _freeze_gap_inputs(scenarios):
+    """Bounded copy of the net values already needed by the PAPER rule.
+
+    Never drop a PAPER scenario or evaluate an alternative decision here.
+    If the evidence budget is exceeded, keep the actual decision unchanged.
+    """
+    inputs = dict(schema=GAP_INPUT_SCHEMA, observed_sessions=len(scenarios))
+    if len(scenarios) > MAX_GAP_INPUTS or any(
+            not net.is_finite() or len(net.as_tuple().digits) > MAX_GAP_DECIMAL_DIGITS
+            or abs(net.as_tuple().exponent) > MAX_GAP_DECIMAL_EXPONENT for net in scenarios):
+        return dict(inputs, reason="CARRY_GAP_INPUT_BUDGET_EXCEEDED")
+    return dict(inputs, scenario_nets=[str(net) for net in scenarios])
 
 
 def _net_bid_mark(db, broker, p, q, at, *, intraday=True):
@@ -329,18 +347,7 @@ def _risk(db, broker, p, q, at, receipt, gaps):
     receipt.update(reference_net=reference["net_mark"], immediate_exit_net=same_day["net_mark"],
                    mark=reference, modeled_gap_net_mean=str(mean), gap_downside=str(stress),
                    net_advantage_after_stress=str(advantage), bid=str(q.bid), book_at=q.book_at)
-    sensitivity = {"mode": "SHADOW", "decision_effect": "OBSERVE_ONLY",
-                   "flat_gap_minus_immediate": str(Decimal(reference["net_mark"]) - Decimal(same_day["net_mark"])),
-                   "observed_sessions": len(scenarios), "decision": "NO_VERIFICADO"}
-    if len(scenarios) >= 2:
-        # Omitting the best session minimizes the mean and retains the
-        # largest observed downside. Do not promote this test to PAPER.
-        lower_mean = (sum(scenarios) - max(scenarios)) / (len(scenarios) - 1)
-        lower_edge = lower_mean - Decimal(same_day["net_mark"]) - stress
-        sensitivity.update(leave_one_session_out_min_net=str(lower_mean),
-                           leave_one_session_out_min_advantage=str(lower_edge),
-                           decision="CARRY" if min(lower_mean, lower_edge) > 0 else "EXIT")
-    receipt["gap_sensitivity"] = sensitivity
+    receipt["gap_inputs"] = _freeze_gap_inputs(scenarios)
     if advantage <= 0 or mean <= 0:
         raise ValueError("CARRY_NET_AFTER_GAP_INSUFFICIENT")
     _reserve(db, broker, p, q, at, receipt, reference, min(scenarios))

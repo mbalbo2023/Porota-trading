@@ -3006,5 +3006,15 @@
     "workflow_sha256": "a0bef6861ab7432ceb8a57ee9b182892adfa5428db0eca2b5477a897e0bed54f",
     "observer_sha256": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
     "reason": "Protected-main GitHub metadata observation only; no guest access, credentials, approval or release authority; every exit HOLD."
+  },
+  "source_hold_control_provenance_canary_revision_20261227": {
+    "schema": "rc6.hold-control-provenance-canary-revision.v1",
+    "baseline_candidate_sha": "aa5d2bd2dc650f70162a474b347c919572564192",
+    "role": "SYNTHETIC_CONTROL_PROVENANCE_CANARY",
+    "path": ".github/workflows/rc6-control-provenance-canary-readonly.yml",
+    "script_path": "scripts/rc6_control_provenance_canary.py",
+    "workflow_sha256": "02c855e09d43fea04a61f03f1008c3769a02d3fa35179792889ad9229566bc59",
+    "script_sha256": "f9cbce421da900531086a64b066c7b6d742ad9e364543bd5e95fbc6c7a60c817",
+    "reason": "Inert synthetic transport specimen; all jobs literal false, no permissions, no external observations or authority."
   }
 }

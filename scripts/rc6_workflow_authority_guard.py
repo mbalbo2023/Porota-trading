@@ -102,6 +102,11 @@ SECURITY_METADATA_NAME = "rc6-security-rotation-metadata-readonly.yml"
 SECURITY_METADATA_SCRIPT = "scripts/rc6_rotation_metadata_observer.py"
 SECURITY_METADATA_ROLE = "SECURITY_ROTATION_METADATA"
 SECURITY_METADATA_EXTENSION = "source_hold_security_metadata_revision_20261227"
+CONTROL_CANARY_EXTENSION = "source_hold_control_provenance_canary_revision_20261227"
+CONTROL_CANARY_NAME = "rc6-control-provenance-canary-readonly.yml"
+CONTROL_CANARY_SCRIPT = "scripts/rc6_control_provenance_canary.py"
+CONTROL_CANARY_ROLE = "SYNTHETIC_CONTROL_PROVENANCE_CANARY"
+SOURCE_HOLD_CONTROL_CANARY_REVISION_SHA256 = "fb2e13c5595ba5482c46f4bd5b1e1d566ca283cf6996bf816c3bc0eb8f2f0040"
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
@@ -514,6 +519,34 @@ def _compact_role(role, doc):
     _inspect_jobs(role, doc, compact=True)
 
 
+def _control_canary_inert(doc):
+    """Exact third-party-action-free, literal-disabled synthetic specimen."""
+    names = (
+        ("synthetic-historical", "Synthetic historical transport",
+         "Synthetic historical transport placeholder", None),
+        ("synthetic-current", "Synthetic current transport",
+         "Synthetic current transport placeholder", "synthetic-historical"),
+        ("synthetic-issuer", "Synthetic receipt transport issuer",
+         "Synthetic issuer transport placeholder", ["synthetic-historical", "synthetic-current"]),
+        ("synthetic-consumer", "Synthetic transport consumer HOLD",
+         "Synthetic consumer HOLD placeholder", "synthetic-issuer"),
+    )
+    jobs = {}
+    for key, name, step, needs in names:
+        job = {"name": name, "if": False, "runs-on": "ubuntu-24.04",
+               "timeout-minutes": 2, "steps": [{"name": step, "run": "exit 79"}]}
+        if needs is not None:
+            job["needs"] = needs
+        jobs[key] = job
+    require(doc == {"name": "RC6 synthetic control provenance canary (HOLD)",
+                    "on": {"workflow_dispatch": None}, "permissions": {},
+                    "concurrency": {"group": "rc6-synthetic-control-provenance-canary-hold",
+                                    "cancel-in-progress": False}, "jobs": jobs}
+            and doc["concurrency"]["cancel-in-progress"] is False
+            and all(j["if"] is False and type(j["timeout-minutes"]) is int
+                    for j in doc["jobs"].values()), "CONTROL_CANARY_INERT_REQUIRED")
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(stage == "SOURCE_BRIDGE_HOLD" and ref is None, "COMPACT_ACTIVATION_NOT_ADMITTED")
     version_updates = _yaml(root / ".github/dependabot.yml")
@@ -553,7 +586,22 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and extension["path"] == f"{WORKFLOWS}/{SECURITY_METADATA_NAME}"
             and extension["observer_path"] == SECURITY_METADATA_SCRIPT,
             "SECURITY_METADATA_EXTENSION_INVALID")
-    require(actual == set(catalog) | {SECURITY_METADATA_NAME}, "CATALOG_EXACT_MISMATCH")
+    canary_extension = manifest.get(CONTROL_CANARY_EXTENSION)
+    require(isinstance(canary_extension, dict)
+            and _digest_rows(canary_extension) == SOURCE_HOLD_CONTROL_CANARY_REVISION_SHA256
+            and canary_extension["role"] == CONTROL_CANARY_ROLE
+            and canary_extension["path"] == f"{WORKFLOWS}/{CONTROL_CANARY_NAME}"
+            and canary_extension["script_path"] == CONTROL_CANARY_SCRIPT,
+            "CONTROL_CANARY_EXTENSION_INVALID")
+    require(actual == set(catalog) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME},
+            "CATALOG_EXACT_MISMATCH")
+    canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
+    canary_script = root / CONTROL_CANARY_SCRIPT
+    _control_canary_inert(_yaml(canary_workflow))
+    require(canary_script.is_file() and not canary_script.is_symlink()
+            and hashlib.sha256(canary_script.read_bytes()).hexdigest() == canary_extension["script_sha256"]
+            and hashlib.sha256(canary_workflow.read_bytes()).hexdigest() == canary_extension["workflow_sha256"],
+            "CONTROL_CANARY_BYTES_DRIFT")
     observer = root / SECURITY_METADATA_SCRIPT
     workflow = root / WORKFLOWS / SECURITY_METADATA_NAME
     _compact_role(SECURITY_METADATA_ROLE, _yaml(workflow))

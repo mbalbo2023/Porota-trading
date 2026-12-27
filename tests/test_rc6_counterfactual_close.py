@@ -712,3 +712,187 @@ def test_revoked_paper_guard_before_commit_rejects_completed_cut(source, monkeyp
         assert ledger.execute("SELECT session FROM scheduled_daily_receipts").fetchall() == [(first["session"],)]
         assert ledger.execute("SELECT session,revision,manifest FROM closures WHERE session>=?", (first["session"],)).fetchall() == [
             (first["session"], first["revision"], first["manifest"])]
+
+
+def carry_schema(db):
+    db.executescript("""
+        CREATE TABLE paper_spot_carry(paper_id TEXT PRIMARY KEY,evaluated_at TEXT NOT NULL,
+            decision TEXT NOT NULL,resume_at TEXT,deadline_at TEXT,reference_net TEXT,receipt_json TEXT NOT NULL);
+        CREATE TABLE paper_events(id INTEGER PRIMARY KEY,event_at TEXT NOT NULL,source TEXT NOT NULL,
+            event_type TEXT NOT NULL,paper_id TEXT,detail TEXT NOT NULL);
+        CREATE INDEX idx_rc6_paper_event_type_at_jd ON paper_events(event_type,julianday(event_at));
+        ALTER TABLE paper_positions ADD source TEXT;
+        ALTER TABLE paper_positions ADD symbol TEXT;
+        ALTER TABLE paper_positions ADD asset_class TEXT;
+        ALTER TABLE paper_positions ADD market TEXT;
+        ALTER TABLE paper_positions ADD currency TEXT;
+        ALTER TABLE paper_positions ADD settlement TEXT;
+        ALTER TABLE paper_positions ADD opened_at TEXT;
+        ALTER TABLE paper_positions ADD entry_price TEXT;
+    """)
+
+
+def add_carry(db, key, *, legacy=False, change=None, scenario_nets=("0", "20")):
+    from decimal import Decimal as D
+    evaluated = NOW.replace(hour=19, minute=50).isoformat()
+    identity = dict(paper_id=key, symbol="GGAL", asset_class="ACCIONES", market="BYMA",
+                    currency="ARS", settlement="A-24HS", opened_at=FIRST.isoformat(), entry_price="100")
+    receipt = dict(schema="rc6.paper-spot-carry.v1", policy="RISK_CHECKED_NEXT_SESSION",
+                   identity=identity, quantity="1", evaluated_at=evaluated, decision="CARRY",
+                   reason="QUALIFIED", resume_at="2026-12-03T10:30:00-03:00",
+                   deadline_at="2026-12-03T11:30:00-03:00", book_at=evaluated,
+                   reference_net="1", immediate_exit_net="2",
+                   modeled_gap_net_mean=str(sum(map(D, scenario_nets))/len(scenario_nets)),
+                   gap_downside=str(max(D(0), D(1)-min(map(D,scenario_nets)))),
+                   gap_pairs=[[2*i+1,2*i+2,"0.01"] for i in range(len(scenario_nets))])
+    receipt["net_advantage_after_stress"] = str(D(receipt["modeled_gap_net_mean"])-D(2)-D(receipt["gap_downside"]))
+    if legacy:
+        receipt["gap_sensitivity"] = {"mode":"SHADOW", "decision":"EXIT"}
+    else:
+        receipt["gap_inputs"] = dict(schema="rc6.carry-gap-inputs.v1", observed_sessions=len(scenario_nets),
+                                     scenario_nets=list(scenario_nets))
+    if change:
+        change(receipt)
+    payload = json.dumps(receipt, sort_keys=True, separators=(",",":"))
+    db.execute("INSERT INTO paper_positions(paper_id,source,symbol,asset_class,market,currency,settlement,opened_at,entry_price) VALUES(?,?,?,?,?,?,?,?,?)",
+               (key, "PRODUCTION_PAPER", *(identity[k] for k in ("symbol","asset_class","market","currency","settlement","opened_at","entry_price"))))
+    db.execute("INSERT INTO paper_spot_carry VALUES(?,?,?,?,?,?,?)",
+               (key, receipt["evaluated_at"], receipt["decision"],receipt["resume_at"],receipt["deadline_at"],receipt["reference_net"],payload))
+    db.execute("INSERT INTO paper_events VALUES(NULL,?,?,?,?,?)",
+               (receipt["evaluated_at"],"PRODUCTION_PAPER","PAPER_SPOT_CARRY",key,payload))
+    db.commit()
+
+
+def carry_learning(path):
+    with closing(sqlite3.connect(close._reports(path,None)/close.DB_NAME)) as db:
+        return db.execute("SELECT paper_id,source_hash,result_json,published_at FROM carry_gap_evaluations ORDER BY paper_id").fetchall()
+
+
+def test_carry_postclose_materializes_only_current_inputs_and_preserves_source(source):
+    path, db = source
+    carry_schema(db)
+    add_carry(db, "dependency")
+    add_carry(db, "single", scenario_nets=("20",))
+    add_carry(db, "legacy", legacy=True)
+    add_carry(db, "rejected", scenario_nets=("20","30"),
+              change=lambda receipt: receipt.update(decision="EXIT",reason="CARRY_CASH_OR_EXPOSURE"))
+    add_carry(db, "early", change=lambda receipt: receipt.pop("gap_inputs"))
+    before = db.execute("SELECT * FROM paper_spot_carry ORDER BY paper_id").fetchall()
+    published = close.materialize(at=NOW)
+    assert published["daily_admission"] == "PUBLISHED"
+    rows = carry_learning(path)
+    from hashlib import sha256
+    with closing(sqlite3.connect(close._reports(path,None)/close.DB_NAME)) as ledger:
+        for key, raw, hashed in ledger.execute("SELECT paper_id,source_receipt_json,source_hash FROM carry_gap_evaluations"):
+            assert raw == db.execute("SELECT receipt_json FROM paper_spot_carry WHERE paper_id=?",(key,)).fetchone()[0]
+            assert sha256(raw.encode()).hexdigest() == hashed
+    assert [r[0] for r in rows] == ["dependency","rejected","single"]
+    dependency, rejected, single = [json.loads(r[2]) for r in rows]
+    assert rejected["decision"] == "CARRY" and rejected["paper_decision"] == "EXIT"
+    assert dependency["decision"] == "EXIT"
+    assert dependency["leave_one_session_out_min_net"] == "0"
+    assert dependency["leave_one_session_out_min_advantage"] == "-3"
+    assert single["decision"] == "NO_VERIFICADO"
+    assert single["flat_gap_minus_immediate"] == "-1"
+    assert all(r["decision_effect"]=="OBSERVE_ONLY" for r in (dependency,rejected,single))
+    assert db.execute("SELECT * FROM paper_spot_carry ORDER BY paper_id").fetchall() == before
+    assert close.materialize(at=NOW + timedelta(minutes=1))["daily_admission"] == "ALREADY_PUBLISHED"
+    assert carry_learning(path) == rows
+
+
+@pytest.mark.parametrize("mutant", ["event", "duplicate", "future", "decimal", "exponent", "identity", "stress"])
+def test_carry_postclose_new_input_divergence_blocks_publication(source, mutant):
+    path, db = source
+    carry_schema(db)
+    def change(receipt):
+        if mutant == "future":
+            receipt["book_at"] = (NOW+timedelta(minutes=1)).isoformat()
+        if mutant == "decimal":
+            receipt["gap_inputs"]["scenario_nets"][0] = "NaN"
+        if mutant == "exponent":
+            receipt["gap_inputs"]["scenario_nets"][0] = "1e99999999999999999999999999999"
+        if mutant == "stress":
+            receipt["gap_downside"] = "-1"
+    add_carry(db, "source", change=change)
+    if mutant == "event":
+        db.execute("UPDATE paper_events SET detail='{}' WHERE paper_id='source'")
+    if mutant == "duplicate":
+        db.execute("INSERT INTO paper_events SELECT NULL,event_at,source,event_type,paper_id,detail FROM paper_events")
+    if mutant == "identity":
+        db.execute("UPDATE paper_positions SET symbol='OTHER' WHERE paper_id='source'")
+    db.commit()
+    with pytest.raises(ValueError, match="CARRY_"):
+        close.materialize(at=NOW)
+    assert carry_learning(path) == []
+    with closing(sqlite3.connect(close._reports(path,None)/close.DB_NAME)) as ledger:
+        assert ledger.execute("SELECT count(*) FROM scheduled_daily_receipts").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mutation", ["delete", "rewrite"])
+def test_carry_late_reconciliation_never_rewrites_published_result(source, mutation):
+    path,db = source
+    carry_schema(db)
+    add_carry(db,"dependency")
+    close.materialize(at=NOW)
+    first = carry_learning(path)
+    if mutation == "delete":
+        db.execute("DELETE FROM paper_spot_carry WHERE paper_id='dependency'")
+        db.execute("DELETE FROM paper_events WHERE paper_id='dependency'")
+    else:
+        db.execute("UPDATE paper_spot_carry SET receipt_json=replace(receipt_json,?,?)", ('"reason":"QUALIFIED"','"reason":"CHANGED"'))
+        db.execute("UPDATE paper_events SET detail=(SELECT receipt_json FROM paper_spot_carry WHERE paper_id='dependency')")
+    db.commit()
+    tomorrow = close.materialize(at=NOW+timedelta(days=1))
+    assert tomorrow["daily_admission"] == "PARTIAL_RETRY_DUE"
+    assert "CARRY_" in tomorrow["reconciliation_error"]
+    assert carry_learning(path) == first
+
+
+def test_carry_capture_budget_marks_unverified_without_counterfactual(source):
+    path, db = source
+    carry_schema(db)
+    add_carry(db, "budget", change=lambda data: data.update(gap_inputs=dict(
+        schema="rc6.carry-gap-inputs.v1",observed_sessions=2,reason="CARRY_GAP_INPUT_BUDGET_EXCEEDED")))
+    assert close.materialize(at=NOW)["daily_admission"] == "PUBLISHED"
+    result = json.loads(carry_learning(path)[0][2])
+    assert result["decision"] == "NO_VERIFICADO"
+    assert result["reason"] == "CARRY_GAP_INPUT_BUDGET_EXCEEDED"
+    assert "leave_one_session_out_min_net" not in result
+
+
+def test_carry_source_total_bytes_fail_closed(source, monkeypatch):
+    path, db = source
+    carry_schema(db)
+    add_carry(db,"source")
+    monkeypatch.setattr(close,"MAX_CARRY_SOURCE_BYTES",1500)
+    with pytest.raises(ValueError, match="CARRY_SOURCE_BYTE_BUDGET"):
+        close.materialize(at=NOW)
+    assert carry_learning(path) == []
+
+
+@pytest.mark.parametrize("corruption", ["missing_row", "duplicate_key"])
+def test_carry_source_orphan_and_duplicate_json_fail_closed(source, corruption):
+    path, db = source
+    carry_schema(db)
+    add_carry(db, "source")
+    if corruption == "missing_row":
+        db.execute("DELETE FROM paper_spot_carry")
+    else:
+        db.execute("UPDATE paper_spot_carry SET receipt_json=replace(receipt_json,'\"decision\":\"CARRY\"','\"decision\":\"EXIT\",\"decision\":\"CARRY\"')")
+        db.execute("UPDATE paper_events SET detail=(SELECT receipt_json FROM paper_spot_carry)")
+    db.commit()
+    with pytest.raises(ValueError, match="CARRY_"):
+        close.materialize(at=NOW)
+    assert carry_learning(path) == []
+
+
+def test_carry_source_clock_uses_actual_art_day_not_lexical_offset(source):
+    path,db = source
+    carry_schema(db)
+    def shift(data):
+        data["evaluated_at"] = datetime.fromisoformat(data["evaluated_at"]).astimezone(
+            timezone(timedelta(hours=10))).isoformat()
+        assert data["evaluated_at"].startswith("2026-12-03")
+    add_carry(db, "offset", change=shift)
+    assert close.materialize(at=NOW)["daily_admission"] == "PUBLISHED"
+    assert carry_learning(path)[0][0] == "offset"
