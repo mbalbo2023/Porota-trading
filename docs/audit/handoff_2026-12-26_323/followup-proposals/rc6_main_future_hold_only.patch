@@ -1,0 +1,136 @@
+diff --git a/.github/workflows/porota-deploy-v2-promote.yml b/.github/workflows/porota-deploy-v2-promote.yml
+index bb8cf963..4ea797c1 100644
+--- a/.github/workflows/porota-deploy-v2-promote.yml
++++ b/.github/workflows/porota-deploy-v2-promote.yml
+@@ -46,10 +46,8 @@ concurrency:
+ jobs:
+   promote:
+     name: Promote the tested artifact and verify runtime
+-    if: >-
+-      github.repository == 'mbalbo2023/Porota-trading' &&
+-      github.ref == 'refs/heads/deploy/rc6-pr69-isolated-20260915' &&
+-      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
++    if: false
++    environment: production
+     runs-on: ubuntu-24.04
+     timeout-minutes: 60
+     steps:
+@@ -77,10 +75,10 @@ jobs:
+       - name: Execute rootless procedure and verify physical receipt
+         id: runtime_host
+         env:
+-          DO_HOST: ${{ secrets.DO_HOST }}
+-          DO_USER: ${{ secrets.DO_USER }}
+-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
++          DO_HOST: ${{ secrets.RC6_MAIN_PROMOTE_DO_HOST }}
++          DO_USER: ${{ secrets.RC6_MAIN_PROMOTE_DO_USER }}
++          DO_SSH_KEY: ${{ secrets.RC6_MAIN_PROMOTE_DO_SSH_KEY }}
++          DO_KNOWN_HOSTS: ${{ secrets.RC6_MAIN_PROMOTE_DO_KNOWN_HOSTS }}
+           OPERATION: ${{ inputs.operation }}
+           GH_TOKEN: ${{ github.token }}
+           ADMIN_FI_TARGET: ${{ inputs.admin_fi_target_sha256 }}
+@@ -122,10 +120,10 @@ jobs:
+         id: dashboard
+         if: steps.iol.outputs.installed == 'true'
+         env:
+-          DO_HOST: ${{ secrets.DO_HOST }}
+-          DO_USER: ${{ secrets.DO_USER }}
+-          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+-          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
++          DO_HOST: ${{ secrets.RC6_MAIN_PROMOTE_DO_HOST }}
++          DO_USER: ${{ secrets.RC6_MAIN_PROMOTE_DO_USER }}
++          DO_SSH_KEY: ${{ secrets.RC6_MAIN_PROMOTE_DO_SSH_KEY }}
++          DO_KNOWN_HOSTS: ${{ secrets.RC6_MAIN_PROMOTE_DO_KNOWN_HOSTS }}
+         shell: bash
+         run: |
+           "$RUNNER_TEMP/porota/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \
+diff --git a/.github/workflows/porota-predeploy-v2.yml b/.github/workflows/porota-predeploy-v2.yml
+index 0e3f6556..666c19e0 100644
+--- a/.github/workflows/porota-predeploy-v2.yml
++++ b/.github/workflows/porota-predeploy-v2.yml
+@@ -2,7 +2,7 @@ name: Porota Predeploy V2
+ 
+ on:
+   pull_request:
+-    branches: [deploy/rc6-pr69-isolated-20260915]
++    branches: [main]
+     types: [opened, synchronize, reopened, ready_for_review]
+ 
+ permissions:
+@@ -18,10 +18,7 @@ jobs:
+     permissions:
+       contents: read
+       actions: read
+-    if: >-
+-      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+-          github.event.pull_request.head.repo.full_name == github.repository &&
+-          github.event.pull_request.draft == false }}
++    if: false
+     runs-on: ubuntu-24.04
+     timeout-minutes: 60
+     env:
+diff --git a/.github/workflows/porota-rootless-host.yml b/.github/workflows/porota-rootless-host.yml
+index a61b2ac4..12dc17ab 100644
+--- a/.github/workflows/porota-rootless-host.yml
++++ b/.github/workflows/porota-rootless-host.yml
+@@ -19,9 +19,7 @@ concurrency:
+ 
+ jobs:
+   host:
+-    if: >-
+-      github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' &&
+-      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
++    if: false
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     steps:
+diff --git a/.github/workflows/rc6-paper-rearm.yml b/.github/workflows/rc6-paper-rearm.yml
+index 9200430d..b7d8881f 100644
+--- a/.github/workflows/rc6-paper-rearm.yml
++++ b/.github/workflows/rc6-paper-rearm.yml
+@@ -25,10 +25,7 @@ concurrency:
+ 
+ jobs:
+   intent:
+-    if: >-
+-      github.repository == 'mbalbo2023/Porota-trading' &&
+-      github.ref == 'refs/heads/deploy/rc6-pr69-isolated-20260915' &&
+-      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
++    if: false
+     runs-on: ubuntu-24.04
+     timeout-minutes: 10
+     env:
+diff --git a/docs/ACTIVE_DOCUMENTATION.md b/docs/ACTIVE_DOCUMENTATION.md
+index 3ff37903..74587d37 100644
+--- a/docs/ACTIVE_DOCUMENTATION.md
++++ b/docs/ACTIVE_DOCUMENTATION.md
+@@ -29,10 +29,9 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
+   alcance operativo; conservar origen/campos históricos y no reactivarlos.
+   Market Watch READ_ONLY de GitHub es distinto. No acreditar ausencia
+   física con un marcador de no intervención.
+-- Rama objetivo: `main`. Estado de configuración: `PENDING_CUTOVER`.
+-  La rama admitida hoy se obtiene de los workflows, no del nombre de la rama
+-  por defecto. Cambiar ambos refs conjuntamente y verificar custodia y
+-  protección antes del corte. La configuración del repo no acredita por sí
++- Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
++  No hay rama canónica configurada para un nuevo release durante este HOLD.
++  Antes de activar main, verificar custodia, protección y exclusividad remota. La configuración del repo no acredita por sí
+   sola el estado remoto ni lo instalado.
+ - Release: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
+   construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
+diff --git a/ops/policy/porota-policy.yaml b/ops/policy/porota-policy.yaml
+index f409f788..3dc4b41a 100644
+--- a/ops/policy/porota-policy.yaml
++++ b/ops/policy/porota-policy.yaml
+@@ -80,8 +80,8 @@ deployment:
+   artifact_hashes_required: true
+   manual_partial_runtime_file_lists_allowed: false
+   # Source configuration only; remote exclusivity and runtime require independent evidence.
+-  release_authority_state: PENDING_CUTOVER
+-  canonical_release_ref: deploy/rc6-pr69-isolated-20260915
++  release_authority_state: SOURCE_BRIDGE_HOLD
++  canonical_release_ref: null
+   canonical_predeploy_workflow: .github/workflows/porota-predeploy-v2.yml
+   canonical_deploy_workflow: .github/workflows/porota-deploy-v2-promote.yml
+   concurrency_group: rc6-unified-paper-deploy
