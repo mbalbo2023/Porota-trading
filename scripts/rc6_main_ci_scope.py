@@ -5,6 +5,7 @@ tests must not be reported as a product test, build, runtime, or READY result.
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -220,13 +221,188 @@ def classify(root: Path) -> str:
     return "CONTROL_PLANE_ONLY"
 
 
-def run_control_tests(root: Path) -> int:
+_HISTORICAL_MAIN = "5116bd6a51f06c34d5d238bc8ab5fae019e026ee"
+_HISTORICAL_TREE = "303f21ea304929bf3fdae3e903a46b1ecbe157f9"
+_HISTORICAL_ONLY = frozenset({
+    "tests/test_porota_actions_host.py",
+    "tests/test_porota_rootless_setup.py",
+    "tests/test_rc6_preopen_config_parent_repair.py",
+    "tests/test_rc6_rootless_cold_recovery.py",
+})
+
+# Precisely these old job-if/notification contracts are executed in the
+# immutable historical tree during SOURCE_BRIDGE_HOLD, not silently skipped.
+_HISTORICAL_WORKFLOW_CASES = (
+    'tests/test_rc6_a331_host_ppi_history_readonly.py::TestA331HostHistoryReadonly::test_action_is_manual_main_only_and_legacy_runner_path_remains',
+    'tests/test_rc6_a338_host_ppi_book_atomic.py::TestA338BookAtomic::test_action_keeps_history_and_book_separate_manual_only',
+    'tests/test_rc6_a359_cron_equivalence.py::CronReRegistration::test_no_loosening_of_host_safety_or_notification',
+    'tests/test_rc6_a410_byma_catalog_join_readonly.py::A410JoinContracts::test_host_action_stays_on_main_and_never_on_pr',
+    'tests/test_rc6_a420_primary_source_layout_ro.py::A551ExistingFamilyAggregateTests::test_workflow_no_new_schedule_and_fixed_host_family_probe',
+    'tests/test_rc6_a420_primary_source_layout_ro.py::A580ObserverFileMetadataTests::test_workflow_auto_main_readonly_no_new_job_or_cron',
+    'tests/test_rc6_a491_retention_host_metadata_ro.py::WorkflowSafetyTests::test_exact_three_owned_paths_and_no_schedule',
+    'tests/test_rc6_a491_retention_host_metadata_ro.py::WorkflowSafetyTests::test_host_secrets_only_in_non_pr_job_and_runner_artifact_fixed',
+    'tests/test_rc6_a504_systemd_cadence_ro.py::A504MetadataTests::test_workflow_uses_existing_nonrecurring_host_job_and_pr_is_offhost',
+    'tests/test_rc6_a516_host_budget_metadata_ro.py::A516BudgetMetadataTests::test_existing_action_requires_explicit_main_dispatch_and_immutable_image',
+    'tests/test_rc6_a532_source_stage_journal_ro.py::A532OffhostTests::test_workflow_contract_no_new_schedule_host_only_after_main_merge',
+    'tests/test_rc6_a536_daily_t10_receipt_ro.py::HostReadSafetyTests::test_workflow_is_parameter_free_manual_only_and_host_gated',
+    'tests/test_rc6_a617_ppi_origin_selector_readonly.py::HostReadOnlyA617Tests::test_workflow_namespace_and_sanitizer_guards',
+    'tests/test_rc6_a617_ppi_origin_selector_readonly.py::test_host_workflow_requires_private_ro_namespace_and_sanitizer_failclose',
+    'tests/test_rc6_a626_consolidated_readonly.py::test_single_existing_workflow_pins_host_probes_and_never_requests_get',
+    'tests/test_rc6_a626_host_contract_aggregates.py::test_workflow_extended_terms_is_manual_opt_in_only',
+    'tests/test_rc6_a626_host_contract_aggregates.py::test_workflow_host_never_runs_on_pull_request',
+    'tests/test_rc6_a627_schedule_causality_offhost.py::ScheduleCausalityTest::test_a617_one_day_host_ro_probe_gate_and_utc_art_slots',
+    'tests/test_rc6_a665_cold_queue_readonly.py::ColdQueueReadOnly::test_workflow_cannot_touch_host_on_pr_and_has_no_cron',
+    'tests/test_rc6_a669_ppi_day_slot_guard.py::A669GuardTests::test_manual_only_workflow_has_no_scheduler_or_unbounded_provider_job',
+    'tests/test_rc6_a669_ppi_day_slot_guard.py::A669GuardTests::test_observer_dispatch_job_cannot_trigger_legacy_provider_job',
+    'tests/test_rc6_a669_ppi_day_slot_guard.py::A669GuardTests::test_open_workflow_reuses_scanner_queue_and_global_safety_mutex',
+    'tests/test_rc6_a729_db_backup_inventory_ro.py::ArchiveProvenanceReadOnlyTests::test_archive_action_is_opt_in_and_host_data_mount_os_ro',
+    'tests/test_rc6_a729_db_backup_inventory_ro.py::HistoricalSourceLocatorTests::test_source_locator_workflow_manual_ro_and_two_existing_modes_stable',
+    'tests/test_rc6_linger_runtime_inventory_readonly.py::LingerInventoryWorkflowTests::test_actual_trust_step_excludes_all_conflicting_linger_modes_pre_secrets',
+    'tests/test_rc6_linger_runtime_inventory_readonly.py::LingerInventoryWorkflowTests::test_inventory_flag_is_exclusive_and_never_enters_rootful_job',
+    'tests/test_rc6_market_watch_readonly.py::MonitorContracts::test_actions_monitor_drops_sudo_and_push_is_non_delivering',
+    'tests/test_rc6_observer_online_custody_once.py::ActionsBoundaryContracts::test_pr_runs_only_tests_and_writer_requires_manual_main_owner',
+    'tests/test_rc6_r1_docker_capacity_readonly.py::PorotaOnlyHoldContract::test_other_modes_and_global_mutex_preserved',
+    'tests/test_rc6_r295_host_bootstrap_guard.py::R295HostBootstrapGuardTest::test_custodian_workflow_separates_preparation_from_go_and_credentials',
+    'tests/test_rc6_r295_host_bootstrap_guard.py::R295HostBootstrapGuardTest::test_genesis_launcher_dispatch_binds_owner_checkout_and_secret_scope',
+    'tests/test_rc6_r295_host_bootstrap_guard.py::R295HostBootstrapGuardTest::test_workflow_has_explicit_default_offhost_and_separate_physical_secrets',
+    'tests/test_rc6_r321_root_install_actions.py::R321RootInstallActionsTest::test_genesis_workflow_only_routes_exact_selectors_through_trusted_main',
+    'tests/test_rc6_r321_root_install_actions.py::R321RootInstallActionsTest::test_workflow_defaults_to_offhost_and_isolates_the_manual_file_probe',
+    'tests/test_rc6_retention_a330_private_capture.py::SyntheticPrivateCapture::test_workflow_is_manual_main_runner_only_without_deploy',
+    'tests/test_rc6_rootless_metadata_readonly.py::CurrentLoginWorkflowTests::test_explicit_opt_in_skips_entire_legacy_rootful_and_dedicated_host_job',
+    'tests/test_rc6_rootless_metadata_readonly.py::DedicatedPreflightWorkflowTests::test_exact_exclusive_mode_matrix_all_32_boolean_combinations',
+)
+
+
+def _git_output(root, *args):
+    try:
+        return subprocess.run(["git", *args], cwd=root, timeout=10, check=True,
+                              capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise ScopeError("CI_CONTROL_HISTORICAL_GIT_UNVERIFIED") from None
+
+
+def control_scope_inventory(root, historical_root):
+    root, historical_root = Path(root).resolve(), Path(historical_root).resolve()
+    if root == historical_root or classify(historical_root) != "CONTROL_PLANE_ONLY":
+        raise ScopeError("CI_CONTROL_HISTORICAL_WRONG_SOURCE")
+    if (_git_output(historical_root, "rev-parse", "HEAD").strip() != _HISTORICAL_MAIN
+            or _git_output(historical_root, "rev-parse", "HEAD^{tree}").strip() != _HISTORICAL_TREE
+            or _git_output(historical_root, "status", "--porcelain", "--untracked-files=all").strip()):
+        raise ScopeError("CI_CONTROL_HISTORICAL_SOURCE_UNVERIFIED")
+    expected = set(_git_output(historical_root, "ls-tree", "-r", "--name-only",
+                               _HISTORICAL_MAIN, "tests").splitlines())
+    try:
+        manifest = root / ".github/control-ci-scopes.json"
+        if manifest.is_symlink() or manifest.stat().st_size > 16384:
+            raise ValueError
+        value = json.loads(manifest.read_text())
+        if (set(value) != {"schema", "baseline_commit", "baseline_tree", "current_control",
+                           "historical_control", "added_current_control",
+                           "historical_workflow_contracts"}
+                or value["schema"] != 1 or value["baseline_commit"] != _HISTORICAL_MAIN
+                or value["baseline_tree"] != _HISTORICAL_TREE or len(expected) != 94):
+            raise ValueError
+        current, historical, added = (value[k] for k in
+                                    ("current_control", "historical_control", "added_current_control"))
+        for paths in (current, historical, added):
+            if (not isinstance(paths, list) or not paths
+                    or any(not isinstance(p, str) or not re.fullmatch(r"tests/test_[A-Za-z0-9_]+[.]py", p)
+                           for p in paths) or len(paths) != len(set(paths))):
+                raise ValueError
+        if (set(historical) != _HISTORICAL_ONLY or set(current) != expected - _HISTORICAL_ONLY
+                or set(added) & expected or "tests/test_rc6_main_transition_guard.py" not in added):
+            raise ValueError
+        if value["historical_workflow_contracts"] != list(_HISTORICAL_WORKFLOW_CASES):
+            raise ValueError
+        if any(node.split("::", 1)[0] not in current for node in _HISTORICAL_WORKFLOW_CASES):
+            raise ValueError
+        for path in current + added + historical:
+            if not (root / path).is_file() or (root / path).is_symlink():
+                raise ValueError
+        for path in historical:
+            if not (historical_root / path).is_file() or (historical_root / path).is_symlink():
+                raise ValueError
+    except (OSError, TypeError, ValueError, KeyError):
+        raise ScopeError("CI_CONTROL_SCOPE_INVENTORY_UNVERIFIED") from None
+    return current + added, historical
+
+
+def historical_workflow_cases(root, historical_root, current):
+    """Partition old workflow assertions only while the source bridge is held."""
+    import yaml
+    root, historical_root = Path(root), Path(historical_root)
+    try:
+        policy = root / "ops/policy/porota-policy.yaml"
+        if not policy.is_file() or policy.is_symlink() or policy.stat().st_size > 65536:
+            raise ValueError
+        deployment = yaml.safe_load(policy.read_text())["deployment"]
+        stage = deployment["release_authority_state"]
+        ref = deployment["canonical_release_ref"]
+        if stage == "CONFIGURED_MAIN" and ref == "main":
+            raise ScopeError("CI_CONTROL_CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED")
+        if stage != "SOURCE_BRIDGE_HOLD" or ref is not None:
+            raise ValueError
+        for node in _HISTORICAL_WORKFLOW_CASES:
+            parts = node.split("::")
+            name = parts[0]
+            if name not in current or len(parts) not in (2, 3):
+                raise ValueError
+            a, b = root / name, historical_root / name
+            if a.is_symlink() or b.is_symlink() or a.read_bytes() != b.read_bytes():
+                raise ValueError
+            members = ast.parse(a.read_text()).body
+            if len(parts) == 3:
+                classes = [v for v in members if isinstance(v, ast.ClassDef) and v.name == parts[1]]
+                if len(classes) != 1:
+                    raise ValueError
+                members = classes[0].body
+            if sum(isinstance(v, (ast.FunctionDef, ast.AsyncFunctionDef)) and v.name == parts[-1]
+                   for v in members) != 1:
+                raise ValueError
+    except ScopeError:
+        raise
+    except (OSError, TypeError, ValueError, KeyError, SyntaxError, yaml.YAMLError):
+        raise ScopeError("CI_CONTROL_HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED") from None
+    return _HISTORICAL_WORKFLOW_CASES
+
+
+def pytest_collection_modifyitems(config, items):
+    """Exact partition hook loaded only for the reviewed active bridge suite."""
+    raw = os.environ.get("RC6_CONTROL_HISTORICAL_NODEIDS")
+    if raw is None:
+        return
+    try:
+        declared = json.loads(raw)
+        if declared != list(_HISTORICAL_WORKFLOW_CASES):
+            raise ValueError
+        expected = set(declared)
+        moved = [item for item in items if item.nodeid in expected]
+        if len(moved) != len(expected) or {item.nodeid for item in moved} != expected:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ScopeError("CI_CONTROL_HISTORICAL_NODE_COLLECTION_UNVERIFIED") from None
+    items[:] = [item for item in items if item.nodeid not in expected]
+    config.hook.pytest_deselected(items=moved)
+
+
+
+def _run_control_suite(root, paths, *, isolated=False, moved=()):
     root = Path(root)
-    if classify(root) != "CONTROL_PLANE_ONLY":
-        raise ScopeError("CI_CONTROL_TESTS_WRONG_SCOPE")
-    tests = root / "tests"
-    if not tests.is_dir():
+    if not (root / "tests").is_dir():
         raise ScopeError("CI_CONTROL_TESTS_MISSING")
+    extra = []
+    if isolated:
+        config = root / ".github/control-ci-pytest.ini"
+        if not config.is_file() or config.is_symlink():
+            raise ScopeError("CI_CONTROL_CONFIG_MISSING")
+        extra = ["--rootdir", str(root.resolve()), "-c", str(config), "--noconftest"]
+    env = dict(os.environ)
+    env.pop("RC6_CONTROL_HISTORICAL_NODEIDS", None)
+    if moved:
+        if tuple(moved) != _HISTORICAL_WORKFLOW_CASES or not isolated:
+            raise ScopeError("CI_CONTROL_HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED")
+        extra += ["-p", "scripts.rc6_main_ci_scope"]
+        env["RC6_CONTROL_HISTORICAL_NODEIDS"] = json.dumps(list(moved))
     # pytest includes unittest.TestCase *and* pytest-style functions. JUnit
     # gives an exact collected/executed denominator even when pytest exits 0
     # after skipping every test. Keep the XML in the runner's temp directory.
@@ -235,8 +411,8 @@ def run_control_tests(root: Path) -> int:
         try:
             completed = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                 "--junitxml=" + str(report), "tests"],
-                cwd=root, timeout=120, check=False)
+                 "--junitxml=" + str(report), *extra, *paths],
+                cwd=root, timeout=120, check=False, env=env)
         except subprocess.TimeoutExpired:
             raise ScopeError("CI_CONTROL_TESTS_TIMEOUT") from None
         if completed.returncode == 5:
@@ -265,14 +441,54 @@ def run_control_tests(root: Path) -> int:
         return count
 
 
+def run_control_tests(root: Path, historical_root: Path | None = None) -> int:
+    root = Path(root)
+    if classify(root) == "CONTROL_PLANE_ONLY":
+        return _run_control_suite(root, ["tests"])
+    if historical_root is None:
+        raise ScopeError("CI_CONTROL_TESTS_WRONG_SCOPE")
+    current, historical = control_scope_inventory(root, historical_root)
+    moved = historical_workflow_cases(root, historical_root, current)
+    if moved:
+        print(f"HISTORICAL_WORKFLOW_CONTRACTS=ADMITTED|exact_nodes={len(moved)}|host=NO_VERIFICADO")
+        historical = historical + list(moved)
+    # Historical controls execute only in the exact reviewed old-main checkout.
+    # They are not evidence of current application/host capability.
+    # Execute historical checkout first; candidate tests cannot mutate the
+    # historical source before its verified test result. Both independently
+    # admitted partitions are attempted even on RED, without granting GREEN.
+    count = 0
+    failed = False
+    for name, suite_root, paths, isolated in (
+            ("HISTORICAL_CONTROL_TESTS", historical_root, historical, False),
+            ("CURRENT_CONTROL_PLANE_TESTS", root, current, True)):
+        try:
+            options = {"isolated": isolated}
+            if isolated and moved:
+                options["moved"] = moved
+            ran = _run_control_suite(suite_root, paths, **options)
+        except ScopeError:
+            failed = True
+            print(f"{name}=RED|host=NO_VERIFICADO")
+        else:
+            count += ran
+            print(f"{name}=GREEN|ran={ran}|skipped=0|host=NO_VERIFICADO")
+    if failed:
+        raise ScopeError("CI_CONTROL_PARTITION_FAILED")
+    return count
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["classify"]:
         print(classify(Path.cwd()))
         return 0
     if argv == ["test-control"]:
-        count = run_control_tests(Path.cwd())
-        print(f"CONTROL_PLANE_TESTS=GREEN|ran={count}|skipped=0|product_tests=NOT_APPLICABLE")
+        historical = os.environ.get("RC6_CONTROL_HISTORICAL_ROOT")
+        count = run_control_tests(Path.cwd(), Path(historical) if historical else None)
+        label = ("NOT_APPLICABLE" if classify(Path.cwd()) == "CONTROL_PLANE_ONLY"
+                 else "NOT_RUN_BY_CONTROL_CI")
+        print(f"CONTROL_PLANE_TESTS=GREEN|ran={count}|skipped=0|product_tests={label}")
         return 0
     if argv == ["validate-control-deps"]:
         count = validate_control_deps(Path.cwd())

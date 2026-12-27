@@ -25,6 +25,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      - name: Checkout exact main policy before host credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: .rc6-main-policy
+          persist-credentials: false
+
+      - name: Hold all rootless host operations after source-only bridge
+        id: legacy_admission
+        shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -Eeuo pipefail
+          python3 -B .rc6-main-policy/scripts/rc6_main_legacy_hold.py \
+            --root .rc6-main-policy --operation "$OPERATION" --ref "$GITHUB_REF" \
+            --actor "$GITHUB_ACTOR" --triggering-actor "$GITHUB_TRIGGERING_ACTOR" \
+            --expected-sha "$GITHUB_SHA"
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
       - name: Resolve the reviewed source for this operation
         id: source
         env:
@@ -77,6 +97,7 @@ jobs:
           echo 'Frozen source SHA/tree matched the deployed VALIDADO_RUNTIME package' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Execute the versioned host operation
+        id: host_operation
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
@@ -95,7 +116,7 @@ jobs:
             --receipt "$RUNNER_TEMP/rootless-host.json" "${cold_args[@]}"
 
       - name: Resolve uncertain stop by resuming the exact existing CIDs
-        if: failure() && inputs.operation == 'cold_recover'
+        if: failure() && steps.legacy_admission.outputs.allowed == 'true' && steps.host_operation.outcome == 'failure' && inputs.operation == 'cold_recover'
         env:
           DO_HOST: ${{ secrets.DO_HOST }}
           DO_USER: ${{ secrets.DO_USER }}
