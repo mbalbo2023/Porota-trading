@@ -1,0 +1,48 @@
+{
+  "active": 598,
+  "archive": 0,
+  "commit": "344b2f06eafdcd912ac4cd6d0ee704f4029bab84",
+  "discovered": 620,
+  "modules": [
+    "tests/test_container_rootfs.py",
+    "tests/test_dashboard_v17_rc3.py",
+    "tests/test_porota_build_deploy_bundle_v2.py",
+    "tests/test_porota_rootless_host.py",
+    "tests/test_porota_runtime_controller.py",
+    "tests/test_rc4_acceptance.py",
+    "tests/test_rc6_deferred_activation.py",
+    "tests/test_rc6_deploy_readiness_contract.py",
+    "tests/test_rc6_iol_migration_offhost.py",
+    "tests/test_porota_ci.py",
+    "tests/test_porota_release.py",
+    "tests/test_porota_predeploy_impact.py",
+    "tests/test_rc6_runtime_legacy_launch_guards_20261226.py",
+    "tests/test_ci_productive_predeploy_contract.py",
+    "tests/test_deploy_v2_promotion_contract.py",
+    "tests/test_porota_docs_authority.py",
+    "tests/test_rc6_architecture_import_debt.py",
+    "tests/test_rc6_compose_contract.py",
+    "tests/test_rc6_rca_learning.py",
+    "tests/test_rc6_rca_predeploy_diagnostic_scan.py",
+    "tests/test_rc6_rca_reviewed_retrieval.py",
+    "tests/test_rc6_rca_typed_receipts.py",
+    "tests/test_rc6_rca_workflow_observation.py",
+    "tests/test_rc4_module_inventory_refs.py",
+    "tests/test_rc6_workflow_authority_guard.py"
+  ],
+  "results": {
+    "ACTIVE": {
+      "errors": 0,
+      "executed": 598,
+      "exit": 0,
+      "failures": 0,
+      "junit_sha256": "c0d408a294b210e8b2046d5159ff7fce9b6dc76b55c141fbb01e0cba42129ac5",
+      "seconds": 135.08,
+      "selected": 598,
+      "skipped": 0
+    }
+  },
+  "retired_from_existing_policy": 22,
+  "scope": "LOCAL_OFFHOST_AFFECTED_DIAGNOSTIC_NOT_RELEASE",
+  "tree": "d3b2917c6391dfb139101e1017ad6d587ac82118"
+}
