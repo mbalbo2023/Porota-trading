@@ -25,10 +25,7 @@ concurrency:
 
 jobs:
   intent:
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/deploy/rc6-pr69-isolated-20260915' &&
-      github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

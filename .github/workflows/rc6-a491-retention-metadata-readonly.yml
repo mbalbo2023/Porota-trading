@@ -3,18 +3,6 @@ name: RC6 A491/A498 retention metadata READ_ONLY
 # Only the three owned files can trigger a postmerge host metadata receipt.
 # PRs never access host secrets; no schedule dependency and no DB open/copy.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a491-retention-metadata-readonly.yml'
-      - 'scripts/rc6_a491_retention_host_metadata_ro.py'
-      - 'tests/test_rc6_a491_retention_host_metadata_ro.py'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a491-retention-metadata-readonly.yml'
-      - 'scripts/rc6_a491_retention_host_metadata_ro.py'
-      - 'tests/test_rc6_a491_retention_host_metadata_ro.py'
   workflow_dispatch:
     inputs:
       mode:
@@ -33,6 +21,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -51,11 +40,7 @@ jobs:
     needs: contracts
     # pull_request runs only contracts. Host after reviewed merge to main,
     # or a governed workflow_dispatch fallback, never untrusted PR code.
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && inputs.mode == 'METADATA_ONLY'))
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

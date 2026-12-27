@@ -1,0 +1,688 @@
+{
+  "schema": "rc6.fi-shadow-public-market.v1",
+  "known_at": "2026-12-05T16:02:29.443327+00:00",
+  "source": "IOL_MCP",
+  "market": "BCBA",
+  "term": "t1",
+  "endpoints": [
+    "get_asset_info",
+    "get_asset_quote",
+    "get_fixed_income_analytics",
+    "simulate_fixed_income_by_nominals",
+    "get_intraday_prices"
+  ],
+  "prior_reference_sha256": "d17e5945e0040e9e4b64f7c46369e19c5363aefe979fbf0f575572a5100ea661",
+  "tape": {
+    "session": "2026-12-04",
+    "sampling": "First returned print per 10 minute interval starting after the prior reference cutoff, excluding the 17:00 ART closing cross. The ticker/market history endpoint does not identify the settlement term or supply depth.",
+    "sample_origin_utc": "2026-12-04T18:02:33Z"
+  },
+  "instruments": {
+    "AL30": {
+      "identity": [
+        "AL30",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "cash_multiplier": "0.01",
+      "lot_vn": 100,
+      "one_nominal_simulation": {
+        "nominals": 1,
+        "payment_currency": "USD",
+        "amount_invested": "0.5170983352601156",
+        "amount_invested_ars": "844.9"
+      },
+      "last_lot_ars": "84490",
+      "unit_ars": "844.9",
+      "last_trade_venue_time": "2026-12-04T17:00:18.007000",
+      "venue_timezone": "America/Argentina/Buenos_Aires",
+      "book_levels": {
+        "bids": 0,
+        "asks": 0
+      },
+      "analytics_at": "2026-12-04T21:00:00.681878-03:00",
+      "simulation_at": "2026-12-05T12:56:46.556578-03:00",
+      "flow_count": 8,
+      "flow_digest": "70503044f5bf6808bea5c7b3694253ae4c0c830ffbad7383779087e7db4b5e21",
+      "flows_per_nominal": [
+        {
+          "payment_date": "2027-01-11",
+          "amount": "0.0824",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-07-12",
+          "amount": "0.0821",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-01-10",
+          "amount": "0.0842",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-07-10",
+          "amount": "0.0835",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-01-10",
+          "amount": "0.0828",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-07-09",
+          "amount": "0.0821",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-01-09",
+          "amount": "0.0814",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-07-09",
+          "amount": "0.0807",
+          "currency": "USD"
+        }
+      ],
+      "maturity": "2030-07-09",
+      "model_tir": "0.14988687066575748",
+      "source_hashes": {
+        "analytic": "322f13f5309ebdba67054a508c9cb8a9fcfaabe30bf305fdcccdf8968307d5a6",
+        "one": "bfff1c43cd51c21f2e8c2b838f2b8843834032d92a8c2dbe7d48a8f4384df619",
+        "info": "f351283aa5bd54262cc9d87e29a69a06dac83030f527c69047aca08158362b78",
+        "quote": "05b01da8b5902b4a9f4439d8ace54e1bb80aec5737892d7667539937e18b40b2"
+      },
+      "tape_session_print_count": 1538,
+      "sampled_prints": [
+        [
+          1796407355,
+          84920,
+          400
+        ],
+        [
+          1796407958,
+          84950,
+          181
+        ],
+        [
+          1796408557,
+          84940,
+          94
+        ],
+        [
+          1796409156,
+          84890,
+          6
+        ],
+        [
+          1796409760,
+          84900,
+          1750
+        ],
+        [
+          1796410360,
+          84880,
+          174
+        ],
+        [
+          1796410960,
+          84750,
+          7
+        ],
+        [
+          1796411561,
+          84740,
+          1952
+        ],
+        [
+          1796412162,
+          84870,
+          96
+        ],
+        [
+          1796412763,
+          84950,
+          14372
+        ],
+        [
+          1796413357,
+          84810,
+          137
+        ],
+        [
+          1796413962,
+          84660,
+          6
+        ]
+      ]
+    },
+    "AL35": {
+      "identity": [
+        "AL35",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "cash_multiplier": "0.01",
+      "lot_vn": 100,
+      "one_nominal_simulation": {
+        "nominals": 1,
+        "payment_currency": "USD",
+        "amount_invested": "0.6475204624277456",
+        "amount_invested_ars": "1058"
+      },
+      "last_lot_ars": "105800",
+      "unit_ars": "1058",
+      "last_trade_venue_time": "2026-12-04T17:00:19.980000",
+      "venue_timezone": "America/Argentina/Buenos_Aires",
+      "book_levels": {
+        "bids": 0,
+        "asks": 0
+      },
+      "analytics_at": "2026-12-04T21:00:00.880225-03:00",
+      "simulation_at": "2026-12-05T13:01:19.638811-03:00",
+      "flow_count": 18,
+      "flow_digest": "887f24b79ae2853507786f1ca1d705618984f446eaf0edd7d0166b1f1d22e62e",
+      "flows_per_nominal": [
+        {
+          "payment_date": "2027-01-09",
+          "amount": "0.020625",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-07-09",
+          "amount": "0.020625",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-01-09",
+          "amount": "0.02375",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-07-09",
+          "amount": "0.02375",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-01-09",
+          "amount": "0.025",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-07-09",
+          "amount": "0.025",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-01-09",
+          "amount": "0.025",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-07-09",
+          "amount": "0.025",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2031-01-09",
+          "amount": "0.125",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2031-07-09",
+          "amount": "0.1225",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2032-01-09",
+          "amount": "0.12",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2032-07-09",
+          "amount": "0.1175",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2033-01-09",
+          "amount": "0.115",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2033-07-09",
+          "amount": "0.1125",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2034-01-09",
+          "amount": "0.11",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2034-07-09",
+          "amount": "0.1075",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2035-01-09",
+          "amount": "0.105",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2035-07-09",
+          "amount": "0.1025",
+          "currency": "USD"
+        }
+      ],
+      "maturity": "2035-07-09",
+      "model_tir": "0.1440556819577872",
+      "source_hashes": {
+        "analytic": "f208f3da63e252d9882241157a1d653d62273629cf7bdf57d040fecafc715d98",
+        "one": "e5e7664dcc58c9584a9b19778dc7aa3b6816f212ce302babdec83b233f84a1e3",
+        "info": "c3f02cc6275af7da9f789a742b02e9742115261aa696b3831119fa2e290373d0",
+        "quote": "56e73fa24dd8a1f24b3a858ab1a928e55efc41830a6859af1a832f55d94aa706"
+      }
+    },
+    "AO29": {
+      "identity": [
+        "AO29",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "cash_multiplier": "0.01",
+      "lot_vn": 100,
+      "one_nominal_simulation": {
+        "nominals": 1,
+        "payment_currency": "USD",
+        "amount_invested": "0.7551753294797687",
+        "amount_invested_ars": "1233.9"
+      },
+      "last_lot_ars": "123390",
+      "unit_ars": "1233.9",
+      "last_trade_venue_time": "2026-12-04T17:00:04.630000",
+      "venue_timezone": "America/Argentina/Buenos_Aires",
+      "book_levels": {
+        "bids": 0,
+        "asks": 0
+      },
+      "analytics_at": "2026-12-04T21:00:01.663338-03:00",
+      "simulation_at": "2026-12-05T13:01:19.995479-03:00",
+      "flow_count": 35,
+      "flow_digest": "95e08e1fe0b54ae335105c7ab2846395a80eb816b91c5c6b820b5a2cec374316",
+      "flows_per_nominal": [
+        {
+          "payment_date": "2026-12-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-01-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-02-26",
+          "amount": "0.0045",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-03-31",
+          "amount": "0.005833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-04-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-05-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-06-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-07-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-08-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-09-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-10-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-11-30",
+          "amount": "0.005166666666666667",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-12-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-01-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-02-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-03-31",
+          "amount": "0.005333333333333333",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-04-28",
+          "amount": "0.004666666666666667",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-05-31",
+          "amount": "0.0055",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-06-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-07-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-08-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-09-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-10-31",
+          "amount": "0.005333333333333333",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-11-30",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-12-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-01-31",
+          "amount": "0.005333333333333333",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-02-28",
+          "amount": "0.004666666666666667",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-03-28",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-04-30",
+          "amount": "0.005333333333333333",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-05-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-06-29",
+          "amount": "0.004833333333333334",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-07-31",
+          "amount": "0.005333333333333333",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-08-31",
+          "amount": "0.005",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-09-28",
+          "amount": "0.004666666666666667",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-10-31",
+          "amount": "1.0055",
+          "currency": "USD"
+        }
+      ],
+      "maturity": "2029-10-31",
+      "model_tir": "0.18197407795959988",
+      "source_hashes": {
+        "analytic": "d0a8d32ab75df8e5e718b7a0105cb08ca7daf819595bdd52e9b971747f9ea1b5",
+        "one": "2e8b1656abd19546bba0a16692714bddd244ca00a72b1306b04fa68bdeaaf212",
+        "info": "e72b672d94a465e51c0554724fe292128e25e9c35fea305c807bf61ac42d6cf6",
+        "quote": "e4ab1a9fc36ad4b2f34aaa9fad0e368229bfd92ccb6aa433495f109a4d31fd94"
+      }
+    },
+    "YMCJO": {
+      "identity": [
+        "YMCJO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "cash_multiplier": "0.01",
+      "lot_vn": 100,
+      "one_nominal_simulation": {
+        "nominals": 1,
+        "payment_currency": "USD",
+        "amount_invested": "1.002432670520231",
+        "amount_invested_ars": "1637.9"
+      },
+      "last_lot_ars": "163790",
+      "unit_ars": "1637.9",
+      "last_trade_venue_time": "2026-12-04T17:00:22.390000",
+      "venue_timezone": "America/Argentina/Buenos_Aires",
+      "book_levels": {
+        "bids": 0,
+        "asks": 0
+      },
+      "analytics_at": "2026-12-04T21:00:23.019746-03:00",
+      "simulation_at": "2026-12-05T12:56:46.618791-03:00",
+      "flow_count": 14,
+      "flow_digest": "50dcfa2d3611efe668d2868e95934353599954a082877eba14894fa30bf5fc12",
+      "flows_per_nominal": [
+        {
+          "payment_date": "2027-03-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2027-09-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-03-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2028-09-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-03-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2029-09-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-03-30",
+          "amount": "0.035",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2030-09-30",
+          "amount": "0.285",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2031-03-30",
+          "amount": "0.02625",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2031-09-30",
+          "amount": "0.21375",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2032-03-30",
+          "amount": "0.0196875",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2032-09-30",
+          "amount": "0.1602875",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2033-03-30",
+          "amount": "0.0147665",
+          "currency": "USD"
+        },
+        {
+          "payment_date": "2033-09-30",
+          "amount": "0.4366665",
+          "currency": "USD"
+        }
+      ],
+      "maturity": "2033-09-30",
+      "model_tir": "0.073692291184064",
+      "source_hashes": {
+        "analytic": "970e482ce640996f5742fdb656d79d9a7166481709dc3d39a32f8050feeea471",
+        "one": "82f58ec77cf2a720e40f5c2db8809d47df8f9753e113865e7b8064d899e74af1",
+        "info": "266e99cff9ca92e188d37836a4ffb226564adcae8fb55f83ca11345f4210739d",
+        "quote": "a330774df2d036d4e6ad6462a47f60a2db76ad0ef38bc18145d4a3335d965463"
+      },
+      "tape_session_print_count": 182,
+      "sampled_prints": [
+        [
+          1796407518,
+          163330,
+          300
+        ],
+        [
+          1796408005,
+          162520,
+          114
+        ],
+        [
+          1796408812,
+          162310,
+          40
+        ],
+        [
+          1796409156,
+          162410,
+          134
+        ],
+        [
+          1796409774,
+          162500,
+          89
+        ],
+        [
+          1796410369,
+          162780,
+          10
+        ],
+        [
+          1796410987,
+          162700,
+          136
+        ],
+        [
+          1796411597,
+          162700,
+          3
+        ],
+        [
+          1796412392,
+          163290,
+          973
+        ],
+        [
+          1796412827,
+          163300,
+          219
+        ],
+        [
+          1796413534,
+          163400,
+          146
+        ]
+      ]
+    }
+  },
+  "tariff": {
+    "known_at": "2026-12-05T16:12:04.218464+00:00",
+    "source": "https://www.invertironline.com/servicios/tarifas",
+    "tax_source": "https://www.argentina.gob.ar/normativa/nacional/ley-23576-20643/actualizacion",
+    "profile_assumption": "IOL_PUBLIC_GOLD_ARGENTINA_SECONDARY_MARKET",
+    "commission": "0.005",
+    "rights": "0.0001",
+    "vat_on_commission": false,
+    "vat_on_rights": false,
+    "intraday_second_commission": "WAIVED_ON_SAME_SYMBOL_DAY_TERM_CURRENCY_QUANTITY",
+    "tax_scope": "IVA_EXEMPT_QUALIFYING_PUBLIC_DEBT_AND_PUBLICLY_OFFERED_NEGOTIABLE_OBLIGATIONS_ART_36_BIS",
+    "account_fees": "NO_VERIFICADO",
+    "custody": "EXCLUDED_ACCOUNT_CUSTODY_CHARGES_UNVERIFIED"
+  }
+}

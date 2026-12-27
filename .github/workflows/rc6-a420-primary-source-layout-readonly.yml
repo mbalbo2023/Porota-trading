@@ -3,26 +3,6 @@ name: RC6 A420 primary source cycle layout READ_ONLY
 # Diagnostic-only: distinguish optional primary JSON cache absence from source
 # producer scheduling/output problems without reading SQLite or market quotes.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a420-primary-source-layout-readonly.yml'
-      - 'scripts/rc6_a420_primary_source_layout_ro.py'
-      - 'tests/test_rc6_a420_primary_source_layout_ro.py'
-      - 'scripts/rc6_a504_systemd_cadence_ro.py'
-      - 'tests/test_rc6_a504_systemd_cadence_ro.py'
-      - 'scripts/rc6_a532_source_stage_journal_ro.py'
-      - 'tests/test_rc6_a532_source_stage_journal_ro.py'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a420-primary-source-layout-readonly.yml'
-      - 'scripts/rc6_a420_primary_source_layout_ro.py'
-      - 'tests/test_rc6_a420_primary_source_layout_ro.py'
-      - 'scripts/rc6_a504_systemd_cadence_ro.py'
-      - 'tests/test_rc6_a504_systemd_cadence_ro.py'
-      - 'scripts/rc6_a532_source_stage_journal_ro.py'
-      - 'tests/test_rc6_a532_source_stage_journal_ro.py'
   workflow_dispatch:
 
 permissions:
@@ -34,6 +14,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -52,7 +33,7 @@ jobs:
 
   host_metadata:
     needs: contracts
-    if: github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

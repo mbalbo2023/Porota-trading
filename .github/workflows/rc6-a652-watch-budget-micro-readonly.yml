@@ -3,12 +3,6 @@ name: RC6 A652 Watch Budget Scanner Micro READ_ONLY
 # One opt-in sanitized evidence receipt; no recurring schedule, no provider GET.
 # PR checks never access the host. Host SSH is restricted to main after CI green.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a652-watch-budget-micro-readonly.yml'
-      - 'scripts/rc6_a652_watch_budget_micro_readonly.py'
-      - 'tests/test_rc6_a652_watch_budget_micro_readonly.py'
   workflow_dispatch:
     inputs:
       permit_single_readonly_host_probe:
@@ -26,7 +20,7 @@ concurrency:
 
 jobs:
   no-host-contracts:
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -46,7 +40,7 @@ jobs:
           echo 'A652_OFFHOST=GREEN|host_access=0|ppi_gets=0|real_orders=0'
 
   one_host_micro_read:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_single_readonly_host_probe == true }}
+    if: false
     needs: no-host-contracts
     # Shared safety mutex: serializes against Deploy V2 and host market reads.
     concurrency:

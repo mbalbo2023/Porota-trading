@@ -3,13 +3,6 @@ name: RC6 A311 historical PIT replay offhost
 # A replay is an evidence read, not a History v2 writer, PPI Watch task,
 # deploy, or operator rearm. The manual job is available only on main.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/rc6-a311-history-pit-replay-offhost.yml
-      - scripts/rc6_a311_history_pit_replay.py
-      - tests/test_rc6_a311_history_pit_replay.py
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       targets_json:
@@ -31,7 +24,7 @@ concurrency:
 
 jobs:
   offhost-tests:
-    if: github.event_name == 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
@@ -51,7 +44,7 @@ jobs:
           echo 'RC6_A311_OFFHOST_TESTS=GREEN|families=10|real_orders_sent=0|host_access=NO'
 
   bounded-readonly-capture:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:

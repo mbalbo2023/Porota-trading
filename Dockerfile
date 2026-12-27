@@ -1,26 +1,147 @@
-FROM python:3.11-slim
+# ============================================================================
+# Dockerfile - Porota Trading v16.2
+# ============================================================================
+# Compile the sizing predicate and bounded non-executable audit input codec.
+# Actual canonical audit content remains encoded by
+# stdlib JSON, and the final runtime base is pinned to the off-host qualified Python version.
+FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd AS rc6-python-headers
+FROM python:3.11-bookworm@sha256:5887f265d8d44d8b4734d3658b21d668edf5aaf92e4945bc0c984afbfab105d3 AS rc6-json-bound-build
+COPY --from=rc6-python-headers /usr/local/include/python3.12/ /frozen-python-headers/
+COPY rc6_shadow_runtime/_rc6_json_bound.c /src/_rc6_json_bound.c
+RUN mkdir -p /out \
+    && cc -O3 -DNDEBUG -nostdlib -Wall -Wextra -shared -fPIC \
+       -I/frozen-python-headers /src/_rc6_json_bound.c -o /out/_rc6_json_bound.so \
+    && readelf -d /out/_rc6_json_bound.so > /out/needed.txt \
+    && readelf --version-info /out/_rc6_json_bound.so > /out/versions.txt \
+    && readelf --dyn-syms --wide /out/_rc6_json_bound.so > /out/symbols.txt
+RUN python - <<'PY'
+from pathlib import Path
+assert "NEEDED" not in Path("/out/needed.txt").read_text(), "NATIVE_BOUND_LIBRARY_DEPENDENCY"
+assert "GLIBC_" not in Path("/out/versions.txt").read_text(), "NATIVE_BOUND_GLIBC_DEPENDENCY"
+rows=Path("/out/symbols.txt").read_text().splitlines()
+names=[row.split()[7] for row in rows if len(row.split())>=8 and row.split()[6]=="UND"]
+assert names and all(name.startswith(("Py","_Py")) for name in names), "NATIVE_BOUND_NON_CPYTHON_API"
+PY
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+# Stage 1: fetch only the 155 qualified official package artifacts and the
+# exact build wheel, verifying bytes against the frozen candidate manifest.
+# Stage 2: build the only four approved sdists without network, with the
+# identical Python patch, platform and full compiler used by the V3 trial.
+FROM python:3.12.16-trixie@sha256:44085b551578963fb7c40f6ed85800e374e9841ba873dfc7855ed2e7ba62fbff AS rc6-dependencies-wheelhouse
+WORKDIR /app
+COPY requirements.lock.txt requirements.lock.cp312-linux-amd64.json ./
+COPY scripts/porota_dependency_wheelhouse.py scripts/
+RUN python -B scripts/porota_dependency_wheelhouse.py download
+RUN --network=none python -B scripts/porota_dependency_wheelhouse.py build
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc curl ca-certificates \
+# Install verified built wheels only into the same slim base as runtime.
+# This preserves the slim interpreter and avoids copying compiler libraries.
+FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd AS rc6-dependencies-build
+WORKDIR /app
+COPY requirements.txt requirements.lock.txt ./
+COPY scripts/porota_dependency_wheelhouse.py scripts/
+COPY --from=rc6-dependencies-wheelhouse /tmp/rc6-wheelhouse/wheels /tmp/rc6-wheelhouse/wheels
+COPY --from=rc6-dependencies-wheelhouse /tmp/rc6-wheelhouse/hashed.lock /tmp/rc6-wheelhouse/hashed.lock
+# Build tooling is not admitted to the runtime lock.
+RUN --network=none pip uninstall --yes wheel setuptools
+RUN --network=none pip install --no-index --no-deps --require-hashes --no-compile --no-cache-dir -r /tmp/rc6-wheelhouse/hashed.lock -c requirements.lock.txt \
+    && pip check \
+    && python -B scripts/porota_dependency_wheelhouse.py verify \
+    && rm -rf /tmp/rc6-wheelhouse \
+    && find /usr/local/lib/python3.12/site-packages /usr/local/bin \
+       -type d -name __pycache__ -prune -exec rm -rf {} + \
+    && find /usr/local/lib/python3.12/site-packages /usr/local/bin \
+       -type f -name '*.pyc' -delete
+
+FROM python:3.12.16-slim-trixie@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+# Existing scheduler jobs require GNU timeout; enforce in the immutable release image.
+RUN /usr/bin/timeout --version | grep -q "GNU coreutils" && /usr/bin/timeout --signal=TERM --kill-after=2s 1s /bin/true
+
+# Code and artifact provenance tests run in this exact image; Git is required
+# by their real checkout fixtures. Native ABI checks also require readelf.
+# Neither a compiler nor a second test-only image is needed at runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends binutils git \
     && rm -rf /var/lib/apt/lists/*
+
+# Identity travels inside the frozen image to every runtime child. Labels
+# remain useful to the host, but are not visible through os.environ inside
+# the observer, scalping and performance processes.
+ARG POROTA_BUILD_SHA=""
+ARG POROTA_CANDIDATE_TREE_SHA=""
+ENV POROTA_BUILD_SHA=${POROTA_BUILD_SHA} \
+    POROTA_CANDIDATE_TREE_SHA=${POROTA_CANDIDATE_TREE_SHA}
+
+# No escribir bytecode en la capa del contenedor. Las caches descargables van
+# a un volumen persistente y los temporales a tmpfs desde Docker Compose.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    XDG_CACHE_HOME=/home/botuser/.cache \
+    MPLCONFIGDIR=/tmp/matplotlib
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+# Copiar solo requirements primero (cache de capas: si cambia el codigo pero no
+# las dependencias, no se reinstala nada).
+COPY requirements.txt requirements.lock.txt ./
 
+# Copy the exact installed environment in one final layer. No apt/compiler
+# layer or pip-generated __pycache__ survives in the frozen runtime image.
+# Replace rather than overlay any bootstrap distributions in the pinned base.
+RUN rm -rf /usr/local/lib/python3.12/site-packages && mkdir -p /usr/local/lib/python3.12/site-packages
+COPY --from=rc6-dependencies-build /usr/local/lib/python3.12/site-packages/ /usr/local/lib/python3.12/site-packages/
+COPY --from=rc6-dependencies-build /usr/local/bin/ /usr/local/bin/
+RUN python -B - <<'PY'
+from pathlib import Path
+import shutil
+import importlib.metadata
+import sys, sysconfig
+assert sys.version_info[:3] == (3, 12, 16), 'RUNTIME_PYTHON_VERSION_MISMATCH'
+assert sysconfig.get_config_var('SOABI') == 'cpython-312-x86_64-linux-gnu', 'RUNTIME_SOABI_MISMATCH'
+assert shutil.which('gcc') is None, 'RUNTIME_COMPILER_PRESENT'
+assert shutil.which('readelf') is not None, 'NATIVE_ABI_INSPECTOR_MISSING'
+root = Path('/usr/local/lib/python3.12/site-packages')
+assert not any(root.rglob('*.pyc')), 'RUNTIME_BYTECODE_PRESENT'
+for package in ('chromadb', 'numpy', 'pandas', 'scipy', 'pytest'):
+    assert importlib.metadata.version(package), 'LOCKED_RUNTIME_PACKAGE_MISSING:'+package
+PY
+
+# El .dockerignore (nuevo en v16.2) impide que este COPY meta archivos de
+# entorno, la base de datos o el indice vectorial dentro de la imagen.
 COPY . .
+RUN --network=none python -B scripts/porota_dependency_wheelhouse.py verify && pip check
+COPY docs/evidence/rc6-fi-paper-sale-sources.json /app/docs/evidence/rc6-fi-paper-sale-sources.json
+COPY --from=rc6-json-bound-build /out/_rc6_json_bound.so /app/rc6_shadow_runtime/_rc6_json_bound.so
+RUN python -c 'from rc6_shadow_runtime import persistence; assert persistence._native_json_bound is not None, "NATIVE_JSON_BOUND_REQUIRED"; n=persistence._native_json_bound; c=n.snapshot_context(); assert n.snapshot_decode(n.snapshot_encode({"actual":1},c),n.snapshot_context()) == {"actual":1}, "NATIVE_AUDIT_CODEC_REQUIRED"; b=n.snapshot_batch([1,2],n.snapshot_context()); assert b[1]==2 and n.snapshot_decode(b[0],n.snapshot_context())==[1,2], "NATIVE_AUDIT_BATCH_REQUIRED"; q=n.snapshot_context(dict,list,True); n.snapshot_encode([1],q); assert n._snapshot_capture_counts(q)==(0,2), "NATIVE_SINGLE_VALUE_WALK_REQUIRED"'
 
-RUN useradd --create-home --uid 1000 botuser \
-    && chown -R botuser:botuser /app
+# Reassert every dashboard module verified by the RC6 deploy.  `COPY . .` is a
+# convenience layer, never the provenance authority for the live dashboard.
+# Each of these sources is copied from the immutable candidate context.
+COPY bg_paper_dashboard.py /app/bg_paper_dashboard.py
+COPY zz_wave8_dashboard_live_rc6.py /app/zz_wave8_dashboard_live_rc6.py
+COPY da_dashboard_ux_hf6.py /app/da_dashboard_ux_hf6.py
+COPY rc6_annual_instrument_analysis.py /app/rc6_annual_instrument_analysis.py
+COPY rc6_on_validation.py /app/rc6_on_validation.py
+COPY bd_ppi_readonly_guard.py /app/bd_ppi_readonly_guard.py
+COPY c_ppi_client.py /app/c_ppi_client.py
+COPY cr_pending_settlement_diagnostics_hf6.py /app/cr_pending_settlement_diagnostics_hf6.py
+COPY eq_dashboard_table_layout_rc6.py /app/eq_dashboard_table_layout_rc6.py
+COPY rc6_dashboard_responsive_ux.py /app/rc6_dashboard_responsive_ux.py
+COPY rc6_family_readiness.py /app/rc6_family_readiness.py
+COPY o_dashboard.py /app/o_dashboard.py
+# Reassert the intraday worker explicitly; the observer imports it as a child process.
+COPY cf_intraday_scalping.py /app/cf_intraday_scalping.py
 
+# El bot corre como usuario sin privilegios. Los directorios persistentes se
+# crean y se ceden ANTES de cambiar de usuario: si se montan volumenes sobre
+# ellos, el UID 1000 ya es el duenio y puede escribir.
+RUN useradd -m -u 1000 botuser \
+    && mkdir -p /app/data /app/data/logs /app/data/backups /app/data/proposals /app/sre_vector_db \
+       /home/botuser/.cache /home/botuser/.config \
+    && chown -R botuser:botuser /app /home/botuser
 USER botuser
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -fsS "http://localhost:${DASHBOARD_PORT:-8000}/health" || exit 1
+# Healthcheck sin curl y contra el puerto real configurado.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD python -c "import os,urllib.request,sys; p=os.getenv('DASHBOARD_PORT','8000'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=5).status==200 else 1)" || exit 1
 
 CMD ["python", "entrypoint.py"]

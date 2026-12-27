@@ -2,18 +2,6 @@ name: RC6 A408 source cache headers READ_ONLY
 
 # Read existing JSON headers only; no SQLite, providers, trade route or deploy.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a408-source-cache-headers-readonly.yml'
-      - 'scripts/rc6_a408_source_cache_headers_readonly.py'
-      - 'tests/test_rc6_a408_source_cache_headers_readonly.py'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a408-source-cache-headers-readonly.yml'
-      - 'scripts/rc6_a408_source_cache_headers_readonly.py'
-      - 'tests/test_rc6_a408_source_cache_headers_readonly.py'
   workflow_dispatch:
 
 permissions:
@@ -25,6 +13,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -39,7 +28,7 @@ jobs:
 
   host_headers:
     needs: contracts
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

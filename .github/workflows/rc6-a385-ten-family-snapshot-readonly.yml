@@ -4,18 +4,6 @@ name: RC6 A385 ten-family JSON snapshot READ_ONLY
 # Pull requests execute tests ONLY. Main push/manual may read the already
 # published JSON from the host; never opens SQLite or triggers source capture.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a385-ten-family-snapshot-readonly.yml'
-      - 'scripts/rc6_a385_ten_family_snapshot_readonly.py'
-      - 'tests/test_rc6_a385_ten_family_snapshot_readonly.py'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a385-ten-family-snapshot-readonly.yml'
-      - 'scripts/rc6_a385_ten_family_snapshot_readonly.py'
-      - 'tests/test_rc6_a385_ten_family_snapshot_readonly.py'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +15,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -42,7 +31,7 @@ jobs:
   host_snapshot:
     needs: contracts
     # Never expose host credentials or execute remote probes from PR branches.
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

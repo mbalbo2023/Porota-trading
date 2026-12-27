@@ -4,30 +4,6 @@ Estos enlaces fijan versiones de Git anteriores a la consolidación documental.
 Conservan código citado, decisiones, RCA y evidencia de su fecha. No son instrucciones
 vigentes, autorización de operación ni una lista de tareas que deba repetirse.
 Para trabajar, usar [AGENTS.md](../../AGENTS.md) y [RUNBOOK.md](../RUNBOOK.md).
-Para el relevo vigente, leer [handoff 19-Nov-2026](../RC6_HANDOFF_2026-11-19.md)
-y el último checkpoint de #1093: A385/A729 y el RCA histórico son posteriores
-a las versiones archivadas en este índice.
-Antes de crear código se debe buscar aquí sólo el antecedente relevante,
-complementarlo con HEAD, ramas, PRs e issues y recuperar el parche parcial
-sin duplicarlo. Todo PR abierto mantiene owner y disposición verificable;
-ningún branch con evidencia única se borra por edad. El mercado cerrado no
-veta deploy técnico, sólo difiere las pruebas físicas de cotización por
-instrumento a próxima sesión; los gates de identidad/PAPER siguen obligatorios.
-Las menciones antiguas a «PPI Watch intocable» son **registros históricos,
-no una regla vigente del usuario**: Tincho corrigió esa atribución el
-18-Nov-2026. Consultar ownership #980 y evidencia #1093; conservar recibos
-históricos sin reescribir su contenido.
-
-**Cierre técnico P0 posterior:** el [Promote V2 #44442769638](https://github.com/mbalbo2023/Porota-trading/actions/runs/44442769638)
-entregó artefacto físico #14492700787 `VALIDADO_RUNTIME` y PAPER/0;
-[#1196](https://github.com/mbalbo2023/Porota-trading/pull/1196) producto y
-[#1197](https://github.com/mbalbo2023/Porota-trading/pull/1197) control están
-MERGED. No reabrir el fallo V2 antiguo como si todavía fuera el runtime, ni
-marcar Current/Book o History COMPLETE sin sus pruebas propias. La última
-revisión de complementos históricos y DB/WAL se conserva en
-[#1093/6997492857](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-6997492857).
-Las pruebas de CI no insertaron cotizaciones sintéticas en la base productiva;
-los recibos, tests y RCA históricos **no se borran** para ocultar fallos.
 
 ## Fuentes preservadas
 
@@ -54,11 +30,50 @@ no constituyen dependencias del runtime. Las URLs de procedencia fijadas a otro
 SHA siguen resolviendo sus originales. No se modifican esos manifiestos ni datos.
 
 El checkpoint `POROTA_TRADING_CHECKPOINT_CANONICO_RC6_2026-09-05.md` permanece
-en su ruta por compatibilidad con cuatro scripts históricos que lo leen o editan;
-su banner lo identifica como histórico. No debe volver a usarse como bootstrap.
+en su ruta por compatibilidad con `scripts/rc6_shadow_selftest.py`.
+Su banner lo identifica como histórico.
 SECURITY y las referencias técnicas de evidencia contractual/runtime permanecen.
 La política YAML deja de contener un baseline de despliegue fechado; su versión
 anterior está [preservada en Git](https://github.com/mbalbo2023/Porota-trading/blob/0e7577fc6112406794ffbc392c902904481f8ca0/ops/policy/porota-policy.yaml).
+
+## Prueba histórica de A3 read-only
+
+El [módulo que estaba en la raíz](retired-tests/test_a3_primary_readonly_hf6.py.txt)
+ya se excluía de pytest por colisión de nombre. Se conserva íntegro como texto.
+El [contrato vigente](../../tests/test_a3_primary_readonly_hf6.py) sigue en la
+colección automática. La [exclusión anterior](https://github.com/mbalbo2023/Porota-trading/blob/373c1e985590cd5bd0b4fbc80f389eaa2e7d5a5e/ops/policy/test-policy.yaml#L40)
+documenta el motivo y el sucesor.
+
+## Código retirado del árbol activo
+
+Se archivaron 17 transformaciones puntuales y una vista que sólo invocaba uno
+de esos aplicadores. Se revisaron
+los nombres y rutas en los árboles productivo y de control, incluidos imports,
+invocaciones de comandos, systemd, workflows, manifiestos y pruebas. Las referencias
+entre los aplicadores SHADOW se retiraron juntas. La ruta histórica de
+`.github/workflows/rc6_apply_patch.py` se conserva como nombre sintético en
+fixtures que crean su propio archivo temporal.
+
+| Archivo original | Función histórica | Versión preservada |
+|---|---|---|
+| `.github/workflows/rc6_apply_patch.py` | Parche puntual de fuentes del dashboard y fixtures de ledger. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/.github/workflows/rc6_apply_patch.py) |
+| `scripts/rc6_apply_audit_p0_small_fixes.py` | Aplicador de ajustes de la auditoría RC5–RC6. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_audit_p0_small_fixes.py) |
+| `scripts/rc6_apply_runtime_safety_fixes.py` | Transformación puntual de guardas del runtime RC6. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_runtime_safety_fixes.py) |
+| `scripts/rc6_apply_scalping_intraday_policy.py` | Aplicador de la política de minuto mutable y sesión de scalping. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_scalping_intraday_policy.py) |
+| `scripts/rc6_apply_shadow_policy_and_checkpoint.py` | Primera edición puntual de política SHADOW y checkpoint. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_shadow_policy_and_checkpoint.py) |
+| `scripts/rc6_apply_shadow_policy_v2.py` | Segunda edición puntual de semántica y documentación SHADOW. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_shadow_policy_v2.py) |
+| `scripts/rc6_apply_shadow_policy_v3.py` | Tercera edición puntual de política SHADOW y checkpoint. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_apply_shadow_policy_v3.py) |
+| `scripts/rc6_checkpoint_add_p0_dashboard_truth.py` | Inserción puntual del apartado de veracidad del dashboard. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_checkpoint_add_p0_dashboard_truth.py) |
+| `scripts/rc6_patch_history_partial_semantics.py` | Aplicador de semántica histórica para lotes parciales. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_patch_history_partial_semantics.py) |
+| `scripts/rc6_remove_active_rc4_policy_dependency.py` | Edición puntual de referencias de la política de aprendizaje RC4. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_remove_active_rc4_policy_dependency.py) |
+| `scripts/rc6_wire_dashboard_table_layout.py` | Inserción puntual de la extensión de layout del dashboard. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_dashboard_table_layout.py) |
+| `scripts/rc6_wire_dashboard_truth.py` | Inserción puntual de la extensión de veracidad del dashboard. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_dashboard_truth.py) |
+| `scripts/rc6_wire_shadow_validation_view.py` | Inserción puntual de la vista de validación SHADOW. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_shadow_validation_view.py) |
+| `scripts/rc6_wire_telegram_policy.py` | Inserción puntual de la política de entrega de Telegram. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_telegram_policy.py) |
+| `scripts/rc6_wire_validation_dashboard.py` | Inserción puntual de la extensión del dashboard de validación. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/scripts/rc6_wire_validation_dashboard.py) |
+| `tools/rc6_wave18_strip_auto_rollback.py` | Edición puntual del trap de despliegue de Wave 18. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/tools/rc6_wave18_strip_auto_rollback.py) |
+| `tools/rc6_wave4_definitive_patch.py` | Aplicador puntual de históricos y arranque de Wave 4. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/d79ddac513a900496265750d47d367c34a5e64de/tools/rc6_wave4_definitive_patch.py) |
+| `ev_shadow_validation_view_rc6.py` | Vista que sólo referenciaba el aplicador retirado `rc6_wire_shadow_validation_view.py`. El aprendizaje vigente usa `et_shadow_learning_rc6` desde el dashboard y el auditor de datos. | [Git](https://github.com/mbalbo2023/Porota-trading/blob/373c1e985590cd5bd0b4fbc80f389eaa2e7d5a5e/ev_shadow_validation_view_rc6.py) |
 
 ## Registros y planes de raíz (103)
 
@@ -309,75 +324,3 @@ a través de estos enlaces, sin copiar sus instrucciones al procedimiento vigent
 | `docs/releases/RC6_717_RUNTIME_VISUAL_CLOSURE_20261022.md` | [Git](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/docs/releases/RC6_717_RUNTIME_VISUAL_CLOSURE_20261022.md) |
 | `docs/releases/RC6_MONDAY_OPEN_AUDIT_20261101.md` | [Git](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/docs/releases/RC6_MONDAY_OPEN_AUDIT_20261101.md) |
 | `docs/superpowers/plans/2026-11-08-porota-rootless-metadata.md` | [Git](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/docs/superpowers/plans/2026-11-08-porota-rootless-metadata.md) |
-
-## Consolidación del plano de control de main — 15 de noviembre de 2026
-
-Fuente examinada: [`9d3f89d2826b46d842a80b740bc24e272aa81e8d`](https://github.com/mbalbo2023/Porota-trading/tree/9d3f89d2826b46d842a80b740bc24e272aa81e8d). La documentación de main se conserva en los enlaces de la sección anterior; el código histórico sigue disponible en Git.
-
-La CI de main compila `scripts` y descubre los tests de `tests`; no instala ni construye la aplicación. El único build de release pertenece a Predeploy en el candidato. Este inventario documenta el cambio y no agrega un gate de release.
-
-### Workflows retirados
-
-Se revisaron triggers, nombres de `workflow_run`, referencias de workflows y scripts, y tests que leen su código. No se encontraron consumidores desde los seis schedules ni desde sus scripts. Las referencias restantes al protocolo B/C/D/E en helpers históricos se conservan con sus pruebas; no son una nueva ruta de deploy. La historia de Actions no se borra.
-
-| Workflow original | Motivo y sucesor |
-|---|---|
-| [`deploy.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/deploy.yml) | Blocked legacy deployment placeholder; canonical promotion is porota-deploy-v2-promote.yml in the application candidate. |
-| [`promote-to-production.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/promote-to-production.yml) | Direct main merge/tag promotion of testing/develop duplicates the reviewed PR + immutable Predeploy/Promote release path. |
-| [`rc6-r163-postrun-trusted-main.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-r163-postrun-trusted-main.yml) | Separate B image build/probe and workflow_run publisher retired; single Predeploy release image replaces the B/C/D/E graph. |
-| [`rc6-r206-trusted-postcompletion.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-r206-trusted-postcompletion.yml) | C postcompletion auditor only consumes the retired B publisher; exact release manifest verification belongs to canonical Predeploy/Promote. |
-| [`rc6-r251-trusted-release-build.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-r251-trusted-release-build.yml) | D second release builder removed; canonical Predeploy builds once and runs code/functional validation in that same image. |
-| [`rc6-r251-trusted-release-postcompletion.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-r251-trusted-release-postcompletion.yml) | E postcompletion only consumes the retired D builder; canonical release verification consumes one immutable package. |
-| [`rc6-r281-trusted-deploy-controller.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-r281-trusted-deploy-controller.yml) | Manual fixed D/E controller consumes the retired graph and permanently returns host HOLD; rootless host lifecycle has its own workflow. |
-| [`rc6-ws-tests-12-current-contract.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-ws-tests-12-current-contract.yml) | Manual WS12 entry only returns HOLD79 and cannot attest candidate QA; Predeploy owns current release testing. |
-| [`rc6-a341-external-sensor-tests.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a341-external-sensor-tests.yml) | Duplicate offhost test job; unchanged Ed25519 verifier and its test module are discovered by main CI with the same pinned dependency. |
-| [`rc6-a654-union-offhost-tests.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a654-union-offhost-tests.yml) | One-off immutable draft #945 replay hard-pinned to cc0edf5e3c213b0fb6eccbe1818ca6f4f7fc0ff9; not a current candidate or schedule dependency. |
-| [`rc6-a725-weekend-offhost.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a725-weekend-offhost.yml) | One-off reconciliation of fixed run IDs and job128037233727; Python reconciliation logic/tests remain, historical execution remains in Actions. |
-
-### Pruebas de workflows retiradas y sucesores
-
-Los siguientes 16 nodeids comprobaban texto, orden de pasos, topología o sintaxis de los workflows retirados. Las pruebas de los módulos Python de verificación, firmas, evidencia, identidad, reconciliación y seguridad permanecen en autodiscovery. Los sucesores de release se integran en el candidato; la correspondencia no afirma equivalencia global ni validación de runtime.
-
-| Nodeid histórico | Sucesor o razón de retiro |
-|---|---|
-| [`tests/test_rc6_r163_trusted_main_workflow.py::TrustedMainWorkflowTest::test_b_trusted_main_producer_fresh_oci_and_public_only_upload`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r163_trusted_main_workflow.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r163_trusted_main_workflow.py::TrustedMainWorkflowTest::test_c_separate_completed_publisher_attempt_readonly`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r163_trusted_main_workflow.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r163_trusted_main_workflow.py::TrustedMainWorkflowTest::test_b_and_c_pin_exact_same_trusted_source`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r163_trusted_main_workflow.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r163_trusted_main_workflow.py::TrustedMainWorkflowTest::test_r265_b_authenticates_actual_upstream_jobs_before_candidate_checkout_or_build`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r163_trusted_main_workflow.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r163_trusted_main_workflow.py::TrustedMainWorkflowTest::test_every_b_and_c_inline_bash_is_syntax_valid`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r163_trusted_main_workflow.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_manual_build_is_isolated_and_never_transfers_to_droplet`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_postcompletion_audits_only_exact_build_workflow_and_never_self_attests`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_no_plain_candidate_script_is_executed_outside_docker`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_every_shell_step_is_bash_syntax_valid_without_running_the_workflow`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_r251_full_release_legacy_host_payload_compatibility_and_separate_e_receipt`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_one_docker_build_pins_embedded_identity_and_validates_saved_frozen_tar`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r251_trusted_release_workflows.py::test_same_release_image_runs_required_native_and_paper_stages_before_save_and_seal`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r251_trusted_release_workflows.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_r281_trusted_deploy_controller.py::test_workflow_has_manual_main_only_non_skippable_host_hold79`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_r281_trusted_deploy_controller.py) | Candidato: `tests/test_porota_release.py::ReleaseTests` valida bytes, SHA/árbol, imagen, manifest, suite no vacía y rechazo de fallo/contador distinto de cero. El protocolo B/C/D/E deja de exigirse. |
-| [`tests/test_rc6_ws12_trusted_main_entry.py::test_workflow_uses_single_protected_main_entry_before_any_candidate_execution`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_ws12_trusted_main_entry.py) | `tests/test_rc6_ws12_trusted_main_entry.py::test_entry_rejects_unprotected_ref_without_runtime_access` conserva ejecución real del rechazo de contexto; el entry point ya no es una autoridad de QA. |
-| [`tests/test_rc6_legacy_promotion_guard.py::LegacyPromotionGuardTests::test_manual_workflow_pins_source_in_both_jobs_and_escapes_inputs`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_legacy_promotion_guard.py) | Se retira el merge directo de testing/develop a main. Se conservan las pruebas del guard y se usa revisión de PR + Promote del paquete exacto. |
-| [`tests/test_rc6_a725_weekend_offhost.py::WeekendEvidenceTests::test_workflow_is_main_manual_no_runtime_credentials`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/tests/test_rc6_a725_weekend_offhost.py) | Las pruebas ejecutables de `scripts.rc6_a725_weekend_offhost.consolidate` permanecen en el mismo módulo; se retira sólo el wrapper de runs fijos. |
-
-Otros ajustes delimitados:
-
-- `test_required_job_fails_closed_even_when_artifact_gate_is_skipped` pasa a `test_skipped_release_evidence_remains_rejected_without_workflow_text`: mantiene la llamada negativa al verificador y elimina sólo los asserts del YAML B/C/D/E.
-- `test_workflow_precheckout_rejects_unprotected_ref` pasa a `test_entry_rejects_unprotected_ref_without_runtime_access`: ejecuta el entry point real con referencia protegida válida y cuatro variantes no protegidas. El heredoc del workflow retirado ya no es un requisito.
-- Los tres tests de estructura de CI en `test_rc6_main_ci_scope.py` se actualizan a los checks establecidos de preflight y código/control. Permanecen las pruebas reales de autodiscovery, pytest + unittest, suite vacía, errores, skips, subtests, clasificación y dependencias.
-- El escaneo de secretos de CI usa `git grep` silencioso sobre código/configuración tracked, incluidos `.env.example`/`.env.sample` permitidos sólo como nombres, y falla también si el escaneo no puede completarse; `test_security_scan_rejects_tracked_secrets_without_printing_their_values` ejecuta el guard con archivos y valores sintéticos.
-- `test_template_matches_guard_and_has_no_autofilled_evidence` conserva los cinco campos de ownership y elimina la ceremonia de checkpoints. `test_ownership_guard_uses_trusted_base_without_retired_ceremony` comprueba que no se ejecute un validador propuesto con el token.
-
-### Schedules y código preservados
-
-Los seis workflows siguientes conservan exactamente sus bytes del SHA fuente. Todos los 81 scripts Python/shell de main también conservan sus bytes, incluidos imports, helpers y probes. PPI Watch queda fuera del cambio; no se consultó ni modificó runtime.
-
-| Workflow preservado | SHA-256 del archivo |
-|---|---|
-| [`rc6-a386-schedule-canary-readonly.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a386-schedule-canary-readonly.yml) | `7c06cf4719d24cc62da2f31b5072d3dc1f67a03e5c072b6c070130ec3442caf0` |
-| [`rc6-a617-ppi-origin-selector-readonly.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a617-ppi-origin-selector-readonly.yml) | `302e82cdd74967d6f784a975a8aee397de0fc125c8f913f393841f08ff37c3bd` |
-| [`rc6-a627-schedule-causality-offhost.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a627-schedule-causality-offhost.yml) | `2e68afb4cda82da2af80c98e1ebc9849c2c4334ab23f71f3ef21d2fa5bdb5170` |
-| [`rc6-a669-ppi-current-book-20261105.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-a669-ppi-current-book-20261105.yml) | `021754af8ffee81b4fd68f620beadc9f290d7afff5d73674d6e7fd85b88904b7` |
-| [`rc6-market-watch-readonly.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-market-watch-readonly.yml) | `e5645467d6abf8ec7b179bdbfd0935157431a8913e1d705b5b4d09f1ef2f7099` |
-| [`rc6-schedule-watchdog.yml`](https://github.com/mbalbo2023/Porota-trading/blob/9d3f89d2826b46d842a80b740bc24e272aa81e8d/.github/workflows/rc6-schedule-watchdog.yml) | `e6b3b037a47ce5890d808a7d1187f9b800e57fb8e51f80de41067ac9d9ea9062` |
-
-Los diagnósticos manuales con sanitizadores inline y los wrappers rootful R295/R302/R305/R321 permanecen en esta integración: tienen lógica ejercitada y/o referencias del ámbito de otro owner. No se los declara reemplazados sin revisar esa funcionalidad. El workflow `rc6-unified-candidate-tests.yml` conserva únicamente `workflow_dispatch` y el job `deny-bootstrap` para pasar el guard de trusted base durante la primera transición; el guard nuevo ya no exige ese registro ni los checkpoints.
-
-Los nombres `Infrastructure preflight`, `Repository tests / application when present` y `checkpoint-attestation` se conservan para compatibilidad con los checks requeridos existentes. La separación de jobs no agrega builds: main compila y prueba código del plano de control. La aparición de un paquete de aplicación hace fallar el guard de scope; no se certifican pruebas que no se ejecutaron.

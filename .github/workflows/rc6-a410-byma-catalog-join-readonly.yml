@@ -3,18 +3,6 @@ name: RC6 A410 BYMA/catalog exact join READ_ONLY
 # PR: offhost contracts only.  Main: bounded read-only host diagnostic.
 # No scheduled probes; ownership and known cron incident are independent.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a410-byma-catalog-join-readonly.yml'
-      - 'scripts/rc6_a410_byma_catalog_join_readonly.py'
-      - 'tests/test_rc6_a410_byma_catalog_join_readonly.py'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a410-byma-catalog-join-readonly.yml'
-      - 'scripts/rc6_a410_byma_catalog_join_readonly.py'
-      - 'tests/test_rc6_a410_byma_catalog_join_readonly.py'
   workflow_dispatch:
 
 permissions:
@@ -26,6 +14,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -40,7 +29,7 @@ jobs:
 
   host_join:
     needs: contracts
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

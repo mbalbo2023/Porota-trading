@@ -1,0 +1,3767 @@
+{
+  "cohort": "PREDEPLOY_249_SCHEDULE_REQUIRED",
+  "independence": "SAME_IOL_PROVIDER",
+  "instruments": [
+    {
+      "dated_last_trade": {
+        "currency": "ARS",
+        "lot_price": "163900",
+        "lot_vn": 100,
+        "trade_at": "2026-12-04T17:00:09.663000-03:00",
+        "unit_price": "1639"
+      },
+      "description": "TD CIUDAD DE BS.AS REGS. 7,05% V. 13/05/36",
+      "identity": [
+        "BDC36",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:48.308Z",
+      "reason": "FI_SHADOW_IOL_ONE_NOMINAL_UNAVAILABLE",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:06.750Z",
+          "response": "OK",
+          "sha256": "cc5230679ed5217534a2c52dcff0f1ff6b32295cc212350fa59ad9b4a180b80f",
+          "symbol": "BDC36",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:06.750Z",
+          "response": "OK",
+          "sha256": "aaa3a9e8b39a586a65b612125005d7822eb5a3c2357ef10a34019583b82df280",
+          "symbol": "BDC36",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:06.750Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BDC36",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:06.750Z",
+          "response": "OK",
+          "sha256": "e49c4823b8fb7a584e19547f3381bf38548468e33c967dae242b58f074ce3643",
+          "symbol": "BDC36",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:24.100Z",
+          "response": "not_found",
+          "sha256": "13d2e9d342d5c03dfe027746c2f4629dd467335cd99186005656a514ad1df058",
+          "symbol": "BD36D",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:24.100Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BDC36",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "nominals": 1,
+          "query": "default_sim",
+          "received_by": "2026-12-05T17:03:24.100Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BDC36",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:24.100Z",
+          "response": "OK",
+          "sha256": "3e7a03c26344cc03ef95fdab50b7cfb65a26c0f4ba5f034b512c0fe75d02c8a6",
+          "symbol": "BD36D",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:48.308Z",
+          "response": "not_found",
+          "sha256": "0ef23850d842a15acec9b3a95c5710198c3d8ccce8cf5e253e4229969b16b914",
+          "symbol": "BD36C",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:48.308Z",
+          "response": "not_found",
+          "sha256": "75e4d0de35f7f1f1be49f4743600720bbba332643bcc67258e5d692c454c3dc1",
+          "symbol": "BD36C",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "nominals": 1,
+          "query": "original_one_mep",
+          "received_by": "2026-12-05T17:22:48.308Z",
+          "requested_currency": "USD_MEP",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "5122c8f6bceea1a139e103a5c9dd308d2a71cf586bf7700390006717da5e4814",
+          "symbol": "BDC36",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL Serie 1A Vto. 31/10/27",
+      "identity": [
+        "BPOA7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:06.749Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL Serie 1A Vto. 31/10/27",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0514557225433525,
+            "amount_invested_ars": 1718,
+            "dirty_price_per100": 105.14557225433526,
+            "iol_lot_price": 171800.0,
+            "iol_unit_price": 1718.0,
+            "last_trade_at": "2026-12-04T17:00:19.403000-03:00",
+            "maturity_date": "2027-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOA7",
+          "dirty_price": 171800,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.730011-03:00",
+            "calculation_gap_seconds": 61263,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:06.749000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:06.547472-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.730011-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.525",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.5125",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2027-10-31T00:00:00",
+          "model_tir": -0.02070198492110584,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOA7",
+          "technical_value": 164277.56264954037
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:06.749Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOA7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:06.749Z",
+          "response": "OK",
+          "sha256": "d7889433a8e9f3fdbccb97f28e68ed7245cbf203d64da0ca663c0fbd89e4338d",
+          "symbol": "BPOA7",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:06.749Z",
+          "response": "OK",
+          "sha256": "1bf046ec0ae529e7b888f84ed144838db9a4573691d700b7703699f32012b2f5",
+          "symbol": "BPOA7",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:06.749Z",
+          "response": "OK",
+          "sha256": "ad9d3b8a312b4c82aaa83039754891687918979d529ba5ab369cc3dc0a452e64",
+          "symbol": "BPOA7",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:06.749Z",
+          "response": "OK",
+          "sha256": "de03f042f06738022f60070b1992b18a5c7f7417b604c826d6d2cb770120112b",
+          "symbol": "BPOA7",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL 4A VTO31/10/28 U$S CG",
+      "identity": [
+        "BPOA8",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:15.513Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL 4A VTO31/10/28 U$S CG",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 0.8812520924855491,
+            "amount_invested_ars": 1439.9,
+            "dirty_price_per100": 88.12520924855491,
+            "iol_lot_price": 143990.0,
+            "iol_unit_price": 1439.9,
+            "last_trade_at": "2026-12-04T17:00:29.553000-03:00",
+            "maturity_date": "2028-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOA8",
+          "dirty_price": 143990,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.785517-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:15.513000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:15.247328-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.785517-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              },
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2028-04-30"
+              },
+              {
+                "amount": "1.015",
+                "currency": "USD",
+                "payment_date": "2028-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2028-10-31T00:00:00",
+          "model_tir": 0.1049358014164244,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOA8",
+          "technical_value": 163923.54552323386
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:15.513Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOA8",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:15.513Z",
+          "response": "OK",
+          "sha256": "a5b0e20482f2956c60d7f6768f2328de68622b0bf06ad307d11edf3c802108a8",
+          "symbol": "BPOA8",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:15.513Z",
+          "response": "OK",
+          "sha256": "6b745793ba5ee2f8e694c1d811ee11c8fe471e0fe5672a9339e80b7d259de166",
+          "symbol": "BPOA8",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:15.513Z",
+          "response": "OK",
+          "sha256": "deb4b2deb0afbdba8f03db82a142a59493de2afeee08a905bb684c2667b566a8",
+          "symbol": "BPOA8",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:15.513Z",
+          "response": "OK",
+          "sha256": "ce6d990fd36a49d1485a2add12a87c17c3cf54627d51f391651dc95b37ba86c9",
+          "symbol": "BPOA8",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL Serie 1B Vto. 31/10/27",
+      "identity": [
+        "BPOB7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:15.196Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL Serie 1B Vto. 31/10/27",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0588,
+            "amount_invested_ars": 1730,
+            "dirty_price_per100": 105.88,
+            "iol_lot_price": 173000.0,
+            "iol_unit_price": 1730.0,
+            "last_trade_at": "2026-12-04T17:00:09.113000-03:00",
+            "maturity_date": "2027-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOB7",
+          "dirty_price": 173000,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.839354-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:15.196000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:15.112445-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.839354-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.525",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.5125",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2027-10-31T00:00:00",
+          "model_tir": -0.031299423920284106,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOB7",
+          "technical_value": 164277.56264954037
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:15.196Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOB7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:15.196Z",
+          "response": "OK",
+          "sha256": "77ca4465b4a708327aebeb3c989884109e1f37b2acaadcb028d109bcdc841f26",
+          "symbol": "BPOB7",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:15.196Z",
+          "response": "OK",
+          "sha256": "899ca11acc117a835c9457d471cd6a9f2c0d9d4e1660982cb91c2febbe5e3989",
+          "symbol": "BPOB7",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:15.196Z",
+          "response": "OK",
+          "sha256": "c3b58a708585ae5737acfe0d2f9ac80dae2bba3afc2e18b2f3b38ae96c0d9e95",
+          "symbol": "BPOB7",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:15.196Z",
+          "response": "OK",
+          "sha256": "a1a0fbb9dc31552052659612848de30072fdddec3179aa09a9c7748a424d274d",
+          "symbol": "BPOB7",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL 4B VTO31/10/28 U$S CG",
+      "identity": [
+        "BPOB8",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:15.344Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL 4B VTO31/10/28 U$S CG",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 0.8268432369942197,
+            "amount_invested_ars": 1351,
+            "dirty_price_per100": 82.68432369942197,
+            "iol_lot_price": 135100.0,
+            "iol_unit_price": 1351.0,
+            "last_trade_at": "2026-12-04T17:00:28.740000-03:00",
+            "maturity_date": "2028-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOB8",
+          "dirty_price": 135100,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.887372-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:15.344000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:15.156186-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.887372-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              },
+              {
+                "amount": "0.015",
+                "currency": "USD",
+                "payment_date": "2028-04-30"
+              },
+              {
+                "amount": "1.015",
+                "currency": "USD",
+                "payment_date": "2028-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2028-10-31T00:00:00",
+          "model_tir": 0.1437216739566155,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOB8",
+          "technical_value": 163923.54552323386
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:15.344Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOB8",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:15.344Z",
+          "response": "OK",
+          "sha256": "ee09906d85b514fff79ba2920ad181cc878ba790681a65880b1bb9e9e5d2bddb",
+          "symbol": "BPOB8",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:15.344Z",
+          "response": "OK",
+          "sha256": "11b01ae82c0a13d9586a4fac9f6446f2a7495093f071f281a6f16a10c86dbff2",
+          "symbol": "BPOB8",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:15.344Z",
+          "response": "OK",
+          "sha256": "db2b388dadfc7bdc46237ffa1c4f29fce6f265498ab834016325e9570455dc3f",
+          "symbol": "BPOB8",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:15.344Z",
+          "response": "OK",
+          "sha256": "c26981f8ee91a9bcbad267f0a6db020f59fbd59cbb5d6d6260435899f26a0e06",
+          "symbol": "BPOB8",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL Serie 1C Vto 31/10/27",
+      "identity": [
+        "BPOC7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:16.758Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL Serie 1C Vto 31/10/27",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0648590289017341,
+            "amount_invested_ars": 1739.9,
+            "dirty_price_per100": 106.4859028901734,
+            "iol_lot_price": 173990.0,
+            "iol_unit_price": 1739.9,
+            "last_trade_at": "2026-12-04T17:00:24.997000-03:00",
+            "maturity_date": "2027-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOC7",
+          "dirty_price": 173990,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.935301-03:00",
+            "calculation_gap_seconds": 61273,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:16.758000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:16.681144-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.935301-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.525",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.5125",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2027-10-31T00:00:00",
+          "model_tir": -0.039893113609373435,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOC7",
+          "technical_value": 164277.56264954037
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:16.758Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOC7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:16.758Z",
+          "response": "OK",
+          "sha256": "a8f6fb6f896e787478b8b1b193429fcacc07c6327667ea75a26eae3d308edce2",
+          "symbol": "BPOC7",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:16.758Z",
+          "response": "OK",
+          "sha256": "a0979b967892fc20a34f4428ad2eba9474ab48457ee3326ef8073fbec55f65c1",
+          "symbol": "BPOC7",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:16.758Z",
+          "response": "OK",
+          "sha256": "17ec87b70fece60ea228afa35cac2461eb1761410c54f94265be983a261b513c",
+          "symbol": "BPOC7",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:16.758Z",
+          "response": "OK",
+          "sha256": "b2e83ba93b5d56954f1891eac490b6831f05387213babaee2ce8784d4220adee",
+          "symbol": "BPOC7",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "BOPREAL Serie 1D Vto. 31/10/27",
+      "identity": [
+        "BPOD7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:16.684Z",
+      "record": {
+        "currency": "ARS",
+        "description": "BOPREAL Serie 1D Vto. 31/10/27",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "BONOS",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0560458959537573,
+            "amount_invested_ars": 1725.5,
+            "dirty_price_per100": 105.60458959537573,
+            "iol_lot_price": 172550.0,
+            "iol_unit_price": 1725.5,
+            "last_trade_at": "2026-12-04T17:00:08.240000-03:00",
+            "maturity_date": "2027-10-31T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "BPOD7",
+          "dirty_price": 171460,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:02.986184-03:00",
+            "calculation_gap_seconds": 61273,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:16.684000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:16.277200-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:02.986184-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.525",
+                "currency": "USD",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.5125",
+                "currency": "USD",
+                "payment_date": "2027-10-31"
+              }
+            ]
+          },
+          "maturity_date": "2027-10-31T00:00:00",
+          "model_tir": -0.02734885650062021,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "USD",
+          "simulation_payment_currency": "USD",
+          "simulation_symbol": "BPOD7",
+          "technical_value": 164277.56264954037
+        },
+        "instrument_type": "BONOS",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:16.684Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "BPOD7",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:16.684Z",
+          "response": "OK",
+          "sha256": "acd2041cf2ba17513184081c0130ea8fe6f8fbd7a5142cdcceacc62665c1b23b",
+          "symbol": "BPOD7",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:16.684Z",
+          "response": "OK",
+          "sha256": "8e54848e99bd38a0ad402ae6efdf8b08536237c2fe8cb909f46633ab91e23838",
+          "symbol": "BPOD7",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:16.684Z",
+          "response": "OK",
+          "sha256": "026e4456daafbb34f833e589fd3a2e293b4a1d3f52edf1bce326d9902ca644e5",
+          "symbol": "BPOD7",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:16.684Z",
+          "response": "OK",
+          "sha256": "d81789731a47fa81387499cc90aaaca73413ac39e23c9ad366a8ac406a0e22cb",
+          "symbol": "BPOD7",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "dated_last_trade": {
+        "currency": "ARS",
+        "lot_price": "49610",
+        "lot_vn": 100,
+        "trade_at": "2026-12-04T17:00:12.010000-03:00",
+        "unit_price": "496.1"
+      },
+      "description": "Bono Discount $ 2033 (Ley Arg)",
+      "discrepancy": {
+        "amortization_per_vn": "38.13288904573569",
+        "closing_per_vn": "0",
+        "currency": "ARS",
+        "opening_per_vn": "38.13270888141709",
+        "payment_date": "2033-12-31T00:00:00"
+      },
+      "identity": [
+        "DICP",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:53.599Z",
+      "reason": "FI_SHADOW_IOL_PRINCIPAL_RESIDUAL_MISMATCH",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:16.726Z",
+          "response": "OK",
+          "sha256": "dc4d5825fa7f15ccd315e308681b4e641b975a892773dbcc39019fbcea7d6b29",
+          "symbol": "DICP",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:16.726Z",
+          "response": "OK",
+          "sha256": "9f24052a8646682481ca8131a4ae7781813a1e54d0d9000677814a61f295068b",
+          "symbol": "DICP",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:16.726Z",
+          "response": "OK",
+          "sha256": "20fd57566e3946e58bf1d867aabf651ca3bb963091a17bc47c120fae5fcfdd9f",
+          "symbol": "DICP",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:16.726Z",
+          "response": "OK",
+          "sha256": "9d8a979c21d9079d726631960fde2402161ed2b5c9cc702de8b3e515098e8921",
+          "symbol": "DICP",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:53.599Z",
+          "response": "not_found",
+          "sha256": "5560e153ca6a15ae783bb2663f81e4fd682fe69e4613bb7ed930aa29c9785106",
+          "symbol": "DICPC",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:53.599Z",
+          "response": "not_found",
+          "sha256": "d561cbf209e44820542cb866b3e0158be172a15e79d209320fed555fd0c02571",
+          "symbol": "DICPC",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "On Banco Bbva Argentina Cl.48 24/01/28 Usd",
+      "identity": [
+        "BF48O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:49.629Z",
+      "reason": "FI_SHADOW_IOL_ONE_NOMINAL_UNAVAILABLE",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:18.067Z",
+          "response": "OK",
+          "sha256": "ab155128a6b6ae8dccd49723049502b340036a37f9f1ec8c79e300de9e93d5cf",
+          "symbol": "BF48O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:18.067Z",
+          "response": "OK",
+          "sha256": "74a4ab0af78c010186ccdf72dfd5f0c646e7b5aee9c21d8b9ad86685d1a55a04",
+          "symbol": "BF48O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:18.067Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BF48O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:18.067Z",
+          "response": "OK",
+          "sha256": "411678fd372522f34d1eabd96f7603476111abba2726f05009ffc048b78ea871",
+          "symbol": "BF48O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:25.379Z",
+          "response": "not_found",
+          "sha256": "f1b9bf523e41610651e27a48baaa5905233547b657f86f9c588e432e56981f9e",
+          "symbol": "BF48D",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:25.379Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BF48O",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "nominals": 1,
+          "query": "default_sim",
+          "received_by": "2026-12-05T17:03:25.379Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BF48O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:25.379Z",
+          "response": "OK",
+          "sha256": "9579fe2ade112e4ae426ec9f1bbef47ebfe9174b983c54093c9ae0ef23d035fc",
+          "symbol": "BF48D",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:49.629Z",
+          "response": "OK",
+          "sha256": "9ce55054c9a11bf81eb219f28e0a00316e66cf0e4f09f9be9f2a5b2e0bc0b420",
+          "symbol": "BF48C",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:49.629Z",
+          "response": "not_found",
+          "sha256": "15d09a5a4464bb6bf6b69a5815f21443597ba849525a75fe41437e18a2c7034f",
+          "symbol": "BF48C",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "nominals": 1,
+          "query": "original_one_mep",
+          "received_by": "2026-12-05T17:22:49.629Z",
+          "requested_currency": "USD_MEP",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "5122c8f6bceea1a139e103a5c9dd308d2a71cf586bf7700390006717da5e4814",
+          "symbol": "BF48O",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "On Banco Galicia Cl.30 30/11/26 Usd",
+      "identity": [
+        "BYCWO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:26.526Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:18.046Z",
+          "response": "OK",
+          "sha256": "b7205eb9255fe0a21a19327eb870f843ae6d4dd508fab9613d92b53834170511",
+          "symbol": "BYCWO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:18.046Z",
+          "response": "not_found",
+          "sha256": "c7cc91b334925e5dc736f20218364ff2197ff674734431748cba051ac555ca46",
+          "symbol": "BYCWO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:18.046Z",
+          "response": "not_found",
+          "sha256": "9ccc0921742a310c9fa585be7ff920bf107df84df914ca68073aaa465d782ed2",
+          "symbol": "BYCWO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:18.046Z",
+          "response": "OK",
+          "sha256": "8e03993cfce8d109d8664b8e5d6e00495c904585de805c9e3782aadebddb640c",
+          "symbol": "BYCWO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:26.526Z",
+          "response": "not_found",
+          "sha256": "9ccc0921742a310c9fa585be7ff920bf107df84df914ca68073aaa465d782ed2",
+          "symbol": "BYCWO",
+          "tool": "simulate_fixed_income_by_amount"
+        }
+      ]
+    },
+    {
+      "description": "On Banco Galicia Cl.31 30/12/26 Usd",
+      "identity": [
+        "BYCXO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:50.711Z",
+      "reason": "FI_SHADOW_IOL_ONE_NOMINAL_UNAVAILABLE",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:18.120Z",
+          "response": "OK",
+          "sha256": "5b277b67a937dca6f914a191937061240c4885f8487d9f7e6d10908217b77b24",
+          "symbol": "BYCXO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:18.120Z",
+          "response": "OK",
+          "sha256": "356075d7d2bf07164306e8f5c1083ad12b1b25de47e9a3a8c0d8c09cdbfa5179",
+          "symbol": "BYCXO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:18.120Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BYCXO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:18.120Z",
+          "response": "OK",
+          "sha256": "98ec68660993d4b73f492bd54ea79cae529077ef3bd7206dd7db5e2730cd6c6f",
+          "symbol": "BYCXO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:28.578Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BYCXD",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:28.578Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BYCXO",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "nominals": 1,
+          "query": "default_sim",
+          "received_by": "2026-12-05T17:03:28.578Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "BYCXO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:28.578Z",
+          "response": "OK",
+          "sha256": "0503389cbd954a8c6aa3a094cef3458c9ca8600940daae225cbdde0cf8731729",
+          "symbol": "BYCXD",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:50.711Z",
+          "response": "not_found",
+          "sha256": "d8b46697c63e28a4e29b0d07da9b1482aaa29d63dab75f33499dab0a14988da2",
+          "symbol": "BYCXC",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:50.711Z",
+          "response": "not_found",
+          "sha256": "7ebef17d4321921f77366b18477903e711ff44f663f2c6b683b0691bbedc2316",
+          "symbol": "BYCXC",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "nominals": 1,
+          "query": "original_one_mep",
+          "received_by": "2026-12-05T17:22:50.711Z",
+          "requested_currency": "USD_MEP",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "5122c8f6bceea1a139e103a5c9dd308d2a71cf586bf7700390006717da5e4814",
+          "symbol": "BYCXO",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "On Capex 9.250% V25/08/28 U$S",
+      "identity": [
+        "CAC5O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:19.238Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Capex 9.250% V25/08/28 U$S",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 0.5421912832369942,
+            "amount_invested_ars": 885.9,
+            "dirty_price_per100": 54.21912832369942,
+            "iol_lot_price": 88590.0,
+            "iol_unit_price": 885.9,
+            "last_trade_at": "2026-12-04T17:00:27.360000-03:00",
+            "maturity_date": "2028-08-25T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CAC5O",
+          "dirty_price": 87620,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:08.395776-03:00",
+            "calculation_gap_seconds": 61270,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_CCL",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:19.238000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:19.147613-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:08.395776-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.14825",
+                "currency": "USD_CCL",
+                "payment_date": "2027-02-25"
+              },
+              {
+                "amount": "0.1424375",
+                "currency": "USD_CCL",
+                "payment_date": "2027-08-25"
+              },
+              {
+                "amount": "0.136625",
+                "currency": "USD_CCL",
+                "payment_date": "2028-02-25"
+              },
+              {
+                "amount": "0.1308125",
+                "currency": "USD_CCL",
+                "payment_date": "2028-08-25"
+              }
+            ]
+          },
+          "maturity_date": "2028-08-25T00:00:00",
+          "model_tir": 0.03158432053521396,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "CCL",
+          "simulation_payment_currency": "USD_CCL",
+          "simulation_symbol": "CAC5O",
+          "technical_value": 83891.1660999874
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:19.238Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CAC5O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:19.238Z",
+          "response": "OK",
+          "sha256": "d38c2cb8248dce1b5e79f22a6101b35bfb15609c8953e81e1cac60cad9d43ffb",
+          "symbol": "CAC5O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:19.238Z",
+          "response": "OK",
+          "sha256": "fd10e14b798b1e0b726570b0a4409c601b75f264926f342172cf85afa6d3118a",
+          "symbol": "CAC5O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:19.238Z",
+          "response": "OK",
+          "sha256": "b2129540542dc8295f8c6e680a9ff5ea1a5c0dfb4e7ae5ab08207c4a8519a040",
+          "symbol": "CAC5O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:19.238Z",
+          "response": "OK",
+          "sha256": "efc7fc30c8e3e0c7e02dae8bbc381bf6004178b044cad69aa37e1c28ef57f60f",
+          "symbol": "CAC5O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Capex Cl.11 U$S V.17/06/28 C.G.",
+      "identity": [
+        "CACBO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:19.163Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Capex Cl.11 U$S V.17/06/28 C.G.",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.027709225433526,
+            "amount_invested_ars": 1679.2,
+            "dirty_price_per100": 102.7709225433526,
+            "iol_lot_price": 167920.0,
+            "iol_unit_price": 1679.2,
+            "last_trade_at": "2026-12-04T17:00:13.370000-03:00",
+            "maturity_date": "2028-06-17T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CACBO",
+          "dirty_price": 167920,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:08.536278-03:00",
+            "calculation_gap_seconds": 61270,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:19.163000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:18.986441-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:08.536278-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2026-12-17"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-06-17"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-12-17"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-06-17"
+              }
+            ]
+          },
+          "maturity_date": "2028-06-17T00:00:00",
+          "model_tir": 0.08935713390134403,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CACBO",
+          "technical_value": 169637.74503630944
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:19.163Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CACBO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:19.163Z",
+          "response": "OK",
+          "sha256": "81fb7c05f9f8d1aa7b24ee20186aaf3e9abd1f79ebe024f47b2190f07e74c301",
+          "symbol": "CACBO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:19.163Z",
+          "response": "OK",
+          "sha256": "56bc69466e901684431124843f20d190b19dbbffbb377948ad348584fa4c5dd5",
+          "symbol": "CACBO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:19.163Z",
+          "response": "OK",
+          "sha256": "52921ecd78e930f66a1cd41376cfe13b5df4ffb4435484d40d8dcb74ea056064",
+          "symbol": "CACBO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:19.163Z",
+          "response": "OK",
+          "sha256": "0b2c8b188cbd58a15874493aadd825a374bbd66f7973e34675df715181317684",
+          "symbol": "CACBO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "dated_last_trade": {
+        "currency": "ARS",
+        "lot_price": "161820",
+        "lot_vn": 100,
+        "trade_at": "2026-12-04T17:00:08.870000-03:00",
+        "unit_price": "1618.2"
+      },
+      "description": "On Capex S. A. Clase 12 04/06/29",
+      "identity": [
+        "CACDO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:51.540Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:19.284Z",
+          "response": "OK",
+          "sha256": "d8d5b64d480e7e3853db1b2e4d2c3b6885634c10085f0c0de97812a06717a1ad",
+          "symbol": "CACDO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:19.284Z",
+          "response": "not_found",
+          "sha256": "4e88abbda3a1d21acbf3299816920141ebeb248c41a86291bb9a7f634a5667ba",
+          "symbol": "CACDO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:19.284Z",
+          "response": "not_found",
+          "sha256": "d55e37482f6cf7bf1d3bd7af1d0ed0be020997711c554f62bddfbebb365c98cf",
+          "symbol": "CACDO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:19.284Z",
+          "response": "OK",
+          "sha256": "c7f5466273a0d604c7630e12067a96384dad3b8446d5539bae35aa5c8852ef0a",
+          "symbol": "CACDO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_analytics",
+          "received_by": "2026-12-05T17:03:29.675Z",
+          "response": "not_found",
+          "sha256": "11c4432697e74b9678a3824b78e384dc691c267a04850950393145ede070a64b",
+          "symbol": "CACDD",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:29.675Z",
+          "response": "not_found",
+          "sha256": "9a169a153b0bf546134e168627bfde65c80e8ec79ed883dc4a8802bcb2164c76",
+          "symbol": "CACDD",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:29.675Z",
+          "response": "not_found",
+          "sha256": "d55e37482f6cf7bf1d3bd7af1d0ed0be020997711c554f62bddfbebb365c98cf",
+          "symbol": "CACDO",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:29.675Z",
+          "response": "OK",
+          "sha256": "539c9b1e4135fcdb916fd7907b2bd0a505bc3c9e1d1e960e000516da6496621b",
+          "symbol": "CACDD",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:51.540Z",
+          "response": "not_found",
+          "sha256": "a69de99c893d3ca33f3e330a9a403d0c92c30918873453f177eedfc155e61c48",
+          "symbol": "CACDC",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:51.540Z",
+          "response": "not_found",
+          "sha256": "da4e98a3bf5cab4561257a18b9e9be628678ca229f55f059a0248f41b364e70a",
+          "symbol": "CACDC",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "On Cnh Ind. Cl.7 V.12/11/26 U$S C.G.",
+      "identity": [
+        "CIC7O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:52.641Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:20.215Z",
+          "response": "OK",
+          "sha256": "1fd43acfe548b16d6d2e3714195fb1c5e5feada2372e49a3579893041d33baf4",
+          "symbol": "CIC7O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:20.215Z",
+          "response": "not_found",
+          "sha256": "046fe9a92b6aa35280034ef1de19ca05831d2fa44f2a6c5af3980972dd1b7479",
+          "symbol": "CIC7O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:20.215Z",
+          "response": "not_found",
+          "sha256": "bded41a2775adbac82a69550825231123e912c5b6d7110fb8633229c81dba229",
+          "symbol": "CIC7O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:20.215Z",
+          "response": "asset_not_found",
+          "sha256": "5014afc7121f8bc2de3a72ccdd3f4391442823497713c8cf05defdbbc056a01d",
+          "symbol": "CIC7O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_analytics",
+          "received_by": "2026-12-05T17:03:31.110Z",
+          "response": "not_found",
+          "sha256": "0c79e0767e6b4fc86dc0efd614244b82f770ca698c62595832eda3f41fcc8346",
+          "symbol": "CIC7D",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:31.110Z",
+          "response": "not_found",
+          "sha256": "50a926a61004b52fdfcb743d4861ab661641b835ced035e609f62f1333fe3f4d",
+          "symbol": "CIC7D",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:31.110Z",
+          "response": "OK",
+          "sha256": "f6538ba633a232dd92fdb1a08c8ce78f87bb6f2145c1976c5e99ef4ccdfaf898",
+          "symbol": "CIC7D",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:52.641Z",
+          "response": "not_found",
+          "sha256": "d29c00bd25177f3e28cbd650bfd22f67a007e40fbc3fad16063cf6218b7d62a5",
+          "symbol": "CIC7C",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:52.641Z",
+          "response": "not_found",
+          "sha256": "14f8474ebf013a66e9ed2f9a386deb4cc4bc6f2e3fc685c3d7194f4899bd1a36",
+          "symbol": "CIC7C",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "description": "On Cnh Ind. Clase 8 Vto. 12/11/28 U$S",
+      "identity": [
+        "CIC8O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:20.369Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cnh Ind. Clase 8 Vto. 12/11/28 U$S",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0386032369942197,
+            "amount_invested_ars": 1697,
+            "dirty_price_per100": 103.86032369942197,
+            "iol_lot_price": 169700.0,
+            "iol_unit_price": 1697.0,
+            "last_trade_at": "2026-12-04T17:00:10.403000-03:00",
+            "maturity_date": "2028-11-12T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CIC8O",
+          "dirty_price": 169700,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:08.737312-03:00",
+            "calculation_gap_seconds": 61271,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:20.369000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:20.245896-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:08.737312-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-05-12"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-11-12"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-05-12"
+              },
+              {
+                "amount": "1.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-11-12"
+              }
+            ]
+          },
+          "maturity_date": "2028-11-12T00:00:00",
+          "model_tir": 0.057334715936369254,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CIC8O",
+          "technical_value": 164311.60275783905
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:20.369Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CIC8O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:20.369Z",
+          "response": "OK",
+          "sha256": "ec24981d82274a2d29217e07cf26d926aef8e120a38910bef6b97fb6ee823ae6",
+          "symbol": "CIC8O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:20.369Z",
+          "response": "OK",
+          "sha256": "73b0978804490c54d1bbdb9e4c4f4c4be5b1fca44a77847aac294566755e5195",
+          "symbol": "CIC8O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:20.369Z",
+          "response": "OK",
+          "sha256": "80e139ac0ddcbb78b5900a1bebf369e22c47be584e25ae4ef10e6dd251bc8027",
+          "symbol": "CIC8O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:20.369Z",
+          "response": "OK",
+          "sha256": "507bde9c426ed044b839dc1c00b84d463f8a8e1395562c8b32195fba4bbff606",
+          "symbol": "CIC8O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cnh Ind. Cl.9 V.21/05/27",
+      "identity": [
+        "CIC9O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:31.110Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:20.184Z",
+          "response": "OK",
+          "sha256": "b0718b2e0ec916ccbc532b9bbfd187ed143dbf19f8659e46c2b56a410b7b2a75",
+          "symbol": "CIC9O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:20.184Z",
+          "response": "not_found",
+          "sha256": "cabf04d4ee345fca8edac533ad770c0578b8f183090ae8d84d30e857fb17e023",
+          "symbol": "CIC9O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:20.184Z",
+          "response": "not_found",
+          "sha256": "dc70d940fdae00d92c21cf2abbedde5de1d43955b0630802f11d68d1ec5ebdfb",
+          "symbol": "CIC9O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:20.184Z",
+          "response": "asset_not_found",
+          "sha256": "2250bc894e65c7bfd2c36db2b7021f01556320668d30128927d898149e25cfae",
+          "symbol": "CIC9O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cnh Ind. Cap. Arg. Cl.10 03/06/28",
+      "identity": [
+        "CICAO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:21.469Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cnh Ind. Cap. Arg. Cl.10 03/06/28",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0339518612716763,
+            "amount_invested_ars": 1689.4,
+            "dirty_price_per100": 103.39518612716763,
+            "iol_lot_price": 168940.0,
+            "iol_unit_price": 1689.4,
+            "last_trade_at": "2026-12-04T17:00:28.753000-03:00",
+            "maturity_date": "2028-06-03T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CICAO",
+          "dirty_price": 168940,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:08.878862-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:21.469000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:21.130757-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:08.878862-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-06-03"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-12-03"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-06-03"
+              }
+            ]
+          },
+          "maturity_date": "2028-06-03T00:00:00",
+          "model_tir": 0.0574935980168397,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CICAO",
+          "technical_value": 163610.37652688578
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:21.469Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CICAO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:21.469Z",
+          "response": "OK",
+          "sha256": "9b9c7088bf1fe32806fd191a5758a8ca08943f114ed189416c3476f137056d4d",
+          "symbol": "CICAO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:21.469Z",
+          "response": "OK",
+          "sha256": "3bc4712b3fac7a75a4e895d71a21e0e9a32b1050aed12b84dc15f29107f6c026",
+          "symbol": "CICAO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:21.469Z",
+          "response": "OK",
+          "sha256": "dfe3c61f2209db08fc4a4841f981d02e7e19bf496acae312f7fe8fe742700b32",
+          "symbol": "CICAO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:21.469Z",
+          "response": "OK",
+          "sha256": "a395b1f3a10f567dcfa67d652fa7755ccbbabf008ba8fe48d5ccb24bf8718791",
+          "symbol": "CICAO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cnh Industrial Capital Argentina Cl.11 09/02/29 Usd",
+      "identity": [
+        "CICBO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:21.498Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cnh Industrial Capital Argentina Cl.11 09/02/29 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0350535028901735,
+            "amount_invested_ars": 1691.2,
+            "dirty_price_per100": 103.50535028901734,
+            "iol_lot_price": 169120.0,
+            "iol_unit_price": 1691.2,
+            "last_trade_at": "2026-12-04T17:00:17.427000-03:00",
+            "maturity_date": "2029-02-09T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CICBO",
+          "dirty_price": 165000,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:09.017031-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:21.498000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:21.195533-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:09.017031-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-02-09"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-08-09"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-02-09"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-08-09"
+              },
+              {
+                "amount": "1.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2029-02-09"
+              }
+            ]
+          },
+          "maturity_date": "2029-02-09T00:00:00",
+          "model_tir": 0.07086902768822782,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CICBO",
+          "technical_value": 167477.33282961845
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:21.498Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CICBO",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:21.498Z",
+          "response": "OK",
+          "sha256": "b47922472054dcbfb12a01a634aeceea86af8291b3538b1eae41ec9996d1d588",
+          "symbol": "CICBO",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:21.498Z",
+          "response": "OK",
+          "sha256": "b6de07e71caaed2c4adb5e3a6e17947748b85f79d856fac2b78b1eba9ba17438",
+          "symbol": "CICBO",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:21.498Z",
+          "response": "OK",
+          "sha256": "862d0270514668c1387496ec050e002e7d45a738a8b4ce7310d42cbeb95f73f6",
+          "symbol": "CICBO",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:21.498Z",
+          "response": "OK",
+          "sha256": "db38227412717d022ee7993fa17621ae178d8bbafb8876e85ba981f91975e5a8",
+          "symbol": "CICBO",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "Clisa Compania Latin (Regs) Var Vto.10/12/34",
+      "identity": [
+        "CLI1O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:21.451Z",
+      "record": {
+        "currency": "ARS",
+        "description": "Clisa Compania Latin (Regs) Var Vto.10/12/34",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 0.3384487861271676,
+            "amount_invested_ars": 553,
+            "dirty_price_per100": 33.84487861271676,
+            "iol_lot_price": 55300.0,
+            "iol_unit_price": 553.0,
+            "last_trade_at": "2026-12-04T17:00:05.757000-03:00",
+            "maturity_date": "2034-12-10T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CLI1O",
+          "dirty_price": 55300,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:09.116043-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_CCL",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:21.451000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:21.362461-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:09.116043-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2026-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2027-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2027-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2028-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2028-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2029-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2029-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2030-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2030-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2031-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2031-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2032-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2032-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2033-06-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2033-12-10"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_CCL",
+                "payment_date": "2034-06-10"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_CCL",
+                "payment_date": "2034-12-10"
+              }
+            ]
+          },
+          "maturity_date": "2034-12-10T00:00:00",
+          "model_tir": 0.36706136664604755,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "CCL",
+          "simulation_payment_currency": "USD_CCL",
+          "simulation_symbol": "CLI1O",
+          "technical_value": 169891.9111782731
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:21.451Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CLI1O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:21.451Z",
+          "response": "OK",
+          "sha256": "f4fe892aedb76fc90b5f45091e3236397a68771446563f240acdd747868dca4a",
+          "symbol": "CLI1O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:21.451Z",
+          "response": "OK",
+          "sha256": "6edda5ec5117e3811434522cccae7fec403f147aff9606426c0b258daf5e221d",
+          "symbol": "CLI1O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:21.451Z",
+          "response": "OK",
+          "sha256": "a07228bbf16e17d7bf7dfa71f4f1be08490077ce70430f4ab810466ad4974204",
+          "symbol": "CLI1O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:21.451Z",
+          "response": "OK",
+          "sha256": "88b1bf3e93373fa8155573938c971a847ecd56952b7ad9f789e956d7efb7a6fb",
+          "symbol": "CLI1O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "dated_last_trade": {
+        "currency": "ARS",
+        "lot_price": "164050",
+        "lot_vn": 100,
+        "trade_at": "2026-12-04T17:00:24.403000-03:00",
+        "unit_price": "1640.5"
+      },
+      "description": "On Cia Gen.Comb. Cl.36 V10/10/27 U$S Cg",
+      "discrepancy": {
+        "currency": "MEP",
+        "maturity": "2027-10-10T00:00:00",
+        "terminal_payment": "2027-10-14T00:00:00"
+      },
+      "identity": [
+        "CP36O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:22:54.723Z",
+      "reason": "FI_SHADOW_IOL_FINAL_PAYMENT_MATURITY_MISMATCH",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "dd2820cf8f3f31b560c82bc56c5b42796c408afca665a01f80f302baf1ad5533",
+          "symbol": "CP36O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "6eaccc28501e2a15b4ac3f2bf9d0d442e57f46b2982471c2381c9db280ec6896",
+          "symbol": "CP36O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "ed8af03e250879da8b2f8a6652dd3fdddf6149b1fa0896bf15429382498733c6",
+          "symbol": "CP36O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "8ed9d614fa290a1460f557ea5ee41ad4f406e073bc63f445f8f1c3afe98002fe",
+          "symbol": "CP36O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_alt_analytics",
+          "received_by": "2026-12-05T17:22:54.723Z",
+          "response": "OK",
+          "sha256": "584d1ce80cef215174d578aacb664938b99aee534a08ef651c8d0cdbcd003bd3",
+          "symbol": "CP36D",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_alt_one",
+          "received_by": "2026-12-05T17:22:54.723Z",
+          "response": "OK",
+          "sha256": "2e9d5f299f6eb31640c67d52c7d7b099a7e9db10af8b358fd2ef7819b771dd52",
+          "symbol": "CP36D",
+          "tool": "simulate_fixed_income_by_nominals"
+        }
+      ]
+    },
+    {
+      "dated_last_trade": {
+        "currency": "ARS",
+        "lot_price": "167220",
+        "lot_vn": 100,
+        "trade_at": "2026-12-04T17:00:19.420000-03:00",
+        "unit_price": "1672.2"
+      },
+      "description": "On Cia Gen.Comb. Cl.37 V10/03/27 Cg",
+      "identity": [
+        "CP37O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:32.256Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:23.124Z",
+          "response": "OK",
+          "sha256": "79e3e96ddcfc7fb2ee7913498835a91a9d06e30c8f65e56e05438fbeb1419091",
+          "symbol": "CP37O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:23.124Z",
+          "response": "not_found",
+          "sha256": "b5e235723520c27c9142281530cdd8a936e94953bff1b333f2b0a88b6abdb87c",
+          "symbol": "CP37O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:23.124Z",
+          "response": "not_found",
+          "sha256": "951ae28c0d9424379172d7ed0af95ba6bb1568467b0f66dfe9eb0ed7ba4f07b2",
+          "symbol": "CP37O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:23.124Z",
+          "response": "OK",
+          "sha256": "ab1707bec850e7fb1323caec0f86f0d3b138a81946f164cbd12b3f2572d9c674",
+          "symbol": "CP37O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_analytics",
+          "received_by": "2026-12-05T17:03:32.256Z",
+          "response": "not_found",
+          "sha256": "06847ad8af8731fdcf8f91caa9500eaf93c5998861f8e2d449de966824c0eb67",
+          "symbol": "CP37D",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:32.256Z",
+          "response": "not_found",
+          "sha256": "d5915aa529dcfc90ea84ce688ccb99ab5446e91dbeeabc84fb6bd82e5c916f8b",
+          "symbol": "CP37D",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:32.256Z",
+          "response": "not_found",
+          "sha256": "951ae28c0d9424379172d7ed0af95ba6bb1568467b0f66dfe9eb0ed7ba4f07b2",
+          "symbol": "CP37O",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:32.256Z",
+          "response": "OK",
+          "sha256": "07c1701d4a7639f6c0c8af26c753db1f4fb9da5e8f577de7900804f16a808c72",
+          "symbol": "CP37D",
+          "tool": "get_asset_info"
+        }
+      ]
+    },
+    {
+      "description": "On Cia. Gral. De Comb. Cl.40 09/03/28",
+      "identity": [
+        "CP40O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:23.146Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cia. Gral. De Comb. Cl.40 09/03/28",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.026362774566474,
+            "amount_invested_ars": 1677,
+            "dirty_price_per100": 102.6362774566474,
+            "iol_lot_price": 167700.0,
+            "iol_unit_price": 1677.0,
+            "last_trade_at": "2026-12-04T17:00:11.397000-03:00",
+            "maturity_date": "2028-03-09T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CP40O",
+          "dirty_price": 168380,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:09.726107-03:00",
+            "calculation_gap_seconds": 61272,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:23.146000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:22.262512-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:09.726107-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0425",
+                "currency": "USD_MEP",
+                "payment_date": "2027-03-09"
+              },
+              {
+                "amount": "0.0425",
+                "currency": "USD_MEP",
+                "payment_date": "2027-09-09"
+              },
+              {
+                "amount": "1.0425",
+                "currency": "USD_MEP",
+                "payment_date": "2028-03-09"
+              }
+            ]
+          },
+          "maturity_date": "2028-03-09T00:00:00",
+          "model_tir": 0.08211049345265253,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CP40O",
+          "technical_value": 166864.6108802418
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:23.146Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CP40O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "f659a9b4ecf3dec2cf5459d419ee3bec4120ae509a0111b42d422d7a527b5439",
+          "symbol": "CP40O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "3d1e5a99a1d8a8f285eb6f4a279493174cff1f480d20001c0e2b5f54d431a525",
+          "symbol": "CP40O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "f280dc08b8b26788759d257ebeb4e9620c244c9c7cc6a4f3992b38fafc4850b7",
+          "symbol": "CP40O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:23.146Z",
+          "response": "OK",
+          "sha256": "c7b5e091952b6c790e2356cd36a7915351eae8c384081948390070b92e6b675f",
+          "symbol": "CP40O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cres Cl 47  Vt 15/11/2028",
+      "identity": [
+        "CS47O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:24.876Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cres Cl 47  Vt 15/11/2028",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0343190751445086,
+            "amount_invested_ars": 1690,
+            "dirty_price_per100": 103.43190751445087,
+            "iol_lot_price": 169000.0,
+            "iol_unit_price": 1690.0,
+            "last_trade_at": "2026-12-04T17:00:24-03:00",
+            "maturity_date": "2028-11-15T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS47O",
+          "dirty_price": 169000,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:09.874825-03:00",
+            "calculation_gap_seconds": 61274,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:24.876000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:23.971008-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:09.874825-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.035",
+                "currency": "USD_MEP",
+                "payment_date": "2027-05-15"
+              },
+              {
+                "amount": "0.035",
+                "currency": "USD_MEP",
+                "payment_date": "2027-11-15"
+              },
+              {
+                "amount": "0.035",
+                "currency": "USD_MEP",
+                "payment_date": "2028-05-15"
+              },
+              {
+                "amount": "1.035",
+                "currency": "USD_MEP",
+                "payment_date": "2028-11-15"
+              }
+            ]
+          },
+          "maturity_date": "2028-11-15T00:00:00",
+          "model_tir": 0.05424134003413956,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS47O",
+          "technical_value": 164155.01825966503
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:24.876Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS47O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:24.876Z",
+          "response": "OK",
+          "sha256": "b035381652f8dce522852c0403439ac46149179656c6f863eb1237eb3ca16255",
+          "symbol": "CS47O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:24.876Z",
+          "response": "OK",
+          "sha256": "e0bb710386b6bdff11d900bf478956a3bbbd62c7ebf1a8dc19054539836167fa",
+          "symbol": "CS47O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:24.876Z",
+          "response": "OK",
+          "sha256": "e4a76cb36a3bdfc2383de68beb7a7f0979d2977db7cc34c4c5f743a81a317a7d",
+          "symbol": "CS47O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:24.876Z",
+          "response": "OK",
+          "sha256": "9f30a3ad93d6c574aad57d01653fbdf512777ab6d06374bfa3a1689773c0a1b6",
+          "symbol": "CS47O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cresud S32 Cl48 V11/07/28 U$S Cg",
+      "identity": [
+        "CS48O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:24.228Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cresud S32 Cl48 V11/07/28 U$S Cg",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0609420809248555,
+            "amount_invested_ars": 1733.5,
+            "dirty_price_per100": 106.09420809248554,
+            "iol_lot_price": 173350.0,
+            "iol_unit_price": 1733.5,
+            "last_trade_at": "2026-12-04T17:00:18.383000-03:00",
+            "maturity_date": "2028-07-11T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS48O",
+          "dirty_price": 174390,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.020762-03:00",
+            "calculation_gap_seconds": 61273,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:24.228000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:23.974785-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.020762-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-01-11"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-07-11"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-01-11"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-07-11"
+              }
+            ]
+          },
+          "maturity_date": "2028-07-11T00:00:00",
+          "model_tir": 0.06207319138010529,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS48O",
+          "technical_value": 168766.31826386266
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:24.228Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS48O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:24.228Z",
+          "response": "OK",
+          "sha256": "d62812838ae494d89db65567d83c6b3f274d413f0576a6dd5b1902e94df74744",
+          "symbol": "CS48O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:24.228Z",
+          "response": "OK",
+          "sha256": "c70317661b2f12c44f1dcc4de8e7feef92fff19292a861e73302b5e738f0e218",
+          "symbol": "CS48O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:24.228Z",
+          "response": "OK",
+          "sha256": "1d540cf53e35dbd8310f4536e5d2f7c664ae2ac9b5da480de28ad80faa45896c",
+          "symbol": "CS48O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:24.228Z",
+          "response": "OK",
+          "sha256": "d9d28ab6aae80a3438d8cf6236f66219ddbb1a27ab7e4248f448ca81e766ccf6",
+          "symbol": "CS48O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cresud S.34 Cl.L 10/03/29 Usd",
+      "identity": [
+        "CS50O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:24.617Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cresud S.34 Cl.L 10/03/29 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0496196531791908,
+            "amount_invested_ars": 1715,
+            "dirty_price_per100": 104.96196531791908,
+            "iol_lot_price": 171500.0,
+            "iol_unit_price": 1715.0,
+            "last_trade_at": "2026-12-04T17:00:22.400000-03:00",
+            "maturity_date": "2028-11-20T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS50O",
+          "dirty_price": 171500,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.165154-03:00",
+            "calculation_gap_seconds": 61273,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:24.617000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:23.980511-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.165154-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-05-20"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-11-20"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-05-20"
+              },
+              {
+                "amount": "1.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-11-20"
+              }
+            ]
+          },
+          "maturity_date": "2028-11-20T00:00:00",
+          "model_tir": 0.05061547713569972,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS50O",
+          "technical_value": 164039.28189144944
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:24.617Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS50O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:24.617Z",
+          "response": "OK",
+          "sha256": "411156f6d2ca7540b34e526851a2d60cddd0847cb358bcacc9b74bc2255498f8",
+          "symbol": "CS50O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:24.617Z",
+          "response": "OK",
+          "sha256": "16cd15c52d2ece3562e091e6d49a2e0fa8ca96565cc293ce45447727e2727d07",
+          "symbol": "CS50O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:24.617Z",
+          "response": "OK",
+          "sha256": "65a94c7dd9f5a0f81f3e081adae46f6222d668454d1c38494eedb78e581f229f",
+          "symbol": "CS50O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:24.617Z",
+          "response": "OK",
+          "sha256": "011c2f67c82ee741cda7397a5e918891f9ecd51a34a754e7a183ffdf1af2bff2",
+          "symbol": "CS50O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cresud S.35 Cl.51 20/01/27 Usd",
+      "identity": [
+        "CS51O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:33.964Z",
+      "original_related_symbols": {
+        "ars": "CS51O",
+        "cable": "CS51C",
+        "dollar": "CS51D"
+      },
+      "record": {
+        "currency": "ARS",
+        "description": "On Cresud S.35 Cl.51 20/01/27 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.029,
+            "amount_invested_ars": 1681.3090290895352,
+            "dirty_price_per100": 102.9,
+            "iol_lot_price": 169500.0,
+            "iol_unit_price": 1695.0,
+            "last_trade_at": "2026-11-27T17:00:11.447000-03:00",
+            "maturity_date": "2027-01-20T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS51D",
+          "dirty_price": null,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.212472-03:00",
+            "calculation_gap_seconds": 61403,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:03:33.964000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:03:33.888750-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.212472-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "1.035",
+                "currency": "USD_MEP",
+                "payment_date": "2027-01-20"
+              }
+            ]
+          },
+          "maturity_date": "2027-01-20T00:00:00",
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS51D",
+          "technical_value": null
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:25.782Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS51O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "related_identity": {
+        "currency": "USD",
+        "market": "BCBA",
+        "related_symbols": {
+          "ars": "CS51O",
+          "cable": "CS51C",
+          "dollar": "CS51D"
+        },
+        "symbol": "CS51D",
+        "term": "T1",
+        "type": "Obligaciones Negociables",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:25.782Z",
+          "response": "OK",
+          "sha256": "05ab0ded0f95a6ff9e2a1178656344f328b18b9dbc8e95e728a04d8fc4573bc4",
+          "symbol": "CS51O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:25.782Z",
+          "response": "not_found",
+          "sha256": "7b118f0e34655b0e842a68ec8824bd6f77a87dc2f332be5622dd5db7517cc7c9",
+          "symbol": "CS51O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:25.782Z",
+          "response": "not_found",
+          "sha256": "4a71486cb2637ffd247d4d92c1a274d3c3b04b7312ee87de91b795e087de60b7",
+          "symbol": "CS51O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:25.782Z",
+          "response": "OK",
+          "sha256": "55495312a6965cf02243930c70c829c85ed45cee8bb69f0d2dc30ca771c0297c",
+          "symbol": "CS51O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_analytics",
+          "received_by": "2026-12-05T17:03:33.964Z",
+          "response": "OK",
+          "sha256": "e46791af1cca550dde667d65e7a99fc7a24a2e19bb777d0920addbe0e5194fa5",
+          "symbol": "CS51D",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "related_sim",
+          "received_by": "2026-12-05T17:03:33.964Z",
+          "response": "OK",
+          "sha256": "ef13d1e461690f512e876271ed7d8b52b817a45ac676e00b6f6c1b7579b28070",
+          "symbol": "CS51D",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:33.964Z",
+          "response": "not_found",
+          "sha256": "4a71486cb2637ffd247d4d92c1a274d3c3b04b7312ee87de91b795e087de60b7",
+          "symbol": "CS51O",
+          "tool": "simulate_fixed_income_by_amount"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:33.964Z",
+          "response": "OK",
+          "sha256": "b21f3f34e21603b1e1e25ba8d9662f78e5adf972f7561c6de7004fe3f839f389",
+          "symbol": "CS51D",
+          "tool": "get_asset_info"
+        }
+      ]
+    },
+    {
+      "description": "On Cresud S.36 Cl.52 30/04/28 Usd",
+      "identity": [
+        "CS52O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:25.979Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cresud S.36 Cl.52 30/04/28 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.015529965317919,
+            "amount_invested_ars": 1659.3,
+            "dirty_price_per100": 101.5529965317919,
+            "iol_lot_price": 165930.0,
+            "iol_unit_price": 1659.3,
+            "last_trade_at": "2026-12-03T17:00:09.980000-03:00",
+            "maturity_date": "2028-04-30T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS52O",
+          "dirty_price": 165930,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.310132-03:00",
+            "calculation_gap_seconds": 61275,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:25.979000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:25.840643-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.310132-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2027-10-30"
+              },
+              {
+                "amount": "1.0375",
+                "currency": "USD_MEP",
+                "payment_date": "2028-04-30"
+              }
+            ]
+          },
+          "maturity_date": "2028-04-30T00:00:00",
+          "model_tir": 0.07044477940604184,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS52O",
+          "technical_value": 164720.0840574235
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:25.979Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS52O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:25.979Z",
+          "response": "OK",
+          "sha256": "a382b8294cedc09e2f4fc1cfb9da4c7c5d6d8326c94547f8308ea3b3034611b1",
+          "symbol": "CS52O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:25.979Z",
+          "response": "OK",
+          "sha256": "ea6f10fe4cbbba0c3b1ba8ca6db9c9af4ec8c9931fa16f40e548bf30a7de4ea6",
+          "symbol": "CS52O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:25.979Z",
+          "response": "OK",
+          "sha256": "4e2ae566eecf4c5b096b7cacecbc4bb17cb985e2a4e9a4d82ddebbef200202c0",
+          "symbol": "CS52O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:25.979Z",
+          "response": "OK",
+          "sha256": "c72c3478b42ab98c93913782cd470cb4b50a6b4b553a286dfbe3a131d6aea208",
+          "symbol": "CS52O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Cresud S.36 Cl.53 30/04/30 Usd",
+      "identity": [
+        "CS53O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:01:25.902Z",
+      "record": {
+        "currency": "ARS",
+        "description": "On Cresud S.36 Cl.53 30/04/30 Usd",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0220174104046242,
+            "amount_invested_ars": 1669.9,
+            "dirty_price_per100": 102.20174104046242,
+            "iol_lot_price": 166990.0,
+            "iol_unit_price": 1669.9,
+            "last_trade_at": "2026-12-04T17:00:14.607000-03:00",
+            "maturity_date": "2030-04-30T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "CS53O",
+          "dirty_price": 166990,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.405792-03:00",
+            "calculation_gap_seconds": 61275,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:01:25.902000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:25.789665-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.405792-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-04-30"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2027-10-30"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-04-30"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2028-10-30"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2029-04-30"
+              },
+              {
+                "amount": "0.04",
+                "currency": "USD_MEP",
+                "payment_date": "2029-10-30"
+              },
+              {
+                "amount": "1.04",
+                "currency": "USD_MEP",
+                "payment_date": "2030-04-30"
+              }
+            ]
+          },
+          "maturity_date": "2030-04-30T00:00:00",
+          "model_tir": 0.07684368329709863,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "CS53O",
+          "technical_value": 164808.58833900013
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:25.902Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "CS53O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:25.902Z",
+          "response": "OK",
+          "sha256": "e61803adc608a5a348094af927ab9f9ec96d89630a1f0ebaa0baafaeeebe9b53",
+          "symbol": "CS53O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:25.902Z",
+          "response": "OK",
+          "sha256": "857ce1d5399a7f3fe35a620d08031d2756c25d3515bb2ba6512fcdfad2a1e78d",
+          "symbol": "CS53O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:25.902Z",
+          "response": "OK",
+          "sha256": "f29fb8c244da755aa0def7767866780ab4288c4f51ccc92fd035506445bf5504",
+          "symbol": "CS53O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:25.902Z",
+          "response": "OK",
+          "sha256": "d2510b452694911df930b6a1f1601e23bcee15e027c1619005eb95df4f205a6b",
+          "symbol": "CS53O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        }
+      ]
+    },
+    {
+      "description": "On Edesa Cl. 2  Vto. 24/02/27 U$S Cg",
+      "identity": [
+        "DEC2O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:34.793Z",
+      "original_related_symbols": {
+        "ars": "DEC2O",
+        "cable": null,
+        "dollar": "DEC2D"
+      },
+      "record": {
+        "currency": "ARS",
+        "description": "On Edesa Cl. 2  Vto. 24/02/27 U$S Cg",
+        "financial_contract_v17": {
+          "broker_minimum_quantity": "NO_VERIFICADO",
+          "broker_quantity_step": "NO_VERIFICADO",
+          "cash_multiplier": "0.01",
+          "currency": "ARS",
+          "family": "OBLIGACIONES",
+          "fixed_income_evidence": {
+            "amount_invested": 1.0465595375722543,
+            "amount_invested_ars": 1710,
+            "dirty_price_per100": 104.65595375722543,
+            "iol_lot_price": 171000.0,
+            "iol_unit_price": 1710.0,
+            "last_trade_at": "2026-12-04T17:00:15.410000-03:00",
+            "maturity_date": "2027-02-24T00:00:00",
+            "paper_minimum_nominal": "1",
+            "paper_quantity_step_nominal": "1",
+            "quote_basis": "EXPLICIT_IOL_LOT_PRICE_WITH_UNIT_PRICE_CROSSCHECK",
+            "quote_basis_nominal": "100",
+            "simulated_nominals": 1
+          },
+          "market": "BYMA",
+          "metadata_source": "IOL_ASSET_INFO+IOL_QUOTE_PRICE_BASES+IOL_FIXED_INCOME_SIMULATION_1_NOMINAL",
+          "minimum_quantity": "1",
+          "paper_quantity_min": "1",
+          "paper_quantity_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "paper_quantity_step": "1",
+          "quantity_step": "1",
+          "settlement": "A-24HS"
+        },
+        "fixed_income_analytics": {
+          "analytics_symbol": "DEC2D",
+          "dirty_price": null,
+          "flows": {
+            "analytics_calculated_at": "2026-12-04T21:00:10.500151-03:00",
+            "calculation_gap_seconds": 61276,
+            "clock_basis": "FEATURE_COMPUTED_AT",
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "entry_authority": false,
+            "payment_currency": "USD_MEP",
+            "provider_independence": "SAME_IOL_PROVIDER_ONLY",
+            "received_at": "2026-12-05T17:03:34.793000+00:00",
+            "simulation_calculated_at": "2026-12-05T14:01:26.750989-03:00",
+            "source": "IOL_FIXED_INCOME_ANALYTICS+ONE_NOMINAL_SIMULATION",
+            "source_at": "2026-12-04T21:00:10.500151-03:00",
+            "unit": "CASH_PER_NOMINAL",
+            "value": [
+              {
+                "amount": "0.346736",
+                "currency": "USD_MEP",
+                "payment_date": "2027-02-24"
+              }
+            ]
+          },
+          "maturity_date": "2027-02-24T00:00:00",
+          "model_tir": -0.9946814988004419,
+          "provider_flow_authority": "IOL_SAME_PROVIDER_REFERENCE_ONLY",
+          "provider_flow_reason": "",
+          "provider_flow_status": "RECONCILED_PROVIDER_CALCULATION",
+          "provider_payment_currency": "MEP",
+          "simulation_payment_currency": "USD_MEP",
+          "simulation_symbol": "DEC2O",
+          "technical_value": null
+        },
+        "instrument_type": "OBLIGACIONES",
+        "market": "BYMA",
+        "observed_at": "2026-12-05T17:01:26.850Z",
+        "settlement": "A-24HS",
+        "source": "IOL_COMPLEMENTARY",
+        "ticker": "DEC2O",
+        "transport": "IOL_MCP",
+        "units_per_lot": 100
+      },
+      "related_identity": {
+        "currency": "USD",
+        "market": "BCBA",
+        "related_symbols": {
+          "ars": "DEC2O",
+          "cable": null,
+          "dollar": "DEC2D"
+        },
+        "symbol": "DEC2D",
+        "term": "T1",
+        "type": "Obligaciones Negociables",
+        "units_per_lot": 100
+      },
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:26.850Z",
+          "response": "OK",
+          "sha256": "cb876c8fae3d9b25ab4e50a08ab822d069100156a17e147579ff96d2ec1276a3",
+          "symbol": "DEC2O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:26.850Z",
+          "response": "INVALID_ARGUMENT",
+          "sha256": "973fb94a634542607318c0b76413304b404246e9af095abf1015f340e41dcb68",
+          "symbol": "DEC2O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:26.850Z",
+          "response": "OK",
+          "sha256": "4c8466c294fb2dbcb5a6c8b7f306b7d6fbabc4cd8b5e7f5cec6926d536018c5f",
+          "symbol": "DEC2O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:26.850Z",
+          "response": "OK",
+          "sha256": "9d1fd7f6fd30484072d6082205e5d4cb9ad234ff7068d866d2b8963fdd64c6b8",
+          "symbol": "DEC2O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "related_analytics",
+          "received_by": "2026-12-05T17:03:34.793Z",
+          "response": "OK",
+          "sha256": "78a520d00f7f3e4078e4220fe6c8873d54755a744461fe6a878c5177c3e79724",
+          "symbol": "DEC2D",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "query": "related_asset",
+          "received_by": "2026-12-05T17:03:34.793Z",
+          "response": "OK",
+          "sha256": "fba3211d0c2f763ff21a7a88762cdc628fa2337d0ff65f18132a09ee85b0f17d",
+          "symbol": "DEC2D",
+          "tool": "get_asset_info"
+        }
+      ]
+    },
+    {
+      "description": "On Fiplasto Conv En Acc Cl.1 U$S C.G",
+      "identity": [
+        "FPC1O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "known_at": "2026-12-05T17:03:35.633Z",
+      "reason": "FI_SHADOW_IOL_PROJECTION_NOT_FOUND",
+      "requests": [
+        {
+          "query": "asset",
+          "received_by": "2026-12-05T17:01:27.055Z",
+          "response": "OK",
+          "sha256": "37f6e9219405314370c95e9eb31c68fcb7a6fd2634e6c9392f8a2d31a48b6be0",
+          "symbol": "FPC1O",
+          "tool": "get_asset_info"
+        },
+        {
+          "query": "analytics",
+          "received_by": "2026-12-05T17:01:27.055Z",
+          "response": "not_found",
+          "sha256": "43361ccd7ff30e57c37966d666ae4406f361f8255a4b3484e4b1fc3449417d5b",
+          "symbol": "FPC1O",
+          "tool": "get_fixed_income_analytics"
+        },
+        {
+          "nominals": 1,
+          "query": "simulation",
+          "received_by": "2026-12-05T17:01:27.055Z",
+          "response": "not_found",
+          "sha256": "e607f1a08908a2fa375b2ac05f708799e162f161190c37accf37c3c0a6d4096b",
+          "symbol": "FPC1O",
+          "tool": "simulate_fixed_income_by_nominals"
+        },
+        {
+          "query": "quote",
+          "received_by": "2026-12-05T17:01:27.055Z",
+          "response": "OK",
+          "sha256": "3eb4ffd15cf48d0a06382697763417efa3445623ccd8894d4b33aec66dda4ae1",
+          "symbol": "FPC1O",
+          "term": "T1",
+          "tool": "get_asset_quote"
+        },
+        {
+          "query": "amount",
+          "received_by": "2026-12-05T17:03:35.633Z",
+          "response": "not_found",
+          "sha256": "e607f1a08908a2fa375b2ac05f708799e162f161190c37accf37c3c0a6d4096b",
+          "symbol": "FPC1O",
+          "tool": "simulate_fixed_income_by_amount"
+        }
+      ]
+    }
+  ],
+  "issuer_terms_verified": false,
+  "market_evidence": "IOL_MCP_READ_ONLY_PUBLIC_INSTRUMENT_DATA",
+  "purpose": "DATED_SHADOW_PROJECTIONS_WITH_FRESH_QUOTE_AND_DEPTH_REQUIRED",
+  "schema": "rc6-debt-schedule-coverage-v1"
+}

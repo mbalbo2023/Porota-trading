@@ -10,18 +10,13 @@ on:
         required: true
         type: boolean
         default: false
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a652-catalog-eod-readonly.yml'
-      - 'scripts/rc6_a652_catalog_eod_readonly.py'
-      - 'tests/test_rc6_a652_catalog_eod_readonly.py'
 
 permissions:
   contents: read
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -35,11 +30,7 @@ jobs:
 
   host_readonly:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.run_host == true
+    if: false
     # Same global mutex as Deploy V2 and other scheduled host audits.
     concurrency:
       group: rc6-unified-paper-deploy

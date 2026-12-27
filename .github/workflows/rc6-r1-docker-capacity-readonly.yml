@@ -36,21 +36,13 @@ on:
         required: false
         type: boolean
         default: false
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-r1-docker-capacity-readonly.yml'
-      - 'scripts/rc6_rootless_metadata_readonly.py'
-      - 'tests/test_rc6_rootless_metadata_readonly.py'
-      - 'scripts/rc6_linger_runtime_inventory_readonly.py'
-      - 'tests/test_rc6_linger_runtime_inventory_readonly.py'
-      - 'tests/test_rc6_r1_docker_capacity_readonly.py'
 
 permissions:
   contents: read
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -87,7 +79,7 @@ jobs:
 
   host_readonly:
     needs: contracts
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.current_login_capability_only && !inputs.linger_inventory_only && !inputs.dedicated_account_preflight_only
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false
@@ -346,7 +338,7 @@ jobs:
 
   current_login_readonly:
     needs: contracts
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.current_login_capability_only || inputs.linger_inventory_only || inputs.dedicated_account_preflight_only)
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:

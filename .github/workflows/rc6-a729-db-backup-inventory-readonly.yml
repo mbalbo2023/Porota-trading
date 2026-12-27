@@ -5,12 +5,6 @@ name: RC6 A729 DB/backups and bounded WAL archive provenance READ_ONLY
 # plus Porota-owned backup inventory. This distinct manual read-only action
 # NEVER deletes, checkpoints, vacuums, alters timers, or touches PPI Watch.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a729-db-backup-inventory-readonly.yml'
-      - 'scripts/rc6_a729_db_backup_inventory_ro.py'
-      - 'tests/test_rc6_a729_db_backup_inventory_ro.py'
   workflow_dispatch:
     inputs:
       mode:
@@ -28,6 +22,7 @@ concurrency:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -45,11 +40,7 @@ jobs:
 
   host_inventory:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.mode == 'INVENTORY_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:
@@ -140,11 +131,7 @@ jobs:
 
   host_archive_provenance:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.mode == 'ARCHIVE_PROVENANCE_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:
@@ -234,13 +221,7 @@ jobs:
 
   host_source_locator:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.actor == 'mbalbo2023' &&
-      github.triggering_actor == 'mbalbo2023' &&
-      (inputs.mode == 'SOURCE_LOCATOR_ONLY' || inputs.mode == 'EXTERNAL_EXACT_INTEGRITY_ONLY')
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

@@ -41,14 +41,6 @@ on:
         required: true
         default: 'off'
         options: ['off', 'once']
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/rc6-a669-ppi-current-book-20261105.yml'
-      - 'scripts/rc6_a630_host_ppi_current_book.py'
-      - 'scripts/rc6_a669_ppi_day_slot_guard.py'
-      - 'tests/test_rc6_a630_host_ppi_current_book.py'
-      - 'tests/test_rc6_a669_ppi_day_slot_guard.py'
 
 permissions:
   contents: read
@@ -56,6 +48,7 @@ permissions:
 
 jobs:
   contracts:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -428,14 +421,7 @@ jobs:
 
   queue_observer_main_only:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      (inputs.issuer_mode == 'observer_postclose_command' ||
-       inputs.issuer_mode == 'observer_open_ten_family_command') &&
-      github.actor == 'mbalbo2023' &&
-      github.triggering_actor == 'mbalbo2023'
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false

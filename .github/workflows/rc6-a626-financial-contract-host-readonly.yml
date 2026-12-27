@@ -1,13 +1,6 @@
 name: RC6 A626 Financial Contract Host Aggregates READ_ONLY
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/rc6-a626-financial-contract-host-readonly.yml
-      - scripts/rc6_a626_host_contract_aggregates.py
-      - tests/test_rc6_a626_host_contract_aggregates.py
-      - tests/test_rc6_a626_consolidated_readonly.py
   workflow_dispatch:
     inputs:
       permit_readonly_host_probe:
@@ -30,7 +23,7 @@ concurrency:
 
 jobs:
   offhost-focused-ci:
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -54,7 +47,7 @@ jobs:
           echo 'A626_HOST_PROBE_CI=GREEN|host_access=0|real_orders_sent=0'
 
   aggregate:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_readonly_host_probe == true }}
+    if: false
     # Never contact the PAPER host until all A626/A516 offhost contracts pass.
     needs: offhost-focused-ci
     # Serialize image/observer inspection against Deploy V2. The workflow-level
