@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import os
 from pathlib import Path
 import sys
@@ -41,7 +40,8 @@ def main(argv=None):
     if not args.validate_report:
         print("POROTA_PPI_HISTORICAL_ENTRYPOINT=RETIRED|automatic_go=NO", file=sys.stderr)
         return 2
-    logging.disable(logging.CRITICAL)
+    # The retained validator reads local JSON only. Never change process-wide
+    # logging policy: callers may be serving PAPER/EXIT or other diagnostics.
     report = read_json(args.validate_report)
     recommendation = read_json(args.validate_recommendation) if args.validate_recommendation else None
     approval = read_json(args.validate_approval) if args.validate_approval else None

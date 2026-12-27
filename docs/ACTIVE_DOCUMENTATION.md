@@ -68,8 +68,11 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   árbol `e1eb2ef78a3d97bf17900512eccf944ba3e84f69`; [CI de fuente main](https://github.com/mbalbo2023/Porota-trading/actions/runs/52106392832)
   verde (14.883 producto, 5.660 controles históricos/actuales, cero fallos/skips).
   El [PR #1456](https://github.com/mbalbo2023/Porota-trading/pull/1456)
-  prepara la siguiente cohorte de ingeniería; su CI propia debe certificar el
-  SHA exacto antes de integrar. Ninguno de estos recibos acredita imagen,
+  prepara la siguiente cohorte de ingeniería; la CI Stage7 terminó RED por
+  contaminación del logging global de un validador histórico local (23/24
+  subsets PASS, [RCA/guard](auditoria-rc6/RCA_Y_LECCIONES.md)). El sucesor
+  incorpora el fix sin cambiar la valoración PAPER; su CI propia debe
+  certificar el SHA exacto antes de integrar. Ninguno de estos recibos acredita imagen,
   release, runtime, retiro remoto de credenciales o mercado. La autorización
   de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
   y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)

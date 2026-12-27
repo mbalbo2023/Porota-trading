@@ -2,6 +2,7 @@
 from pathlib import Path
 import importlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -91,6 +92,56 @@ def test_benchmark_offline_review_contract_is_preserved(tmp_path, capsys):
     assert receipt["automatic_activation"] is False and receipt["runtime_modified"] is False
     assert json.loads(output.read_text())["status"] == receipt["status"]
     assert output.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("outcome", ["success", "invalid_json", "output_exists"])
+@pytest.mark.parametrize("caller_level", [logging.NOTSET, logging.INFO])
+def test_benchmark_offline_never_mutes_independent_warnings(
+        tmp_path, monkeypatch, caplog, caller_level, outcome):
+    from scripts import rc6_ppi_capacity_benchmark as cli
+    report, output = tmp_path / "archive.json", tmp_path / "review.json"
+    report.write_text("{ deliberately-invalid" if outcome == "invalid_json" else "{}")
+    if outcome == "output_exists":
+        output.write_text("preserve-existing-output")
+    previous = logging.root.manager.disable
+    read_json = cli.read_json
+    logger = logging.getLogger("paper_runtime")
+
+    def read_with_independent_warning(*args, **kwargs):
+        logger.warning("PAPER_INDEPENDENT_WARNING_DURING_OFFLINE_REVIEW")
+        return read_json(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "read_json", read_with_independent_warning)
+    try:
+        logging.disable(caller_level)
+        with caplog.at_level(logging.WARNING, logger="paper_runtime"):
+            args = ["--validate-report", str(report), "--output", str(output)]
+            if outcome == "success":
+                assert cli.main(args) == 0
+            else:
+                with pytest.raises(ValueError if outcome == "invalid_json" else FileExistsError):
+                    cli.main(args)
+            logger.warning("PAPER_INDEPENDENT_WARNING_AFTER_OFFLINE_REVIEW")
+            assert logging.root.manager.disable == caller_level
+        assert logging.root.manager.disable == caller_level
+        assert "PAPER_INDEPENDENT_WARNING_DURING_OFFLINE_REVIEW" in caplog.messages
+        assert "PAPER_INDEPENDENT_WARNING_AFTER_OFFLINE_REVIEW" in caplog.messages
+        if outcome == "output_exists":
+            assert output.read_text() == "preserve-existing-output"
+    finally:
+        # Keep the RED test itself from contaminating later tests.
+        logging.disable(previous)
+
+
+def test_benchmark_offline_cli_failure_remains_sanitized(tmp_path):
+    report, output = tmp_path / "archive.json", tmp_path / "review.json"
+    report.write_text("{" + "NOT_A_REAL_PRIVATE_FIXTURE_MARKER")
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/rc6_ppi_capacity_benchmark.py"),
+                             "--validate-report", str(report), "--output", str(output)],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2
+    assert result.stdout == "" and result.stderr.strip() == "BENCHMARK_INPUT_OR_CONFIGURATION_INVALID"
+    assert not output.exists()
 
 
 def test_source_inventory_does_not_advertise_retired_cli_as_host_active():
