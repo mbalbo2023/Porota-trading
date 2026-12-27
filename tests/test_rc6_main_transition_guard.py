@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 import os
+from unittest.mock import patch
 
 from scripts import rc6_main_transition_guard as g
 
@@ -31,11 +32,40 @@ def fixture():
         sha = g.git_blob_sha(raw)
         blobs[sha] = raw
         tree[path] = ("100644", sha)
-    for path, (source, job) in g.BRIDGE_JOBS.items():
-        add_blob(base if source == "base" else product, path,
-                 f"jobs:\n  {job}:\n    if: >-\n      original valid guard\n    runs-on: ubuntu-latest\n".encode())
+    catalog = deepcopy(g.WORKFLOW_CATALOG)
+    for source, workflow_set in catalog.items():
+        tree = base if source == "base" else product
+        for path, (_, jobs) in workflow_set.items():
+            raw = b"permissions:\n  issues: write\n" if path == g.WATCHDOG else b""
+            raw += b"jobs:\n"
+            for job, (disposition, credentials, id_token) in jobs.items():
+                raw += f"  {job}:\n".encode()
+                if disposition == "ALREADY_HOLD":
+                    raw += b"    if: false\n"
+                else:
+                    raw += b"    if: >-\n      original valid guard\n"
+                raw += b"    runs-on: ubuntu-latest\n"
+                if id_token:
+                    raw += b"    permissions:\n      id-token: write\n"
+                if path == g.WATCHDOG:
+                    raw += b"    env:\n" + g.WATCHDOG_NOTIFY
+                if credentials:
+                    alias = (path.endswith("rc6-r295-host-bootstrap-trusted.yml")
+                             and job == "approved_genesis_custodian_only")
+                    if alias:
+                        credentials = tuple(c for c in credentials if c not in ("DO_SSH_KEY", "DO_USER"))
+                    raw += b"    env:\n"
+                    for credential in credentials:
+                        raw += ("      " + credential + ": ${{ secrets." + credential + " }}\n").encode()
+                    if alias:
+                        raw += b"    steps:\n      - env: *genesis_publication_credentials\n"
+                # Topology and credentials are independently checked against
+                # the production catalog; only synthetic blob SHA differs.
+            add_blob(tree, path, raw)
+            workflow_set[path] = (g.git_blob_sha(raw), jobs)
     add_blob(product, g.POLICY_PATH, b"policy: 1\ndeployment:\n  strategy: FIX_FORWARD_ONLY\n")
-    head = g.expected_entries(base, product, blobs.__getitem__)
+    with patch.object(g, "WORKFLOW_CATALOG", catalog):
+        head = g.expected_entries(base, product, blobs.__getitem__)
     count, digest = g.transition_diff(base, head)
     url = "https://github.com/mbalbo2023/Porota-trading/issues/980#issuecomment-1"
     fields = {
@@ -66,15 +96,36 @@ def fixture():
             "sha": tree, "truncated": False,
             "tree": [{"path": p, "mode": m, "sha": s, "type": "blob"}
                      for p, (m, s) in entries.items()]}
+    api["__test_catalog__"] = catalog
     return pr, receipt, api
+
+
+def validate_fixture_source(event, api):
+    with patch.object(g, "WORKFLOW_CATALOG", api["__test_catalog__"]):
+        return g.validate_source(event, api.__getitem__, field)
+
+
+def change_fixture_blob(api, source, path, transform):
+    """Deliberately re-pin source bytes to exercise independent topology checks."""
+    catalog = api["__test_catalog__"][source]
+    pin, jobs = catalog[path]
+    old_blob = api["/git/blobs/" + pin]
+    new = transform(base64.b64decode(old_blob["content"]))
+    sha = g.git_blob_sha(new)
+    api["/git/blobs/" + sha] = {"sha": sha, "size": len(new), "encoding": "base64",
+                               "content": base64.b64encode(new).decode()}
+    catalog[path] = (sha, jobs)
+    tree = g.PRODUCT_TREE if source == "product" else "d" * 40
+    row = next(x for x in api["/git/trees/" + tree + "?recursive=1"]["tree"] if x["path"] == path)
+    row["sha"] = sha
 
 class BridgeTests(unittest.TestCase):
     def test_exact_draft_source_bridge_and_owner(self):
         event, owner, api = fixture()
-        self.assertEqual(g.validate_source(event, api.__getitem__, field)[0], 318)
+        self.assertEqual(validate_fixture_source(event, api)[0], int(field(event["pull_request"]["body"], "Bridge change count")))
         g.validate_owner(event, owner, [owner], field)
         event["pull_request"]["draft"] = False
-        self.assertEqual(g.validate_source(event, api.__getitem__, field)[0], 318)
+        self.assertEqual(validate_fixture_source(event, api)[0], int(field(event["pull_request"]["body"], "Bridge change count")))
 
     def test_reject_wrong_parent_product_overlay_replay_fork_and_truncated_tree(self):
         for attack in ("parent", "product", "main", "replay", "fork", "truncate", "wrong_diff"):
@@ -97,7 +148,7 @@ class BridgeTests(unittest.TestCase):
             else:
                 event["pull_request"]["body"] += "\nBridge change SHA256: " + "f" * 64
             with self.subTest(attack=attack), self.assertRaises(ValueError):
-                g.validate_source(event, api.__getitem__, field)
+                validate_fixture_source(event, api)
 
     def test_current_base_product_ref_and_pr_state_cannot_move(self):
         event, _, api = fixture()
@@ -121,20 +172,69 @@ class BridgeTests(unittest.TestCase):
             b"  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n", b""), original)
         with self.assertRaises(ValueError):
             g.hold_policy(held)
-        for _, (_, job) in g.BRIDGE_JOBS.items():
-            raw = (f"jobs:\n  {job}:\n    name: Existing\n    if: >-\n"
-                   "      unchanged predicate\n    runs-on: ubuntu-latest\n").encode()
-            value = g.hold_workflow(raw, job)
-            self.assertIn(b"    if: false\n", value)
-            self.assertEqual(value.replace(b"    if: false\n",
-                                           b"    if: >-\n      unchanged predicate\n"), raw)
+        for job_if in (b"    if: >-\n      unchanged predicate\n", b"    if: ${{ always() }}\n",
+                       b"    if: false\n", b""):
+            raw = b"jobs:\n  test-job:\n" + job_if + b"    runs-on: ubuntu-latest\n  other:\n    if: true\n"
+            value = g.hold_workflow(raw, "test-job")
+            self.assertEqual(value, b"jobs:\n  test-job:\n    if: false\n"
+                                    b"    runs-on: ubuntu-latest\n  other:\n    if: true\n")
+            self.assertTrue(g.literal_job_hold(value, "test-job"))
         event, _, api = fixture()
-        for path in (g.POLICY_PATH, *g.BRIDGE_JOBS):
+        selected = {path: (source, jobs) for source, rows in api["__test_catalog__"].items()
+                    for path, (_, jobs) in rows.items() if any(v[0] != "NOT_SELECTED" for v in jobs.values())}
+        paths = {g.POLICY_PATH, g.WATCHDOG}
+        paths.update(path for path, (_, jobs) in selected.items() if any(v[0] == "HOLD" for v in jobs.values()))
+        for path in sorted(paths):
             altered = deepcopy(api)
             headtree = altered["/git/trees/" + "e" * 40 + "?recursive=1"]
             next(x for x in headtree["tree"] if x["path"] == path)["sha"] = "f" * 40
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "OVERLAY_MISMATCH"):
-                g.validate_source(event, altered.__getitem__, field)
+                validate_fixture_source(event, altered)
+        watchdog = b"permissions:\n  issues: write\njobs:\n  check-and-report:\n    env:\n" + g.WATCHDOG_NOTIFY
+        original = g.github_only_watchdog(watchdog)
+        self.assertIn(b"issues: read\n", original)
+        self.assertIn(b"NOTIFY_REQUESTED: 'false'\n", original)
+        with self.assertRaisesRegex(ValueError, "WATCHDOG_PERMISSION_SHAPE"):
+            g.github_only_watchdog(original)
+
+    def test_catalog_inventory_topology_and_credential_drift_fail_closed(self):
+        self.assertEqual(len(g.WORKFLOW_CATALOG["base"]), 34)
+        self.assertEqual(len(g.WORKFLOW_CATALOG["product"]), 6)
+        selected = [(p, j, v) for rows in g.WORKFLOW_CATALOG.values() for p, (_, jobs) in rows.items()
+                    for j, v in jobs.items() if v[0] != "NOT_SELECTED"]
+        self.assertEqual(len({p for p, _, _ in selected}), 36)
+        self.assertEqual(len(selected), 77)
+        self.assertEqual(sum(v[0] in {"HOLD", "ALREADY_HOLD"} for _, _, v in selected), 42)
+        for attack in ("unknown_path", "missing_path", "unknown_job", "wrong_secret", "dynamic_secret",
+                       "oidc", "global_secret", "untrusted_blob"):
+            event, _, api = fixture()
+            p = ".github/workflows/ci.yml"
+            tree = api["/git/trees/" + "d" * 40 + "?recursive=1"]["tree"]
+            if attack == "unknown_path":
+                tree.append({"path": ".github/workflows/rogue.yml", "mode": "100644",
+                             "sha": "f" * 40, "type": "blob"})
+            elif attack == "missing_path":
+                tree[:] = [r for r in tree if r["path"] != ".github/workflows/rc6-market-watch-readonly.yml"]
+            elif attack == "unknown_job":
+                change_fixture_blob(api, "base", p, lambda raw: raw + b"  unknown-job:\n    runs-on: ubuntu-latest\n")
+            elif attack == "wrong_secret":
+                change_fixture_blob(api, "base", p, lambda raw: raw + b"    env:\n      BAD: ${{ secrets.NEW_TOKEN }}\n")
+            elif attack == "dynamic_secret":
+                change_fixture_blob(api, "base", p, lambda raw: raw + b"    env:\n      BAD: ${{ secrets[inputs.key] }}\n")
+            elif attack == "oidc":
+                change_fixture_blob(api, "base", p, lambda raw: raw + b"    permissions:\n      id-token: write\n")
+            elif attack == "global_secret":
+                change_fixture_blob(api, "base", p, lambda raw: b"env:\n  BAD: ${{ secrets.X }}\n" + raw)
+            else:
+                next(r for r in tree if r["path"] == p)["sha"] = "f" * 40
+            with self.subTest(attack=attack), self.assertRaisesRegex(ValueError, "WORKFLOW_"):
+                validate_fixture_source(event, api)
+        # The already-literal-false exception cannot become newly enabled.
+        event, _, api = fixture()
+        p = ".github/workflows/rc6-a669-ppi-current-book-20261105.yml"
+        change_fixture_blob(api, "base", p, lambda raw: raw.replace(b"    if: false\n", b"    if: true\n"))
+        with self.assertRaisesRegex(ValueError, "WORKFLOW_MISSING_HOLD"):
+            validate_fixture_source(event, api)
 
     def test_untrusted_or_changed_owner_and_active_competitor_fail(self):
         event, receipt, _ = fixture()
@@ -157,6 +257,22 @@ class BridgeTests(unittest.TestCase):
                        ("event", "pull_request"), ("run_number", 323)):
             with self.subTest(key=k), self.assertRaisesRegex(ValueError, "PHYSICAL_RUN_IDENTITY"):
                 g.validate_runtime_run(dict(run, **{k: bad}))
+
+    def test_integral_runtime_requires_exact_six_checks_and_iol(self):
+        checks = {key: True for key in ("critical_scheduler_bindings", "dashboard_playwright",
+                  "installed_inventory", "isolated_replay", "physical_and_initial_health", "release_evidence")}
+        receipt = {"market_provider": "IOL_REST", "deployment_phases": {
+            "integral_audit": {"state": "VALIDADO_RUNTIME", "scope": "DEPLOY_V2_POSTFLIGHT", "checks": checks}}}
+        g.validate_integral_runtime(receipt)
+        for key in checks:
+            for value in (False, 1, None):
+                forged = deepcopy(receipt)
+                forged["deployment_phases"]["integral_audit"]["checks"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "PHYSICAL_INTEGRAL_AUDIT"):
+                    g.validate_integral_runtime(forged)
+        for provider in ("PPI", None, "IOL"):
+            with self.subTest(provider=provider), self.assertRaisesRegex(ValueError, "PHYSICAL_MARKET_PROVIDER"):
+                g.validate_integral_runtime(dict(receipt, market_provider=provider))
 
     def test_immutable_physical_artifact_metadata_and_zip_rejection(self):
         artifact = {"id": g.RUNTIME_ARTIFACT, "name": f"porota-runtime-{g.RUN}-1",
@@ -278,6 +394,7 @@ class SourceBridgeControlTests(unittest.TestCase):
             with self.subTest(first=type(first), second=type(second)):
                 with patch.object(scope, "classify", return_value="APPLICATION"), \
                      patch.object(scope, "control_scope_inventory", return_value=(["current"], ["historical"])), \
+                     patch.object(scope, "historical_workflow_cases", return_value=()), \
                      patch.object(scope, "_run_control_suite", side_effect=[first, second]) as run:
                     if isinstance(first, int) and isinstance(second, int):
                         self.assertEqual(scope.run_control_tests(root, history), 3)
@@ -287,3 +404,111 @@ class SourceBridgeControlTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     self.assertEqual(run.call_args_list[0].args, (history, ["historical"]))
                     self.assertEqual(run.call_args_list[1].args, (root, ["current"]))
+
+
+    def test_actual_worktree_catalog_and_hold_stage(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        paths = set(subprocess.check_output(["git", "ls-files", ".github/workflows"], cwd=root,
+                                            text=True).splitlines())
+        if not (root / "entrypoint.py").is_file():
+            self.assertEqual(paths, set(g.WORKFLOW_CATALOG["base"]))
+            for path, (pin, jobs) in g.WORKFLOW_CATALOG["base"].items():
+                raw = (root / path).read_bytes()
+                self.assertEqual(g.git_blob_sha(raw), pin, path)
+                g.validate_workflow(raw, jobs, path)
+            return
+        policy = yaml.safe_load((root / g.POLICY_PATH).read_text())["deployment"]
+        self.assertEqual(policy["release_authority_state"], "SOURCE_BRIDGE_HOLD",
+                         "CONFIGURED_MAIN requires an explicitly reviewed test migration")
+        self.assertIsNone(policy["canonical_release_ref"])
+        selected = {path: jobs for rows in g.WORKFLOW_CATALOG.values()
+                    for path, (_, jobs) in rows.items() if any(v[0] != "NOT_SELECTED" for v in jobs.values())}
+        self.assertEqual(paths, set(selected))
+        holds = 0
+        for path, jobs in selected.items():
+            raw = (root / path).read_bytes()
+            g.validate_workflow(raw, jobs, path)
+            for job, (disposition, _, _) in jobs.items():
+                if disposition in {"HOLD", "ALREADY_HOLD"}:
+                    self.assertTrue(g.literal_job_hold(raw, job), (path, job))
+                    holds += 1
+        self.assertEqual(holds, 42)
+        self.assertEqual(len(selected), 36)
+        watchdog = yaml.safe_load((root / g.WATCHDOG).read_text())
+        self.assertEqual(watchdog["permissions"]["issues"], "read")
+        self.assertEqual(watchdog["jobs"]["check-and-report"]["env"]["NOTIFY_REQUESTED"], "false")
+
+    def test_historical_workflow_nodes_are_exact_and_no_current_prefix_is_hidden(self):
+        from scripts import rc6_main_ci_scope as scope
+        from types import SimpleNamespace
+        import json
+        nodes = scope._HISTORICAL_WORKFLOW_CASES
+        self.assertEqual(len(nodes), 37)
+        self.assertEqual(len(set(nodes)), 37)
+        manifest = json.loads((Path(__file__).resolve().parents[1] /
+                               ".github/control-ci-scopes.json").read_text())
+        self.assertEqual(manifest["historical_workflow_contracts"], list(nodes))
+        suffix = SimpleNamespace(nodeid=nodes[0] + "_other_test")
+        items = [SimpleNamespace(nodeid=n) for n in nodes] + [suffix]
+        observed = []
+        config = SimpleNamespace(hook=SimpleNamespace(pytest_deselected=lambda items: observed.extend(items)))
+        with patch.dict(os.environ, {"RC6_CONTROL_HISTORICAL_NODEIDS": json.dumps(list(nodes))}):
+            scope.pytest_collection_modifyitems(config, items)
+            self.assertEqual(items, [suffix])
+            self.assertEqual([i.nodeid for i in observed], list(nodes))
+            with self.assertRaisesRegex(ValueError, "HISTORICAL_NODE_COLLECTION_UNVERIFIED"):
+                scope.pytest_collection_modifyitems(config, [suffix])
+        with patch.dict(os.environ, {"RC6_CONTROL_HISTORICAL_NODEIDS": json.dumps(list(nodes[1:]))}):
+            with self.assertRaisesRegex(ValueError, "HISTORICAL_NODE_COLLECTION_UNVERIFIED"):
+                scope.pytest_collection_modifyitems(config, [SimpleNamespace(nodeid=n) for n in nodes])
+
+    def test_bridge_only_partition_verifies_every_old_static_node_and_exact_source(self):
+        from scripts import rc6_main_ci_scope as scope
+        nodes = scope._HISTORICAL_WORKFLOW_CASES
+        files = {}
+        for node in nodes:
+            path, *parts = node.split("::")
+            if len(parts) == 2:
+                files.setdefault(path, {}).setdefault(parts[0], []).append(parts[1])
+            else:
+                files.setdefault(path, {}).setdefault(None, []).append(parts[0])
+        with tempfile.TemporaryDirectory() as scratch:
+            root, old = Path(scratch) / "current", Path(scratch) / "old"
+            for path, definitions in files.items():
+                code = ""
+                for cls, methods in definitions.items():
+                    if cls:
+                        code += f"class {cls}:\n"
+                    for method in methods:
+                        code += f"{'    ' if cls else ''}def {method}(): pass\n"
+                for base in (root, old):
+                    target = base / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(code)
+            policy = root / "ops/policy/porota-policy.yaml"
+            policy.parent.mkdir(parents=True)
+            policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: null\n")
+            self.assertEqual(scope.historical_workflow_cases(root, old, list(files)), nodes)
+            altered = root / nodes[0].split("::")[0]
+            altered.write_text(altered.read_text() + "# drift")
+            with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                scope.historical_workflow_cases(root, old, list(files))
+            policy.write_text("deployment:\n  release_authority_state: CONFIGURED_MAIN\n  canonical_release_ref: main\n")
+            with self.assertRaisesRegex(ValueError, "CONFIGURED_MAIN_TEST_MIGRATION_REQUIRED"):
+                scope.historical_workflow_cases(root, old, list(files))
+            policy.write_text("deployment:\n  release_authority_state: SOURCE_BRIDGE_HOLD\n  canonical_release_ref: main\n")
+            with self.assertRaisesRegex(ValueError, "HISTORICAL_WORKFLOW_SCOPE_UNVERIFIED"):
+                scope.historical_workflow_cases(root, old, list(files))
+
+    def test_both_exact_partitions_exec_and_historical_node_accounting(self):
+        from scripts import rc6_main_ci_scope as scope
+        nodes = scope._HISTORICAL_WORKFLOW_CASES
+        root, old = Path("/active"), Path("/historical")
+        with patch.object(scope, "classify", return_value="APPLICATION"), \
+             patch.object(scope, "control_scope_inventory", return_value=(["current"], ["historical"])), \
+             patch.object(scope, "historical_workflow_cases", return_value=nodes), \
+             patch.object(scope, "_run_control_suite", side_effect=[37, 500]) as run:
+            self.assertEqual(scope.run_control_tests(root, old), 537)
+            self.assertEqual(run.call_args_list[0].args, (old, ["historical"] + list(nodes)))
+            self.assertEqual(run.call_args_list[1].kwargs["moved"], nodes)

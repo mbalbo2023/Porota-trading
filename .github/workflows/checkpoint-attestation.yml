@@ -270,7 +270,6 @@ jobs:
                       api + "/actions/artifacts/" + str(bridge.RUNTIME_ARTIFACT), token, 1024 * 1024))
                   bridge.validate_physical_zip(bridge.download_physical_zip(token))
                   workstream = bridge.WORKSTREAM
-                  print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")
               else:
                   changed = changed_paths(event, lambda page: fetch_json(
                       api + "/pulls/" + str(number) + "/files?per_page=100&page=" + str(page),
@@ -282,6 +281,8 @@ jobs:
                   bridge.verify_current_refs(event, current, lambda path: fetch_json(api + path, token, 1024 * 1024))
               if any(current[side]["sha"] != event["pull_request"][side]["sha"] for side in ("base", "head")):
                   raise ValueError("MAIN_PR_BASE_OR_HEAD_MOVED")
+              if field(body, "Scope paths") == "RC6_MAIN_BASELINE322_BRIDGE_V1":
+                  print("RC6_MAIN_BRIDGE=GREEN|scope=SOURCE_ONLY|deploy_authorized=false|runtime=NO_VERIFICADO")
               print("MAIN_PR_OWNERSHIP_METADATA=GREEN|workstream=" + workstream)
               print("OWNERSHIP_SNAPSHOT_UTC=" + datetime.now(timezone.utc).isoformat())
               print("Snapshot only: recheck ownership at merge; later issue comments do not rerun this check.")

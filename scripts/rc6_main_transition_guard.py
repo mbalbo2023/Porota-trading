@@ -53,11 +53,178 @@ MAIN_OVERLAP = frozenset({
     "tests/test_rc6_r163_artifact_byte_verifier.py",
 })
 POLICY_PATH = "ops/policy/porota-policy.yaml"
-BRIDGE_JOBS = {
-    ".github/workflows/porota-predeploy-v2.yml": ("product", "artifact-gate"),
-    ".github/workflows/porota-deploy-v2-promote.yml": ("base", "promote"),
-    ".github/workflows/porota-rootless-host.yml": ("base", "host"),
-    ".github/workflows/rc6-paper-rearm.yml": ("product", "intent"),
+# Immutable reviewed workflow anchors. Every parent workflow is pinned, even
+# the four overlapping versions not selected into the bridge. Job tuple:
+# (bridge disposition, exact job-local secret names, OIDC write permission).
+# No unknown path, job, credential channel, or changed source blob is admitted.
+WORKFLOW_CATALOG = {
+    'base': {
+        '.github/workflows/checkpoint-attestation.yml': ('3340810d2aaf0b31213fdcc6e42d337b46415a0b', {
+            'checkpoint-attestation': ('GITHUB_ONLY', (), False),
+        }),
+        '.github/workflows/ci.yml': ('5ab354aa139f3e92cd2ed517fa71445e65dbc0ba', {
+            'infrastructure': ('OFFHOST', (), False),
+            'application': ('OFFHOST', (), False),
+        }),
+        '.github/workflows/porota-deploy-v2-promote.yml': ('c5cae7fca7db18fb49893055c65a364b604b20a8', {
+            'promote': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/porota-rootless-host.yml': ('087ffc1236f23191055bedb2b53f81e1cd5eb53e', {
+            'host': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a311-history-pit-replay-offhost.yml': ('df91d7de2f792e7c88f3093f3f1e2d1069e21ac7', {
+            'offhost-tests': ('OFFHOST', (), False),
+            'bounded-readonly-capture': ('HOLD', ('PPI_CAPACITY_READONLY_API_KEY', 'PPI_CAPACITY_READONLY_API_SECRET', 'PPI_HISTORY_READONLY_API_KEY', 'PPI_HISTORY_READONLY_API_SECRET'), False),
+        }),
+        '.github/workflows/rc6-a385-ten-family-snapshot-readonly.yml': ('ffac72a1d6446e5c116dbea8fb635f4885075857', {
+            'contracts': ('OFFHOST', (), False),
+            'host_snapshot': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a386-schedule-canary-readonly.yml': ('199c7671980d1c9fee2dc942497f41ed548908c8', {
+            'classify-github-event': ('GITHUB_ONLY', (), False),
+        }),
+        '.github/workflows/rc6-a408-source-cache-headers-readonly.yml': ('c920e6d72cb25ce0173c0909a55ccc4ec2fb26b2', {
+            'contracts': ('OFFHOST', (), False),
+            'host_headers': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a410-byma-catalog-join-readonly.yml': ('a21f7759d0ccb2cb3d5f0e22060afd705e45c4ca', {
+            'contracts': ('OFFHOST', (), False),
+            'host_join': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a420-primary-source-layout-readonly.yml': ('e717f67756469ab4f934ae937294fb8eb11eb790', {
+            'contracts': ('OFFHOST', (), False),
+            'host_metadata': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a491-retention-metadata-readonly.yml': ('d5653ee4925694d7f260a351011367b89821daae', {
+            'contracts': ('OFFHOST', (), False),
+            'host_metadata': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a500-retention-history-copy-only.yml': ('8298b16cb5f867265a037314378ae1fd99882661', {
+            'contracts': ('OFFHOST', (), False),
+            'private-history-census': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'private-history-aggregate': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'private-history-cutoff-census': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'private-history-wal-copy': ('OFFHOST', (), False),
+        }),
+        '.github/workflows/rc6-a536-daily-t10-receipt-readonly.yml': ('3c85c7d7847de6984a9e3d56983fb73106cca94d', {
+            'offline-contract': ('OFFHOST', (), False),
+            'existing-t10-receipt': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a617-ppi-origin-selector-readonly.yml': ('1991a29fd7d45f60eb064b39fff326367dcef9ae', {
+            'contracts': ('OFFHOST', (), False),
+            'host_provenance': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a626-financial-contract-host-readonly.yml': ('e2095253081710adb3718783f76b37537e7366f1', {
+            'offhost-focused-ci': ('OFFHOST', (), False),
+            'aggregate': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a627-schedule-causality-offhost.yml': ('19ebd362f559fc9cfe7c50414a5ee112d6ae3481', {
+            'contracts': ('OFFHOST', (), False),
+            'audit': ('GITHUB_ONLY', (), False),
+        }),
+        '.github/workflows/rc6-a652-catalog-eod-readonly.yml': ('f446b1cf90e99c8e2b072b41a80424bf20b95720', {
+            'contracts': ('OFFHOST', (), False),
+            'host_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a652-watch-budget-micro-readonly.yml': ('e06c60626da58c98f9117513b6f733ba76e001a5', {
+            'no-host-contracts': ('OFFHOST', (), False),
+            'one_host_micro_read': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a655-gap-gate-histogram-readonly.yml': ('7f4ec7d3f0eae9514fd2ecb247079d05d460e11d', {
+            'contracts': ('OFFHOST', (), False),
+            'host_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a665-cold-queue-readonly.yml': ('21806353545d792e7df266f7f0689d7cec76830b', {
+            'contracts': ('OFFHOST', (), False),
+            'host_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a668-nonoption-native-fivekey-readonly.yml': ('34ee018ef4f885530c7f692f46b9650b18b085b6', {
+            'contracts': ('OFFHOST', (), False),
+            'host_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a669-ppi-current-book-20261105.yml': ('9f05c6036ad005bccbf428c490a0652a88ac3613', {
+            'contracts': ('OFFHOST', (), False),
+            'sample_main_only': ('ALREADY_HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'queue_observer_main_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-a729-db-backup-inventory-readonly.yml': ('3e6b33b14a339e7547a3a7c2859e191d5b1882c3', {
+            'contracts': ('OFFHOST', (), False),
+            'host_inventory': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'host_archive_provenance': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'host_source_locator': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-history-fresh-offhost-evidence.yml': ('76a52826874a3b466f0e3f2f31451d351243fc19', {
+            'offhost-contracts': ('OFFHOST', (), False),
+            'byma-public-pilot': ('HOLD', (), False),
+            'capture': ('HOLD', ('PPI_CAPACITY_READONLY_API_KEY', 'PPI_CAPACITY_READONLY_API_SECRET', 'PPI_HISTORY_READONLY_API_KEY', 'PPI_HISTORY_READONLY_API_SECRET'), False),
+            'a331-host-ppi-existing-credentials': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'a338-host-ppi-atomic-book': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'a516-host-budget-metadata-only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-market-watch-readonly.yml': ('6183fc1920c6e41405fc32a88d1c341762b1ead3', {
+            'contracts': ('OFFHOST', (), False),
+            'watch': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-observer-online-custody-once.yml': ('a8747f48fd19a3fb3e661916826addf923649778', {
+            'contracts': ('OFFHOST', (), False),
+            'host_custody': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-paper-rearm.yml': ('9200430d7dcb5f46c37e01213222e526f8400ef5', {
+            'intent': ('NOT_SELECTED', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-r1-docker-capacity-readonly.yml': ('c63c4b7a43735350c9eee31978b0a52ced34effd', {
+            'contracts': ('OFFHOST', (), False),
+            'host_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+            'current_login_readonly': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-r295-host-bootstrap-trusted.yml': ('2298d46ffe9d2f3554aee4525f24f117f4ee570c', {
+            'owner_go_offhost_evidence_only': ('OFFHOST', (), False),
+            'approved_root_files_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), False),
+            'approved_genesis_launcher_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), False),
+            'approved_genesis_custodian_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), False),
+        }),
+        '.github/workflows/rc6-r302-bootstrap-receipt-preflight.yml': ('aa97dc96900e6417761a6adba14ab2d27dbb4e3d', {
+            'physical_files_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), False),
+        }),
+        '.github/workflows/rc6-r305-root-manifest-witness.yml': ('6646ba292ad366cd10a5b8333d97c80b67e5c903', {
+            'independent_digest': ('GITHUB_ONLY', ('GITHUB_TOKEN',), False),
+        }),
+        '.github/workflows/rc6-r321-root-install-approved.yml': ('2510a67b50d3fb105620143968dfd0179538ee89', {
+            'root_install_offhost_preflight': ('OFFHOST', (), False),
+            'probe_files_only': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), False),
+            'genesis_controller': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER', 'RC6_EXPECTED_DO_ID', 'RC6_EXPECTED_DO_REGION'), True),
+        }),
+        '.github/workflows/rc6-retention-private-rehearsal.yml': ('1e92cc2e2c9367b3dd8f6861e83b9294509d7716', {
+            'private-rehearsal': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-schedule-watchdog.yml': ('23a395a81d080a8ceaad0d09a2597dc3242c7023', {
+            'check-and-report': ('GITHUB_ONLY', (), False),
+        }),
+    },
+    'product': {
+        '.github/workflows/ci.yml': ('e2810be8a8de2c41989fab246d863e25f911b4cb', {
+            'infrastructure': ('NOT_SELECTED', (), False),
+            'application': ('NOT_SELECTED', (), False),
+            'release-guidance': ('NOT_SELECTED', (), False),
+        }),
+        '.github/workflows/porota-deploy-v2-promote.yml': ('909a9fc7adf2493c34ec83aec69071592851b828', {
+            'promote': ('NOT_SELECTED', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/porota-predeploy-v2.yml': ('a443a91632d707aad035ee080bd3fd56e5c928d7', {
+            'artifact-gate': ('HOLD', (), False),
+            'release-evidence-required': ('OFFHOST', (), False),
+        }),
+        '.github/workflows/porota-rootless-host.yml': ('a61b2ac454830fd744e6a098e1cc11b0215af107', {
+            'host': ('NOT_SELECTED', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+        '.github/workflows/rc6-iol-offhost-testing.yml': ('47c297a14bc4ef467d7e0e94c7f6ce27c0a29a0c', {
+            'offhost': ('OFFHOST', (), False),
+            'market-viability': ('OFFHOST', (), False),
+        }),
+        '.github/workflows/rc6-paper-rearm.yml': ('9200430d7dcb5f46c37e01213222e526f8400ef5', {
+            'intent': ('HOLD', ('DO_HOST', 'DO_KNOWN_HOSTS', 'DO_SSH_KEY', 'DO_USER'), False),
+        }),
+    },
 }
 SHA = re.compile(r"[a-f0-9]{40}\Z")
 PATH = re.compile(r"[A-Za-z0-9_./@ -]{1,500}\Z")
@@ -130,15 +297,29 @@ def validate_physical_zip(raw):
             and r.get("state") == "VALIDADO_RUNTIME" and r.get("phase") == "COMPLETE"
             and r.get("operating_mode") == "PRODUCTION_PAPER"
             and r.get("execution_mode") == "SIMULATION"
+            and r.get("market_provider") == "IOL_REST"
             and type(r.get("real_orders_sent")) is int and r["real_orders_sent"] == 0
             and r.get("ppi_watch_touched") is False and r.get("boca_touched") is False
             and r.get("shadow_isolated") is True, "PHYSICAL_RUNTIME")
+    validate_integral_runtime(r)
     require(b.get("schema") == "porota.dashboard.playwright.v1"
             and b.get("attempt") == f"{RUN}-1" and b.get("state") == "VERIFICADO"
             and b.get("read_only") is True
             and type(b.get("real_orders_sent")) is int and b["real_orders_sent"] == 0
             and b.get("javascript_error_count") == 0, "PHYSICAL_DASHBOARD")
 
+
+
+def validate_integral_runtime(r):
+    require(r.get("market_provider") == "IOL_REST", "PHYSICAL_MARKET_PROVIDER")
+    integral = (r.get("deployment_phases") or {}).get("integral_audit") or {}
+    checks = integral.get("checks") or {}
+    required_checks = {"critical_scheduler_bindings", "dashboard_playwright", "installed_inventory",
+                       "isolated_replay", "physical_and_initial_health", "release_evidence"}
+    require(integral.get("state") == "VALIDADO_RUNTIME"
+            and integral.get("scope") == "DEPLOY_V2_POSTFLIGHT"
+            and set(checks) == required_checks
+            and all(checks[key] is True for key in required_checks), "PHYSICAL_INTEGRAL_AUDIT")
 
 def tree_entries(value, expected_sha):
     require(value.get("sha") == expected_sha and value.get("truncated") is False
@@ -188,23 +369,158 @@ def hold_policy(raw):
                        b"  canonical_release_ref: null\n", 1)
 
 
+def workflow_regions(raw):
+    """Narrow byte-level parser for the pinned simple .github/workflows layout."""
+    require(isinstance(raw, bytes) and raw.endswith(b"\n") and b"\r" not in raw,
+            "WORKFLOW_BYTES")
+    sections = list(re.finditer(rb"(?m)^jobs:[ \t]*(?:#[^\n]*)?\n", raw))
+    require(len(sections) == 1, "WORKFLOW_JOBS_SECTION")
+    start = sections[0].end()
+    following = re.search(rb"(?m)^[^ \t#\n][^:\n]*:", raw[start:])
+    end = start + following.start() if following else len(raw)
+    heads = list(re.finditer(rb"(?m)^  ([A-Za-z0-9_-]+):[ \t]*(?:#[^\n]*)?\n",
+                            raw[start:end]))
+    require(bool(heads), "WORKFLOW_JOB_TOPOLOGY")
+    regions = {}
+    for index, match in enumerate(heads):
+        job = match.group(1).decode("ascii")
+        require(job not in regions, "WORKFLOW_JOB_TOPOLOGY")
+        begin = start + match.start()
+        finish = start + heads[index + 1].start() if index + 1 < len(heads) else end
+        regions[job] = (begin, finish)
+    return regions
+
+
+def credential_scope(raw):
+    # Every pinned source blob already fixes all syntax, including reusable
+    # actions and scripts. These extra fail-closed checks make secret channel
+    # drift or a mistaken catalog disposition visible independently of SHA.
+    direct = set(re.findall(rb"\bsecrets\.([A-Za-z0-9_]+)\b", raw))
+    for expression in re.findall(rb"\$\{\{(.*?)\}\}", raw, flags=re.S):
+        remaining = re.sub(rb"\bsecrets\.[A-Za-z0-9_]+\b", b"", expression)
+        require(re.search(rb"\bsecrets\b", remaining, re.I) is None,
+                "WORKFLOW_DYNAMIC_CREDENTIAL")
+    require(re.search(rb"(?m)^\s*secrets:\s*inherit(?:\s|$)", raw) is None,
+            "WORKFLOW_DYNAMIC_CREDENTIAL")
+    id_token = re.search(rb"(?m)^\s*id-token:\s*write(?:[ \t]*(?:#[^\n]*)?)$", raw) is not None
+    return tuple(sorted(x.decode("ascii") for x in direct)), id_token
+
+
+def validate_workflow(raw, jobs, path=None):
+    regions = workflow_regions(raw)
+    require(tuple(regions) == tuple(jobs), "WORKFLOW_JOB_TOPOLOGY")
+    global_bytes = raw[:next(iter(regions.values()))[0]] + raw[list(regions.values())[-1][1]:]
+    require(credential_scope(global_bytes) == ((), False), "WORKFLOW_GLOBAL_CREDENTIAL")
+    for job, (begin, end) in regions.items():
+        disposition, credentials, id_token = jobs[job]
+        require(disposition in {"HOLD", "ALREADY_HOLD", "OFFHOST", "GITHUB_ONLY", "NOT_SELECTED"},
+                "WORKFLOW_DISPOSITION")
+        actual = credential_scope(raw[begin:end])
+        expected = (credentials, id_token)
+        # R295's reviewed YAML anchor expands two additional SSH credential
+        # references into this HOLD job. Its raw scope is independently
+        # pinned and the effective scope above is the reviewed full tuple.
+        if (path == ".github/workflows/rc6-r295-host-bootstrap-trusted.yml"
+                and job == "approved_genesis_custodian_only"):
+            require(disposition == "HOLD" and b"env: *genesis_publication_credentials" in raw[begin:end],
+                    "WORKFLOW_CREDENTIAL_ALIAS")
+            expected = (("DO_HOST", "DO_KNOWN_HOSTS", "RC6_EXPECTED_DO_ID", "RC6_EXPECTED_DO_REGION"), False)
+        require(actual == expected, "WORKFLOW_CREDENTIAL_SCOPE")
+        if disposition in {"OFFHOST", "GITHUB_ONLY"}:
+            require(not id_token and (not credentials or
+                    (disposition == "GITHUB_ONLY" and credentials == ("GITHUB_TOKEN",))),
+                    "WORKFLOW_ACTIVE_CREDENTIAL")
+            require(re.search(rb"(?m)^    (?:environment|uses):", raw[begin:end]) is None,
+                    "WORKFLOW_ACTIVE_UNREVIEWED_CHANNEL")
+    return regions
+
+
 def hold_workflow(raw, job):
-    pattern = (rb"(?m)(^  " + re.escape(job.encode()) + rb":\n(?:    name: [^\n]+\n)?)"
-               rb"    if: >-\n(?:      [^\n]+\n)+")
-    result, count = re.subn(pattern, rb"\g<1>    if: false\n", raw)
-    require(count == 1, "SOURCE_WORKFLOW_SHAPE")
-    return result
+    regions = workflow_regions(raw)
+    require(job in regions, "WORKFLOW_UNKNOWN_JOB")
+    start, end = regions[job]
+    region = raw[start:end]
+    matches = list(re.finditer(rb"(?m)^    if:[^\n]*\n", region))
+    require(len(matches) <= 1, "SOURCE_WORKFLOW_SHAPE")
+    if matches:
+        match = matches[0]
+        # Preserve an already-literal false exactly. Replace a folded/block
+        # scalar or a plain/single-line expression, never nested step guards.
+        if match.group() == b"    if: false\n":
+            return raw
+        tail = match.end()
+        scalar = match.group().split(b":", 1)[1].strip()
+        if re.fullmatch(rb"[>|][+-]?(?:[ \t]+#[^\n]*)?", scalar):
+            while region[tail:tail + 6] == b"      ":
+                newline = region.find(b"\n", tail)
+                require(newline >= 0, "SOURCE_WORKFLOW_SHAPE")
+                tail = newline + 1
+        else:
+            require(not region[tail:tail + 6] == b"      ", "SOURCE_WORKFLOW_SHAPE")
+        region = region[:match.start()] + b"    if: false\n" + region[tail:]
+    else:
+        # No job-level condition: insert directly below its exact heading.
+        index = region.index(b"\n") + 1
+        region = region[:index] + b"    if: false\n" + region[index:]
+    return raw[:start] + region + raw[end:]
+
+
+def literal_job_hold(raw, job):
+    start, end = workflow_regions(raw)[job]
+    return re.findall(rb"(?m)^    if:[^\n]*\n", raw[start:end]) == [b"    if: false\n"]
+
+
+WATCHDOG = ".github/workflows/rc6-schedule-watchdog.yml"
+WATCHDOG_NOTIFY = (b"      NOTIFY_REQUESTED: ${{ github.event_name == 'schedule' || "
+                   b"(github.event_name == 'workflow_dispatch' && inputs.notification_mode == 'notify') }}\n")
+
+
+def github_only_watchdog(raw):
+    permission = b"  issues: write\n"
+    require(raw.count(permission) == 1 and raw.count(WATCHDOG_NOTIFY) == 1,
+            "WATCHDOG_PERMISSION_SHAPE")
+    return raw.replace(permission, b"  issues: read\n", 1).replace(
+        WATCHDOG_NOTIFY, b"      NOTIFY_REQUESTED: 'false'\n", 1)
+
+
+def workflow_inventory(tree):
+    return {path for path in tree if path.startswith(".github/workflows/")}
 
 
 def bridge_transformed_blobs(base, product, read_blob):
-    """Exactly five deterministic source-only policy/workflow edits; no other bytes."""
+    """Pin both inventories and all job topology, HOLD or retain explicitly."""
+    trees = {"base": base, "product": product}
     changes = {}
-    for path, (source, job) in BRIDGE_JOBS.items():
-        tree = base if source == "base" else product
-        require(path in tree and tree[path][0] == "100644", "SOURCE_WORKFLOW_MISSING")
-        raw = read_blob(tree[path][1])
-        require(git_blob_sha(raw) == tree[path][1], "SOURCE_BLOB_DIGEST")
-        changes[path] = hold_workflow(raw, job)
+    selected = set()
+    for source, tree in trees.items():
+        catalog = WORKFLOW_CATALOG[source]
+        require(workflow_inventory(tree) == set(catalog), "WORKFLOW_INVENTORY")
+        for path, (pin, jobs) in catalog.items():
+            require(tree[path] == ("100644", pin), "WORKFLOW_SOURCE_PIN")
+            raw = read_blob(pin)
+            require(git_blob_sha(raw) == pin, "SOURCE_BLOB_DIGEST")
+            validate_workflow(raw, jobs, path)
+            chosen_source = "base" if path in MAIN_OVERLAP or path not in product else "product"
+            if chosen_source != source:
+                require(all(v[0] == "NOT_SELECTED" for v in jobs.values()), "WORKFLOW_DISPOSITION")
+                continue
+            require(path not in selected and all(v[0] != "NOT_SELECTED" for v in jobs.values()),
+                    "WORKFLOW_DISPOSITION")
+            selected.add(path)
+            transformed = raw
+            for job, (disposition, _, _) in jobs.items():
+                if disposition == "ALREADY_HOLD":
+                    require(literal_job_hold(transformed, job), "WORKFLOW_MISSING_HOLD")
+                elif disposition == "HOLD":
+                    transformed = hold_workflow(transformed, job)
+                if disposition in {"HOLD", "ALREADY_HOLD"}:
+                    require(literal_job_hold(transformed, job), "WORKFLOW_MISSING_HOLD")
+            if path == WATCHDOG:
+                transformed = github_only_watchdog(transformed)
+            validate_workflow(transformed, jobs, path)
+            if transformed != raw:
+                changes[path] = transformed
+    require(selected == workflow_inventory(base) | workflow_inventory(product), "WORKFLOW_INVENTORY")
     require(POLICY_PATH in product and product[POLICY_PATH][0] == "100644", "SOURCE_POLICY_MISSING")
     raw = read_blob(product[POLICY_PATH][1])
     require(git_blob_sha(raw) == product[POLICY_PATH][1], "SOURCE_BLOB_DIGEST")

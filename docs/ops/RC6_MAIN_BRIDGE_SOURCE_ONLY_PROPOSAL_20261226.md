@@ -43,23 +43,37 @@ change or PPI Watch modification.**
    main OFFHOST R252/R251 evidence-verifier scripts and their tests.
    Product host/runtime modules remain unchanged (rc6_preopen and
    iol_rest_readonly import porota_rootless_host). Preserve current main
-   Market Watch/watchdog/canary read-only workflows (PPI/PPI Watch retired;
-   historical #322 ppi_watch_touched flag is receipt history only).
-   Exact five deterministic transformations: the product policy receives
-   only deployment.release_authority_state=SOURCE_BRIDGE_HOLD and
-   deployment.canonical_release_ref=null. The primary jobs in main Promote,
-   rearm, rootless host and artifact-gate have literal if:false; all other
-   workflow bytes preserved. Authenticate parent blob bytes and Git object
-   identities before computing each new blob. No old-main policy overlay,
-   new image or host provenance claim. Other legacy main workflows remain
-   subject to the separate active workflow/catalog audit; no global
-   credential revocation is inferred.
+   Market Watch current observations are explicitly HOLD during the bridge:
+   even its SSH read-only label does not prove host nonmutation (delivery
+   may write a host-local SQLite receipt and send notifications). PPI/PPI
+   Watch retired; historical #322 receipt flags are history only.
+   Both parents' complete workflow inventories, source blob hashes and job
+   topology are pinned: 34 main + 6 product paths, 4 overlaps, resulting
+   in 36 workflows and 77 selected jobs. Exactly 41 new literal-false
+   HOLD jobs + 1 already-false A669 sample; 35 offhost/GitHub-only jobs
+   retained. Every SSH/host, PPI external/capture credential, public
+   BYMA external observation and OIDC write job is HOLD. Existing four
+   release gates stay HOLD. GitHub-only watchdog/canary remain bounded;
+   watchdog issues permission changes write to read and NOTIFY_REQUESTED
+   literal false, preserving scheduled Actions inspection and sanitized
+   evidence. No host market observation/Telegram is run by the bridge.
+   Exact deterministic transformations only: 30 workflow blobs changed
+   and the product policy receives deployment.release_authority_state
+   SOURCE_BRIDGE_HOLD and deployment.canonical_release_ref null.
+   Preserve all workflow definitions and unrelated bytes. Authenticated
+   parent blob bytes and Git objects, unknown path/job/credential scopes
+   rejected, explicit reviewed R295 YAML-alias raw/effective scope.
+   No old-main policy overlay or new image/host provenance claim.
+   This catalog is the reviewed static source snapshot, not a universal
+   runtime sandbox or proof of repository credential revocation.
 3. The trusted-base transition guard verifies exact two commit parents,
    complete Git trees, exact deterministic blob+mode diff count+SHA256,
    current global-exclusive #980 owner lease (no competing active lease),
    PR body and current refs. Existing ordinary scoped guard remains.
    Transition is consumed once main contains application. It authenticates
-   #322 run/attempt, raw ZIP and per-receipt hashes plus PAPER/0. Redirect
+   #322 run/attempt, raw ZIP and per-receipt hashes, PAPER/0, IOL_REST,
+   all six exact integral postflight checks true. GREEN is printed only
+   after final PR/refs recheck. Redirect
    download does not forward bearer token. Missing/expired/drifted
    receipt is HOLD. Reconcile current ownership again before merge.
 4. Bridge targets main, while existing Predeploy filters old product
@@ -72,7 +86,14 @@ change or PPI Watch modification.**
    with repo-level SSH credentials. A protected old-ref tombstone at HEAD
    is insufficient to revoke those credentials. Independent authorized
    credential/route exclusivity is required; no security/host changes in
-   this prep. **No CONFIGURED_MAIN or sole promotion route claim.** No
+   this prep. A pull_request workflow wrapper itself is PR-proposed source;
+   checkout/execution of immutable trusted-base validation isolates that
+   validator, but the wrapper and status could still be changed by a
+   candidate. Existing required status is not an independent security
+   boundary proving use of the trusted wrapper. Review exact wrapper and
+   protected check configuration before any merge or promotion; no changes
+   to protection/security settings are made here.
+   **No CONFIGURED_MAIN or sole promotion route claim.** No
    automatic deploy, duplicate authority or rollback.
 
 ## Main-control CI separation and RCA
@@ -102,8 +123,48 @@ constraints remain, and a HOLD cannot trigger COLD rescue
 (`failure()` now additionally requires positive admission and failure
 of the actual host-operation step). Control-only pre-bridge main retains existing operation/owner checks;
 no host action run, and no successor asserted.
-Legacy four tests remain in exact historical control checkout.
+Legacy four test modules remain in exact historical control checkout.
 Do not reactivate old unsupported host procedures.
+
+Complete workflow HOLD introduced a new static-contract collision: the old
+main tests deliberately assert historical active job conditions and
+notification privileges that no longer apply during SOURCE_BRIDGE_HOLD.
+A real 38-module trial returned 59 failures (1479 pass/1686 subtests).
+Re-running only the 57 unique red nodes on disk-backed scratch restored
+23 environment-sensitive cases; 34 remained, including the known local
+SQLite sorter fixture and exactly 33 old static workflow contract nodes.
+All 33 exact nodes ran against the immutable historical 5116bd6 checkout:
+33 pass +50 subtests. A full 91-module current trial with that exact initial
+partition returned 2488 passing tests and 2595 passing subtests,
+33 deselections, 2 sandbox AF_UNIX skips, and 11 failures. Seven reproduce
+the unchanged control-only local baseline (one real SQLite spill fixture
+and six R326 provenance cases on local Python 3.12 rather than hosted
+Python 3.11). The other four are identical old active-job contract checks
+in A331, A516 and A617; all four passed at historical 5116bd6. They are
+added to the explicit historical partition. No functional/SQLite fixture
+is moved, and no local failure or sandbox skip is considered GREEN.
+
+The manifest explicitly records those 37 node IDs. In SOURCE_BRIDGE_HOLD
+only, the runner verifies exact historical/current test source equality
+and AST identity, then executes those nodes in the historical suite
+(alongside the existing four historical modules) **before** current tests.
+The active current suite still includes all 90 current files and new
+transition tests; collection removes only those exact 37 IDs (not prefix
+matches), verifies each is actually collected once, and reports the
+historical admission/count. Both suites are fail-closed with no skip
+allowance, and neither can compensate for the other's failure. Actual
+bridge worktree regression proves all 36 workflows/77 jobs and 42 literal
+host/market HOLDs independently of the historical assertions.
+Do not confuse historical contract results with active host/workflow
+authority. Local environment limitations remain visible.
+
+A later CONFIGURED_MAIN candidate is intentionally rejected by this
+source-bridge CI partition until an explicit reviewed test/control
+migration preserves historical tests, verifies each replacement or
+retirement, and proves new active workflow/credential routes. Do not
+silently reclassify the old static assertions or claim a legacy route is
+operational. Reviewed canonical release authority and exact Predeploy
+remain prerequisites, not a consequence of this source bridge.
 
 Initial local synthetic bridge (before two OFFHOST overlay additions):
 local head fa557aeb23909f28913545b1dd87cb31cb9bce02 / tree
