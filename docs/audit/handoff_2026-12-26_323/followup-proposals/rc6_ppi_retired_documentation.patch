@@ -173,15 +173,73 @@ index c19ae444..138b32ee 100644
 +operational scope; preserve its historical receipt schema without reactivation
 +or an unsupported claim of physical absence.
 diff --git a/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md b/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
-index afdd289b..f30323e5 100644
+index afdd289b..76585438 100644
 --- a/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
 +++ b/docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md
-@@ -38,7 +38,7 @@ manuales/externos y probar equivalencia, integridad y colección antes de retira
+@@ -36,9 +36,11 @@ manuales/externos y probar equivalencia, integridad y colección antes de retira
+ 2. Adaptar Predeploy, Promote, rootless, intent, scripts de procedencia y
+    controles del ref. Distinguir evidencia histórica y autoridad futura:
     12 QA contienen el nombre anterior. Verificar que el ref viejo no pueda promover.
- 3. Cinco workflows cron del main anterior figuran active (a386, a617, a627,
-    market-watch-readonly, schedule-watchdog). Inventariar dependencias; no
+-3. Cinco workflows cron del main anterior figuran active (a386, a617, a627,
+-   market-watch-readonly, schedule-watchdog). Inventariar dependencias; no
 -   ejecutar ni reactivar; no tocar PPI Watch.
-+   ejecutar ni reactivar; PPI retirado, no reactivar rutas legacy ni PPI Watch.
++3. Cinco workflows del main anterior declaran cron. Hay ejecuciones actuales
++   de a386, market-watch-readonly y schedule-watchdog (A358); los cron a617/a627
++   están acotados al 04/11/2026 por sus gates de fecha. Preservar las capacidades
++   vigentes hasta su sustitución probada; PPI retirado, no reactivar rutas legacy
++   ni PPI Watch.
  4. Comprobar protección, exactitud SHA/árbol, autoridad y mutex sin cancelación.
     Verificar rama anterior con custodia antes de retiro; no dos rutas de promote.
  5. Poda únicamente con ancestry, PR, evidencia, consumidores y ownership
+@@ -53,6 +55,51 @@ manuales/externos y probar equivalencia, integridad y colección antes de retira
+ 7. Auditar #323 físicamente, comparar CPU/PSS/RSS, arranque, timers y workers.
+    Separar cohortes de limpieza no probadas del fix crítico.
+ 
++## Observabilidad — reconciliación sin reactivar PPI
++
++El retiro de PPI/PPI Watch es definición operativa vigente del propietario.
++El recibo físico [#322 / 51943299218](https://github.com/mbalbo2023/Porota-trading/actions/runs/51943299218),
++`runtime.json`, observó 76/76 unidades de la política exacta, sin fallos de
++sonda: cinco unidades PPI de ingesta legacy constan INACTIVE_OR_ABSENT.
++`ppi_watch_queried=false` y `ppi_watch_touched=false` no constituyen enumeración
++global de ausencia. No se cambia el esquema del recibo ni se exige PPI operativo.
++
++| Capacidad | Evidencia y límite | Decisión |
++|---|---|---|
++| GitHub Market Watch READ_ONLY | [#603 / 51652968238](https://github.com/mbalbo2023/Porota-trading/actions/runs/51652968238), artefacto 17794948326, 24/12 19:29 UTC; product a6da0970, estado P1, notificación NONE. #604–608 sin artefacto de host. | Independiente de PPI Watch; conservar observación externa actual y deduplicación de alertas hasta paridad. |
++| A358 | [#92 / 51864582364](https://github.com/mbalbo2023/Porota-trading/actions/runs/51864582364), artefacto 17879311764; verifica estado/slots de cron, primera ejecución y paginación, notifica P1 en GitHub. | No sustituir por un heartbeat local sin análisis de slots. |
++| A386 | [#68 / 51864237574](https://github.com/mbalbo2023/Porota-trading/actions/runs/51864237574), artefacto 17879047830; canario independiente de metadatos nativos de scheduler, no del host. | Conservar la capacidad de distinguir fallo de un workflow de fallo general del scheduler. |
++| `porota-market-watch-silence-rc6.timer` | #322 active/enabled; último servicio exitoso 25/12 20:13:04–06 UTC, próximo trigger 28/12 14:03 UTC. Lee API pública (main, primeros tres runs), edad 25 minutos, Telegram transición y estado propio JSON; no DB de trading ni proveedor. El éxito puede ser OUTSIDE_WINDOW, no prueba entrega. | Fallback local de cron; si se retira/cambia el workflow, debe reconciliarse atómicamente su ruta o se crearían alertas falsas. |
++| SRE fast / full | #322 fast COMPLETED exit0 (11:52:15 UTC), full SKIPPED_BY_CONDITION (02:20:24 UTC). Fast verifica DB/heartbeat/PAPER0; full quick_check bajo gate de fase. | No duplican observación remota, slots, logs, árbol/CID ni acuse de alerta. Mantener sus contratos y evitar scans pesados intrarrueda. |
++
++El #322 observó tres últimas ejecuciones COMPLETED exit1: introspection
++(11:35:24 UTC), introspection-publish (11:42:55 UTC), runtime-evidence
++(11:50:24 UTC). Las dos primeras preceden incluso al inicio del run #322
++(11:48:03 UTC); la tercera precede al arranque de contenedores del release
++(11:52:47 UTC). No atribuibles sin más al runtime #322 ni al candidato.
++En f7cdd37 y fc94ecd, los tres productores/publishers y sus unidades no cambian;
++el gate de reportes CLOSED, bloqueo scheduler y `publish_runtime_evidence` son
++la misma implementación. No repetir la corrección de parking existente.
++El motivo exacto de esos exit1 queda NO_VERIFICADO hasta extraer evidencia.
++
++Propuesta tras #323: por Actions READ_ONLY, recoger metadata systemd y recibo
++sanitizado de cada invocación (unidad, inicio/fin, resultado, causa tipada,
++SHA/árbol/CID del trabajo cuando exista); comprobar siguiente trigger natural,
++sin iniciar servicios, ejecutar publicación manual, enviar alertas de prueba o
++hacer llamadas a proveedores. Confrontar con fase y writer-intent del deploy;
++un skip cerrado no prueba una publicación y un bloqueo de admisión durante
++deploy debe diferenciarse de un fallo real.
++
++Consolidar únicamente una vez atestada la paridad: una fuente ligera de
++salud IOL/PAPER y scheduler, un dueño claro de clasificación/dedupe por
++canal y un observador fuera del dominio de fallo correspondiente. Probar
++offhost calendario, slots ausentes/tardíos, disabled, paginación, run sin
++artifact, diferencia entre host muerto y cron no recibido, evidencia de
++árbol/CID, mensaje_ID y recuperación; demostrar cero provider/orders,
++ausencia de secretos y equivalencia de señal antes de retirar cualquier
++timer/workflow. A386 y el fallback local cubren dominios diferentes; sustituirlos
++por el fast health de observer perdería detección.
++
+ ## Markdown — inventario de ambas puntas exactas
+ Documentos vigentes se reconcilian; checkpoints, RCA y evidencia fechada no se
+ reescriben como si fuesen observaciones actuales. No se encontraron enlaces
