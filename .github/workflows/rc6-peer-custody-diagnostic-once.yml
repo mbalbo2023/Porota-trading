@@ -1,0 +1,46 @@
+name: RC6 peer custody isolated diagnostic
+on:
+  push:
+    branches: ['qa/rc6-peer-custody-20261226']
+permissions:
+  contents: read
+jobs:
+  socket:
+    if: github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/qa/rc6-peer-custody-20261226'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '8c57cded514da5c7e72c5dedb0ec512bb6a0b8b6'
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+      - name: Verify exact socket-fix source and install pinned test dependencies
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = '8c57cded514da5c7e72c5dedb0ec512bb6a0b8b6'
+          test "$(git rev-parse HEAD^{tree})" = 'c34ac100c50fa9e3b6d796f687cf9a1d56ef07c4'
+          test -z "$(git status --porcelain --untracked-files=all)"
+          grep -Ei '^(iniconfig|packaging|pluggy|pygments|pytest)==' requirements.lock.txt > "$RUNNER_TEMP/peer-test.lock"
+          test "$(wc -l < "$RUNNER_TEMP/peer-test.lock")" = 5
+          python -m pip install --disable-pip-version-check --no-deps -r "$RUNNER_TEMP/peer-test.lock"
+          python -m pip check
+      - name: Test real Linux AF_UNIX credentials and complete neutral transport contract
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          POROTA_IOL_OFFHOST_IPC: '1'
+        run: |
+          set -Eeuo pipefail
+          python -m pytest -vv -o addopts='' --basetemp /tmp/rc6peer tests/test_rc6_readonly_unix_transport.py --junitxml="$RUNNER_TEMP/peer-custody.xml"
+      - name: Preserve isolated test evidence (not a release artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc6-peer-custody-diagnostic-${{ github.run_id }}
+          path: ${{ runner.temp }}/peer-custody.xml
+          if-no-files-found: warn
+          retention-days: 30
