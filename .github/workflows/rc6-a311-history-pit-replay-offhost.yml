@@ -51,7 +51,7 @@ jobs:
           echo 'RC6_A311_OFFHOST_TESTS=GREEN|families=10|real_orders_sent=0|host_access=NO'
 
   bounded-readonly-capture:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:

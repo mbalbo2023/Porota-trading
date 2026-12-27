@@ -51,11 +51,7 @@ jobs:
     needs: contracts
     # pull_request runs only contracts. Host after reviewed merge to main,
     # or a governed workflow_dispatch fallback, never untrusted PR code.
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && inputs.mode == 'METADATA_ONLY'))
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

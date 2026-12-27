@@ -1,0 +1,535 @@
+{
+  "schema": "rc6.debt-issuer-terms.v1",
+  "entry_authority": false,
+  "instruments": [
+    {
+      "identity": [
+        "S26F7",
+        "LETRAS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "LECAP",
+      "known_at": "2026-12-12T15:56:49Z",
+      "quote_vn": "100",
+      "issue_date": "2026-10-30",
+      "maturity": "2027-02-26",
+      "tem": "0.021",
+      "day_count": "30/360",
+      "payment_currency": "ARS",
+      "sources": [
+        "https://www.argentina.gob.ar/normativa/nacional/norma-431872/texto",
+        "https://www.argentina.gob.ar/node/519431"
+      ]
+    },
+    {
+      "identity": [
+        "T15E7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "BONCAP",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "issue_date": "2025-01-31",
+      "maturity": "2027-01-15",
+      "tem": "0.0205",
+      "day_count": "30/360",
+      "payment_currency": "ARS",
+      "sources": [
+        "https://www.argentina.gob.ar/noticias/llamado-licitacion-de-lecap-boncap-y-lelink",
+        "https://www.argentina.gob.ar/node/492215"
+      ]
+    },
+    {
+      "identity": [
+        "T30A7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "BONCAP",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "issue_date": "2025-10-31",
+      "maturity": "2027-04-30",
+      "tem": "0.0255",
+      "day_count": "30/360",
+      "payment_currency": "ARS",
+      "sources": [
+        "https://www.argentina.gob.ar/normativa/nacional/resoluci%C3%B3n-54-2025-419498/texto",
+        "https://www.argentina.gob.ar/node/483753"
+      ]
+    },
+    {
+      "identity": [
+        "T30J7",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tesoro Nacional",
+      "series": "BONCAP",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "issue_date": "2026-01-16",
+      "maturity": "2027-06-30",
+      "tem": "0.0258",
+      "day_count": "30/360",
+      "payment_currency": "ARS",
+      "sources": [
+        "https://www.argentina.gob.ar/normativa/nacional/resoluci%C3%B3n-3-2026-422396/texto",
+        "https://www.argentina.gob.ar/node/489786"
+      ]
+    },
+    {
+      "identity": [
+        "YM39O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "YPF",
+      "series": "XXXIX",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2030-07-22",
+      "annual_rate": "0.0875",
+      "payment_currency": "USD",
+      "isin": [
+        "AR0081455617"
+      ],
+      "accrual_from": "2026-07-22",
+      "period_months": 6,
+      "day_count": "ACT/365",
+      "amortization": {
+        "2030-07-22": "1"
+      },
+      "sources": [
+        "https://inversores.ypf.com/documents/emisiones/locales/YPF%20-%20Aviso%20de%20Resultados%20ONs%20Clase%20XXXIX.pdf#page=1",
+        "https://inversores.ypf.com/documents/emisiones/locales/YPF%20-%20Clases%20XXXIX%20Adicionales%20y%20XL%20-%20Suplemento%20de%20Prospecto%20-%20%28EXE%29.pdf"
+      ]
+    },
+    {
+      "identity": [
+        "YM42O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "YPF",
+      "series": "XLII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2029-03-02",
+      "annual_rate": "0.07",
+      "payment_currency": "USD",
+      "isin": [
+        "AR0123407162"
+      ],
+      "accrual_from": "2026-12-02",
+      "period_months": 6,
+      "day_count": "ACT/365",
+      "amortization": {
+        "2029-03-02": "1"
+      },
+      "sources": [
+        "https://inversores.ypf.com/documents/emisiones/locales/YPF%20-%20ONs%20Clase%20XLII%20Adicionales%20-%20Suplemento%20de%20Prospecto.pdf#page=1"
+      ]
+    },
+    {
+      "identity": [
+        "YMCXO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "YPF",
+      "series": "XXXI",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2031-09-11",
+      "annual_rate": "0.0875",
+      "payment_currency": "USD",
+      "accrual_from": "2026-09-11",
+      "period_months": 6,
+      "day_count": "30/360",
+      "amortization": {
+        "2029-09-11": "0.2",
+        "2030-09-11": "0.2",
+        "2031-09-11": "0.6"
+      },
+      "sources": [
+        "https://inversores.ypf.com/documents/emisiones/internacionales/YPF%20-%20Clase%20XXXI%20Adicional%20%28Internacional%29%20-%20Suplemento%20%28EXE%29..pdf#page=1"
+      ]
+    },
+    {
+      "identity": [
+        "IRCOO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "IRSA",
+      "series": "XXIII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity_month": "2029-10",
+      "annual_rate": "0.0725",
+      "payment_currency": null,
+      "isin": [
+        "AR0084572384"
+      ],
+      "sources": [
+        "https://www.irsa.com.ar/inversores/informacion-financiera/?tab=obligaciones-negociables"
+      ]
+    },
+    {
+      "identity": [
+        "IRCPO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "IRSA",
+      "series": "XXIV",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity_month": "2035-03",
+      "annual_rate": "0.08",
+      "payment_currency": "USD",
+      "isin": [
+        "US450047AJ43",
+        "USP58809BU07"
+      ],
+      "sources": [
+        "https://www.irsa.com.ar/inversores/informacion-financiera/?tab=obligaciones-negociables"
+      ]
+    },
+    {
+      "identity": [
+        "PLC6O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Pluspetrol",
+      "series": "VI",
+      "known_at": "2026-12-12T17:28:20Z",
+      "quote_vn": "100",
+      "maturity": "2029-02-27",
+      "annual_rate": "0.065",
+      "payment_currency": "USD",
+      "amortization": {
+        "2029-02-27": "1"
+      },
+      "sources": [
+        "https://www.bancoprovincia.com.ar/CDN/Get/Puspetrol_calse_6_aviso_de_resultados#page=1"
+      ],
+      "accrual_from": "2026-11-27",
+      "period_months": 6
+    },
+    {
+      "identity": [
+        "PLC2O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Pluspetrol",
+      "series": "II",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2030-01-27",
+      "annual_rate": "0.075",
+      "payment_currency": "USD",
+      "accrual_from": "2026-10-27",
+      "period_months": 6,
+      "amortization": {
+        "2030-01-27": "1"
+      },
+      "sources": [
+        "https://www.macro.com.ar/ss/Satellite?blobcol=urldata&blobkey=id&blobtable=MungoBlobs&blobwhere=1593394311590&ssbinary=true#page=2"
+      ]
+    },
+    {
+      "identity": [
+        "TLCTO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Telecom Argentina",
+      "series": "XXVII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity_month": "2036-01",
+      "annual_rate": "0.085",
+      "payment_currency": "USD",
+      "period_months": 6,
+      "repayment_months": {
+        "2035-01": "0.50",
+        "2036-01": "0.50"
+      },
+      "sources": [
+        "https://www.sec.gov/Archives/edgar/data/932470/000110465926093384/tm2622474d2_6k.htm"
+      ]
+    },
+    {
+      "identity": [
+        "TLCOO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Telecom Argentina",
+      "series": "XXIII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2028-11-28",
+      "annual_rate": "0.07",
+      "payment_currency": "USD_MEP",
+      "accrual_from": "2026-11-28",
+      "period_months": 6,
+      "sources": [
+        "https://inversores.telecom.com.ar/content/dam/cms-investors/documentos/ES/tab7-informacion-regulatoria-local/presentaciones-en-cnv/2025/04-09-2025%20Informe%20Trimestral%20de%20ONs%20al%2031-03-2025%20CNV.pdf#page=33"
+      ]
+    },
+    {
+      "identity": [
+        "MGCTO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Pampa Energía",
+      "series": "XXVII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2029-04-01",
+      "annual_rate": "0.0549",
+      "payment_currency": "USD_MEP",
+      "amortization": {
+        "2029-04-01": "1"
+      },
+      "sources": [
+        "https://pampa.com/prensa/pampa-emitio-on-por-200-millones-de-dolares-a-3-anos-de-plazo-y-a-una-tasa-del-549-anual/"
+      ]
+    },
+    {
+      "identity": [
+        "PN43O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Pan American Energy",
+      "series": "XLIII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2037-01-15",
+      "annual_rate": "0.0775",
+      "payment_currency": "USD",
+      "accrual_from": "2026-07-15",
+      "period_months": 6,
+      "sources": [
+        "https://marketdata.mae.com.ar/emisioneson/3027/10005",
+        "https://financialfilings.com/filings/pan-american-energy/annual-report/2026/45270435/"
+      ]
+    },
+    {
+      "identity": [
+        "RUCDO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "MSU Energy",
+      "series": "2030",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2030-12-05",
+      "annual_rate": "0.0975",
+      "payment_currency": "USD",
+      "accrual_from": "2026-12-05",
+      "period_months": 6,
+      "amortization": {
+        "2028-12-05": "0.175",
+        "2029-12-05": "0.175",
+        "2030-12-05": "0.65"
+      },
+      "sources": [
+        "https://msuenergy.com/wp-content/uploads/2026/11/MSU-Energy-EECC-al-30-de-Septiembre-de-2026.pdf#page=31",
+        "https://msuenergy.com/titulos-de-deuda/"
+      ]
+    },
+    {
+      "identity": [
+        "DNC7O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Edenor",
+      "series": "VII",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2030-10-24",
+      "annual_rate": "0.0975",
+      "payment_currency": "USD",
+      "accrual_from": "2026-10-24",
+      "period_months": 6,
+      "amortization": {
+        "2028-10-24": "0.3333",
+        "2029-10-24": "0.3333",
+        "2030-10-24": "0.3334"
+      },
+      "sources": [
+        "https://www.edenor.com/files/investors/2025-09/EDENOR_2024_12_Estados_Financieros_Consolidados.pdf#page=71"
+      ]
+    },
+    {
+      "identity": [
+        "TTCAO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Tecpetrol",
+      "series": "X",
+      "known_at": "2026-12-12T17:24:55Z",
+      "quote_vn": "100",
+      "maturity": "2033-01-22",
+      "annual_rate": "0.07625",
+      "payment_currency": "USD",
+      "isin": [
+        "USP90187AR99",
+        "US87876TAG94"
+      ],
+      "accrual_from": "2026-07-22",
+      "period_months": 6,
+      "amortization": {
+        "2031-01-22": "0.33",
+        "2032-01-22": "0.33",
+        "2033-01-22": "0.34"
+      },
+      "sources": [
+        "https://www.tecpetrol.com/media/5sfp5m1g/16-jan-2025-bond-notes-class-10-argentine-results-notice.pdf#page=1"
+      ]
+    },
+    {
+      "identity": [
+        "BACGO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Banco Macro",
+      "series": "G",
+      "known_at": "2026-12-12T17:28:20Z",
+      "quote_vn": "100",
+      "maturity": "2029-06-23",
+      "annual_rate": "0.08",
+      "payment_currency": "USD",
+      "isin": [
+        "USP1047VAL10",
+        "US05963GAK40"
+      ],
+      "accrual_from": "2026-06-23",
+      "period_months": 6,
+      "day_count": "30/360",
+      "amortization": {
+        "2029-06-23": "1"
+      },
+      "sources": [
+        "https://www.macro.com.ar/relaciones-inversores/documento/1580940859456/eeff_bm_30-06-2025.pdf#page=158",
+        "https://www.macro.com.ar/relaciones-inversores/documento/1580940381985/macro---retap-clase-g---suplemento-%28v.f%29.pdf#page=1"
+      ]
+    },
+    {
+      "identity": [
+        "BACHO",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Banco Macro",
+      "series": "H",
+      "known_at": "2026-12-12T17:28:20Z",
+      "quote_vn": "100",
+      "maturity": "2031-01-28",
+      "annual_rate": "0.08",
+      "payment_currency": null,
+      "amortization": {
+        "2031-01-28": "1"
+      },
+      "sources": [
+        "https://www.macro.com.ar/relaciones-inversores/documento/1580942102869/estados-financieros-al-31.12.2025.pdf#page=101"
+      ]
+    },
+    {
+      "identity": [
+        "PLC4O",
+        "OBLIGACIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Pluspetrol",
+      "series": "IV",
+      "known_at": "2026-12-12T17:28:20Z",
+      "quote_vn": "100",
+      "maturity": "2032-05-30",
+      "annual_rate": "0.085",
+      "payment_currency": "USD",
+      "accrual_from": "2026-11-30",
+      "period_months": 6,
+      "sources": [
+        "https://www.pluspetrol.net/images/inversores/Financial%2520Statements/2025/2025%2520Q3/FS%2520PPSA%2520Consolidated%25202025.09.30.pdf#page=28"
+      ]
+    },
+    {
+      "identity": [
+        "BDC36",
+        "BONOS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "issuer": "Ciudad Autónoma de Buenos Aires",
+      "series": "2036",
+      "known_at": "2026-12-12T17:28:20Z",
+      "quote_vn": "100",
+      "maturity": "2036-05-13",
+      "annual_rate": "0.0705",
+      "payment_currency": "USD",
+      "sources": [
+        "https://boletinoficial.buenosaires.gob.ar/normativaba/norma/pdf/854629"
+      ]
+    }
+  ]
+}

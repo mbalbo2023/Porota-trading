@@ -46,7 +46,7 @@ jobs:
           echo 'A652_OFFHOST=GREEN|host_access=0|ppi_gets=0|real_orders=0'
 
   one_host_micro_read:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_single_readonly_host_probe == true }}
+    if: false
     needs: no-host-contracts
     # Shared safety mutex: serializes against Deploy V2 and host market reads.
     concurrency:

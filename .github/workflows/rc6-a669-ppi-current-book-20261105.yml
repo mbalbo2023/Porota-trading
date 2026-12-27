@@ -428,14 +428,7 @@ jobs:
 
   queue_observer_main_only:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      (inputs.issuer_mode == 'observer_postclose_command' ||
-       inputs.issuer_mode == 'observer_open_ten_family_command') &&
-      github.actor == 'mbalbo2023' &&
-      github.triggering_actor == 'mbalbo2023'
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false

@@ -38,7 +38,7 @@ jobs:
 
   host_readonly:
     needs: contracts
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: false
     # Exclusive global host safety mutex, NOT a deploy authorization.
     concurrency:
       group: rc6-unified-paper-deploy

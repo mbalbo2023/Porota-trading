@@ -65,7 +65,7 @@ jobs:
 
   watch:
     needs: contracts
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     env:

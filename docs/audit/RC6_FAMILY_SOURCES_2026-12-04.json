@@ -1,0 +1,6381 @@
+{
+  "schema": "porota.rc6.family-source-evidence.v1",
+  "date_art": "2026-12-04",
+  "scope": "PAPER_SHADOW_READ_ONLY_REFERENCE",
+  "source_collection_through_utc": "2026-12-04T18:02:33Z",
+  "product_sha": "cb029a4f4ffda80fcb6c4821fba4d562cfb47f1c",
+  "source_sha": "45503e63871f57e962dfc975a0764c9258ce3e71",
+  "source_tree": "a800b1857886a5fc08b6694bda8928b0464500c4",
+  "runtime_wheel_receipt": {
+    "observed_at": "2026-12-04T17:54:52.894040+00:00",
+    "mode": "PRODUCTION_PAPER",
+    "real_orders_sent": 0,
+    "orders_guard": "BLOCKED",
+    "read_only": true,
+    "url": "https://github.com/mbalbo2023/Porota-trading/actions/runs/47392068247/artifacts/15871625660",
+    "sha256": "4bc3383ae51f566f3b32009a4ba20d16f1a25f4dc956054469a0f49281ee1211"
+  },
+  "runtime_source_bindings_receipt": {
+    "observed_at": "2026-12-04T18:01:08.000546+00:00",
+    "mode": "PRODUCTION_PAPER",
+    "real_orders_sent": 0,
+    "orders_guard": "BLOCKED",
+    "read_only": true,
+    "url": "https://github.com/mbalbo2023/Porota-trading/actions/runs/47393153439/artifacts/15871686353",
+    "sha256": "c4139521163963a42312d37e09479f9d072005b3ada275e2c4fea841d0818b9c"
+  },
+  "source_bindings": {
+    "caucion_sweep_active": true,
+    "host_settings_present": {
+      "A3_PRIMARY_PASSWORD": false,
+      "A3_PRIMARY_USER": false,
+      "PAPER_CAUCION_SWEEP_MODE": false,
+      "POROTA_FCI_SETTLEMENT_ACCOUNT_SHA256": false,
+      "POROTA_FCI_SETTLEMENT_SIGNER_SHA256": false,
+      "POROTA_FI_EVIDENCE_MANIFEST_SHA256": false,
+      "POROTA_FI_IOL_MARKET_POLICY_SHA256": false
+    },
+    "observer_bindings_present": {
+      "A3_PRIMARY_PASSWORD": false,
+      "A3_PRIMARY_USER": false,
+      "PAPER_CAUCION_SWEEP_MODE": true,
+      "POROTA_FCI_SETTLEMENT_ACCOUNT_SHA256": false,
+      "POROTA_FCI_SETTLEMENT_SIGNER_SHA256": false,
+      "POROTA_FI_EVIDENCE_MANIFEST_SHA256": false,
+      "POROTA_FI_IOL_MARKET_POLICY_SHA256": false
+    },
+    "source_files_present": {
+      "caucion_authority": false,
+      "caucion_receipt": false,
+      "fixed_income_manifest_default": false
+    }
+  },
+  "live_session": "GO",
+  "compiled_from": [
+    "INSTALLED_RC6_READ_ONLY",
+    "IOL_MARKET_DATA_AND_NOMINAL_CALCULATIONS",
+    "OFFICIAL_VENUE_AND_ISSUER_DOCUMENTS",
+    "CAFCI_DAILY_WORKBOOK",
+    "COMAFI_ISSUER_PROGRAMS"
+  ],
+  "families": {
+    "ACCIONES": {
+      "variant_sample": [
+        "GGAL",
+        "ACCIONES",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "quote": {
+        "trade_at": "2026-12-04T14:53:34-03:00",
+        "trade_currency": "ARS",
+        "display_units_per_lot": 1,
+        "bid_levels": 5,
+        "ask_levels": 5,
+        "book_provider_clock": "NO_VERIFICADO"
+      },
+      "fills_since_installation": {
+        "ACCIONES/BUY": 4,
+        "ACCIONES/SELL": 3
+      },
+      "entry_status": "PAPER_RUNTIME_FILLS_OBSERVED",
+      "decision_conditions_observed": [
+        "BASELINE_SCORE_THRESHOLD",
+        "SIGNAL_EVENT_SPAN_INSUFFICIENT",
+        "PATRIMONIAL_ADMISSION_REJECTED",
+        "TRADE_STALE"
+      ],
+      "scanner_variants": 97,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 173,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 0,
+          "count": 33,
+          "state": "STALE"
+        }
+      ],
+      "decision_records_in_trace": 804
+    },
+    "CEDEARS": {
+      "variant_sample": [
+        "AAPL",
+        "CEDEARS",
+        "BYMA",
+        "ARS",
+        "A-24HS"
+      ],
+      "quote": {
+        "trade_at": "2026-12-04T14:55:09-03:00",
+        "trade_currency": "ARS",
+        "display_units_per_lot": 1,
+        "bid_levels": 5,
+        "ask_levels": 5,
+        "book_provider_clock": "NO_VERIFICADO"
+      },
+      "programs": {
+        "issuer_source": "https://www.comafi.com.ar/custodiaglobal/2483-Programas-Cedear.note.aspx",
+        "issuer_snapshot_sha256": "32a9dc5e46117ebe94215d48cb19005b4d2dd0c6b7723c52771e11712da4b765",
+        "venue_source": "https://www.byma.com.ar/productos/productos-financieros/cedears",
+        "venue_listed_pdf": "https://cdn.prod.website-files.com/6697a441a50c6b926e1972e0/6b0dd19e7f95b3edaf319a6b_BYMA-CEDEARs-2026_11_30.pdf",
+        "venue_listed_pdf_date": "2026-11-30",
+        "venue_listed_pdf_sha256": "efb1e1d53722e2c6e5b40809d2148aed9bb7f49cf091b7620b7107fa8f841e9c",
+        "recorded_tickers": 199,
+        "issuer_columns": [
+          "byma_symbol",
+          "cedears_per_underlying",
+          "cedear_isin",
+          "underlying_ticker",
+          "underlying_isin",
+          "underlying_market"
+        ],
+        "issuer_exact_symbol_matches": [
+          [
+            "AAL",
+            "2:1",
+            "ARBCOM4603W8",
+            "AAL",
+            "US02376R1023",
+            "NASDAQ"
+          ],
+          [
+            "AAP",
+            "14:1",
+            "AR0402038027",
+            "AAP",
+            "US00751Y1064",
+            "NYSE"
+          ],
+          [
+            "AAPL",
+            "20:1",
+            "ARDEUT116183",
+            "AAPL",
+            "US0378331005",
+            "NASDAQ GS"
+          ],
+          [
+            "ABBV",
+            "10:1",
+            "ARBCOM4603M9",
+            "ABBV",
+            "US00287Y1091",
+            "New York"
+          ],
+          [
+            "ACN",
+            "75:1",
+            "AR0334997050",
+            "ACN",
+            "IE00B4BNMY34",
+            "New York"
+          ],
+          [
+            "ADBE",
+            "44:1",
+            "ARBCOM460192",
+            "ADBE",
+            "US00724F1012",
+            "NASDAQ GS"
+          ],
+          [
+            "ADGO",
+            "1:1",
+            "ARBCOM460143",
+            "AGRO",
+            "LU0584671464",
+            "New York"
+          ],
+          [
+            "AMAT",
+            "5:1",
+            "ARDEUT110657",
+            "AMAT",
+            "US0382221051",
+            "NASDAQ GS"
+          ],
+          [
+            "AMD",
+            "10:1",
+            "ARBCOM4601M3",
+            "AMD",
+            "US0079031078",
+            "NASDAQ GS"
+          ],
+          [
+            "AMGN",
+            "30:1",
+            "ARDEUT110665",
+            "AMGN",
+            "US0311621009",
+            "NASDAQ GS"
+          ],
+          [
+            "AMZN",
+            "144:1",
+            "ARBCOM460176",
+            "AMZN",
+            "US0231351067",
+            "NASDAQ GS"
+          ],
+          [
+            "ARM",
+            "27:1",
+            "AR0489277225",
+            "ARM",
+            "US0420682058",
+            "NASDAQ GS"
+          ],
+          [
+            "AVGO",
+            "39:1",
+            "ARBCOM4603J5",
+            "AVGO",
+            "US11135F1012",
+            "NASDAQ GS"
+          ],
+          [
+            "AXP",
+            "15:1",
+            "ARDEUT110046",
+            "AXP",
+            "US0258161092",
+            "New York"
+          ],
+          [
+            "BA",
+            "24:1",
+            "ARDEUT110061",
+            "BA",
+            "US0970231058",
+            "New York"
+          ],
+          [
+            "BABA",
+            "9:1",
+            "ARBCOM4601T8",
+            "BABA",
+            "US01609W1027",
+            "New York"
+          ],
+          [
+            "BAK",
+            "2:1",
+            "AR0261973801",
+            "BAK",
+            "US1055321053",
+            "New York"
+          ],
+          [
+            "BB",
+            "3:1",
+            "ARDEUT116142",
+            "BB",
+            "CA09228F1036",
+            "New York"
+          ],
+          [
+            "BBD",
+            "1:1",
+            "ARDEUT116001",
+            "BBD",
+            "US0594603039",
+            "New York"
+          ],
+          [
+            "BHP",
+            "2:1",
+            "ARDEUT112992",
+            "BHP",
+            "US0886061086",
+            "New York"
+          ],
+          [
+            "BIDU",
+            "11:1",
+            "ARBCOM4601U6",
+            "BIDU",
+            "US0567521085",
+            "NASDAQ GS"
+          ],
+          [
+            "BIOX",
+            "1:1",
+            "ARBCOM4603K3",
+            "BIOX",
+            "KYG1117K1141",
+            "NYSEAmerican"
+          ],
+          [
+            "BKNG",
+            "700:1",
+            "AR0171546572",
+            "BKNG",
+            "US09857L1089",
+            "NASDAQ GS"
+          ],
+          [
+            "BNG",
+            "5:1",
+            "ARDEUT115029",
+            "BG",
+            "CH1300646267",
+            "New York"
+          ],
+          [
+            "BRKB",
+            "22:1",
+            "ARBCOM4603L1",
+            "BRK/B",
+            "US0846707026",
+            "New York"
+          ],
+          [
+            "C",
+            "3:1",
+            "ARDEUT110426",
+            "C",
+            "US1729674242",
+            "New York"
+          ],
+          [
+            "CAT",
+            "20:1",
+            "ARDEUT110079",
+            "CAT",
+            "US1491231015",
+            "New York"
+          ],
+          [
+            "COIN",
+            "27:1",
+            "ARBCOM4603U2",
+            "COIN",
+            "US19260Q1076",
+            "NASDAQ"
+          ],
+          [
+            "COST",
+            "48:1",
+            "ARDEUT110863",
+            "COST",
+            "US22160K1051",
+            "NASDAQ GS"
+          ],
+          [
+            "CRM",
+            "18:1",
+            "ARBCOM4601J9",
+            "CRM",
+            "US79466L3024",
+            "New York"
+          ],
+          [
+            "CSCO",
+            "5:1",
+            "ARDEUT110095",
+            "CSCO",
+            "US17275R1023",
+            "NASDAQ GS"
+          ],
+          [
+            "CVX",
+            "16:1",
+            "ARDEUT110087",
+            "CVX",
+            "US1667641005",
+            "New York"
+          ],
+          [
+            "DEO",
+            "6:1",
+            "ARDEUT112505",
+            "DEO",
+            "US25243Q2057",
+            "New York"
+          ],
+          [
+            "DISN",
+            "12:1",
+            "ARDEUT110137",
+            "DIS",
+            "US2546871060",
+            "New York"
+          ],
+          [
+            "DOCU",
+            "22:1",
+            "ARBCOM4603H9",
+            "DOCU",
+            "US2561631068",
+            "NASDAQ GS"
+          ],
+          [
+            "FSLR",
+            "18:1",
+            "ARDEUT116126",
+            "FSLR",
+            "US3364331070",
+            "NASDAQ GS"
+          ],
+          [
+            "FXI",
+            "5:1",
+            "AR0033445195",
+            "FXI",
+            "US4642871846",
+            "NYSE Arca"
+          ],
+          [
+            "GE",
+            "8:1",
+            "ARDEUT110160",
+            "GE",
+            "US3696043013",
+            "New York"
+          ],
+          [
+            "GLOB",
+            "18:1",
+            "ARBCOM460150",
+            "GLOB",
+            "LU0974299876",
+            "New York"
+          ],
+          [
+            "GOOGL",
+            "58:1",
+            "ARDEUT116159",
+            "GOOGL",
+            "US02079K3059",
+            "NASDAQ GS"
+          ],
+          [
+            "GS",
+            "13:1",
+            "ARBCOM460119",
+            "GS",
+            "US38141G1040",
+            "New York"
+          ],
+          [
+            "GT",
+            "2:1",
+            "AR0539172129",
+            "GT",
+            "US3825501014",
+            "NASDAQ GS"
+          ],
+          [
+            "HD",
+            "32:1",
+            "ARDEUT111705",
+            "HD",
+            "US4370761029",
+            "New York"
+          ],
+          [
+            "HMY",
+            "1:1",
+            "ARDEUT115433",
+            "HMY",
+            "US4132163001",
+            "New York"
+          ],
+          [
+            "HPQ",
+            "1:1",
+            "ARDEUT110194",
+            "HPQ",
+            "US40434L1052",
+            "New York"
+          ],
+          [
+            "HWM",
+            "1:1",
+            "ARDEUT110020",
+            "HWM",
+            "US4432011082",
+            "New York"
+          ],
+          [
+            "IBB",
+            "27:1",
+            "AR0377480402",
+            "IBB",
+            "US4642875565",
+            "NASDAQ GM"
+          ],
+          [
+            "IBIT",
+            "10:1",
+            "AR0626566167",
+            "IBIT",
+            "US46438F1012",
+            "NASDAQ GM"
+          ],
+          [
+            "IBM",
+            "15:1",
+            "ARDEUT110202",
+            "IBM",
+            "US4592001014",
+            "New York"
+          ],
+          [
+            "IEUR",
+            "11:1",
+            "AR0405465953",
+            "IEUR",
+            "US46434V7385",
+            "NYSE Arca"
+          ],
+          [
+            "ING",
+            "3:1",
+            "ARDEUT111937",
+            "ING",
+            "US4568371037",
+            "New York"
+          ],
+          [
+            "INTC",
+            "5:1",
+            "ARDEUT110210",
+            "INTC",
+            "US4581401001",
+            "NASDAQ GS"
+          ],
+          [
+            "IVE",
+            "40:1",
+            "AR0864733115",
+            "IVE",
+            "US4642874089",
+            "NYSE Arca"
+          ],
+          [
+            "JD",
+            "4:1",
+            "ARBCOM4601Y8",
+            "JD",
+            "US47215P1066",
+            "NASDAQ GS"
+          ],
+          [
+            "JNJ",
+            "15:1",
+            "ARDEUT110236",
+            "JNJ",
+            "US4781601046",
+            "New York"
+          ],
+          [
+            "JPM",
+            "15:1",
+            "ARDEUT110244",
+            "JPM",
+            "US46625H1005",
+            "New York"
+          ],
+          [
+            "KO",
+            "5:1",
+            "ARDEUT110111",
+            "KO",
+            "US1912161007",
+            "New York"
+          ],
+          [
+            "LAC",
+            "1:1",
+            "AR0925694561",
+            "LAC",
+            "CA53681J1030",
+            "NYSE"
+          ],
+          [
+            "LLY",
+            "56:1",
+            "ARDEUT111192",
+            "LLY",
+            "US5324571083",
+            "New York"
+          ],
+          [
+            "LMT",
+            "20:1",
+            "ARDEUT111200",
+            "LMT",
+            "US5398301094",
+            "New York"
+          ],
+          [
+            "LRCX",
+            "56:1",
+            "ARBCOM4603X6",
+            "LRCX",
+            "US5128073062",
+            "NASDAQ"
+          ],
+          [
+            "MA",
+            "33:1",
+            "ARBCOM4603D8",
+            "MA",
+            "US57636Q1040",
+            "New York"
+          ],
+          [
+            "MCD",
+            "24:1",
+            "ARDEUT110269",
+            "MCD",
+            "US5801351017",
+            "New York"
+          ],
+          [
+            "MDLZ",
+            "15:1",
+            "AR0774942129",
+            "MDLZ",
+            "US6092071058",
+            "NASDAQ GS"
+          ],
+          [
+            "MDT",
+            "4:1",
+            "ARDEUT111283",
+            "MDT",
+            "IE00BTN1Y115",
+            "New York"
+          ],
+          [
+            "MELI",
+            "120:1",
+            "ARDEUT116175",
+            "MELI",
+            "US58733R1023",
+            "NASDAQ GS"
+          ],
+          [
+            "META",
+            "24:1",
+            "ARBCOM460168",
+            "META",
+            "US30303M1027",
+            "NASDAQ GS"
+          ],
+          [
+            "MMM",
+            "10:1",
+            "ARDEUT110293",
+            "MMM",
+            "US88579Y1010",
+            "New York"
+          ],
+          [
+            "MO",
+            "4:1",
+            "ARDEUT110327",
+            "MO",
+            "US02209S1033",
+            "New York"
+          ],
+          [
+            "MRK",
+            "5:1",
+            "ARDEUT110277",
+            "MRK",
+            "US58933Y1055",
+            "New York"
+          ],
+          [
+            "MRNA",
+            "19:1",
+            "AR0666228538",
+            "MRNA",
+            "US60770K1079",
+            "NASDAQ GS"
+          ],
+          [
+            "MRVL",
+            "14:1",
+            "AR0557997514",
+            "MRVL",
+            "US5738741041",
+            "NYSE"
+          ],
+          [
+            "MSFT",
+            "30:1",
+            "ARDEUT110285",
+            "MSFT",
+            "US5949181045",
+            "NASDAQ GS"
+          ],
+          [
+            "NEM",
+            "3:1",
+            "ARDEUT112570",
+            "NEM",
+            "US6516391066",
+            "New York"
+          ],
+          [
+            "NFLX",
+            "48:1",
+            "ARBCOM4601D2",
+            "NFLX",
+            "US64110L1061",
+            "NASDAQ GS"
+          ],
+          [
+            "NIO",
+            "4:1",
+            "ARBCOM4603R8",
+            "NIO",
+            "US62914V1061",
+            "NYSE"
+          ],
+          [
+            "NKE",
+            "12:1",
+            "ARDEUT111341",
+            "NKE",
+            "US6541061031",
+            "New York"
+          ],
+          [
+            "NU",
+            "2:1",
+            "AR0512295764",
+            "NU",
+            "KYG6683N1034",
+            "NYSE"
+          ],
+          [
+            "NVDA",
+            "24:1",
+            "ARBCOM460184",
+            "NVDA",
+            "US67066G1040",
+            "NASDAQ GS"
+          ],
+          [
+            "ORCL",
+            "3:1",
+            "ARDEUT111374",
+            "ORCL",
+            "US68389X1054",
+            "New York"
+          ],
+          [
+            "PAGS",
+            "3:1",
+            "AR0651353770",
+            "PAGS",
+            "KYG687071012",
+            "NASDAQ GM"
+          ],
+          [
+            "PBR",
+            "1:1",
+            "ARBCOM4602U4",
+            "PBR",
+            "US71654V4086",
+            "New York"
+          ],
+          [
+            "PCAR",
+            "3:1",
+            "ARDEUT111390",
+            "PCAR",
+            "US6937181088",
+            "NASDAQ GS"
+          ],
+          [
+            "PEP",
+            "18:1",
+            "ARDEUT111416",
+            "PEP",
+            "US7134481081",
+            "NASDAQ GS"
+          ],
+          [
+            "PFE",
+            "4:1",
+            "ARDEUT111424",
+            "PFE",
+            "US7170811035",
+            "New York"
+          ],
+          [
+            "PG",
+            "15:1",
+            "ARDEUT110335",
+            "PG",
+            "US7427181091",
+            "New York"
+          ],
+          [
+            "PLTR",
+            "3:1",
+            "AR0132889822",
+            "PLTR",
+            "US69608A1088",
+            "NASDAQ GS"
+          ],
+          [
+            "PYPL",
+            "8:1",
+            "ARBCOM4601S0",
+            "PYPL",
+            "US70450Y1038",
+            "NASDAQ GS"
+          ],
+          [
+            "QCOM",
+            "11:1",
+            "ARDEUT111457",
+            "QCOM",
+            "US7475251036",
+            "NASDAQ GS"
+          ],
+          [
+            "RACE",
+            "83:1",
+            "AR0227017768",
+            "RACE",
+            "NL0011585146",
+            "New York"
+          ],
+          [
+            "RIO",
+            "8:1",
+            "ARDEUT112638",
+            "RIO",
+            "US7672041008",
+            "New York"
+          ],
+          [
+            "RIOT",
+            "3:1",
+            "AR0375251839",
+            "RIOT",
+            "US7672921050",
+            "NASDAQ CM"
+          ],
+          [
+            "RTX",
+            "5:1",
+            "ARDEUT110384",
+            "RTX",
+            "US75513E1010",
+            "New York"
+          ],
+          [
+            "SAP",
+            "6:1",
+            "ARDEUT112034",
+            "SAP",
+            "US8030542042",
+            "New York"
+          ],
+          [
+            "SBUX",
+            "12:1",
+            "ARDEUT111481",
+            "SBUX",
+            "US8552441094",
+            "NASDAQ GS"
+          ],
+          [
+            "SE",
+            "32:1",
+            "ARBCOM4603S6",
+            "SE",
+            "US81141R1005",
+            "NYSE"
+          ],
+          [
+            "SHEL",
+            "2:1",
+            "ARDEUT112547",
+            "SHEL",
+            "US7802593050",
+            "New York"
+          ],
+          [
+            "SHOP",
+            "107:1",
+            "ARBCOM460341",
+            "SHOP",
+            "CA82509L1076",
+            "New York"
+          ],
+          [
+            "SNOW",
+            "30:1",
+            "ARBCOM460358",
+            "SNOW",
+            "US8334451098",
+            "New York"
+          ],
+          [
+            "SPCE",
+            "1:2",
+            "AR0212589896",
+            "SPCE",
+            "US92766K4031",
+            "New York"
+          ],
+          [
+            "SPOT",
+            "28:1",
+            "ARBCOM460366",
+            "SPOT",
+            "LU1778762911",
+            "New York"
+          ],
+          [
+            "STNE",
+            "3:1",
+            "AR0657424591",
+            "STNE",
+            "KYG851581069",
+            "NYSE"
+          ],
+          [
+            "SWKS",
+            "21:1",
+            "AR0061200025",
+            "SWKS",
+            "US83088M1027",
+            "NASDAQ GS"
+          ],
+          [
+            "T",
+            "3:1",
+            "ARDEUT111713",
+            "T",
+            "US00206R1023",
+            "New York"
+          ],
+          [
+            "TEN",
+            "1:1",
+            "ARBCOM4602S8",
+            "TS",
+            "US88031M1099",
+            "New York"
+          ],
+          [
+            "TM",
+            "15:1",
+            "ARDEUT112083",
+            "TM",
+            "US8923313071",
+            "New York"
+          ],
+          [
+            "TMUS",
+            "33:1",
+            "AR0964115726",
+            "TMUS",
+            "US8725901040",
+            "NASDAQ GS"
+          ],
+          [
+            "TSLA",
+            "15:1",
+            "ARBCOM4601K7",
+            "TSLA",
+            "US88160R1014",
+            "NASDAQ GS"
+          ],
+          [
+            "TSM",
+            "9:1",
+            "ARDEUT113016",
+            "TSM",
+            "US8740391003",
+            "New York"
+          ],
+          [
+            "UGP",
+            "1:1",
+            "ARBCOM4602C2",
+            "UGP",
+            "US90400P1012",
+            "New York"
+          ],
+          [
+            "UL",
+            "3:1",
+            "ARDEUT112091",
+            "UL",
+            "US9047677045",
+            "New York"
+          ],
+          [
+            "UNH",
+            "33:1",
+            "ARBCOM460390",
+            "UNH",
+            "US91324P1021",
+            "New York"
+          ],
+          [
+            "V",
+            "18:1",
+            "ARBCOM460127",
+            "V",
+            "US92826C8394",
+            "New York"
+          ],
+          [
+            "VALE",
+            "2:1",
+            "ARDEUT113925",
+            "VALE",
+            "US91912E1055",
+            "New York"
+          ],
+          [
+            "VEA",
+            "10:1",
+            "AR0810570678",
+            "VEA",
+            "US9219438580",
+            "NYSE Arca"
+          ],
+          [
+            "VIST",
+            "3:1",
+            "ARBCOM4602V2",
+            "VIST US",
+            "US92837L1098",
+            "New York"
+          ],
+          [
+            "VZ",
+            "4:1",
+            "ARDEUT112927",
+            "VZ",
+            "US92343V1044",
+            "New York"
+          ],
+          [
+            "WMT",
+            "18:1",
+            "ARDEUT110400",
+            "WMT",
+            "US9311421039",
+            "New York"
+          ],
+          [
+            "XLK",
+            "46:1",
+            "AR0824137712",
+            "XLK",
+            "US81369Y8030",
+            "NYSE Arca"
+          ],
+          [
+            "XLP",
+            "16:1",
+            "AR0887077425",
+            "XLP",
+            "US81369Y3080",
+            "NYSE Arca"
+          ],
+          [
+            "XLRE",
+            "9:1",
+            "AR0068390027",
+            "XLRE",
+            "US81369Y8600",
+            "NYSE Arca"
+          ],
+          [
+            "XLV",
+            "29:1",
+            "AR0216856044",
+            "XLV",
+            "US81369Y2090",
+            "NYSE Arca"
+          ],
+          [
+            "XOM",
+            "10:1",
+            "ARDEUT110152",
+            "XOM",
+            "US30231G1022",
+            "New York"
+          ],
+          [
+            "XP",
+            "4:1",
+            "ARBCOM4603Z1",
+            "XP",
+            "KYG982391099",
+            "NASDAQ"
+          ]
+        ],
+        "venue_columns": [
+          "byma_symbol",
+          "underlying_market",
+          "cedears_per_underlying"
+        ],
+        "venue_exact_symbol_matches": [
+          [
+            "AAL",
+            "NASDAQ",
+            "2:1"
+          ],
+          [
+            "AAP",
+            "NYSE",
+            "14:1"
+          ],
+          [
+            "AAPL",
+            "NASDAQ",
+            "20:1"
+          ],
+          [
+            "ABBV",
+            "NYSE",
+            "10:1"
+          ],
+          [
+            "ACN",
+            "NYSE",
+            "75:1"
+          ],
+          [
+            "ACWI",
+            "NASDAQ",
+            "26:1"
+          ],
+          [
+            "ADBE",
+            "NASDAQ",
+            "44:1"
+          ],
+          [
+            "ADGO",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "AI",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "ALAB",
+            "NASDAQ",
+            "44:1"
+          ],
+          [
+            "AMAT",
+            "NASDAQ",
+            "5:1"
+          ],
+          [
+            "AMD",
+            "NASDAQ",
+            "10:1"
+          ],
+          [
+            "AMGN",
+            "NASDAQ",
+            "30:1"
+          ],
+          [
+            "AMZN",
+            "NYSE",
+            "144:1"
+          ],
+          [
+            "ARKK",
+            "NYSE Arca",
+            "10:1"
+          ],
+          [
+            "ARM",
+            "NASDAQ",
+            "27:1"
+          ],
+          [
+            "ASML",
+            "NASDAQ GS",
+            "146:1"
+          ],
+          [
+            "ASTS",
+            "NASDAQ",
+            "15:1"
+          ],
+          [
+            "AVGO",
+            "NASDAQ",
+            "39:1"
+          ],
+          [
+            "AXP",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "B",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "BA",
+            "NYSE",
+            "24:1"
+          ],
+          [
+            "BA.C",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "BABA",
+            "NYSE",
+            "9:1"
+          ],
+          [
+            "BAK",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "BB",
+            "NASDAQ",
+            "3:1"
+          ],
+          [
+            "BBD",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "BHP",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "BIDU",
+            "NASDAQ",
+            "11:1"
+          ],
+          [
+            "BIOX",
+            "NYSE American",
+            "1:1"
+          ],
+          [
+            "BKNG",
+            "NASDAQ",
+            "700:1"
+          ],
+          [
+            "BMNR",
+            "NYSE",
+            "8:1"
+          ],
+          [
+            "BNG",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "BRKB",
+            "NYSE",
+            "22:1"
+          ],
+          [
+            "C",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "CAT",
+            "NYSE",
+            "20:1"
+          ],
+          [
+            "CEG",
+            "NASDAQ GS",
+            "45:1"
+          ],
+          [
+            "CIBR",
+            "NASDAQ GM",
+            "10:1"
+          ],
+          [
+            "CLS",
+            "NYSE",
+            "20:1"
+          ],
+          [
+            "COIN",
+            "NASDAQ",
+            "27:1"
+          ],
+          [
+            "COP",
+            "NYSE",
+            "25:1"
+          ],
+          [
+            "COPX",
+            "NYSE",
+            "14:1"
+          ],
+          [
+            "COST",
+            "NASDAQ",
+            "48:1"
+          ],
+          [
+            "CRM",
+            "NYSE",
+            "18:1"
+          ],
+          [
+            "CRWD",
+            "NASDAQ GS",
+            "79:1"
+          ],
+          [
+            "CRWV",
+            "NASDAQ",
+            "27:1"
+          ],
+          [
+            "CSCO",
+            "NASDAQ",
+            "5:1"
+          ],
+          [
+            "CSNA3",
+            "B3",
+            "1:1"
+          ],
+          [
+            "CVX",
+            "NYSE",
+            "16:1"
+          ],
+          [
+            "DELL",
+            "NYSE",
+            "74:1"
+          ],
+          [
+            "DEO",
+            "NYSE",
+            "6:1"
+          ],
+          [
+            "DIA",
+            "NYSE Arca",
+            "20:1"
+          ],
+          [
+            "DISN",
+            "NYSE",
+            "12:1"
+          ],
+          [
+            "DOCU",
+            "NASDAQ",
+            "22:1"
+          ],
+          [
+            "EEM",
+            "NYSE Arca",
+            "5:1"
+          ],
+          [
+            "EFA",
+            "NYSE",
+            "18:1"
+          ],
+          [
+            "ETHA",
+            "NASDAQ",
+            "5:1"
+          ],
+          [
+            "EWJ",
+            "NYSE Arca",
+            "14:1"
+          ],
+          [
+            "EWY",
+            "NYSE ARCA",
+            "50:1"
+          ],
+          [
+            "EWZ",
+            "NYSE Arca",
+            "2:1"
+          ],
+          [
+            "F",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "FSLR",
+            "NASDAQ",
+            "18:1"
+          ],
+          [
+            "FXI",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "GDX",
+            "NYSE",
+            "10:1"
+          ],
+          [
+            "GE",
+            "NYSE",
+            "8:1"
+          ],
+          [
+            "GEV",
+            "NYSE",
+            "180:1"
+          ],
+          [
+            "GLD",
+            "NYSE",
+            "50:1"
+          ],
+          [
+            "GLOB",
+            "NYSE",
+            "18:1"
+          ],
+          [
+            "GOOGL",
+            "NASDAQ",
+            "58:1"
+          ],
+          [
+            "GS",
+            "NYSE",
+            "13:1"
+          ],
+          [
+            "GT",
+            "NASDAQ",
+            "2:1"
+          ],
+          [
+            "HD",
+            "NYSE",
+            "32:1"
+          ],
+          [
+            "HMY",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "HPQ",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "HUT",
+            "NASDAQ GS",
+            "5:1"
+          ],
+          [
+            "HWM",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "IBB",
+            "NASDAQ",
+            "27:1"
+          ],
+          [
+            "IBIT",
+            "NASDAQ",
+            "10:1"
+          ],
+          [
+            "IBM",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "IEMG",
+            "NYSE",
+            "12:1"
+          ],
+          [
+            "IEUR",
+            "NYSE Arca",
+            "11:1"
+          ],
+          [
+            "ING",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "INTC",
+            "NASDAQ",
+            "5:1"
+          ],
+          [
+            "IREN",
+            "NASDAQ",
+            "12:1"
+          ],
+          [
+            "ITA",
+            "CBOE",
+            "50:1"
+          ],
+          [
+            "IVE",
+            "NYSE Arca",
+            "40:1"
+          ],
+          [
+            "IVV",
+            "NYSE",
+            "692:1"
+          ],
+          [
+            "IWM",
+            "NYSE Arca",
+            "10:1"
+          ],
+          [
+            "JD",
+            "NASDAQ",
+            "4:1"
+          ],
+          [
+            "JMIA",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "JNJ",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "JPM",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "KEEL",
+            "NASDAQ GM",
+            "1:5"
+          ],
+          [
+            "KO",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "LAC",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "LLY",
+            "NYSE",
+            "56:1"
+          ],
+          [
+            "LMT",
+            "NYSE",
+            "20:1"
+          ],
+          [
+            "LRCX",
+            "NASDAQ",
+            "56:1"
+          ],
+          [
+            "MA",
+            "NYSE",
+            "33:1"
+          ],
+          [
+            "MCD",
+            "NYSE",
+            "24:1"
+          ],
+          [
+            "MDLZ",
+            "NASDAQ",
+            "15:1"
+          ],
+          [
+            "MDT",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "MELI",
+            "NASDAQ",
+            "120:1"
+          ],
+          [
+            "META",
+            "NASDAQ",
+            "24:1"
+          ],
+          [
+            "MMM",
+            "NYSE",
+            "10:1"
+          ],
+          [
+            "MO",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "MP",
+            "NYSE",
+            "10:1"
+          ],
+          [
+            "MRK",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "MRNA",
+            "NASDAQ",
+            "19:1"
+          ],
+          [
+            "MRVL",
+            "NASDAQ",
+            "14:1"
+          ],
+          [
+            "MSFT",
+            "NASDAQ",
+            "30:1"
+          ],
+          [
+            "MSTR",
+            "NASDAQ GS",
+            "20:1"
+          ],
+          [
+            "MU",
+            "NASDAQ GS",
+            "5:1"
+          ],
+          [
+            "NBIS",
+            "NASDAQ GS",
+            "27:1"
+          ],
+          [
+            "NEM",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "NFLX",
+            "NASDAQ",
+            "48:1"
+          ],
+          [
+            "NIO",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "NKE",
+            "NYSE",
+            "12:1"
+          ],
+          [
+            "NOW",
+            "NYSE",
+            "172:1"
+          ],
+          [
+            "NU",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "NVDA",
+            "NASDAQ",
+            "24:1"
+          ],
+          [
+            "O",
+            "NYSE",
+            "13:1"
+          ],
+          [
+            "OKLO",
+            "NYSE",
+            "28:1"
+          ],
+          [
+            "ORCL",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "PAGS",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "PANW",
+            "NASDAQ GS",
+            "50:1"
+          ],
+          [
+            "PBR",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "PCAR",
+            "NASDAQ",
+            "3:1"
+          ],
+          [
+            "PEP",
+            "NASDAQ",
+            "18:1"
+          ],
+          [
+            "PFE",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "PG",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "PLTR",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "PSQ",
+            "NYSE Arca",
+            "8:1"
+          ],
+          [
+            "PYPL",
+            "NASDAQ",
+            "8:1"
+          ],
+          [
+            "QCOM",
+            "NASDAQ",
+            "11:1"
+          ],
+          [
+            "QQQ",
+            "NASDAQ",
+            "20:1"
+          ],
+          [
+            "RACE",
+            "NYSE",
+            "83:1"
+          ],
+          [
+            "RBLX",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "RGTI",
+            "NASDAQ CM",
+            "2:1"
+          ],
+          [
+            "RIO",
+            "NYSE",
+            "8:1"
+          ],
+          [
+            "RIOT",
+            "NASDAQ",
+            "3:1"
+          ],
+          [
+            "RKLB",
+            "NASDAQ",
+            "12:1"
+          ],
+          [
+            "RSP",
+            "NYSE ARCA",
+            "30:1"
+          ],
+          [
+            "RTX",
+            "NYSE",
+            "5:1"
+          ],
+          [
+            "SAP",
+            "NYSE",
+            "6:1"
+          ],
+          [
+            "SATL",
+            "NASDAQ GS",
+            "1:1"
+          ],
+          [
+            "SBUX",
+            "NASDAQ",
+            "12:1"
+          ],
+          [
+            "SE",
+            "NYSE",
+            "32:1"
+          ],
+          [
+            "SH",
+            "NYSE",
+            "8:1"
+          ],
+          [
+            "SHEL",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "SHOP",
+            "NYSE",
+            "107:1"
+          ],
+          [
+            "SKHY",
+            "NASDAQ GS",
+            "25:1"
+          ],
+          [
+            "SLV",
+            "NYSE Arca",
+            "6:1"
+          ],
+          [
+            "SMH",
+            "NASDAQ",
+            "50:1"
+          ],
+          [
+            "SNDK",
+            "NASDAQ GS",
+            "170:1"
+          ],
+          [
+            "SNOW",
+            "NYSE",
+            "30:1"
+          ],
+          [
+            "SPCE",
+            "NYSE",
+            "1:2"
+          ],
+          [
+            "SPCX",
+            "NASDAQ GS",
+            "50:1"
+          ],
+          [
+            "SPOT",
+            "NYSE",
+            "28:1"
+          ],
+          [
+            "SPXL",
+            "NYSE Arca",
+            "25:1"
+          ],
+          [
+            "SPY",
+            "NYSE Arca",
+            "60:1"
+          ],
+          [
+            "STNE",
+            "NASDAQ",
+            "3:1"
+          ],
+          [
+            "SWKS",
+            "NASDAQ",
+            "21:1"
+          ],
+          [
+            "T",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "TEN",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "TM",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "TMUS",
+            "NASDAQ",
+            "33:1"
+          ],
+          [
+            "TQQQ",
+            "NASDAQ",
+            "25:1"
+          ],
+          [
+            "TSLA",
+            "NASDAQ",
+            "15:1"
+          ],
+          [
+            "TSM",
+            "NYSE",
+            "9:1"
+          ],
+          [
+            "UBER",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "UGP",
+            "NYSE",
+            "1:1"
+          ],
+          [
+            "UL",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "UNH",
+            "NYSE",
+            "33:1"
+          ],
+          [
+            "URA",
+            "NYSE Arca",
+            "5:1"
+          ],
+          [
+            "USO",
+            "NYSE",
+            "15:1"
+          ],
+          [
+            "V",
+            "NYSE",
+            "18:1"
+          ],
+          [
+            "VALE",
+            "NYSE",
+            "2:1"
+          ],
+          [
+            "VEA",
+            "NYSE Arca",
+            "10:1"
+          ],
+          [
+            "VIG",
+            "NYSE Arca",
+            "39:1"
+          ],
+          [
+            "VIST",
+            "NYSE",
+            "3:1"
+          ],
+          [
+            "VST",
+            "NYSE",
+            "26:1"
+          ],
+          [
+            "VXX",
+            "CBOE",
+            "5:1"
+          ],
+          [
+            "VZ",
+            "NYSE",
+            "4:1"
+          ],
+          [
+            "WDC",
+            "NASDAQ GS",
+            "92:1"
+          ],
+          [
+            "WMT",
+            "NYSE",
+            "18:1"
+          ],
+          [
+            "XLE",
+            "NYSE Arca",
+            "2:1"
+          ],
+          [
+            "XLF",
+            "NYSE Arca",
+            "2:1"
+          ],
+          [
+            "XLK",
+            "NYSE Arca",
+            "46:1"
+          ],
+          [
+            "XLP",
+            "NYSE Arca",
+            "16:1"
+          ],
+          [
+            "XLRE",
+            "NYSE Arca",
+            "9:1"
+          ],
+          [
+            "XLV",
+            "NYSE Arca",
+            "29:1"
+          ],
+          [
+            "XOM",
+            "NYSE",
+            "10:1"
+          ],
+          [
+            "XP",
+            "NASDAQ",
+            "4:1"
+          ],
+          [
+            "XPEV",
+            "New York",
+            "4:1"
+          ],
+          [
+            "XROX",
+            "NYSE",
+            "1:1"
+          ]
+        ],
+        "verified_ratio_tickers": 199,
+        "supplemented_exact_tickers": {
+          "CORN": {
+            "underlying_market": "NYSE Arca",
+            "ratio": "4:1",
+            "venue_source": "https://cdn.prod.website-files.com/6697a441a50c6b926e1972e0/6ab2a2889b5ecd166f88f930_2026-09-16-BYMA-CEDEARs.pdf",
+            "current_instrument_reference": "IOL_MCP_ASSET_INFO_2026_12_04",
+            "source_pdf_sha256": "b22f0f65c7f4edd13168b212710379b7c35b5a04149a4ba8b2ee81373276a042"
+          },
+          "EMBJ": {
+            "underlying_market": "NYSE",
+            "ratio": "1:1",
+            "previous_ticker": "ERJ",
+            "cedear_isin": "ARBCOM460291",
+            "adr_isin": "US29082A1079",
+            "issuer_notice": "https://www.comafi.com.ar/custodiaglobal/Multimedios/pdfs/16843.pdf?v=3",
+            "current_instrument_reference": "IOL_MCP_ASSET_INFO_2026_12_04"
+          },
+          "XLU": {
+            "underlying_market": "NYSE Arca",
+            "ratio": "15:1",
+            "cedear_isin": "AR0449817581",
+            "underlying_isin": "US81369Y8865",
+            "issuer_source": "https://cajadevalores.com.ar/Servicios/Cedears",
+            "venue_document_conflict": "El PDF de BYMA repite XLU para Utilities Select Sector SPDR Fund y First Trust NASDAQ Cybersecurity. Caja identifica al segundo como CIBR."
+          }
+        },
+        "unresolved_tickers": [],
+        "ratio_conflicts": []
+      },
+      "entry_status": "PAPER_RUNTIME_DECISIONS_OBSERVED",
+      "decision_conditions_observed": [
+        "COLD_DISCOVERY_NO_SIGNAL_BUDGET",
+        "CEDEAR_UNDERLYING_US_PREOPEN",
+        "SIGNAL_WARMUP",
+        "SIGNAL_EVENT_SPAN_INSUFFICIENT"
+      ],
+      "scanner_variants": 451,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 1372,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 0,
+          "count": 696,
+          "state": "OBSERVED_SHADOW"
+        },
+        {
+          "can_simulate": 0,
+          "count": 456,
+          "state": "STALE"
+        }
+      ],
+      "decision_records_in_trace": 354
+    },
+    "BONOS": {
+      "variants": [
+        {
+          "identity": [
+            "AL30",
+            "BONOS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://www.argentina.gob.ar/normativa/341172_res381-1_pdf/archivo",
+          "issuer_maturity_date": "2030-07-09",
+          "quote": {
+            "trade_at": "2026-12-04T14:59:12-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": "0.01",
+          "indicative_price_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "RECONCILED_PROVIDER_CALCULATION",
+            "reason": "",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {
+            "payment_currency": "USD",
+            "source_calculated_at": "2026-12-04T14:53:49.357617-03:00",
+            "analytics_calculated_at": "2026-12-04T14:53:49.357617-03:00",
+            "simulation_calculated_at": "2026-12-04T14:58:13.363116-03:00",
+            "nominal_unit": "CASH_PER_NOMINAL"
+          },
+          "provider_calculated_flows_per_nominal": [
+            {
+              "payment_date": "2027-01-11",
+              "amount": "0.0824",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-07-12",
+              "amount": "0.0821",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-01-10",
+              "amount": "0.0842",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-07-10",
+              "amount": "0.0835",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-01-10",
+              "amount": "0.0828",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-07-09",
+              "amount": "0.0821",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-01-09",
+              "amount": "0.0814",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-07-09",
+              "amount": "0.0807",
+              "currency": "USD"
+            }
+          ],
+          "one_nominal_simulation_available": true,
+          "entry_authority": false
+        },
+        {
+          "identity": [
+            "AL35",
+            "BONOS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://www.argentina.gob.ar/normativa/341172_res381-1_pdf/archivo",
+          "issuer_maturity_date": "2035-07-09",
+          "quote": {
+            "trade_at": "2026-12-04T14:58:01-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": "0.01",
+          "indicative_price_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "RECONCILED_PROVIDER_CALCULATION",
+            "reason": "",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {
+            "payment_currency": "USD",
+            "source_calculated_at": "2026-12-04T14:58:02.329755-03:00",
+            "analytics_calculated_at": "2026-12-04T14:58:02.329755-03:00",
+            "simulation_calculated_at": "2026-12-04T15:02:06.280359-03:00",
+            "nominal_unit": "CASH_PER_NOMINAL"
+          },
+          "provider_calculated_flows_per_nominal": [
+            {
+              "payment_date": "2027-01-09",
+              "amount": "0.020625",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-07-09",
+              "amount": "0.020625",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-01-09",
+              "amount": "0.02375",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-07-09",
+              "amount": "0.02375",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-01-09",
+              "amount": "0.025",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-07-09",
+              "amount": "0.025",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-01-09",
+              "amount": "0.025",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-07-09",
+              "amount": "0.025",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2031-01-09",
+              "amount": "0.125",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2031-07-09",
+              "amount": "0.1225",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2032-01-09",
+              "amount": "0.12",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2032-07-09",
+              "amount": "0.1175",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2033-01-09",
+              "amount": "0.115",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2033-07-09",
+              "amount": "0.1125",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2034-01-09",
+              "amount": "0.11",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2034-07-09",
+              "amount": "0.1075",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2035-01-09",
+              "amount": "0.105",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2035-07-09",
+              "amount": "0.1025",
+              "currency": "USD"
+            }
+          ],
+          "one_nominal_simulation_available": true,
+          "entry_authority": false
+        },
+        {
+          "identity": [
+            "AO29",
+            "BONOS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://www.argentina.gob.ar/normativa/nacional/norma-427741/texto",
+          "issuer_maturity_date": "2029-10-31",
+          "quote": {
+            "trade_at": "2026-12-04T14:58:55-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": "0.01",
+          "indicative_price_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "RECONCILED_PROVIDER_CALCULATION",
+            "reason": "",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {
+            "payment_currency": "USD",
+            "source_calculated_at": "2026-12-04T14:57:52.222038-03:00",
+            "analytics_calculated_at": "2026-12-04T14:57:52.222038-03:00",
+            "simulation_calculated_at": "2026-12-04T15:02:06.232666-03:00",
+            "nominal_unit": "CASH_PER_NOMINAL"
+          },
+          "provider_calculated_flows_per_nominal": [
+            {
+              "payment_date": "2026-12-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-01-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-02-26",
+              "amount": "0.0045",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-03-31",
+              "amount": "0.005833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-04-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-05-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-06-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-07-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-08-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-09-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-10-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-11-30",
+              "amount": "0.005166666666666667",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-12-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-01-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-02-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-03-31",
+              "amount": "0.005333333333333333",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-04-28",
+              "amount": "0.004666666666666667",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-05-31",
+              "amount": "0.0055",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-06-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-07-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-08-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-09-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-10-31",
+              "amount": "0.005333333333333333",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-11-30",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-12-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-01-31",
+              "amount": "0.005333333333333333",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-02-28",
+              "amount": "0.004666666666666667",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-03-28",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-04-30",
+              "amount": "0.005333333333333333",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-05-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-06-29",
+              "amount": "0.004833333333333334",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-07-31",
+              "amount": "0.005333333333333333",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-08-31",
+              "amount": "0.005",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-09-28",
+              "amount": "0.004666666666666667",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-10-31",
+              "amount": "1.0055",
+              "currency": "USD"
+            }
+          ],
+          "one_nominal_simulation_available": true,
+          "entry_authority": false
+        }
+      ],
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "FI_EVIDENCE_RELEASE_PIN_MISSING",
+        "IOL_NATIVE_PRICE_AND_DEPTH_POLICY",
+        "INDEPENDENT_OOS_VALIDATION_PER_IDENTITY"
+      ],
+      "scanner_variants": 3,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 2515,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 1,
+          "count": 3,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 0,
+          "count": 428,
+          "state": "OBSERVED_SHADOW"
+        },
+        {
+          "can_simulate": 0,
+          "count": 172,
+          "state": "STALE"
+        }
+      ],
+      "decision_records_in_trace": 5
+    },
+    "LETRAS": {
+      "variants": [
+        {
+          "identity": [
+            "D15E7",
+            "LETRAS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://www.boletinoficial.gov.ar/detalleAviso/primera/345289/20260731",
+          "issuer_maturity_date": "2027-01-15",
+          "quote": {
+            "trade_at": "2026-12-04T14:56:40-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": "0.01",
+          "indicative_price_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "NO_VERIFICADO",
+            "reason": "FLOW_EVIDENCE_INCOMPLETE",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {},
+          "provider_calculated_flows_per_nominal": [],
+          "one_nominal_simulation_available": true,
+          "entry_authority": false,
+          "issuer_nominal_currency": "USD",
+          "issuer_minimum_original_nominal": "1",
+          "issuer_payment_currency": "ARS",
+          "issuer_coupon": "ZERO_COUPON",
+          "issuer_redemption_formula": "USD_VNO_TIMES_BCRA_A3500_THIRD_BUSINESS_DAY_BEFORE_PAYMENT"
+        },
+        {
+          "identity": [
+            "D29E7",
+            "LETRAS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://www.argentina.gob.ar/normativa/nacional/norma-432398/texto",
+          "issuer_maturity_date": "2027-01-29",
+          "quote": {
+            "trade_at": "2026-12-04T14:56:53-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": null,
+          "indicative_price_policy": null,
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "NO_VERIFICADO",
+            "reason": "FLOW_EVIDENCE_INCOMPLETE",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {},
+          "provider_calculated_flows_per_nominal": [],
+          "one_nominal_simulation_available": false,
+          "entry_authority": false,
+          "issuer_nominal_currency": "USD",
+          "issuer_minimum_original_nominal": "1",
+          "issuer_payment_currency": "ARS",
+          "issuer_coupon": "ZERO_COUPON",
+          "issuer_redemption_formula": "USD_VNO_TIMES_BCRA_A3500_THIRD_BUSINESS_DAY_BEFORE_PAYMENT"
+        }
+      ],
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "EXACT_PROVIDER_IDENTITY_IN_PAPER_CATALOG",
+        "IOL_NATIVE_PRICE_AND_DEPTH_POLICY",
+        "INDEPENDENT_OOS_VALIDATION_PER_IDENTITY",
+        "NATIVE_REDEMPTION_EVIDENCE"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 39,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 0,
+          "count": 3,
+          "state": "OBSERVED_SHADOW"
+        },
+        {
+          "can_simulate": 0,
+          "count": 17,
+          "state": "STALE"
+        }
+      ],
+      "decision_records_in_trace": 0
+    },
+    "OBLIGACIONES": {
+      "variants": [
+        {
+          "identity": [
+            "YMCJO",
+            "OBLIGACIONES",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "issuer_source": "https://edicion.ypf.com/inversoresaccionistas/TitulosDeDeuda/Lists/TitulosDeDeuda/Attachments/77/Clase-XVIII-Aviso-de-Resultados-2021Feb11.pdf",
+          "issuer_maturity_date": "2033-09-30",
+          "quote": {
+            "trade_at": "2026-12-04T14:48:18-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 100,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          },
+          "indicative_price_cash_multiplier": "0.01",
+          "indicative_price_policy": "ONE_NOMINAL_SIMULATION_UNIT",
+          "broker_market_quantity_step": "NO_VERIFICADO",
+          "broker_market_minimum_quantity": "NO_VERIFICADO",
+          "provider_flow_check": {
+            "status": "RECONCILED_PROVIDER_CALCULATION",
+            "reason": "",
+            "entry_authority": false,
+            "contractual_authority": "ISSUER_TERMS_NOT_VERIFIED",
+            "market_quote_freshness": "NO_VERIFICADO"
+          },
+          "provider_flow_measure": {
+            "payment_currency": "USD",
+            "source_calculated_at": "2026-12-04T14:48:20.925535-03:00",
+            "analytics_calculated_at": "2026-12-04T14:48:20.925535-03:00",
+            "simulation_calculated_at": "2026-12-04T14:58:13.292809-03:00",
+            "nominal_unit": "CASH_PER_NOMINAL"
+          },
+          "provider_calculated_flows_per_nominal": [
+            {
+              "payment_date": "2027-03-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2027-09-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-03-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2028-09-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-03-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2029-09-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-03-30",
+              "amount": "0.035",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2030-09-30",
+              "amount": "0.285",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2031-03-30",
+              "amount": "0.02625",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2031-09-30",
+              "amount": "0.21375",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2032-03-30",
+              "amount": "0.0196875",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2032-09-30",
+              "amount": "0.1602875",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2033-03-30",
+              "amount": "0.0147665",
+              "currency": "USD"
+            },
+            {
+              "payment_date": "2033-09-30",
+              "amount": "0.4366665",
+              "currency": "USD"
+            }
+          ],
+          "one_nominal_simulation_available": true,
+          "entry_authority": false
+        }
+      ],
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "EXACT_PROVIDER_IDENTITY_IN_PAPER_CATALOG",
+        "IOL_NATIVE_PRICE_AND_DEPTH_POLICY",
+        "INDEPENDENT_OOS_VALIDATION_PER_IDENTITY"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 5190,
+          "state": "PAUSED_EXPLICIT"
+        }
+      ],
+      "decision_records_in_trace": 0
+    },
+    "ETFS": {
+      "variants": [
+        {
+          "identity": [
+            "MERV",
+            "ETFS",
+            "BYMA",
+            "ARS",
+            "INMEDIATA"
+          ],
+          "quote": {
+            "trade_at": "2026-12-04T14:39:04-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 1,
+            "bid_levels": 3,
+            "ask_levels": 3,
+            "book_provider_clock": "NO_VERIFICADO"
+          }
+        },
+        {
+          "identity": [
+            "MERV",
+            "ETFS",
+            "BYMA",
+            "ARS",
+            "A-24HS"
+          ],
+          "quote": {
+            "trade_at": "2026-12-04T14:52:07-03:00",
+            "trade_currency": "ARS",
+            "display_units_per_lot": 1,
+            "bid_levels": 5,
+            "ask_levels": 5,
+            "book_provider_clock": "NO_VERIFICADO"
+          }
+        }
+      ],
+      "fund_information": "https://www.fondosfima.com.ar/es/etf",
+      "broker_product": "https://www.invertironline.com/productos/etf-merval",
+      "published_broker_tariffs": "https://www.invertironline.com/Servicios/Tarifas",
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "IOL_ETF_EXECUTION_TARIFF_UNVERIFIED"
+      ],
+      "scanner_variants": 2,
+      "ledger_catalog_counts": [],
+      "decision_records_in_trace": 0
+    },
+    "OPCIONES": {
+      "reference": {
+        "listing_and_clearing": "https://www.byma.com.ar/productos/productos-financieros/opciones",
+        "venue_premium_settlement": "INMEDIATA",
+        "venue_standard_contract_units": {
+          "ACCIONES": 100,
+          "CEDEARS": 10,
+          "BONOS": 1000
+        },
+        "venue_series_listings": {
+          "19035": {
+            "url": "https://www.byma.com.ar/comunicados/series-de-opciones-19035",
+            "source_pdf_sha256": "e42cedded6e931907aff5d821034721c60fa94385118fa1990b4a2128004261b"
+          },
+          "19039": {
+            "url": "https://www.byma.com.ar/comunicados/series-de-opciones-19039",
+            "source_pdf_sha256": "471ff659f7d13be926bf6cdd7a5a552bc9ec26169c7ff70211187edfcff1c2c4"
+          },
+          "19040": {
+            "url": "https://www.byma.com.ar/comunicados/series-de-opciones-19040",
+            "source_pdf_sha256": "882990e7bffedf73dc4a40b66592411c4c7f241efd469567302521b284093a98"
+          },
+          "19044": {
+            "url": "https://www.byma.com.ar/comunicados/series-de-opciones-19044",
+            "source_pdf_sha256": "fd36cab7cf82d6b69e7f2b296240ca06d403d95daa659d9a49e4b0ef452d4856"
+          },
+          "19046": {
+            "url": "https://www.byma.com.ar/comunicados/series-de-opciones-19046",
+            "source_pdf_sha256": "78c9bab417ea9b676838a2e8f984a16edb5897f34724493843c7f54705ec488e"
+          }
+        },
+        "counts_by_underlying": {
+          "GGAL": {
+            "series": 156,
+            "two_sided_observations": 116,
+            "byma_listings_crosschecked": 48
+          },
+          "YPFD": {
+            "series": 138,
+            "two_sided_observations": 78,
+            "byma_listings_crosschecked": 40
+          },
+          "PAMP": {
+            "series": 52,
+            "two_sided_observations": 11,
+            "byma_listings_crosschecked": 0
+          }
+        },
+        "columns": [
+          "series",
+          "underlying",
+          "right",
+          "strike",
+          "expires_at",
+          "iol_two_sided_observation",
+          "byma_listing_notice"
+        ],
+        "series_observations": [
+          [
+            "GFGC2400DI",
+            "GGAL",
+            "CALL",
+            2400,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2400DI",
+            "GGAL",
+            "PUT",
+            2400,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2500DI",
+            "GGAL",
+            "CALL",
+            2500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2500DI",
+            "GGAL",
+            "PUT",
+            2500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2600DI",
+            "GGAL",
+            "CALL",
+            2600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2600DI",
+            "GGAL",
+            "PUT",
+            2600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2700DI",
+            "GGAL",
+            "CALL",
+            2700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2700DI",
+            "GGAL",
+            "PUT",
+            2700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2800DI",
+            "GGAL",
+            "CALL",
+            2800,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2800DI",
+            "GGAL",
+            "PUT",
+            2800,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2900DI",
+            "GGAL",
+            "CALL",
+            2900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2900DI",
+            "GGAL",
+            "PUT",
+            2900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC3000DI",
+            "GGAL",
+            "CALL",
+            3000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV3000DI",
+            "GGAL",
+            "PUT",
+            3000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19046"
+          ],
+          [
+            "GFGV3200DI",
+            "GGAL",
+            "PUT",
+            3200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19039"
+          ],
+          [
+            "GFGC3200DI",
+            "GGAL",
+            "CALL",
+            3200,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGV3400DI",
+            "GGAL",
+            "PUT",
+            3400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19039"
+          ],
+          [
+            "GFGC3400DI",
+            "GGAL",
+            "CALL",
+            3400,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGC3600DI",
+            "GGAL",
+            "CALL",
+            3600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19039"
+          ],
+          [
+            "GFGV3600DI",
+            "GGAL",
+            "PUT",
+            3600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19039"
+          ],
+          [
+            "GFGC3800DI",
+            "GGAL",
+            "CALL",
+            3800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGV3800DI",
+            "GGAL",
+            "PUT",
+            3800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGV4000DI",
+            "GGAL",
+            "PUT",
+            4000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGC4000DI",
+            "GGAL",
+            "CALL",
+            4000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGV4200DI",
+            "GGAL",
+            "PUT",
+            4200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4200DI",
+            "GGAL",
+            "CALL",
+            4200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV4400DI",
+            "GGAL",
+            "PUT",
+            4400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4400DI",
+            "GGAL",
+            "CALL",
+            4400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV4600DI",
+            "GGAL",
+            "PUT",
+            4600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4600DI",
+            "GGAL",
+            "CALL",
+            4600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV4800DI",
+            "GGAL",
+            "PUT",
+            4800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4800DI",
+            "GGAL",
+            "CALL",
+            4800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5000DI",
+            "GGAL",
+            "CALL",
+            5000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5000DI",
+            "GGAL",
+            "PUT",
+            5000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5200DI",
+            "GGAL",
+            "CALL",
+            5200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5200DI",
+            "GGAL",
+            "PUT",
+            5200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5400DI",
+            "GGAL",
+            "CALL",
+            5400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5400DI",
+            "GGAL",
+            "PUT",
+            5400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5600DI",
+            "GGAL",
+            "CALL",
+            5600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5600DI",
+            "GGAL",
+            "PUT",
+            5600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5800DI",
+            "GGAL",
+            "CALL",
+            5800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5800DI",
+            "GGAL",
+            "PUT",
+            5800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6000DI",
+            "GGAL",
+            "CALL",
+            6000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6000DI",
+            "GGAL",
+            "PUT",
+            6000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6200DI",
+            "GGAL",
+            "PUT",
+            6200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6200DI",
+            "GGAL",
+            "CALL",
+            6200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6400DI",
+            "GGAL",
+            "CALL",
+            6400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6400DI",
+            "GGAL",
+            "PUT",
+            6400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6600DI",
+            "GGAL",
+            "CALL",
+            6600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6600DI",
+            "GGAL",
+            "PUT",
+            6600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6800DI",
+            "GGAL",
+            "CALL",
+            6800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6800DI",
+            "GGAL",
+            "PUT",
+            6800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7000DI",
+            "GGAL",
+            "PUT",
+            7000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7000DI",
+            "GGAL",
+            "CALL",
+            7000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7200DI",
+            "GGAL",
+            "PUT",
+            7200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7200DI",
+            "GGAL",
+            "CALL",
+            7200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7400DI",
+            "GGAL",
+            "PUT",
+            7400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7400DI",
+            "GGAL",
+            "CALL",
+            7400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7600DI",
+            "GGAL",
+            "CALL",
+            7600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7600DI",
+            "GGAL",
+            "PUT",
+            7600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7800DI",
+            "GGAL",
+            "PUT",
+            7800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7800DI",
+            "GGAL",
+            "CALL",
+            7800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8000DI",
+            "GGAL",
+            "CALL",
+            8000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8000DI",
+            "GGAL",
+            "PUT",
+            8000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8300DI",
+            "GGAL",
+            "CALL",
+            8300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8300DI",
+            "GGAL",
+            "PUT",
+            8300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8600DI",
+            "GGAL",
+            "CALL",
+            8600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8600DI",
+            "GGAL",
+            "PUT",
+            8600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8900DI",
+            "GGAL",
+            "PUT",
+            8900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8900DI",
+            "GGAL",
+            "CALL",
+            8900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC9200DI",
+            "GGAL",
+            "CALL",
+            9200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV9200DI",
+            "GGAL",
+            "PUT",
+            9200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC9500DI",
+            "GGAL",
+            "CALL",
+            9500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV9500DI",
+            "GGAL",
+            "PUT",
+            9500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC9900DI",
+            "GGAL",
+            "CALL",
+            9900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV9900DI",
+            "GGAL",
+            "PUT",
+            9900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC10300D",
+            "GGAL",
+            "CALL",
+            10300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV10300D",
+            "GGAL",
+            "PUT",
+            10300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV10700D",
+            "GGAL",
+            "PUT",
+            10700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC10700D",
+            "GGAL",
+            "CALL",
+            10700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV11100D",
+            "GGAL",
+            "PUT",
+            11100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC11100D",
+            "GGAL",
+            "CALL",
+            11100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC2400FE",
+            "GGAL",
+            "CALL",
+            2400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2400FE",
+            "GGAL",
+            "PUT",
+            2400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2500FE",
+            "GGAL",
+            "CALL",
+            2500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2500FE",
+            "GGAL",
+            "PUT",
+            2500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2600FE",
+            "GGAL",
+            "CALL",
+            2600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2600FE",
+            "GGAL",
+            "PUT",
+            2600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2700FE",
+            "GGAL",
+            "CALL",
+            2700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2700FE",
+            "GGAL",
+            "PUT",
+            2700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2800FE",
+            "GGAL",
+            "CALL",
+            2800,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2800FE",
+            "GGAL",
+            "PUT",
+            2800,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC2900FE",
+            "GGAL",
+            "CALL",
+            2900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV2900FE",
+            "GGAL",
+            "PUT",
+            2900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGC3000FE",
+            "GGAL",
+            "CALL",
+            3000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV3000FE",
+            "GGAL",
+            "PUT",
+            3000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19046"
+          ],
+          [
+            "GFGV3200FE",
+            "GGAL",
+            "PUT",
+            3200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGC3200FE",
+            "GGAL",
+            "CALL",
+            3200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGV3400FE",
+            "GGAL",
+            "PUT",
+            3400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGC3400FE",
+            "GGAL",
+            "CALL",
+            3400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGC3600FE",
+            "GGAL",
+            "CALL",
+            3600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19039"
+          ],
+          [
+            "GFGV3600FE",
+            "GGAL",
+            "PUT",
+            3600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            "19039"
+          ],
+          [
+            "GFGV3800FE",
+            "GGAL",
+            "PUT",
+            3800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGC3800FE",
+            "GGAL",
+            "CALL",
+            3800,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19035"
+          ],
+          [
+            "GFGV4000FE",
+            "GGAL",
+            "PUT",
+            4000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGC4000FE",
+            "GGAL",
+            "CALL",
+            4000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            "19035"
+          ],
+          [
+            "GFGV4200FE",
+            "GGAL",
+            "PUT",
+            4200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4200FE",
+            "GGAL",
+            "CALL",
+            4200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV4400FE",
+            "GGAL",
+            "PUT",
+            4400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4400FE",
+            "GGAL",
+            "CALL",
+            4400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV4600FE",
+            "GGAL",
+            "PUT",
+            4600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4600FE",
+            "GGAL",
+            "CALL",
+            4600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "GFGV4800FE",
+            "GGAL",
+            "PUT",
+            4800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC4800FE",
+            "GGAL",
+            "CALL",
+            4800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5000FE",
+            "GGAL",
+            "CALL",
+            5000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5000FE",
+            "GGAL",
+            "PUT",
+            5000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5200FE",
+            "GGAL",
+            "CALL",
+            5200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5200FE",
+            "GGAL",
+            "PUT",
+            5200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5400FE",
+            "GGAL",
+            "CALL",
+            5400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5400FE",
+            "GGAL",
+            "PUT",
+            5400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5600FE",
+            "GGAL",
+            "CALL",
+            5600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5600FE",
+            "GGAL",
+            "PUT",
+            5600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV5800FE",
+            "GGAL",
+            "PUT",
+            5800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC5800FE",
+            "GGAL",
+            "CALL",
+            5800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6000FE",
+            "GGAL",
+            "PUT",
+            6000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6000FE",
+            "GGAL",
+            "CALL",
+            6000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6200FE",
+            "GGAL",
+            "CALL",
+            6200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6200FE",
+            "GGAL",
+            "PUT",
+            6200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6400FE",
+            "GGAL",
+            "PUT",
+            6400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6400FE",
+            "GGAL",
+            "CALL",
+            6400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6600FE",
+            "GGAL",
+            "CALL",
+            6600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6600FE",
+            "GGAL",
+            "PUT",
+            6600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC6800FE",
+            "GGAL",
+            "CALL",
+            6800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV6800FE",
+            "GGAL",
+            "PUT",
+            6800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7000FE",
+            "GGAL",
+            "PUT",
+            7000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7000FE",
+            "GGAL",
+            "CALL",
+            7000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7200FE",
+            "GGAL",
+            "PUT",
+            7200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7200FE",
+            "GGAL",
+            "CALL",
+            7200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7400FE",
+            "GGAL",
+            "PUT",
+            7400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7400FE",
+            "GGAL",
+            "CALL",
+            7400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV7600FE",
+            "GGAL",
+            "PUT",
+            7600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7600FE",
+            "GGAL",
+            "CALL",
+            7600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "GFGV7800FE",
+            "GGAL",
+            "PUT",
+            7800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC7800FE",
+            "GGAL",
+            "CALL",
+            7800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8000FE",
+            "GGAL",
+            "CALL",
+            8000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "GFGV8000FE",
+            "GGAL",
+            "PUT",
+            8000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8300FE",
+            "GGAL",
+            "PUT",
+            8300,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8300FE",
+            "GGAL",
+            "CALL",
+            8300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "GFGC8600FE",
+            "GGAL",
+            "CALL",
+            8600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8600FE",
+            "GGAL",
+            "PUT",
+            8600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV8900FE",
+            "GGAL",
+            "PUT",
+            8900,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC8900FE",
+            "GGAL",
+            "CALL",
+            8900,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV9200FE",
+            "GGAL",
+            "PUT",
+            9200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGC9200FE",
+            "GGAL",
+            "CALL",
+            9200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "GFGC9500FE",
+            "GGAL",
+            "CALL",
+            9500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "GFGV9500FE",
+            "GGAL",
+            "PUT",
+            9500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC3100DI",
+            "YPFD",
+            "CALL",
+            3100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFV3100DI",
+            "YPFD",
+            "PUT",
+            3100,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC3400DI",
+            "YPFD",
+            "CALL",
+            3400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFV3400DI",
+            "YPFD",
+            "PUT",
+            3400,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC3700DI",
+            "YPFD",
+            "CALL",
+            3700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFV3700DI",
+            "YPFD",
+            "PUT",
+            3700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC4000DI",
+            "YPFD",
+            "CALL",
+            4000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFV4000DI",
+            "YPFD",
+            "PUT",
+            4000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4300DI",
+            "YPFD",
+            "PUT",
+            4300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC4300DI",
+            "YPFD",
+            "CALL",
+            4300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFC4600DI",
+            "YPFD",
+            "CALL",
+            4600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19044"
+          ],
+          [
+            "YPFV4600DI",
+            "YPFD",
+            "PUT",
+            4600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4900DI",
+            "YPFD",
+            "PUT",
+            4900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFC4900DI",
+            "YPFD",
+            "CALL",
+            4900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFC5200DI",
+            "YPFD",
+            "CALL",
+            5200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFV5200DI",
+            "YPFD",
+            "PUT",
+            5200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFC5500DI",
+            "YPFD",
+            "CALL",
+            5500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFV5500DI",
+            "YPFD",
+            "PUT",
+            5500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFV5800DI",
+            "YPFD",
+            "PUT",
+            5800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFC5800DI",
+            "YPFD",
+            "CALL",
+            5800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFC6100DI",
+            "YPFD",
+            "CALL",
+            6100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFV6100DI",
+            "YPFD",
+            "PUT",
+            6100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            "19040"
+          ],
+          [
+            "YPFC6400DI",
+            "YPFD",
+            "CALL",
+            6400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV6400DI",
+            "YPFD",
+            "PUT",
+            6400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV6700DI",
+            "YPFD",
+            "PUT",
+            6700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC6700DI",
+            "YPFD",
+            "CALL",
+            6700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7000DI",
+            "YPFD",
+            "CALL",
+            7000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7000DI",
+            "YPFD",
+            "PUT",
+            7000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7300DI",
+            "YPFD",
+            "PUT",
+            7300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7300DI",
+            "YPFD",
+            "CALL",
+            7300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC7600DI",
+            "YPFD",
+            "CALL",
+            7600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7600DI",
+            "YPFD",
+            "PUT",
+            7600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7900DI",
+            "YPFD",
+            "CALL",
+            7900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV7900DI",
+            "YPFD",
+            "PUT",
+            7900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV8200DI",
+            "YPFD",
+            "PUT",
+            8200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC8200DI",
+            "YPFD",
+            "CALL",
+            8200,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV8500DI",
+            "YPFD",
+            "PUT",
+            8500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC8500DI",
+            "YPFD",
+            "CALL",
+            8500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV8800DI",
+            "YPFD",
+            "PUT",
+            8800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC8800DI",
+            "YPFD",
+            "CALL",
+            8800,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV9100DI",
+            "YPFD",
+            "PUT",
+            9100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC9100DI",
+            "YPFD",
+            "CALL",
+            9100,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV9400DI",
+            "YPFD",
+            "PUT",
+            9400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC9400DI",
+            "YPFD",
+            "CALL",
+            9400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV9700DI",
+            "YPFD",
+            "PUT",
+            9700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC9700DI",
+            "YPFD",
+            "CALL",
+            9700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC10000D",
+            "YPFD",
+            "CALL",
+            10000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10000D",
+            "YPFD",
+            "PUT",
+            10000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10300D",
+            "YPFD",
+            "CALL",
+            10300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10300D",
+            "YPFD",
+            "PUT",
+            10300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10600D",
+            "YPFD",
+            "CALL",
+            10600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10600D",
+            "YPFD",
+            "PUT",
+            10600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10900D",
+            "YPFD",
+            "CALL",
+            10900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10900D",
+            "YPFD",
+            "PUT",
+            10900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV11200D",
+            "YPFD",
+            "PUT",
+            11200,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC11200D",
+            "YPFD",
+            "CALL",
+            11200,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC11500D",
+            "YPFD",
+            "CALL",
+            11500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV11500D",
+            "YPFD",
+            "PUT",
+            11500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV11800D",
+            "YPFD",
+            "PUT",
+            11800,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC11800D",
+            "YPFD",
+            "CALL",
+            11800,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC12100D",
+            "YPFD",
+            "CALL",
+            12100,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV12100D",
+            "YPFD",
+            "PUT",
+            12100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV12400D",
+            "YPFD",
+            "PUT",
+            12400,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC12400D",
+            "YPFD",
+            "CALL",
+            12400,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC12700D",
+            "YPFD",
+            "CALL",
+            12700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV12700D",
+            "YPFD",
+            "PUT",
+            12700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV13000D",
+            "YPFD",
+            "PUT",
+            13000,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC13000D",
+            "YPFD",
+            "CALL",
+            13000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC13300D",
+            "YPFD",
+            "CALL",
+            13300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV13300D",
+            "YPFD",
+            "PUT",
+            13300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV13600D",
+            "YPFD",
+            "PUT",
+            13600,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC13600D",
+            "YPFD",
+            "CALL",
+            13600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC13900D",
+            "YPFD",
+            "CALL",
+            13900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV13900D",
+            "YPFD",
+            "PUT",
+            13900,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC3100FE",
+            "YPFD",
+            "CALL",
+            3100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV3100FE",
+            "YPFD",
+            "PUT",
+            3100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC3400FE",
+            "YPFD",
+            "CALL",
+            3400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV3400FE",
+            "YPFD",
+            "PUT",
+            3400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC3700FE",
+            "YPFD",
+            "CALL",
+            3700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV3700FE",
+            "YPFD",
+            "PUT",
+            3700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4000FE",
+            "YPFD",
+            "PUT",
+            4000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC4000FE",
+            "YPFD",
+            "CALL",
+            4000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4300FE",
+            "YPFD",
+            "PUT",
+            4300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC4300FE",
+            "YPFD",
+            "CALL",
+            4300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFC4600FE",
+            "YPFD",
+            "CALL",
+            4600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4600FE",
+            "YPFD",
+            "PUT",
+            4600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19044"
+          ],
+          [
+            "YPFV4900FE",
+            "YPFD",
+            "PUT",
+            4900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFC4900FE",
+            "YPFD",
+            "CALL",
+            4900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFC5200FE",
+            "YPFD",
+            "CALL",
+            5200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFV5200FE",
+            "YPFD",
+            "PUT",
+            5200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFC5500FE",
+            "YPFD",
+            "CALL",
+            5500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFV5500FE",
+            "YPFD",
+            "PUT",
+            5500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            "19040"
+          ],
+          [
+            "YPFV5800FE",
+            "YPFD",
+            "PUT",
+            5800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC5800FE",
+            "YPFD",
+            "CALL",
+            5800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC6100FE",
+            "YPFD",
+            "CALL",
+            6100,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV6100FE",
+            "YPFD",
+            "PUT",
+            6100,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC6400FE",
+            "YPFD",
+            "CALL",
+            6400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV6400FE",
+            "YPFD",
+            "PUT",
+            6400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV6700FE",
+            "YPFD",
+            "PUT",
+            6700,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC6700FE",
+            "YPFD",
+            "CALL",
+            6700,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7000FE",
+            "YPFD",
+            "PUT",
+            7000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7000FE",
+            "YPFD",
+            "CALL",
+            7000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7300FE",
+            "YPFD",
+            "CALL",
+            7300,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7300FE",
+            "YPFD",
+            "PUT",
+            7300,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7600FE",
+            "YPFD",
+            "PUT",
+            7600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7600FE",
+            "YPFD",
+            "CALL",
+            7600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV7900FE",
+            "YPFD",
+            "PUT",
+            7900,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC7900FE",
+            "YPFD",
+            "CALL",
+            7900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC8200FE",
+            "YPFD",
+            "CALL",
+            8200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV8200FE",
+            "YPFD",
+            "PUT",
+            8200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV8500FE",
+            "YPFD",
+            "PUT",
+            8500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC8500FE",
+            "YPFD",
+            "CALL",
+            8500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV8800FE",
+            "YPFD",
+            "PUT",
+            8800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC8800FE",
+            "YPFD",
+            "CALL",
+            8800,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC9100FE",
+            "YPFD",
+            "CALL",
+            9100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV9100FE",
+            "YPFD",
+            "PUT",
+            9100,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV9400FE",
+            "YPFD",
+            "PUT",
+            9400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC9400FE",
+            "YPFD",
+            "CALL",
+            9400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV9700FE",
+            "YPFD",
+            "PUT",
+            9700,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC9700FE",
+            "YPFD",
+            "CALL",
+            9700,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10000F",
+            "YPFD",
+            "CALL",
+            10000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10000F",
+            "YPFD",
+            "PUT",
+            10000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10300F",
+            "YPFD",
+            "CALL",
+            10300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10300F",
+            "YPFD",
+            "PUT",
+            10300,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV10600F",
+            "YPFD",
+            "PUT",
+            10600,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC10600F",
+            "YPFD",
+            "CALL",
+            10600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC10900F",
+            "YPFD",
+            "CALL",
+            10900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV10900F",
+            "YPFD",
+            "PUT",
+            10900,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV11200F",
+            "YPFD",
+            "PUT",
+            11200,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC11200F",
+            "YPFD",
+            "CALL",
+            11200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC11500F",
+            "YPFD",
+            "CALL",
+            11500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV11500F",
+            "YPFD",
+            "PUT",
+            11500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV11800F",
+            "YPFD",
+            "PUT",
+            11800,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC11800F",
+            "YPFD",
+            "CALL",
+            11800,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFC12100F",
+            "YPFD",
+            "CALL",
+            12100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "YPFV12100F",
+            "YPFD",
+            "PUT",
+            12100,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFV12400F",
+            "YPFD",
+            "PUT",
+            12400,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "YPFC12400F",
+            "YPFD",
+            "CALL",
+            12400,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3500DI",
+            "PAMP",
+            "CALL",
+            3500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3500DI",
+            "PAMP",
+            "PUT",
+            3500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3700DI",
+            "PAMP",
+            "PUT",
+            3700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3700DI",
+            "PAMP",
+            "CALL",
+            3700,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3900DI",
+            "PAMP",
+            "PUT",
+            3900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3900DI",
+            "PAMP",
+            "CALL",
+            3900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV4100DI",
+            "PAMP",
+            "PUT",
+            4100,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC4100DI",
+            "PAMP",
+            "CALL",
+            4100,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMV4300DI",
+            "PAMP",
+            "PUT",
+            4300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC4300DI",
+            "PAMP",
+            "CALL",
+            4300,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMV4500DI",
+            "PAMP",
+            "PUT",
+            4500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC4500DI",
+            "PAMP",
+            "CALL",
+            4500,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC4700DI",
+            "PAMP",
+            "CALL",
+            4700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMV4700DI",
+            "PAMP",
+            "PUT",
+            4700,
+            "2026-12-18T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC5000DI",
+            "PAMP",
+            "CALL",
+            5000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5000DI",
+            "PAMP",
+            "PUT",
+            5000,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5300DI",
+            "PAMP",
+            "CALL",
+            5300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5300DI",
+            "PAMP",
+            "PUT",
+            5300,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5600DI",
+            "PAMP",
+            "PUT",
+            5600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5600DI",
+            "PAMP",
+            "CALL",
+            5600,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5900DI",
+            "PAMP",
+            "PUT",
+            5900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5900DI",
+            "PAMP",
+            "CALL",
+            5900,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV6200DI",
+            "PAMP",
+            "PUT",
+            6200,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC6200DI",
+            "PAMP",
+            "CALL",
+            6200,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV6500DI",
+            "PAMP",
+            "PUT",
+            6500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC6500DI",
+            "PAMP",
+            "CALL",
+            6500,
+            "2026-12-18T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3500FE",
+            "PAMP",
+            "CALL",
+            3500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3500FE",
+            "PAMP",
+            "PUT",
+            3500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3700FE",
+            "PAMP",
+            "CALL",
+            3700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3700FE",
+            "PAMP",
+            "PUT",
+            3700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC3900FE",
+            "PAMP",
+            "CALL",
+            3900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV3900FE",
+            "PAMP",
+            "PUT",
+            3900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV4100FE",
+            "PAMP",
+            "PUT",
+            4100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC4100FE",
+            "PAMP",
+            "CALL",
+            4100,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV4300FE",
+            "PAMP",
+            "PUT",
+            4300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC4300FE",
+            "PAMP",
+            "CALL",
+            4300,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMV4500FE",
+            "PAMP",
+            "PUT",
+            4500,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC4500FE",
+            "PAMP",
+            "CALL",
+            4500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV4700FE",
+            "PAMP",
+            "PUT",
+            4700,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC4700FE",
+            "PAMP",
+            "CALL",
+            4700,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMV5000FE",
+            "PAMP",
+            "PUT",
+            5000,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5000FE",
+            "PAMP",
+            "CALL",
+            5000,
+            "2027-02-19T15:30:00-03:00",
+            true,
+            null
+          ],
+          [
+            "PAMC5300FE",
+            "PAMP",
+            "CALL",
+            5300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5300FE",
+            "PAMP",
+            "PUT",
+            5300,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5600FE",
+            "PAMP",
+            "PUT",
+            5600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5600FE",
+            "PAMP",
+            "CALL",
+            5600,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV5900FE",
+            "PAMP",
+            "PUT",
+            5900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC5900FE",
+            "PAMP",
+            "CALL",
+            5900,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC6200FE",
+            "PAMP",
+            "CALL",
+            6200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV6200FE",
+            "PAMP",
+            "PUT",
+            6200,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMV6500FE",
+            "PAMP",
+            "PUT",
+            6500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ],
+          [
+            "PAMC6500FE",
+            "PAMP",
+            "CALL",
+            6500,
+            "2027-02-19T15:30:00-03:00",
+            false,
+            null
+          ]
+        ],
+        "provider_settlement_label": "T1",
+        "same_quote_returned_for_t0_and_t1_on": "GFGC5000DI",
+        "provider_term_binding": "NO_VERIFICADO",
+        "extraordinary_adjustment_review": "NO_VERIFICADO"
+      },
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "CURRENT_EXACT_PPI_IDENTITY",
+        "CURRENT_EXACT_UNDERLYING",
+        "SERIES_ADJUSTMENTS_AND_CONTRACT",
+        "EXACT_CONTEMPORANEOUS_QUOTE"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 5058,
+          "state": "PAUSED_EXPLICIT"
+        }
+      ],
+      "decision_records_in_trace": 0
+    },
+    "FUTUROS": {
+      "public_contract": {
+        "code": "DLR",
+        "market": "A3",
+        "underlying": "USD",
+        "notional_usd": 1000,
+        "quote_and_settlement_currency": "ARS",
+        "source": "https://a3mercados.com.ar/productos/futuros-y-opciones/monedas/dolar"
+      },
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "IOL_A3_MARKET_UNVERIFIED",
+        "A3_NATIVE_BOOK_AND_DYNAMIC_MARGIN"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 239,
+          "state": "PAUSED_EXPLICIT"
+        }
+      ],
+      "decision_records_in_trace": 0
+    },
+    "CAUCIONES": {
+      "reference_terms": {
+        "ARS": [
+          {
+            "days": 1,
+            "due_date": "2026-12-05T00:00:00",
+            "rate": null,
+            "min_amount": 100000
+          },
+          {
+            "days": 2,
+            "due_date": "2026-12-06T00:00:00",
+            "rate": null,
+            "min_amount": 100000
+          },
+          {
+            "days": 3,
+            "due_date": "2026-12-07T00:00:00",
+            "rate": null,
+            "min_amount": 100000
+          }
+        ],
+        "USD": [
+          {
+            "days": 1,
+            "due_date": "2026-12-05T00:00:00",
+            "rate": null,
+            "min_amount": 100
+          },
+          {
+            "days": 2,
+            "due_date": "2026-12-06T00:00:00",
+            "rate": null,
+            "min_amount": 100
+          },
+          {
+            "days": 3,
+            "due_date": "2026-12-07T00:00:00",
+            "rate": null,
+            "min_amount": 100
+          }
+        ]
+      },
+      "native_sweep_state": [
+        {
+          "heartbeat_at": "2026-12-04T17:54:40.367345+00:00",
+          "reason": "SWEEP_WINDOW_NOT_OPEN",
+          "state": "WAITING_WINDOW"
+        }
+      ],
+      "venue": "https://www.byma.com.ar/productos/productos-financieros/caucion",
+      "venue_market_data": "https://www.byma.com.ar/productos/productos-de-datos/market-data/apis",
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "CAUCION_REPO_BOOK_AUTHORITY_MISSING",
+        "IOL_REPO_BOOK_CLOCK_UNVERIFIED",
+        "FRESH_COLOCADORA_RATE_AND_AMOUNT",
+        "EXACT_EXECUTION_COST"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 10,
+          "state": "AVAILABLE"
+        }
+      ],
+      "decision_records_in_trace": 0
+    },
+    "FCI": {
+      "public_class_reference": {
+        "filename": "20261203_Planilla_Diaria_A.xlsx",
+        "report_date": "2026-12-03",
+        "source_sha256": "3b6fd6eefcee779836e9db261e934ee2b515a0eb8503d0b57a9001d8faf840bd",
+        "captured_at": "2026-12-04 17:55:18.849329+00:00",
+        "http_last_modified": "2026-12-04 15:18:07+00:00",
+        "summary": {
+          "source_status": "REFERENCE_ONLY",
+          "runtime_entry_authority": false,
+          "class_rows": 4331,
+          "classes_effective_on_report_date": 3952,
+          "nav_missing": 7,
+          "nav_placeholder": 2,
+          "nav_empty_cell": 5,
+          "nav_date_missing": 7,
+          "nonzero_subscription_fee_classes": 10,
+          "nonzero_redemption_fee_classes": 18,
+          "unusable_subscription_fee_classes": 0,
+          "unusable_redemption_fee_classes": 0,
+          "rows_with_holds": 495
+        },
+        "sample": [
+          {
+            "class_name": "IOL Cash Management - Clase A",
+            "cafci_class_id": 3697,
+            "cnv_fund_id": 1246,
+            "currency_raw": "ARS",
+            "nav_effective_date": "2026-12-03",
+            "nav_per_unit": "12.769453",
+            "minimum_subscription_reported": "1.0000",
+            "subscription_fee_pct": "0.0000",
+            "redemption_fee_pct": "0.0000",
+            "settlement_days_reported": 2,
+            "quality_holds": []
+          }
+        ],
+        "source": "https://api.pub.cafci.org.ar/pb_get",
+        "official_class_page": "https://estadisticas.cafci.org.ar/fondos/1301?clase=3697"
+      },
+      "iol_catalog_count": 21,
+      "iol_catalog": [
+        {
+          "asset": "CONIOLA",
+          "description": "Adcap Acciones",
+          "currency": "ARS"
+        },
+        {
+          "asset": "CNXPOPA",
+          "description": "Adcap Pesos Plus",
+          "currency": "ARS"
+        },
+        {
+          "asset": "ADCGLOA",
+          "description": "Adcap Renta Dólar",
+          "currency": "USD"
+        },
+        {
+          "asset": "PRTAVAB",
+          "description": "Premier Renta Variable",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PRCPPEB",
+          "description": "Premier Renta Corto Plazo En Pesos",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PRPLPEB",
+          "description": "Premier Renta Plus En Pesos",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PRFAHOB",
+          "description": "Premier Renta Fija Ahorro",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PRMCAPB",
+          "description": "Premier Capital",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PCOMAGB",
+          "description": "Premier Commodities",
+          "currency": "ARS"
+        },
+        {
+          "asset": "PRREMIB",
+          "description": "Premier Renta Mixta",
+          "currency": "ARS"
+        },
+        {
+          "asset": "ADRDOLA",
+          "description": "Adcap Ahorro Pesos Fondo De Dinero",
+          "currency": "ARS"
+        },
+        {
+          "asset": "CONRETO",
+          "description": "Adcap Moneda",
+          "currency": "ARS"
+        },
+        {
+          "asset": "ADBAICA",
+          "description": "Adcap Cobertura",
+          "currency": "ARS"
+        },
+        {
+          "asset": "IOLCAMA",
+          "description": "IOL Cash Management",
+          "currency": "ARS"
+        },
+        {
+          "asset": "ADCUSAD",
+          "description": "Adcap Ahorro Dólares",
+          "currency": "USD"
+        },
+        {
+          "asset": "IOLDOLD",
+          "description": "IOL Dólar Ahorro Plus",
+          "currency": "USD"
+        },
+        {
+          "asset": "ADBARFA",
+          "description": "Adcap Balanceado XVI",
+          "currency": "ARS"
+        },
+        {
+          "asset": "IOLPORA",
+          "description": "IOL Portafolio Potenciado",
+          "currency": "ARS"
+        },
+        {
+          "asset": "BAVBALDA",
+          "description": "MABRA BAVSA Renta Dolar",
+          "currency": "USD"
+        },
+        {
+          "asset": "BAVPESA",
+          "description": "FCI MABRA BAVSA PESOS PLUS",
+          "currency": "ARS"
+        },
+        {
+          "asset": "GESESTRA",
+          "description": "ADCAP GESTIÓN ESTRATÉGICA III",
+          "currency": "ARS"
+        }
+      ],
+      "entry_status": "BLOQUEADO",
+      "release_requirements_pending": [
+        "IOL_TO_CAFCI_EXACT_BROKER_CLASS_BINDING",
+        "FCI_RUNTIME_SOURCE_CALENDAR_NOT_AUTHENTICATED",
+        "ATTESTED_SUBSCRIPTION_AND_REDEMPTION_SETTLEMENT"
+      ],
+      "scanner_variants": 0,
+      "ledger_catalog_counts": [
+        {
+          "can_simulate": 0,
+          "count": 1086,
+          "state": "AVAILABLE"
+        },
+        {
+          "can_simulate": 0,
+          "count": 1,
+          "state": "STALE"
+        }
+      ],
+      "decision_records_in_trace": 0
+    }
+  },
+  "operational_admission_changed": false
+}

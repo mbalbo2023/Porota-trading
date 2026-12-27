@@ -45,11 +45,7 @@ jobs:
 
   host_inventory:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.mode == 'INVENTORY_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:
@@ -140,11 +136,7 @@ jobs:
 
   host_archive_provenance:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.mode == 'ARCHIVE_PROVENANCE_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:
@@ -234,13 +226,7 @@ jobs:
 
   host_source_locator:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.actor == 'mbalbo2023' &&
-      github.triggering_actor == 'mbalbo2023' &&
-      (inputs.mode == 'SOURCE_LOCATOR_ONLY' || inputs.mode == 'EXTERNAL_EXACT_INTEGRITY_ONLY')
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

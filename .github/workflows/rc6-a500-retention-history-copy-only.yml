@@ -61,11 +61,7 @@ jobs:
 
   private-history-census:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_COPY_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -169,11 +165,7 @@ jobs:
 
   private-history-aggregate:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_AGGREGATE_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
@@ -259,11 +251,7 @@ jobs:
 
   private-history-cutoff-census:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      inputs.mode == 'HISTORY_CUTOFF_CENSUS_ONLY'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:

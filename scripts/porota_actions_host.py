@@ -4,18 +4,39 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = Path(__file__).resolve().parent.parent
+RELEASE_COORDINATES = ('source_sha', 'source_tree', 'image_id', 'attempt')
+# The existing collector holds its lock for stages bounded by 110, 50 and 25
+# seconds. Give a single running cycle time to finish during postflight.
+SOURCE_CYCLE_WAIT_SECONDS = 200
+SOURCE_CYCLE_WAIT_INTERVAL = 5
+DASHBOARD_RECEIPT_SCHEMA = 'porota.dashboard.playwright.v1'
+# The browser aggregates 53 route summaries, up to 500 family cases and two
+# M0--M11 source comparisons. Its receipt is not a single host-command reply.
+# Keep that aggregate bounded independently; #256 produced 173,567 bytes.
+DASHBOARD_RECEIPT_MAX_BYTES = 1024 * 1024
+DASHBOARD_RECEIPT_ERRORS = frozenset({
+    'DASHBOARD_RECEIPT_UNAVAILABLE', 'DASHBOARD_RECEIPT_OVERSIZE',
+    'DASHBOARD_RECEIPT_DUPLICATE_KEY', 'DASHBOARD_RECEIPT_NONFINITE',
+    'DASHBOARD_RECEIPT_NOT_OBJECT', 'DASHBOARD_RECEIPT_INVALID_JSON',
+    'DASHBOARD_RECEIPT_TYPE',
+    'DASHBOARD_RECEIPT_SCHEMA_OR_STATE', 'DASHBOARD_RECEIPT_COORDINATES',
+    'DASHBOARD_RECEIPT_PAPER_SAFETY', 'DASHBOARD_RECEIPT_NOT_SERIALIZABLE',
+})
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
@@ -24,6 +45,17 @@ class HostFailure(ValueError):
     def __init__(self, reason, receipt):
         super().__init__(reason)
         self.receipt = receipt
+
+
+class IOLUnitFailure(ValueError):
+    def __init__(self, reason, checks):
+        super().__init__(reason)
+        allowed = {'loaded', 'fragment_path', 'working_directory', 'daemon_reloaded',
+                   'single_execstart', 'direct_identity', 'direct_command', 'root_wrapper_identity',
+                   'root_wrapper_command', 'canonical_execution_profile', 'no_execstart_override',
+                   'no_rootful_docker_dependency', 'same_service_config', 'same_timer_config'}
+        self.checks = {key: value for key, value in checks.items()
+                       if key in allowed and type(value) is bool} if type(checks) is dict else {}
 
 
 def require(ok, reason):
@@ -40,19 +72,61 @@ def connection_values(env):
     return host, user, key, known
 
 
-def decode_receipt(raw):
-    require(len(raw) <= 131072, 'HOST_RECEIPT_OVERSIZE')
+def _decode_receipt_object(raw, *, limit, prefix):
+    require(len(raw) <= limit, prefix + '_RECEIPT_OVERSIZE')
     def distinct(items):
         result = {}
         for key, value in items:
-            require(key not in result, 'HOST_RECEIPT_DUPLICATE_KEY')
+            require(key not in result, prefix + '_RECEIPT_DUPLICATE_KEY')
             result[key] = value
         return result
     def reject(_):
-        raise ValueError('HOST_RECEIPT_NONFINITE')
-    result = json.loads(raw, object_pairs_hook=distinct, parse_constant=reject)
-    require(type(result) is dict, 'HOST_RECEIPT_NOT_OBJECT')
+        raise ValueError(prefix + '_RECEIPT_NONFINITE')
+    def number(value):
+        result = float(value)
+        require(math.isfinite(result), prefix + '_RECEIPT_NONFINITE')
+        return result
+    result = json.loads(raw, object_pairs_hook=distinct, parse_constant=reject, parse_float=number)
+    require(type(result) is dict, prefix + '_RECEIPT_NOT_OBJECT')
     return result
+
+
+def decode_receipt(raw):
+    return _decode_receipt_object(raw, limit=131072, prefix='HOST')
+
+
+def decode_dashboard_receipt(raw):
+    """Decode the bounded browser aggregate without relaxing host replies."""
+    require(type(raw) is bytes, 'DASHBOARD_RECEIPT_TYPE')
+    try:
+        result = _decode_receipt_object(raw, limit=DASHBOARD_RECEIPT_MAX_BYTES, prefix='DASHBOARD')
+    except RecursionError:
+        raise ValueError('DASHBOARD_RECEIPT_INVALID_JSON') from None
+    require(result.get('schema') == DASHBOARD_RECEIPT_SCHEMA
+            and type(result.get('state')) is str
+            and result['state'] in {'VERIFICADO', 'NO_VERIFICADO'}, 'DASHBOARD_RECEIPT_SCHEMA_OR_STATE')
+    if result['state'] == 'VERIFICADO':
+        require(all(isinstance(result.get(key), str) and re.fullmatch(r'[0-9a-f]{40}', result[key])
+                    for key in ('source_sha', 'source_tree'))
+                and isinstance(result.get('image_id'), str)
+                and re.fullmatch(r'sha256:[0-9a-f]{64}', result['image_id'])
+                and isinstance(result.get('attempt'), str)
+                and re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', result['attempt'])
+                and isinstance(result.get('dashboard_cid'), str)
+                and re.fullmatch(r'[0-9a-f]{64}', result['dashboard_cid']), 'DASHBOARD_RECEIPT_COORDINATES')
+        require(result.get('read_only') is True and type(result.get('real_orders_sent')) is int
+                and result['real_orders_sent'] == 0, 'DASHBOARD_RECEIPT_PAPER_SAFETY')
+    return result
+
+
+def encode_dashboard_receipt(value):
+    """The producer and consumer share schema, size and JSON safety checks."""
+    try:
+        raw = (json.dumps(value, sort_keys=True, allow_nan=False) + '\n').encode('utf-8')
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError('DASHBOARD_RECEIPT_NOT_SERIALIZABLE') from None
+    decode_dashboard_receipt(raw)
+    return raw
 
 
 def validate_stage(path):
@@ -61,13 +135,175 @@ def validate_stage(path):
         and '..' not in Path(path).parts, 'REMOTE_STAGE_INVALID')
 
 
-def validate_runtime_receipt(receipt, release, returncode):
+_FI_ADMIN_HISTORICAL = object()
+_SHADOW_MAINTENANCE_HISTORICAL = object()
+
+
+def validate_shadow_maintenance_receipt(receipt, release, requested):
+    """An OPEN-window maintenance release must prove both fences, not a fake CLOSED."""
+    reason = 'SHADOW_MAINTENANCE_RECEIPT_UNVERIFIED'
+    continuity = receipt.get('deferred_deploy_continuity', {})
+    require(type(continuity) is dict, reason)
+    proof = continuity.get('maintenance_pause')
+    drain = receipt.get('collector_drain')
+    if requested is _SHADOW_MAINTENANCE_HISTORICAL:
+        requested = proof.get('receipt_sha256') if type(proof) is dict else None
+    if requested is None:
+        require(proof is None and drain is None, reason)
+        require(continuity.get('state') != 'ACTIVE_WINDOW' or
+                continuity.get('recovery_state') == 'OFFLINE_RECOVERY_REQUIRED', reason)
+        return
+    require(type(requested) is str and re.fullmatch(r'[0-9a-f]{64}', requested)
+            and type(proof) is dict and type(drain) is dict
+            and proof.get('state') == 'RETIRED_ZERO_EPOCHS'
+            and proof.get('receipt_sha256') == requested
+            and continuity.get('source_sha') == proof.get('predecessor_sha')
+            and continuity.get('source_tree') == proof.get('predecessor_tree')
+            and all(type(proof.get(k)) is str and re.fullmatch(r'[0-9a-f]{40}', proof[k])
+                    for k in ('predecessor_sha', 'predecessor_tree'))
+            and proof.get('predecessor_sha') != release['source_sha']
+            and proof.get('predecessor_tree') != release['source_tree']
+            and type(proof.get('predecessor_attempt')) is str
+            and re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', proof['predecessor_attempt'])
+            and all(type(proof.get(k)) is int and proof[k] > 0
+                    for k in ('operator_comment_id', 'rearm_run_id'))
+            and proof.get('retired_roles') == ['dashboard', 'observer', 'shadow']
+            and continuity.get('schema') == 'rc6.deferred-deploy-continuity.v1'
+            and continuity.get('enabled') is True
+            and ((continuity.get('phase') in {'PREOPEN', 'OPEN'} and continuity.get('state') == 'ACTIVE_WINDOW')
+                 or (continuity.get('phase') == 'CLOSED' and continuity.get('state') == 'NO_ACTIVE_EPOCH'))
+            and all(type(continuity.get(k)) is int and continuity[k] == 0
+                    for k in ('epoch_count', 'bridged_count', 'bytes_total'))
+            and continuity.get('unbridged') == []
+            and drain.get('state') == 'RESTORED'
+            and drain.get('unit') == 'porota-iol-shadow-collector-rc6.timer'
+            and drain.get('timer_active_before') in {'active', 'inactive'}
+            and drain.get('timer_active_after') == drain.get('timer_active_before')
+            and drain.get('timer_enabled_before') == drain.get('timer_enabled_after')
+            and drain.get('timer_enabled_before') in {'enabled', 'enabled-runtime', 'disabled'}
+            and (drain.get('timer_active_before') != 'inactive' or drain.get('timer_enabled_before') == 'disabled')
+            and type(drain.get('timer_config_sha256')) is str
+            and re.fullmatch(r'[0-9a-f]{64}', drain['timer_config_sha256'])
+            and drain.get('service_drained') is True and drain.get('service_force_stopped') is False,
+            reason)
+    try:
+        from zoneinfo import ZoneInfo
+        issued = datetime.fromisoformat(proof['issued_at_ar'])
+        checked = datetime.fromisoformat(continuity['checked_at'])
+        verified = datetime.fromisoformat(proof['verified_at'])
+        zone = ZoneInfo('America/Argentina/Buenos_Aires')
+        require(issued.tzinfo is not None and checked.tzinfo is not None and verified.tzinfo is not None
+                and issued <= checked <= verified
+                and issued.astimezone(zone).date() == verified.astimezone(zone).date(), reason)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(reason) from error
+
+
+def _custody_digest(value):
+    # Independently reproduce the manifest's canonical JSON wire digest.
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False, default=str).encode()).hexdigest()
+
+
+def validate_deferred_incomplete_receipt(receipt, release):
+    """An incomplete epoch can permit promotion, never claim learning success."""
+    reason = 'DEFERRED_INCOMPLETE_RECEIPT_UNVERIFIED'
+    history = receipt.get('deferred_incomplete_custody', [])
+    continuity = receipt.get('deferred_deploy_continuity', {})
+    images = receipt.get('deferred_recovery_custody', [])
+    require(type(history) is list and len(history) <= 64 and type(continuity) is dict
+            and type(images) is list and len(images) <= 64
+            and 'deferred_incomplete_pending' not in receipt
+            and 'fi_admin_pending_custody' not in receipt, reason)
+
+    def hex_field(value, key, pattern=r'[0-9a-f]{64}'):
+        return type(value.get(key)) is str and re.fullmatch(pattern, value[key]) is not None
+
+    seen, current = set(), []
+    for entry in history:
+        require(type(entry) is dict and entry.get('state') == 'INCOMPLETE_CUSTODY_VERIFIED'
+                and all(hex_field(entry, k, r'[0-9a-f]{40}') for k in
+                        ('candidate_sha', 'candidate_tree', 'predecessor_sha', 'predecessor_tree'))
+                and hex_field(entry, 'predecessor_attempt', r'[1-9][0-9]*-[1-9][0-9]*')
+                and hex_field(entry, 'predecessor_image_id', r'sha256:[0-9a-f]{64}')
+                and entry['candidate_sha'] != entry['predecessor_sha']
+                and entry['candidate_tree'] != entry['predecessor_tree'], reason)
+        plan, proof = entry.get('plan'), entry.get('receipt')
+        require(type(plan) is dict and type(proof) is dict
+                and plan.get('schema') == 'rc6.shadow-deferred-incomplete-custody.v1'
+                and plan.get('state') == 'INCOMPLETE_CUSTODY_READY'
+                and plan.get('source_sha') == entry['predecessor_sha']
+                and plan.get('source_tree') == entry['predecessor_tree']
+                and hex_field(plan, 'session', r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
+                and all(hex_field(plan, k) for k in ('producer_epoch', 'source_identity', 'seal_sha',
+                    'final_terminal_sha', 'journal_head', 'raw_sha256', 'selector_sha256', 'plan_sha256'))
+                and plan['producer_epoch'] not in seen, reason)
+        require(all(type(plan.get(k)) is int and plan[k] >= 0 for k in ('final_sequence',
+                    'committed_attempts', 'failed_attempts', 'planned_base', 'captured',
+                    'processed', 'backlog', 'unresolved_sequence', 'raw_bytes', 'selector_bytes',
+                    'real_orders_sent', 'provider_requests'))
+                and plan['committed_attempts'] + plan['failed_attempts'] == plan['final_sequence']
+                and plan['failed_attempts'] > 0 and plan['processed'] <= plan['captured']
+                and plan['backlog'] == plan['captured'] - plan['processed']
+                and plan['planned_base'] + plan['captured'] + 1 == plan['unresolved_sequence']
+                and plan['unresolved_sequence'] <= plan['final_sequence']
+                and plan['raw_bytes'] > 0 and plan['selector_bytes'] > 0
+                and type(plan.get('unresolved_reason')) is str and plan['unresolved_reason'].startswith('DEFERRED_')
+                and plan['real_orders_sent'] == plan['provider_requests'] == 0
+                and plan.get('seal_complete') is False and plan.get('continuity_verified') is True
+                and plan.get('bridge_present') is False and plan.get('learning_complete') is False
+                and plan.get('decision_effect') == 'NONE' and plan.get('source_database_effect') == 'READ_ONLY'
+                and plan.get('external_custody') == 'NOT_CLAIMED' and plan.get('disposal') == 'NOT_AUTHORIZED', reason)
+        require(plan['plan_sha256'] == _custody_digest({k: v for k, v in plan.items() if k != 'plan_sha256'}), reason)
+        expected = {**plan, 'state': 'INCOMPLETE_CUSTODY_VERIFIED', 'custody': 'LOCAL_TERMINAL_INCOMPLETE'}
+        require(proof == {**expected, 'receipt_sha256': _custody_digest(expected)}, reason)
+        matching = [image for image in images if type(image) is dict
+                    and image.get('source_sha') == entry['predecessor_sha']
+                    and image.get('source_tree') == entry['predecessor_tree']
+                    and image.get('image_id') == entry['predecessor_image_id']
+                    and image.get('scope') == 'EXACT_PREDECESSOR_IMAGE_OFFLINE_ONLY'
+                    and hex_field(image, 'release_manifest_sha256')]
+        require(len(matching) == 1, reason)
+        seen.add(plan['producer_epoch'])
+        if entry['candidate_sha'] == release['source_sha'] and entry['candidate_tree'] == release['source_tree']:
+            current.append(entry)
+
+    recovery = continuity.get('recovery_state')
+    if recovery == 'INCOMPLETE_CUSTODY_VERIFIED':
+        require(len(current) == 1 and continuity.get('predecessor_image_custody_verified') is True
+                and continuity.get('predecessor_image_retained') is True, reason)
+        plan = current[0]['plan']
+        require(continuity.get('phase') == 'CLOSED'
+                and continuity.get('incomplete_plan_sha256') == plan['plan_sha256'], reason)
+        if continuity.get('state') == 'UNBRIDGED_EVIDENCE':
+            coordinates = {k: plan[k] for k in ('source_sha', 'source_tree', 'session', 'producer_epoch')}
+            require(continuity.get('unbridged') == [coordinates], reason)
+        else:
+            # Exact stopped recovery after the atomic move may observe no
+            # active epoch. Its durable plan and verified receipt remain required.
+            require(continuity.get('state') == 'NO_ACTIVE_EPOCH'
+                    and continuity.get('unbridged') == [], reason)
+    else:
+        require(not current and recovery != 'INCOMPLETE_CUSTODY_PREPARED', reason)
+        if continuity.get('state') == 'UNBRIDGED_EVIDENCE':
+            require(recovery == 'OFFLINE_RECOVERY_REQUIRED'
+                    and continuity.get('predecessor_image_custody_verified') is True
+                    and continuity.get('predecessor_image_retained') is True, reason)
+
+
+def validate_runtime_receipt(receipt, release, returncode, *, download=None, fi_admin=_FI_ADMIN_HISTORICAL,
+                             shadow_maintenance_pause_sha256=_SHADOW_MAINTENANCE_HISTORICAL):
+    from scripts.porota_rootless_host import runtime_roles, validate_resource_evidence, fi_admin_request, Hold
+
     require(returncode == 0, 'HOST_COMMAND_FAILED')
     require(receipt.get('schema') == 'porota.rootless.deploy.v1'
             and receipt.get('state') == 'VALIDADO_RUNTIME' and receipt.get('phase') == 'COMPLETE',
             'RUNTIME_VALIDATION_INCOMPLETE')
     require(all(receipt.get(key) == release[key] for key in ('source_sha', 'source_tree', 'image_id')),
             'RUNTIME_RELEASE_MISMATCH')
+    if download:
+        require(all(receipt.get(key) == value for key, value in download.items()),
+                'RUNTIME_DEPLOYMENT_PROVENANCE_MISMATCH')
     require(receipt.get('operating_mode') == 'PRODUCTION_PAPER'
             and receipt.get('execution_mode') == 'SIMULATION'
             and type(receipt.get('real_orders_sent')) is int and receipt['real_orders_sent'] == 0,
@@ -75,127 +311,205 @@ def validate_runtime_receipt(receipt, release, returncode):
     require(receipt.get('ppi_watch_touched') is False and receipt.get('boca_touched') is False,
             'PROTECTED_SCOPE_UNVERIFIED')
     roles = receipt.get('roles', {})
-    require(set(roles) == {'observer', 'dashboard'} and all(
-        isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid) for cid in roles.values()),
+    require(isinstance(roles, dict) and set(roles) == set(runtime_roles(receipt)) and all(
+        isinstance(cid, str) and re.fullmatch(r'[0-9a-f]{64}', cid) for cid in roles.values()) and
+        len(set(roles.values())) == len(roles),
         'RUNTIME_CONTAINERS_UNVERIFIED')
     health = receipt.get('health', {})
     require(health.get('dashboard') == 'healthy' and health.get('observer') == 'running'
             and health.get('orders_guard') == 'BLOCKED', 'RUNTIME_HEALTH_UNVERIFIED')
+    if receipt.get('shadow_isolated'):
+        validate_resource_evidence(health.get('resources'))
     require(receipt.get('cleanup', {}).get('state') == 'COMPLETE', 'RUNTIME_CLEANUP_INCOMPLETE')
-
-
-FROZEN_COLD_SHA = 'a093b5e758fd8f07bee342670367d5d8ae040703'
-FROZEN_COLD_TREE = '6a1ebd7670ac73828635f0e26c1e8dd4b2f8c3bc'
-FROZEN_COLD_FILES = ('porota_rootless_host.py', 'rc6_cold2_successor.py',
-                     'rc6_cold2_quarantine.py')
-
-
-def verify_frozen_cold_source(source):
-    """Require original, unmodified COLD code from the deployed source SHA."""
-    source = Path(source)
-    require(source.is_dir() and not source.is_symlink(), 'FROZEN_SOURCE_REQUIRED')
-    for pointer, expected in (('HEAD', FROZEN_COLD_SHA), ('HEAD^{tree}', FROZEN_COLD_TREE)):
-        try:
-            proc = subprocess.run(['git', '-C', str(source), 'rev-parse', pointer],
-                                  capture_output=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError('FROZEN_SOURCE_UNAVAILABLE') from exc
-        require(proc.returncode == 0 and proc.stdout.decode().strip() == expected,
-                'FROZEN_SOURCE_SHA_MISMATCH')
-    for name in FROZEN_COLD_FILES:
-        path = source/'scripts'/name
-        require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
-                'FROZEN_SOURCE_FILE_UNSAFE')
-        try:
-            actual = subprocess.run(['git', '-C', str(source), 'hash-object', str(path)],
-                                    capture_output=True, timeout=10)
-            original = subprocess.run(['git', '-C', str(source), 'rev-parse',
-                                       'HEAD:scripts/'+name], capture_output=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError('FROZEN_SOURCE_UNAVAILABLE') from exc
-        require(actual.returncode == original.returncode == 0 and
-                actual.stdout == original.stdout and len(actual.stdout.strip()) == 40,
-                'FROZEN_SOURCE_FILE_CHANGED')
-
-
-def validate_cold_receipt(receipt, operation, returncode):
-    require(returncode == 0 and receipt.get('schema') == 'rc6.rootless.cold-recovery.v1'
-            and receipt.get('operation') == operation and
-            receipt.get('source_sha') == FROZEN_COLD_SHA and
-            receipt.get('controller_roles') == 8 and
-            type(receipt.get('real_orders_sent')) is int and receipt['real_orders_sent'] == 0 and
-            receipt.get('ppi_watch_touched') is False and receipt.get('boca_touched') is False,
-            'COLD_HOST_RECEIPT_UNVERIFIED')
-    if operation == 'cold_inspect':
-        require(receipt.get('state') == 'READ_ONLY_OBSERVED' and
-                receipt.get('mutations') == 0 and receipt.get('pack_content_hash_verified') is True,
-                'COLD_READ_ONLY_PROOF_UNVERIFIED')
-    elif operation == 'cold_resume':
-        require(receipt.get('state') == 'RUNTIME_RESTORED' and
-                receipt.get('restoration') == 'RESTORED_ORIGINAL_RUNTIME' and
-                receipt.get('runtime_validated') is True,
-                'COLD_RESUME_UNVERIFIED')
+    validate_deferred_incomplete_receipt(receipt, release)
+    validate_shadow_maintenance_receipt(receipt, release, shadow_maintenance_pause_sha256)
+    proof = receipt.get('fi_admin_cancellation')
+    if fi_admin is _FI_ADMIN_HISTORICAL:
+        # Read-only postdeploy consumers inspect the already validated receipt.
+        # The live transport always supplies an explicit request (or None).
+        if proof is None:
+            fi_admin = None
+        else:
+            require(type(proof) is dict, 'FI_ADMIN_RECEIPT_UNVERIFIED')
+            try:
+                fi_admin = fi_admin_request(proof.get('target_sha256'), proof.get('approval_comment_id'),
+                                            proof.get('plan_sha256'))
+            except Hold as error:
+                raise ValueError('FI_ADMIN_RECEIPT_UNVERIFIED') from error
+            require(fi_admin is not None, 'FI_ADMIN_RECEIPT_UNVERIFIED')
+    if fi_admin is None:
+        require(proof is None, 'FI_ADMIN_UNREQUESTED_RECEIPT')
     else:
-        require(receipt.get('state') == 'COLD_ARCHIVE_COMPLETE' and
-                receipt.get('archive_complete') is True and receipt.get('cold_queue_failed') is False and
-                receipt.get('runtime_validated') is True and receipt.get('mutations') == 1,
-                'COLD_RECOVERY_UNVERIFIED')
+        require(type(proof) is dict and all(proof.get(key) == value for key, value in fi_admin.items())
+                and proof.get('policy') == 'POROTA_FI_ADMIN_CANCEL_V1'
+                and proof.get('state') == 'CANCELLED_ADMIN'
+                and type(proof.get('count')) is int and proof['count'] == 1
+                and type(proof.get('real_orders_sent')) is int and proof['real_orders_sent'] == 0
+                and proof.get('market_sale_created') is False
+                and proof.get('real_routes_used') == []
+                and proof.get('writer_reserved_through_retire') is True
+                and proof.get('fund_prefixes_unchanged_at_commit') is True
+                and proof.get('verified_after_start') is True
+                and all(type(proof.get(key)) is str and re.fullmatch(pattern, proof[key]) for key, pattern in (
+                    ('receipt_sha256', r'[0-9a-f]{64}'), ('predecessor_source_sha', r'[0-9a-f]{40}'),
+                    ('predecessor_source_tree', r'[0-9a-f]{40}'), ('predecessor_attempt', r'[1-9][0-9]*-[1-9][0-9]*')))
+                and proof['predecessor_source_sha'] != release['source_sha']
+                and proof['predecessor_source_tree'] != release['source_tree'],
+                'FI_ADMIN_RECEIPT_UNVERIFIED')
+        continuity = receipt.get('paper_exit_continuity', {})
+        require(continuity.get('writer_reserved_through_retire') is True and
+                ('native_ledger_sha256' not in continuity or
+                 continuity.get('native_prefixes_verified_after_start') is True), 'FI_ADMIN_RECEIPT_UNVERIFIED')
 
 
-def validate_config_parent_receipt(receipt, returncode):
-    """Allow only exact evidence from the one-directory mode-only repair."""
-    fields = {'schema', 'operation', 'state', 'uid', 'mutations',
-              'before_mode', 'after_mode', 'ppi_watch_touched', 'boca_touched',
-              'docker_touched', 'systemd_touched', 'db_touched', 'order_routes',
-              'private_group_verified', 'indirect_impact'}
-    require(returncode == 0 and set(receipt) == fields and
-            receipt.get('schema') == 'rc6.preopen.config-parent-mode.v1' and
-            receipt.get('operation') == 'config_parent_repair' and
-            receipt.get('uid') == 1000 and type(receipt.get('uid')) is int and
-            receipt.get('state') in ('REPAIRED', 'ALREADY_SAFE') and
-            receipt.get('mutations') in (0, 1) and
-            type(receipt.get('mutations')) is int and
-            all(receipt.get(key) is False for key in (
-                'ppi_watch_touched', 'boca_touched', 'docker_touched',
-                'systemd_touched', 'db_touched')) and
-            receipt.get('order_routes') == 'NOT_CALLED' and
-            receipt.get('private_group_verified') is True and
-            receipt.get('indirect_impact') == 'NO_VERIFICADO',
-            'CONFIG_PARENT_REPAIR_RECEIPT_UNVERIFIED')
-    before, after = receipt.get('before_mode'), receipt.get('after_mode')
-    require(all(type(value) is str and re.fullmatch(r'0o[0-7]{3}', value)
-                for value in (before, after)), 'CONFIG_PARENT_REPAIR_MODE_UNVERIFIED')
-    previous, updated = int(before, 8), int(after, 8)
-    require(not updated & 0o022 and previous & ~0o022 == updated and
-            (receipt['state'] == 'REPAIRED') == (previous != updated) and
-            receipt['mutations'] == int(previous != updated),
-            'CONFIG_PARENT_REPAIR_TRANSITION_UNVERIFIED')
-
-
-def read_config_parent_repair_source(path):
-    """Read only the reviewed local source from one pinned, stable regular FD."""
-    limit = 32768
-    fd = None
+def verify_fi_admin_approval(request, release, env):
+    """An owner-only dispatch still needs a separately bound exact comment."""
+    require(env.get('GITHUB_REPOSITORY') == 'mbalbo2023/Porota-trading'
+            and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'mbalbo2023'
+            and bool(env.get('GH_TOKEN')), 'FI_ADMIN_APPROVAL_OWNER_UNVERIFIED')
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        initial = os.fstat(fd)
-        require(stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1
-                and 0 < initial.st_size <= limit, 'CONFIG_PARENT_REPAIR_SOURCE_UNVERIFIED')
-        raw = os.read(fd, limit + 1)
-        final = os.fstat(fd)
-        named = os.stat(path, follow_symlinks=False)
-        identity = lambda item: (item.st_dev, item.st_ino, item.st_uid, item.st_gid,
-                                 item.st_mode, item.st_nlink, item.st_size,
-                                 item.st_mtime_ns, item.st_ctime_ns)
-        require(len(raw) == initial.st_size and
-                identity(initial) == identity(final) == identity(named),
-                'CONFIG_PARENT_REPAIR_SOURCE_UNVERIFIED')
-        return raw
-    except OSError:
-        raise ValueError('CONFIG_PARENT_REPAIR_SOURCE_UNVERIFIED') from None
-    finally:
-        if fd is not None:
-            os.close(fd)
+        proc = subprocess.run(['gh', 'api', 'repos/mbalbo2023/Porota-trading/issues/comments/' +
+                               request['approval_comment_id']], check=False, capture_output=True, timeout=20)
+        require(proc.returncode == 0, 'FI_ADMIN_APPROVAL_UNVERIFIED')
+        comment = decode_receipt(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise ValueError('FI_ADMIN_APPROVAL_UNVERIFIED') from error
+    line = ('POROTA_FI_ADMIN_CANCEL_V1 candidate_sha=' + release['source_sha'] +
+            ' target_sha256=' + request['target_sha256'] + ' plan_sha256=' + request['plan_sha256'])
+    require(str(comment.get('id')) == request['approval_comment_id'] and
+            _evidence_row(comment.get('user')).get('login') == 'mbalbo2023' and
+            comment.get('author_association') == 'OWNER' and
+            re.fullmatch(r'https://api.github.com/repos/mbalbo2023/Porota-trading/issues/[1-9][0-9]*',
+                         comment.get('issue_url', '')) and
+            type(comment.get('body')) is str and line in comment['body'].splitlines(),
+            'FI_ADMIN_APPROVAL_UNVERIFIED')
+
+
+def deployment_phases(receipt, *, host_verified=False):
+    phases = _evidence_row(receipt.get('deployment_phases'))
+    receipt['deployment_phases'] = phases
+    for name, confirmed in (('physical_installation', 'DESPLEGADO'), ('initial_health', 'VALIDADO_RUNTIME')):
+        if host_verified:
+            phases.setdefault(name, {'state': confirmed, 'receipt_observed_at': datetime.now(timezone.utc).isoformat()})
+        else:
+            phases.setdefault(name, {'state': 'NO_VERIFICADO'})
+    return phases
+
+
+def _matches_installed(proof, receipt):
+    return all(key in receipt and proof.get(key) == receipt[key] for key in RELEASE_COORDINATES)
+
+
+def _evidence_row(value):
+    return value if type(value) is dict else {}
+
+
+def _complete_sqlite_inventory(inventory):
+    """Require the two independent read snapshots, including source breakdowns."""
+    from scripts.rc6_iol_installed_inventory import HISTORY_TABLES, OBSERVER_TABLES, SOURCES
+    runtime = _evidence_row(inventory.get('runtime'))
+    observer = _evidence_row(runtime.get('observer'))
+    history = _evidence_row(runtime.get('history'))
+    for result, tables in ((observer, OBSERVER_TABLES), (history, HISTORY_TABLES)):
+        rows = _evidence_row(result.get('rows'))
+        if (result.get('state') != 'OBSERVED' or result.get('query_only') is not True
+                or type(result.get('schema_version')) is not int or result.get('tables_missing') != []
+                or result.get('query_failures') != {}
+                or any(type(rows.get(t)) is not int or rows[t] < 0 for t in tables)):
+            return False
+    if (observer.get('paper_mode') != 'PRODUCTION_PAPER' or observer['rows']['observer_state'] != 1
+            or type(observer.get('real_orders_sent')) is not int or observer['real_orders_sent'] != 0
+            or observer.get('observer_state_quick_check') is not True):
+        return False
+    for key in ('latest_candle_at', 'last_ingested_candle_at'):
+        if observer['rows']['candle_versions'] > 0:
+            try:
+                if datetime.fromisoformat(observer.get(key)).tzinfo is None:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif key not in observer or observer[key] is not None:
+            return False
+    for result, table, field in (
+            (observer, 'candle_series', 'candle_series_by_source'),
+            (history, 'history_versions_v2', 'versions_by_source'),
+            (history, 'history_canonical_v2', 'canonical_by_source')):
+        groups = result.get(field)
+        if not isinstance(groups, list):
+            return False
+        seen, total = set(), 0
+        for group in groups:
+            item = _evidence_row(group)
+            label, count = item.get('source'), item.get('rows')
+            resolution = item.get('resolution') if result is observer else None
+            if (label not in (*SOURCES, 'OTHER') or type(count) is not int or count <= 0
+                    or result is observer and resolution not in ('1m', '5m', '1d', 'OTHER')
+                    or (label, resolution) in seen):
+                return False
+            seen.add((label, resolution))
+            total += count
+        if total != result['rows'][table]:
+            return False
+    return True
+
+
+def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
+    """Record Actions' integral verdict without rewriting the physical result."""
+    from scripts.porota_rootless_jobs import release_evidence_valid
+    phases = deployment_phases(receipt)
+    checks = {}
+    if not host_succeeded:
+        state, reason = 'BLOQUEADO', 'HOST_PROCEDURE_INCOMPLETE'
+    elif operation == 'migrate' or receipt.get('market_provider') != 'IOL_REST':
+        state, reason = 'NO_VERIFICADO', 'INTEGRAL_IOL_AUDIT_NOT_APPLIED'
+    else:
+        inventory = _evidence_row(receipt.get('installed_inventory'))
+        scheduler = _evidence_row(inventory.get('scheduler'))
+        metrics = _evidence_row(inventory.get('runtime_metrics'))
+        replay = _evidence_row(receipt.get('synthetic_replay'))
+        refreshed = _evidence_row(receipt.get('release_evidence'))
+        retired_units = scheduler.get('operational_ppi_units')
+        requested = scheduler.get('requested_units')
+        checks = {
+            'physical_and_initial_health': (receipt.get('state') == 'VALIDADO_RUNTIME'
+                and _evidence_row(phases['physical_installation']).get('state') == 'DESPLEGADO'
+                and _evidence_row(phases['initial_health']).get('state') == 'VALIDADO_RUNTIME'),
+            'installed_inventory': (_matches_installed(inventory, receipt) and _matches_installed(metrics, receipt)
+                and _complete_sqlite_inventory(inventory)
+                and scheduler.get('state') == 'OBSERVED' and type(requested) is int and requested > 0
+                and requested == scheduler.get('observed_units')
+                and isinstance(retired_units, dict)
+                and all(value == 'INACTIVE_OR_ABSENT' for value in retired_units.values())
+                and metrics.get('state') == 'OBSERVED'
+                and type(metrics.get('real_orders_sent')) is int and metrics['real_orders_sent'] == 0),
+            'critical_scheduler_bindings': _evidence_row(scheduler.get('critical_bindings')).get('state') == 'VALIDADO_RUNTIME',
+            'isolated_replay': (_matches_installed(replay, receipt) and replay.get('status') == 'PASS'
+                and _evidence_row(replay.get('multi_instrument_replay')).get('status') == 'PASS'
+                and replay.get('network') == 'NONE'
+                and replay.get('execution_location') == 'GITHUB_ACTIONS_RUNNER'
+                and _evidence_row(replay.get('fixture_storage')) == {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}
+                and type(replay.get('operational_mounts')) is int and replay['operational_mounts'] == 0
+                and type(replay.get('real_orders_sent')) is int and replay['real_orders_sent'] == 0),
+            'dashboard_playwright': (dashboard_succeeded and _matches_installed(dashboard, receipt)
+                and dashboard.get('state') == 'VERIFICADO' and dashboard.get('schema') == 'porota.dashboard.playwright.v1'
+                and dashboard.get('dashboard_cid') == _evidence_row(receipt.get('roles')).get('dashboard')
+                and dashboard.get('read_only') is True
+                and type(dashboard.get('real_orders_sent')) is int and dashboard['real_orders_sent'] == 0),
+            'release_evidence': (_matches_installed(refreshed, receipt)
+                and refreshed.get('state') == 'OBSERVED' and refreshed.get('result') == 'REFRESHED'
+                and refreshed.get('source') == 'RC6_RELEASE_EVIDENCE' and refreshed.get('exit_code') == 0
+                and release_evidence_valid(refreshed, receipt.get('source_sha'))),
+        }
+        if all(checks.values()):
+            state, reason = 'VALIDADO_RUNTIME', None
+        else:
+            state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
+    phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
+                                'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}
+    decode_error = dashboard.get('receipt_decode_error', dashboard.get('reason'))
+    if isinstance(decode_error, str) and decode_error in DASHBOARD_RECEIPT_ERRORS:
+        phases['integral_audit']['diagnostics'] = {'dashboard_receipt': decode_error}
+    return state != 'BLOQUEADO'
 
 
 @contextmanager
@@ -249,15 +563,292 @@ shutil.rmtree(p)
 '''
 
 
-def execute(operation, repository, release_dir=None, *, env=None, frozen_source=None):
+SCHEDULER_UNIT_PROBE = '''import os,pathlib,pwd,sys
+account=pwd.getpwuid(os.getuid())
+assert account.pw_uid==os.geteuid()>0 and len(sys.argv)==2
+roles={'health':('porota-iol-oauth-health-rc6.service','--verify-iol-rest'),
+       'paper_opening':('porota-preopen-rc6.service','--revalidate-paper-gate')}
+unit=sys.argv[1]
+launcher=pathlib.Path(account.pw_dir)/'.local/state/porota-rc6/scheduler-dispatch.py'
+args=['/usr/bin/python3','-B',str(launcher)]
+args+=['--refresh-release-evidence'] if unit=='release_evidence' else ['--unit',*roles[unit]]
+os.chdir('/opt/porota-trading')
+os.execve(args[0],args,{'HOME':account.pw_dir,'USER':account.pw_name,'LOGNAME':account.pw_name,
+           'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','POROTA_RUNTIME_BACKEND':'ROOTLESS','PYTHONDONTWRITEBYTECODE':'1'})
+'''
+
+
+def iol_rest_units(ssh, installer, mode):
+    result = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-', mode],
+                     data=installer, timeout=120)
+    receipt = decode_receipt(result.stdout) if result.stdout else {}
+    if not (result.returncode == 0 and receipt.get('source') == 'IOL_REST'
+            and receipt.get('state') == ('EFFECTIVE' if mode == 'install' else 'PREFLIGHT_OK')):
+        reason = receipt.get('reason')
+        if not isinstance(reason, str) or not re.fullmatch(r'IOL_[A-Z_]+', reason):
+            reason = 'IOL_UNIT_' + mode.upper() + '_UNVERIFIED'
+        raise IOLUnitFailure(reason, receipt.get('checks'))
+    return receipt
+
+
+def paper_opening_diagnostics(command, release):
+    from rc6_paper_admission_gate import IOL_T10_STATES
+    from rc6_scheduler_snapshot import instant
+    from scripts.porota_rootless_jobs import PREOPEN_RED_KEYS
+
+    details = {}
+    for key in ('source_sha', 'source_tree', 'image_id'):
+        if key in command:
+            require(command[key] == release[key], 'RUNTIME_RELEASE_MISMATCH')
+            details[key] = release[key]
+    for key in ('checked_at_utc', 'checked_at_ar'):
+        checked = instant(command.get(key))
+        if checked is not None:
+            details[key] = checked.isoformat()
+    t10 = command.get('t10_state')
+    if isinstance(t10, str) and t10 in IOL_T10_STATES:
+        details['t10_state'] = t10
+    if command.get('t10_timer_state') == 'T10_TIMER_NOT_READY':
+        details['t10_timer_state'] = 'T10_TIMER_NOT_READY'
+    names = command.get('preopen_red_checks')
+    if (isinstance(names, list) and 0 < len(names) <= len(PREOPEN_RED_KEYS)
+            and all(isinstance(name, str) and name in PREOPEN_RED_KEYS for name in names)):
+        details['preopen_red_checks'] = names
+        reasons = command.get('preopen_red_reasons')
+        if isinstance(reasons, dict):
+            details['preopen_red_reasons'] = {
+                name: code for name, code in reasons.items() if name in names
+                and isinstance(code, str) and re.fullmatch(r'(?:BYMA_WATCH_|BYMA_AUTHORITY_|BYMA_PENDING_|BYMA_DRY_|IOL_)[A-Z_0-9]{1,73}', code)
+            }
+    return details
+
+
+def scheduler_postflight(ssh, release, role, source):
+    unverified = {'state': 'NO_VERIFICADO', 'source': source, 'role': role}
+    try:
+        proc = ssh_run(ssh, ['/usr/bin/python3', '-I', '-B', '-c', SCHEDULER_UNIT_PROBE, role],
+                       timeout=600 + SOURCE_CYCLE_WAIT_SECONDS if role == 'release_evidence' else 220)
+    except ValueError:
+        return {**unverified, 'reason': 'SCHEDULER_PROBE_TRANSPORT_UNAVAILABLE'}
+    try:
+        receipt = decode_receipt(proc.stdout)
+    except ValueError:
+        return {**unverified, 'reason': 'SCHEDULER_PROBE_RECEIPT_INVALID'}
+    for name, reason in (('source_sha', 'RUNTIME_RELEASE_MISMATCH'),
+                         ('image_id', 'RUNTIME_RELEASE_MISMATCH'),
+                         ('real_orders_sent', 'RUNTIME_PAPER_ZERO_UNVERIFIED')):
+        if name in receipt:
+            expected = 0 if name == 'real_orders_sent' else release[name]
+            require(type(receipt[name]) is type(expected) and receipt[name] == expected, reason)
+    failure = receipt.get('failure_signature')
+    if failure in ('SCHEDULER_DAEMON_CHANGED', 'SCHEDULER_RUNTIME_STOPPED', 'PAPER_DATABASE_SAFETY',
+                   'DATABASE_REPLACED', 'IOL_RELEASE_DATABASE_IDENTITY_UNVERIFIED',
+                   'IOL_RELEASE_DATABASE_IDENTITY_CHANGED', 'PAPER_RELEASE_DATABASE_IDENTITY_UNVERIFIED',
+                   'PAPER_RELEASE_DATABASE_IDENTITY_CHANGED'):
+        raise ValueError(failure)
+    commands = receipt.get('commands') or []
+    if (proc.returncode in (0, 2) and receipt.get('state') == 'EXECUTED'
+            and receipt.get('schema') == 'porota.rootless.job.v1'
+            and all(key in receipt for key in ('source_sha', 'image_id', 'real_orders_sent'))
+            and isinstance(commands, list) and len(commands) == 1 and type(commands[0]) is dict
+            and commands[0].get('source') == source and type(commands[0].get('exit_code')) is int
+            and commands[0]['exit_code'] == proc.returncode):
+        evidence = {'state': 'OBSERVED', 'source': source, 'role': role, 'exit_code': proc.returncode}
+        for field in ('result', 'reason'):
+            code = commands[0].get(field)
+            if isinstance(code, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', code):
+                evidence[field] = code
+        http_status = commands[0].get('http_status')
+        if type(http_status) is int and 100 <= http_status <= 599:
+            evidence['http_status'] = http_status
+        if role == 'paper_opening':
+            evidence.update(paper_opening_diagnostics(commands[0], release))
+        if role == 'release_evidence':
+            for key in ('source_sha', 'source_tree', 'image_id', 'attempt'):
+                if key in receipt:
+                    evidence[key] = receipt[key]
+            require(all(evidence.get(key) == release[key] for key in ('source_sha', 'source_tree', 'image_id')),
+                    'RUNTIME_RELEASE_MISMATCH')
+            evidence['details'] = _evidence_row(commands[0].get('details'))
+            evidence['fund_collection'] = commands[0].get('fund_collection')
+            evidence['fund_collection_receipt'] = commands[0].get('fund_collection_receipt')
+            from scripts.porota_rootless_jobs import release_evidence_valid
+            require(release_evidence_valid(evidence, release['source_sha']), 'RELEASE_EVIDENCE_RECEIPT_UNVERIFIED')
+        return evidence
+    reason = (failure if isinstance(failure, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', failure)
+              else 'SCHEDULER_PROBE_CONTRACT_UNVERIFIED')
+    evidence = {**unverified, 'reason': reason, 'exit_code': proc.returncode}
+    if role == 'release_evidence' and reason in {
+            'LEARNING_RELEASE_REFRESH_INCOMPLETE', 'LEARNING_RELEASE_RECEIPT_INVALID',
+            'LEARNING_RELEASE_RECEIPT_OVERSIZE'} and 'learning_failure' in receipt:
+        from scripts.porota_rootless_jobs import learning_failure_receipt_valid
+        diagnostics = receipt['learning_failure']
+        if learning_failure_receipt_valid(diagnostics, release):
+            evidence['learning_failure'] = diagnostics
+        else:
+            evidence['diagnostic_error'] = 'LEARNING_FAILURE_RECEIPT_INVALID'
+    return evidence
+
+
+def release_evidence_postflight(ssh, release):
+    deadline = time.monotonic() + SOURCE_CYCLE_WAIT_SECONDS
+    while True:
+        result = scheduler_postflight(ssh, release, 'release_evidence', 'RC6_RELEASE_EVIDENCE')
+        if (result.get('state'), result.get('reason'), result.get('exit_code')) != (
+                'NO_VERIFICADO', 'OWNER_BUSY', 1):
+            return result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return result
+        # OWNER_BUSY is emitted before any evidence producer runs.
+        time.sleep(min(SOURCE_CYCLE_WAIT_INTERVAL, remaining))
+
+
+def installed_iol_postflight(ssh, stage, release, attempt, operation, *, timeout):
+    command = ['python3', '-B', stage+'/source/scripts/porota_rootless_host.py', operation,
+               '--source-sha', release['source_sha'], '--source-tree', release['source_tree'], '--attempt', attempt]
+    try:
+        proc = ssh_run(ssh, command, timeout=timeout)
+        proof = decode_receipt(proc.stdout)
+    except ValueError:
+        return {'status': 'NO_VERIFICADO', 'reason': 'INSTALLED_POSTFLIGHT_TRANSPORT_UNAVAILABLE'}
+    if proc.returncode == 0 and all(proof.get(key) == release[key] for key in ('source_sha', 'source_tree', 'image_id')):
+        return proof
+    reason = proof.get('failure_signature')
+    failure = {'status': 'NO_VERIFICADO',
+               'reason': reason if isinstance(reason, str) and re.fullmatch(r'[A-Z_0-9]{1,96}', reason)
+                         else 'INSTALLED_POSTFLIGHT_RECEIPT_UNVERIFIED'}
+    # The host exports a typed Docker error, never CLI text. Preserve it at
+    # the integral postflight boundary instead of erasing the causal stage.
+    from scripts.porota_rootless_host import DOCKER_OPERATIONS
+    docker = proof.get('docker_failure')
+    if (isinstance(docker, dict) and isinstance(docker.get('operation'), str)
+            and docker['operation'] in {*DOCKER_OPERATIONS.values(), 'INFO', 'COMPOSE', 'OTHER'}
+            and isinstance(docker.get('result'), str)
+            and docker['result'] in {'EXIT_NONZERO', 'TIMEOUT', 'UNAVAILABLE'}):
+        code = docker.get('returncode')
+        if code is None or (type(code) is int and -255 <= code <= 255):
+            failure['docker_failure'] = {'operation': docker['operation'],
+                                         'result': docker['result'], 'returncode': code}
+    return failure
+
+
+def runner_isolated_replay(release_dir, release, physical):
+    """Replay the exact physically installed image on the Actions runner.
+
+    The live Droplet supplies the independently verified installed image ID;
+    only the already verified immutable archive is loaded here. No rebuild,
+    network, operational volume or provider access is introduced. This
+    preserves the native fixture gate without competing with the 2-vCPU host.
+    """
+    from scripts.rc6_iol_installed_replay import workspace_volume
+    from scripts.porota_rootless_host import Hold
+    from scripts.rc6_iol_offhost import FCI_NATIVE_MIN_CASES, fixture_execution_valid
+
+    cid = None
+    volume = None
+    image = release['image_id']
+    label = 'rc6-iol-offhost-postflight-' + str(physical.get('attempt', ''))
+    base = {'source_sha': release['source_sha'], 'source_tree': release['source_tree'],
+            'image_id': image, 'attempt': physical.get('attempt'),
+            'execution_location': 'GITHUB_ACTIONS_RUNNER', 'dataset': 'SYNTHETIC_ISOLATED'}
+
+    def docker(*args, timeout=30):
+        proc = subprocess.run(['docker', *args], capture_output=True, timeout=timeout)
+        require(proc.returncode == 0, 'RUNNER_REPLAY_DOCKER_FAILED')
+        return proc.stdout
+
+    def owned():
+        row, = json.loads(docker('container', 'inspect', cid))
+        require(row.get('Id') == cid and row.get('Image') == image
+                and (row.get('Config', {}).get('Labels') or {}).get('io.porota.scope') == label,
+                'RUNNER_REPLAY_CONTAINER_IDENTITY_UNVERIFIED')
+        return row
+
+    failure = None
+    try:
+        require(physical.get('state') == 'VALIDADO_RUNTIME'
+                and physical.get('real_orders_sent') == 0
+                and _matches_installed(base, physical),
+                'RUNNER_REPLAY_INSTALLED_RELEASE_MISMATCH')
+        # execute verified the archive before transfer; check immutable
+        # archive and configuration again immediately before loading on runner.
+        from scripts.porota_release import verify_release
+        verify_release(release_dir, expected_sha=release['source_sha'],
+                       expected_tree=release['source_tree'], expected_image_id=image)
+        docker('image', 'load', '--input', str(release_dir/'porota-predeploy-image.tar.gz'), timeout=180)
+        loaded = docker('image', 'inspect', '-f', '{{.Id}}', image).decode().strip()
+        require(loaded == image, 'RUNNER_REPLAY_IMAGE_ID_UNVERIFIED')
+        cid = docker('container', 'create', '--pull', 'never', '--label', 'io.porota.scope='+label,
+                     '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                     '--user', '0:0', '--cpus', '0.75', '--memory', '512m', '--pids-limit', '96',
+                     '--mount', 'type=volume,dst=/tmp', '--env', 'TMPDIR=/tmp',
+                     '--env', 'POROTA_IOL_OFFHOST_IPC=1', '--no-healthcheck', '--entrypoint', 'python',
+                     image, '-B', '-m', 'scripts.rc6_iol_installed_replay').decode().strip()
+        require(bool(re.fullmatch(r'[a-f0-9]{64}', cid)), 'RUNNER_REPLAY_CONTAINER_ID_INVALID')
+        volume = workspace_volume(owned())
+        output = docker('container', 'start', '--attach', cid, timeout=385)
+        state = owned()['State']
+        require(state.get('OOMKilled') is False and state.get('ExitCode') == 0,
+                'RUNNER_REPLAY_FIXTURE_PROCESS_UNVERIFIED')
+        result = decode_receipt(output)
+        require(result.get('schema') == 'porota.iol.focus.v1' and
+                fixture_execution_valid(result.get('fixture_execution'), result),
+                'RUNNER_REPLAY_FIXTURE_RECEIPT_UNVERIFIED')
+        native = result.get('native_fund_paper', {})
+        if result.get('status') == 'PASS':
+            require(isinstance(native, dict) and
+                    all(type(native.get(k)) is int for k in ('collected','executed','skipped','failed'))
+                    and native['collected'] >= FCI_NATIVE_MIN_CASES
+                    and native['executed'] == native['collected'] and native['skipped'] == native['failed'] == 0
+                    and native.get('status') == 'PASS', 'RUNNER_REPLAY_NATIVE_FUND_NOT_EXERCISED')
+        result.update(base, network='NONE', operational_mounts=0, real_orders_sent=0,
+                      workspace='DISPOSABLE_CONTAINER', observed_at=datetime.now(timezone.utc).isoformat())
+    except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        failure = str(exc) if isinstance(exc, (ValueError, Hold)) and re.fullmatch(r'[A-Z_0-9]{1,96}', str(exc)) else type(exc).__name__
+        result = {**base, 'status': 'NO_VERIFICADO', 'reason': failure}
+    finally:
+        if cid and re.fullmatch(r'[a-f0-9]{64}', cid):
+            try:
+                row = owned()
+                if row['State'].get('Running') is True:
+                    docker('container', 'stop', '--time', '5', cid)
+                if volume is not None:
+                    require(workspace_volume(owned()) == volume, 'RUNNER_REPLAY_WORKSPACE_CHANGED')
+                    docker('container', 'rm', '--volumes', cid)
+                    require(volume not in docker('volume','ls','--quiet','--filter','name='+volume).decode().splitlines(),
+                            'RUNNER_REPLAY_WORKSPACE_NOT_REMOVED')
+                    result['fixture_storage'] = {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}
+                else:
+                    docker('container', 'rm', cid)
+            except (ValueError, Hold, OSError, subprocess.SubprocessError, KeyError, TypeError):
+                result = {**base, 'status': 'NO_VERIFICADO', 'reason': 'RUNNER_REPLAY_CLEANUP_UNVERIFIED'}
+    return result
+
+
+def execute(operation, repository, release_dir=None, *, env=None, fi_admin=None,
+            shadow_maintenance_pause_sha256=None):
+    from scripts.porota_release import ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS
+
     env = env or os.environ
-    require(operation in {'inspect', 'prepare', 'deploy', 'migrate', 'config_parent_repair',
-                          'cold_inspect', 'cold_recover', 'cold_resume'}, 'HOST_OPERATION_INVALID')
+    require(operation in {'inspect', 'prepare', 'deploy', 'migrate'}, 'HOST_OPERATION_INVALID')
+    if shadow_maintenance_pause_sha256 is not None:
+        require(operation == 'deploy' and fi_admin is None
+                and type(shadow_maintenance_pause_sha256) is str
+                and re.fullmatch(r'[0-9a-f]{64}', shadow_maintenance_pause_sha256)
+                and env.get('GITHUB_REPOSITORY') == 'mbalbo2023/Porota-trading'
+                and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'mbalbo2023',
+                'SHADOW_MAINTENANCE_AUTHORIZATION_INVALID')
+    if fi_admin is not None:
+        from scripts.porota_rootless_host import fi_admin_request, Hold
+        require(operation == 'deploy' and type(fi_admin) is dict and
+                set(fi_admin) == {'target_sha256', 'approval_comment_id', 'plan_sha256'}, 'FI_ADMIN_REQUEST_INVALID')
+        try:
+            require(fi_admin_request(fi_admin['target_sha256'], fi_admin['approval_comment_id'],
+                                     fi_admin['plan_sha256']) == fi_admin, 'FI_ADMIN_REQUEST_INVALID')
+        except Hold as error:
+            raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
     repository = Path(repository)
-    cold = operation in {'cold_inspect', 'cold_recover', 'cold_resume'}
-    if cold:
-        require(frozen_source is not None, 'FROZEN_SOURCE_REQUIRED')
-        verify_frozen_cold_source(frozen_source)
     with connection(env) as (ssh, scp, target):
         if operation == 'inspect':
             proc = ssh_run(ssh, ['python3', '-B', '-', 'inspect', '--root', '/opt/porota-trading'],
@@ -266,69 +857,79 @@ def execute(operation, repository, release_dir=None, *, env=None, frozen_source=
             require(proc.returncode == 0 and result.get('host_mutations') == 0
                     and result.get('schema') == 'porota.rootless.inspect.v1', 'HOST_INSPECTION_UNVERIFIED')
             return result
-        if operation == 'config_parent_repair':
-            # No staging or sudo: the current UID1000 authenticates and changes
-            # only its own fixed .config dirfd. Never echo remote stderr.
-            code = read_config_parent_repair_source(
-                repository/'scripts/rc6_preopen_config_parent_repair.py')
-            proc = ssh_run(ssh, ['python3', '-I', '-B', '-'], data=code, timeout=35)
-            try:
-                receipt = decode_receipt(proc.stdout)
-                validate_config_parent_receipt(receipt, proc.returncode)
-            except (ValueError, KeyError, TypeError):
-                raise HostFailure('CONFIG_PARENT_REPAIR_UNVERIFIED', {
-                    'schema': 'rc6.preopen.config-parent-mode.v1',
-                    'operation': 'config_parent_repair', 'state': 'NO_VERIFICADO',
-                    'reason': 'CONFIG_PARENT_REPAIR_UNVERIFIED'}) from None
-            return receipt
         stage = None
         result = None
+        iol_installer = None
         host_started = host_finished = False
         with tempfile.TemporaryDirectory(prefix='porota-control-source-') as temporary:
             if operation in {'deploy', 'migrate'}:
                 require(release_dir is not None, 'RELEASE_DIRECTORY_REQUIRED')
                 release_dir = Path(release_dir)
+                require(release_dir.name == 'release', 'RELEASE_DIRECTORY_NAME_INVALID')
                 release = decode_receipt((release_dir/'release.json').read_bytes())
                 source = release_dir.parent/'source'
                 require(source.is_dir() and not source.is_symlink(), 'VERIFIED_SOURCE_REQUIRED')
+                from scripts.porota_actions_release import git, promotion_source
                 from scripts.porota_release import verify_release
+                from scripts.porota_rootless_host import Hold, download_evidence, read_regular
                 verify_release(release_dir, expected_sha=release['source_sha'], expected_tree=release['source_tree'])
+                if fi_admin is not None:
+                    verify_fi_admin_approval(fi_admin, release, env)
+                try:
+                    raw_download = read_regular(release_dir.parent/'download.json', 4096)
+                    download = download_evidence(raw_download, release)
+                    # Reuse the tested-tree check from artifact acquisition and
+                    # attest the distinct deployment commit before any upload.
+                    require(promotion_source(repository, release['source_sha']) ==
+                            (release['source_sha'], release['source_tree'])
+                            and download['deployment_sha'] == git(repository, 'rev-parse', 'HEAD'),
+                            'DOWNLOAD_DEPLOYMENT_CHECKOUT_MISMATCH')
+                except Hold as exc:
+                    raise ValueError(str(exc)) from None
+                except subprocess.CalledProcessError:
+                    raise ValueError('DEPLOYMENT_CHECKOUT_UNVERIFIED') from None
+                verified_download = Path(temporary)/'download.json'
+                verified_download.write_bytes(raw_download)
+                installer_path = source/'scripts/rc6_iol_rest_units.py'
+                require(shadow_maintenance_pause_sha256 is None or installer_path.is_file(),
+                        'SHADOW_MAINTENANCE_DRAIN_UNAVAILABLE')
+                if installer_path.is_file():
+                    iol_installer = read_regular(installer_path, 65536)
+                    try:
+                        iol_rest_units(ssh, iol_installer, 'preflight')
+                    except ValueError as exc:
+                        blocked = {'state': 'BLOQUEADO', 'phase': 'IOL_UNIT_PREFLIGHT',
+                                   'failure_signature': str(exc)}
+                        if isinstance(exc, IOLUnitFailure) and exc.checks:
+                            blocked['iol_unit_checks'] = exc.checks
+                        raise HostFailure(str(exc), blocked) from exc
                 required = (release['members']['porota-predeploy-image.tar.gz']['bytes']
                             + 2*release['image_size_bytes']
-                            + 2*release['members']['porota-deploy-bundle-v2.tgz']['bytes'] + 2147483648)
+                            + 2*release['members']['porota-deploy-bundle-v2.tgz']['bytes']
+                            + len(raw_download) + 2147483648)
             else:
                 source = Path(temporary)/'source'
                 (source/'scripts').mkdir(parents=True)
-                if cold:
-                    shutil.copyfile(repository/'scripts'/'rc6_rootless_cold_recovery.py',
-                                    source/'scripts'/'rc6_rootless_cold_recovery.py')
-                    for name in FROZEN_COLD_FILES:
-                        shutil.copyfile(Path(frozen_source)/'scripts'/name,
-                                        source/'scripts'/name)
-                else:
-                    for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
-                        shutil.copyfile(repository/'scripts'/name, source/'scripts'/name)
+                for name in ('porota_rootless_setup.py', 'porota_rootless_host.py'):
+                    shutil.copyfile(repository/'scripts'/name, source/'scripts'/name)
                 required = 2147483648
             # Actual free bytes on staging and Docker filesystems BEFORE upload.
             required += sum(p.stat().st_size for p in source.rglob('*') if p.is_file())
-            created = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_CREATE,
-                                    str(required), 'staging-only' if cold else 'release'])
+            created = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_CREATE, str(required)])
             require(created.returncode == 0, 'HOST_STAGING_OR_DISK_PREFLIGHT_FAILED')
             stage = created.stdout.decode().strip()
             validate_stage(stage)
             try:
                 upload = [str(source)]
-                if release_dir is not None:
-                    require(Path(release_dir).name == 'release', 'RELEASE_DIRECTORY_NAME_INVALID')
-                    upload.append(str(release_dir))
+                if operation in {'deploy', 'migrate'}:
+                    upload.extend((str(release_dir), str(verified_download)))
                 try:
                     sent = subprocess.run([*scp, '-r', *upload, target+':'+stage+'/'],
                                           capture_output=True, timeout=900)
                 except (OSError, subprocess.TimeoutExpired):
                     raise ValueError('RELEASE_TRANSFER_FAILED') from None
                 require(sent.returncode == 0, 'RELEASE_TRANSFER_FAILED')
-                helper = ('rc6_rootless_cold_recovery.py' if cold else
-                          'porota_rootless_host.py' if operation == 'deploy' else 'porota_rootless_setup.py')
+                helper = 'porota_rootless_host.py' if operation == 'deploy' else 'porota_rootless_setup.py'
                 command = ['python3', '-B', stage+'/source/scripts/'+helper, operation,
                            '--root', '/opt/porota-trading']
                 if operation in {'deploy', 'migrate'}:
@@ -336,9 +937,24 @@ def execute(operation, repository, release_dir=None, *, env=None, frozen_source=
                     require(bool(re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', attempt)), 'ACTIONS_ATTEMPT_INVALID')
                     command += ['--release-dir', stage+'/release', '--source-sha', release['source_sha'],
                                 '--source-tree', release['source_tree'], '--attempt', attempt]
+                    if fi_admin is not None:
+                        command += ['--admin-fi-target-sha256', fi_admin['target_sha256'],
+                                    '--admin-fi-approval-comment', fi_admin['approval_comment_id'],
+                                    '--admin-fi-plan-sha256', fi_admin['plan_sha256']]
                 host_started = True
                 try:
-                    proc = ssh_run(ssh, command, timeout=1800)
+                    # The host permits 10 minutes for image loading and 20 for
+                    # startup. Leave time for verification and final receipts.
+                    if shadow_maintenance_pause_sha256 is not None:
+                        # The reviewed privileged wrapper stops only the known collector timer,
+                        # drains its current service naturally, runs the canonical host as the
+                        # original nonroot account, then restores the timer in finally.
+                        proc = ssh_run(ssh, ['/usr/bin/sudo', '-n', '--', '/usr/bin/python3', '-I', '-B', '-',
+                            'deploy-drained', stage, release['source_sha'], release['source_tree'], attempt,
+                            shadow_maintenance_pause_sha256], data=iol_installer,
+                            timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS + 240)
+                    else:
+                        proc = ssh_run(ssh, command, timeout=ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS)
                     if proc.returncode == 255:
                         raise ValueError('SSH_TRANSPORT_FAILED')
                 except ValueError as exc:
@@ -348,14 +964,40 @@ def execute(operation, repository, release_dir=None, *, env=None, frozen_source=
                     raise HostFailure(str(exc), result) from exc
                 host_finished = True
                 result = decode_receipt(proc.stdout)
-                if cold:
+                if operation in {'deploy', 'migrate'}:
                     try:
-                        validate_cold_receipt(result, operation, proc.returncode)
+                        validate_runtime_receipt(result, release, proc.returncode, download=download, fi_admin=fi_admin,
+                            shadow_maintenance_pause_sha256=shadow_maintenance_pause_sha256)
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
-                elif operation in {'deploy', 'migrate'}:
+                    deployment_phases(result, host_verified=True)
+                    # Apply the reviewed existing timer before collecting the
+                    # installed inventory and today's technical projection.
+                    # Otherwise their fresh timestamps would attest the old
+                    # postclose calendar rather than this release's binding.
+                    if iol_installer is not None:
+                        try:
+                            result['iol_rest'] = iol_rest_units(ssh, iol_installer, 'install')
+                            result['iol_rest']['collector'] = {'state': 'TIMER_MANAGED'}
+                        except ValueError as exc:
+                            if isinstance(exc, IOLUnitFailure) and exc.checks:
+                                result['iol_unit_checks'] = exc.checks
+                            raise HostFailure(str(exc), result) from exc
+                    if operation == 'deploy' and result.get('market_provider') == 'IOL_REST':
+                        result['installed_inventory'] = installed_iol_postflight(ssh, stage, release, attempt,
+                                                                                'inventory', timeout=115)
+                        result['synthetic_replay'] = runner_isolated_replay(release_dir, release, result)
                     try:
-                        validate_runtime_receipt(result, release, proc.returncode)
+                        if operation == 'deploy':
+                            result['paper_opening'] = scheduler_postflight(
+                                ssh, release, 'paper_opening', 'PAPER_RELEASE_REVALIDATION')
+                            if result.get('market_provider') == 'IOL_REST':
+                                result['release_evidence'] = release_evidence_postflight(ssh, release)
+                                require(result['release_evidence'].get('state') == 'OBSERVED'
+                                        and result['release_evidence'].get('result') == 'REFRESHED',
+                                        'RELEASE_EVIDENCE_REFRESH_INCOMPLETE')
+                        if iol_installer is not None:
+                            result['iol_rest']['health'] = scheduler_postflight(ssh, release, 'health', 'IOL_REST')
                     except ValueError as exc:
                         raise HostFailure(str(exc), result) from exc
                 else:
@@ -367,31 +1009,89 @@ def execute(operation, repository, release_dir=None, *, env=None, frozen_source=
                 # Preserve its source and package until a read-only observation
                 # resolves that outcome; never delete live inputs on timeout.
                 if stage and not (host_started and not host_finished):
-                    cleaned = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_REMOVE, stage])
+                    pending_error = sys.exc_info()[1]
+                    try:
+                        cleaned = ssh_run(ssh, ['python3', '-I', '-B', '-c', STAGE_REMOVE, stage])
+                        cleanup_state = ('COMPLETE' if cleaned.returncode == 0 else
+                                         'NO_VERIFICADO' if cleaned.returncode == 255 else 'INCOMPLETE')
+                    except ValueError:
+                        cleanup_state = 'NO_VERIFICADO'
                     if result is not None:
-                        result['transfer_cleanup'] = 'COMPLETE' if cleaned.returncode == 0 else 'INCOMPLETE'
-                    require(cleaned.returncode == 0, 'TRANSFER_CLEANUP_INCOMPLETE')
+                        result['transfer_cleanup'] = cleanup_state
+                    if cleanup_state != 'COMPLETE' and pending_error is None:
+                        raise HostFailure('TRANSFER_CLEANUP_INCOMPLETE', result or {
+                            'state': 'NO_VERIFICADO', 'staging_name': Path(stage).name,
+                            'transfer_cleanup': cleanup_state})
+
+
+def read_local_receipt(path):
+    try:
+        return decode_receipt(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def read_local_dashboard_receipt(path):
+    try:
+        with path.open('rb') as stream:
+            raw = stream.read(DASHBOARD_RECEIPT_MAX_BYTES + 1)
+        return decode_dashboard_receipt(raw)
+    except OSError:
+        reason = 'DASHBOARD_RECEIPT_UNAVAILABLE'
+    except (ValueError, RecursionError) as exc:
+        reason = str(exc) if str(exc) in DASHBOARD_RECEIPT_ERRORS else 'DASHBOARD_RECEIPT_INVALID_JSON'
+    return {'schema': DASHBOARD_RECEIPT_SCHEMA, 'state': 'NO_VERIFICADO', 'receipt_decode_error': reason}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('inspect', 'prepare', 'deploy', 'migrate',
-                                              'config_parent_repair',
-                                              'cold_inspect', 'cold_recover', 'cold_resume'))
+    parser.add_argument('operation', choices=('inspect', 'prepare', 'deploy', 'migrate', 'audit-promotion'))
     parser.add_argument('--repository', type=Path, default=Path.cwd())
     parser.add_argument('--release-dir', type=Path)
-    parser.add_argument('--frozen-source', type=Path)
     parser.add_argument('--receipt', type=Path, required=True)
+    parser.add_argument('--dashboard-receipt', type=Path)
+    parser.add_argument('--promotion-operation', choices=('deploy', 'migrate'))
+    parser.add_argument('--host-outcome')
+    parser.add_argument('--dashboard-outcome')
+    parser.add_argument('--admin-fi-target-sha256')
+    parser.add_argument('--admin-fi-approval-comment')
+    parser.add_argument('--admin-fi-plan-sha256')
+    parser.add_argument('--shadow-maintenance-pause-sha256')
     args = parser.parse_args()
+    if args.operation == 'audit-promotion':
+        if any((args.admin_fi_target_sha256, args.admin_fi_approval_comment, args.admin_fi_plan_sha256,
+                args.shadow_maintenance_pause_sha256)):
+            parser.error('FI admin and SHADOW maintenance are deploy-only')
+        if args.dashboard_receipt is None or args.promotion_operation is None:
+            parser.error('audit-promotion requires --dashboard-receipt and --promotion-operation')
+        result = read_local_receipt(args.receipt) or {'state': 'NO_VERIFICADO', 'real_orders_sent': None}
+        dashboard = read_local_dashboard_receipt(args.dashboard_receipt)
+        ok = audit_promotion(result, dashboard, operation=args.promotion_operation,
+            host_succeeded=args.host_outcome == 'success' and result.get('state') == 'VALIDADO_RUNTIME',
+            dashboard_succeeded=args.dashboard_outcome == 'success')
+        args.receipt.parent.mkdir(parents=True, exist_ok=True)
+        pending = args.receipt.with_suffix('.audit.tmp')
+        pending.write_text(json.dumps(result, sort_keys=True) + '\n')
+        pending.replace(args.receipt)
+        print(json.dumps(result['deployment_phases'], sort_keys=True))
+        raise SystemExit(0 if ok else 1)
     try:
-        result = execute(args.operation, args.repository, args.release_dir,
-                         frozen_source=args.frozen_source)
+        from scripts.porota_rootless_host import fi_admin_request, Hold
+        try:
+            fi_admin = fi_admin_request(args.admin_fi_target_sha256, args.admin_fi_approval_comment,
+                                        args.admin_fi_plan_sha256)
+        except Hold as error:
+            raise ValueError('FI_ADMIN_REQUEST_INVALID') from error
+        result = execute(args.operation, args.repository, args.release_dir, fi_admin=fi_admin,
+                         shadow_maintenance_pause_sha256=args.shadow_maintenance_pause_sha256 or None)
         code = 0
     except (ValueError, OSError, KeyError) as exc:
         # No raw command, connection value, credential or stderr is published.
         reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r'[A-Z_]+', str(exc)) else type(exc).__name__
         result = exc.receipt if isinstance(exc, HostFailure) else {}
         result.update(state='BLOQUEADO', transport_failure=reason)
+        if args.operation in {'deploy', 'migrate'}:
+            deployment_phases(result)
         result.setdefault('real_orders_sent', None)
         code = 1
     args.receipt.parent.mkdir(parents=True, exist_ok=True)

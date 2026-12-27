@@ -35,11 +35,7 @@ jobs:
           git diff --check
 
   existing-t10-receipt:
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.actor == 'mbalbo2023' &&
-      github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     env:

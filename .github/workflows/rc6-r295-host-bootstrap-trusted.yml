@@ -52,7 +52,7 @@ jobs:
           python3 -I scripts/rc6_r295_host_bootstrap_guard.py --check-offhost
 
   approved_root_files_only:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && (inputs.bootstrap_action == 'install_files' || inputs.bootstrap_action == 'resume_files') }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
@@ -90,11 +90,7 @@ jobs:
           esac
 
   approved_genesis_launcher_only:
-    if: >-
-      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' &&
-          github.ref == 'refs/heads/main' && github.ref_protected &&
-          github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
-          inputs.bootstrap_action == 'install_genesis_launcher' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -161,11 +157,7 @@ jobs:
           python3 -B -m scripts.rc6_genesis_launcher_bootstrap --install-approved-launcher
 
   approved_genesis_custodian_only:
-    if: >-
-      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' &&
-          github.ref == 'refs/heads/main' && github.ref_protected &&
-          github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' &&
-          inputs.bootstrap_action == 'install_genesis_custodian' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:

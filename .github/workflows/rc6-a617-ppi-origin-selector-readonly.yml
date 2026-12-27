@@ -47,7 +47,7 @@ jobs:
 
   host_provenance:
     needs: contracts
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    if: false
     # Shared host safety mutex with A630 Current+Book and canonical Deploy V2.
     # This serializes host access; it is NOT a Deploy authorization.
     concurrency:

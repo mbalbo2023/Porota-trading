@@ -1,91 +1,10 @@
 # Porota RC6 — procedimiento de trabajo y release
 
-**Continuidad operativa.** Partir del [handoff del Deploy V2 #202](auditoria-rc6/HANDOFF.md), reconciliarlo con el último recibo de [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y consultar [#980](https://github.com/mbalbo2023/Porota-trading/issues/980). El [registro RCA](auditoria-rc6/RCA_Y_LECCIONES.md) y el [índice de auditoría](auditoria-rc6/README.md) indican la época y el alcance de cada evidencia.
-
-
-**Antecedente de continuidad 20-Nov-2026 22:25 ART (21-Nov UTC):** el punto de entrada de release es la [ADENDA PRIORITARIA A678 y camino G0–G8 del handoff existente](RC6_20261119_GATEWAY_RELEASE_BLOCKERS_HANDOFF.md), luego últimos comentarios de [#1093](https://github.com/mbalbo2023/Porota-trading/issues/1093) y ownership [#980](https://github.com/mbalbo2023/Porota-trading/issues/980). [Predeploy #44849786845](https://github.com/mbalbo2023/Porota-trading/actions/runs/44849786845) del SHA 20c91228 de #1213 **FAILED** en la primera lectura AF_UNIX A678 (AssertionError, línea813, OOM0), sin artifact. No es una nueva autorización de promover un SHA rojo; usar el MISMO #1213 y owner existente para RCA/fix-forward. No abrir otro runner, Gateway, reparador ni PR producto. Documentos anteriores al corte mantienen evidencia histórica, no estado vivo.
-
-
-
 Este procedimiento aplica al alcance autorizado por el usuario. Las reglas
 estables están en [AGENTS.md](../AGENTS.md) y la
 [política estructurada](../ops/policy/porota-policy.yaml). El historial sirve para
 investigar un problema concreto; sus checkpoints, aprobaciones y pendientes no
 se convierten en puertas automáticas de una tarea nueva.
-
-**Antecedente de históricos.** El [handoff del 19-Nov-2026](RC6_HANDOFF_2026-11-19.md)
-conserva el censo físico A385 de fuentes STALE y el inventario A729. Para
-históricos, reconciliar contrato, fuente y custodia antes de intervenir.
-
-## Incidente P0 PPI REST — corte 18-Nov-2026
-
-Partir del [checkpoint #1093/6992170026](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-6992170026)
-y ownership actual [#980](https://github.com/mbalbo2023/Porota-trading/issues/980),
-no de un resumen de chat. #1192 MERGED y Predeploy #44373257344 SUCCESS;
-Deploy V2 #44376376095 FAILED en POSTFLIGHT `RUNTIME_UNCLASSIFIED_DEGRADED`.
-La auditoría READ_ONLY [Market Watch #44405692829](https://github.com/mbalbo2023/Porota-trading/actions/runs/44405692829)
-midió `broker_requests=0`, heartbeat vencido, `0/17283` READY y fallo de
-provenance/identidad. [Rootless inspect #44408163645](https://github.com/mbalbo2023/Porota-trading/actions/runs/44408163645)
-mostró daemon activo, `CURRENT_IDENTITY_UNVERIFIED`, contenedores privados sin
-atribución al release y journal de Deploy fallido. Parche local `4ef52f97`
-recuperado/testeado (51 unit tests PASS), **aún no integrado**; hipótesis de
-basket 0/0 sin `observer_state.detail` causal medido. **HOLD sólo mientras
-identidad, controlador, guards PAPER/provenance o ownership bloqueen**; mercado
-cerrado por sí solo no impide deploy técnico seguro.
-
-Camino crítico: (1) Action READ_ONLY para correlacionar firma POSTFLIGHT con
-`observer.detail`; (2) verificar el parche contra HEAD y RED→GREEN sin abrir
-otros DEGRADED; (3) candidato único bajo PR y WRITE_OWNER; (4) Predeploy V2 y
-artefacto/digest; (5) un Promote V2 PAPER bajo DEPLOY_OWNER; (6) evidencia física
-posdeploy de `real_orders_sent=0`, identidad rootless, Current/Book nativos,
-frescura y `READY/total` por diez familias en la próxima rueda válida si hoy
-está cerrada; (7) QA separado de motores/workers, timers, históricos y DB. AMBER de proceso y login OK no dan readiness; nunca
-imponer un límite inventado de 2 GET/h. PPI Watch no tiene veto general por
-regla del usuario: cualquier intervención sigue ownership y Actions.
-
-### Actualización física posterior, 18-Nov-2026
-
-El fallo anterior permanece documentado como **RCA histórico**; el único
-fix-forward de producto pasó [Predeploy #44440710070](https://github.com/mbalbo2023/Porota-trading/actions/runs/44440710070)
-y [Deploy V2 #44442769638](https://github.com/mbalbo2023/Porota-trading/actions/runs/44442769638),
-artefacto físico #14492700787 `VALIDADO_RUNTIME`. Fuente
-`b3cbe57a5b4b82016a65a0e253b251abbb84a04c`, árbol
-`7370fea6c9c6daa802fcdd8ce6fc20c5cf8e31b0`, imagen
-`sha256:62c649ac94c586f488c516f53a030b75529edd7529425254ff33b2a70bc4008d`,
-controlador `bv_paper_runtime.py` READY, ocho hijos declarados, observador
-running, órdenes reales BLOCKED y `real_orders_sent=0`. El PR producto #1196
-está MERGED; el PR de control #1197 está MERGED en `main` con CI y ownership
-verdes, usando cola del scanner PPI ya logueado en vez de segundo login.
-Ambos owners fueron liberados en #980. No volver a desplegar el mismo código
-por el mero hecho de cerrar documentación.
-
-**Plan para históricos/complementos:** el RCA #1093/6997492857 identifica dos
-guards distintos: `scripts/rc6_source_cycle_dispatch.py::_paper_zero` termina
-siempre en `PAPER_DATABASE_IDENTITY_UNVERIFIED` pese a una fila PAPER/0;
-`bf_production_paper_observer._history_cutoff_repair_complete` exige una fila
-`COMPLETE` al cutoff `2026-09-21`, mientras el último recibo fue `PARTIAL`.
-No hacer `ALTER TABLE`, importar RAW, simular un heartbeat ni ejecutar un writer
-histórico del host sólo para pasar un semáforo. Recuperar primero scripts,
-workflows y PRs de reparación previos. Luego:
-
-1. Action READ_ONLY: identidad del mismo DB físico con FD sin symlinks, inode,
-   dispositivo, journal/WAL, schema, `quick_check` y relación con el runtime;
-   publicar hash/estado sanitizado, nunca DB ni registros financieros.
-2. WRITE_OWNER separado: recuperación idempotente de esquema/archivo por serie
-   de cinco claves, locks y lease de writer exclusivos; PPI autenticado del
-   scanner y complementos externos sólo si sus campos conservan procedencia.
-3. Regresión OFFHOST de doble inicio, crash/WAL, reintento, faltantes y rechazo
-   de identidad ambigua; preflight/pipeline de la misma imagen antes de admitir
-   un cambio al runtime. Host únicamente mediante GitHub Actions.
-4. Recibo físico posterior con conteos de importación, cobertura por familia,
-   timestamps y motivos de exclusión. Sólo marcar `COMPLETE`/READY cuando los
-   registros correspondientes lo prueben; lo pendiente conserva owner, RCA,
-   acción y próxima ventana de rueda.
-
-La frescura del siguiente día **no altera** el recibo Deploy V2 ya acreditado.
-No ejecutar un workflow de mercado fuera de su calendario ni fabricar datos
-para que un instrumento figure READY. El único PR P1 abierto al corte es #1166
-(Performance; DRAFT/RETENER_CON_CAUSA, no merge ni deploy).
 
 ## 1. Retomar una tarea
 
@@ -93,15 +12,9 @@ para que un instrumento figure READY. El único PR P1 abierto al corte es #1166
 2. Consultar HEAD de las ramas relevantes, candidato, runs y ownership vigentes.
    `main` es plano de control; producto es la rama protegida RC6 que indiquen las
    referencias actuales. Ninguna de ellas prueba por sí sola el runtime.
-3. **Antes de escribir una línea nueva de código**, buscar la solución previa en
-   `HEAD`, branches, PRs abiertos y cerrados, commits, issues, tests, workflows y
-   parches documentados/locales. Registrar referencias y estado de cada candidato;
-   recuperar y terminar el parche parcial vigente primero. Si es inservible,
-   explicar con evidencia por qué, antes de crear otro PR.
-4. Revisar **todos los PR abiertos** y asignar owner, scope, pruebas y destino:
-   `INTEGRAR`, `COMPLETAR`, `RETENER_CON_CAUSA`, `SUPERSEDIDO_CON_REFERENCIA`
-   o `CERRAR_CON_EVIDENCIA`, con siguiente paso y fecha; sin PR huérfanos.
-5. Declarar `READ_ONLY` o registrar `WRITE_OWNER` con rama, SHA base y scope.
+3. Reusar implementación y evidencia aplicables. Buscar antecedentes donde haya
+   una duplicación o duda concreta; no reconstruir el proyecto en cada chat.
+4. Declarar `READ_ONLY` o registrar `WRITE_OWNER` con rama, SHA base y scope.
    Resolver sólo los solapamientos reales; paralelizar el trabajo independiente.
 
 La orden del usuario autoriza su alcance. Continuar sin permisos repetidos por
@@ -109,7 +22,10 @@ micropasos ni rondas ficticias de unanimidad. Una decisión que cambie alcance,
 acceso o efecto operativo requiere tratar ese cambio concreto, no reiniciar el
 proceso entero.
 
-Si una operación ya está disponible en Actions, ejecutarla por su workflow; no crear una rama o PR para dispararla. Las ramas aíslan cambios de código, que se integran en el candidato vigente.
+Si una operación ya está disponible en Actions, ejecutarla por su workflow:
+no crear una rama o un PR para disparar una inspección, pausa o despliegue.
+Las ramas aíslan cambios de código; los frentes paralelos se integran en un
+único candidato y se retiran después de conservar sus commits.
 
 ## 2. Cambiar y comprobar
 
@@ -131,13 +47,19 @@ entorno y falta de evidencia. No borrar una regresión útil para obtener verde.
 
 | Workflow | Responsabilidad | Evidencia |
 |---|---|---|
-| [Predeploy V2](https://github.com/mbalbo2023/Porota-trading/blob/integration/rc6-a1115-r87-unified-paper-candidate-20261110/.github/workflows/porota-predeploy-v2.yml) | Clasificar impacto; construir una vez; probar código y comportamiento funcional en la misma imagen; empaquetar | SHA, imagen/digest, manifest, resultados y artefacto inmutable |
-| [Promote V2](https://github.com/mbalbo2023/Porota-trading/blob/integration/rc6-a1115-r87-unified-paper-candidate-20261110/.github/workflows/porota-deploy-v2-promote.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
+| [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml) | Clasificar impacto; construir una vez; probar código y comportamiento funcional en la misma imagen; empaquetar | SHA, imagen/digest, manifest, resultados y artefacto inmutable |
+| [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
 
 Los frentes de desarrollo se integran en el candidato vigente. Antes de generar
 el release, revisar su diff, pruebas y dependencias y fijar el SHA final.
 No reconstruir en el Droplet ni cambiar el contenido después de probarlo.
 El manifest debe derivarse del checkout y describir el paquete real.
+
+Predeploy corre al actualizar el PR. Tras fusionar el mismo árbol probado,
+ejecutar Promote por `workflow_dispatch` desde la rama de producto, indicando
+SHA y run de Predeploy. Usar `migrate` una sola vez para la transición inicial
+rootless y `deploy` para las siguientes. Fusionar documentación o abrir un chat
+no inicia automáticamente un deploy.
 
 Las pruebas funcionales deben ejercer el recorrido afectado con datos
 controlados y órdenes reales bloqueadas. Un import o un mock aislado no acredita
@@ -163,11 +85,8 @@ acceso y cualquier migración inicial de datos se realizan en su scope separado
 por Actions, con privilegios acotados cuando sean necesarios; las credenciales
 nunca van en el repo o en sus recibos públicos.
 
-Los servicios ajenos identificados, sus volúmenes y datos permanecen fuera del
-scope. El nombre histórico «PPI Watch» no demuestra por sí solo un consumidor
-externo ni una reserva de cuota PPI; exigir evidencia de identidad y tráfico
-antes de convertirlo en dependencia. Comprobar la coexistencia real antes de
-sustituir el runtime de Porota.
+PPI Watch, otros servicios, volúmenes y datos ajenos permanecen fuera del scope.
+La coexistencia debe comprobarse antes de sustituir el runtime de Porota.
 
 ## 5. Promover y verificar
 
@@ -186,14 +105,9 @@ sustituir el runtime de Porota.
    afectado que no podía observarse offhost.
 
 Mercado cerrado o proveedor externo degradado no bloquean por sí solos una
-promoción técnica 24×7. Cada instrumento conserva su admisión fail-closed.
-**Gates técnicos indispensables**: manifest/digest y SHA del mismo artefacto,
-`current.json`/receipt que acrediten qué contenedor y qué controlador gobiernan
-el runtime, hijos y health reales, PAPER y rutas reales bloqueadas con
-`real_orders_sent=0`. La prueba de frescura de Current/Book que requiere datos
-de rueda se agenda por instrumento para la **siguiente sesión real**, con owner,
-run y plazo; hasta entonces `NO_VERIFICADO` no significa `READY` ni cierre.
-Una discrepancia de identidad, artefacto, datos o seguridad bloquea fix-forward.
+promoción técnica segura. Cada instrumento conserva su admisión fail-closed;
+las pruebas que requieren sesión real quedan `NO_VERIFICADO` hasta observarla.
+Corrupción de identidad, artefacto, datos o seguridad sí bloquea la acción afectada.
 
 ## 6. Datos y limpieza
 
@@ -208,7 +122,40 @@ y referencias antes de borrar; medir espacio antes/después. Prohibidos prune
 global, force, volúmenes/DB y cualquier recurso ajeno. Si algo debe conservarse,
 registrar identidad y motivo. El espacio libre no demuestra que hubo limpieza.
 
-## 7. Evidencia, incidentes y cierre
+## 7. PPI Current/Book — una sesión y evidencia por instrumento
+
+PPI no se sustituyó por otro proveedor: el SDK de PPI llama a sus endpoints
+REST/HTTP. El observador es propietario de la sesión autenticada de mercado;
+un diagnóstico no debe crear otro `ProductionMarketReader`, llamar otra vez a
+`login_once()` ni abrir un proceso que autentique por separado. El
+`ScannerLoginInterlock` separa intentos de autenticación; el presupuesto REST
+y su lock serializan lecturas. **Ninguno es un candado comercial de PPI ni
+acredita por sí mismo frescura, cuotas o capacidad EXIT.**
+
+La función nativa `bf_production_paper_observer._ppi_direct_rest_observe_only`
+reutiliza la sesión y el guard HTTP existentes. Para una muestra fuera de rueda,
+la solicitud debe llegar al mismo scanner mediante un comando cerrado de la
+cola `observer_commands` y un emisor de GitHub Actions autorizado. El comando
+caduca en la fecha/ventana ART declarada; no se reintenta automáticamente si
+una ejecución previa quedó parcial o `RUNNING`. Un SDK que reintenta o intenta
+reautenticar dentro del ámbito de evidencia no recibe un segundo envío HTTP.
+No introducir un servicio, parser, cliente, presupuesto o PR duplicado.
+
+Cada familia debe aportar una identidad PPI inequívoca de cinco campos y
+recibos independientes de Current y Book con estado HTTP, fecha de mercado y
+huella del cuerpo nativo. Registrar la causa exacta de cualquier `HOLD`:
+identidad inexistente/ambigua, sesión no disponible, ventana vencida, prioridad
+EXIT, presupuesto/breaker o respuesta/Book inválido. Una falta de testigo no
+demuestra que PPI carezca de información. Permitir simulación PAPER con datos
+históricos o stale debidamente etiquetados **no** convierte el instrumento en
+`READY` para decisiones basadas en cotización actual. Ninguna sonda autoriza
+órdenes ni modifica la postura de posiciones.
+
+Este apartado fija el contrato de trabajo; **no certifica que el comando, su
+workflow emisor o la captura física estén desplegados**. Sólo SHA, CI, artifact
+y recibos del runtime podrán elevar esos estados.
+
+## 8. Evidencia, incidentes y cierre
 
 Registrar por separado código SHA/PR, run de Actions, manifest/digest, instalación
 y comportamiento. `ARTEFACTO_VALIDADO`, `DESPLEGADO` y `VALIDADO_RUNTIME` exigen
@@ -223,3 +170,22 @@ Cerrar con un delta breve en la fuente de continuidad vigente: resultado,
 SHA/PR/run/artefacto/recibo aplicables, pruebas reutilizadas o nuevas, incertidumbre
 material y próximo paso. Liberar ownership y preservar trabajo en Git antes de
 cambiar de chat. No acumular nuevos runbooks ni duplicar ese estado en archivos.
+
+## 9. Aprendizaje de cierre PAPER
+
+El cierre de decisiones publica los criterios SHADOW sobre el input congelado
+de cada variante. `BASELINE_CONSERVATIVE_V1` identifica la referencia factual
+histórica. `SHADOW_CONSERVATIVE_V1` es la hipótesis independiente derivada del
+perfil agresivo: aplica los recíprocos de sus factores de puntaje y spread
+(1,25 y 0,8) y cambia el delta de confirmaciones de −1 a +1. El recibo conserva
+la huella del input, la política, sus umbrales efectivos y su fundamento. La
+evaluación de criterios conserva las compuertas de seguridad del corte.
+
+Rendimiento real lee el corte mensual de ARS que publica ese mismo cierre. El
+retorno exige marcas de patrimonio válidas de ambos extremos y la base de
+capital fija del dataset. El histórico anterior guardaba una única fila de
+calidad por moneda, reemplazada en cada valuación. Por eso una cifra antigua de
+patrimonio sola no acredita un retorno, aun con capital conocido. La caja, las
+posiciones y los cobros pendientes pertenecen a la misma valuación. La cohorte
+de win rate concilia entradas, cierres y ventas parciales por posición. Cada
+mes distingue el IPC observado de la edición y fecha de conocimiento del REM.

@@ -35,11 +35,7 @@ jobs:
 
   host_readonly:
     needs: contracts
-    if: >-
-      github.repository == 'mbalbo2023/Porota-trading' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.run_host == true
+    if: false
     # Same global mutex as Deploy V2 and other scheduled host audits.
     concurrency:
       group: rc6-unified-paper-deploy

@@ -109,7 +109,7 @@ jobs:
           echo RC6_A327_OFFHOST_ONLY_CONTRACT=GREEN
 
   byma-public-pilot:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_BYMA_PUBLIC_PILOT' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -199,7 +199,7 @@ jobs:
           retention-days: 7
 
   capture:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'RUNNER_EXISTING' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
@@ -383,7 +383,7 @@ jobs:
           done
 
   a331-host-ppi-existing-credentials:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_EXISTING_CREDENTIALS' }}
+    if: false
     concurrency:
       group: rc6-unified-paper-deploy
       cancel-in-progress: false
@@ -569,7 +569,7 @@ jobs:
           done
 
   a338-host-ppi-atomic-book:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_ATOMIC_BOOK' }}
+    if: false
     # A Book GET uses the same host budget authority as the running observer.
     # Serializing diagnostics against Deploy V2 prevents image pin races.
     concurrency:
@@ -745,7 +745,7 @@ jobs:
           done
 
   a516-host-budget-metadata-only:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'mbalbo2023/Porota-trading' && inputs.execution_mode == 'DROPLET_BUDGET_METADATA' }}
+    if: false
     # Pin the running image exactly as the existing A331/A338 jobs do.
     concurrency:
       group: rc6-unified-paper-deploy

@@ -1,0 +1,14 @@
+[Unit]
+Description=Porota RC6 post-close snapshot after the source EOD publication floor
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:23:00 America/Argentina/Buenos_Aires
+# Source EOD floor plus the existing eight-minute processing cushion.
+# Starting 02-Nov-2026 COM19031 regular equities/options close at 18:00.
+# The service's date-aware ExecCondition selects exactly one of these ticks.
+OnCalendar=Mon..Fri *-*-* 18:23:00 America/Argentina/Buenos_Aires
+AccuracySec=30s
+Unit=porota-snapshot-postclose-rc6.service
+
+[Install]
+WantedBy=timers.target

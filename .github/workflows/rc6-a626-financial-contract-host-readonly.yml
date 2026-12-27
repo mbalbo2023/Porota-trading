@@ -54,7 +54,7 @@ jobs:
           echo 'A626_HOST_PROBE_CI=GREEN|host_access=0|real_orders_sent=0'
 
   aggregate:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'mbalbo2023/Porota-trading' && github.ref_name == 'main' && inputs.permit_readonly_host_probe == true }}
+    if: false
     # Never contact the PAPER host until all A626/A516 offhost contracts pass.
     needs: offhost-focused-ci
     # Serialize image/observer inspection against Deploy V2. The workflow-level
