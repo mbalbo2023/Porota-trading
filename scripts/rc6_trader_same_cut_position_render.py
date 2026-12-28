@@ -10,17 +10,20 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
+import secrets
 from html.parser import HTMLParser
 import re
 import sqlite3
 import time
 
 from rc6_trader_dashboard import routes
-from rc6_trader_dashboard.components import EVIDENCE, IDENTITY, value_html
+from rc6_trader_dashboard.components import EVIDENCE, IDENTITY, number, value_html
 from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.view_common import POSITIONS, POSITION_DETAIL
 from rc6_workspace_identity_contract import checked_path, exact_paper_ledger_zero
 from scripts.rc6_trader_sql_audit import audit_open_positions, run_check
+from scripts import rc6_trader_same_cut_coverage as coverage
 
 SCHEMA = "rc6.trader-position-same-cut-render.v1"
 SCOPE = "BOUNDED_SQL_CHECKED_VISIBLE_FIELDS_RENDER_ONLY"
@@ -76,16 +79,16 @@ class Node:
 
 class TableParser(HTMLParser):
     """Parse only the exactly named table, fail closed on ambiguous markup."""
-    def __init__(self, table_id):
+    def __init__(self, table_id, *, target_tag="table"):
         super().__init__(convert_charrefs=True)
-        self.table_id, self.roots, self.stack, self.nodes = table_id, [], [], 0
+        self.table_id, self.target_tag, self.roots, self.stack, self.nodes = table_id, target_tag, [], [], 0
         self.id_counts = Counter()
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         if attributes.get("id") is not None:
             self.id_counts[attributes["id"]] += 1
-        target = tag == "table" and attributes.get("id") == self.table_id
+        target = tag == self.target_tag and attributes.get("id") == self.table_id
         if not self.stack and not target:
             return
         require(len(attrs) == len(attributes) and len(self.stack) < 64)
@@ -131,7 +134,7 @@ def expected_value(row, spec):
     # passed independent named-column SQL comparisons, unlike a DOM-only test.
     table = TableParser("expected").result("<table id='expected'><tbody><tr><td>" +
                                            value_html(row, spec) + "</td></tr></tbody></table>")
-    return sole(table.descendants("td")).signature()
+    return sole(sole(sole(table.elements("tbody")).elements("tr")).elements("td")).signature()
 
 
 def selected_fields(specs, keys):
@@ -150,18 +153,43 @@ class CapturingProjection(Projection):
 
 
 def compare_render(document, page):
-    parser = TableParser(TABLE_ID)
-    table = parser.result(document)
+    parser = TableParser(TABLE_ID + "-panel", target_tag="section")
+    panel = parser.result(document)
+    table = sole(t for t in panel.elements("table") if t.attrs.get("id") == TABLE_ID)
+    require(parser.id_counts[TABLE_ID] == 1)
     require("terminal-table" in table.attrs.get("class", "").split())
     rows = sole(table.elements("tbody")).elements("tr")
     available = page.rows
-    require(len(available) <= 10 and len(available) == min(10, page.total))
+    require(page.offset == 0 and type(page.total) is int and page.total >= 0
+            and len(available) <= coverage.SAMPLE_LIMIT
+            and len(available) == min(coverage.SAMPLE_LIMIT, page.total))
+    # A second rendering of the independently checked page must not change
+    # its visible denominator, pagination, columns, ordering, or dialogue shape.
+    # This is structural/render parity, NOT an independent query of all fields.
+    headers = sole(sole(table.elements("thead")).elements("tr")).elements("th")
+    require([normalize(h.text()) for h in headers] == [f.label for f in POSITIONS] + ["Detalle"])
+    pager = sole(nav for nav in panel.elements("nav") if "pager" in nav.attrs.get("class", "").split())
+    require(pager.attrs.get("aria-label") == "Paginación de " + TABLE_ID)
+    range_text = f"1–{len(available)}" if available else "0"
+    require(normalize(sole(pager.elements("span")).text()) == f"{range_text} de {number(page.total, 0)}")
+    links = pager.elements("a")
+    if page.total > len(available):
+        link = sole(links)
+        require(link.attrs.get("aria-controls") == TABLE_ID
+                and link.attrs.get("href") == ROUTE + "?offset=10"
+                and normalize(link.text()) == "Mostrar 10 más")
+    else:
+        require(not links)
+    metrics = {"page_offset": page.offset, "page_limit": coverage.SAMPLE_LIMIT,
+               "visible_rows": len(available), "full_row_field_count": len(POSITIONS),
+               "full_detail_field_counts": [], "pager_parity": True,
+               "row_projection_field_matches": 0, "dialog_projection_field_matches": 0}
     if not available:
         empty = sole(rows)
         require(empty.attrs.get("data-row") != "true" and len(empty.elements()) == 1
                 and "empty" in sole(empty.elements("td")).attrs.get("class", "").split()
                 and not list(empty.descendants("button")) and not list(empty.descendants("dialog")))
-        return {"row_identity_matches": 0, "dialog_identity_matches": 0,
+        return {**metrics, "row_identity_matches": 0, "dialog_identity_matches": 0,
                 "row_field_matches": 0, "dialog_field_matches": 0}
     require(len(rows) == len(available))
     row_specs = selected_fields(POSITIONS, ROW_KEYS)
@@ -185,23 +213,83 @@ def compare_render(document, page):
                 and dialog.attrs.get("id") == dialog_id)
         body = sole(n for n in dialog.elements("div") if "dialog-body" in n.attrs.get("class", "").split())
         facts = sole(n for n in body.elements("dl") if "facts" in n.attrs.get("class", "").split()).elements("div")
-        for spec in row_specs:
-            cell = sole(cell for cell in cells if cell.attrs.get("data-label") == spec.label)
+        all_details = tuple(dict.fromkeys((
+            *(f for f in IDENTITY if f.key not in {column.key for column in POSITIONS}),
+            *POSITIONS, *fields, *EVIDENCE)))
+        require([cell.attrs.get("data-label") for cell in cells]
+                == [f.label for f in POSITIONS] + ["Detalle"])
+        require([normalize(sole(f.elements("dt")).text()) for f in facts]
+                == [spec.label for spec in all_details])
+        # All actual visible values/fields must match the checked projection;
+        # only the original SQL-validated subset below counts as independent SQL.
+        for cell, spec in zip(cells[:-1], POSITIONS):
             require(cell.signature() == expected_value(row, spec))
+        for fact, spec in zip(facts, all_details):
+            require(sole(fact.elements("dd")).signature() == expected_value(row, spec))
+        metrics["row_projection_field_matches"] += len(POSITIONS)
+        metrics["dialog_projection_field_matches"] += len(all_details)
+        metrics["full_detail_field_counts"].append(len(all_details))
         for spec in detail_specs:
             fact = sole(f for f in facts if normalize(sole(f.elements("dt")).text()) == spec.label)
             require(sole(fact.elements("dd")).signature() == expected_value(row, spec))
             detail_matches += 1
-    return {"row_identity_matches": len(rows), "dialog_identity_matches": len(rows),
+    return {**metrics, "row_identity_matches": len(rows), "dialog_identity_matches": len(rows),
             "row_field_matches": len(rows) * len(row_specs), "dialog_field_matches": detail_matches}
 
 
-def capture_position_render(database, *, now=None):
+def _release_sha(value):
+    return (type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+            and value != "0" * 40)
+
+
+def _partial_source_records(page, observed, raw, cut, identity, release_sha, release_tree):
+    """Construct only incomplete source evidence from an actually checked snapshot.
+
+    Revision is an ephemeral, nonce-blinded fingerprint of the named SQL-checked
+    subset and count, not a database-wide stable digest or published identity.
+    The expected release is caller-supplied metadata, NOT a verified host binding.
+    """
+    nonce = secrets.token_bytes(32)
+
+    def fingerprint(domain, value):
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str,
+                             allow_nan=False).encode("utf-8")
+        return hashlib.sha256(domain + b"\0" + nonce + b"\0" + encoded).hexdigest()
+
+    source_keys = ("paper_id", *ROW_KEYS, *IDENTITY_KEYS, *DETAIL_KEYS, "source")
+    revision = fingerprint(b"bounded-source", [page.total, [
+        {key: row.get(key) for key in source_keys} for row in page.rows]])
+    cut_digest = fingerprint(b"ro-snapshot", [cut.isoformat(), identity.st_dev, identity.st_ino])
+    document = hashlib.sha256(raw).hexdigest()
+    capture_digest = fingerprint(b"position-render", [release_sha, release_tree, ROUTE,
+                                 TABLE_ID, cut_digest, revision, document])
+    capture = {"release_sha": release_sha, "release_tree": release_tree,
+               "capture_sha256": capture_digest, "cut_sha256": cut_digest,
+               "document_sha256": document}
+    detail_count = len((*ROW_KEYS, *IDENTITY_KEYS, *DETAIL_KEYS, "source"))
+    require(observed["row_field_matches"] == len(page.rows) * len(ROW_KEYS)
+            and observed["dialog_field_matches"] == len(page.rows) * detail_count)
+    return [{"route": ROUTE, "variant": "default", "viewport": viewport,
+             "capture": dict(capture), "complete": False, "truncated": False,
+             "tables": [{"table_id": TABLE_ID, "source_kind": "SQL",
+                         "source_revision_sha256": revision,
+                         "complete": False, "truncated": False,
+                         "independent_read_only": True, "total_rows": page.total,
+                         "rows": [{"ordinal": i, "row_fields": len(ROW_KEYS), "detail_fields": detail_count}
+                                  for i in range(len(page.rows))]}]}
+            for viewport in sorted(coverage.VIEWPORTS)]
+
+
+def capture_position_render(database, *, now=None, expected_release_sha=None, expected_release_tree=None):
     """Return sanitized receipt plus exact transient HTML bytes only on success.
 
     Caller must not log/export the HTML; future installed Playwright may bind
     its exact bytes to `document_sha256`. This function neither executes a
     browser nor establishes host/runtime identity, and never returns raw SQL.
+    Both optional release values must be supplied together. They bind the
+    partial source-only envelope to caller metadata, never authenticate it.
+    Even with accurate HTML, the full row/detail SQL contract is incomplete;
+    the new validator MUST refuse these records, no browser evidence supplied.
     """
     result = {"schema": SCHEMA, "scope": SCOPE, "route": ROUTE, "table_id": TABLE_ID,
               "state": "NO_VERIFICADO", "reason": None, "total_rows": None, "sampled_rows": None,
@@ -212,10 +300,18 @@ def capture_position_render(database, *, now=None):
               "source_check_state": "NO_VERIFICADO", "observed_at": None,
               "query_only": False, "snapshot_transaction": False, "read_only": True, "real_orders_sent": None,
               "universal_sql_state": "NO_VERIFICADO", "browser_same_document_state": "NO_VERIFICADO",
-              "financial_lots_exit_pnl_state": "NO_VERIFICADO", "runtime_binding_state": "NO_VERIFICADO"}
+              "financial_lots_exit_pnl_state": "NO_VERIFICADO", "runtime_binding_state": "NO_VERIFICADO",
+              "coverage_contract_schema": coverage.SCHEMA, "coverage_source_evidence": None,
+              "source_coverage_state": "NO_VERIFICADO", "source_scope_complete": False,
+              "pager_parity": False, "page_offset": None, "page_limit": None, "visible_rows": None,
+              "full_row_field_count": None, "full_detail_field_counts": None,
+              "row_projection_field_matches": None, "dialog_projection_field_matches": None}
     cut = now or datetime.now(timezone.utc)
     deadline = time.monotonic() + BUDGET_S
     try:
+        if ((expected_release_sha is not None or expected_release_tree is not None)
+                and not (_release_sha(expected_release_sha) and _release_sha(expected_release_tree))):
+            raise ValueError("RELEASE_METADATA_UNVERIFIED")
         if not isinstance(cut, datetime) or cut.utcoffset() is None:
             raise ValueError("CUT_UNVERIFIED")
         result["observed_at"] = cut.astimezone(timezone.utc).isoformat()
@@ -229,11 +325,28 @@ def capture_position_render(database, *, now=None):
             if not result["query_only"]:
                 raise ValueError("SNAPSHOT_UNVERIFIED")
             c.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            guard_violated = False
+
+            def snapshot_guard(action, arg1, arg2, _database, _trigger):
+                nonlocal guard_violated
+                # in_transaction + final PRAGMA alone cannot distinguish
+                # rollback/re-BEGIN or query_only OFF/ON between the two reads.
+                if (action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+                               sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
+                        or (action == sqlite3.SQLITE_PRAGMA
+                            and str(arg1).lower() == "query_only" and arg2 is not None)):
+                    guard_violated = True
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            c.set_authorizer(snapshot_guard)
             if not exact_paper_ledger_zero(c):
                 return {**result, "state": "BLOQUEADO", "reason": "PAPER_LEDGER_ZERO_UNVERIFIED"}, None
             result["snapshot_transaction"], result["real_orders_sent"] = True, 0
             projection = CapturingProjection(store)
             measured = run_check(projection, audit_open_positions)
+            if guard_violated or store.connection is not c or not c.in_transaction:
+                raise ValueError("SNAPSHOT_UNVERIFIED")
             result["source_check_state"] = measured["state"]
             if measured["state"] != "OBSERVED" or projection.checked_page is None:
                 return {**result, "state": measured["state"], "reason": "POSITION_SOURCE_CHECK_INCOMPLETE"}, None
@@ -243,7 +356,8 @@ def capture_position_render(database, *, now=None):
             if type(document) is not str or len(document) > MAX_DOCUMENT:
                 raise ValueError("DOCUMENT_UNVERIFIED")
             raw = document.encode("utf-8")
-            if (len(raw) > MAX_DOCUMENT or not c.in_transaction or time.monotonic() >= deadline
+            if (len(raw) > MAX_DOCUMENT or guard_violated or store.connection is not c
+                    or not c.in_transaction or time.monotonic() >= deadline
                     or c.execute("PRAGMA query_only").fetchone()[0] != 1
                     or len(store.errors) != errors_before_render):
                 raise ValueError("SNAPSHOT_UNVERIFIED")
@@ -252,9 +366,21 @@ def capture_position_render(database, *, now=None):
             if current_path != database or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
                 raise ValueError("SNAPSHOT_UNVERIFIED")
             observed = compare_render(document, page)
-            if time.monotonic() >= deadline:
+            if expected_release_sha is not None:
+                source_evidence = _partial_source_records(page, observed, raw, cut, identity,
+                                                           expected_release_sha, expected_release_tree)
+            else:
+                source_evidence = None
+            final_path = checked_path(database)
+            final_identity = final_path.stat()
+            if (guard_violated or store.connection is not c or not c.in_transaction
+                    or c.execute("PRAGMA query_only").fetchone()[0] != 1
+                    or final_path != database
+                    or (final_identity.st_dev, final_identity.st_ino) != (identity.st_dev, identity.st_ino)
+                    or time.monotonic() >= deadline):
                 raise ValueError("AUDIT_BUDGET_UNVERIFIED")
-            return {**result, **observed, "state": "OBSERVED", "total_rows": measured["total_rows"],
+            return {**result, **observed, "coverage_source_evidence": source_evidence,
+                    "state": "OBSERVED", "total_rows": measured["total_rows"],
                     "sampled_rows": measured["sampled_rows"], "document_sha256": hashlib.sha256(raw).hexdigest()}, raw
     except RenderMismatch:
         return {**result, "state": "BLOQUEADO", "reason": "POSITION_RENDER_PARITY_MISMATCH"}, None

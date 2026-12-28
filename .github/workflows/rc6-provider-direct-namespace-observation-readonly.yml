@@ -1,0 +1,56 @@
+name: RC6 provider direct namespace observation only (HOLD)
+
+'on':
+  workflow_dispatch: {}
+permissions: {}
+
+jobs:
+  probe:
+    name: Inert provider-pinned runner diagnostic (HOLD)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Reject any non-owner or unprotected main context
+        if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.actor_id == '151845499' && github.triggering_actor == 'mbalbo2023' && github.run_attempt == 1) }}
+        shell: bash
+        run: exit 79
+      - name: Fetch exact public protected-main source without credentials
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test -z "$( /usr/bin/find . -mindepth 1 -maxdepth 1 -print -quit )"
+          git_clean=(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8
+            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
+            /usr/bin/git -c core.hooksPath=/dev/null -c credential.helper= -c http.followRedirects=false)
+          "${git_clean[@]}" init -q --template= .
+          "${git_clean[@]}" fetch -q --no-tags --depth=1 --no-recurse-submodules --no-auto-maintenance -- https://github.com/mbalbo2023/Porota-trading.git "$GITHUB_SHA"
+          "${git_clean[@]}" checkout -q --detach --no-recurse-submodules "$GITHUB_SHA"
+          test "$("${git_clean[@]}" rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$("${git_clean[@]}" status --porcelain --untracked-files=all --ignored=matching)"
+      - name: Observe inert direct Bubblewrap namespaces only
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          /usr/bin/env -i LC_ALL=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
+            GITHUB_REF="$GITHUB_REF" GITHUB_REF_PROTECTED="$GITHUB_REF_PROTECTED" \
+            GITHUB_ACTOR="$GITHUB_ACTOR" GITHUB_ACTOR_ID="$GITHUB_ACTOR_ID" \
+            GITHUB_TRIGGERING_ACTOR="$GITHUB_TRIGGERING_ACTOR" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" \
+            GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" GITHUB_JOB="$GITHUB_JOB" \
+            ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \
+            /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_provider_direct_namespace_observation
+      - name: Terminal HOLD, never release authority
+        if: ${{ always() }}
+        shell: bash
+        run: exit 79

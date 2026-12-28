@@ -201,6 +201,14 @@ NEW_KEY_PROBE_FILES = (
 )
 NEW_KEY_PROBE_REVISION_SHA256 = "0aca09d6d148008981bb91872168724ddb6863328771af83cff24febb390a9e7"
 NEW_KEY_PROBE_CATALOG_TEST = "tests/test_rc6_control_provenance_canary.py"
+POST_PROBE_EXTENSION = "source_hold_post_probe_revision_20261228"
+POST_PROBE_REVISION_SHA256 = "563a6b8cd2ac14a7a3a1c17584eeeedcc7f16094e8c1abe7ddfb6b44160a69cb"
+DIRECT_NAMESPACE_NAME = "rc6-provider-direct-namespace-observation-readonly.yml"
+DIRECT_NAMESPACE_SCRIPT = "scripts/rc6_provider_direct_namespace_observation.py"
+DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPACE_SCRIPT,
+                          "tests/test_rc6_provider_direct_namespace_observation.py")
+DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
+PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
@@ -986,9 +994,28 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and set(new_probe.get("files_sha256", {})) == set(NEW_KEY_PROBE_FILES)
             and new_probe.get("previous_hosted_revision_sha256") == SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256,
             "NEW_KEY_PROBE_EXTENSION_INVALID")
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME},
+    post_probe = manifest.get(POST_PROBE_EXTENSION)
+    require(isinstance(post_probe, dict) and _digest_rows(post_probe) == POST_PROBE_REVISION_SHA256
+            and post_probe.get("schema") == "rc6.hold-post-probe-source-successor.v1"
+            and post_probe.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and post_probe.get("role") == "DIRECT_NAMESPACE_OBSERVATION_HOLD"
+            and post_probe.get("previous_new_key_probe_revision_sha256") == NEW_KEY_PROBE_REVISION_SHA256
+            and post_probe.get("report_rca_run_id") == 52297010823
+            and all(post_probe.get(key) is False for key in ("automatic_go", "release_authority", "mutation_authority", "guest_access"))
+            and post_probe.get("direct_workflow_contract_sha256") == DIRECT_NAMESPACE_CONTRACT_SHA256
+            and set(post_probe.get("direct_files_sha256", {})) == set(DIRECT_NAMESPACE_FILES)
+            and set(post_probe.get("current_probe_sha256", {})) == set(PROBE_REPORT_REVISION_PATHS)
+            and post_probe.get("previous_probe_sha256") == {p: new_probe["files_sha256"][p] for p in PROBE_REPORT_REVISION_PATHS}
+            and post_probe.get("previous_catalog_test_sha256") == new_probe["current_catalog_test_sha256"],
+            "POST_PROBE_EXTENSION_INVALID")
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME},
             "CATALOG_EXACT_MISMATCH")
     _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
+    require(_digest_rows(_yaml(root / WORKFLOWS / DIRECT_NAMESPACE_NAME)) == DIRECT_NAMESPACE_CONTRACT_SHA256,
+            "DIRECT_NAMESPACE_WORKFLOW_CONTRACT")
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in post_probe["direct_files_sha256"].items()), "DIRECT_NAMESPACE_BYTES_DRIFT")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
     hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
@@ -1009,7 +1036,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                                           P0AB_HOSTED_PATHS, SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256)
         require(new_probe.get("previous_catalog_test_sha256") == hosted_pins[NEW_KEY_PROBE_CATALOG_TEST]
                 and isinstance(new_probe.get("current_catalog_test_sha256"), str), "NEW_KEY_PROBE_EXTENSION_INVALID")
-        hosted_pins[NEW_KEY_PROBE_CATALOG_TEST] = new_probe["current_catalog_test_sha256"]
+        hosted_pins[NEW_KEY_PROBE_CATALOG_TEST] = post_probe["current_catalog_test_sha256"]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1092,9 +1119,10 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             _toolchain_measurement_contract(_yaml(path))
             _control_custody_observation_contract(_yaml(path))
         require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+    probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in new_probe["files_sha256"].items()), "NEW_KEY_PROBE_BYTES_DRIFT")
+                for path, sha in probe_pins.items()), "NEW_KEY_PROBE_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,
             "physical_monitor":"NO_VERIFICADO","remote_exclusivity":"NO_VERIFICADO",
