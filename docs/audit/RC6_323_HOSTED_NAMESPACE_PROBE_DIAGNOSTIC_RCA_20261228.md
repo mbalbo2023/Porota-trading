@@ -62,3 +62,35 @@ remains NO_VERIFICADO; no guesses, bypass or global sysctl change.
   category or success; no physical hosted isolation, release evidence or
   Predeploy/Deploy admission claimed here.
 Integrated exact namespace + dependency custody candidate tests: 597 JUnit 0 F/E/S with RC6_REQUIRE_NAMESPACE_CANARY=1, local actual namespace; XML SHA256 1b83702c100a2abd0e37b7d43e447a5dca91a0ad30ab9a672effc96eebb32a4a; source plan 661c11c760170002a34e9a6fd6b6183cb60ece6f1bb40c37939a1c9dbe0f6564. Hosted namespace/source and actual independent provenance remain NO_VERIFICADO.
+
+## Subsequent protected-main evidence (not release readiness)
+
+- Canary 52230298051 job 161516342228: exact hosted toolchain preparation
+  succeeded; both strict probes returned `PROBE_UNSHARE_PERMISSION_EXIT_1`.
+  Issuer and phase collector were not executed. Exact denying syscall is
+  NO_VERIFICADO. Do not repeat this unchanged canary or alter protections.
+- PR #1464 integrated at `c4ed7489a79a4d9ebef6d8f65a9ffd5d45aae1b2`;
+  PR product 15023/15023, 0 F/E/S, control 5961. SOURCE_ONLY_GREEN.
+- Protected-main run 52234244812 attempt 1 asset 18025356834, ZIP SHA256
+  `744ca29e82da9dac34a90986676ed2007b37d77db33ed87526bb9b37b728b3ae`:
+  `PUBLIC_CP311_ASSET_BYTE_MATCH_ONLY`, official asset 676813336 size
+  92610561 SHA256 `099ef30fc27f0d7067a67be5a5fb7fd66154cfa1e4186c88f71c3a3070c81abc`.
+  Prior HTTP identity failure no longer reproduced. Inventory, extraction,
+  independent custody, execution and runtime remain unverified.
+- Same receipt: AppArmor YES, restrict_unprivileged_userns YES, process
+  UNCONFINED; canonical `/etc/apparmor.d/bwrap` and
+  `/etc/apparmor.d/bwrap-userns-restrict` ABSENT, extra-profile path UNSAFE,
+  loaded profile names UNAVAILABLE. No exact causal syscall/loaded-policy
+  identity or usable transition proven.
+- GitHub-hosted Ubuntu 26.04 is supported; its official distro AppArmor
+  package lists the restrictive stock Bubblewrap profile. Actual GitHub image
+  profile presence, loaded enforcing transition and equivalent isolated
+  execution are NO_VERIFICADO. A bounded inert observation is the next
+  prerequisite; independent package/toolchain pins required, no Noble pin reuse.
+- Local materialization handoff leaves `site/` absent; the wheel helper owns
+  first exclusive mkdir. RED exposed the cross-stage mismatch; regression
+  verifies handoff. Synthetic envelope vectors exposed distinct product/control
+  cryptography 50.0.1/50.0.2 pins; the unmodified runtime gate still rejects
+  mismatch. Focal integrated XML 152 cases, 0 F/E/S, SHA256
+  `11d764a26a958ac5a3c112cbc4544c4f21aa1fda4dd191123f1f4fa40bd83fa1`.
+  Synthetic vectors are not evidence of physical control dependency/custody.

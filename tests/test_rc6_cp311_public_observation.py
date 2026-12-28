@@ -342,3 +342,137 @@ def test_synthetic_or_failed_gate_does_not_observe_live_runner(tmp_path, monkeyp
     out = tmp_path / "denied.json"
     assert observation.main(["--output", str(out)], env={"RUNNER_TEMP": str(tmp_path)}) == 2
     assert "runner_namespace_observation" not in json.loads(out.read_bytes())
+
+
+def _archive_observation_payload(*, defect=None):
+    import gzip
+    import struct
+    import tarfile
+    from scripts import rc6_control_python_root as root
+    # Tiny in-memory ELF, not runnable. Main executable only.
+    prefix=b"/fixture/toolcache/Python/3.11.18/x64"
+    path=b"../private/unapproved" if defect=="relative" else prefix+b"/lib"
+    strings=b"\0libpython3.11.so.1.0\0"+path+b"\0"
+    data=bytearray(512+len(strings))
+    data[:16]=b"\x7fELF\x02\x01\x01"+b"\0"*9
+    struct.pack_into("<HHI",data,16,3,62,1)
+    struct.pack_into("<Q",data,32,64)
+    struct.pack_into("<HHH",data,52,64,56,2)
+    base=0x400000
+    tags=[(1,1),(5,base+512),(10,len(strings)),(29,strings.index(path)),(0,0)]
+    struct.pack_into("<IIQQQQQQ",data,64,1,5,0,base,base,len(data),len(data),0x1000)
+    struct.pack_into("<IIQQQQQQ",data,120,2,6,256,base+256,base+256,16*len(tags),16*len(tags),8)
+    for i,tag in enumerate(tags):
+        struct.pack_into("<qQ",data,256+16*i,*tag)
+    data[512:]=strings
+    body={name:(bytes(data) if name=="bin/python3.11" else b"synthetic") for name in root.REQUIRED_RUNTIME}
+    dirs={p for name in body for p in root._parents(name)}
+    buffer=io.BytesIO()
+    with tarfile.open(fileobj=buffer,mode="w",format=tarfile.GNU_FORMAT) as archive:
+        def add(name,kind,mode,content=b""):
+            info=tarfile.TarInfo("./"+name);info.type=kind;info.mode=mode;info.size=len(content)
+            archive.addfile(info,io.BytesIO(content) if content else None)
+        add("",tarfile.DIRTYPE,0o755)
+        if defect=="extension":
+            add("private-"+"x"*120,tarfile.REGTYPE,0o644,b"fixture")
+        for name in sorted(dirs):add(name,tarfile.DIRTYPE,0o755)
+        for name in ("setup.sh","build_output.txt","tools_structure.txt"):
+            if defect=="missing_sidecar" and name=="tools_structure.txt":continue
+            add(name,tarfile.REGTYPE,0o755 if name=="setup.sh" else 0o644,b"never execute")
+        for name,content in body.items():
+            add(name,tarfile.REGTYPE,0o755 if name=="bin/python3.11" else 0o644,content)
+    return gzip.compress(buffer.getvalue(),mtime=0)
+
+
+def _inspect_fixture(tmp_path,monkeypatch,defect=None,*,pin=True):
+    from scripts import rc6_cp311_public_observation as observation
+    payload=_archive_observation_payload(defect=defect)
+    monkeypatch.setattr(__import__(__name__),"PAYLOAD",payload)
+    parent=tmp_path/"private"
+    parent.mkdir(mode=0o700)
+    fake=FakeOpener(redirect=False)
+    if pin:
+        monkeypatch.setattr(observation,"ARCHIVE_OBSERVATION_PIN",
+                            (11,501,len(payload),"sha256:"+hashlib.sha256(payload).hexdigest()))
+    return observation,parent,fake,payload
+
+
+def test_archive_observation_candidate_only_before_private_disposal(tmp_path,monkeypatch):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch)
+    import subprocess
+    monkeypatch.setattr(subprocess,"run",lambda *a,**k:pytest.fail("unexpected execution"))
+    result=observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    assert result["status"]=="SYNTHETIC_CP311_PUBLIC_BYTE_MATCH_ONLY"
+    candidate=result["archive_observation"]
+    assert candidate["status"]=="CANDIDATE_ARCHIVE_AND_DYNAMIC_PROFILE_ONLY"
+    assert candidate["layout"]["runtime_prefix"]==""
+    assert candidate["layout"]["member_path_style"]=="DOT_PREFIXED"
+    assert candidate["layout"]["tar_format"]=="GNU_BASIC"
+    assert candidate["layout"]["excluded_entries"]["setup.sh"]=={"type":"file","mode":0o755}
+    from scripts import rc6_cp311_archive_inventory as archive
+    assert candidate["layout_sha256"]==archive._digest(archive._canonical(candidate["layout"]))
+    assert len(candidate["inventory_sha256"])==64 and candidate["inventory_bytes_count"]>0
+    assert candidate["elf_dynamic_profile"]["candidate_absolute_prefix"]=="/fixture/toolcache/Python/3.11.18/x64"
+    assert candidate["elf_dynamic_profile"]["runpath_classes"]==["OBSERVED_ABSOLUTE_PREFIX_LIB"]
+    assert candidate["elf_dynamic_profile"]["needed_classes"]=={"CP311_VERSIONED_SHARED_SONAME":1}
+    for flag in ("layout_independently_approved","inventory_independently_approved","prefix_independently_approved",
+                 "runtime_verified","extraction_performed","execution_performed","release_authority","automatic_go"):
+        assert candidate[flag] is False
+    assert result["asset_bytes_verified"] is False and not list(parent.iterdir())
+    assert "inventory_bytes" not in candidate and "never execute" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("defect,stage,reason",[
+    ("extension","HEADER_CENSUS","UNSUPPORTED_TAR_EXTENSION"),
+    ("missing_sidecar","HEADER_CENSUS","FLAT_SIDECAR_SHAPE"),
+    ("relative","ELF_DYNAMIC_PROFILE","ELF_SEARCH_SHAPE")])
+def test_archive_observation_holds_unsupported_shape(tmp_path,monkeypatch,defect,stage,reason):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch,defect)
+    result=observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    candidate=result["archive_observation"]
+    assert candidate["status"]=="BLOQUEADO" and candidate["stage"]==stage and candidate["reason"]==reason
+    assert candidate["layout_independently_approved"] is candidate["release_authority"] is False
+    assert not list(parent.iterdir())
+    if defect=="extension":
+        assert candidate["header_census"]["unsupported_kind"]=="GNU_LONGNAME"
+        assert "layout_sha256" not in candidate
+        assert "private-"+("x"*120) not in json.dumps(candidate)
+    if defect=="relative":
+        assert len(candidate["inventory_sha256"])==64
+        assert "private/unapproved" not in json.dumps(candidate)
+
+
+def test_archive_observation_prior_pin_required_before_download(tmp_path,monkeypatch):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch,pin=False)
+    with pytest.raises(observation.ObservationHold,match="ARCHIVE_PRIOR_PIN"):
+        observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    assert metadata.DOWNLOAD_URL not in fake.calls and not list(parent.iterdir())
+
+
+def test_archive_observation_metadata_drift_prevents_header_access(tmp_path,monkeypatch):
+    observation,parent,fake,payload=_inspect_fixture(tmp_path,monkeypatch)
+    fake.mutation="after_drift"
+    monkeypatch.setattr(observation.archive_observation,"observe_candidate_archive",
+                        lambda **kwargs:pytest.fail("inspected before independent metadata recheck"))
+    with pytest.raises(observation.ObservationHold,match="METADATA_RECHECK"):
+        observation.observe_public_cp311_asset(private_parent=parent,opener=fake,inspect_archive=True)
+    assert not list(parent.iterdir())
+
+
+def test_archive_observation_cli_hold_preserves_verified_raw_byte_match(tmp_path,monkeypatch):
+    from scripts import rc6_cp311_public_observation as observation
+    monkeypatch.setattr(observation,"_require_system_python",lambda:None)
+    monkeypatch.setattr(observation.measurement,"context",lambda env:{"source_sha":"a"*40})
+    monkeypatch.setattr(observation.measurement,"gate_host",lambda work,coords:None)
+    monkeypatch.setattr(observation.runner_capability,"observe",lambda:{"release_authority":False})
+    def source(**kwargs):
+        assert kwargs["inspect_archive"] is True
+        return {"actual_github_observed":True,"asset_bytes_verified":True,"release_authority":False,
+                "archive_observation":{"status":"BLOQUEADO","reason":"UNSUPPORTED_TAR_EXTENSION"}}
+    monkeypatch.setattr(observation,"observe_public_cp311_asset",source)
+    output=tmp_path/"held-archive.json"
+    assert observation.main(["--output",str(output),"--inspect-archive"],
+                            env={"RUNNER_TEMP":str(tmp_path)})==2
+    result=json.loads(output.read_bytes())
+    assert result["asset_bytes_verified"] is True
+    assert result["archive_observation"]["status"]=="BLOQUEADO" and result["release_authority"] is False

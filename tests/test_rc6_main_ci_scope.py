@@ -126,6 +126,7 @@ class MainCiScopeTests(unittest.TestCase):
             'Isolated source product regression (no release artifact)',
             'Independent current and historical control regression',
             'Observe control dependency bytes only (HOLD)',
+            'Observe stock Ubuntu 26.04 runner capabilities only (HOLD)',
         })
         # This measurement is not a required release quorum input.
         self.assertNotIn('control-custody-observation', ci['jobs']['application']['needs'])
@@ -587,6 +588,111 @@ class MainCiScopeTests(unittest.TestCase):
             (site/"pytest/__init__.py").symlink_to("../cffi/__init__.py")
         return private,raw_manifest,manifest_pin,asset,hashlib.sha256(lock.read_bytes()).hexdigest()
 
+    def _materialization_fixture(self, defect=None):
+        import shutil
+        private,manifest,pin,asset,lock=self._synthetic_private_python_fixture(defect)
+        shutil.rmtree(private/"site")
+        stage=self.root/"private-staged-wheels"
+        stage.mkdir(mode=0o700)
+        (self.root/"wheels").rename(stage/"wheels")
+        (stage/"wheels").chmod(0o700)
+        for path in (stage/"wheels").iterdir():
+            path.chmod(0o600)
+        return private,stage,manifest,pin,asset,lock
+
+    def test_private_wheel_overlay_materialization_exact_and_sealed(self):
+        import stat
+        import zipfile
+        from scripts import rc6_control_python_root as verifier
+        private,stage,manifest,pin,asset,lock=self._materialization_fixture()
+        wheel_bytes={p.name:p.read_bytes() for p in (stage/"wheels").iterdir()}
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock), \
+                mock.patch.object(zipfile.ZipFile,"extract",side_effect=AssertionError("unsafe extract")), \
+                mock.patch.object(zipfile.ZipFile,"extractall",side_effect=AssertionError("unsafe extractall")), \
+                mock.patch.object(subprocess,"run",side_effect=AssertionError("unexpected execution")):
+            result=verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+            verified=verifier.verify_private_python_root(private,stage,manifest,
+                expected_inventory_sha256=pin,expected_asset_sha256=asset,policy_root=self.root)
+        self.assertEqual(result["status"],"PRIVATE_WHEEL_OVERLAY_BYTE_MATCH_ONLY")
+        self.assertEqual(result["wheels_verified"],9)
+        self.assertEqual(result["overlay_entries"],verified["overlay_entries"])
+        self.assertEqual(result["dependency_closure"],"DECLARED_BASE_REQUIREMENTS_CLOSED")
+        self.assertTrue(result["wheel_record_payloads_match"])
+        for flag in ("runtime_verified","installation_verified","physical_custody_certified","automatic_go","release_authority"):
+            self.assertIs(result[flag],False)
+        self.assertEqual(set(p.name for p in private.iterdir()),{"python","site"})
+        for path in (private/"site",*(private/"site").rglob("*")):
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o500 if path.is_dir() else 0o400)
+        self.assertEqual(wheel_bytes,{p.name:p.read_bytes() for p in (stage/"wheels").iterdir()})
+        self.assertNotIn(str(private),json.dumps(result))
+
+    def test_private_wheel_overlay_rejects_wheel_payload_defects_before_writing(self):
+        from scripts import rc6_control_python_root as verifier
+        for defect in ("missing-dependency","wrong-version","active-url","unknown-marker","active-extra",
+                       "native-abi","pth","data-layout","collision","record-payload"):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory);(self.root/".github").mkdir()
+                private,stage,_manifest,_pin,_asset,lock=self._materialization_fixture(defect)
+                with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock),self.assertRaises(verifier.RootHold):
+                    verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+                self.assertEqual(set(p.name for p in private.iterdir()),{"python"})
+
+    def test_private_wheel_overlay_rejects_alias_existing_or_nonprivate_input(self):
+        from scripts import rc6_control_python_root as verifier
+        for defect in ("existing-site","extra-root","private-mode","stage-mode","stage-alias","wheel-hardlink","wheel-symlink"):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory);(self.root/".github").mkdir()
+                private,stage,_manifest,_pin,_asset,lock=self._materialization_fixture()
+                if defect=="existing-site":
+                    (private/"site").mkdir(); (private/"site/retained").write_text("not ours")
+                if defect=="extra-root": (private/"unexpected").write_text("not ours")
+                if defect=="private-mode": private.chmod(0o755)
+                if defect=="stage-mode": stage.chmod(0o755)
+                if defect=="stage-alias":
+                    alias=self.root/"stage-alias";alias.symlink_to(stage,target_is_directory=True);stage=alias
+                if defect in {"wheel-hardlink","wheel-symlink"}:
+                    wheel=next((stage/"wheels").iterdir())
+                    alias=self.root/"outside.whl"
+                    if defect=="wheel-hardlink": os.link(wheel,alias)
+                    else: wheel.rename(alias);wheel.symlink_to(alias)
+                with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock),self.assertRaises(verifier.RootHold):
+                    verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+                if defect=="existing-site":
+                    self.assertEqual((private/"site/retained").read_text(),"not ours")
+                else:
+                    self.assertFalse((private/"site").exists())
+                if defect=="extra-root":
+                    self.assertEqual((private/"unexpected").read_text(),"not ours")
+
+    def test_private_wheel_overlay_cleans_only_owned_partial_stage_on_write_failure(self):
+        from scripts import rc6_control_python_root as verifier
+        private,stage,manifest,pin,asset,lock=self._materialization_fixture()
+        read=verifier._read_stream
+        def fail_after_writing(file,size,limit,prefix_max=0,*,sink=None):
+            if sink is not None:
+                sink.write(b"partial")
+                raise verifier.RootHold("CONTROL_PYTHON_ROOT_TEST_WRITE_FAILURE")
+            return read(file,size,limit,prefix_max)
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock), \
+                mock.patch.object(verifier,"_read_stream",side_effect=fail_after_writing), \
+                self.assertRaisesRegex(verifier.RootHold,"TEST_WRITE_FAILURE"):
+            verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+        self.assertEqual(set(p.name for p in private.iterdir()),{"python"})
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock):
+            verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+            verifier.verify_private_python_root(private,stage,manifest,
+                expected_inventory_sha256=pin,expected_asset_sha256=asset,policy_root=self.root)
+
+    def test_private_wheel_overlay_cleans_owned_site_on_interrupt(self):
+        from scripts import rc6_control_python_root as verifier
+        private,stage,_manifest,_pin,_asset,lock=self._materialization_fixture()
+        with mock.patch.object(verifier.wheelhouse,"LOCK_SHA256",lock), \
+                mock.patch.object(verifier,"_new_site_file",side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            verifier.materialize_private_wheel_overlay(private,stage,policy_root=self.root)
+        self.assertEqual(set(p.name for p in private.iterdir()),{"python"})
+
     def test_private_python_root_synthetic_static_contents_and_closure(self):
         from scripts import rc6_control_python_root as verifier
         private,manifest,pin,asset,lock=self._synthetic_private_python_fixture()
@@ -622,6 +728,260 @@ class MainCiScopeTests(unittest.TestCase):
                 with self.subTest(pin=changed_pin,asset=changed_asset),self.assertRaises(verifier.RootHold):
                     verifier.verify_private_python_root(private,self.root,manifest,
                         expected_inventory_sha256=changed_pin,expected_asset_sha256=changed_asset,policy_root=self.root)
+
+    def _synthetic_cp311_tar_fixture(self, defect=None, style="CANONICAL", tar_format="USTAR", flat=False):
+        import gzip
+        import hashlib
+        import tarfile
+        from scripts import rc6_control_python_root as root
+        from scripts import rc6_cp311_release_asset_metadata as metadata
+        prefix="" if flat else "wrapper/python"
+        runtime_name=lambda name: (prefix+"/" if prefix else "")+name
+        setup_name="setup.sh" if flat else "wrapper/setup.sh"
+        excluded=({} if flat else {"wrapper":{"type":"dir","mode":0o755},prefix:{"type":"dir","mode":0o755}})
+        excluded[setup_name]={"type":"file","mode":0o755}
+        if flat:
+            excluded.update({name:{"type":"file","mode":0o644} for name in ("build_output.txt","tools_structure.txt")})
+        if style=="DOT_PREFIXED":excluded[""]={"type":"dir","mode":0o755}
+        layout={"schema":"rc6.cp311-archive-layout.v1","asset_filename":metadata.FILENAME,
+                "tar_format":tar_format,"member_path_style":style,"runtime_prefix":prefix,"excluded_entries":excluded}
+        files={name:("# synthetic "+name).encode() for name in root.REQUIRED_RUNTIME}
+        if defect=="exclude_runtime":
+            files["lib/python3.11/extra.py"]=b"must not be silently dropped"
+            excluded[runtime_name("lib/python3.11/extra.py")]={"type":"file","mode":0o644}
+        dirs={path for name in files for path in root._parents(name)}
+        members=[(name,tarfile.DIRTYPE,row["mode"],b"","") for name,row in excluded.items() if row["type"]=="dir"]
+        members.extend((runtime_name(name),tarfile.DIRTYPE,0o755,b"","") for name in sorted(dirs))
+        members.append((setup_name,tarfile.REGTYPE,0o755,b"not executed",""))
+        if flat:
+            members.extend((name,tarfile.REGTYPE,0o644,b"synthetic sidecar","") for name in ("build_output.txt","tools_structure.txt"))
+        for name,body in sorted(files.items()):
+            if defect=="missing_file" and name=="lib/python3.11/os.py":continue
+            mode=0o755 if name=="bin/python3.11" else 0o644
+            if defect=="setuid" and name=="bin/python3.11":mode|=0o4000
+            members.append((runtime_name(name),tarfile.REGTYPE,mode,body,""))
+        target={"symlink_escape":"../../../../outside","symlink_cycle":"python3","symlink_dangling":"absent"}.get(defect,"python3.11")
+        members.append((runtime_name("bin/python3"),tarfile.SYMTYPE,0o777,b"",target))
+        if defect=="duplicate":members.append((runtime_name("bin/python3.11"),tarfile.REGTYPE,0o755,b"duplicate",""))
+        if defect=="traversal":members.append((prefix+"/../bad",tarfile.REGTYPE,0o644,b"bad",""))
+        if defect=="absolute":members.append(("/bad",tarfile.REGTYPE,0o644,b"bad",""))
+        if defect=="hardlink":members.append((runtime_name("hard"),tarfile.LNKTYPE,0o644,b"",runtime_name("bin/python3.11")))
+        if defect=="extra_outer":members.append(("wrapper/unreviewed",tarfile.REGTYPE,0o644,b"bad",""))
+        if defect=="pax":members.append((runtime_name("meta"),tarfile.XHDTYPE,0o644,b"12 path=bad\n",""))
+        if defect=="missing_dir":members=[row for row in members if row[0]!=runtime_name("bin")]
+        if defect=="excluded_mode":members=[(n,t,0o644 if n==setup_name else m,b,l) for n,t,m,b,l in members]
+        buffer=io.BytesIO()
+        with tarfile.open(fileobj=buffer,mode="w",format=tarfile.USTAR_FORMAT if tar_format=="USTAR" else tarfile.GNU_FORMAT) as tar:
+            for name,kind,mode,body,link in members:
+                if style=="DOT_PREFIXED" and not (defect=="mixed_style" and name==setup_name):
+                    name="./"+name
+                info=tarfile.TarInfo(name)
+                info.type=kind;info.mode=mode;info.size=len(body);info.linkname=link
+                tar.addfile(info,io.BytesIO(body) if body else None)
+        raw=bytearray(buffer.getvalue())
+        if defect=="corrupt_header":raw[0]=ord("Z")
+        if defect=="trailing_tar":raw[-1]=1
+        compressed=gzip.compress(raw,mtime=0)
+        if defect=="trailing_gzip":compressed+=gzip.compress(b"extra",mtime=0)
+        if defect=="truncated_gzip":compressed=compressed[:-4]
+        asset=self.root/metadata.FILENAME
+        asset.write_bytes(compressed)
+        if defect=="wrong_prefix":layout["runtime_prefix"]="other"
+        pin_bytes=json.dumps(layout,sort_keys=True,separators=(",",":")).encode()
+        return {"asset_path":asset,"expected_asset_sha256":hashlib.sha256(compressed).hexdigest(),
+                "expected_asset_size":len(compressed),"layout_json":pin_bytes,
+                "expected_layout_sha256":hashlib.sha256(pin_bytes).hexdigest()}
+
+    def test_cp311_archive_inventory_exact_pinned_shape_reuses_private_inventory_schema(self):
+        from scripts import rc6_cp311_archive_inventory as archive
+        from scripts import rc6_control_python_root as root
+        for style,fmt,flat in (("CANONICAL","USTAR",False),("DOT_PREFIXED","GNU_BASIC",False),
+                              ("CANONICAL","USTAR",True)):
+            with self.subTest(style=style,fmt=fmt,flat=flat),tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory)
+                args=self._synthetic_cp311_tar_fixture(style=style,tar_format=fmt,flat=flat)
+                receipt=archive.produce_archive_inventory(**args)
+                self.assertEqual(receipt["status"],"LOCAL_PINNED_ARCHIVE_INVENTORY_MATCH_ONLY")
+                entries=root._inventory(receipt["inventory_bytes"],receipt["inventory_sha256"],args["expected_asset_sha256"])
+                self.assertTrue(root.REQUIRED_RUNTIME<=entries.keys())
+                self.assertEqual(entries["bin/python3"],{"type":"link","target":"python3.11"})
+                import hashlib
+                self.assertEqual(entries["lib/python3.11/os.py"]["sha256"],
+                                 hashlib.sha256(b"# synthetic lib/python3.11/os.py").hexdigest())
+                self.assertNotIn("setup.sh",entries)
+                self.assertTrue(receipt["local_asset_bytes_match"])
+                for flag in ("inventory_independently_approved","extraction_performed","execution_performed",
+                             "physical_custody_certified","release_authority"):
+                    self.assertFalse(receipt[flag])
+                self.assertEqual(list(self.root.iterdir()),[args["asset_path"]])
+
+    def test_cp311_archive_inventory_refuses_unsafe_members_and_compression(self):
+        from scripts import rc6_cp311_archive_inventory as archive
+        defects=("duplicate","traversal","absolute","hardlink","symlink_escape","symlink_cycle","symlink_dangling",
+                 "setuid","missing_dir","missing_file","extra_outer","excluded_mode","pax","corrupt_header",
+                 "trailing_tar","trailing_gzip","truncated_gzip","wrong_prefix","mixed_style","exclude_runtime")
+        for defect in defects:
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as directory:
+                self.root=Path(directory)
+                args=self._synthetic_cp311_tar_fixture(defect,style="DOT_PREFIXED" if defect=="mixed_style" else "CANONICAL")
+                with self.assertRaises(archive.ArchiveHold):
+                    archive.produce_archive_inventory(**args)
+        with tempfile.TemporaryDirectory() as directory:
+            self.root=Path(directory)
+            args=self._synthetic_cp311_tar_fixture()
+            with mock.patch.object(archive,"MAX_EXPANDED_TAR",1024),self.assertRaises(archive.ArchiveHold):
+                archive.produce_archive_inventory(**args)
+
+    def test_cp311_archive_inventory_requires_independent_asset_size_and_layout_pins(self):
+        from scripts import rc6_cp311_archive_inventory as archive
+        args=self._synthetic_cp311_tar_fixture()
+        for delta in ({"expected_asset_sha256":"3"*64},{"expected_asset_size":args["expected_asset_size"]+1},
+                      {"expected_layout_sha256":"3"*64},{"expected_layout_sha256":None}):
+            with self.subTest(delta=delta),mock.patch.object(archive,"_GzipReader") as inflate, \
+                    self.assertRaises(archive.ArchiveHold):
+                archive.produce_archive_inventory(**{**args,**delta})
+            inflate.assert_not_called()
+        link=self.root/"alias"
+        link.mkdir()
+        alias=link/args["asset_path"].name
+        alias.symlink_to(args["asset_path"])
+        with self.assertRaises(archive.ArchiveHold):
+            archive.produce_archive_inventory(**{**args,"asset_path":alias})
+
+    def _synthetic_elf_dynamic(self, *, needed=(b"libpython3.11.so.1.0",b"libc.so.6"),
+                               rpath=None, runpath=None, defect=None):
+        import struct
+        # Independent synthetic ELF bytes; no compiler, real image or loader.
+        base=0x400000; dynamic=0x200; strtab=0x400
+        strings=bytearray(b"\0"); tags=[]
+        def add(tag,body):
+            tags.append((tag,len(strings)))
+            strings.extend(body+b"\0")
+        for name in needed: add(1,name)
+        if rpath is not None: add(15,rpath)
+        if runpath is not None: add(29,runpath)
+        if defect=="child-strtab": strings[-1]=ord("X")
+        if defect=="bad-needed-offset": tags[0]=(1,0xffff)
+        if defect=="duplicate-needed": tags.append(tags[0])
+        if defect=="duplicate-runpath": tags.append(next(row for row in tags if row[0]==29))
+        tags.extend([(5,base+strtab),(10,len(strings))])
+        if defect=="bad-strtab-address": tags[-2]=(5,base+0x100000)
+        if defect=="bad-strtab-size": tags[-1]=(10,0xffffffff)
+        if defect=="duplicate-strtab": tags.append(tags[-2])
+        if defect=="missing-strsz": tags.pop()
+        if defect!="missing-null": tags.append((0,0))
+        if defect=="after-null": tags.append((1,1))
+        data=bytearray(max(strtab+len(strings),dynamic+16*len(tags)))
+        data[:16]=b"\x7fELF\x02\x01\x01"+b"\0"*9
+        struct.pack_into("<HHI",data,16,3,62,1)
+        struct.pack_into("<Q",data,32,64)
+        struct.pack_into("<HHH",data,52,64,56,3 if defect in {"duplicate-dynamic","ambiguous-map","partial-map","bss-map"} else 2)
+        struct.pack_into("<IIQQQQQQ",data,64,1,5,0,base,base,len(data),len(data),0x1000)
+        dyn_off=dynamic+1 if defect=="dynamic-offset" else dynamic
+        struct.pack_into("<IIQQQQQQ",data,120,2,6,dyn_off,base+dynamic,base+dynamic,16*len(tags),16*len(tags),8)
+        if defect=="duplicate-dynamic": data[176:232]=data[120:176]
+        if defect=="ambiguous-map": data[176:232]=data[64:120]
+        if defect in {"partial-map","bss-map"}:
+            struct.pack_into("<IIQQQQQQ",data,176,1,4,strtab+1,base+strtab+1,base+strtab+1,
+                             1 if defect=="partial-map" else 0,1,1)
+        if defect=="header-count": struct.pack_into("<H",data,56,255)
+        if defect=="wrong-machine": struct.pack_into("<H",data,18,183)
+        if defect=="load-outside-file": struct.pack_into("<QQ",data,96,len(data)+1,len(data)+1)
+        for i,(tag,value) in enumerate(tags): struct.pack_into("<qQ",data,dynamic+16*i,tag,value)
+        data[strtab:]=strings
+        return bytes(data)
+
+    def _synthetic_elf_inventory(self, binary):
+        import hashlib
+        from scripts import rc6_control_python_root as verifier
+        asset="1"*64; entries={}
+        for name in verifier.REQUIRED_RUNTIME:
+            for directory in verifier._parents(name):
+                entries[directory]={"type":"dir","mode":0o755}
+            body=binary if name=="bin/python3.11" else b"synthetic"
+            entries[name]={"type":"file","mode":0o755 if name=="bin/python3.11" else 0o644,
+                           "size":len(body),"sha256":hashlib.sha256(body).hexdigest()}
+        raw=json.dumps({"schema":verifier.SCHEMA,"python":verifier.wheelhouse.TARGET_PYTHON,
+            "platform":"linux-x86_64","abi":verifier.ABI,"asset_sha256":asset,"entries":entries},
+            sort_keys=True,separators=(",",":")).encode()
+        return raw,hashlib.sha256(raw).hexdigest(),asset
+
+    def _observe_synthetic_elf(self,binary,prefix=None):
+        from scripts import rc6_control_python_root as verifier
+        raw,pin,asset=self._synthetic_elf_inventory(binary)
+        return verifier.observe_pinned_python_elf_dynamic_profile(binary,raw,
+            expected_inventory_sha256=pin,expected_asset_sha256=asset,approved_absolute_prefix=prefix)
+
+    def test_pinned_python_elf_dynamic_profile_exact_paths_and_classes(self):
+        prefix="/fixture/toolcache/Python/3.11.18/x64"
+        private_soname=b"arbitrary-other-component.so.7"
+        binary=self._synthetic_elf_dynamic(needed=(b"libpython3.11.so.1.0",b"libc.so.6",private_soname),
+            runpath=prefix.encode()+b"/lib",rpath=b"$ORIGIN/../lib")
+        with mock.patch.object(subprocess,"run",side_effect=AssertionError("unexpected execution")), \
+                mock.patch.object(subprocess,"Popen",side_effect=AssertionError("unexpected execution")):
+            result=self._observe_synthetic_elf(binary,prefix)
+        self.assertEqual(result["status"],"PINNED_ELF_DYNAMIC_PROFILE_ONLY")
+        self.assertEqual(result["search_tags"],"RPATH_AND_RUNPATH")
+        self.assertEqual(result["runpath_classes"],["CALLER_APPROVED_ABSOLUTE_PREFIX_LIB"])
+        self.assertEqual(result["rpath_classes"],["EXPLICIT_ORIGIN_PARENT_LIB"])
+        self.assertEqual(result["needed_classes"],{"CP311_VERSIONED_SHARED_SONAME":1,"KNOWN_SYSTEM_SONAME":1,
+                                                  "OTHER_SONAME":1})
+        self.assertEqual(result["dynamic_linkage"],"NO_VERIFICADO")
+        for flag in ("runtime_verified","installation_verified","physical_custody_certified","automatic_go","release_authority"):
+            self.assertIs(result[flag],False)
+        encoded=json.dumps(result)
+        self.assertNotIn(prefix,encoded)
+        self.assertNotIn(private_soname.decode(),encoded)
+        self.assertNotIn("$ORIGIN/../lib",encoded)
+
+    def test_pinned_python_elf_dynamic_profile_relative_and_missing_search_tags(self):
+        result=self._observe_synthetic_elf(self._synthetic_elf_dynamic(runpath=b"${ORIGIN}/../lib"))
+        self.assertEqual(result["search_tags"],"RUNPATH_ONLY")
+        self.assertEqual(result["runpath_classes"],["EXPLICIT_ORIGIN_PARENT_LIB"])
+        self.assertEqual(result["rpath_classes"],[])
+        result=self._observe_synthetic_elf(self._synthetic_elf_dynamic())
+        self.assertEqual(result["search_tags"],"NONE")
+        self.assertEqual(result["runpath_classes"],[])
+        self.assertEqual(result["rpath_classes"],[])
+
+    def test_pinned_python_elf_dynamic_profile_rejects_unbound_path(self):
+        from scripts import rc6_control_python_root as verifier
+        prefix="/fixture/toolcache/Python/3.11.18/x64"
+        for path,approved,reason in (
+            (prefix.encode()+b"/lib",None,"DYNAMIC_SEARCH_ABSOLUTE_UNAPPROVED"),
+            (prefix.encode()+b"/lib64",prefix,"DYNAMIC_SEARCH_ABSOLUTE_UNAPPROVED"),
+            (b"/private/untrusted/path",prefix,"DYNAMIC_SEARCH_ABSOLUTE_UNAPPROVED"),
+            (b"../lib",prefix,"DYNAMIC_SEARCH_FORM_UNAPPROVED"),
+            (b"$ORIGIN",prefix,"DYNAMIC_SEARCH_FORM_UNAPPROVED"),
+            (b"$ORIGIN/../lib:",prefix,"DYNAMIC_SEARCH_EMPTY"),
+            (b"",prefix,"DYNAMIC_SEARCH_EMPTY"),
+            (b"/private/untrusted/path","/private/../untrusted","DYNAMIC_APPROVED_PREFIX")):
+            with self.subTest(reason=reason),self.assertRaisesRegex(verifier.RootHold,reason) as caught:
+                self._observe_synthetic_elf(self._synthetic_elf_dynamic(runpath=path),approved)
+            self.assertNotIn("/private",str(caught.exception))
+
+    def test_pinned_python_elf_dynamic_profile_rejects_bad_pin(self):
+        from scripts import rc6_control_python_root as verifier
+        binary=self._synthetic_elf_dynamic()
+        raw,pin,asset=self._synthetic_elf_inventory(binary)
+        for body,expected_inventory,expected_asset in (
+            (binary+b"x",pin,asset),(binary[:-1]+b"x",pin,asset),
+            (bytearray(binary),pin,asset),(binary,"2"*64,asset),(binary,pin,"2"*64)):
+            with self.subTest(),self.assertRaises(verifier.RootHold):
+                verifier.observe_pinned_python_elf_dynamic_profile(body,raw,
+                    expected_inventory_sha256=expected_inventory,expected_asset_sha256=expected_asset)
+
+    def test_pinned_python_elf_dynamic_profile_rejects_malformed_pinned_elf(self):
+        from scripts import rc6_control_python_root as verifier
+        for defect in ("child-strtab","bad-needed-offset","duplicate-needed","duplicate-runpath",
+                       "bad-strtab-address","bad-strtab-size","duplicate-strtab","missing-strsz",
+                       "missing-null","after-null","dynamic-offset","duplicate-dynamic","ambiguous-map",
+                       "partial-map","bss-map","header-count","wrong-machine","load-outside-file"):
+            with self.subTest(defect=defect),self.assertRaises(verifier.RootHold):
+                self._observe_synthetic_elf(self._synthetic_elf_dynamic(runpath=b"$ORIGIN/../lib",defect=defect))
+        for name in (b"/private/sensitive/lib.so",b"../lib.so",b"",b"bad\nname.so",b"a"*256):
+            with self.subTest(),self.assertRaisesRegex(verifier.RootHold,"DYNAMIC_NEEDED"):
+                self._observe_synthetic_elf(self._synthetic_elf_dynamic(needed=(name,)))
 
     def test_acquire_public_wheels_parser_unavailable_before_get(self):
         from scripts import rc6_control_ci_wheel_acquisition as acquisition
@@ -937,7 +1297,7 @@ class DiffAwareScopeTests(unittest.TestCase):
         workflow = yaml.load(source, Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         self.assertEqual(set(workflow['jobs']), {'infrastructure', 'product-source', 'control-source',
-                                                'control-custody-observation', 'application'})
+                                                'control-custody-observation', 'control-resolute-observation', 'application'})
         self.assertEqual(workflow['jobs']['application']['needs'], ['infrastructure', 'product-source', 'control-source'])
         self.assertEqual(workflow['jobs']['application']['if'], '${{ always() }}')
         self.assertEqual(workflow['jobs']['product-source']['needs'], 'infrastructure')
@@ -949,6 +1309,7 @@ class DiffAwareScopeTests(unittest.TestCase):
         self.assertIn("github.ref_protected == true && github.event_name == 'push'", observation['if'])
         steps = (workflow['jobs']['infrastructure']['steps'] + workflow['jobs']['product-source']['steps']
                  + workflow['jobs']['control-source']['steps'] + observation['steps']
+                 + workflow['jobs']['control-resolute-observation']['steps']
                  + workflow['jobs']['application']['steps'])
         security = next(step for step in steps if step['name'] == 'Validate repository safety')
         self.assertNotIn('if', security)

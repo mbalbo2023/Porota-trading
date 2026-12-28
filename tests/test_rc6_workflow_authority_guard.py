@@ -861,6 +861,32 @@ def test_control_custody_observation_exact_protected_main_only():
     assert "control-custody-observation" not in doc["jobs"]["application"]["needs"]
 
 
+@pytest.mark.parametrize("mutant", ["unprotected", "new-runner-on-product", "credentials", "run-tool",
+                                   "upload-directory", "aggregate-authority", "wrong-runner"])
+def test_resolute_observation_cannot_expand_source_hold(mutant):
+    doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
+    job = doc["jobs"]["control-resolute-observation"]
+    guard._control_custody_observation_contract(doc)
+    guard._inspect_jobs("CI_OFFHOST", doc, compact=True)
+    if mutant == "unprotected":
+        job["if"] = "${{ always() }}"
+    elif mutant == "new-runner-on-product":
+        doc["jobs"]["product-source"]["runs-on"] = "ubuntu-26.04"
+    elif mutant == "credentials":
+        job["steps"][1]["env"] = {"GH_TOKEN": "${{ secrets.TEST_TOKEN }}"}
+    elif mutant == "run-tool":
+        job["steps"][1]["run"] += "\nbwrap --version\n"
+    elif mutant == "upload-directory":
+        job["steps"][2]["with"]["path"] = "${{ runner.temp }}"
+    elif mutant == "aggregate-authority":
+        doc["jobs"]["application"]["needs"].append("control-resolute-observation")
+    else:
+        job["runs-on"] = "ubuntu-24.04"
+    with pytest.raises(guard.WorkflowAuthorityRed):
+        guard._control_custody_observation_contract(doc)
+        guard._inspect_jobs("CI_OFFHOST", doc, compact=True)
+
+
 @pytest.mark.parametrize("mutant", ["unprotected", "credentials", "host-environment",
                                    "upload-directory", "install", "alter-ref", "aggregate-authority"])
 def test_control_custody_observer_boundary_rejects_mutation(mutant):
