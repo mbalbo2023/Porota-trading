@@ -1107,3 +1107,265 @@ class SameRunControlProvenanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(dual.PartitionHold, "PARTITION_RED"):
                     self.verify(f)
                 self.assertEqual(client.zip_calls, [991])
+
+
+class SameRunControlTopologyV2Tests(unittest.TestCase):
+    """Source-only six-role topology; no live API or custody claims."""
+
+    def fixture(self):
+        from scripts import rc6_dual_suite_plan as dual
+        roles = (
+            ("COLLECTOR", "Independent control collection", 51,
+             ("Collect exact historical control partition", "Collect exact current control partition",
+              "Seal independent collection pair", "Upload immutable collection evidence")),
+            ("CUSTODIAN", "Independent collection custody", 52,
+             ("Verify immutable collection evidence", "Pin independent collection anchor",
+              "Publish immutable collection anchor")),
+            ("EXECUTOR", "Independent control execution", 53,
+             ("Run exact historical control partition", "Run exact current control partition",
+              "Seal exact control execution pair", "Upload immutable execution evidence")),
+            ("ISSUER", "Independent control receipt issuer", 54,
+             ("Verify independent control evidence", "Upload immutable same-run control receipt")),
+            ("CONSUMER", "Exact artifact predeploy gate", 55, ()),
+            ("SUMMARY", "RC6 required release evidence (offhost)", 56, ()),
+        )
+        plan = {"historical_commit": dual.HISTORY, "historical_tree": dual.HISTORY_TREE}
+        expected = {"repository": dual.REPO, "workflow_path": dual.CONTROL_WORKFLOW,
+                    "candidate_sha": "c"*40, "candidate_tree_sha": "d"*40,
+                    "run_id": 712, "run_attempt": 1}
+        trust = {"schema": "rc6.control-topology-trust.v2", "identity": deepcopy(expected),
+                 "main_sha": "a"*40, "main_tree_sha": "b"*40, "workflow_id": 18,
+                 "workflow_blob_sha": "e"*40, "workflow_sha256": "f"*64,
+                 "plan_sha256": dual.canonical_digest(plan),
+                 "role_job_ids": {role: job_id for role, name, job_id, steps in roles}}
+        keys=("control-collector","collection-custodian","control-executor","control-issuer",
+              "artifact-gate","release-evidence-required")
+        workflow={"name":"Porota Predeploy V2","on":{"workflow_dispatch":{}},"jobs":{}}
+        for i,((role,name,job_id,steps),job_key) in enumerate(zip(roles,keys)):
+            essential=steps or (("Verify immutable same-run control receipt",) if role=="CONSUMER"
+                                else ("Require the evidence appropriate to the verified change",))
+            job={"name":name,"runs-on":"ubuntu-24.04",
+                 "steps":[{"name":step,"run":"echo synthetic fixture"} for step in essential]}
+            if i:job["needs"]=keys[i-1]
+            if role=="SUMMARY":job["if"]="${{ always() }}"
+            workflow["jobs"][job_key]=job
+        workflow_source=json.dumps(workflow,sort_keys=True).encode()
+        trust["workflow_blob_sha"]=g.git_blob_sha(workflow_source)
+        trust["workflow_sha256"]=hashlib.sha256(workflow_source).hexdigest()
+        def stamp(minute):
+            return f"2026-12-27T20:{minute:02d}:00Z"
+        repo = {"full_name": dual.REPO}
+        run = {"id":712,"run_attempt":1,"workflow_id":18,"name":"Porota Predeploy V2",
+               "path":dual.CONTROL_WORKFLOW+"@refs/heads/main","head_branch":"main",
+               "head_sha":"a"*40,"repository":repo,"head_repository":repo,"event":"workflow_dispatch",
+               "status":"in_progress","conclusion":None,"created_at":stamp(0),
+               "run_started_at":stamp(1),"updated_at":stamp(12)}
+        rows = []
+        for i,(role,name,job_id,steps) in enumerate(roles):
+            job = {"id":job_id,"name":name,"run_id":712,"run_attempt":1,
+                   "head_sha":"a"*40,"workflow_name":"Porota Predeploy V2",
+                   "status":"completed","conclusion":"success","started_at":stamp(2+2*i),
+                   "completed_at":stamp(3+2*i),"steps":[{"name":step,"number":j,"status":"completed",
+                     "conclusion":"success"} for j,step in enumerate(steps,1)]}
+            if role=="CONSUMER":
+                job.update(status="in_progress",conclusion=None,completed_at=None,
+                           steps=[{"name":"Verify immutable same-run control receipt","number":1,
+                                   "status":"in_progress","conclusion":None}])
+            if role=="SUMMARY":
+                job.update(status="queued",conclusion=None,started_at=None,completed_at=None,steps=[])
+            rows.append(job)
+        return {"plan":plan,"expected":expected,"trust":trust,"run":run,"attempt":deepcopy(run),
+                "workflow_source":workflow_source,"jobs":{"total_count":6,"jobs":rows}}
+
+    def verify(self, f):
+        from scripts import rc6_dual_suite_plan as dual
+        return dual.verify_same_run_topology_v2(**f)
+
+    def test_topology_v2_exact_six_roles_and_pending_summary(self):
+        f=self.fixture()
+        result=self.verify(f)
+        self.assertEqual(result["status"],"SAME_RUN_TOPOLOGY_V2_MATCH_ONLY")
+        self.assertEqual(result["role_job_ids"],f["trust"]["role_job_ids"])
+        self.assertEqual(result["summary_state"],"QUEUED_NOT_STARTED")
+        self.assertEqual(result["trusted_provenance"],"NO_VERIFICADO")
+        self.assertIs(result["source_workflow_bytes_match"],True)
+        self.assertIs(result["source_workflow_graph_match"],True)
+        for key in ("physical_custody_certified","release_authority","artifact_admission",
+                    "application_exclusions_activated","runtime_authority","automatic_go",
+                    "hosted_identity_verified","source_workflow_origin_authenticated","same_run_artifact_verified"):
+            self.assertIs(result[key],False)
+        # REST list order is not the dependency graph: chronology and roles
+        # remain exact even when transport returns the rows in reverse order.
+        f["jobs"]["jobs"].reverse()
+        self.assertEqual(self.verify(f),result)
+
+    def test_topology_v2_refuses_wrong_role_ids_counts_and_names(self):
+        from scripts import rc6_dual_suite_plan as dual
+        cases=(
+            ("extra",lambda f:f["jobs"]["jobs"].append(dict(f["jobs"]["jobs"][0],id=91,name="extra"))),
+            ("duplicate",lambda f:f["jobs"]["jobs"][1].update(id=51)),
+            ("role_name_duplicate",lambda f:f["jobs"]["jobs"][1].update(name=f["jobs"]["jobs"][0]["name"])),
+            ("role_swap",lambda f:(f["jobs"]["jobs"][0].update(id=52),f["jobs"]["jobs"][1].update(id=51))),
+            ("missing_predecessor",lambda f:f["jobs"]["jobs"].pop(0)),
+            ("reported_count",lambda f:f["jobs"].update(total_count=7)),
+            ("renamed",lambda f:f["jobs"]["jobs"][1].update(name="Current control evidence")),
+            ("missing_external_id",lambda f:f["trust"]["role_job_ids"].pop("SUMMARY")),
+            ("self_asserted_id",lambda f:f["trust"]["role_job_ids"].update(EXECUTOR=54)),
+            ("summary_id_drift",lambda f:f["jobs"]["jobs"][-1].update(id=57)),
+            ("bool_id",lambda f:f["trust"]["role_job_ids"].update(EXECUTOR=True)),
+        )
+        for label,change in cases:
+            with self.subTest(label=label):
+                f=self.fixture();change(f)
+                with self.assertRaises(dual.PartitionHold):self.verify(f)
+
+    def test_topology_v2_rejects_replayed_or_substituted_run_source(self):
+        from scripts import rc6_dual_suite_plan as dual
+        for target,key,value in (
+            ("run","id",713),("attempt","run_attempt",2),("run","head_sha","9"*40),
+            ("run","head_branch","legacy"),("run","event","push"),("run","workflow_id",19),
+            ("attempt","path",".github/workflows/other.yml"),("attempt","status","completed"),
+            ("attempt","run_started_at","2026-12-27T20:02:00Z"),
+            ("expected","candidate_sha","1"*40),("expected","run_id",714),
+            ("trust","schema","rc6.control-topology-trust.v1"),("trust","plan_sha256","1"*64),
+        ):
+            with self.subTest(target=target,key=key):
+                f=self.fixture();f[target][key]=value
+                with self.assertRaises(dual.PartitionHold):self.verify(f)
+        for key,value in (("run_id",713),("run_attempt",2),("head_sha","9"*40),("workflow_name","other")):
+            with self.subTest(job=key):
+                f=self.fixture();f["jobs"]["jobs"][2][key]=value
+                with self.assertRaises(dual.PartitionHold):self.verify(f)
+        f=self.fixture()
+        # Self-consistent rerun is still outside the first-attempt contract.
+        f["expected"]["run_attempt"]=f["trust"]["identity"]["run_attempt"]=2
+        f["run"]["run_attempt"]=f["attempt"]["run_attempt"]=2
+        for job in f["jobs"]["jobs"]:job["run_attempt"]=2
+        with self.assertRaisesRegex(dual.PartitionHold,"FIRST_ATTEMPT"):self.verify(f)
+
+    def test_topology_v2_rejects_permuted_chronology_and_essential_steps(self):
+        from scripts import rc6_dual_suite_plan as dual
+        f=self.fixture();rows=f["jobs"]["jobs"]
+        rows[0]["started_at"],rows[1]["started_at"]=rows[1]["started_at"],rows[0]["started_at"]
+        with self.assertRaisesRegex(dual.PartitionHold,"JOB_WINDOW"):self.verify(f)
+        for index in range(4):
+            for mutation in ("overlap","reordered","missing","skipped","duplicate"):
+                with self.subTest(role=index,mutation=mutation):
+                    f=self.fixture();rows=f["jobs"]["jobs"];job=rows[index];steps=job["steps"]
+                    if mutation=="overlap":
+                        job["started_at"]=f["attempt"]["run_started_at"] if index==0 else rows[index-1]["completed_at"]
+                    elif mutation=="reordered":steps[0]["number"],steps[1]["number"]=steps[1]["number"],steps[0]["number"]
+                    elif mutation=="missing":steps.pop()
+                    elif mutation=="skipped":steps[0]["conclusion"]="skipped"
+                    else:steps.append(deepcopy(steps[0]))
+                    with self.assertRaises(dual.PartitionHold):self.verify(f)
+
+    def test_topology_v2_summary_absent_only_preconsumer_with_exact_source_graph(self):
+        from scripts import rc6_dual_suite_plan as dual
+        f=self.fixture();f["jobs"]["jobs"].pop();f["jobs"]["total_count"]=5
+        # A previously pinned/observed summary disappearing is not pending.
+        with self.assertRaisesRegex(dual.PartitionHold,"EXTERNAL_JOB_PINS"):self.verify(f)
+        del f["trust"]["role_job_ids"]["SUMMARY"]
+        result=self.verify(f)
+        self.assertEqual(result["summary_state"],"NOT_YET_MATERIALIZED")
+        self.assertEqual(set(result["role_job_ids"]),{"COLLECTOR","CUSTODIAN","EXECUTOR","ISSUER","CONSUMER"})
+        self.assertIs(result["release_authority"],False)
+        f["jobs"]["jobs"].pop(0);f["jobs"]["total_count"]=4
+        with self.assertRaisesRegex(dual.PartitionHold,"JOB_SET"):self.verify(f)
+
+    def test_topology_v2_summary_visible_skipped_or_started_is_hold(self):
+        from scripts import rc6_dual_suite_plan as dual
+        for mutation,reason in (
+            ({"status":"completed","conclusion":"skipped"},"SUMMARY_SKIPPED"),
+            ({"status":"in_progress"},"SUMMARY_NOT_PENDING"),
+            ({"status":"waiting"},"SUMMARY_NOT_PENDING"),
+            ({"started_at":"2026-12-27T20:10:00Z"},"SUMMARY_NOT_PENDING"),
+            ({"completed_at":"2026-12-27T20:10:00Z"},"SUMMARY_NOT_PENDING"),
+            ({"conclusion":"success"},"SUMMARY_NOT_PENDING"),
+            ({"steps": [{"name":"unexpected","status":"in_progress"}]},"SUMMARY_NOT_PENDING"),
+        ):
+            with self.subTest(mutation=mutation):
+                f=self.fixture();f["jobs"]["jobs"][-1].update(mutation)
+                with self.assertRaisesRegex(dual.PartitionHold,reason):self.verify(f)
+        f=self.fixture();f["jobs"]["jobs"][-1].pop("started_at")
+        with self.assertRaisesRegex(dual.PartitionHold,"SUMMARY_NOT_PENDING"):self.verify(f)
+
+    def test_topology_v2_requires_active_exact_consumer_gate_before_candidate(self):
+        from scripts import rc6_dual_suite_plan as dual
+        for mutation in (
+            {"status":"completed","conclusion":"success"},
+            {"started_at":"2026-12-27T20:09:00Z"},
+            {"completed_at":"2026-12-27T20:12:00Z"},
+            {"steps":[]},
+            {"steps":[{"name":"Build candidate exactly once","number":1,"status":"in_progress","conclusion":None}]},
+            {"steps":[{"name":"Verify immutable same-run control receipt","number":1,"status":"completed","conclusion":"success"}]},
+            {"steps":[{"name":"Verify immutable same-run control receipt","number":1,"status":"in_progress","conclusion":None},
+                      {"name":"Build candidate exactly once","number":2,"status":"completed","conclusion":"success"}]},
+        ):
+            with self.subTest(mutation=mutation):
+                f=self.fixture();f["jobs"]["jobs"][-2].update(mutation)
+                with self.assertRaisesRegex(dual.PartitionHold,"CONSUMER"):self.verify(f)
+
+
+    def test_topology_v2_source_graph_independently_pinned_exact_dag(self):
+        from scripts import rc6_dual_suite_plan as dual
+        f=self.fixture();f["workflow_source"]+=b" "
+        with self.assertRaisesRegex(dual.PartitionHold,"WORKFLOW_PIN"):self.verify(f)
+        cases=(
+            lambda w:w["jobs"]["release-evidence-required"].update(needs="control-issuer"),
+            lambda w:w["jobs"]["release-evidence-required"].update({"if":"false"}),
+            lambda w:w["jobs"]["control-executor"].update(needs="control-collector"),
+            lambda w:w["jobs"]["control-executor"].update(strategy={"matrix":{"x":[1,2]}}),
+            lambda w:w["jobs"]["control-executor"].update(uses="other/workflow"),
+            lambda w:w["jobs"].pop("release-evidence-required"),
+            lambda w:w["jobs"].update({"extra":{}}),
+            lambda w:w["on"].update(push={}),
+            lambda w:w["jobs"]["control-collector"]["steps"].reverse(),
+        )
+        for i,change in enumerate(cases):
+            with self.subTest(i=i):
+                f=self.fixture();doc=json.loads(f["workflow_source"]);change(doc)
+                # Even matching external byte pins cannot change topology.
+                raw=json.dumps(doc,sort_keys=True).encode()
+                f["workflow_source"]=raw
+                f["trust"]["workflow_blob_sha"]=g.git_blob_sha(raw)
+                f["trust"]["workflow_sha256"]=hashlib.sha256(raw).hexdigest()
+                f["jobs"]["jobs"].pop();f["jobs"]["total_count"]=5
+                del f["trust"]["role_job_ids"]["SUMMARY"]
+                with self.assertRaisesRegex(dual.PartitionHold,"WORKFLOW"):self.verify(f)
+        f=self.fixture()
+        raw=f["workflow_source"].replace(b'"name": "Porota Predeploy V2"',b'"name": "ignored", "name": "Porota Predeploy V2"')
+        f["workflow_source"]=raw;f["trust"]["workflow_blob_sha"]=g.git_blob_sha(raw)
+        f["trust"]["workflow_sha256"]=hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(dual.PartitionHold,"WORKFLOW_AMBIGUOUS"):self.verify(f)
+
+    def post_fixture(self):
+        f=self.fixture();f["observation_phase"]="POST_CONSUMER"
+        for row in (f["run"],f["attempt"]):
+            row.update(status="completed",conclusion="success",updated_at="2026-12-27T20:14:00Z")
+        consumer,summary=f["jobs"]["jobs"][-2:]
+        consumer.update(status="completed",conclusion="success",completed_at="2026-12-27T20:11:00Z")
+        consumer["steps"][0].update(status="completed",conclusion="success")
+        summary.update(status="completed",conclusion="success",started_at="2026-12-27T20:12:00Z",
+                       completed_at="2026-12-27T20:13:00Z",
+                       steps=[{"name":"Require the evidence appropriate to the verified change","number":1,
+                               "status":"completed","conclusion":"success"}])
+        return f
+
+    def test_topology_v2_postconsumer_requires_complete_summary_success(self):
+        from scripts import rc6_dual_suite_plan as dual
+        result=self.verify(self.post_fixture())
+        self.assertEqual(result["summary_state"],"COMPLETED_SUCCESS")
+        self.assertEqual(result["observation_phase"],"POST_CONSUMER")
+        self.assertIs(result["release_authority"],False)
+        f=self.post_fixture();f["jobs"]["jobs"].pop();f["jobs"]["total_count"]=5
+        with self.assertRaisesRegex(dual.PartitionHold,"SUMMARY_ABSENT"):self.verify(f)
+        for mutation in (
+            {"status":"queued","conclusion":None},{"conclusion":"skipped"},
+            {"started_at":"2026-12-27T20:11:00Z"},{"steps":[]},
+            {"steps":[{"name":"Require the evidence appropriate to the verified change","number":1,
+                       "status":"completed","conclusion":"skipped"}]},
+        ):
+            with self.subTest(mutation=mutation):
+                f=self.post_fixture();f["jobs"]["jobs"][-1].update(mutation)
+                with self.assertRaises(dual.PartitionHold):self.verify(f)

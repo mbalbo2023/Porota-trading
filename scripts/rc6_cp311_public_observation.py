@@ -35,6 +35,8 @@ CHUNK = 1024 * 1024
 WALL_SECONDS = 240
 HTTP_TIMEOUT = 45
 USER_AGENT = "rc6-cp311-public-asset-observation"
+METADATA_TOKEN_ENV = "RC6_PUBLIC_METADATA_TOKEN"
+AUTH_METADATA_TRANSPORT = "AUTHENTICATED_EXACT_METADATA_GET_ONLY"
 # Prior protected-main byte-match observation: run 52234244812, artifact
 # 18025356834, exact release + asset identity. This is a byte pin, not
 # upstream provenance, layout approval or release authority.
@@ -45,7 +47,8 @@ CDN_PATHS = {
 }
 REASONS = {"CONTEXT", "PRIVATE_SCRATCH", "DEADLINE", "HTTP_IDENTITY", "METADATA_BOUND",
            "METADATA_IDENTITY", "METADATA_RECHECK", "REDIRECT", "DOWNLOAD_BOUND", "DOWNLOAD_DIGEST",
-           "PRIVATE_FILE", "ARCHIVE_PRIOR_PIN", "UNAVAILABLE"}
+           "PRIVATE_FILE", "ARCHIVE_PRIOR_PIN", "UNAVAILABLE", "AUTH_METADATA_TOKEN",
+           "AUTH_METADATA_CONTEXT", "AUTH_METADATA_SCOPE"}
 
 
 HTTP_STAGES = frozenset(("RELEASE_BEFORE", "ASSET_BEFORE", "DOWNLOAD_ORIGIN", "DOWNLOAD_CDN",
@@ -143,6 +146,39 @@ def _request(url, *, api=False):
     return urllib.request.Request(url, headers=headers, method="GET")
 
 
+class _MetadataAuthorization:
+    """Ephemeral CLI-only metadata grant; never an opener-wide header.
+
+    The only production construction site is after the protected-main
+    hosted context gate. No token content, length or response error text is
+    returned; Python string lifetime is not a secure memory-erasure claim.
+    """
+    __slots__ = ("_token", "_hosted_coordinates")
+
+    def __init__(self, token, *, _hosted_coordinates=None):
+        require(type(token) is str and re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token) is not None,
+                "AUTH_METADATA_TOKEN")
+        self._token = token
+        self._hosted_coordinates = None if _hosted_coordinates is None else dict(_hosted_coordinates)
+
+    def _clear(self):
+        self._token = None
+        self._hosted_coordinates = None
+
+    def request(self, url, *, stage):
+        expected = (RELEASE_URL if stage in ("RELEASE_BEFORE", "RELEASE_AFTER") else
+                    f"{metadata.API}/assets/{ARCHIVE_OBSERVATION_PIN[1]}"
+                    if stage in ("ASSET_BEFORE", "ASSET_AFTER") else None)
+        require(type(url) is str and expected is not None and url == expected,
+                "AUTH_METADATA_SCOPE")
+        require(self._token is not None, "AUTH_METADATA_TOKEN")
+        request = _request(url, api=True)
+        # Even beyond the existing _NoRedirect handler, urllib must never
+        # carry this credential on a redirected Request.
+        request.add_unredirected_header("Authorization", "Bearer " + self._token)
+        return request
+
+
 def _header(response, name, *, stage, status):
     values = response.headers
     if hasattr(values, "get_all"):
@@ -160,9 +196,11 @@ def _identity(response, url, *, stage):
                   "HTTP_IDENTITY", stage, status, "CONTENT_ENCODING_MISMATCH")
 
 
-def _get_json(opener, url, *, stage):
+def _get_json(opener, url, *, stage, authorization=None):
     try:
-        with opener.open(_request(url, api=True), timeout=HTTP_TIMEOUT) as response:
+        request = (_request(url, api=True) if authorization is None else
+                   authorization.request(url, stage=stage))
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
             _identity(response, url, stage=stage)
             raw = response.read(metadata.MAX_METADATA_BYTES + 1)
             require(type(raw) is bytes and 0 < len(raw) <= metadata.MAX_METADATA_BYTES, "METADATA_BOUND")
@@ -173,6 +211,14 @@ def _get_json(opener, url, *, stage):
         finally:
             exc.close()
         raise hold from None
+    except ObservationHold:
+        raise
+    except Exception:
+        # Do not expose unexpected transport exceptions (which might retain
+        # a request/header/remote payload) in authenticated mode. No fallback.
+        if authorization is not None:
+            raise ObservationHold("UNAVAILABLE") from None
+        raise
 
 
 def _select(release_raw):
@@ -254,11 +300,14 @@ def _download(opener, path, pin):
         return _stream(response, url, path, size=pin["size"], digest=pin["digest"], stage=stage)
 
 
-def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=False):
+def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=False,
+                               _metadata_authorization=None):
     """Read public HTTPS metadata and one exact asset; never qualifies CP311.
 
     Real transport is used only when no opener is supplied. An injected
     transport is explicitly synthetic and cannot mark actual GitHub/bytes.
+    The private metadata authorization is constructed by the gated CLI;
+    it is never used for bytes/CDN or an arbitrary asset selected by metadata.
     """
     synthetic = opener is not None
     try:
@@ -267,28 +316,47 @@ def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=F
         require(parent.resolve(strict=True) == parent and stat.S_ISDIR(info.st_mode)
                 and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
                 "PRIVATE_SCRATCH")
+        require(_metadata_authorization is None or type(_metadata_authorization) is _MetadataAuthorization,
+                "AUTH_METADATA_SCOPE")
+        authenticated = _metadata_authorization is not None
+        if authenticated and not synthetic:
+            # No accidentally ungated real library path. The CLI constructs
+            # this private binding only after checking the hosted checkout.
+            require(_metadata_authorization._hosted_coordinates is not None, "AUTH_METADATA_CONTEXT")
+            try:
+                require(measurement.context(os.environ) == _metadata_authorization._hosted_coordinates,
+                        "AUTH_METADATA_CONTEXT")
+            except (ValueError, OSError, TypeError, KeyError):
+                raise ObservationHold("AUTH_METADATA_CONTEXT") from None
         client = opener if synthetic else _public_opener()
+        # A separate real metadata opener and per-request unredirected
+        # authorization. The public download opener never receives this grant.
+        metadata_client = (_public_opener() if authenticated and not synthetic else client)
+        auth = {"authorization": _metadata_authorization} if authenticated else {}
         with _deadline(), tempfile.TemporaryDirectory(prefix="rc6-cp311-download-", dir=parent) as directory:
-            release_before = _get_json(client, RELEASE_URL, stage="RELEASE_BEFORE")
+            release_before = _get_json(metadata_client, RELEASE_URL, stage="RELEASE_BEFORE", **auth)
             asset_id, before = _select(release_before)
+            if authenticated:
+                require((before["release_id"], asset_id, before["target"]["size"], before["target"]["digest"])
+                        == ARCHIVE_OBSERVATION_PIN, "ARCHIVE_PRIOR_PIN")
             asset_url = f"{metadata.API}/assets/{asset_id}"
-            asset_before = _get_json(client, asset_url, stage="ASSET_BEFORE")
+            asset_before = _get_json(metadata_client, asset_url, stage="ASSET_BEFORE", **auth)
             pin = metadata._asset(metadata._raw(asset_before), asset_id)
             require(before["target"] == pin, "METADATA_IDENTITY")
-            if inspect_archive:
+            if inspect_archive or authenticated:
                 require((before["release_id"], asset_id, pin["size"], pin["digest"])
                         == ARCHIVE_OBSERVATION_PIN, "ARCHIVE_PRIOR_PIN")
             path = Path(directory) / (metadata.FILENAME if inspect_archive else "asset.tar.gz")
             downloaded = _download(client, path, pin)
-            release_after = _get_json(client, RELEASE_URL, stage="RELEASE_AFTER")
-            asset_after = _get_json(client, asset_url, stage="ASSET_AFTER")
+            release_after = _get_json(metadata_client, RELEASE_URL, stage="RELEASE_AFTER", **auth)
+            asset_after = _get_json(metadata_client, asset_url, stage="ASSET_AFTER", **auth)
             try:
                 matched = metadata.validate_cp311_release_asset_metadata(
                     release_before=release_before, asset_before=asset_before,
                     release_after=release_after, asset_after=asset_after, requested_asset_id=asset_id)
             except metadata.AssetMetadataHold:
                 raise ObservationHold("METADATA_RECHECK") from None
-            extra = {}
+            extra = {"metadata_transport": AUTH_METADATA_TRANSPORT} if authenticated else {}
             if inspect_archive:
                 # Inside the exact disposable private stage, only after both
                 # metadata observations and sealed byte match.
@@ -307,6 +375,10 @@ def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=F
         if isinstance(exc, ObservationHold):
             raise
         raise ObservationHold("UNAVAILABLE") from None
+    except Exception:
+        if _metadata_authorization is not None:
+            raise ObservationHold("UNAVAILABLE") from None
+        raise
 
 
 def _require_system_python():
@@ -320,7 +392,20 @@ def main(argv=None, *, env=os.environ, opener=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--inspect-archive", action="store_true",
                         help="Read-only candidate layout/inventory/ELF of prior exact observed asset")
+    parser.add_argument("--authenticated-metadata", action="store_true",
+                        help="Use the protected Actions token only for exact prior asset metadata GETs")
     args = parser.parse_args(argv)
+    # Remove the one step-scoped credential before ANY host/context subprocess,
+    # even when the explicit option is absent or the output/gates later reject.
+    # Never consult ambient GH_TOKEN/GITHUB_TOKEN or subprocess environment.
+    try:
+        token = env.pop(METADATA_TOKEN_ENV, None)
+        if env is not os.environ:
+            os.environ.pop(METADATA_TOKEN_ENV, None)
+        if not args.authenticated_metadata:
+            token = None
+    except (AttributeError, TypeError, OSError):
+        return 2
     # Reserve the exact new output before any network work. Never overwrite
     # an earlier result or place even sanitized output outside runner temp.
     try:
@@ -333,20 +418,34 @@ def main(argv=None, *, env=os.environ, opener=None):
         return 2
     coords = {}
     capability = None
+    grant = None
+    context_gate_passed = False
     try:
+        if args.authenticated_metadata:
+            # Actual CLI environment only; injected transport cannot use an
+            # ambient credential or claim an authenticated hosted observation.
+            require(opener is None and env is os.environ, "AUTH_METADATA_CONTEXT")
         _require_system_python()
         coords = measurement.context(env)
         with tempfile.TemporaryDirectory(prefix="rc6-cp311-observe-", dir=runner_temp) as directory:
             work = Path(directory)
             measurement.gate_host(work, coords)
+            # Latch only after the local context AND host/checkout gates.
+            # A later HTTP denial is not a failed gate; an injected transport
+            # never represents a real hosted gate even on a matching fixture.
+            context_gate_passed = opener is None
             # Same hosted read-only observation job: collect fixed capability
             # fields even if the independent public asset request is rejected.
             # No profile, kernel, or runner setting is modified.
             if opener is None:
                 capability = runner_capability.observe()
+            if args.authenticated_metadata:
+                grant = _MetadataAuthorization(token, _hosted_coordinates=coords)
+                token = None
             result = observe_public_cp311_asset(private_parent=work, opener=opener,
-                                                 **({"inspect_archive": True} if args.inspect_archive else {}))
-        result["protected_main_context_gate_passed"] = opener is None
+                                                 **({"inspect_archive": True} if args.inspect_archive else {}),
+                                                 **({"_metadata_authorization": grant} if grant is not None else {}))
+        result["protected_main_context_gate_passed"] = context_gate_passed
         # Local environment/checkout gates are not independent REST identity.
         result["hosted_identity_verified"] = False
         code = 0 if (result["actual_github_observed"] is True and
@@ -359,10 +458,17 @@ def main(argv=None, *, env=os.environ, opener=None):
                   "manifest_source_authenticated": False, "tag_ref_authenticated": False,
                   "inventory_complete_authenticated": False, "asset_bytes_verified": False,
                   "runtime_verified": False, "hosted_identity_verified": False,
-                  "protected_main_context_gate_passed": False, "physical_custody_certified": False, "release_authority": False, "automatic_go": False}
+                  "protected_main_context_gate_passed": context_gate_passed,
+                  "physical_custody_certified": False, "release_authority": False, "automatic_go": False}
         if isinstance(exc, ObservationHold) and exc.http_diagnostic is not None:
             result["http_diagnostic"] = exc.http_diagnostic
         code = 2
+    finally:
+        token = None
+        if grant is not None:
+            grant._clear()
+    if args.authenticated_metadata:
+        result["metadata_transport_requested"] = AUTH_METADATA_TRANSPORT
     if capability is not None:
         result["runner_namespace_observation"] = capability
     try:

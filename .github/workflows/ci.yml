@@ -393,7 +393,9 @@ jobs:
         id: cp311-asset-observation
         timeout-minutes: 9
         continue-on-error: true
-        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_public_observation --inspect-archive --output "$RUNNER_TEMP/rc6-cp311-public-asset-observation.json"
+        env:
+          RC6_PUBLIC_METADATA_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_public_observation --inspect-archive --authenticated-metadata --output "$RUNNER_TEMP/rc6-cp311-public-asset-observation.json"
       - name: Preserve non-authorizing CP311 asset observation
         if: ${{ always() && steps.cp311-asset-observation.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -424,7 +426,7 @@ jobs:
     name: Observe stock Ubuntu 26.04 runner capabilities only (HOLD)
     if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1 }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -460,6 +462,36 @@ jobs:
         with:
           name: rc6-resolute-capability-observation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-resolute-capability-observation.json
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: false
+        continue-on-error: true
+      - name: Reconcile exact stock toolchain against signed Ubuntu packages (HOLD)
+        id: resolute-signed-toolchain
+        timeout-minutes: 17
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          set -o noclobber
+          test "$(/usr/bin/git rev-parse HEAD)" = "$GITHUB_SHA"
+          /usr/bin/env -i LC_ALL=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \
+            GITHUB_REF="$GITHUB_REF" GITHUB_REF_PROTECTED="$GITHUB_REF_PROTECTED" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \
+            /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_resolute_signed_toolchain_observation \
+            > "$RUNNER_TEMP/rc6-resolute-signed-toolchain-observation.json"
+      - name: Preserve non-authorizing Resolute signed toolchain observation
+        if: ${{ always() && steps.resolute-signed-toolchain.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-resolute-signed-toolchain-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-resolute-signed-toolchain-observation.json
           if-no-files-found: warn
           retention-days: 1
           overwrite: false

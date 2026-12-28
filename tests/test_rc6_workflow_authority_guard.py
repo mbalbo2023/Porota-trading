@@ -862,7 +862,9 @@ def test_control_custody_observation_exact_protected_main_only():
 
 
 @pytest.mark.parametrize("mutant", ["unprotected", "new-runner-on-product", "credentials", "run-tool",
-                                   "upload-directory", "aggregate-authority", "wrong-runner"])
+                                   "upload-directory", "aggregate-authority", "wrong-runner",
+                                   "signed-step-extra-install", "signed-step-token", "signed-artifact-directory",
+                                   "signed-step-wrong-module"])
 def test_resolute_observation_cannot_expand_source_hold(mutant):
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     job = doc["jobs"]["control-resolute-observation"]
@@ -880,6 +882,14 @@ def test_resolute_observation_cannot_expand_source_hold(mutant):
         job["steps"][2]["with"]["path"] = "${{ runner.temp }}"
     elif mutant == "aggregate-authority":
         doc["jobs"]["application"]["needs"].append("control-resolute-observation")
+    elif mutant == "signed-step-extra-install":
+        job["steps"][3]["run"] += "\napt-get install bubblewrap\n"
+    elif mutant == "signed-step-token":
+        job["steps"][3]["env"] = {"GH_TOKEN": "${{ github.token }}"}
+    elif mutant == "signed-artifact-directory":
+        job["steps"][4]["with"]["path"] = "${{ runner.temp }}"
+    elif mutant == "signed-step-wrong-module":
+        job["steps"][3]["run"] = job["steps"][3]["run"].replace("rc6_resolute_signed_toolchain_observation", "rc6_hosted_toolchain_measurement")
     else:
         job["runs-on"] = "ubuntu-24.04"
     with pytest.raises(guard.WorkflowAuthorityRed):
@@ -888,7 +898,9 @@ def test_resolute_observation_cannot_expand_source_hold(mutant):
 
 
 @pytest.mark.parametrize("mutant", ["unprotected", "credentials", "host-environment",
-                                   "upload-directory", "install", "alter-ref", "aggregate-authority"])
+                                   "upload-directory", "install", "alter-ref", "aggregate-authority",
+                                   "metadata-token-on-wheel", "metadata-token-job-wide", "metadata-token-missing",
+                                   "metadata-option-missing", "extra-permission"])
 def test_control_custody_observer_boundary_rejects_mutation(mutant):
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     job = doc["jobs"]["control-custody-observation"]
@@ -904,6 +916,16 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
         job["steps"][3]["run"] = "sudo apt-get install python3.11"
     elif mutant == "alter-ref":
         job["steps"][0]["with"]["ref"] = "main"
+    elif mutant == "metadata-token-on-wheel":
+        job["steps"][3]["env"] = {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}
+    elif mutant == "metadata-token-job-wide":
+        job["env"] = {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}
+    elif mutant == "metadata-token-missing":
+        job["steps"][1].pop("env")
+    elif mutant == "metadata-option-missing":
+        job["steps"][1]["run"] = job["steps"][1]["run"].replace(" --authenticated-metadata", "")
+    elif mutant == "extra-permission":
+        job["permissions"]["actions"] = "write"
     else:
         doc["jobs"]["application"]["needs"].append("control-custody-observation")
     with pytest.raises(guard.WorkflowAuthorityRed, match="CONTROL_CUSTODY_OBSERVATION_"):
