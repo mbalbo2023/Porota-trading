@@ -963,3 +963,30 @@ def test_promote_identity_revision_cannot_self_repin_or_activate(repo):
     data['source_hold_promote_identity_pin_revision_20261228']['automatic_go']=True
     path.write_text(json.dumps(data))
     check_red(repo,'PROMOTE_IDENTITY_REVISION_INVALID')
+
+
+@pytest.mark.parametrize("mutation", ["missing", "auto-go", "previous-pin", "extra-path",
+                                      "hosted-byte-drift", "measurement-byte-drift"])
+def test_p0ab_successor_preserves_previous_pins_and_hold(repo, mutation):
+    path = repo / "ops/policy/retired-workflows.json"
+    data = json.loads(path.read_text())
+    successor = data[guard.P0AB_SOURCE_REVISION]
+    code = "P0AB_SOURCE_REVISION_INVALID"
+    if mutation == "missing":
+        del data[guard.P0AB_SOURCE_REVISION]
+    elif mutation == "auto-go":
+        successor["automatic_go"] = True
+    elif mutation == "previous-pin":
+        successor["hosted"]["previous_sha256"][guard.P0AB_HOSTED_PATHS[0]] = "a" * 64
+    elif mutation == "extra-path":
+        successor["measurement"]["current_sha256"]["unreviewed.py"] = "b" * 64
+    elif mutation == "hosted-byte-drift":
+        target = repo / guard.P0AB_HOSTED_PATHS[0]
+        target.write_bytes(target.read_bytes() + b" ")
+        code = "CONTROL_CANARY_HOSTED_BYTES_DRIFT"
+    else:
+        target = repo / guard.P0AB_MEASUREMENT_PATHS[0]
+        target.write_bytes(target.read_bytes() + b" ")
+        code = "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"
+    path.write_text(json.dumps(data))
+    check_red(repo, code)

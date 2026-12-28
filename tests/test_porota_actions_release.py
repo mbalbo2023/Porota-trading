@@ -5,6 +5,8 @@ import io
 import json
 import tempfile
 import unittest
+import warnings
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -286,6 +288,147 @@ class ConfiguredPromoteEvidenceTests(unittest.TestCase):
         f=self.fixture();f["release_json"]=f["release_json"].replace(b'"schema": "porota.release.v1"',b'"schema": "porota.release.v1", "schema": "porota.release.v1"')
         f["trust"]["release_sha256"]=hashlib.sha256(f["release_json"]).hexdigest()
         with self.assertRaises(ValueError):self.verify(f)
+
+
+    def archive_fixture(self):
+        """Real tiny immutable fixture, not a host observation or release run."""
+        from tests.test_porota_release import ReleaseTests
+        fixture = ReleaseTests('test_exact_bytes_and_real_checkout_identity_are_accepted')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        f = self.fixture()
+        fixture.api().create_release(fixture.output, fixture.repo, image_id=fixture.image_id,
+            image_size_bytes=123456, run_id=f["expected"]["run_id"], run_attempt=1)
+        sha, tree = fixture.sha, fixture.tree
+        f["expected"].update(candidate_sha=sha, candidate_tree_sha=tree)
+        f["trust"]["topology"]["identity"] = copy.deepcopy(f["expected"])
+        f["trust"]["promotion_main_tree_sha"] = tree
+        f["commits"]["candidate"] = {"sha": sha, "tree": {"sha": tree}}
+        f["commits"]["promotion"]["tree"]["sha"] = tree
+        f["comparison"]["base_commit"]["sha"] = sha
+        f["comparison"]["merge_base_commit"]["sha"] = sha
+        f["artifact"]["name"] = "porota-predeploy-v2-" + sha
+        f.pop("release_json")
+        f.pop("archive_observation")
+        archive = fixture.root / "artifact.zip"
+        f["archive_path"] = archive
+        f["repository"] = fixture.repo
+        f["max_extracted_bytes"] = 4 * 1024 * 1024
+        self.write_archive(fixture, f)
+        return fixture, f
+
+    def write_archive(self, fixture, f, *, mutate=None):
+        entries = [(p.name, p.read_bytes()) for p in sorted(fixture.output.iterdir())]
+        if mutate is not None:
+            entries = mutate(entries)
+        with zipfile.ZipFile(f["archive_path"], "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+            for name, value in entries:
+                zipped.writestr(name, value)
+        raw = f["archive_path"].read_bytes()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        f["artifact"].update(size_in_bytes=len(raw), digest=digest)
+        f["trust"].update(artifact_size_bytes=len(raw), artifact_digest=digest,
+            release_sha256=hashlib.sha256((fixture.output / "release.json").read_bytes()).hexdigest())
+        f["artifact_listing"]["artifacts"] = [copy.deepcopy(f["artifact"])]
+
+    def verify_archive(self, f):
+        from scripts import rc6_configured_promote_evidence as promote
+        return promote.verify_configured_promote_archive(**f)
+
+    def test_archive_wrapper_verifies_actual_bytes_and_git_source_but_never_authorizes(self):
+        fixture, f = self.archive_fixture()
+        before = set(fixture.root.iterdir())
+        result = self.verify_archive(f)
+        self.assertEqual(before, set(fixture.root.iterdir()))
+        self.assertEqual(result["status"], "CONFIGURED_PROMOTE_ARCHIVE_BYTES_MATCH_ONLY")
+        self.assertEqual(result["candidate_sha"], fixture.sha)
+        self.assertEqual(result["source_tree"], fixture.tree)
+        self.assertEqual(result["image_id"], fixture.image_id)
+        self.assertIs(result["archive_bytes_verified"], True)
+        self.assertEqual(result["trusted_provenance"], "NO_VERIFICADO")
+        for key in ("release_authority", "artifact_admission", "physical_custody_certified",
+                    "automatic_go", "runtime_authority", "runtime_verified",
+                    "same_run_artifact_verified", "application_exclusions_activated"):
+            self.assertIs(result[key], False)
+
+    def test_archive_wrapper_rejects_outer_bytes_not_matching_external_pins(self):
+        for label, change, reason in (
+            ("sha", lambda f: f["trust"].update(artifact_digest="sha256:" + "9"*64), "ARCHIVE_DIGEST"),
+            ("size", lambda f: f["trust"].update(artifact_size_bytes=1), "ARCHIVE_SIZE"),
+        ):
+            with self.subTest(label=label):
+                _, f = self.archive_fixture()
+                change(f)
+                with self.assertRaisesRegex(ValueError, reason): self.verify_archive(f)
+
+    def test_archive_wrapper_rejects_resealed_corrupt_member_bytes(self):
+        fixture, f = self.archive_fixture()
+        def change(entries):
+            return [(name, bytes([value[0] ^ 1]) + value[1:] if name == "code-tests.json" else value)
+                    for name, value in entries]
+        self.write_archive(fixture, f, mutate=change)
+        # ZIP metadata, external archive digest and exact manifest pin are
+        # coherent; the member verifier must reject corrupt contents.
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_MEMBER_VERIFICATION"):
+            self.verify_archive(f)
+
+    def test_archive_wrapper_requires_real_repository_candidate(self):
+        fixture, f = self.archive_fixture()
+        f["repository"] = fixture.output
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_MEMBER_VERIFICATION"):
+            self.verify_archive(f)
+        f["repository"] = None
+        with self.assertRaisesRegex(ValueError, "REPOSITORY_REQUIRED"):
+            self.verify_archive(f)
+
+    def test_archive_wrapper_requires_exact_zip_member_set_and_sizes(self):
+        def link_entry(rows):
+            link = zipfile.ZipInfo("functional.json")
+            link.create_system = 3
+            link.external_attr = 0o120777 << 16
+            return [(link if name == "functional.json" else name, data) for name, data in rows]
+        cases = (
+            ("missing", lambda rows: rows[:-1], "ARCHIVE_MEMBER_SET"),
+            ("extra", lambda rows: [*rows, ("extra", b"x")], "ARCHIVE_MEMBER_SET"),
+            ("duplicate", lambda rows: [*rows[:-1], rows[0]], "ARCHIVE_MEMBER_SET"),
+            ("link", link_entry, "ARCHIVE_MEMBER_TYPE"),
+            ("size", lambda rows: [(n, b"x"+v if n=="functional.json" else v) for n,v in rows], "ARCHIVE_MEMBER_SIZE"),
+        )
+        for label, mutation, reason in cases:
+            with self.subTest(label=label):
+                fixture, f = self.archive_fixture()
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                    self.write_archive(fixture, f, mutate=mutation)
+                with self.assertRaisesRegex(ValueError, reason): self.verify_archive(f)
+
+    def test_archive_wrapper_checks_external_pins_before_member_extraction(self):
+        from scripts import porota_actions_release
+        for label, mutation in (
+            ("manifest", lambda f: f["trust"].update(release_sha256="9"*64)),
+            ("lineage", lambda f: f["comparison"].update(behind_by=1)),
+        ):
+            with self.subTest(label=label):
+                _, f = self.archive_fixture()
+                mutation(f)
+                with mock.patch.object(porota_actions_release, "extract_artifact") as extract:
+                    with self.assertRaises(ValueError): self.verify_archive(f)
+                extract.assert_not_called()
+
+    def test_archive_wrapper_rejects_link_source_and_invalid_budget(self):
+        fixture, f = self.archive_fixture()
+        path = fixture.root / "link.zip"
+        path.symlink_to(f["archive_path"])
+        actual = f["archive_path"]
+        f["archive_path"] = path
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_SOURCE"):
+            self.verify_archive(f)
+        f["archive_path"] = actual
+        for value in (True, 0, 1):
+            with self.subTest(value=value):
+                f["max_extracted_bytes"] = value
+                with self.assertRaisesRegex(ValueError, "ARCHIVE_EXTRACTION_BUDGET"):
+                    self.verify_archive(f)
 
 
 if __name__ == "__main__":

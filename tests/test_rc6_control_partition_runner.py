@@ -516,6 +516,7 @@ time.sleep(10)
         executable.write_bytes(b"synthetic, never execute")
         executable.chmod(0o700)
         (root/"python/lib/python3.11/lib-dynload").mkdir(parents=True)
+        (root/"python/lib/libpython3.11.so.1.0").write_bytes(b"synthetic libpython, never execute")
         (root/"site").mkdir()
         return launch.CP311LaunchProfile(root,"d"*64)
 
@@ -531,7 +532,20 @@ time.sleep(10)
             argv=namespace.command(**options)
             ro=[argv[i+1:i+3] for i,flag in enumerate(argv) if flag=="--ro-bind"]
             self.assertEqual(ro.count([str(profile.readonly_root)]*2),1)
+            self.assertEqual(ro.count([str(profile.readonly_root/"python"),"/opt/hostedtoolcache/Python/3.11.18/x64"]),1)
             self.assertNotIn([str(ambient)]*2,ro)
+            self.assertFalse(any(source.startswith("/opt/hostedtoolcache") for source,_ in ro))
+            for env in ({"LD_LIBRARY_PATH":"/tmp/ambient"},{"LD_PRELOAD":"/tmp/ambient.so"}):
+                with self.assertRaisesRegex(namespace.NamespaceHold,"CONTROL_NAMESPACE_CP311_AMBIENT_ENV"):
+                    namespace.command(**{**options,"env":env})
+            # Alias is a reserved target as well as the host source. No
+            # physical creation/access to the compiled path on the host.
+            original_resolve=Path.resolve
+            with patch.object(Path,"resolve",lambda path,*a,**k:
+                              path if path==profile.python_prefix else original_resolve(path,*a,**k)):
+                with self.assertRaisesRegex(namespace.NamespaceHold,"CONTROL_NAMESPACE_MOUNT_OVERLAP"):
+                    namespace.command(**{**options,"writable":[profile.python_prefix]})
+
             offset=argv.index("--no-new-privs")+1
             self.assertEqual(argv[offset:offset+5],[str(profile.executable),"-I","-S","-B","-c"])
             self.assertEqual(argv[offset+5],profile.startup_guard+namespace.CHECK+profile.overlay_guard+runner._BOOTSTRAP)

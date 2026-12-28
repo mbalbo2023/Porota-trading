@@ -3,14 +3,23 @@
 The caller must independently acquire protected-main Git/Actions metadata,
 trusted topology and artifact pins; measure the downloaded archive in a
 trusted process; and obtain release.json from those exact bytes with the
-existing release byte verifier. This module does none of those operations.
-It is intentionally not wired to the held release workflows or the v1
-download path. Matching supplied observations never establishes authority.
+existing release byte verifier. The pure comparison does none of those
+operations; an additive held wrapper can now verify a private local snapshot
+of downloaded bytes. Neither acquires or authenticates external trust pins.
+It is intentionally not wired to the held release workflows or the v1 download
+path. Matching supplied observations never establishes authority.
 """
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 import re
+import stat
+import subprocess
+import tarfile
+import tempfile
+import zipfile
 
 from scripts import porota_release as release
 from scripts import rc6_dual_suite_plan as topology
@@ -223,3 +232,116 @@ def verify_configured_promote_evidence(*, expected, trust, plan, workflow_source
         raise
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         raise PromoteEvidenceHold("CONFIGURED_PROMOTE_OBSERVATION_REJECTED") from None
+
+
+def _snapshot_archive(source, snapshot, trust):
+    """Copy exact externally pinned bytes into exclusively owned temporary storage."""
+    try:
+        # O_NONBLOCK avoids a hostile FIFO hanging before the regular-file test;
+        # do not fall back to a path-following open if these guards are absent.
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, TypeError, AttributeError):
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_SOURCE") from None
+    with os.fdopen(fd, "rb") as reader:
+        observed = os.fstat(reader.fileno())
+        _require(stat.S_ISREG(observed.st_mode) and observed.st_nlink == 1,
+                 "ARCHIVE_SOURCE")
+        expected_size = trust["artifact_size_bytes"]
+        _require(observed.st_size == expected_size, "ARCHIVE_SIZE")
+        digest = hashlib.sha256()
+        remaining = expected_size
+        with snapshot.open("xb") as target:
+            while remaining:
+                block = reader.read(min(remaining, 1024 * 1024))
+                _require(bool(block), "ARCHIVE_SIZE")
+                target.write(block)
+                digest.update(block)
+                remaining -= len(block)
+            _require(not reader.read(1), "ARCHIVE_SIZE")
+    observed_digest = "sha256:" + digest.hexdigest()
+    _require(observed_digest == trust["artifact_digest"], "ARCHIVE_DIGEST")
+    return {"size_in_bytes": expected_size, "digest": observed_digest}
+
+
+def _inspect_archive_manifest(snapshot, expected, trust, max_extracted_bytes):
+    """Bound extraction using the independently pinned exact manifest bytes."""
+    with zipfile.ZipFile(snapshot) as zipped:
+        entries = zipped.infolist()
+        _require(len(entries) == len(release.MEMBERS) + 1
+                 and {entry.filename for entry in entries} == release.MEMBERS | {"release.json"},
+                 "ARCHIVE_MEMBER_SET")
+        for entry in entries:
+            mode = entry.external_attr >> 16
+            _require(entry.orig_filename == entry.filename and not entry.is_dir()
+                     and stat.S_IFMT(mode) in {0, stat.S_IFREG}, "ARCHIVE_MEMBER_TYPE")
+        by_name = {entry.filename: entry for entry in entries}
+        manifest_entry = by_name["release.json"]
+        _require(0 < manifest_entry.file_size <= MAX_RELEASE_JSON, "ARCHIVE_MANIFEST_SIZE")
+        with zipped.open(manifest_entry) as source:
+            raw = source.read(MAX_RELEASE_JSON + 1)
+        _require(len(raw) == manifest_entry.file_size, "ARCHIVE_MANIFEST_SIZE")
+        manifest = _release_manifest(raw, expected, trust)
+        total = len(raw)
+        for name, row in manifest["members"].items():
+            _require(by_name[name].file_size == row["bytes"], "ARCHIVE_MEMBER_SIZE")
+            total += row["bytes"]
+        _require(total <= max_extracted_bytes, "ARCHIVE_EXTRACTION_BUDGET")
+        return raw
+
+
+def verify_configured_promote_archive(*, archive_path, repository, max_extracted_bytes,
+                                      expected, trust, plan, workflow_source, run, attempt,
+                                      jobs, main_ref, commits, comparison, artifact_listing, artifact):
+    """Verify actual downloaded ZIP+release bytes against external V2 pins under HOLD.
+
+    `archive_path` is a downloaded, externally authenticated acquisition candidate;
+    `repository` is a trusted local Git object store containing the candidate SHA;
+    `max_extracted_bytes` is an explicit caller-approved resource ceiling. This
+    function acquires no credentials, REST observations, pins, or external custody.
+    It reads a bounded private snapshot and removes all temporary files, never
+    loads a Docker image, extracts a runtime source tree or invokes host operation.
+    The two existing verifiers check the same immutable snapshot and candidate
+    source tree. Archive byte matching is distinct from independent same-run
+    evidence (including authenticated control receipt), which remains unverified.
+    """
+    from scripts import porota_actions_release as actions_release
+    try:
+        _trust(trust)
+        _require(_positive(max_extracted_bytes), "ARCHIVE_EXTRACTION_BUDGET")
+        _require(repository is not None, "REPOSITORY_REQUIRED")
+        repository = Path(repository)
+        _require(repository.is_dir() and not repository.is_symlink(), "REPOSITORY_REQUIRED")
+        with tempfile.TemporaryDirectory(prefix="rc6-configured-promote-verify-") as tmp:
+            root = Path(tmp)
+            snapshot = root / "artifact.zip"
+            observation = _snapshot_archive(archive_path, snapshot, trust)
+            raw = _inspect_archive_manifest(snapshot, expected, trust, max_extracted_bytes)
+            # Compare all external run/role/lineage/manifest pins before unpacking
+            # large members, so stale or unrelated input cannot proceed to extraction.
+            result = verify_configured_promote_evidence(expected=expected, trust=trust, plan=plan,
+                workflow_source=workflow_source, run=run, attempt=attempt, jobs=jobs,
+                main_ref=main_ref, commits=commits, comparison=comparison,
+                artifact_listing=artifact_listing, artifact=artifact,
+                archive_observation=observation, release_json=raw)
+            destination = root / "release"
+            try:
+                actions_release.extract_artifact(snapshot, destination, observation["digest"])
+                _require((destination / "release.json").read_bytes() == raw,
+                         "ARCHIVE_MANIFEST_CHANGED")
+                release.verify_release(destination, expected_sha=expected["candidate_sha"],
+                    expected_tree=expected["candidate_tree_sha"], expected_image_id=result["image_id"],
+                    repository=repository)
+            except PromoteEvidenceHold:
+                raise
+            except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError,
+                    zipfile.BadZipFile, RuntimeError, KeyError, TypeError, OverflowError, EOFError):
+                raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_MEMBER_VERIFICATION") from None
+            # Only the actual byte observation is now true. No operational
+            # authority, trusted provenance or authenticated same-run link is asserted.
+            return {**result, "status": "CONFIGURED_PROMOTE_ARCHIVE_BYTES_MATCH_ONLY",
+                    "archive_bytes_verified": True}
+    except PromoteEvidenceHold:
+        raise
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError,
+            RecursionError, RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile):
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_OBSERVATION_REJECTED") from None

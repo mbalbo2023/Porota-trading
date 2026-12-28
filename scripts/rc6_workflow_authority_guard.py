@@ -151,6 +151,20 @@ TOOLCHAIN_MEASUREMENT_FILES = (
 TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "1431bd83f340b87ce1a00cefa8597a1ebdaf8bdf56de9b6cead640e9b8cbaa35"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
+# The previous hosted/measurement revisions stay immutable. This successor
+# binds only the reviewed source bytes changed by the two P0-A/P0-B RCAs.
+P0AB_SOURCE_REVISION = "source_hold_p0ab_source_revision_20261228"
+P0AB_SOURCE_REVISION_SHA256 = "428b9c999c0ae9a11e1773524c728d529200261c85272c8f5b98b499242ff0ce"
+P0AB_HOSTED_PATHS = (
+    "scripts/rc6_control_cp311_launch.py",
+    "scripts/rc6_control_partition_namespace.py",
+    "tests/test_rc6_control_partition_runner.py",
+)
+P0AB_MEASUREMENT_PATHS = (
+    "scripts/rc6_resolute_signed_toolchain_observation.py",
+    "tests/test_rc6_resolute_signed_toolchain_observation.py",
+)
+
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 LOCAL_BINDING_NAME = "rc6-security-local-provider-binding-readonly.yml"
 LOCAL_BINDING_ROLE = "LOCAL_PROVIDER_BINDING_ONLY_HOLD"
@@ -367,6 +381,25 @@ def _check_role(role, doc, stage, ref):
 def _digest_rows(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
+
+
+def _p0ab_effective_pins(manifest, prior, domain, changed_paths, previous_revision):
+    successor = manifest.get(P0AB_SOURCE_REVISION)
+    require(isinstance(successor, dict)
+            and _digest_rows(successor) == P0AB_SOURCE_REVISION_SHA256
+            and successor.get("schema") == "rc6.hold-p0ab-source-revision.v1"
+            and successor.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and successor.get("automatic_go") is False
+            and successor.get("release_authority") is False,
+            "P0AB_SOURCE_REVISION_INVALID")
+    rows = successor.get(domain)
+    require(isinstance(rows, dict)
+            and rows.get("previous_revision_sha256") == previous_revision
+            and set(rows.get("previous_sha256", {})) == set(changed_paths)
+            and set(rows.get("current_sha256", {})) == set(changed_paths)
+            and all(rows["previous_sha256"][path] == prior[path] for path in changed_paths),
+            "P0AB_SOURCE_REVISION_INVALID")
+    return dict(prior, **rows["current_sha256"])
 
 
 def _production_path_migration(manifest, catalog):
@@ -893,9 +926,11 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 and hosted.get("previous_revision_sha256") == SOURCE_HOLD_CONTROL_CANARY_REVISION_SHA256
                 and set(hosted.get("files_sha256", {})) == set(CONTROL_HOSTED_FILES),
                 "CONTROL_CANARY_HOSTED_EXTENSION_INVALID")
+        hosted_pins = _p0ab_effective_pins(manifest, hosted["files_sha256"], "hosted",
+                                          P0AB_HOSTED_PATHS, SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256)
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                    for path, sha in hosted["files_sha256"].items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
+                    for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
         _control_canary_hosted(_yaml(canary_workflow))
     observer = root / SECURITY_METADATA_SCRIPT
     workflow = root / WORKFLOWS / SECURITY_METADATA_NAME
@@ -949,9 +984,11 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and toolchain.get("automatic_go") is False and toolchain.get("release_authority") is False
             and set(toolchain.get("files_sha256", {})) == set(TOOLCHAIN_MEASUREMENT_FILES),
             "TOOLCHAIN_MEASUREMENT_EXTENSION_INVALID")
+    measurement_pins = _p0ab_effective_pins(manifest, toolchain["files_sha256"], "measurement",
+                                           P0AB_MEASUREMENT_PATHS, TOOLCHAIN_MEASUREMENT_REVISION_SHA256)
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in toolchain["files_sha256"].items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
+                for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
     replacements["ci.yml"] = toolchain["current_ci_sha256"]
     identity = manifest.get(PROMOTE_IDENTITY_REVISION)
     require(isinstance(identity, dict) and _digest_rows(identity) == PROMOTE_IDENTITY_REVISION_SHA256
