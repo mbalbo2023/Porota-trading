@@ -1,0 +1,94 @@
+# Synthetic public fixture only. A result never grants deployment authority.
+# No private control/candidate bytes, environments, guest access or real orders.
+name: RC6 synthetic attested public key handshake (HOLD)
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Reviewed protected main commit SHA
+        required: true
+        type: string
+      workflow_id:
+        description: Independently observed caller workflow numeric ID
+        required: true
+        type: string
+      caller_sha256:
+        description: Reviewed caller workflow SHA256
+        required: true
+        type: string
+      recipient_sha256:
+        description: Reviewed recipient workflow SHA256
+        required: true
+        type: string
+      producer_sha256:
+        description: Reviewed producer workflow SHA256
+        required: true
+        type: string
+      helper_sha256:
+        description: Reviewed helper SHA256
+        required: true
+        type: string
+permissions: {}
+jobs:
+  recipient:
+    name: Recipient
+    if: >-
+      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+      github.repository_id == '1338680554' &&
+      github.actor == 'mbalbo2023' &&
+      github.actor_id == '151845499' &&
+      github.triggering_actor == 'mbalbo2023' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      inputs.expected_sha == github.sha }}
+    uses: ./.github/workflows/rc6-synthetic-attested-key-recipient.yml
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      expected_sha: ${{ inputs.expected_sha }}
+      workflow_id: ${{ inputs.workflow_id }}
+      caller_sha256: ${{ inputs.caller_sha256 }}
+      recipient_sha256: ${{ inputs.recipient_sha256 }}
+      producer_sha256: ${{ inputs.producer_sha256 }}
+      helper_sha256: ${{ inputs.helper_sha256 }}
+  producer:
+    name: Producer
+    if: >-
+      ${{ github.repository == 'mbalbo2023/Porota-trading' &&
+      github.repository_id == '1338680554' &&
+      github.actor == 'mbalbo2023' &&
+      github.actor_id == '151845499' &&
+      github.triggering_actor == 'mbalbo2023' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      inputs.expected_sha == github.sha }}
+    uses: ./.github/workflows/rc6-synthetic-attested-key-producer.yml
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      expected_sha: ${{ inputs.expected_sha }}
+      workflow_id: ${{ inputs.workflow_id }}
+      caller_sha256: ${{ inputs.caller_sha256 }}
+      recipient_sha256: ${{ inputs.recipient_sha256 }}
+      producer_sha256: ${{ inputs.producer_sha256 }}
+      helper_sha256: ${{ inputs.helper_sha256 }}
+  summary:
+    name: Summary HOLD
+    if: ${{ always() }}
+    needs: [recipient, producer]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: No release or runtime authority
+        run: exit 79

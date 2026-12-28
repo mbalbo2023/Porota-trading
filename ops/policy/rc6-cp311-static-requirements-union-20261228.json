@@ -1,0 +1,151 @@
+{
+  "additional_wheel_external_sonames": [
+    "ld-linux-x86-64.so.2",
+    "libgcc_s.so.1",
+    "libpthread.so.0"
+  ],
+  "archive_candidate_objects": 81,
+  "archive_external_soname_count": 19,
+  "archive_header_incident": "PHYSICAL_STATIC_OBSERVATION_MATCH",
+  "archive_inventory_layout_exact_match_prior": true,
+  "archive_runtime_entries": 10542,
+  "automatic_go": false,
+  "binary_attestation": "NO_VERIFICADO",
+  "combined_distinct_version_requirements": 52,
+  "combined_external_direct_soname_count": 22,
+  "decision": "HOLD",
+  "direct_requirement_union": {
+    "ld-linux-x86-64.so.2": [
+      "GLIBC_2.3"
+    ],
+    "libbz2.so.1.0": [],
+    "libc.so.6": [
+      "GLIBC_2.10",
+      "GLIBC_2.12",
+      "GLIBC_2.13",
+      "GLIBC_2.14",
+      "GLIBC_2.15",
+      "GLIBC_2.16",
+      "GLIBC_2.17",
+      "GLIBC_2.18",
+      "GLIBC_2.2.5",
+      "GLIBC_2.25",
+      "GLIBC_2.26",
+      "GLIBC_2.27",
+      "GLIBC_2.28",
+      "GLIBC_2.3",
+      "GLIBC_2.3.2",
+      "GLIBC_2.3.4",
+      "GLIBC_2.30",
+      "GLIBC_2.32",
+      "GLIBC_2.33",
+      "GLIBC_2.34",
+      "GLIBC_2.38",
+      "GLIBC_2.4",
+      "GLIBC_2.5",
+      "GLIBC_2.6",
+      "GLIBC_2.7",
+      "GLIBC_2.9"
+    ],
+    "libcrypt.so.1": [
+      "XCRYPT_2.0"
+    ],
+    "libcrypto.so.3": [
+      "OPENSSL_3.0.0"
+    ],
+    "libffi.so.8": [
+      "LIBFFI_BASE_8.0",
+      "LIBFFI_CLOSURE_8.0"
+    ],
+    "libgcc_s.so.1": [
+      "GCC_3.0",
+      "GCC_3.3",
+      "GCC_4.2.0"
+    ],
+    "libgdbm.so.6": [],
+    "libgdbm_compat.so.4": [],
+    "liblzma.so.5": [
+      "XZ_5.0"
+    ],
+    "libm.so.6": [
+      "GLIBC_2.2.5",
+      "GLIBC_2.29",
+      "GLIBC_2.35",
+      "GLIBC_2.38"
+    ],
+    "libncursesw.so.6": [
+      "NCURSESW6_5.1.20000708",
+      "NCURSESW6_5.3.20021019",
+      "NCURSESW6_5.6.20061217",
+      "NCURSESW6_5.7.20081102",
+      "NCURSESW6_5.8.20110226",
+      "NCURSESW6_6.1.20171230"
+    ],
+    "libpanelw.so.6": [
+      "NCURSESW6_5.1.20000708"
+    ],
+    "libpthread.so.0": [
+      "GLIBC_2.2.5"
+    ],
+    "libreadline.so.8": [],
+    "libsqlite3.so.0": [],
+    "libssl.so.3": [
+      "OPENSSL_3.0.0"
+    ],
+    "libtcl8.6.so": [],
+    "libtinfo.so.6": [
+      "NCURSES6_TINFO_5.0.19991023",
+      "NCURSES6_TINFO_5.7.20081102"
+    ],
+    "libtk8.6.so": [],
+    "libuuid.so.1": [
+      "UUID_2.20"
+    ],
+    "libz.so.1": [
+      "ZLIB_1.2.0"
+    ]
+  },
+  "installation_verified": false,
+  "payload_executed": false,
+  "physical_custody_certified": false,
+  "provider_resolution": "NO_VERIFICADO",
+  "receipts": {
+    "archive_artifact_id": 18059815341,
+    "archive_sha256": "03d5dd8232428db0c637934f6088408c9965ad3ea0f85a9f0729c471da48b70e",
+    "lineage_artifact_id": 18058144531,
+    "lineage_sha256": "29d4d63c24de61c73c3aa333b776e38b8f0f026442e17ed068833bc6ea1f7be2",
+    "prior_private_static_sha256": "9eea4a8aa4ec2a756c1afa988f4edca28054913436ed51a86c4f3577cd950542",
+    "wheel_artifact_id": 18057964997,
+    "wheel_sha256": "c67236eacb573e1f1058c20154775975976af8ea0f341a508619ae89f620a69c"
+  },
+  "release_authority": false,
+  "run_attempt": 1,
+  "run_id": 52316761446,
+  "runtime_verified": false,
+  "schema": "rc6.cp311-static-requirements-union-observation.v1",
+  "source_sha": "c2ef953f2727bb4b0f3d90eef71f4ce29919cd2d",
+  "source_tree": "2566c430346c98481084a6540612107d4851e5e8",
+  "symbol_binding": "NO_VERIFICADO",
+  "transitive_closure": "NO_VERIFICADO",
+  "wheel_additional_versions": {
+    "ld-linux-x86-64.so.2": [
+      "GLIBC_2.3"
+    ],
+    "libc.so.6": [
+      "GLIBC_2.12",
+      "GLIBC_2.18",
+      "GLIBC_2.30"
+    ],
+    "libgcc_s.so.1": [
+      "GCC_3.0",
+      "GCC_3.3",
+      "GCC_4.2.0"
+    ],
+    "libpthread.so.0": [
+      "GLIBC_2.2.5"
+    ]
+  },
+  "wheel_count": 9,
+  "wheel_elf_count": 3,
+  "wheel_verneed_incident": "PHYSICAL_STATIC_OBSERVATION_MATCH"
+}

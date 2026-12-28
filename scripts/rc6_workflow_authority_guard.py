@@ -188,6 +188,43 @@ VERNEED_LAYOUT_SUCCESSOR = "source_hold_verneed_layout_successor_20261228"
 VERNEED_LAYOUT_SUCCESSOR_SHA256 = "30b78130c3ebbe2ea074c3fd84dbd1af67c690de201e6511365162cb5714479f"
 VERNEED_LAYOUT_PATH = "scripts/rc6_control_ci_wheel_acquisition.py"
 
+# This strictly additive catalogue successor admits only a synthetic public
+# one-edge canary and a metadata LIST observation. Neither proves custody.
+ATTESTED_KEY_SUCCESSOR = "source_hold_attested_key_provider_metadata_successor_20261228"
+ATTESTED_KEY_SUCCESSOR_SHA256 = "df7952ebb5e0f329189cc88e59d77d9629b933a8562d91d67237993272f10d59"
+ATTESTED_KEY_CALLER = "rc6-synthetic-attested-key-handshake-readonly.yml"
+ATTESTED_KEY_ROLE_NAMES = {
+    "recipient": "rc6-synthetic-attested-key-recipient.yml",
+    "producer": "rc6-synthetic-attested-key-producer.yml",
+}
+ATTESTED_KEY_CATALOG = {
+    ATTESTED_KEY_CALLER: "SYNTHETIC_PUBLIC_ATTESTED_KEY_CALLER_HOLD",
+    ATTESTED_KEY_ROLE_NAMES["recipient"]: "SYNTHETIC_PUBLIC_ATTESTED_KEY_RECIPIENT_HOLD",
+    ATTESTED_KEY_ROLE_NAMES["producer"]: "SYNTHETIC_PUBLIC_ATTESTED_KEY_PRODUCER_HOLD",
+}
+ATTESTED_KEY_CONTRACTS_SHA256 = {
+    ATTESTED_KEY_CALLER: "b22b4445eb0469988ece713e8f862c784f45688aecb1cb02f64eb340e706549f",
+    ATTESTED_KEY_ROLE_NAMES["recipient"]: "dabbcdef0ff4ed5c1541d783fe3ab15a4d0530f8c1f3604ecda664a71ed84f25",
+    ATTESTED_KEY_ROLE_NAMES["producer"]: "4b37519a01303438fd4d0d19aaa83a976edd5e90b7204cdb76f4ba70ea60b99a",
+}
+ATTESTED_KEY_SCRIPT = "scripts/rc6_control_attested_key_canary.py"
+ATTESTED_KEY_TEST = "tests/test_rc6_control_attested_key_canary.py"
+PROVIDER_METADATA_SCRIPT = "scripts/rc6_resolute_provider_attestation_observation.py"
+PROVIDER_METADATA_TEST = "tests/test_rc6_resolute_provider_attestation_observation.py"
+ATTESTED_KEY_FILES = (
+    *(f"{WORKFLOWS}/{name}" for name in ATTESTED_KEY_CATALOG),
+    ATTESTED_KEY_SCRIPT, ATTESTED_KEY_TEST, PROVIDER_METADATA_SCRIPT, PROVIDER_METADATA_TEST,
+)
+ATTESTED_KEY_HOSTED_TEST = "tests/test_rc6_control_provenance_canary.py"
+
+# Additive provider-side declarations only, not physical ABI closure.
+PROVIDER_ELF_SUCCESSOR = "source_hold_cp311_provider_elf_observation_successor_20261228"
+PROVIDER_ELF_SUCCESSOR_SHA256 = "5842955e9f099fd07a8b0bc4534ca893e9fad31fbd4e1daa2f6291c074fed709"
+PROVIDER_ELF_SCRIPT = "scripts/rc6_cp311_provider_elf_observation.py"
+PROVIDER_ELF_TEST = "tests/test_rc6_cp311_provider_elf_observation.py"
+PROVIDER_ELF_UNION = "ops/policy/rc6-cp311-static-requirements-union-20261228.json"
+PROVIDER_ELF_FILES = (PROVIDER_ELF_SCRIPT, PROVIDER_ELF_TEST, PROVIDER_ELF_UNION)
+
 
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -868,12 +905,40 @@ def _control_custody_observation_contract(doc):
                   "path": "${{ runner.temp }}/rc6-cp311-metadata-lineage-observation.json",
                   "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
          "continue-on-error": True}]
+    provider_metadata = [{'name': 'Observe fixed public Resolute provider attestation list metadata only (HOLD)',
+      'id': 'resolute-provider-attestation-list',
+      'timeout-minutes': 2,
+      'continue-on-error': True,
+      'shell': 'bash',
+      'run': 'set -Eeuo pipefail\n'
+             'umask 077\n'
+             'test "$(/usr/bin/git rev-parse HEAD)" = "$GITHUB_SHA"\n'
+             '/usr/bin/env -i LC_ALL=C.UTF-8 \\\n'
+             '  GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \\\n'
+             '  RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \\\n'
+             '  GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \\\n'
+             '  GITHUB_REF="$GITHUB_REF" GITHUB_REF_PROTECTED="$GITHUB_REF_PROTECTED" \\\n'
+             '  GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \\\n'
+             '  GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" '
+             'GITHUB_RUN_ID="$GITHUB_RUN_ID" \\\n'
+             '  RUNNER_TEMP="$RUNNER_TEMP" \\\n'
+             '  /usr/bin/python3.12 -B -E -s -S -m scripts.rc6_resolute_provider_attestation_observation \\\n'
+             '  --output "$RUNNER_TEMP/rc6-resolute-provider-attestation-list-observation.json"\n'},
+     {'name': 'Preserve non-authorizing Resolute provider attestation list metadata',
+      'if': "${{ always() && steps.resolute-provider-attestation-list.outcome != 'skipped' }}",
+      'uses': 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02',
+      'with': {'name': 'rc6-resolute-provider-attestation-list-${{ github.run_id }}-${{ github.run_attempt }}',
+               'path': '${{ runner.temp }}/rc6-resolute-provider-attestation-list-observation.json',
+               'if-no-files-found': 'warn',
+               'retention-days': 1,
+               'overwrite': False},
+      'continue-on-error': True}]
     expected = {"name": "Observe control dependency bytes only (HOLD)",
                 "if": "${{ " + gate + " }}", "runs-on": "ubuntu-24.04", "timeout-minutes": 20,
                 "permissions": {"contents": "read"},
                 "steps": [checkout, *pair("asset", "release asset", "rc6_cp311_public_observation", 9),
                           *pair("wheel", "control wheel", "rc6_control_ci_wheel_acquisition", 6),
-                          *lineage]}
+                          *lineage, *provider_metadata]}
     require(doc.get("jobs", {}).get("control-custody-observation") == expected
             and doc.get("permissions") == {"contents": "read"}, "CONTROL_CUSTODY_OBSERVATION_BOUNDARY")
     require(doc["jobs"].get("application", {}).get("needs") == ["infrastructure", "product-source", "control-source"],
@@ -893,7 +958,7 @@ def _control_custody_observation_contract(doc):
         '  /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_runner_resolute_observation \\',
         '  > "$RUNNER_TEMP/rc6-resolute-capability-observation.json"', ''))
     resolute = {"name": "Observe stock Ubuntu 26.04 runner capabilities only (HOLD)",
-                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-26.04", "timeout-minutes": 20,
+                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-26.04", "timeout-minutes": 23,
                 "permissions": {"contents": "read"}, "steps": [checkout,
                     {"name": "Observe fixed stock profile and tool bytes without execution (HOLD)",
                      "id": "resolute-observation", "timeout-minutes": 2, "continue-on-error": True,
@@ -916,9 +981,85 @@ def _control_custody_observation_contract(doc):
                      "with": {"name": "rc6-resolute-signed-toolchain-observation-${{ github.run_id }}-${{ github.run_attempt }}",
                               "path": "${{ runner.temp }}/rc6-resolute-signed-toolchain-observation.json",
                               "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
+                     "continue-on-error": True},
+                    {"name": "Observe fixed stock CP311 direct provider ELF declarations without execution (HOLD)",
+                     "id": "cp311-provider-elf-observation", "timeout-minutes": 2, "continue-on-error": True,
+                     "shell": "bash", "run": resolute_run.replace('rc6_runner_resolute_observation',
+                         'rc6_cp311_provider_elf_observation').replace('rc6-resolute-capability-observation.json',
+                         'rc6-cp311-provider-elf-observation.json')},
+                    {"name": "Preserve non-authorizing CP311 provider ELF observation",
+                     "if": "${{ always() && steps.cp311-provider-elf-observation.outcome != 'skipped' }}",
+                     "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                     "with": {"name": "rc6-cp311-provider-elf-observation-${{ github.run_id }}-${{ github.run_attempt }}",
+                              "path": "${{ runner.temp }}/rc6-cp311-provider-elf-observation.json",
+                              "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
                      "continue-on-error": True}]}
     require(doc.get("jobs", {}).get("control-resolute-observation") == resolute,
             "CONTROL_RESOLUTE_OBSERVATION_BOUNDARY")
+
+
+def _attested_key_workflow_contract(root):
+    """Exact reviewer-pinned one-edge, off-host caller and reusable roles."""
+    code = "ATTESTED_KEY_WORKFLOW_CONTRACT"
+    docs = {name: _yaml(root / WORKFLOWS / name) for name in ATTESTED_KEY_CATALOG}
+    require(all(_digest_rows(doc) == ATTESTED_KEY_CONTRACTS_SHA256[name]
+                for name, doc in docs.items()), code)
+    caller = docs[ATTESTED_KEY_CALLER]
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && "
+            "github.repository_id == '1338680554' && github.actor == 'mbalbo2023' && "
+            "github.actor_id == '151845499' && github.triggering_actor == 'mbalbo2023' && "
+            "github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && "
+            "github.ref == 'refs/heads/main' && github.ref_protected && inputs.expected_sha == github.sha")
+    roles = {"recipient", "producer"}
+    narrow = {"actions": "read", "contents": "read", "id-token": "write", "attestations": "write"}
+    denied = {"environment", "secrets", "container", "services", "continue-on-error"}
+    inputs = caller["on"]["workflow_dispatch"]["inputs"]
+    require(set(caller) == {"name", "on", "permissions", "jobs"}
+            and caller["permissions"] == {}
+            and set(caller["on"]) == {"workflow_dispatch"}
+            and set(caller["jobs"]) == roles | {"summary"}
+            and set(inputs) == {"expected_sha", "workflow_id", "caller_sha256", "recipient_sha256",
+                                "producer_sha256", "helper_sha256"}
+            and all(v.get("required") is True and v.get("type") == "string" for v in inputs.values()), code)
+    require(caller["jobs"]["summary"] == {"name": "Summary HOLD", "if": "${{ always() }}",
+                 "needs": ["recipient", "producer"], "runs-on": "ubuntu-26.04", "timeout-minutes": 1,
+                 "permissions": {}, "steps": [{"name": "No release or runtime authority", "run": "exit 79"}]}, code)
+    for role in sorted(roles):
+        name = ATTESTED_KEY_ROLE_NAMES[role]
+        local = caller["jobs"][role]
+        reusable = docs[name]
+        job = reusable["jobs"][role]
+        require(_expression(local["if"]) == gate and not denied & set(local)
+                and set(local) == {"name", "if", "uses", "permissions", "with"}
+                and local["uses"] == f"./{WORKFLOWS}/{name}"
+                and local["permissions"] == narrow
+                and local["with"] == {key: "${{ inputs." + key + " }}" for key in inputs}
+                and set(reusable) == {"name", "on", "permissions", "jobs"}
+                and reusable["permissions"] == {}
+                and reusable["on"] == {"workflow_call": {"inputs": inputs}}
+                and set(reusable["jobs"]) == {role}
+                and _expression(job["if"]) == gate + f" && github.workflow_ref == 'mbalbo2023/Porota-trading/{WORKFLOWS}/{ATTESTED_KEY_CALLER}@refs/heads/main'"
+                and not denied & set(job) and job["permissions"] == narrow
+                and job["runs-on"] == "ubuntu-26.04" and job["timeout-minutes"] == 10
+                and "needs" not in job, code)
+        steps = job["steps"]
+        checkout, attest, upload = steps[0], steps[2], steps[3]
+        member = "recipient-key.json" if role == "recipient" else "producer-proof.json"
+        require(checkout["uses"] == "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+                and checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False, "fetch-depth": 1}
+                and attest["uses"] == "actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26"
+                and attest["with"] == {"subject-name": member, "subject-digest": "sha256:${{ steps.prepare.outputs.subject_sha256 }}",
+                    "push-to-registry": False, "show-summary": False}
+                and upload["uses"] == "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+                and upload["with"]["path"] == "${{ runner.temp }}/rc6-attested-key-" + role + "/" + member
+                and upload["with"]["overwrite"] is False
+                and upload["with"]["retention-days"] == 1
+                and steps[1]["env"] == {"GH_TOKEN": "${{ github.token }}"}
+                and steps[-1].get("if") == "${{ always() }}"
+                and steps[-1]["run"].endswith(f"scripts.rc6_control_attested_key_canary {role} cleanup\n")
+                and "env" not in steps[-1]
+                and (role != "recipient" or steps[4]["env"] == {"GH_TOKEN": "${{ github.token }}"})
+                and all(not denied & set(step) for step in steps), code)
 
 
 def _new_key_probe_contract(doc):
@@ -1072,8 +1213,51 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             "LIVE_RCA_SUCCESSOR_INVALID")
     direct_pins = _live_rca_effective_pins(live_rca, post_probe["direct_files_sha256"],
                                            "direct", LIVE_RCA_DIRECT_PATHS)
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME},
+    attested = manifest.get(ATTESTED_KEY_SUCCESSOR)
+    require(type(attested) is dict and _digest_rows(attested) == ATTESTED_KEY_SUCCESSOR_SHA256
+            and attested.get("schema") == "rc6.hold-attested-key-provider-metadata-successor.v1"
+            and attested.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and attested.get("role") == "SYNTHETIC_PUBLIC_ONE_EDGE_AND_PROVIDER_LIST_METADATA_HOLD"
+            and attested.get("previous_live_rca_sha256") == LIVE_RCA_SUCCESSOR_SHA256
+            and attested.get("previous_verneed_layout_sha256") == VERNEED_LAYOUT_SUCCESSOR_SHA256
+            and attested.get("previous_ci_sha256") == live_rca["current_ci_sha256"]
+            and set(attested.get("files_sha256", {})) == set(ATTESTED_KEY_FILES)
+            and attested.get("workflow_catalog_additions") == ATTESTED_KEY_CATALOG
+            and attested.get("workflow_contracts_sha256") == ATTESTED_KEY_CONTRACTS_SHA256
+            and all(attested.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                                                       "guest_access", "physical_custody", "numeric_job_attestation")),
+            "ATTESTED_KEY_SUCCESSOR_INVALID")
+    provider_elf = manifest.get(PROVIDER_ELF_SUCCESSOR)
+    require(type(provider_elf) is dict and _digest_rows(provider_elf) == PROVIDER_ELF_SUCCESSOR_SHA256
+            and provider_elf.get("schema") == "rc6.hold-cp311-provider-elf-observation-successor.v1"
+            and provider_elf.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and provider_elf.get("role") == "PROTECTED_MAIN_PROVIDER_ELF_DECLARATIONS_ONLY_HOLD"
+            and provider_elf.get("previous_attested_key_successor_sha256") == ATTESTED_KEY_SUCCESSOR_SHA256
+            and provider_elf.get("previous_ci_sha256") == attested["current_ci_sha256"]
+            and provider_elf.get("released_cli_source_sha") == "faa793f038d7e5b8ab0533d0d132cd4b91b7a35b"
+            and provider_elf.get("released_cli_source_tree") == "7716ac97460efe15f4f8330194ea655a8b975cd7"
+            and provider_elf.get("strict_stock_ownership_required") is True
+            and provider_elf.get("cli_hold_exit") == 79
+            and provider_elf.get("observer_budget_seconds") == 45
+            and provider_elf.get("step_timeout_minutes") == 2
+            and provider_elf.get("previous_resolute_job_timeout_minutes") == 20
+            and provider_elf.get("current_resolute_job_timeout_minutes") == 23
+            and set(provider_elf.get("files_sha256", {})) == set(PROVIDER_ELF_FILES)
+            and all(provider_elf.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                                                          "guest_access", "physical_custody", "artifact_admission",
+                                                          "network_access", "payload_execution")),
+            "PROVIDER_ELF_SUCCESSOR_INVALID")
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in provider_elf["files_sha256"].items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
+    require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
+            "ATTESTED_KEY_SUCCESSOR_INVALID")
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG),
             "CATALOG_EXACT_MISMATCH")
+    _attested_key_workflow_contract(root)
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in attested["files_sha256"].items()), "ATTESTED_KEY_SOURCE_BYTES_DRIFT")
     _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
     require(_digest_rows(_yaml(root / WORKFLOWS / DIRECT_NAMESPACE_NAME)) == DIRECT_NAMESPACE_CONTRACT_SHA256,
             "DIRECT_NAMESPACE_WORKFLOW_CONTRACT")
@@ -1102,6 +1286,14 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 and isinstance(new_probe.get("current_catalog_test_sha256"), str), "NEW_KEY_PROBE_EXTENSION_INVALID")
         hosted_pins[NEW_KEY_PROBE_CATALOG_TEST] = post_probe["current_catalog_test_sha256"]
         hosted_pins = _live_rca_effective_pins(live_rca, hosted_pins, "hosted", LIVE_RCA_HOSTED_PATHS)
+        require(attested.get("previous_hosted_canary_test_sha256") == hosted_pins[ATTESTED_KEY_HOSTED_TEST]
+                and type(attested.get("current_hosted_canary_test_sha256")) is str,
+                "ATTESTED_KEY_SUCCESSOR_INVALID")
+        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = attested["current_hosted_canary_test_sha256"]
+        require(provider_elf.get("previous_hosted_canary_test_sha256") == hosted_pins[ATTESTED_KEY_HOSTED_TEST]
+                and type(provider_elf.get("current_hosted_canary_test_sha256")) is str,
+                "PROVIDER_ELF_SUCCESSOR_INVALID")
+        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = provider_elf["current_hosted_canary_test_sha256"]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1199,7 +1391,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
-    replacements["ci.yml"] = live_rca["current_ci_sha256"]
+    replacements["ci.yml"] = provider_elf["current_ci_sha256"]
     identity = manifest.get(PROMOTE_IDENTITY_REVISION)
     require(isinstance(identity, dict) and _digest_rows(identity) == PROMOTE_IDENTITY_REVISION_SHA256
             and identity.get("schema") == "rc6.hold-promote-identity-pin-revision.v1"
