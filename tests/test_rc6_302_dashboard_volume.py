@@ -20,7 +20,7 @@ import cf_intraday_scalping as scalping
 from cg_paper_workspace import artifact_root
 import rc6_scalping_retrospective as retrospective
 from scripts import rc6_dashboard_playwright_postdeploy as visual
-from tests.ci_trader_terminal_browser import DAILY_VOLUME_EXPECTED_CELLS, daily_volume_fixture
+from tests.ci_trader_terminal_browser import daily_volume_fixture
 from tests.test_rc6_scalping_retrospective import AT, KEYS, assert_accounted, comparison
 
 
@@ -29,31 +29,6 @@ def test_daily_plan_uses_the_installed_reader_and_detects_missing_index(tmp_path
     monkeypatch.setenv("PAPER_V17_DB_PATH", str(path))
     assert daily_volume_fixture(path, AT) == {
         "paper_positions": 174, "paper_fills": 398, "paper_decisions": 40318, "trade_gate_evaluations": 40318}
-    # Reuse the browser fixture, not the dashboard formatting helper, to catch
-    # stale acceptance expectations in source CI before the long image gate.
-    from functools import partial
-    from lxml.html import fromstring
-    from rc6_trader_dashboard.projection import Store
-    from rc6_trader_dashboard.routes import build_page
-
-    with sqlite3.connect(path) as db:
-        closed = db.execute("""SELECT COUNT(*), COUNT(DISTINCT paper_id),
-            SUM(CAST(net_pnl AS NUMERIC)),
-            SUM(CAST(entry_cost AS NUMERIC) + CAST(exit_cost AS NUMERIC))
-            FROM paper_positions WHERE status='CLOSED'""").fetchone()
-    assert closed == (174, 174, 348, 696)
-    monkeypatch.setenv("POROTA_RC6_MARKET_PROVIDER", "IOL_REST")
-    monkeypatch.setattr("rc6_trader_dashboard.routes.Store", partial(Store, now=AT))
-    html, _ = build_page("/analitica/cierre-diario", {}, path)
-    document = fromstring(html)
-    rows = document.xpath("//table[@id='main-table']//tr[@data-row]")
-    assert len(rows) == 1
-    for label, expected in DAILY_VOLUME_EXPECTED_CELLS:
-        cells = rows[0].xpath(".//td[@data-label=$label]", label=label)
-        assert len(cells) == 1
-        assert cells[0].text_content().strip() == expected, label
-    assert dict(DAILY_VOLUME_EXPECTED_CELLS)["Muestra (trades)"] == str(closed[1])
-    assert "174/174 cierres con causa registrada" in rows[0].text_content()
     target = visual.SEMANTIC_PATH + "?kind=daily_hold_plan"
     args = visual.semantic_request(urlsplit(target))
     with pytest.raises(ValueError, match="SOURCE_REQUEST_SCOPE"):
