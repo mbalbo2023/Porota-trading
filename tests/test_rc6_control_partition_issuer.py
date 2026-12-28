@@ -108,6 +108,28 @@ class TestProposedControlIssuer(unittest.TestCase):
         self.assertNotIn("test_keep", json.dumps(result))
         self.assertNotIn("synthetic-case", json.dumps(result))
 
+    def test_shared_scope_consumer_does_not_call_issuer_and_preserves_error_contract(self):
+        receipt = self.propose()["receipt"]
+        # A plan-owned shape consumer must not rely on the issuer module
+        # even indirectly. The previously introduced reverse import violated
+        # this boundary and created a new static architectural cycle.
+        with mock.patch.object(issuer, "_scope", side_effect=AssertionError("reverse dependency")):
+            self.assertEqual(dual.validate_receipt_shape(self.plan, receipt, self.expected)["status"],
+                             "RECEIPT_SHAPE_MATCH_ONLY")
+        for changed, issuer_code in (
+            ({"current_modules": [CURRENT, CURRENT]}, "CONTROL_ISSUER_SCOPE_UNVERIFIED"),
+            ({"historical_exact_nodes": [WHOLE]}, "CONTROL_ISSUER_SCOPE_UNVERIFIED"),
+            ({"historical_exact_nodes": [CURRENT + "::not-an-identifier"]}, "CONTROL_ISSUER_NODE_SCOPE_UNVERIFIED"),
+        ):
+            with self.subTest(keys=list(changed)):
+                bad = {**self.plan, "future_control": {**self.plan["future_control"], **changed}}
+                pin = dual.canonical_digest(bad)
+                with self.assertRaisesRegex(issuer.IssuerHold, "^" + issuer_code + "$"):
+                    issuer._scope(bad, pin)
+                sealed = {**receipt, "plan_sha256": pin}
+                with self.assertRaisesRegex(dual.PartitionHold, "^DUAL_SUITE_RECEIPT_SCOPE_UNVERIFIED$"):
+                    dual.validate_receipt_shape(bad, sealed, self.expected)
+
     def test_actual_plan_scope_with_synthetic_witnesses(self):
         # This tests compatibility with the reviewed plan format, not actual
         # collection or node coverage of the real historical/current suites.

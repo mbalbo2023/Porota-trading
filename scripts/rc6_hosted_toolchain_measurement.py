@@ -281,7 +281,7 @@ Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";
     (work/"apt.conf").write_text(config)
 
 
-def _records(raw, keys):
+def _records(raw, keys, *, allow_empty=False):
     require(isinstance(raw,str) and len(raw)<=MAX_OUTPUT,"METADATA_BOUND")
     records=[]
     for stanza in re.split(r"\n\s*\n",raw.strip()):
@@ -296,22 +296,55 @@ def _records(raw, keys):
         if record:
             require(set(record)==set(keys),"METADATA_FIELDS")
             records.append(record)
-    require(bool(records),"METADATA_MISSING")
+    require(bool(records) or (allow_empty and not raw.strip()),"METADATA_MISSING")
     return records
 
 
-def package_metadata(raw,name,version):
-    keys=("Package","Architecture","Version","Filename","Size","SHA256")
-    records=_records(raw,keys)
+METADATA_KEYS=("Package","Architecture","Version","Filename","Size","SHA256")
+
+
+def _metadata_identity(record,name,version):
+    require((record["Package"],record["Architecture"],record["Version"])==(name,"amd64",version)
+            and VERSION.fullmatch(version) is not None and HEX.fullmatch(record["SHA256"]) and record["SHA256"]!="0"*64
+            and re.fullmatch(r"pool/[A-Za-z0-9_./+~-]+\.deb",record["Filename"]) is not None
+            and ".." not in Path(record["Filename"]).parts and re.fullmatch(r"[1-9][0-9]{0,8}",record["Size"])
+            and int(record["Size"])<=MAX_DEB,"METADATA_INVALID")
+
+
+def _exact_record(records,name,version):
     first=records[0]
     for record in records:
         require(record==first,"METADATA_CONFLICT")
-    require((first["Package"],first["Architecture"],first["Version"])==(name,"amd64",version)
-            and HEX.fullmatch(first["SHA256"]) and first["SHA256"]!="0"*64
-            and re.fullmatch(r"pool/[A-Za-z0-9_./+~-]+\.deb",first["Filename"]) is not None
-            and ".." not in Path(first["Filename"]).parts and re.fullmatch(r"[1-9][0-9]{0,8}",first["Size"])
-            and int(first["Size"])<=MAX_DEB,"METADATA_INVALID")
+    _metadata_identity(first,name,version)
     return first["SHA256"],int(first["Size"])
+
+
+def package_metadata(raw,name,version):
+    # Exact-selector consumer API is unchanged for local binding.
+    return _exact_record(_records(raw,METADATA_KEYS),name,version)
+
+
+def catalog_metadata(raw,name,version,row):
+    # Enumerate authenticated archive stanzas, then select only the exact
+    # installed version (or bubblewrap candidate). No fallback to other versions.
+    records=_records(raw,METADATA_KEYS,allow_empty=True)
+    row["catalog_record_count"]=len(records)
+    for record in records:
+        _metadata_identity(record,name,record["Version"])
+    candidates=[record for record in records if record["Version"]==row["candidate_version"]]
+    row["candidate_metadata_count"]=len(candidates)
+    exact=[record for record in records if record["Version"]==version]
+    row["exact_metadata_count"]=len(exact)
+    require(bool(exact),"ARCHIVE_EXACT_VERSION_MISSING")
+    return _exact_record(exact,name,version)
+
+
+def _new_diagnostics():
+    return {"stage":"NOT_STARTED","package":None,"binary":None,"failed_packages":[],
+            "packages":{name:{"installed_version":None,"candidate_version":None,"candidate_count":None,
+                    "selected_version":None,"catalog_record_count":None,"exact_metadata_count":None,
+                    "candidate_metadata_count":None,
+                    "deb_metadata_count":None,"state":"NO_VERIFICADO"} for name in TARGETS}}
 
 
 def _extracted_binary(root,name):
@@ -322,47 +355,93 @@ def _extracted_binary(root,name):
     return path
 
 
-def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, installed_bin=Path("/usr/bin"), run=_run):
+def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, installed_bin=Path("/usr/bin"), run=_run,
+            diagnostics=None):
     """No install, no sudo, no execution of the candidate package binaries."""
+    diagnostics=diagnostics if diagnostics is not None else {}
+    diagnostics.update(_new_diagnostics())
+    rows=diagnostics["packages"]
+    def stage(value,package=None,binary=None):
+        diagnostics.update(stage=value,package=package,binary=binary)
     try:
+        stage("ANCHOR_CHECK")
         work=work.resolve(strict=True)
         keyring_sha,_=digest_file(keyring,maximum=4*1024*1024)
         require(keyring_sha==expected_keyring_sha256,"ANCHOR_MEMBER_DRIFT")
+        stage("APT_SETUP")
         isolated_apt(work,keyring)
         env=clean_env(work)
         def cmd(argv,timeout=30,cwd=work):
             return run(argv,cwd=cwd,env=env,timeout=timeout)
+        stage("APT_UPDATE")
         cmd(["/usr/bin/apt-get","update"],timeout=180)
         packages={}
         def installed_version(name):
             fields=cmd(["/usr/bin/dpkg-query","-W","-f=${Status}\t${Architecture}\t${Version}",name]).strip().split("\t")
             require(len(fields)==3 and fields[:2]==["install ok installed","amd64"],"INSTALLED_PACKAGE")
+            require(VERSION.fullmatch(fields[2]) is not None,"PACKAGE_VERSION")
             return fields[2]
-        for name,binaries in TARGETS.items():
-            if name=="bubblewrap":
-                policy=cmd(["/usr/bin/apt-cache","policy","bubblewrap:amd64"])
+        # Complete the census on the one authenticated index before downloading
+        # any target. This exposes the whole exact-version denominator in one run.
+        selected={}
+        first_failure=None
+        for name in TARGETS:
+            row=rows[name]
+            try:
+                if name!="bubblewrap":
+                    stage("INSTALLED_VERSION",name)
+                    row["installed_version"]=installed_version(name)
+                stage("CANDIDATE_VERSION",name)
+                policy=cmd(["/usr/bin/apt-cache","policy",f"{name}:amd64"])
                 candidates=re.findall(r"^\s+Candidate:\s+(\S+)\s*$",policy,re.M)
-                require(len(candidates)==1,"PACKAGE_CANDIDATE")
-                version=candidates[0]
-            else:
-                version=installed_version(name)
-            require(VERSION.fullmatch(version) is not None,"PACKAGE_VERSION")
+                row["candidate_count"]=len(candidates)
+                require(len(candidates)==1 and VERSION.fullmatch(candidates[0]) is not None,"PACKAGE_CANDIDATE")
+                row["candidate_version"]=candidates[0]
+                version=row["candidate_version"] if name=="bubblewrap" else row["installed_version"]
+                row["selected_version"]=version
+                stage("ARCHIVE_METADATA_CATALOG",name)
+                raw=cmd(["/usr/bin/apt-cache","-o","APT::Cache::AllVersions=true","show",f"{name}:amd64"])
+                expected,size=catalog_metadata(raw,name,version,row)
+                selected[name]=(version,expected,size)
+                row["state"]="CATALOG_OBSERVED"
+            except MeasurementHold as exc:
+                row.update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=str(exc))
+                diagnostics["failed_packages"].append(name)
+                if first_failure is None:
+                    first_failure=exc
+            except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+                reason="HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
+                row.update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=reason)
+                diagnostics["failed_packages"].append(name)
+                if first_failure is None:
+                    first_failure=MeasurementHold(reason)
+        stage("ARCHIVE_CENSUS")
+        if first_failure is not None:
+            raise first_failure
+        for name,binaries in TARGETS.items():
+            version,expected,size=selected[name]
             selector=f"{name}:amd64={version}"
-            expected,size=package_metadata(cmd(["/usr/bin/apt-cache","show",selector]),name,version)
+            stage("ARCHIVE_DOWNLOAD",name)
             package_dir=work/name;package_dir.mkdir(mode=0o700)
             cmd(["/usr/bin/apt-get","download",selector],timeout=60,cwd=package_dir)
             members=list(package_dir.iterdir())
             require(len(members)==1 and members[0].suffix==".deb" and not members[0].is_symlink(),"DOWNLOADED_DEB")
             deb=members[0]
+            stage("ARCHIVE_DIGEST",name)
             require(digest_file(deb)==(expected,size),"ARCHIVE_DIGEST")
+            stage("DEB_IDENTITY",name)
             metadata=_records(cmd(["/usr/bin/dpkg-deb","-f",str(deb),"Package","Version","Architecture"]),
-                              ("Package","Version","Architecture"))
+                              ("Package","Version","Architecture"),allow_empty=True)
+            rows[name]["deb_metadata_count"]=len(metadata)
+            require(bool(metadata),"DEB_METADATA_MISSING")
             require(metadata==[{"Package":name,"Version":version,"Architecture":"amd64"}],"DEB_IDENTITY")
+            stage("ARCHIVE_EXTRACTION",name)
             extracted=package_dir/"extracted"
             extracted.mkdir(mode=0o700)
             cmd(["/usr/bin/dpkg-deb","-x",str(deb),str(extracted)],timeout=60)
             measured={}
             for binary in binaries:
+                stage("BINARY_MATCH",name,binary)
                 archive_hash,_=digest_file(_extracted_binary(extracted,binary))
                 installed_hash=None
                 if name!="bubblewrap":
@@ -371,18 +450,36 @@ def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, install
                 measured[binary]={"archive_sha256":archive_hash,"installed_sha256":installed_hash}
             packages[name]={"version":version,"architecture":"amd64","deb_sha256":expected,
                             "deb_size":size,"binaries":measured}
+            rows[name]["state"]="BYTES_OBSERVED"
+        stage("ANCHOR_RECHECK")
         require(digest_file(keyring,maximum=4*1024*1024)[0]==keyring_sha,"KEYRING_DRIFT")
         for name in (name for name in TARGETS if name!="bubblewrap"):
-            require(installed_version(name)==packages[name]["version"],"INSTALLED_PACKAGE_DRIFT")
+            stage("INSTALLED_VERSION_RECHECK",name)
+            observed_version=installed_version(name)
+            rows[name]["installed_version_recheck"]=observed_version
+            require(observed_version==packages[name]["version"],"INSTALLED_PACKAGE_DRIFT")
             for binary, measured in packages[name]["binaries"].items():
+                stage("INSTALLED_BINARY_RECHECK",name,binary)
                 require(digest_file(installed_bin/binary)[0]==measured["installed_sha256"],"INSTALLED_BINARY_DRIFT")
+        for row in rows.values():
+            row["state"]="OBSERVED"
+        stage("COMPLETE")
         return {"schema":SCHEMA,"state":"OBSERVED","automatic_go":False,"release_authority":False,
                 "ubuntu_keyring_sha256":keyring_sha,"archives":[list(item) for item in ARCHIVES],
                 "packages":packages}
-    except MeasurementHold:
+    except MeasurementHold as exc:
+        name=diagnostics["package"]
+        if name is not None and name not in diagnostics["failed_packages"]:
+            rows[name].update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=str(exc))
+            diagnostics["failed_packages"].append(name)
         raise
     except (OSError,ValueError,TypeError,subprocess.SubprocessError):
-        raise MeasurementHold("HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE") from None
+        name=diagnostics["package"]
+        reason="HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
+        if name is not None and name not in diagnostics["failed_packages"]:
+            rows[name].update(state="BLOQUEADO",failure_stage=diagnostics["stage"],reason=reason)
+            diagnostics["failed_packages"].append(name)
+        raise MeasurementHold(reason) from None
 
 
 def gate_host(work,coordinates):
@@ -404,22 +501,28 @@ def main():
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
     coordinates={}
+    diagnostics=_new_diagnostics()
     evidence={"measurement_scope":METADATA_SCOPE,"runner_keyring_permissions":{"state":"NO_VERIFICADO","runtime_trust":"NO_VERIFICADO","used_for_metadata":False}}
     try:
+        diagnostics["stage"]="CONTEXT"
         coordinates=context(os.environ)
         with tempfile.TemporaryDirectory(prefix="rc6-toolchain-") as directory:
             work=Path(directory)
+            diagnostics["stage"]="RUNNER_CONTEXT"
             gate_host(work,coordinates)
+            diagnostics["stage"]="RUNNER_KEYRING_DIAGNOSTIC"
             evidence["runner_keyring_permissions"]=observe_runner_keyring_permissions()
+            diagnostics["stage"]="PINNED_ANCHOR_PREPARE"
             keyring,receipt=prepare_pinned_anchor(work)
             evidence["metadata_anchor"]=receipt
-            result=measure(work,keyring=keyring)
+            result=measure(work,keyring=keyring,diagnostics=diagnostics)
             require(result["ubuntu_keyring_sha256"]==ANCHOR_KEY_SHA256,"ANCHOR_MEMBER_DRIFT")
         code=0
     except (MeasurementHold,OSError,ValueError,subprocess.SubprocessError) as exc:
         reason=str(exc) if isinstance(exc,MeasurementHold) else "HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
         result={"schema":SCHEMA,"state":"BLOQUEADO","reason":reason,"automatic_go":False,"release_authority":False}
         code=2
+    result["toolchain_diagnostics"]=diagnostics
     result.update(evidence)
     result.update(coordinates)
     try:

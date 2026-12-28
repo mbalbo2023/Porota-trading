@@ -34,7 +34,8 @@ class FakeRunner:
         if command=="apt-get" and argv[-1]=="update":
             return ""
         if command=="apt-cache" and argv[-2]=="policy":
-            return f"bubblewrap:\n  Candidate: {self.versions['bubblewrap']}\n"
+            name=argv[-1].split(":")[0]
+            return f"{name}:\n  Candidate: {self.versions[name]}\n"
         if command=="apt-cache" and argv[-2]=="show":
             name=argv[-1].split(":")[0]
             blob=name.encode()
@@ -224,7 +225,8 @@ def test_cli_uses_only_pinned_anchor_preserves_host_diagnostic(tmp_path,monkeypa
     monkeypatch.setattr(m,"gate_host",lambda work,coordinates:None)
     monkeypatch.setattr(m,"observe_runner_keyring_permissions",lambda:observed)
     monkeypatch.setattr(m,"prepare_pinned_anchor",lambda work:(work/"private.gpg",marker))
-    def fake_measure(work,*,keyring):
+    def fake_measure(work,*,keyring,diagnostics):
+        diagnostics["stage"]="APT_UPDATE" if failure else "COMPLETE"
         assert keyring==work/"private.gpg" and keyring!=m.KEYRING
         if failure:
             raise m.MeasurementHold("HOSTED_TOOLCHAIN_COMMAND_FAILED")
@@ -239,6 +241,7 @@ def test_cli_uses_only_pinned_anchor_preserves_host_diagnostic(tmp_path,monkeypa
     assert result["runner_keyring_permissions"]==observed
     assert result["metadata_anchor"]==marker
     assert result["measurement_scope"]==m.METADATA_SCOPE
+    assert result["toolchain_diagnostics"]["stage"]==("APT_UPDATE" if failure else "COMPLETE")
     assert result["automatic_go"] is False and result["release_authority"] is False
 
 
@@ -281,3 +284,78 @@ def test_ssh_keygen_installed_bytes_and_version_fail_closed(tmp_path,defect):
             return out
     with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_INSTALLED_(BINARY|PACKAGE)_DRIFT"):
         m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),installed_bin=installed,run=runner)
+
+
+class CatalogRunner(FakeRunner):
+    """A catalog may contain other signed versions; exact selector output can be absent."""
+    def __init__(self, missing=(), deb_empty=False):
+        super().__init__()
+        self.missing=set(missing)
+        self.deb_empty=deb_empty
+
+    def __call__(self, argv, *, cwd, env, timeout):
+        if Path(argv[0]).name=="apt-cache" and argv[-2] in {"show","policy"}:
+            self.calls.append(argv)
+            name=argv[-1].split(":")[0]
+            candidate=self.versions[name] if name=="bubblewrap" else "9.9"
+            if argv[-2]=="policy":
+                return f"{name}:\n  Candidate: {candidate}\n"
+            if "=" in argv[-1]:
+                return ""
+            blob=name.encode()
+            def record(version):
+                return f"Package: {name}\nArchitecture: amd64\nVersion: {version}\nFilename: pool/main/f/file.deb\nSize: {len(blob)}\nSHA256: {h(blob)}\n"
+            return record(candidate)+(("\n"+record(self.versions[name])) if name not in self.missing and candidate!=self.versions[name] else "")
+        if Path(argv[0]).name=="dpkg-deb" and argv[1]=="-f" and self.deb_empty:
+            self.calls.append(argv)
+            return ""
+        return super().__call__(argv,cwd=cwd,env=env,timeout=timeout)
+
+
+def test_catalog_matches_exact_version_not_newer_candidate(tmp_path):
+    work,keyring,installed=setup(tmp_path)
+    fake=CatalogRunner()
+    diagnostics={}
+    result=m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+                     installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert result["state"]=="OBSERVED"
+    assert diagnostics["stage"]=="COMPLETE"
+    for name in m.TARGETS:
+        row=diagnostics["packages"][name]
+        assert row["selected_version"]==fake.versions[name] and row["exact_metadata_count"]==1
+        assert row["catalog_record_count"]==(1 if name=="bubblewrap" else 2)
+        assert row["candidate_metadata_count"]==1
+        if name!="bubblewrap":
+            assert row["installed_version"]==fake.versions[name] and row["candidate_version"]=="9.9"
+    assert all("=" in a[-1] for a in fake.calls if Path(a[0]).name=="apt-get" and "download" in a)
+    assert all(f"={fake.versions[a[-1].split(':')[0]]}" in a[-1] for a in fake.calls if Path(a[0]).name=="apt-get" and "download" in a)
+
+
+def test_census_reports_all_targets_and_never_downloads_if_exact_missing(tmp_path):
+    work,keyring,installed=setup(tmp_path)
+    fake=CatalogRunner(missing=("util-linux","openssh-client"))
+    diagnostics={}
+    with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_ARCHIVE_EXACT_VERSION_MISSING"):
+        m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+                  installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert diagnostics["stage"]=="ARCHIVE_CENSUS"
+    assert set(diagnostics["packages"])==set(m.TARGETS)
+    assert set(diagnostics["failed_packages"])=={"util-linux","openssh-client"}
+    for name,row in diagnostics["packages"].items():
+        assert row["exact_metadata_count"]==(0 if name in fake.missing else 1)
+        assert row["catalog_record_count"]>=1
+        if name in fake.missing:
+            assert row["failure_stage"]=="ARCHIVE_METADATA_CATALOG" and row["candidate_version"]=="9.9"
+    assert not any("download" in a for a in fake.calls)
+
+
+def test_deb_missing_is_separate_stage_from_authenticated_catalog(tmp_path):
+    work,keyring,installed=setup(tmp_path)
+    fake=CatalogRunner(deb_empty=True)
+    diagnostics={}
+    with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_DEB_METADATA_MISSING"):
+        m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+                  installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert diagnostics["stage"]=="DEB_IDENTITY" and diagnostics["package"]=="util-linux"
+    assert diagnostics["packages"]["util-linux"]["deb_metadata_count"]==0
+    assert all(p["exact_metadata_count"]==1 for p in diagnostics["packages"].values())

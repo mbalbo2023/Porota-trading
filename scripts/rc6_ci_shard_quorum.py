@@ -21,6 +21,7 @@ import unicodedata
 MAX_NODEID_CHARS = 65535
 MAX_NODEID_UTF8_BYTES = 65535
 MAX_COLLECTION_NODEID_BYTES = 64 * 1024 * 1024
+MAX_COLLECTION_NODES = 100_000
 _BIDI_CONTROLS = frozenset({"LRE", "RLE", "LRO", "RLO", "PDF",
                             "LRI", "RLI", "FSI", "PDI"})
 
@@ -53,7 +54,7 @@ def _sha(value: object, length: int = 40) -> str:
 def _nodeids(items: object) -> list[str]:
     if not isinstance(items, list):
         _red("NODEID_COLLECTION_INVALID")
-    if not items or len(items) > 100_000:
+    if not items or len(items) > MAX_COLLECTION_NODES:
         _red("NODEID_EMPTY_OR_UNBOUNDED")
     total_bytes = 0
     for name in items:

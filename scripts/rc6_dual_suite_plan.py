@@ -52,6 +52,8 @@ SCRIPT_COLLISIONS = frozenset({"scripts/rc6_ci_release_required_guard.py", "scri
 PATH = re.compile(r"tests/test_[A-Za-z0-9_]+\.py\Z")
 SHA = re.compile(r"[a-f0-9]{40}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+CONTROL_SCOPE_KEYS = {"current_modules", "historical_modules", "historical_exact_nodes",
+                      "historical_whole_module_nodes"}
 
 
 def _require(ok, reason):
@@ -376,6 +378,59 @@ def _scope_digest(plan, phase):
     raise PartitionHold("DUAL_SUITE_RECEIPT_PHASE")
 
 
+def _control_scope_unique_strings(values):
+    from scripts import rc6_ci_shard_quorum as shards
+
+    _require(type(values) is list and len(values) <= 100_000
+             and all(type(value) is str and 0 < len(value) <= shards.MAX_NODEID_CHARS
+                     for value in values)
+             and len(values) == len(set(values)),
+             "CONTROL_ISSUER_SCOPE_UNVERIFIED")
+    return set(values)
+
+
+def control_scope_node_parts(node):
+    # Split at the first '[' only for a pytest declaration identity; the
+    # unmodified complete node ID is always retained for collection/JUnit
+    # quorum, so parameters cannot be normalized or silently collapsed.
+    base, bracket, _ = node.partition("[")
+    parts = base.split("::")
+    _require(len(parts) >= 2 and PATH.fullmatch(parts[0]) is not None
+             and all(part.isidentifier() for part in parts[1:])
+             and (not bracket or node.endswith("]")),
+             "CONTROL_ISSUER_NODE_SCOPE_UNVERIFIED")
+    return parts[0], base
+
+
+def control_scope(plan, trusted_plan_sha256):
+    """Validate the pure plan scope shared by shape consumer and issuer."""
+    _require(type(plan) is dict and _nonzero_sha(trusted_plan_sha256, DIGEST)
+             and canonical_digest(plan) == trusted_plan_sha256
+             and plan.get("schema") == "rc6.dual-suite-plan.v4"
+             and plan.get("state") == "SOURCE_BRIDGE_HOLD_PROPOSAL"
+             and plan.get("historical_commit") == HISTORY
+             and plan.get("historical_tree") == HISTORY_TREE
+             and plan.get("release_receipt_trust") == "PENDING_TRUSTED_EXACT_PREDEPLOY_ISSUER"
+             and plan.get("application_partition_activated") is False
+             and plan.get("automatic_go") is False,
+             "CONTROL_ISSUER_PLAN_UNVERIFIED")
+    future = plan.get("future_control")
+    _require(type(future) is dict and set(future) == CONTROL_SCOPE_KEYS,
+             "CONTROL_ISSUER_SCOPE_UNVERIFIED")
+    current, historical, moved, whole = (_control_scope_unique_strings(future[key]) for key in (
+        "current_modules", "historical_modules", "historical_exact_nodes",
+        "historical_whole_module_nodes"))
+    _require(current and historical and not current & historical
+             and all(PATH.fullmatch(module) is not None for module in current | historical)
+             and not moved & whole,
+             "CONTROL_ISSUER_SCOPE_UNVERIFIED")
+    for nodes, modules in ((moved, current), (whole, historical)):
+        for node in nodes:
+            path, base = control_scope_node_parts(node)
+            _require(path in modules and base == node, "CONTROL_ISSUER_SCOPE_UNVERIFIED")
+    return current, historical, moved, whole
+
+
 def validate_receipt_shape(plan, receipt, expected):
     """Validate equality to independently supplied identity, not authenticity.
 
@@ -383,6 +438,8 @@ def validate_receipt_shape(plan, receipt, expected):
     and same-run immutable artifact custody. This function cannot prove that
     provenance and intentionally returns no release or exclusion authority.
     """
+    from scripts import rc6_ci_shard_quorum as shards
+
     identity = {"repository", "workflow_path", "candidate_sha", "candidate_tree_sha", "run_id", "run_attempt"}
     try:
         _require(set(expected) == identity and expected["repository"] == REPO and
@@ -396,6 +453,20 @@ def validate_receipt_shape(plan, receipt, expected):
                  all(type(receipt[k]) is type(expected[k]) and receipt[k] == expected[k] for k in identity) and
                  receipt["plan_sha256"] == canonical_digest(plan) and receipt["automatic_go"] is False and
                  receipt["artifact_admission"] is False, "DUAL_SUITE_RECEIPT_BINDING")
+        # A self-consistent summary must still be possible under the same
+        # exact scope the independent issuer requires. Historical moved and
+        # whole-module node identities are mandatory; each other whole
+        # module requires at least one node. Current requires at least one
+        # node in every current module. These are mathematical lower bounds,
+        # not independently observed collection counts or a trust assertion.
+        try:
+            current, historical, moved, whole = control_scope(plan, canonical_digest(plan))
+        except PartitionHold:
+            raise PartitionHold("DUAL_SUITE_RECEIPT_SCOPE_UNVERIFIED") from None
+        mandatory = moved | whole
+        covered = {control_scope_node_parts(node)[0] for node in mandatory}
+        minima = {"HISTORICAL": len(mandatory) + len(historical - covered),
+                  "CURRENT": len(current)}
         parts = receipt["partitions"]
         _require(isinstance(parts, list) and len(parts) == 2 and [p["phase"] for p in parts] == ["HISTORICAL", "CURRENT"],
                  "DUAL_SUITE_RECEIPT_PARTITIONS")
@@ -408,8 +479,9 @@ def validate_receipt_shape(plan, receipt, expected):
             _require(set(p) == keys and p["source_sha"] == sha and p["source_tree_sha"] == tree and
                      p["scope_sha256"] == _scope_digest(plan, p["phase"]) and p["status"] == "PASS" and
                      all(type(p[k]) is int for k in ("collected", "executed", "failed", "errors", "skipped")) and
-                     p["collected"] == p["executed"] > 0 and p["failed"] == p["errors"] == p["skipped"] == 0 and
-                     isinstance(p["collected_nodeids_sha256"], str) and DIGEST.fullmatch(p["collected_nodeids_sha256"]) and
+                     p["collected"] == p["executed"] and minima[p["phase"]] <= p["collected"] <= shards.MAX_COLLECTION_NODES and
+                     p["failed"] == p["errors"] == p["skipped"] == 0 and
+                     _nonzero_sha(p["collected_nodeids_sha256"], DIGEST) and
                      p["collected_nodeids_sha256"] == p["executed_nodeids_sha256"], "DUAL_SUITE_RECEIPT_PARTITION_RED")
     except (KeyError, TypeError, AttributeError):
         raise PartitionHold("DUAL_SUITE_RECEIPT_SCHEMA") from None

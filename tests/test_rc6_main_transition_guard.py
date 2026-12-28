@@ -824,14 +824,20 @@ class SourceBridgeControlTests(unittest.TestCase):
 class SameRunControlProvenanceTests(unittest.TestCase):
     """Offline REST/ZIP contract fixtures, never a release or a live issuer."""
 
-    def fixture(self):
+    def fixture(self, *, plan=None, counts=None, plan_bytes=None):
         import io
         import zipfile
         from scripts import rc6_dual_suite_plan as dual
-        plan = {"historical_commit": dual.HISTORY, "historical_tree": dual.HISTORY_TREE,
-                "future_control": {"current_modules": ["tests/test_current.py"],
-                                   "historical_modules": ["tests/test_history.py"],
-                                   "historical_exact_nodes": []}}
+        if plan is None:
+            plan = {"schema": "rc6.dual-suite-plan.v4", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",
+                    "release_receipt_trust": "PENDING_TRUSTED_EXACT_PREDEPLOY_ISSUER",
+                    "application_partition_activated": False, "automatic_go": False,
+                    "historical_commit": dual.HISTORY, "historical_tree": dual.HISTORY_TREE,
+                    "future_control": {"current_modules": ["tests/test_current.py"],
+                                       "historical_modules": ["tests/test_history.py"],
+                                       "historical_exact_nodes": [],
+                                       "historical_whole_module_nodes": ["tests/test_history.py::test_whole"]}}
+        counts = counts or {"HISTORICAL": 7, "CURRENT": 7}
         expected = {"repository": dual.REPO, "workflow_path": ".github/workflows/porota-predeploy-v2.yml",
                     "candidate_sha": "c" * 40, "candidate_tree_sha": "d" * 40,
                     "run_id": 712, "run_attempt": 3}
@@ -854,7 +860,8 @@ class SameRunControlProvenanceTests(unittest.TestCase):
             receipt["partitions"].append({
                 "phase": phase, "source_sha": dual.HISTORY if history else expected["candidate_sha"],
                 "source_tree_sha": dual.HISTORY_TREE if history else expected["candidate_tree_sha"],
-                "scope_sha256": dual._scope_digest(plan, phase), "collected": 7, "executed": 7,
+                "scope_sha256": dual._scope_digest(plan, phase),
+                "collected": counts[phase], "executed": counts[phase],
                 "failed": 0, "errors": 0, "skipped": 0, "collected_nodeids_sha256": "1" * 64,
                 "executed_nodeids_sha256": "1" * 64, "status": "PASS"})
         archive = io.BytesIO()
@@ -901,7 +908,7 @@ class SameRunControlProvenanceTests(unittest.TestCase):
             f"{prefix}/git/commits/{expected['candidate_sha']}": {"sha": expected["candidate_sha"],
                                                                    "tree": {"sha": expected["candidate_tree_sha"]}},
             f"{prefix}/contents/{expected['workflow_path']}?ref={trust['main_sha']}": src,
-            f"{prefix}/contents/{dual.POLICY}?ref={expected['candidate_sha']}": content(dual.POLICY, json.dumps(plan).encode()),
+            f"{prefix}/contents/{dual.POLICY}?ref={expected['candidate_sha']}": content(dual.POLICY, plan_bytes if plan_bytes is not None else json.dumps(plan).encode()),
             rp + "/artifacts?per_page=100": {"total_count": 1, "artifacts": [deepcopy(art)]},
             f"{prefix}/actions/artifacts/{art['id']}": art}
         class Client:
@@ -1051,5 +1058,52 @@ class SameRunControlProvenanceTests(unittest.TestCase):
                 client.data[prefix + "/actions/artifacts/991"].update(updated)
                 client.data[rp + "/artifacts?per_page=100"]["artifacts"][0].update(updated)
                 with self.assertRaises(dual.PartitionHold):
+                    self.verify(f)
+                self.assertEqual(client.zip_calls, [991])
+
+    def test_same_run_exact_real_plan_rejects_impossible_denominators_and_null_digest(self):
+        import io
+        import zipfile
+        from scripts import rc6_dual_suite_plan as dual
+
+        # Use the exact reviewed candidate's actual plan bytes, not a
+        # miniature plan or an inferred count of real pytest execution.
+        plan_bytes = (Path(__file__).resolve().parents[1] / dual.POLICY).read_bytes()
+        plan = dual.strict_json(plan_bytes)
+        scope = plan["future_control"]
+        explicit = set(scope["historical_exact_nodes"]) | set(scope["historical_whole_module_nodes"])
+        historical_min = len(explicit) + len(set(scope["historical_modules"]) - {
+            node.split("::", 1)[0] for node in explicit})
+        current_min = len(set(scope["current_modules"]))
+        self.assertEqual((historical_min, current_min), (120, 78))
+        counts = {"HISTORICAL": historical_min, "CURRENT": current_min}
+        positive = self.fixture(plan=plan, counts=counts, plan_bytes=plan_bytes)
+        # Exact lower bounds only: even a shape match must never certify trust.
+        self.assertEqual(self.verify(positive)["status"], "SAME_RUN_REST_AND_BYTES_MATCH_ONLY")
+        cases = (("HISTORICAL", 1), ("HISTORICAL", historical_min - 1),
+                 ("CURRENT", 1), ("CURRENT", current_min - 1),
+                 ("HISTORICAL", 100_001), ("CURRENT", 100_001),
+                 ("HISTORICAL", None), ("CURRENT", None))
+        for phase, count in cases:
+            with self.subTest(phase=phase, count=count):
+                f = self.fixture(plan=plan, counts=counts, plan_bytes=plan_bytes)
+                client, rp, prefix = f[3], f[4], f[6]
+                with zipfile.ZipFile(io.BytesIO(client.raw)) as archive:
+                    receipt = json.loads(archive.read(dual.CONTROL_RECEIPT_FILENAME))
+                part = next(p for p in receipt["partitions"] if p["phase"] == phase)
+                if count is None:
+                    part.update(collected_nodeids_sha256="0" * 64, executed_nodeids_sha256="0" * 64)
+                else:
+                    part.update(collected=count, executed=count)
+                target = io.BytesIO()
+                with zipfile.ZipFile(target, "w") as archive:
+                    archive.writestr(dual.CONTROL_RECEIPT_FILENAME, json.dumps(receipt))
+                # Both authenticated REST projections agree with the new raw
+                # ZIP; these contradictions are within the receipt itself.
+                client.raw = target.getvalue()
+                updated = {"size_in_bytes": len(client.raw), "digest": "sha256:" + hashlib.sha256(client.raw).hexdigest()}
+                client.data[prefix + "/actions/artifacts/991"].update(updated)
+                client.data[rp + "/artifacts?per_page=100"]["artifacts"][0].update(updated)
+                with self.assertRaisesRegex(dual.PartitionHold, "PARTITION_RED"):
                     self.verify(f)
                 self.assertEqual(client.zip_calls, [991])

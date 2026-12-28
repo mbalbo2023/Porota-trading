@@ -24,8 +24,6 @@ from scripts import rc6_dual_suite_plan as dual
 PHASES = ("HISTORICAL", "CURRENT")
 IDENTITY_KEYS = {"repository", "workflow_path", "candidate_sha",
                  "candidate_tree_sha", "run_id", "run_attempt"}
-SCOPE_KEYS = {"current_modules", "historical_modules", "historical_exact_nodes",
-              "historical_whole_module_nodes"}
 # Match the producer's bounded three-file evidence contract. These are the
 # bytes AFTER acquisition/decryption in the independent issuer trust domain.
 SEALED_FILE_LIMITS = {"collected.json": 16 * 1024 * 1024,
@@ -66,53 +64,18 @@ def _identity(expected):
             "CONTROL_ISSUER_IDENTITY_UNVERIFIED")
 
 
-def _unique_strings(values):
-    require(type(values) is list and len(values) <= 100_000
-            and all(type(value) is str and 0 < len(value) <= shards.MAX_NODEID_CHARS
-                    for value in values)
-            and len(values) == len(set(values)),
-            "CONTROL_ISSUER_SCOPE_UNVERIFIED")
-    return set(values)
-
-
 def _node_parts(node):
-    # Split at the first '[' only for a pytest declaration identity; the
-    # unmodified complete node ID is always retained for collection/JUnit
-    # quorum, so parameters cannot be normalized or silently collapsed.
-    base, bracket, _ = node.partition("[")
-    parts = base.split("::")
-    require(len(parts) >= 2 and dual.PATH.fullmatch(parts[0]) is not None
-            and all(part.isidentifier() for part in parts[1:])
-            and (not bracket or node.endswith("]")),
-            "CONTROL_ISSUER_NODE_SCOPE_UNVERIFIED")
-    return parts[0], base
+    try:
+        return dual.control_scope_node_parts(node)
+    except dual.PartitionHold as exc:
+        raise IssuerHold(str(exc)) from None
 
 
 def _scope(plan, trusted_plan_sha256):
-    require(type(plan) is dict and _nonzero_hex(trusted_plan_sha256, dual.DIGEST)
-            and dual.canonical_digest(plan) == trusted_plan_sha256
-            and plan.get("schema") == "rc6.dual-suite-plan.v4"
-            and plan.get("state") == "SOURCE_BRIDGE_HOLD_PROPOSAL"
-            and plan.get("historical_commit") == dual.HISTORY
-            and plan.get("historical_tree") == dual.HISTORY_TREE
-            and plan.get("release_receipt_trust") == "PENDING_TRUSTED_EXACT_PREDEPLOY_ISSUER"
-            and plan.get("application_partition_activated") is False
-            and plan.get("automatic_go") is False,
-            "CONTROL_ISSUER_PLAN_UNVERIFIED")
-    future = plan.get("future_control")
-    require(_exact(future, SCOPE_KEYS), "CONTROL_ISSUER_SCOPE_UNVERIFIED")
-    current, historical, moved, whole = (_unique_strings(future[key]) for key in (
-        "current_modules", "historical_modules", "historical_exact_nodes",
-        "historical_whole_module_nodes"))
-    require(current and historical and not current & historical
-            and all(dual.PATH.fullmatch(module) is not None for module in current | historical)
-            and not moved & whole,
-            "CONTROL_ISSUER_SCOPE_UNVERIFIED")
-    for nodes, modules in ((moved, current), (whole, historical)):
-        for node in nodes:
-            path, base = _node_parts(node)
-            require(path in modules and base == node, "CONTROL_ISSUER_SCOPE_UNVERIFIED")
-    return current, historical, moved, whole
+    try:
+        return dual.control_scope(plan, trusted_plan_sha256)
+    except dual.PartitionHold as exc:
+        raise IssuerHold(str(exc)) from None
 
 
 def _check_node_scope(nodes, phase, scope):
