@@ -1,6 +1,9 @@
 """Observe signed Ubuntu packages and installed tool bytes; never install or authorize."""
 import argparse
+import errno
+import io
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -8,16 +11,30 @@ import platform
 import re
 import signal
 import stat
+import ssl
 import subprocess
 import tempfile
+import tarfile
+import urllib.request
 
 SCHEMA = "rc6.hosted-toolchain-measurement.v1"
 KEYRING = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+# Independently verified exact .deb (Ubuntu published package digest and HTTPS archive
+# bytes) and exact regular data.tar member; this is metadata trust, not runner trust.
+ANCHOR_VERSION = "2023.11.28.1"
+ANCHOR_URL = "https://archive.ubuntu.com/ubuntu/pool/main/u/ubuntu-keyring/ubuntu-keyring_2023.11.28.1_all.deb"
+ANCHOR_DIGEST_URL = "https://packages.ubuntu.com/noble/all/ubuntu-keyring/download"
+ANCHOR_DEB_SIZE = 11124
+ANCHOR_DEB_SHA256 = "36de43b15853ccae0028e9a767613770c704833f82586f28eb262f0311adb8a8"
+ANCHOR_MEMBER = "./usr/share/keyrings/ubuntu-archive-keyring.gpg"
+ANCHOR_KEY_SIZE = 3607
+ANCHOR_KEY_SHA256 = "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31"
+METADATA_SCOPE = "PINNED_UBUNTU_ARCHIVE_METADATA_TOOLCHAIN_ONLY"
 ARCHIVES = (("https://archive.ubuntu.com/ubuntu", "noble"),
             ("https://archive.ubuntu.com/ubuntu", "noble-updates"),
             ("https://security.ubuntu.com/ubuntu", "noble-security"))
 TARGETS = {"util-linux": ("unshare", "setpriv"), "python3.12-minimal": ("python3.12",),
-           "bubblewrap": ("bwrap",)}
+           "openssh-client": ("ssh-keygen",), "bubblewrap": ("bwrap",)}
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+:~_-]{0,127}\Z")
 MAX_DEB = 64 * 1024 * 1024
@@ -52,7 +69,7 @@ def clean_env(work):
             "TMPDIR":str(work),"APT_CONFIG":str(work/"apt.conf"),"GIT_OPTIONAL_LOCKS":"0"}
 
 
-def _run(argv, *, cwd, env, timeout):
+def _run_raw(argv, *, cwd, env, timeout):
     # Do not export package manager stdout/stderr. Terminate the command's
     # process group on timeout, including apt's fetch workers.
     with tempfile.TemporaryFile(dir=cwd) as output:
@@ -70,7 +87,123 @@ def _run(argv, *, cwd, env, timeout):
         require(proc.returncode==0,"COMMAND_FAILED")
         require(output.tell()<=MAX_OUTPUT,"COMMAND_OUTPUT_BOUND")
         output.seek(0)
-        return output.read(MAX_OUTPUT+1).decode("utf-8",errors="strict")
+        return output.read(MAX_OUTPUT+1)
+
+
+def _run(argv, *, cwd, env, timeout):
+    return _run_raw(argv,cwd=cwd,env=env,timeout=timeout).decode("utf-8",errors="strict")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _download_anchor():
+    # No ambient proxy/redirect choices. HTTPS authenticates the origin of the
+    # small download; the independently fixed digest authenticates its bytes.
+    tls=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),_NoRedirect(),
+        urllib.request.HTTPSHandler(context=tls))
+    def timed_out(signum, frame):
+        raise MeasurementHold("HOSTED_TOOLCHAIN_ANCHOR_TIMEOUT")
+    # This CLI calls the downloader synchronously on its main thread. Bound
+    # wall clock as well as per-socket time; the request cannot slow-drip forever.
+    prior=signal.signal(signal.SIGALRM,timed_out)
+    try:
+        signal.setitimer(signal.ITIMER_REAL,30)
+        with opener.open(ANCHOR_URL,timeout=20) as response:
+            require(response.status==200 and response.geturl()==ANCHOR_URL,"ANCHOR_ORIGIN")
+            return response.read(ANCHOR_DEB_SIZE+1)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,prior)
+
+
+def _anchor_data_tar(path, *, cwd, env, timeout):
+    return _run_raw(["/usr/bin/dpkg-deb","--fsys-tarfile",str(path)],cwd=cwd,env=env,timeout=timeout)
+
+
+def prepare_pinned_anchor(work, *, download=_download_anchor, extract=_anchor_data_tar):
+    """Materialize only the independently pinned regular member in a private temp directory."""
+    try:
+        work=work.resolve(strict=True)
+        blob=download()
+        require(isinstance(blob,bytes) and len(blob)==ANCHOR_DEB_SIZE and
+                hashlib.sha256(blob).hexdigest()==ANCHOR_DEB_SHA256,"ANCHOR_PACKAGE_DIGEST")
+        deb=work/"ubuntu-pinned-keyring.deb"
+        with os.fdopen(os.open(deb,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400),"wb") as file:
+            file.write(blob)
+        require(digest_file(deb)==(ANCHOR_DEB_SHA256,ANCHOR_DEB_SIZE),"ANCHOR_PACKAGE_DRIFT")
+        raw=extract(deb,cwd=work,env=clean_env(work),timeout=10)
+        require(isinstance(raw,bytes) and 0<len(raw)<=MAX_OUTPUT,"ANCHOR_TAR_BOUND")
+        with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as archive:
+            members=[member for member in archive.getmembers() if member.name==ANCHOR_MEMBER]
+            require(len(members)==1,"ANCHOR_MEMBER_COUNT")
+            member=members[0]
+            require(member.type==tarfile.REGTYPE and member.uid==member.gid==0 and
+                    member.mode==0o644 and member.size==ANCHOR_KEY_SIZE,"ANCHOR_MEMBER_METADATA")
+            file=archive.extractfile(member)
+            require(file is not None,"ANCHOR_MEMBER_READ")
+            with file:
+                key=file.read(ANCHOR_KEY_SIZE+1)
+            require(len(key)==ANCHOR_KEY_SIZE and hashlib.sha256(key).hexdigest()==ANCHOR_KEY_SHA256,
+                    "ANCHOR_MEMBER_DIGEST")
+        path=work/"ubuntu-pinned-archive-keyring.gpg"
+        with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400),"wb") as file:
+            file.write(key)
+        require(digest_file(path)==(ANCHOR_KEY_SHA256,ANCHOR_KEY_SIZE),"ANCHOR_MEMBER_DRIFT")
+        return path,{"package":{"name":"ubuntu-keyring","version":ANCHOR_VERSION,"architecture":"all",
+                  "url":ANCHOR_URL,"published_digest_url":ANCHOR_DIGEST_URL,"size":ANCHOR_DEB_SIZE,
+                  "sha256":ANCHOR_DEB_SHA256},
+                "member":{"name":ANCHOR_MEMBER,"type":"REGULAR","uid":0,"gid":0,"mode_octal":"0644",
+                          "size":ANCHOR_KEY_SIZE,"sha256":ANCHOR_KEY_SHA256},
+                "runner_keyring_used":False}
+    except MeasurementHold:
+        raise
+    except (OSError,ValueError,TypeError,tarfile.TarError,http.client.HTTPException,subprocess.SubprocessError):
+        raise MeasurementHold("HOSTED_TOOLCHAIN_ANCHOR_UNAVAILABLE") from None
+
+
+def observe_runner_keyring_permissions(*, lstat=lambda path:path.lstat()):
+    # Fixed lexical paths only; do not resolve symlink targets or expose errors.
+    paths=(Path("/"),Path("/usr"),Path("/usr/share"),Path("/usr/share/keyrings"),KEYRING)
+    observations=[]
+    parent_inspected=True
+    for path in paths:
+        row={"path":str(path)}
+        if not parent_inspected:
+            row["error"]="PARENT_NOT_INSPECTED"
+            observations.append(row)
+            continue
+        try:
+            info=lstat(path)
+        except OSError as exc:
+            code=errno.errorcode.get(exc.errno,"OTHER")
+            row.update(error=code if code in {"ENOENT","EACCES","EPERM","ENOTDIR","ELOOP","EIO"} else "OTHER")
+            parent_inspected=False
+        else:
+            mode=info.st_mode
+            kind=("REGULAR" if stat.S_ISREG(mode) else "DIRECTORY" if stat.S_ISDIR(mode) else
+                  "SYMLINK" if stat.S_ISLNK(mode) else "OTHER")
+            violations=[]
+            if path==KEYRING and kind!="REGULAR":
+                violations.append("EXPECTED_REGULAR")
+            elif path!=KEYRING and kind!="DIRECTORY":
+                violations.append("EXPECTED_DIRECTORY")
+            if info.st_uid!=0:
+                violations.append("OWNER_NOT_ROOT")
+            if mode&0o022:
+                violations.append("GROUP_OR_OTHER_WRITABLE")
+            row.update(type=kind,uid=info.st_uid,gid=info.st_gid,mode_octal=f"{stat.S_IMODE(mode):04o}",
+                       violations=violations)
+            parent_inspected=(kind=="DIRECTORY" and not violations)
+        observations.append(row)
+    state=("BLOQUEADO" if any(row.get("violations") for row in observations) else
+           "NO_VERIFICADO" if any("error" in row for row in observations) else "OBSERVED")
+    return {"state":state,"paths":observations,"runtime_trust":"NO_VERIFICADO","used_for_metadata":False}
+
 
 
 def digest_file(path, *, maximum=MAX_DEB):
@@ -189,11 +322,12 @@ def _extracted_binary(root,name):
     return path
 
 
-def measure(work, *, keyring=KEYRING, installed_bin=Path("/usr/bin"), run=_run):
+def measure(work, *, keyring, expected_keyring_sha256=ANCHOR_KEY_SHA256, installed_bin=Path("/usr/bin"), run=_run):
     """No install, no sudo, no execution of the candidate package binaries."""
     try:
         work=work.resolve(strict=True)
         keyring_sha,_=digest_file(keyring,maximum=4*1024*1024)
+        require(keyring_sha==expected_keyring_sha256,"ANCHOR_MEMBER_DRIFT")
         isolated_apt(work,keyring)
         env=clean_env(work)
         def cmd(argv,timeout=30,cwd=work):
@@ -236,9 +370,9 @@ def measure(work, *, keyring=KEYRING, installed_bin=Path("/usr/bin"), run=_run):
                     require(installed_hash==archive_hash,"INSTALLED_BINARY_DRIFT")
                 measured[binary]={"archive_sha256":archive_hash,"installed_sha256":installed_hash}
             packages[name]={"version":version,"architecture":"amd64","deb_sha256":expected,
-                            "binaries":measured}
+                            "deb_size":size,"binaries":measured}
         require(digest_file(keyring,maximum=4*1024*1024)[0]==keyring_sha,"KEYRING_DRIFT")
-        for name in ("util-linux","python3.12-minimal"):
+        for name in (name for name in TARGETS if name!="bubblewrap"):
             require(installed_version(name)==packages[name]["version"],"INSTALLED_PACKAGE_DRIFT")
             for binary, measured in packages[name]["binaries"].items():
                 require(digest_file(installed_bin/binary)[0]==measured["installed_sha256"],"INSTALLED_BINARY_DRIFT")
@@ -252,15 +386,11 @@ def measure(work, *, keyring=KEYRING, installed_bin=Path("/usr/bin"), run=_run):
 
 
 def gate_host(work,coordinates):
-    # Runner's provisioned trusted keyring is the explicit trust anchor, not
-    # an assertion that the host itself was cryptographically attested.
     os_release=Path("/etc/os-release").read_text()
     require(re.search(r'^ID="?ubuntu"?$',os_release,re.M) is not None
             and re.search(r'^VERSION_ID="?24\.04"?$',os_release,re.M) is not None
             and platform.machine()=="x86_64" and os.getuid()==os.geteuid()!=0
             and os.getgid()==os.getegid()!=0 and 0 not in os.getgroups(),"RUNNER_PLATFORM")
-    keyring=KEYRING.lstat()
-    require(stat.S_ISREG(keyring.st_mode) and keyring.st_uid==0 and not keyring.st_mode&0o022,"KEYRING_PERMISSIONS")
     env=clean_env(work)
     require(_run(["/usr/bin/dpkg","--print-architecture"],cwd=work,env=env,timeout=10).strip()=="amd64","ARCH")
     root=Path(__file__).resolve().parents[1]
@@ -274,17 +404,23 @@ def main():
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
     coordinates={}
+    evidence={"measurement_scope":METADATA_SCOPE,"runner_keyring_permissions":{"state":"NO_VERIFICADO","runtime_trust":"NO_VERIFICADO","used_for_metadata":False}}
     try:
         coordinates=context(os.environ)
         with tempfile.TemporaryDirectory(prefix="rc6-toolchain-") as directory:
             work=Path(directory)
             gate_host(work,coordinates)
-            result=measure(work)
+            evidence["runner_keyring_permissions"]=observe_runner_keyring_permissions()
+            keyring,receipt=prepare_pinned_anchor(work)
+            evidence["metadata_anchor"]=receipt
+            result=measure(work,keyring=keyring)
+            require(result["ubuntu_keyring_sha256"]==ANCHOR_KEY_SHA256,"ANCHOR_MEMBER_DRIFT")
         code=0
     except (MeasurementHold,OSError,ValueError,subprocess.SubprocessError) as exc:
         reason=str(exc) if isinstance(exc,MeasurementHold) else "HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
         result={"schema":SCHEMA,"state":"BLOQUEADO","reason":reason,"automatic_go":False,"release_authority":False}
         code=2
+    result.update(evidence)
     result.update(coordinates)
     try:
         with args.output.open("x",encoding="utf-8") as file:

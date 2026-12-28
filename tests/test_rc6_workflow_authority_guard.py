@@ -30,14 +30,7 @@ def repo(tmp_path):
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
     for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES,
-                 "ops/policy/rc6-rotation-provider-pin-v1.json",
-                 "scripts/rc6_rotation_local_binding.py",
-                 "scripts/rc6_rotation_security_precheck.py",
-                 "scripts/rc6_rotation_guest_inventory.py",
-                 "scripts/rc6_host_credential_rotation.py",
-                 "scripts/rc6_genesis_launcher_authority.py",
-                 "scripts/porota_actions_host.py",
-                 "tests/test_rc6_rotation_local_binding.py"):
+                 *guard.LOCAL_BINDING_FILES):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
@@ -746,7 +739,7 @@ def test_production_role_migration_rejects_missing_extension_and_alias_reentry(r
                                       "guest-command", "extra-job", "wrong-pin-file",
                                       "credential-in-isolation", "credential-in-report",
                                       "approval-pin-removal", "permission-escalation",
-                                      "drop-workflow-extension", "drop-extension-only", "repin"])
+                                      "drop-workflow-extension", "drop-extension-only", "helper-drift", "repin"])
 def test_local_provider_binding_cannot_expand_authority(repo, mutation):
     manifest_path = repo / "ops/policy/retired-workflows.json"
     manifest = json.loads(manifest_path.read_text())
@@ -775,6 +768,9 @@ def test_local_provider_binding_cannot_expand_authority(repo, mutation):
         edit(repo, LOCAL_BINDING, lambda d: d["jobs"].update({"unknown": {}}))
     elif mutation == "wrong-pin-file":
         p = repo / "ops/policy/rc6-rotation-provider-pin-v1.json"
+        p.write_bytes(p.read_bytes() + b" ")
+    elif mutation == "helper-drift":
+        p = repo / "scripts/rc6_hosted_binding_toolchain.py"
         p.write_bytes(p.read_bytes() + b" ")
     elif mutation == "drop-workflow-extension":
         manifest.pop(LOCAL_EXTENSION)

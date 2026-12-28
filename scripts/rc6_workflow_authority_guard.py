@@ -115,11 +115,11 @@ CONTROL_HOSTED_FILES = (
     "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
     "scripts/rc6_control_partition_issuer.py", "tests/test_rc6_control_partition_runner.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "0008d287bb6b3697545fb686a73350b3ea6b2c33318ff062ba35ebf48fe5015c"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "c2a9e40e0ac179e3dd29c27f29a47e68664a91c111ee2ccf60c89776477835a7"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "13b91789f1b8a4b4237e0da61624afcb3ed19a189763b6e8e6d2b0199c59ef5e"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "75bbf92359f6fbdfec55613acf3de4e3f72d9b991d08e93fb9fda3f413b6bc1b"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -129,6 +129,8 @@ LOCAL_BINDING_FILES = (
     ".github/workflows/rc6-security-local-provider-binding-readonly.yml",
     "ops/policy/rc6-rotation-provider-pin-v1.json",
     "scripts/rc6_rotation_local_binding.py",
+    "scripts/rc6_hosted_binding_toolchain.py",
+    "scripts/rc6_hosted_toolchain_measurement.py",
     "scripts/rc6_rotation_metadata_observer.py",
     "scripts/rc6_rotation_security_precheck.py",
     "scripts/rc6_rotation_guest_inventory.py",
@@ -137,7 +139,7 @@ LOCAL_BINDING_FILES = (
     "scripts/porota_actions_host.py",
     "tests/test_rc6_rotation_local_binding.py",
 )
-SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "81d857c91eabc4125870133876aabf631f3cbd86d554aa72d4063b190ea2bddd"
+SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "e262ff543b801eb755869fe9e35de2f77ae76f33512714176e64b4b4020c4031"
 LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c"
 
 COMPACT_JOBS = {

@@ -292,6 +292,123 @@ time.sleep(10)
         time.sleep(2.7)
         self.assertFalse((out / "timeout-daemon-escaped").exists())
 
+    def collect_phase(self, **kwargs):
+        return runner.collect_control_partition(**{
+            "phase": "CURRENT", "plan": self.plan,
+            "trusted_plan_sha256": dual.canonical_digest(self.plan),
+            "expected": self.expected, "collector_job_id": 987,
+            "source_root": self.source, "evidence_parent": self.evidence,
+            "trusted_plugin_pins": self.pins, "namespace_tool_pins": self.namespace_pins(),
+            **kwargs})
+
+    def test_collector_only_seals_actual_collection_without_trust(self):
+        try:
+            pins = self.namespace_pins()
+            self.namespace_probe(pins)
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+            if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
+                self.fail("actual Linux namespace canary required but setup failed")
+            with self.assertRaises(runner.RunnerHold):
+                self.collect_phase(namespace_tool_pins={})
+            return
+        proof = self.collect_phase()
+        self.assertEqual(proof["status"], "LOCAL_CONTROL_COLLECTION_SEAL_ONLY")
+        self.assertEqual(proof["identity"], self.expected)
+        self.assertEqual(proof["collector_job_id"], 987)
+        self.assertEqual(proof["phase"], "CURRENT")
+        self.assertEqual(proof["collected"], 3)
+        self.assertEqual(proof["trusted_provenance"], "NO_VERIFICADO")
+        self.assertTrue(proof["namespace_drain_observed"])
+        for flag in ("independent_collection_certified", "physical_custody_certified",
+                     "artifact_admission", "release_authority", "runtime_authority", "automatic_go"):
+            self.assertIs(proof[flag], False)
+        self.assertNotIn("test_values", json.dumps(proof))
+        evidence = Path(proof["local_evidence_dir"])
+        path = evidence / "collected.json"
+        self.assertEqual({p.name for p in evidence.iterdir()}, {"collected.json"})
+        self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
+        self.assertEqual(proof["file_sha256"], {"collected.json": hashlib.sha256(path.read_bytes()).hexdigest()})
+        self.assertEqual(json.loads(path.read_bytes()), shards.manifest(
+            self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_collector_seals_historical_scope_not_candidate_identity(self):
+        try:
+            pins = self.namespace_pins()
+            self.namespace_probe(pins)
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+            if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
+                self.fail("actual Linux namespace canary required but setup failed")
+            with self.assertRaises(runner.RunnerHold):
+                self.collect_phase(phase="HISTORICAL", namespace_tool_pins={})
+            return
+        candidate = self.expected.copy()
+        # Both historical tests would fail if run rather than collected.
+        self.write(HISTORY, "def test_whole(): raise AssertionError('collection only')\n")
+        self.commit()
+        historical_sha = self.expected["candidate_sha"]
+        historical_tree = self.expected["candidate_tree_sha"]
+        self.expected = candidate
+        self.plan.update(historical_commit=historical_sha, historical_tree=historical_tree)
+        with patch.object(dual, "HISTORY", historical_sha), patch.object(dual, "HISTORY_TREE", historical_tree):
+            proof = self.collect_phase(phase="HISTORICAL")
+            self.assertEqual(proof["scope_sha256"], dual._scope_digest(self.plan, "HISTORICAL"))
+        self.assertEqual(proof["identity"], candidate)
+        self.assertEqual(proof["source_sha"], historical_sha)
+        self.assertEqual(proof["source_tree_sha"], historical_tree)
+        self.assertNotEqual(proof["source_sha"], proof["identity"]["candidate_sha"])
+        path = Path(proof["local_evidence_dir"]) / "collected.json"
+        self.assertEqual(json.loads(path.read_bytes()), shards.manifest(
+            historical_sha, historical_tree, [HISTORY + "::test_whole", MOVED]))
+        self.assertIs(proof["independent_collection_certified"], False)
+
+    def test_collection_requires_explicit_job_identity_and_namespace_never_falls_back(self):
+        for options in ({"collector_job_id": 0}, {"collector_job_id": True},
+                        {"expected": {**self.expected, "candidate_tree_sha": "f" * 40}},
+                        {"namespace_tool_pins": None}, {"namespace_tool_pins": {}},
+                        {"trusted_plan_sha256": "f" * 64}):
+            with self.subTest(options=options), self.assertRaises(runner.RunnerHold):
+                self.collect_phase(**options)
+            self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_missing_forged_or_red_collection_never_seals(self):
+        valid = shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES)
+        forged_source = shards.manifest("f" * 40, self.expected["candidate_tree_sha"], NODES)
+        forged_scope = shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], [*NODES, MOVED])
+        foreign = shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], [*NODES, "tests/test_foreign.py::test_foreign"])
+        missing_module = shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES[1:])
+        for label, document, exit_code, extra in (
+                ("missing", None, 0, False), ("source", forged_source, 0, False),
+                ("scope", forged_scope, 0, False), ("foreign", foreign, 0, False),
+                ("missing-module", missing_module, 0, False),
+                ("valid-but-red", valid, 1, False), ("extra", valid, 0, True)):
+            def fake(root, selected, plugin_root, pins, evidence, work, *, collect, namespace_tool_pins):
+                self.assertTrue(collect)
+                self.assertIsNotNone(namespace_tool_pins)
+                if document is not None:
+                    p = evidence / "collected.json"
+                    p.write_text(json.dumps(document))
+                    p.chmod(0o600)
+                if extra:
+                    (evidence / "extra").touch(mode=0o600)
+                return exit_code
+            with self.subTest(label=label), patch.object(runner, "_run_pytest", side_effect=fake), self.assertRaises(runner.RunnerHold):
+                self.collect_phase()
+            self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_existing_execution_rejects_collection_nonzero_even_with_matching_manifest(self):
+        def fake(root, selected, plugin_root, pins, evidence, work, *, collect, namespace_tool_pins):
+            self.assertTrue(collect, "execution must not start after collector RED")
+            path = evidence / "collected.json"
+            path.write_text(json.dumps(shards.manifest(self.expected["candidate_sha"], self.expected["candidate_tree_sha"], NODES)))
+            path.chmod(0o600)
+            return 1
+        with patch.object(runner, "_run_pytest", side_effect=fake), self.assertRaisesRegex(
+                runner.RunnerHold, "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE"):
+            self.run_phase(namespace_tool_pins=self.namespace_pins())
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

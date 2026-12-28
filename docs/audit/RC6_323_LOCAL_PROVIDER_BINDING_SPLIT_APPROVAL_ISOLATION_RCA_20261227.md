@@ -234,3 +234,54 @@ No workflow, real credentials, administrative setting, repo or guest changed.
 The exact current script raw SHA256 for guard integration replaces the initial
 split script pin with `3b1950322554be5f18099963f5bf08de24a96200b3747f02f2d632f4ddd86de6`.
 Workflow and other prior pins unchanged. Terminal HOLD79 unchanged.
+
+## Pre-credential verified hosted package setup (approval v4)
+
+The earlier isolation step assumed bwrap was preinstalled, and the hosted
+observation actually held at KEYRING_PERMISSIONS. This fix requires exact
+independently approved package observations, including openssh-client's signed
+archive and installed ssh-keygen, and pins the Ubuntu archive keyring from
+the reviewed independent anchor. An observed archive hash is not runtime
+authority. The administrative approval pin remains absent, workflow unchanged,
+and successful binding still ends HOLD79. No credential is accepted before
+the actual isolated probe.
+
+The setup uses isolated signed APT metadata and downloads and extracts exactly
+pinned .deb bytes without installation scripts; current runner keyring is not
+an anchor. Existing bwrap must be exact root:root 0755 and is never replaced;
+only if absent, the helper installs the exact verified binary through a fixed
+sudo install command, never setuid. SSH binary is verified but never installed
+or replaced. Setup's child environment is scrubbed; actual isolation and
+rechecked binary/approval pins remain mandatory before credentials. This is
+not a claim of physical runner custody, network isolation of ordinary checkout
+or hosted success. No environment/secret/host access was used in testing.
+The shared approved_binary and install_bwrap_if_absent functions can be reused
+for an independently approved synthetic hosted canary; this patch does not
+change the canary or activate it. Failed metadata/anchor/download/identity/
+permission/probe is HOLD, not a fallback or loosened check.
+
+Dependencies: exact reviewed independent observer commit
+00d88f88d635378942ae9b4b1d60394b6e90ca78; integrate through the existing
+LOCAL_BINDING_FILES extension (add scripts/rc6_hosted_binding_toolchain.py,
+and include scripts/rc6_hosted_toolchain_measurement.py dependency; update
+its overlapping measurement extension pin separately). Existing tests path
+is unchanged; no new partition/catalog test path. Recompute canonical
+extension digests and exact current source inventories at integration. Do not
+reuse any v3 external approval or self-assert pins. Future approval must include
+ubuntu_keyring_sha256 and toolchain_packages exact archive/package rows from
+independently reviewed hosted observation and existing run/time/provider/
+lease/policy evidence. No external approval pin is provisioned here.
+
+Focal RED two failures, no skip/error, XML
+6c335838ceb48e8901c772465e636288d12215569997865eddfd9a9bd8565005.
+Focal GREEN 35 passed, no skip/error, XML
+27e7f7605b4e0a1442eac360fa57fefcaa2e3d376cacc0644d87a9bc5d6ce96e.
+Both were synthetic; no actual apt/sudo/guest/network executed.
+The 30 new parameterized nodes were then consolidated into the existing
+test module without modifying their assertions (only removed redundant
+imports); final collection succeeded, collection receipt
+e9a8c7b531b7dd51f1e29de6fd91b6904176d484a2d51369ab1cd7446a4cbb85.
+Final raw hashes:
+helper 697f43092fca7343c41543f67dc727b8de584d6deb0dc3d25ca530959fa2c5f8;
+binding 933382114f559c7350492f3951bd18ed6280c2f677426347a6cf596042477383;
+tests 1308fbd6feb17a33348465ab5de6f3831a98b3de252b8aafab4343f3a5d44948.
