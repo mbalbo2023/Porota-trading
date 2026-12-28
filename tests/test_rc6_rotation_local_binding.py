@@ -46,6 +46,12 @@ def approved_request(now=None):
         "mutex_group": "rc6-unified-paper-deploy", "cancel_in_progress": False,
         "namespace_tool_sha256": {name: hashlib.sha256(name.encode()).hexdigest() for name in ("unshare","bwrap","setpriv")},
         "python_sha256": "d" * 64, "ssh_keygen_sha256": "e" * 64,
+        "ubuntu_keyring_sha256": local.toolchain.measurement.ANCHOR_KEY_SHA256,
+        "toolchain_packages": {
+            "bubblewrap": {"version":"1.2.3","architecture":"amd64","deb_sha256":"a"*64,"deb_size":123,
+                "binaries":{"bwrap":{"archive_sha256":hashlib.sha256(b"bwrap").hexdigest(),"installed_sha256":None}}},
+            "openssh-client": {"version":"1.2.3","architecture":"amd64","deb_sha256":"b"*64,"deb_size":124,
+                "binaries":{"ssh-keygen":{"archive_sha256":"e"*64,"installed_sha256":"e"*64}}}},
         "external_evidence": {k: hashlib.sha256(k.encode()).hexdigest() for k in local.EXTERNAL_EVIDENCE}}
 
 
@@ -257,6 +263,7 @@ def prepared_binding(env, client, *, values=True):
 
 
 def mock_exchange(monkeypatch):
+    monkeypatch.setattr(local, "prepare_binding_toolchain", Mock())
     proc = Mock(side_effect=lambda req, mode, values=None: local.PROBE_RESULT if mode == "probe" else synthetic_binding())
     monkeypatch.setattr(local, "isolated_exchange", proc)
     direct = Mock(side_effect=AssertionError("outer process must never call private-key helper"))
@@ -569,3 +576,197 @@ def test_policy_followup_metadata_cli_missing_bypass_no_production_output(env, t
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "LOCAL_PROVIDER_BINDING_UNVERIFIED_HOLD"
     assert result["automatic_go"] is False
+
+
+# Pre-credential signed package setup; synthetic transport only.
+def test_setup_must_precede_probe_and_never_receive_secret_or_token(env,monkeypatch):
+    temp=prepared_binding(env,FixtureREST(),values=False)
+    order=[]
+    monkeypatch.setattr(local,"prepare_binding_toolchain",lambda req:order.append("setup"),raising=False)
+    monkeypatch.setattr(local,"isolated_exchange",lambda req,mode:order.append(mode) or local.PROBE_RESULT)
+    assert local.isolation(temp)==temp["RC6_LOCAL_ISOLATION_SHA256"]
+    assert order==["setup","probe"]
+
+
+def test_rejected_setup_never_probes(env,monkeypatch):
+    temp=prepared_binding(env,FixtureREST(),values=False)
+    def reject(req):
+        raise local.BindingHold("synthetic setup rejected")
+    monkeypatch.setattr(local,"prepare_binding_toolchain",reject,raising=False)
+    probe=Mock(return_value=local.PROBE_RESULT)
+    monkeypatch.setattr(local,"isolated_exchange",probe)
+    with pytest.raises(local.BindingHold):
+        local.isolation(temp)
+    probe.assert_not_called()
+
+
+def package_request(env):
+    return local.approval(env)
+
+
+@pytest.mark.parametrize("mutation", ["keyring", "size", "version", "arch", "new-key", "archive-pin", "installed-pin"])
+def test_v4_approval_package_projection_exact(env,mutation):
+    req=json.loads(env[local.APPROVAL_JSON])
+    row=req["toolchain_packages"]["bubblewrap"]
+    if mutation=="keyring":req["ubuntu_keyring_sha256"]="a"*64
+    elif mutation=="size":row["deb_size"]=True
+    elif mutation=="version":row["version"]="bad;command"
+    elif mutation=="arch":row["architecture"]="arm64"
+    elif mutation=="new-key":row["unexpected"]="self-asserted"
+    elif mutation=="archive-pin":row["binaries"]["bwrap"]["archive_sha256"]="a"*64
+    elif mutation=="installed-pin":row["binaries"]["bwrap"]["installed_sha256"]="a"*64
+    with pytest.raises(local.BindingHold):
+        local.approval(with_approval(env,req))
+
+
+class AptFixture:
+    def __init__(self, *, mutation=None):
+        import hashlib
+        self.archive=b"synthetic exact .deb bytes"
+        self.binary=b"synthetic bwrap binary bytes"
+        self.sha=hashlib.sha256(self.archive).hexdigest()
+        self.row={"version":"1.2.3","architecture":"amd64","deb_sha256":self.sha,"deb_size":len(self.archive),
+                  "binaries":{"bwrap":{"archive_sha256":hashlib.sha256(self.binary).hexdigest(),"installed_sha256":None}}}
+        self.mutation=mutation
+        self.calls=[]
+
+    def __call__(self,argv,*,timeout=30,cwd=None):
+        self.calls.append(argv)
+        if argv[0]=="/usr/bin/apt-cache":
+            sha="f"*64 if self.mutation=="metadata" else self.sha
+            return f"Package: bubblewrap\nVersion: 1.2.3\nArchitecture: amd64\nFilename: pool/b/bubblewrap.deb\nSize: {len(self.archive)}\nSHA256: {sha}"
+        elif argv[:2]==["/usr/bin/apt-get","download"]:
+            (cwd/"bubblewrap.deb").write_bytes(self.archive+b"x" if self.mutation=="archive" else self.archive)
+            return ""
+        elif argv[:2]==["/usr/bin/dpkg-deb","-f"]:
+            arch="arm64" if self.mutation=="architecture" else "amd64"
+            return f"Package: bubblewrap\nVersion: 1.2.3\nArchitecture: {arch}"
+        elif argv[:2]==["/usr/bin/dpkg-deb","-x"]:
+            dst=Path(argv[-1])/"usr"/"bin"
+            dst.mkdir(parents=True)
+            target=dst/"bwrap"
+            if self.mutation=="symlink":
+                target.symlink_to("/bin/false")
+            else:
+                target.write_bytes(self.binary+b"x" if self.mutation=="binary" else self.binary)
+            return ""
+        raise AssertionError("unapproved command")
+
+
+@pytest.mark.parametrize("mutation",[None,"metadata","archive","architecture","symlink","binary"])
+def test_exact_signed_metadata_archive_and_binary_without_install(tmp_path,mutation):
+    tc=local.toolchain
+    cmd=AptFixture(mutation=mutation)
+    if mutation is None:
+        path=tc.approved_binary(tmp_path,"bubblewrap","bwrap",cmd.row,cmd)
+        assert path.read_bytes()==cmd.binary
+    else:
+        with pytest.raises(ValueError):
+            tc.approved_binary(tmp_path,"bubblewrap","bwrap",cmd.row,cmd)
+    assert not any("sudo" in " ".join(argv) or "install" in argv for argv in cmd.calls)
+
+
+def test_install_only_absent_file_fixed_command_and_mode(tmp_path,monkeypatch):
+    import stat
+    from types import SimpleNamespace
+    tc=local.toolchain
+    mode=SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0)
+    class Target:
+        def __init__(self,absent):self.absent=absent
+        def lstat(self):
+            if self.absent:raise FileNotFoundError
+            return mode
+        def __str__(self):return "/usr/bin/bwrap"
+    monkeypatch.setattr(tc,"ROOT_BIN",SimpleNamespace(lstat=lambda:mode))
+    monkeypatch.setattr(tc,"Path",lambda _:SimpleNamespace(lstat=lambda:mode))
+    source=tmp_path/"exact";source.write_bytes(b"test binary")
+    pin=tc.measurement.digest_file(source)[0]
+    cmd=Mock(return_value="")
+    root=Mock();monkeypatch.setattr(tc,"root_tool",root)
+    target=Target(True);monkeypatch.setattr(tc,"BWRAP",target)
+    tc.install_bwrap_if_absent(source,pin,cmd)
+    cmd.assert_called_once_with(["/usr/bin/sudo","-n","/usr/bin/install","-T","-o","root","-g","root",
+        "-m","0755","--",str(source),"/usr/bin/bwrap"],timeout=20)
+    root.assert_called_once_with(target,pin,expected_mode=0o755)
+    target.absent=False;cmd.reset_mock();root.side_effect=tc.ToolchainHold("mismatched existing")
+    with pytest.raises(tc.ToolchainHold):tc.install_bwrap_if_absent(source,pin,cmd)
+    cmd.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,uid,gid", [(0o4755,0,0),(0o775,0,0),(0o755,1,0),(0o755,0,1),(0o700,0,0)])
+def test_root_tool_rejects_setuid_writable_wrong_owner_or_mode(monkeypatch,mode,uid,gid):
+    import stat
+    from types import SimpleNamespace
+    tc=local.toolchain
+    path=SimpleNamespace(lstat=lambda:SimpleNamespace(st_mode=stat.S_IFREG|mode,st_uid=uid,st_gid=gid))
+    verify=Mock(return_value=("a"*64,10));monkeypatch.setattr(tc.measurement,"digest_file",verify)
+    with pytest.raises(tc.ToolchainHold):tc.root_tool(path,"a"*64,expected_mode=0o755)
+    verify.assert_not_called()
+
+
+def expected_anchor(m):
+    return {"package":{"name":"ubuntu-keyring","version":m.ANCHOR_VERSION,"architecture":"all",
+        "url":m.ANCHOR_URL,"published_digest_url":m.ANCHOR_DIGEST_URL,"size":m.ANCHOR_DEB_SIZE,
+        "sha256":m.ANCHOR_DEB_SHA256},
+        "member":{"name":m.ANCHOR_MEMBER,"type":"REGULAR","uid":0,"gid":0,"mode_octal":"0644",
+        "size":m.ANCHOR_KEY_SIZE,"sha256":m.ANCHOR_KEY_SHA256},"runner_keyring_used":False}
+
+
+@pytest.mark.parametrize("mutation",[None,"runner-keyring","bad-receipt","wrong-pin","drift"])
+def test_pinned_anchor_no_host_keyring_fallback(env,tmp_path,monkeypatch,mutation):
+    tc=local.toolchain;m=tc.measurement;req=package_request(env)
+    path=tmp_path/"ubuntu-pinned-archive-keyring.gpg"
+    receipt=expected_anchor(m)
+    if mutation=="runner-keyring":path=m.KEYRING
+    elif mutation=="bad-receipt":receipt["runner_keyring_used"]=True
+    elif mutation=="wrong-pin":req["ubuntu_keyring_sha256"]="f"*64
+    monkeypatch.setattr(m,"prepare_pinned_anchor",Mock(return_value=(path,receipt)))
+    observed=m.ANCHOR_KEY_SHA256 if mutation!="drift" else "f"*64
+    checker=Mock(return_value=(observed,m.ANCHOR_KEY_SIZE));monkeypatch.setattr(m,"digest_file",checker)
+    if mutation is None:
+        assert tc.pinned_anchor(tmp_path,req)==path
+        checker.assert_called_once_with(path,maximum=4*1024*1024)
+    else:
+        with pytest.raises(tc.ToolchainHold):tc.pinned_anchor(tmp_path,req)
+        if mutation in {"runner-keyring","bad-receipt","wrong-pin"}:checker.assert_not_called()
+
+
+@pytest.mark.parametrize("mutation",[None,"ssh-version","ssh-archive","keyring-drift"])
+def test_prepare_order_no_ambient_token_no_alternate_install(env,tmp_path,monkeypatch,mutation):
+    tc=local.toolchain;m=tc.measurement;req=package_request(env)
+    anchor=tmp_path/"ubuntu-pinned-archive-keyring.gpg"
+    monkeypatch.setattr(m,"gate_host",Mock())
+    monkeypatch.setattr(tc,"pinned_anchor",Mock(return_value=anchor))
+    apt=Mock();monkeypatch.setattr(m,"isolated_apt",apt)
+    order=[]
+    def run(argv,**kwargs):
+        order.append(tuple(argv))
+        assert kwargs["env"]==m.clean_env(tmp_path)
+        assert not any(name in kwargs["env"] for name in (*local.LEGACY_NAMES,"GH_TOKEN","GITHUB_TOKEN"))
+        if argv[0]=="/usr/bin/dpkg-query":
+            ver="9.9" if mutation=="ssh-version" else req["toolchain_packages"]["openssh-client"]["version"]
+            return f"install ok installed\tamd64\t{ver}"
+        return ""
+    monkeypatch.setattr(m,"_run",run)
+    def extract(work,name,binary,row,cmd):
+        order.append(("extract",name,binary))
+        if mutation=="ssh-archive" and name=="openssh-client":raise tc.ToolchainHold("wrong signed bytes")
+        return work/binary
+    monkeypatch.setattr(tc,"approved_binary",extract)
+    root=Mock(side_effect=lambda path,pin:order.append(("root_tool",str(path))))
+    monkeypatch.setattr(tc,"root_tool",root)
+    install=Mock(side_effect=lambda src,pin,cmd:order.append(("fixed-install",str(src))))
+    monkeypatch.setattr(tc,"install_bwrap_if_absent",install)
+    keysha=m.ANCHOR_KEY_SHA256 if mutation!="keyring-drift" else "f"*64
+    monkeypatch.setattr(m,"digest_file",Mock(return_value=(keysha,m.ANCHOR_KEY_SIZE)))
+    if mutation is None:
+        tc.prepare(req,tmp_path)
+        apt.assert_called_once_with(tmp_path,anchor)
+        assert order[0]==("/usr/bin/apt-get","update")
+        assert ("extract","openssh-client","ssh-keygen") in order
+        assert ("extract","bubblewrap","bwrap") in order
+        assert order.index(("extract","openssh-client","ssh-keygen")) < order.index(("extract","bubblewrap","bwrap")) < order.index(("fixed-install",str(tmp_path/"bwrap")))
+        install.assert_called_once()
+    else:
+        with pytest.raises(tc.ToolchainHold):tc.prepare(req,tmp_path)
+        install.assert_not_called()

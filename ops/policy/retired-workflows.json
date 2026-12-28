@@ -3046,10 +3046,10 @@
       ".github/workflows/rc6-control-provenance-canary-readonly.yml": "56e92f178eb5247b8ccd01d544e16880a09df8bc5bb3bcb6f99d37772cd53484",
       "scripts/rc6_control_partition_issuer.py": "5333d138a122cf1fc46d5f80bd8fe818c1d25281f3963d2a1674a64829e28689",
       "scripts/rc6_control_partition_namespace.py": "70ebb0868feef7e003f01d549b26e0d66a1ea90c5c1a85b731874ec97b4eaad5",
-      "scripts/rc6_control_partition_runner.py": "29e26ca7066206e619609586eb924c9f4449ca983d877e39017eb7aa4d2b7fe1",
+      "scripts/rc6_control_partition_runner.py": "9e39b200106f4347eb7751931a61a95f05a3e84f2fa2ee12fdbb45f3f8a2e9f1",
       "scripts/rc6_control_provenance_canary.py": "d5d98b7155b7b82b2d26894daf6f7326c13c3dfaac13c3c32289eaac218081c1",
       "scripts/rc6_control_provenance_hosted.py": "91f4208b7ae2ed62c110da7a42871604d19e8749eab20cea6a3b583e6142db20",
-      "tests/test_rc6_control_partition_runner.py": "f55b96a721041cc3432f20be55930ab947079affacf119a6c6b1fdaabab045f3"
+      "tests/test_rc6_control_partition_runner.py": "a53e7c5c16962e270bb6f7dd05e48bd23b45925e425629eddd729c4acc0d6444"
     },
     "previous_revision_sha256": "fb2e13c5595ba5482c46f4bd5b1e1d566ca283cf6996bf816c3bc0eb8f2f0040",
     "reason": "Post-merge manual synthetic hosted canary only, v2 collector/issuer/wire commitments, terminal release HOLD, no host or real evidence transfer.",
@@ -3064,11 +3064,13 @@
       "scripts/porota_actions_host.py": "341ae84700a044e2994a7d01f0895db943992f69f6cff2e8ce55acb792644a40",
       "scripts/rc6_genesis_launcher_authority.py": "488942e92b6ce85c4547891d614dab6f3eefaa9bc0dbdad79ab1ff4122eebe7b",
       "scripts/rc6_host_credential_rotation.py": "3aad1543bb200b14c5baffe87a282d09db73650511c4b7027f09f0f88d0c13a9",
+      "scripts/rc6_hosted_binding_toolchain.py": "697f43092fca7343c41543f67dc727b8de584d6deb0dc3d25ca530959fa2c5f8",
+      "scripts/rc6_hosted_toolchain_measurement.py": "135e27cd1476462637b1c4c945b6b449f0ff29e2106a6a339eb60c129db8f323",
       "scripts/rc6_rotation_guest_inventory.py": "9133b7ae1e8379fcd9aea6375363beaf439980e399c81be3a78ca59be0274af9",
-      "scripts/rc6_rotation_local_binding.py": "3b1950322554be5f18099963f5bf08de24a96200b3747f02f2d632f4ddd86de6",
+      "scripts/rc6_rotation_local_binding.py": "933382114f559c7350492f3951bd18ed6280c2f677426347a6cf596042477383",
       "scripts/rc6_rotation_metadata_observer.py": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
       "scripts/rc6_rotation_security_precheck.py": "66ca73bd16234ae002fc78d78f1381858a99d9f10e46c49b12d9c70265971009",
-      "tests/test_rc6_rotation_local_binding.py": "2331a6db818199abaf486af24e289ed703f05afa6159277f18a65e29a8fdccf3"
+      "tests/test_rc6_rotation_local_binding.py": "1308fbd6feb17a33348465ab5de6f3831a98b3de252b8aafab4343f3a5d44948"
     },
     "guest_access": false,
     "path": ".github/workflows/rc6-security-local-provider-binding-readonly.yml",
@@ -3084,8 +3086,8 @@
     "previous_ci_sha256": "cbb48aca16cc821548f888caf844daa3bfd203c144be227b2a35e3306f039788",
     "current_ci_sha256": "6d5920c9a05d04098c6df23ec6ddca153966ea4908eaab41fda35301456748d1",
     "files_sha256": {
-      "scripts/rc6_hosted_toolchain_measurement.py": "5d1dfca0ec28412ba6c50162dbffd59fbb1f2d0027dcbef76d61846ebd2c0f24",
-      "tests/test_rc6_hosted_toolchain_measurement.py": "5b3fe1806675da7bcd54337c95a33e19f12992e64b2d8c114e66d0ceaf5c174f"
+      "scripts/rc6_hosted_toolchain_measurement.py": "135e27cd1476462637b1c4c945b6b449f0ff29e2106a6a339eb60c129db8f323",
+      "tests/test_rc6_hosted_toolchain_measurement.py": "507bb369f504b66adc49cc1bdd78c85a9176038077a0eac0edf135955c3058dd"
     },
     "role": "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD",
     "automatic_go": false,

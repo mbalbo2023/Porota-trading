@@ -13,9 +13,9 @@ def h(raw):
 
 class FakeRunner:
     versions={"util-linux":"2.39.3-9ubuntu6.3", "python3.12-minimal":"3.12.3-1ubuntu0.8",
-              "bubblewrap":"0.9.0-1ubuntu0.1"}
+              "bubblewrap":"0.9.0-1ubuntu0.1","openssh-client":"1:9.6p1-3ubuntu13.8"}
     tools={"util-linux":{"unshare":b"unshare-fixture","setpriv":b"setpriv-fixture"},
-           "python3.12-minimal":{"python3.12":b"python-fixture"},"bubblewrap":{"bwrap":b"bwrap-fixture"}}
+           "python3.12-minimal":{"python3.12":b"python-fixture"},"bubblewrap":{"bwrap":b"bwrap-fixture"},"openssh-client":{"ssh-keygen":b"ssh-keygen-fixture"}}
 
     def __init__(self, defect=None):
         self.calls=[]
@@ -65,7 +65,7 @@ def setup(tmp_path):
     work=tmp_path/"work";work.mkdir()
     keyring=tmp_path/"keyring.gpg";keyring.write_bytes(b"keyring fixture")
     installed=tmp_path/"installed";installed.mkdir()
-    for name in ("util-linux","python3.12-minimal"):
+    for name in ("util-linux","python3.12-minimal","openssh-client"):
         for tool,bytes_ in FakeRunner.tools[name].items():
             (installed/tool).write_bytes(bytes_)
     return work,keyring,installed
@@ -74,11 +74,13 @@ def setup(tmp_path):
 def test_authenticated_metadata_archive_bytes_and_extracted_installed_match(tmp_path):
     work,keyring,installed=setup(tmp_path)
     fake=FakeRunner()
-    result=m.measure(work,keyring=keyring,installed_bin=installed,run=fake)
+    result=m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),installed_bin=installed,run=fake)
     assert result["state"]=="OBSERVED" and result["automatic_go"] is False
     assert result["release_authority"] is False and result["ubuntu_keyring_sha256"]==h(keyring.read_bytes())
     assert set(result["packages"])==set(fake.versions)
     assert result["packages"]["util-linux"]["binaries"]["unshare"]["installed_sha256"]==h(b"unshare-fixture")
+    assert result["packages"]["openssh-client"]["binaries"]["ssh-keygen"]["installed_sha256"]==h(b"ssh-keygen-fixture")
+    assert result["packages"]["openssh-client"]["deb_size"]==len(b"openssh-client")
     assert result["packages"]["bubblewrap"]["binaries"]["bwrap"]["installed_sha256"] is None
     for call in fake.calls:
         assert "install" not in call and "sudo" not in call
@@ -96,7 +98,7 @@ def test_drift_and_untrusted_archive_fail_closed(tmp_path,defect):
     if defect=="installed":
         (installed/"setpriv").write_bytes(b"wrong")
     with pytest.raises(m.MeasurementHold):
-        m.measure(work,keyring=keyring,installed_bin=installed,run=FakeRunner(defect))
+        m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),installed_bin=installed,run=FakeRunner(defect))
 
 
 def test_exact_context_rejects_unprotected_or_retry():
@@ -117,3 +119,165 @@ def test_package_metadata_rejects_size_arch_and_missing_hash():
                     base.replace("SHA256: ","Missing: "),base.replace("pool/a/b.deb","pool/../b.deb")):
         with pytest.raises(m.MeasurementHold):
             m.package_metadata(altered,"bubblewrap","1.0")
+
+
+def anchor_fixture(monkeypatch, defect=None):
+    import io
+    import tarfile
+    blob=b"official-package-fixture"
+    key=b"archive-key-fixture"
+    monkeypatch.setattr(m,"ANCHOR_DEB_SIZE",len(blob))
+    monkeypatch.setattr(m,"ANCHOR_DEB_SHA256",h(blob))
+    monkeypatch.setattr(m,"ANCHOR_KEY_SIZE",len(key))
+    monkeypatch.setattr(m,"ANCHOR_KEY_SHA256",h(key))
+    buffer=io.BytesIO()
+    with tarfile.open(fileobj=buffer,mode="w") as archive:
+        entry=tarfile.TarInfo(m.ANCHOR_MEMBER)
+        entry.uid=1 if defect=="owner" else 0
+        entry.gid=0
+        entry.mode=0o666 if defect=="mode" else 0o644
+        payload=key if defect!="member-hash" else b"X"*len(key)
+        entry.size=len(payload)
+        if defect=="symlink":
+            entry.type=tarfile.SYMTYPE
+            entry.linkname="/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+            entry.size=0
+        archive.addfile(entry,io.BytesIO(payload) if entry.isfile() else None)
+        if defect=="duplicate":
+            archive.addfile(entry,io.BytesIO(payload))
+    def download():
+        return b"X"*len(blob) if defect=="package-hash" else blob
+    def extract(path,*,cwd,env,timeout):
+        assert path.read_bytes()==blob
+        assert cwd==path.parent and timeout<=30 and "GITHUB_TOKEN" not in env
+        return buffer.getvalue()
+    return key,download,extract
+
+
+def test_anchor_is_exact_private_member_not_runner_keyring(tmp_path,monkeypatch):
+    key,download,extract=anchor_fixture(monkeypatch)
+    path,receipt=m.prepare_pinned_anchor(tmp_path,download=download,extract=extract)
+    assert path.parent==tmp_path and path!=m.KEYRING and not path.is_symlink()
+    assert path.read_bytes()==key and path.stat().st_mode&0o777==0o400
+    assert receipt["member"]["sha256"]==h(key)
+    assert receipt["package"]["sha256"]==h(download())
+    assert receipt["runner_keyring_used"] is False
+    assert receipt["package"]["published_digest_url"].startswith("https://packages.ubuntu.com/")
+
+
+@pytest.mark.parametrize("defect",["package-hash","member-hash","owner","mode","symlink","duplicate"])
+def test_anchor_rejects_tampered_package_or_member(tmp_path,monkeypatch,defect):
+    _,download,extract=anchor_fixture(monkeypatch,defect=defect)
+    with pytest.raises(m.MeasurementHold):
+        m.prepare_pinned_anchor(tmp_path,download=download,extract=extract)
+    assert not (tmp_path/"ubuntu-pinned-archive-keyring.gpg").exists()
+
+
+def test_runner_diagnostic_is_bounded_without_following_links():
+    import stat
+    from types import SimpleNamespace
+    def fake_lstat(path):
+        if path==m.KEYRING:
+            return SimpleNamespace(st_mode=stat.S_IFLNK|0o777,st_uid=0,st_gid=0)
+        return SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0)
+    result=m.observe_runner_keyring_permissions(lstat=fake_lstat)
+    assert result["state"]=="BLOQUEADO"
+    assert result["used_for_metadata"] is False
+    assert result["runtime_trust"]=="NO_VERIFICADO"
+    assert result["paths"][-1]=={"path":str(m.KEYRING),"type":"SYMLINK","uid":0,"gid":0,"mode_octal":"0777",
+                                "violations":["EXPECTED_REGULAR","GROUP_OR_OTHER_WRITABLE"]}
+    assert len(result["paths"])==5
+
+
+def test_runner_diagnostic_missing_does_not_guess_or_expose_error():
+    import errno
+    def fake_lstat(path):
+        raise OSError(errno.ENOENT, "private detail")
+    result=m.observe_runner_keyring_permissions(lstat=fake_lstat)
+    assert result["state"]=="NO_VERIFICADO"
+    assert result["runtime_trust"]=="NO_VERIFICADO"
+    assert "private detail" not in str(result)
+    assert result["paths"][0]["error"]=="ENOENT"
+    assert all(p["error"]=="PARENT_NOT_INSPECTED" for p in result["paths"][1:])
+
+
+def test_anchor_production_pins_exact():
+    assert m.ANCHOR_DEB_SIZE==11124
+    assert m.ANCHOR_DEB_SHA256=="36de43b15853ccae0028e9a767613770c704833f82586f28eb262f0311adb8a8"
+    assert m.ANCHOR_KEY_SIZE==3607
+    assert m.ANCHOR_KEY_SHA256=="80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31"
+
+
+def test_ssh_keygen_is_in_exact_installed_target_set():
+    assert m.TARGETS["openssh-client"]==("ssh-keygen",)
+
+
+@pytest.mark.parametrize("failure",[False,True])
+def test_cli_uses_only_pinned_anchor_preserves_host_diagnostic(tmp_path,monkeypatch,failure):
+    import json
+    import sys
+    output=tmp_path/"receipt.json"
+    observed={"state":"BLOQUEADO","paths":[],"runtime_trust":"NO_VERIFICADO","used_for_metadata":False}
+    marker={"runner_keyring_used":False,"package":{"sha256":m.ANCHOR_DEB_SHA256}}
+    monkeypatch.setattr(sys,"argv",["measure","--output",str(output)])
+    monkeypatch.setattr(m,"context",lambda env:{"source_sha":"a"*40,"run_id":10,"run_attempt":1})
+    monkeypatch.setattr(m,"gate_host",lambda work,coordinates:None)
+    monkeypatch.setattr(m,"observe_runner_keyring_permissions",lambda:observed)
+    monkeypatch.setattr(m,"prepare_pinned_anchor",lambda work:(work/"private.gpg",marker))
+    def fake_measure(work,*,keyring):
+        assert keyring==work/"private.gpg" and keyring!=m.KEYRING
+        if failure:
+            raise m.MeasurementHold("HOSTED_TOOLCHAIN_COMMAND_FAILED")
+        return {"schema":m.SCHEMA,"state":"OBSERVED","automatic_go":False,
+                "release_authority":False,"ubuntu_keyring_sha256":m.ANCHOR_KEY_SHA256}
+    monkeypatch.setattr(m,"measure",fake_measure)
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    result=json.loads(output.read_bytes())
+    assert exc.value.code==(2 if failure else 0)
+    assert result["state"]==("BLOQUEADO" if failure else "OBSERVED")
+    assert result["runner_keyring_permissions"]==observed
+    assert result["metadata_anchor"]==marker
+    assert result["measurement_scope"]==m.METADATA_SCOPE
+    assert result["automatic_go"] is False and result["release_authority"] is False
+
+
+def test_runner_diagnostic_never_traverses_rejected_parent():
+    import stat
+    from types import SimpleNamespace
+    calls=[]
+    def fake_lstat(path):
+        calls.append(path)
+        if path==Path("/usr"):
+            return SimpleNamespace(st_mode=stat.S_IFLNK|0o777,st_uid=0,st_gid=0)
+        return SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0)
+    result=m.observe_runner_keyring_permissions(lstat=fake_lstat)
+    assert calls==[Path("/"),Path("/usr")]
+    assert result["state"]=="BLOQUEADO"
+    assert all(p["error"]=="PARENT_NOT_INSPECTED" for p in result["paths"][2:])
+
+
+def test_measure_refuses_unpinned_key_before_apt(tmp_path):
+    work,keyring,installed=setup(tmp_path)
+    fake=FakeRunner()
+    with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_ANCHOR_MEMBER_DRIFT"):
+        m.measure(work,keyring=keyring,installed_bin=installed,run=fake)
+    assert not fake.calls and not (work/"sources.list").exists()
+
+
+@pytest.mark.parametrize("defect",["ssh-bytes","ssh-version"])
+def test_ssh_keygen_installed_bytes_and_version_fail_closed(tmp_path,defect):
+    work,keyring,installed=setup(tmp_path)
+    fake=FakeRunner()
+    if defect=="ssh-bytes":
+        (installed/"ssh-keygen").write_bytes(b"tampered")
+        runner=fake
+    else:
+        def runner(argv, *, cwd, env, timeout):
+            out=fake(argv,cwd=cwd,env=env,timeout=timeout)
+            if Path(argv[0]).name=="dpkg-query" and argv[-1]=="openssh-client" and sum(
+                    a[0]==argv[0] and a[-1]=="openssh-client" for a in fake.calls)>1:
+                return "install ok installed\tamd64\t9.9\n"
+            return out
+    with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_INSTALLED_(BINARY|PACKAGE)_DRIFT"):
+        m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),installed_bin=installed,run=runner)

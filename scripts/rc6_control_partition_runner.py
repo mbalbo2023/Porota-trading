@@ -265,6 +265,109 @@ def _directory_mode(path, identity, mode):
         os.close(fd)
 
 
+def _phase_source_context(source_root, evidence_parent, selected, plan,
+                          trusted_plugin_pins, namespace_tool_pins):
+    root, parent = _directory(source_root), _directory(evidence_parent)
+    info = parent.stat()
+    require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+            and root != parent and root not in parent.parents,
+            "CONTROL_RUNNER_PRIVATE_EVIDENCE_REQUIRED")
+    _check_source(root, selected, plan)
+    if namespace_tool_pins is not None:
+        # The exact checkout is mounted readonly, INCLUDING .git for
+        # historical controls. Require a sterile detached clone with no
+        # persisted Git transport or credential config. Check names only;
+        # never read/log possibly sensitive values. Not a secret scanner.
+        config_names = _git(root, "config", "--local", "--no-includes", "--name-only", "--list")
+        require(not any(name.lower().startswith(("http.", "credential.", "url.",
+                                                 "remote.", "include.", "includeif.",
+                                                 "core.sshcommand"))
+                        for name in config_names.splitlines()),
+                "CONTROL_NAMESPACE_CHECKOUT_CONFIG_UNVERIFIED")
+    plugin_root = _plugin_root(trusted_plugin_pins)
+    return root, parent, plugin_root
+
+
+def _discard_evidence(evidence, identity):
+    if evidence is not None and identity is not None:
+        # Never chmod/delete a substituted path; leave it to sandbox disposal.
+        with suppress(OSError, RunnerHold):
+            _directory_mode(evidence, identity, 0o700)
+            _same_directory(evidence, identity)
+            shutil.rmtree(evidence)
+
+
+def collect_control_partition(*, phase, plan, trusted_plan_sha256, expected,
+                              collector_job_id, source_root, evidence_parent,
+                              trusted_plugin_pins, namespace_tool_pins):
+    """Collect and seal one phase, without executing its tests or granting trust.
+
+    Run this entrypoint only in the separately acquired collector domain,
+    never with issuer credentials. The expected identity and collector job ID
+    are caller claims to be independently verified by the future custodian.
+    A well-formed local sealed manifest is not an authenticated independent
+    anchor. This function neither transfers it nor accepts it as authority.
+    Explicit pinned namespace tools are mandatory; no local-only fallback.
+    """
+    evidence = evidence_identity = None
+    try:
+        require(os.getuid() == os.geteuid() != 0 and os.getgid() == os.getegid() != 0
+                and 0 not in os.getgroups(), "CONTROL_RUNNER_UNPRIVILEGED_REQUIRED")
+        require(type(collector_job_id) is int and collector_job_id > 0,
+                "CONTROL_COLLECTION_JOB_ID_REQUIRED")
+        require(type(namespace_tool_pins) is dict,
+                "CONTROL_COLLECTION_NAMESPACE_REQUIRED")
+        selected = phase_selection(plan=plan, expected=expected,
+                                   trusted_plan_sha256=trusted_plan_sha256, phase=phase)
+        root, parent, plugin_root = _phase_source_context(
+            source_root, evidence_parent, selected, plan,
+            trusted_plugin_pins, namespace_tool_pins)
+        namespace.verify_tools(namespace_tool_pins)
+        evidence = Path(tempfile.mkdtemp(prefix="rc6-control-collection-", dir=parent))
+        initial = evidence.lstat()
+        evidence_identity = (initial.st_dev, initial.st_ino)
+        with tempfile.TemporaryDirectory(prefix="rc6-control-scratch-", dir=parent) as scratch:
+            code = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence,
+                               Path(scratch), collect=True, namespace_tool_pins=namespace_tool_pins)
+            require(type(code) is int and code == 0, "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE")
+            _check_source(root, selected, plan)
+            _same_directory(evidence, evidence_identity)
+            require({p.name for p in evidence.iterdir()} == {"collected.json"},
+                    "CONTROL_COLLECTION_EVIDENCE_UNEXPECTED")
+            path = evidence / "collected.json"
+            raw = _read_regular(path, MAX_MANIFEST_BYTES, private=True)
+            collected = shards._validate_manifest(dual.strict_json(raw))
+            require((collected["source_sha"], collected["source_tree_sha"]) ==
+                    (selected["source_sha"], selected["source_tree_sha"]),
+                    "CONTROL_RUNNER_COLLECTION_IDENTITY_UNVERIFIED")
+            issuer._check_node_scope(collected["nodeids"], phase,
+                                     issuer._scope(plan, trusted_plan_sha256))
+            digest = hashlib.sha256(raw).hexdigest()
+        _same_directory(evidence, evidence_identity)
+        require({p.name for p in evidence.iterdir()} == {"collected.json"},
+                "CONTROL_COLLECTION_EVIDENCE_UNEXPECTED")
+        _read_regular(path, MAX_MANIFEST_BYTES, private=True, seal_digest=digest)
+        _directory_mode(evidence, evidence_identity, 0o500)
+        return {"status": "LOCAL_CONTROL_COLLECTION_SEAL_ONLY", "identity": dict(expected),
+                "collector_job_id": collector_job_id, "phase": phase,
+                "source_sha": selected["source_sha"], "source_tree_sha": selected["source_tree_sha"],
+                "scope_sha256": selected["scope_sha256"], "plan_sha256": trusted_plan_sha256,
+                "collection_exit_code": code, "collected": len(collected["nodeids"]),
+                "collection_sha256": collected["collection_sha256"],
+                "file_sha256": {"collected.json": digest}, "local_evidence_dir": str(evidence),
+                "trusted_provenance": "NO_VERIFICADO", "independent_collection_certified": False,
+                "namespace_drain_observed": True, "isolated_output_sealed": True,
+                "network_isolation_certified": False, "physical_custody_certified": False,
+                "artifact_admission": False, "release_authority": False,
+                "runtime_authority": False, "automatic_go": False}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+            RecursionError, subprocess.SubprocessError) as exc:
+        _discard_evidence(evidence, evidence_identity)
+        if isinstance(exc, RunnerHold):
+            raise
+        raise RunnerHold("CONTROL_COLLECTION_EVIDENCE_UNVERIFIED") from None
+
+
 def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                           source_root, evidence_parent, trusted_collection,
                           trusted_plugin_pins, namespace_tool_pins=None):
@@ -289,31 +392,19 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 (selected["source_sha"], selected["source_tree_sha"]),
                 "CONTROL_RUNNER_COLLECTION_IDENTITY_UNVERIFIED")
         issuer._check_node_scope(anchor["nodeids"], phase, issuer._scope(plan, trusted_plan_sha256))
-        root, parent = _directory(source_root), _directory(evidence_parent)
-        info = parent.stat()
-        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
-                and root != parent and root not in parent.parents,
-                "CONTROL_RUNNER_PRIVATE_EVIDENCE_REQUIRED")
-        _check_source(root, selected, plan)
-        if namespace_tool_pins is not None:
-            # The exact checkout is mounted readonly, INCLUDING .git for
-            # historical controls. Require a sterile detached clone with no
-            # persisted Git transport or credential config. Check names only;
-            # never read/log possibly sensitive values. Not a secret scanner.
-            config_names = _git(root, "config", "--local", "--no-includes", "--name-only", "--list")
-            require(not any(name.lower().startswith(("http.", "credential.", "url.",
-                                                     "remote.", "include.", "includeif.",
-                                                     "core.sshcommand"))
-                            for name in config_names.splitlines()),
-                    "CONTROL_NAMESPACE_CHECKOUT_CONFIG_UNVERIFIED")
-        plugin_root = _plugin_root(trusted_plugin_pins)
+        root, parent, plugin_root = _phase_source_context(
+            source_root, evidence_parent, selected, plan,
+            trusted_plugin_pins, namespace_tool_pins)
         evidence = Path(tempfile.mkdtemp(prefix="rc6-control-proof-", dir=parent))
         initial = evidence.lstat()
         evidence_identity = (initial.st_dev, initial.st_ino)
         with tempfile.TemporaryDirectory(prefix="rc6-control-scratch-", dir=parent) as scratch:
             work = Path(scratch)
-            _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=True,
-                        namespace_tool_pins=namespace_tool_pins)
+            collection_exit_code = _run_pytest(
+                root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=True,
+                namespace_tool_pins=namespace_tool_pins)
+            require(type(collection_exit_code) is int and collection_exit_code == 0,
+                    "CONTROL_RUNNER_COLLECTION_RED_OR_INCOMPLETE")
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
             collected = _manifest(evidence / "collected.json")
@@ -358,13 +449,7 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 "artifact_admission": False, "runtime_authority": False, "automatic_go": False}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, subprocess.SubprocessError) as exc:
-        if evidence is not None and evidence_identity is not None:
-            # Never chmod/delete a substituted path: leave it for disposal
-            # of the outer sandbox.
-            with suppress(OSError, RunnerHold):
-                _directory_mode(evidence, evidence_identity, 0o700)
-                _same_directory(evidence, evidence_identity)
-                shutil.rmtree(evidence)
+        _discard_evidence(evidence, evidence_identity)
         if isinstance(exc, RunnerHold):
             raise
         raise RunnerHold("CONTROL_RUNNER_EVIDENCE_UNVERIFIED") from None

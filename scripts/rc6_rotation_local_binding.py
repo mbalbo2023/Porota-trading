@@ -20,6 +20,7 @@ import stat
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -28,6 +29,7 @@ from scripts import rc6_rotation_metadata_observer as metadata
 from scripts import rc6_rotation_security_precheck as precheck
 from scripts import rc6_host_credential_rotation as rotation
 from scripts import rc6_control_partition_namespace as namespace
+from scripts import rc6_hosted_binding_toolchain as toolchain
 
 REPO = metadata.REPO
 WORKFLOW_PATH = ".github/workflows/rc6-security-local-provider-binding-readonly.yml"
@@ -121,7 +123,7 @@ def validate_workflow_contract(doc):
     require(rotation.canonical_digest(doc) == rotation.canonical_digest(_expected_workflow()))
 
 
-APPROVAL_SCHEMA = "rc6.rotation.local-binding-approval.v3"
+APPROVAL_SCHEMA = "rc6.rotation.local-binding-approval.v4"
 APPROVAL_JSON = "RC6_LOCAL_APPROVAL_JSON"
 APPROVAL_PIN = "RC6_LOCAL_APPROVAL_SHA256"
 APPROVAL_FIELDS = frozenset({"schema", "repository", "operation", "owner_issue", "owner_id",
@@ -129,14 +131,14 @@ APPROVAL_FIELDS = frozenset({"schema", "repository", "operation", "owner_issue",
     "main_sha", "main_tree_sha", "workflow_id", "workflow_sha256", "provider_pin_sha256",
     "run_number", "run_attempt", "environment_id", "branch_policy_id", "environment_policy_sha256", "issued_at_utc",
     "expires_at_utc", "mutex_group", "cancel_in_progress", "namespace_tool_sha256",
-    "python_sha256", "ssh_keygen_sha256", "external_evidence"})
+    "python_sha256", "ssh_keygen_sha256", "ubuntu_keyring_sha256", "toolchain_packages", "external_evidence"})
 EXTERNAL_EVIDENCE = {"owner_exclusive_lease", "provider_pin_review", "protected_environment_review",
                      "namespace_toolchain_review"}
 MAX_APPROVAL = 16 * 1024
 MAX_SECRET_INPUT = 192 * 1024
 SECRET_INPUT_SCHEMA = "rc6.rotation.local-binding-stdin.v1"
-META_SCHEMA = "rc6.rotation.local-binding-metadata.v3"
-BINDING_SCHEMA = "rc6.rotation.local-binding-run.v3"
+META_SCHEMA = "rc6.rotation.local-binding-metadata.v4"
+BINDING_SCHEMA = "rc6.rotation.local-binding-run.v4"
 ENV_POLICY_SCHEMA = "rc6.rotation.production-environment-policy.v1"
 PROBE_RESULT = {"state": "LOCAL_BINDING_NETWORK_NAMESPACE_MATCH_ONLY", "credential_received": False,
                 "automatic_go": False}
@@ -244,6 +246,10 @@ def approval(env, *, now=None):
                                                 *req["namespace_tool_sha256"].values()))
             and len(set(req["external_evidence"].values())) == len(EXTERNAL_EVIDENCE)
             and rotation.canonical_digest(req) == pin)
+    try:
+        toolchain.validate_package_pins(req)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        raise BindingHold("LOCAL_PROVIDER_BINDING_TOOLCHAIN_APPROVAL_UNVERIFIED") from None
     clock = datetime.now(timezone.utc) if now is None else now
     issued, expires = rotation.timestamp(req["issued_at_utc"]), rotation.timestamp(req["expires_at_utc"])
     require(rotation.timestamp(req["owner_lease_updated_at_utc"]) <= issued <= clock < expires
@@ -405,6 +411,17 @@ def validate_binding(result, pin):
     return result
 
 
+def prepare_binding_toolchain(req):
+    # Called only by the approved pre-secret isolation stage. The signed
+    # public-package setup is gone before the real network namespace probe.
+    try:
+        with tempfile.TemporaryDirectory(prefix="rc6-binding-toolchain-") as directory:
+            toolchain.prepare(req, Path(directory))
+        verify_toolchain(req)
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+        raise BindingHold("LOCAL_PROVIDER_BINDING_TOOLCHAIN_UNVERIFIED") from None
+
+
 def verify_toolchain(req):
     require(os.getuid() == os.geteuid() != 0 and os.getgid() == os.getegid() != 0
             and 0 not in os.getgroups())
@@ -493,6 +510,8 @@ def isolation(env):
     require(not any(env.get(key) for key in (*LEGACY_NAMES, "GH_TOKEN", "GITHUB_TOKEN")))
     req = approval(env)
     meta = verified_metadata(env, req)
+    prepare_binding_toolchain(req)
+    require(rotation.canonical_digest(approval(env)) == rotation.canonical_digest(req))
     require(rotation.canonical_digest(isolated_exchange(req, "probe")) == rotation.canonical_digest(PROBE_RESULT))
     require(rotation.canonical_digest(approval(env)) == rotation.canonical_digest(req))
     return isolation_digest(req, meta)
