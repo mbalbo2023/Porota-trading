@@ -71,7 +71,7 @@ markdown-it-py==4.2.0
 mccabe==0.7.0
 mdurl==0.1.2
 mmh3==5.3.0
-msgpack==1.0.2
+msgpack==1.2.3
 multidict==6.9.1
 multitasking==0.0.13
 narwhals==2.26.0
