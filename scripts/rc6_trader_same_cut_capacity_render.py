@@ -53,18 +53,24 @@ def global_inventory(c, cut):
     instant = utc_microseconds(cut)
     reject(c, "SELECT 1 FROM paper_positions WHERE source IS NOT 'PRODUCTION_PAPER' AND status='OPEN' LIMIT 1")
 
-    def count(table, active, domain):
+    def count(table, active, domain, terminal):
+        terminal_params = ",".join("?" for _ in terminal)
         reject(c, f"""SELECT 1 FROM {table} WHERE ({domain}) AND (
-          status IS NULL OR status NOT IN (?, 'CLOSED') OR opened_at IS NULL
+          status IS NULL OR status NOT IN (?, {terminal_params}) OR opened_at IS NULL
           OR rc6_instant_us(opened_at)>?
           OR (closed_at IS NOT NULL AND (rc6_instant_us(closed_at)>?
               OR rc6_instant_us(closed_at)<rc6_instant_us(opened_at)))
-          OR (status=? AND closed_at IS NOT NULL) OR (status='CLOSED' AND closed_at IS NULL)
-          ) LIMIT 1""", (active, instant, instant, active))
+          OR (status=? AND closed_at IS NOT NULL)
+          OR (status IN ({terminal_params}) AND closed_at IS NULL)
+          ) LIMIT 1""", (active, *terminal, instant, instant, active, *terminal))
         return c.execute(f"SELECT COUNT(*) FROM {table} WHERE ({domain}) AND status=?", (active,)).fetchone()[0]
 
-    spot = count("paper_positions", "OPEN", "source='PRODUCTION_PAPER'")
-    futures = count("paper_future_positions", "ACTIVE", "1")
+    # cd_spot_ledger.cancel_open_paper_position writes CANCELLED_ADMIN and
+    # closed_at without a sale. Its terminal parent does not occupy an OPEN
+    # slot. This is a capacity count, not evidence of cancellation authority
+    # or economics; keep that status confined to the native spot domain.
+    spot = count("paper_positions", "OPEN", "source='PRODUCTION_PAPER'", ("CLOSED", "CANCELLED_ADMIN"))
+    futures = count("paper_future_positions", "ACTIVE", "1", ("CLOSED",))
     # Match unpaid event-derived occupancy to each specific parent, not merely
     # its aggregate, which could hide cancelling orphan/missing events.
     reject(c, """SELECT 1 FROM paper_family_lifecycle WHERE family='FCI' AND (

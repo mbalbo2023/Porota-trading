@@ -1226,6 +1226,56 @@ def test_provider_elf_observation_successor_exact_and_non_authorizing(repo):
     assert receipt["automatic_go"] is False and receipt["stage"]=="SOURCE_BRIDGE_HOLD"
 
 
+@pytest.mark.parametrize("defect", ["missing_successor", "prior_pin", "loader_admit", "mutated_bytes"])
+def test_provider_raw_tag_successor_rejects_authority_or_drift(repo, defect):
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    name = guard.PROVIDER_ELF_RAW_TAG_SUCCESSOR
+    prior = manifest[guard.PROVIDER_ELF_SUCCESSOR]
+    row = manifest[name]
+    assert row["prior_files_sha256"] == {p: prior["files_sha256"][p] for p in
+                                            (guard.PROVIDER_ELF_SCRIPT, guard.PROVIDER_ELF_TEST)}
+    assert row["loader_compatibility"] is False and row["artifact_admission"] is False
+    assert guard.verify(repo)["stage"] == "SOURCE_BRIDGE_HOLD"
+    if defect == "missing_successor":
+        del manifest[name]
+    elif defect == "prior_pin":
+        row["prior_files_sha256"][guard.PROVIDER_ELF_SCRIPT] = "0" * 64
+    elif defect == "loader_admit":
+        row["loader_compatibility"] = True
+    else:
+        p = repo / guard.PROVIDER_ELF_SCRIPT
+        p.write_bytes(p.read_bytes() + b"\n# unreviewed\n")
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match="PROVIDER_ELF_(RAW_TAG_SUCCESSOR_INVALID|SOURCE_BYTES_DRIFT)"):
+        guard.verify(repo)
+
+
+@pytest.mark.parametrize("defect", ["missing", "prior_pin", "extra_download", "causal_claim", "bytes"])
+def test_signed_elf_differential_successor_is_static_only(repo, defect):
+    path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(path.read_text())
+    name = guard.SIGNED_ELF_DIFFERENTIAL_SUCCESSOR
+    row = manifest[name]
+    assert row["prior_files_sha256"] == manifest[guard.P0AB_SOURCE_REVISION]["measurement"]["current_sha256"]
+    assert row["additional_download"] is False and row["transformation_cause_verified"] is False
+    assert guard.verify(repo)["automatic_go"] is False
+    if defect == "missing":
+        del manifest[name]
+    elif defect == "prior_pin":
+        row["prior_files_sha256"][guard.P0AB_MEASUREMENT_PATHS[0]] = "0" * 64
+    elif defect == "extra_download":
+        row["additional_download"] = True
+    elif defect == "causal_claim":
+        row["transformation_cause_verified"] = True
+    else:
+        p = repo / guard.P0AB_MEASUREMENT_PATHS[0]
+        p.write_bytes(p.read_bytes() + b"\n# unreviewed\n")
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match="SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_INVALID|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
+        guard.verify(repo)
+
+
 @pytest.mark.parametrize("defect", ["unprotected","wrong_runner","job_auth","job_env","new_timeout",
     "step_token","step_fatal","step_budget","exec_payload","fetch_payload","cli_args","wrong_module",
     "output_dir","overwrite","upload_token","upload_fatal","missing_step","extra_quorum"])

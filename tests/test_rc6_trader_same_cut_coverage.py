@@ -61,12 +61,27 @@ def evaluate(plans, source, browser):
                                    expected_release_sha=SHA, expected_release_tree=TREE)
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_coverage_shape_never_asserts_unobserved_paper_ledger_zero(corrupt):
+    plans, source, browser = fixture()
+    if corrupt:
+        browser.pop()
+    result = evaluate(plans, source, browser)
+    assert result["state"] == ("BLOQUEADO" if corrupt else "CONTRACT_COVERAGE_MATCHED")
+    assert result["real_orders_sent"] is None
+    assert result["ledger_state"] == "NO_VERIFICADO"
+    assert result["validator_real_orders_sent"] == 0
+    assert result["schema"] == "rc6.trader-same-cut-coverage.v2"
+
+
 def assert_blocked(plans, source, browser):
     result = evaluate(plans, source, browser)
     assert result["state"] == "BLOQUEADO"
     assert result["reason"] != "MATCHED"
     assert result["runtime_state"] == result["universal_sql_state"] == "NO_VERIFICADO"
-    assert result["real_orders_sent"] == 0
+    assert result["real_orders_sent"] is None
+    assert result["ledger_state"] == "NO_VERIFICADO"
+    assert type(result["validator_real_orders_sent"]) is int and result["validator_real_orders_sent"] == 0
     return result
 
 
@@ -81,7 +96,9 @@ def test_valid_scope_counts_only_never_runtime_authority():
     assert result["visible_rows"] == 46 and result["sampled_rows"] == 26
     assert result["details_opened"] == 20
     assert result["row_fields_matched"] == 92 and result["detail_fields_matched"] == 70
-    assert result["real_orders_sent"] == 0 and type(result["real_orders_sent"]) is int
+    assert result["real_orders_sent"] is None
+    assert result["ledger_state"] == "NO_VERIFICADO"
+    assert type(result["validator_real_orders_sent"]) is int and result["validator_real_orders_sent"] == 0
     exported = json.dumps(result)
     for s in ("main-table", "/riesgo/posiciones", "receipt-table", SHA, "1" * 64):
         assert s not in exported

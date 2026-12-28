@@ -18,6 +18,7 @@ import re
 import select
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -70,6 +71,14 @@ MAX_DATA_TAR=32*1024*1024
 MAX_MEMBERS=20000
 MAX_RECEIPT=32*1024
 MAX_MEMBER=16*1024*1024
+# The differential is purposely a small ELF64 little-endian x86-64 census,
+# not a loader/emulator or an executable/policy admission check.
+MAX_ELF_PROGRAMS=128
+MAX_ELF_SECTIONS=256
+MAX_ELF_NAME_TABLE=64*1024
+MAX_ELF_NAME=128
+MAX_ELF_SEGMENT_HASH_BYTES=4*MAX_MEMBER
+FIXED_ELF_SECTIONS=frozenset({".note.gnu.build-id",".text",".rodata",".data",".dynamic",".dynsym",".dynstr"})
 # Only fixed internal reason labels; subprocess output and arbitrary errors
 # never appear in a receipt.
 SAFE_REASONS=frozenset("HOSTED_TOOLCHAIN_"+code for code in (
@@ -150,7 +159,135 @@ def _bounded_data_tar(deb,*,cwd,env,timeout):
         proc.stdout.close()
 
 
-def _members(raw,name):
+def _elf_require(ok):
+    measurement.require(ok,"ELF_STATIC_SHAPE")
+
+
+def _elf_digest(value):
+    return hashlib.sha256(json.dumps(value,separators=(",",":"),ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _static_tool_elf(raw):
+    """Fixed-header static digest census. No loader, raw output or trust claim.
+
+    Unsupported or ambiguous shapes remain HOLD. Program segments may overlap
+    by design; total hashed bytes are bounded independently. Names and ELF
+    metadata contribute to aggregates; only fixed section names, hashes and the
+    GNU Build-ID leave this function. These are byte observations, not signatures.
+    """
+    _elf_require(type(raw) is bytes and 64<=len(raw)<=MAX_MEMBER)
+    ident,kind,machine,version,_entry,phoff,shoff,_flags,ehsize,phsize,phnum,shsize,shnum,shstr=struct.unpack_from("<16sHHIQQQIHHHHHH",raw)
+    _elf_require(ident[:7]==b"\x7fELF\x02\x01\x01" and kind in (2,3) and machine==62 and version==1
+        and ehsize==64 and phsize==56 and shsize==64 and 1<=phnum<=MAX_ELF_PROGRAMS
+        and 2<=shnum<=MAX_ELF_SECTIONS and 1<=shstr<shnum
+        and 64<=phoff<=len(raw)-phnum*phsize and 64<=shoff<=len(raw)-shnum*shsize
+        and (phoff+phnum*phsize<=shoff or shoff+shnum*shsize<=phoff))
+    programs=[];program_payload=[];load_payload=[];load_layout=[];budget=0
+    for index in range(phnum):
+        row=struct.unpack_from("<IIQQQQQQ",raw,phoff+index*phsize)
+        ptype,flags,offset,vaddr,_paddr,filesz,memsz,align=row
+        _elf_require(offset<=len(raw) and filesz<=len(raw)-offset)
+        budget+=filesz
+        _elf_require(budget<=MAX_ELF_SEGMENT_HASH_BYTES)
+        payload=(ptype,flags,filesz,hashlib.sha256(raw[offset:offset+filesz]).hexdigest())
+        programs.append(row);program_payload.append(payload)
+        if ptype==1:  # PT_LOAD only; data may differ despite equal Build-ID.
+            _elf_require(filesz<=memsz and (align in (0,1) or (align&(align-1)==0 and offset%align==vaddr%align)))
+            load_payload.append(payload);load_layout.append(row)
+    _elf_require(bool(load_layout) and any(p[2]>0 for p in load_payload))
+    sections=[struct.unpack_from("<IIQQQQIIQQ",raw,shoff+i*shsize) for i in range(shnum)]
+    _elf_require(not any(sections[0]))
+    _,strtype,_,_,nameoff,namesize,_,_,_,_=sections[shstr]
+    _elf_require(strtype==3 and 0<namesize<=MAX_ELF_NAME_TABLE and nameoff<=len(raw)-namesize)
+    names=raw[nameoff:nameoff+namesize]
+    _elf_require(names[0]==names[-1]==0)
+    seen=set();intervals=[];section_payload=[];section_layout=[];fixed={};build_id=None;section_budget=0
+    for row in sections[1:]:
+        nameindex,stype,flags,addr,offset,size,_,_,_,_=row
+        _elf_require(0<nameindex<len(names))
+        end=names.find(b"\0",nameindex,min(len(names),nameindex+MAX_ELF_NAME+1))
+        _elf_require(end>nameindex)
+        name=names[nameindex:end]
+        _elf_require(all(33<=c<=126 for c in name) and name not in seen)
+        seen.add(name);name_sha=hashlib.sha256(name).hexdigest()
+        section_layout.append((name_sha,*row[1:]))
+        _elf_require(offset<=len(raw))
+        if stype==8:  # SHT_NOBITS has no file bytes; never hash synthetic zeros.
+            section_payload.append((name_sha,stype,size,None));continue
+        _elf_require(size<=len(raw)-offset)
+        section_budget+=size
+        _elf_require(section_budget<=len(raw))
+        if size:
+            end=offset+size
+            _elf_require(64<=offset and (end<=phoff or offset>=phoff+phnum*phsize)
+                and (end<=shoff or offset>=shoff+shnum*shsize))
+            intervals.append((offset,end))
+        digest=hashlib.sha256(raw[offset:offset+size]).hexdigest()
+        section_payload.append((name_sha,stype,size,digest))
+        text=name.decode("ascii")
+        if text in FIXED_ELF_SECTIONS:
+            fixed[text]=digest
+        if text==".note.gnu.build-id":
+            _elf_require(stype==7 and flags&2 and 20<=size<=80
+                and sum(p[0]==4 and p[2]<=offset and offset+size<=p[2]+p[5]
+                        and addr==p[3]+offset-p[2] for p in programs)==1)
+            nlen,dlen,ntype=struct.unpack_from("<III",raw,offset)
+            end_descriptor=16+dlen;note=raw[offset:offset+size]
+            _elf_require(nlen==4 and 4<=dlen<=64 and ntype==3 and note[12:16]==b"GNU\0"
+                and size==((end_descriptor+3)&~3) and not any(note[end_descriptor:]))
+            build_id=note[16:end_descriptor].hex()
+    intervals.sort()
+    # Section ranges must be disjoint. The cumulative budget above also
+    # bounds hashing of malformed overlapping ranges *before* this check.
+    _elf_require(all(a[1]<=b[0] for a,b in zip(intervals,intervals[1:]))
+        and build_id is not None and ".text" in fixed)
+    return {"file_sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw),"gnu_build_id":build_id,
+        "gnu_build_id_scope":"NAMED_SECTION_CONTAINED_IN_ONE_PT_NOTE",
+        "fixed_section_sha256":fixed,"section_count":shnum-1,"program_count":phnum,"load_count":len(load_layout),
+        "section_payload_sha256":_elf_digest(section_payload),"section_layout_sha256":_elf_digest(section_layout),
+        "all_segment_payload_sha256":_elf_digest(program_payload),"load_payload_sha256":_elf_digest(load_payload),
+        "load_layout_sha256":_elf_digest(load_layout)}
+
+
+def _elf_differential_base():
+    return {"state":"BLOQUEADO","all_fixed_elf_pairs_observed":False,"members":{
+        path:{"state":"BLOQUEADO","reason":"SIGNED_MEMBER_UNAVAILABLE"} for path in capability.TOOL_PACKAGES},
+        "binary_transformation_cause":"NO_VERIFICADO","loaded_policy_byte_identity":"NO_VERIFICADO",
+        "runner_custody":"NO_VERIFICADO","receipt_authentication":"NO_VERIFICADO",
+        "provider_distribution_custody":"NO_VERIFICADO","image_identity":"NO_VERIFICADO",
+        "loaded_enforcing_transition":"NO_VERIFICADO","namespace_capability":"NO_VERIFICADO",
+        "release_authority":False,"automatic_go":False}
+
+
+def _elf_pair(path,signed_member,snapshot,read_installed_elf):
+    """Compare the signed byte snapshot against the prior observed exact bytes.
+
+    Prior observations constrain diagnostic continuity, not trust. The archive
+    caller must have independently rechecked its signed catalog digest first.
+    """
+    held={"state":"BLOQUEADO","reason":"ELF_STATIC_UNAVAILABLE"}
+    try:
+        _elf_require(type(snapshot) is dict and snapshot["file_sha256"]==signed_member["sha256"]
+                     and snapshot["size"]==signed_member["size"])
+        observed,raw=read_installed_elf(path)
+        _elf_require(type(raw) is bytes and 0<len(raw)<=MAX_MEMBER and type(observed) is dict
+            and observed["state"]=="FILESYSTEM_OBSERVED_ONLY" and type(observed["owner_uid"]) is int
+            and observed["owner_uid"]==0 and observed["mode"]==signed_member["mode"]
+            and type(observed["size"]) is int and observed["size"]==len(raw)==signed_member["prior_observed_size"]
+            and observed["sha256"]==hashlib.sha256(raw).hexdigest()==signed_member["prior_observed_sha256"])
+        installed=_static_tool_elf(raw)
+        return {"state":"STATIC_DIFFERENTIAL_OBSERVED_ONLY","installed":installed,"signed_member":snapshot,
+            "same_gnu_build_id":installed["gnu_build_id"]==snapshot["gnu_build_id"],
+            "same_section_payload":installed["section_payload_sha256"]==snapshot["section_payload_sha256"],
+            "same_section_layout":installed["section_layout_sha256"]==snapshot["section_layout_sha256"],
+            "same_load_payload":installed["load_payload_sha256"]==snapshot["load_payload_sha256"],
+            "same_load_layout":installed["load_layout_sha256"]==snapshot["load_layout_sha256"],
+            "same_all_segment_payload":installed["all_segment_payload_sha256"]==snapshot["all_segment_payload_sha256"]}
+    except Exception:
+        return held
+
+
+def _members(raw,name,*,elf_snapshots=None):
     measurement.require(type(raw) is bytes and 0<len(raw)<=MAX_DATA_TAR,"DATA_TAR_BOUND")
     expected=MEMBERS[name]
     result={}
@@ -173,6 +310,11 @@ def _members(raw,name):
             result[target]={"sha256":digest,"size":member.size,"mode":pin["mode"],"uid":0,"gid":0,
                 "prior_observed_sha256":pin["sha256"],"prior_observed_size":pin["size"],
                 "prior_member_bytes_match":(digest,member.size)==(pin["sha256"],pin["size"])}
+            if elf_snapshots is not None and target in capability.TOOL_PACKAGES:
+                try:
+                    elf_snapshots[target]=_static_tool_elf(body)
+                except measurement.MeasurementHold:
+                    elf_snapshots[target]=None
     measurement.require(set(result)==set(expected),"DATA_TAR_MEMBER_SET")
     return result
 
@@ -193,9 +335,13 @@ def _verify_anchor(work,keyring):
         (measurement.ANCHOR_KEY_SHA256,measurement.ANCHOR_KEY_SIZE),"ANCHOR_MEMBER_DRIFT")
 
 
-def measure(work,*,run=measurement._run,prepare_anchor=measurement.prepare_pinned_anchor,read_data_tar=_bounded_data_tar):
+def measure(work,*,run=measurement._run,prepare_anchor=measurement.prepare_pinned_anchor,read_data_tar=_bounded_data_tar,
+            read_installed_elf=None):
     """Private temporary observation; test injection is not trusted authority."""
     report=_base()
+    differential=_elf_differential_base() if read_installed_elf is not None else None
+    if differential is not None:
+        report["elf_differential"]=differential
     rows={name:{"state":"BLOQUEADO","version":pin["version"],"pocket":pin["pocket"],
                 "published_url":pin["published_url"],"published_digest_state":"NO_VERIFICADO"}
           for name,pin in PINS.items()}
@@ -247,13 +393,22 @@ def measure(work,*,run=measurement._run,prepare_anchor=measurement.prepare_pinne
                 metadata=measurement._records(raw,("Package","Version","Architecture"))
                 measurement.require(metadata==[{"Package":name,"Version":pin["version"],"Architecture":"amd64"}],"DEB_IDENTITY")
                 stage="FIXED_MEMBERS"
-                row["members"]=_members(read_data_tar(deb,cwd=package_dir,env=env,timeout=40),name)
+                elf_snapshots={} if differential is not None else None
+                row["members"]=_members(read_data_tar(deb,cwd=package_dir,env=env,timeout=40),name,elf_snapshots=elf_snapshots)
                 measurement.require(measurement.digest_file(deb)==(digest,size),"ARCHIVE_DRIFT")
                 row["archive_bytes_match_signed_catalog"]=True
+                if differential is not None:
+                    for path,snapshot in elf_snapshots.items():
+                        differential["members"][path]=_elf_pair(path,row["members"][path],snapshot,read_installed_elf)
                 measurement.require(all(item["prior_member_bytes_match"] for item in row["members"].values()),"PRIOR_MEMBER_MISMATCH")
                 row["state"]="PRIOR_MEMBER_BYTES_MATCH_ONLY"
             except Exception as error:
                 row.update(state="BLOQUEADO",failure_stage=stage,reason=_reason(error))
+    if differential is not None:
+        differential["all_fixed_elf_pairs_observed"]=all(
+            row["state"]=="STATIC_DIFFERENTIAL_OBSERVED_ONLY" for row in differential["members"].values())
+        if differential["all_fixed_elf_pairs_observed"]:
+            differential["state"]="STATIC_DIFFERENTIAL_OBSERVED_ONLY_HOLD"
     report["all_signed_catalog_records_observed"]=all("signed_catalog" in row for row in rows.values())
     report["all_signed_package_bytes_match"]=all(row.get("archive_bytes_match_signed_catalog") is True for row in rows.values())
     report["all_prior_member_bytes_match"]=all(row["state"]=="PRIOR_MEMBER_BYTES_MATCH_ONLY" for row in rows.values())
@@ -547,7 +702,12 @@ def main(argv=None):
         measurement.require(not args,"ARGUMENTS")
         identity=checked_context(dict(os.environ))
         with tempfile.TemporaryDirectory(prefix="rc6-resolute-signed-",dir="/tmp") as temporary:
-            result={**measure(Path(temporary)),**identity}
+            # No new network or package reads: reuse the existing fixed tar pass.
+            # Comparison applies only to the exact image previously observed.
+            reader=capability._fixed_file if os.environ.get("ImageVersion")==PROVIDER_IMAGE_VERSION else None
+            result={**measure(Path(temporary),read_installed_elf=reader),**identity}
+            if reader is None:
+                result["elf_differential"]={**_elf_differential_base(),"reason":"EXACT_IMAGE_NOT_OBSERVED"}
     except Exception:
         result["reason"]="CONTEXT_OR_OBSERVATION_UNAVAILABLE"
     encoded=json.dumps(result,sort_keys=True,separators=(",",":"))

@@ -3357,5 +3357,65 @@
       "tests/test_rc6_cp311_provider_elf_observation.py": "b4b5da3c22b07b6b06cc90229ebc15b5eb2cd7f49901524a68c202d6d2a6b6e2",
       "ops/policy/rc6-cp311-static-requirements-union-20261228.json": "f2e769182d47e85f37e6676c9b08acc8796237783943996be52575f5abbc85e3"
     }
+  },
+  "source_hold_cp311_provider_raw_tags_successor_20261228": {
+    "schema": "rc6.hold-cp311-provider-raw-tags-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "STATIC_RAW_PROVIDER_LOADER_TAG_VALUES_ONLY_HOLD",
+    "previous_provider_elf_successor_sha256": "5842955e9f099fd07a8b0bc4534ca893e9fad31fbd4e1daa2f6291c074fed709",
+    "physical_observation_run_id": 52325404586,
+    "physical_observation_attempt": 1,
+    "physical_observation_artifact_id": 18062442654,
+    "physical_observation_json_sha256": "d4ef6685d6bcfa55f4acb2cb1e6b9a3b5c11901572a74921ee766887760d98ab",
+    "released_source_sha": "cbf7560fe883b2eaa10aaba555ae07d9a5647e08",
+    "released_source_tree": "286aec860c3bf806bf04f29260d041db7aaa4401",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "physical_custody": false,
+    "artifact_admission": false,
+    "payload_execution": false,
+    "network_access": false,
+    "loader_compatibility": false,
+    "prior_files_sha256": {
+      "scripts/rc6_cp311_provider_elf_observation.py": "d8e79004a0bbfc1c215e96bf40eaf6c05bb6e40bd486a8f4a8cb8c05a522018b",
+      "tests/test_rc6_cp311_provider_elf_observation.py": "b4b5da3c22b07b6b06cc90229ebc15b5eb2cd7f49901524a68c202d6d2a6b6e2"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_cp311_provider_elf_observation.py": "8b2fc1c98939563cc08adbc1931be6e01a8bfe5c896dddc7b3ed0e9b0229cac5",
+      "tests/test_rc6_cp311_provider_elf_observation.py": "6f95fe6617da0e100792c3fb69553f51d9d89483eaad8c4f25251a3ba1de2a5f"
+    }
+  },
+  "source_hold_signed_toolchain_elf_differential_successor_20261228": {
+    "schema": "rc6.hold-signed-toolchain-elf-differential-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "STATIC_SIGNED_MEMBER_VS_STOCK_DIFFERENTIAL_ONLY_HOLD",
+    "previous_p0ab_sha256": "428b9c999c0ae9a11e1773524c728d529200261c85272c8f5b98b499242ff0ce",
+    "previous_verneed_layout_sha256": "30b78130c3ebbe2ea074c3fd84dbd1af67c690de201e6511365162cb5714479f",
+    "signed_observation_run_id": 52316761446,
+    "signed_observation_artifact_id": 18058828225,
+    "signed_observation_json_sha256": "fcbc31d7028495da4a007facbfe5144186a443e8c8bb39b35cf6d9ae37f5d842",
+    "provider_listing_artifact_id": 18063815158,
+    "provider_listing_json_sha256": "40b0f0a2be1eee376dc6681bace521348a4ff4fa8909b5f03f9749706d8fc209",
+    "released_source_sha": "684bc1ff6df62f02558f4cd2567daf441f221af0",
+    "released_source_tree": "7a315b83c1a2ae1b0890a0a886797982ed990ee9",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "physical_custody": false,
+    "artifact_admission": false,
+    "payload_execution": false,
+    "additional_download": false,
+    "transformation_cause_verified": false,
+    "prior_files_sha256": {
+      "scripts/rc6_resolute_signed_toolchain_observation.py": "e7e5ea23cff6c85bc3ed7c933a70b6046fe421419800ee6d2839eae3a82a59a3",
+      "tests/test_rc6_resolute_signed_toolchain_observation.py": "310c10dc73b0d1373e6dc3735115d1bc009c31a4f24efd3c84daec585626bc11"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_resolute_signed_toolchain_observation.py": "c29643f7ff22aafeae4cb96e8156506a8c3df9a8a5cef324c912d4efdf612aa2",
+      "tests/test_rc6_resolute_signed_toolchain_observation.py": "b3c1c3adbf7b67a2d355697207ecb91d6934f79582b7939386bd60583dc5337b"
+    }
   }
 }

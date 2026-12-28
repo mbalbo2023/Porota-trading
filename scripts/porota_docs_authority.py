@@ -7,6 +7,7 @@ authority and verify actual GitHub/host evidence in its own scope.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -308,21 +309,136 @@ def contradictions(text: str, branch_state: str):
                 yield line, "DEPLOY_MUTEX_CANCEL"
 
 
+# This literal documents a *proposed* protected-main V2 boundary. Do not
+# treat a match as the reviewed workflow or derive authority from these bytes.
+CONFIGURED_V2_OWNER_GATE = (
+    "github.repository == 'mbalbo2023/Porota-trading'"
+    " && github.ref == 'refs/heads/main'"
+    " && github.actor == 'mbalbo2023'"
+    " && github.triggering_actor == 'mbalbo2023'"
+    " && github.event_name == 'workflow_dispatch'"
+    " && github.ref_protected == true"
+    " && github.repository_id == '1338680554'"
+    " && github.actor_id == '151845499'"
+    " && github.run_attempt == 1"
+)
+
+
+def compare_configured_main_docs_contract_v2(predeploy_text: str, promote_text: str) -> dict:
+    """Compare the proposed V2 docs boundary only, without admitting it.
+
+    Reuse the existing topology parser; local hashes here link the exact
+    bytes being parsed, NOT an external trust anchor. No approved configured
+    workflow, receipt issuer or runtime authority is inferred. A future
+    reviewed successor must explicitly replace the admission HOLD below.
+    """
+    if __package__:
+        from . import rc6_dual_suite_plan as dual
+        from .rc6_workflow_authority_guard import _UniqueLoader, _expression
+    else:
+        import rc6_dual_suite_plan as dual
+        from rc6_workflow_authority_guard import _UniqueLoader, _expression
+    prefix = "DOC_AUTHORITY_CONFIGURED_V2_"
+    def strict_text(text, code):
+        _require(type(text) is str and 0 < len(text) <= MAX_MARKDOWN, prefix+code)
+        raw = text.encode("utf-8")
+        _require(len(raw) <= MAX_MARKDOWN, prefix+code)
+        return raw
+
+    try:
+        raw = strict_text(predeploy_text, "PREDEPLOY_GRAPH_MISMATCH")
+        dual._v2_workflow_graph(raw, {
+            "workflow_sha256": hashlib.sha256(raw).hexdigest(),
+            "workflow_blob_sha": hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
+        })
+        predeploy = yaml.load(predeploy_text, Loader=_UniqueLoader)
+    except (dual.PartitionHold, WorkflowAuthorityRed, yaml.YAMLError, ValueError, TypeError,
+            KeyError, AttributeError, UnicodeError, RecursionError):
+        raise AuthorityError(prefix+"PREDEPLOY_GRAPH_MISMATCH") from None
+
+    def required_input(row):
+        return (type(row) is dict and set(row) <= {"required", "type", "description"}
+                and row.get("required") is True and row.get("type") == "string"
+                and ("description" not in row or type(row["description"]) is str))
+
+    def dispatch_inputs(document, code):
+        events = document.get("on")
+        _require(type(events) is dict and set(events) == {"workflow_dispatch"}, prefix+code)
+        dispatch = events["workflow_dispatch"]
+        _require(type(dispatch) is dict and set(dispatch) == {"inputs"} and
+                 type(dispatch["inputs"]) is dict, prefix+code)
+        return dispatch["inputs"]
+
+    inputs = dispatch_inputs(predeploy, "INPUTS_MISMATCH")
+    _require(set(inputs) == {"candidate_sha","base_sha"} and all(required_input(row) for row in inputs.values()),
+             prefix+"INPUTS_MISMATCH")
+    for role, job_key in dual.CONTROL_TOPOLOGY_V2_JOB_KEYS.items():
+        job = predeploy["jobs"][job_key]
+        _require("environment" not in job and "continue-on-error" not in job,
+                 prefix+"PREDEPLOY_GRAPH_MISMATCH")
+        if role != "SUMMARY":
+            _require(_expression(job.get("if")) == CONFIGURED_V2_OWNER_GATE, prefix+"OWNER_GATE_MISMATCH")
+            required_steps = dual.CONTROL_TOPOLOGY_V2_STEPS.get(role, (dual.CONTROL_TOPOLOGY_V2_CONSUMER_STEP,))
+            for name in required_steps:
+                step = next(step for step in job["steps"] if step.get("name") == name)
+                command = set(step) & {"run","uses"}
+                _require("if" not in step and "continue-on-error" not in step and len(command) == 1
+                         and all(type(step[key]) is str and bool(step[key].strip()) for key in command),
+                         prefix+"REQUIRED_STEP_MISMATCH")
+        else:
+            step = next(step for step in job["steps"] if step.get("name") == dual.CONTROL_TOPOLOGY_V2_SUMMARY_STEP)
+            _require("if" not in step and "continue-on-error" not in step
+                     and type(step.get("run")) is str and bool(step["run"].strip()), prefix+"SUMMARY_MISMATCH")
+
+    try:
+        strict_text(promote_text, "PROMOTE_TRIGGER_MISMATCH")
+        _require(not any(isinstance(token, (yaml.AnchorToken, yaml.AliasToken, yaml.TagToken))
+                         for token in yaml.scan(promote_text)), prefix+"PROMOTE_TRIGGER_MISMATCH")
+        promote = yaml.load(promote_text, Loader=_UniqueLoader)
+        _require(type(promote) is dict and promote.get("name") == "Porota Deploy V2 Promote",
+                 prefix+"PROMOTE_TRIGGER_MISMATCH")
+    except (WorkflowAuthorityRed, yaml.YAMLError, ValueError, TypeError, RecursionError):
+        raise AuthorityError(prefix+"PROMOTE_TRIGGER_MISMATCH") from None
+    inputs = dispatch_inputs(promote, "PROMOTE_TRIGGER_MISMATCH")
+    _require(all(required_input(inputs.get(key)) for key in ("candidate_sha","predeploy_run_id")),
+             prefix+"PROMOTE_TRIGGER_MISMATCH")
+    jobs = promote.get("jobs")
+    _require(type(jobs) is dict and set(jobs) == {"promote"} and type(jobs["promote"]) is dict
+             and jobs["promote"].get("environment") == "production"
+             and not {"uses","strategy","continue-on-error"} & jobs["promote"].keys(),
+             prefix+"PROMOTE_TRIGGER_MISMATCH")
+    _require(_expression(jobs["promote"].get("if")) == CONFIGURED_V2_OWNER_GATE, prefix+"OWNER_GATE_MISMATCH")
+    mutex = promote.get("concurrency")
+    _require(type(mutex) is dict and set(mutex) == {"group","cancel-in-progress"}
+             and mutex["group"] == "rc6-unified-paper-deploy" and mutex["cancel-in-progress"] is False,
+             prefix+"PROMOTE_MUTEX_MISMATCH")
+    return {"schema": "rc6.configured-main-docs-boundary.v2",
+            "status": "PROPOSED_SOURCE_SHAPE_MATCH_ONLY",
+            "release_authority": False, "automatic_go": False}
+
+
 def _policy_and_workflows(root: Path, state: str):
     policy = yaml.safe_load(_read(root, POLICY))
     for (section, key), expected in POLICY_REQUIRED.items():
         actual = policy.get(section, {}).get(key)
         _require(type(actual) is type(expected) and actual == expected,
                  "DOC_AUTHORITY_POLICY_MISMATCH:" + section + "." + key)
-    predeploy = yaml.safe_load(_read(root, PREDEPLOY))
-    promote = yaml.safe_load(_read(root, PROMOTE))
+    predeploy_text, promote_text = _read(root, PREDEPLOY), _read(root, PROMOTE)
+    deployment = policy["deployment"]
+    _require(deployment.get("release_authority_state") == state
+             and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
+    if state == "CONFIGURED_MAIN":
+        _require(deployment["canonical_release_ref"] == "main", "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
+        compare_configured_main_docs_contract_v2(predeploy_text, promote_text)
+        # No currently reviewed CONFIGURED_MAIN workflow successor. A
+        # structural match does not activate documentation/candidate authority.
+        raise AuthorityError("DOC_AUTHORITY_CONFIGURED_MAIN_SUCCESSOR_NOT_ADMITTED")
+    predeploy = yaml.safe_load(predeploy_text)
+    promote = yaml.safe_load(promote_text)
     dispatch = predeploy.get("on", predeploy.get(True, {}))
     branches = dispatch.get("pull_request", {}).get("branches", [])
     gate = promote.get("jobs", {}).get("promote", {}).get("if", "")
     build_gate = predeploy.get("jobs", {}).get("artifact-gate", {}).get("if")
-    deployment = policy["deployment"]
-    _require(deployment.get("release_authority_state") == state
-             and "canonical_release_ref" in deployment, "DOC_AUTHORITY_BRANCH_STATE_MISMATCH")
     if state == "SOURCE_BRIDGE_HOLD":
         try:
             require_hold_predeploy(predeploy)

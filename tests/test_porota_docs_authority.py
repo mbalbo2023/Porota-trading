@@ -215,7 +215,10 @@ def test_both_branches_must_agree_and_main_configuration_must_change_together(re
     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_BRANCH_STATE_MISMATCH"):
         authority.verify(repository)
     _fixture_release_state(repository, "CONFIGURED_MAIN", "main")
-    assert authority.verify(repository)["configured_release_ref"] == "main"
+    # RCA: the historical PR-triggered release contract must not certify
+    # the manual, protected-main V2 successor.
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONFIGURED_V2_PREDEPLOY_GRAPH_MISMATCH"):
+        authority.verify(repository)
 
 
 def test_source_hold_requires_no_canonical_ref_and_literal_false_both_jobs(repository):
@@ -371,3 +374,133 @@ def test_active_local_code_or_policy_link_requires_tracked_regular_source(reposi
     subprocess.run(["git", "-C", str(repository), "add", "scripts/retired.py"], check=True)
     with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING"):
         authority.verify(repository)
+
+
+# Synthetic shape checks only: deliberately no runnable release job or
+# authority evidence. Literal names/guards independent from implementation.
+V2_OWNER = ("${{ github.repository == 'mbalbo2023/Porota-trading'"
+            " && github.ref == 'refs/heads/main'"
+            " && github.actor == 'mbalbo2023'"
+            " && github.triggering_actor == 'mbalbo2023'"
+            " && github.event_name == 'workflow_dispatch'"
+            " && github.ref_protected == true"
+            " && github.repository_id == '1338680554'"
+            " && github.actor_id == '151845499'"
+            " && github.run_attempt == 1 }}")
+V2_ROLES = (
+    ("control-collector", "Independent control collection", (
+        "Collect exact historical control partition", "Collect exact current control partition",
+        "Seal independent collection pair", "Upload immutable collection evidence")),
+    ("collection-custodian", "Independent collection custody", (
+        "Verify immutable collection evidence", "Pin independent collection anchor",
+        "Publish immutable collection anchor")),
+    ("control-executor", "Independent control execution", (
+        "Run exact historical control partition", "Run exact current control partition",
+        "Seal exact control execution pair", "Upload immutable execution evidence")),
+    ("control-issuer", "Independent control receipt issuer", (
+        "Verify independent control evidence", "Upload immutable same-run control receipt")),
+    ("artifact-gate", "Exact artifact predeploy gate", ("Verify immutable same-run control receipt",)),
+    ("release-evidence-required", "RC6 required release evidence (offhost)", (
+        "Require the evidence appropriate to the verified change",)),
+)
+
+
+def _hypothetical_configured_v2():
+    pre = {"name": "Porota Predeploy V2", "on": {"workflow_dispatch": {"inputs": {
+        name: {"required": True, "type": "string"} for name in ("candidate_sha", "base_sha")}}},
+        "jobs": {}}
+    previous = None
+    for key, name, steps in V2_ROLES:
+        pre["jobs"][key] = {
+            "name": name, "runs-on": "ubuntu-24.04",
+            "if": "${{ always() }}" if key == "release-evidence-required" else V2_OWNER,
+            "steps": [{"name": step, "run": "exit 79"} for step in steps],
+        }
+        if previous is not None:
+            pre["jobs"][key]["needs"] = previous
+        previous = key
+    promote = {"name": "Porota Deploy V2 Promote", "on": {"workflow_dispatch": {"inputs": {
+        name: {"required": True, "type": "string"} for name in ("candidate_sha", "predeploy_run_id")}}},
+        "jobs": {"promote": {"if": V2_OWNER, "environment": "production"}},
+        "concurrency": {"group": "rc6-unified-paper-deploy", "cancel-in-progress": False}}
+    return pre, promote
+
+
+def _compare_v2(pre, promote):
+    return authority.compare_configured_main_docs_contract_v2(yaml.safe_dump(pre), yaml.safe_dump(promote))
+
+
+def test_configured_v2_boundary_comparison_does_not_admit_even_matching_shape(repository):
+    pre, promote = _hypothetical_configured_v2()
+    observed = _compare_v2(pre, promote)
+    assert observed == {"schema": "rc6.configured-main-docs-boundary.v2",
+                        "status": "PROPOSED_SOURCE_SHAPE_MATCH_ONLY",
+                        "release_authority": False, "automatic_go": False}
+    (repository / authority.PREDEPLOY).write_text(yaml.safe_dump(pre))
+    (repository / authority.PROMOTE).write_text(yaml.safe_dump(promote))
+    _fixture_release_state(repository, "CONFIGURED_MAIN", "main")
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONFIGURED_MAIN_SUCCESSOR_NOT_ADMITTED"):
+        authority.verify(repository)
+
+
+@pytest.mark.parametrize("defect,code",[
+    ("legacy-trigger","PREDEPLOY_GRAPH_MISMATCH"), ("extra-trigger","PREDEPLOY_GRAPH_MISMATCH"),
+    ("missing-role","PREDEPLOY_GRAPH_MISMATCH"), ("wrong-needs","PREDEPLOY_GRAPH_MISMATCH"),
+    ("missing-summary","PREDEPLOY_GRAPH_MISMATCH"), ("wrong-summary-if","PREDEPLOY_GRAPH_MISMATCH"),
+    ("missing-gate-step","PREDEPLOY_GRAPH_MISMATCH"), ("summary-bypassed","SUMMARY_MISMATCH"),
+    ("consumer-step-bypassed","REQUIRED_STEP_MISMATCH"), ("issuer-step-bypassed","REQUIRED_STEP_MISMATCH"),
+    ("collector-continue-on-error","PREDEPLOY_GRAPH_MISMATCH"), ("predeploy-production-env","PREDEPLOY_GRAPH_MISMATCH"),
+    ("missing-input","INPUTS_MISMATCH"), ("extra-input","INPUTS_MISMATCH"),
+    ("default-input","INPUTS_MISMATCH"), ("input-required-string","INPUTS_MISMATCH"),
+    ("predeploy-ref","OWNER_GATE_MISMATCH"), ("predeploy-protected","OWNER_GATE_MISMATCH"),
+    ("predeploy-attempt","OWNER_GATE_MISMATCH"), ("predeploy-owner","OWNER_GATE_MISMATCH"),
+    ("predeploy-actor-id","OWNER_GATE_MISMATCH"), ("predeploy-or-true","OWNER_GATE_MISMATCH"),
+    ("collector-false","OWNER_GATE_MISMATCH"), ("executor-missing-if","OWNER_GATE_MISMATCH"),
+    ("promote-legacy-trigger","PROMOTE_TRIGGER_MISMATCH"), ("promote-owner","OWNER_GATE_MISMATCH"),
+    ("promote-environment","PROMOTE_TRIGGER_MISMATCH"), ("promote-missing-run","PROMOTE_TRIGGER_MISMATCH"),
+    ("promote-cancel","PROMOTE_MUTEX_MISMATCH"), ("promote-group","PROMOTE_MUTEX_MISMATCH"),
+])
+def test_configured_v2_boundary_rejects_trigger_role_gate_input_and_mutex_mutations(defect,code):
+    pre, promote = _hypothetical_configured_v2()
+    inputs = pre["on"]["workflow_dispatch"]["inputs"]
+    gate = pre["jobs"]["artifact-gate"]
+    if defect == "legacy-trigger": pre["on"] = {"pull_request":{"branches":["main"]}}
+    elif defect == "extra-trigger": pre["on"]["pull_request"] = {"branches":["main"]}
+    elif defect == "missing-role": del pre["jobs"]["collection-custodian"]
+    elif defect == "wrong-needs": gate["needs"] = "control-executor"
+    elif defect == "missing-summary": del pre["jobs"]["release-evidence-required"]
+    elif defect == "wrong-summary-if": pre["jobs"]["release-evidence-required"]["if"] = "${{ success() }}"
+    elif defect == "missing-gate-step": gate["steps"][0]["name"] = "Build anyway"
+    elif defect == "summary-bypassed": pre["jobs"]["release-evidence-required"]["steps"][0]["if"] = False
+    elif defect == "consumer-step-bypassed": gate["steps"][0]["if"] = False
+    elif defect == "issuer-step-bypassed": pre["jobs"]["control-issuer"]["steps"][0]["continue-on-error"] = True
+    elif defect == "collector-continue-on-error": pre["jobs"]["control-collector"]["continue-on-error"] = True
+    elif defect == "predeploy-production-env": gate["environment"] = "production"
+    elif defect == "missing-input": del inputs["base_sha"]
+    elif defect == "extra-input": inputs["other"] = {"required":True,"type":"string"}
+    elif defect == "default-input": inputs["candidate_sha"]["default"] = "main"
+    elif defect == "input-required-string": inputs["base_sha"]["required"] = "true"
+    elif defect == "predeploy-ref": gate["if"] = gate["if"].replace("refs/heads/main","refs/heads/topic")
+    elif defect == "predeploy-protected": gate["if"] = gate["if"].replace("github.ref_protected == true","github.ref_protected == false")
+    elif defect == "predeploy-attempt": gate["if"] = gate["if"].replace("github.run_attempt == 1","github.run_attempt >= 1")
+    elif defect == "predeploy-owner": gate["if"] = gate["if"].replace(" && github.triggering_actor == 'mbalbo2023'","")
+    elif defect == "predeploy-actor-id": gate["if"] = gate["if"].replace("151845499","1")
+    elif defect == "predeploy-or-true": gate["if"] = gate["if"].replace(" }}"," || true }}")
+    elif defect == "collector-false": pre["jobs"]["control-collector"]["if"] = False
+    elif defect == "executor-missing-if": del pre["jobs"]["control-executor"]["if"]
+    elif defect == "promote-legacy-trigger": promote["on"] = {"pull_request":{"branches":["main"]}}
+    elif defect == "promote-owner": promote["jobs"]["promote"]["if"] = "github.ref == 'refs/heads/main'"
+    elif defect == "promote-environment": promote["jobs"]["promote"]["environment"] = "testing"
+    elif defect == "promote-missing-run": del promote["on"]["workflow_dispatch"]["inputs"]["predeploy_run_id"]
+    elif defect == "promote-cancel": promote["concurrency"]["cancel-in-progress"] = True
+    elif defect == "promote-group": promote["concurrency"]["group"] = "other"
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONFIGURED_V2_"+code):
+        _compare_v2(pre,promote)
+
+
+def test_configured_v2_boundary_rejects_ambiguous_yaml():
+    pre, promote = _hypothetical_configured_v2()
+    pre, promote = yaml.safe_dump(pre), yaml.safe_dump(promote)
+    for left, right in ((pre+"\non: {}\n",promote), (pre,promote+"\non: {}\n")):
+        with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_CONFIGURED_V2_"):
+            authority.compare_configured_main_docs_contract_v2(left,right)

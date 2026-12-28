@@ -18,7 +18,7 @@ across data stores. Each independent source revision is separately typed.
 from dataclasses import dataclass
 import re
 
-SCHEMA = "rc6.trader-same-cut-coverage.v1"
+SCHEMA = "rc6.trader-same-cut-coverage.v2"
 VIEWPORTS = frozenset(("desktop", "tablet"))
 SOURCE_KINDS = frozenset(("SQL", "IMMUTABLE_RECEIPT", "IMMUTABLE_FILE",
                           "HOST_OBSERVATION"))
@@ -276,8 +276,11 @@ def validate_coverage(plans, source_evidence, browser_evidence, *,
     two observed receipts. No signature or source provenance validation occurs
     here. Totals count table-view observations, not unique financial rows.
     """
+    # This pure comparator never observes the deployed PAPER ledger. Its
+    # absence of order-producing side effects is not evidence of ledger zero.
     base = {"schema": SCHEMA, "runtime_state": "NO_VERIFICADO",
-            "universal_sql_state": "NO_VERIFICADO", "real_orders_sent": 0}
+            "universal_sql_state": "NO_VERIFICADO", "ledger_state": "NO_VERIFICADO",
+            "real_orders_sent": None, "validator_real_orders_sent": 0}
     counts = dict.fromkeys(("view_count", "table_count", "sql_table_count",
                            "non_sql_table_count", "total_source_rows", "visible_rows",
                            "sampled_rows", "details_opened", "row_fields_matched",

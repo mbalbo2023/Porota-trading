@@ -6,7 +6,9 @@ trusted process; and obtain release.json from those exact bytes with the
 existing release byte verifier. The pure comparison does none of those
 operations; an additive held wrapper can now verify a private local snapshot
 of downloaded bytes. An additive HOLD-only REST acquisition can observe independently pinned metadata and
-stream the release ZIP once. None acquires or authenticates external trust pins.
+stream the release ZIP once. A separate held adapter can retain the exact verified
+ZIP in private offhost staging; no receipt grants authority or future custody.
+None acquires or authenticates external trust pins.
 It is intentionally not wired to the held release workflows or the v1 download
 path. Matching supplied observations never establishes authority.
 """
@@ -443,6 +445,51 @@ def _acquired_inputs(observed, expected, trust, plan):
     return inputs
 
 
+def _freeze_acquisition_pins(expected, trust, plan):
+    """Copy only supplied external pins, never replace them with observations."""
+    _trust(trust)
+    _require(type(expected) is dict and type(plan) is dict, "EXTERNAL_PIN_REQUIRED")
+    frozen = copy.deepcopy((expected, trust, plan))
+    fingerprint = topology.canonical_digest(frozen)
+    _require(topology.canonical_digest((expected, trust, plan)) == fingerprint, "EXTERNAL_PINS_CHANGED")
+    return frozen, fingerprint
+
+
+def _check_acquisition_pins(expected, trust, plan, fingerprint):
+    _require(topology.canonical_digest((expected, trust, plan)) == fingerprint, "EXTERNAL_PINS_CHANGED")
+
+
+def _acquire_verified_snapshot(*, client, repository, max_archive_bytes, max_extracted_bytes,
+                               expected, trust, plan, snapshot, destination):
+    """Shared V2 acquisition/verification, not complete until REST reobservation."""
+    _trust(trust)
+    _require(_positive(max_archive_bytes) and trust["artifact_size_bytes"] <= max_archive_bytes,
+             "ARCHIVE_DOWNLOAD_BUDGET")
+    repository = _archive_repository(repository, max_extracted_bytes)
+    paths = _acquisition_paths(expected, trust, plan)
+    # Deduplicate equal commit paths without conflating role identities.
+    by_path = {path:copy.deepcopy(client.get_json(path)) for path in dict.fromkeys(paths.values())}
+    # A type-sensitive immutable JSON fingerprint also rejects bool/int
+    # equality and prevents shared mutable client objects changing the baseline.
+    fingerprints = {path:topology.canonical_digest(value) for path,value in by_path.items()}
+    observed = {key:by_path[path] for key,path in paths.items()}
+    inputs = _acquired_inputs(observed, expected, trust, plan)
+    client.download_zip_into(trust["artifact_id"], snapshot,
+        expected_size=trust["artifact_size_bytes"], max_bytes=max_archive_bytes)
+    observation = _measure_download(snapshot, trust)
+    result = _verify_snapshot(snapshot, destination, repository, max_extracted_bytes,
+                               observation, expected, trust, inputs)
+    # Reobserve all exact coordinates, with latest attempt, run and main last.
+    final = [path for path in by_path if path not in {paths["run"], paths["attempt"], paths["main"]}]
+    final.extend((paths["attempt"], paths["run"], paths["main"]))
+    return result, fingerprints, final
+
+
+def _reobserve_acquisition(client, fingerprints, final):
+    _require(all(topology.canonical_digest(client.get_json(path)) == fingerprints[path]
+                 for path in final), "REST_RACE")
+
+
 def acquire_configured_promote_archive(*, client, repository, max_archive_bytes, max_extracted_bytes,
                                        expected, trust, plan):
     """Observe configured V2 using R163 REST + one private streamed ZIP, HOLD only.
@@ -451,37 +498,242 @@ def acquire_configured_promote_archive(*, client, repository, max_archive_bytes,
     this function does not authenticate that caller or acquire such pins.
     No credential handling beyond the supplied R163 client, no v1 download
     receipt, no source bundle extraction/transfer, no control receipt or GO.
+    The default adapter always deletes its anonymous verified snapshot.
     """
     try:
-        _trust(trust)
-        _require(_positive(max_archive_bytes) and trust["artifact_size_bytes"] <= max_archive_bytes,
-                 "ARCHIVE_DOWNLOAD_BUDGET")
-        repository = _archive_repository(repository, max_extracted_bytes)
-        paths = _acquisition_paths(expected, trust, plan)
-        # Deduplicate equal commit paths without conflating role identities.
-        by_path = {path:copy.deepcopy(client.get_json(path)) for path in dict.fromkeys(paths.values())}
-        # A type-sensitive immutable JSON fingerprint also rejects bool/int
-        # equality and prevents shared mutable client objects changing the baseline.
-        fingerprints = {path:topology.canonical_digest(value) for path,value in by_path.items()}
-        observed = {key:by_path[path] for key,path in paths.items()}
-        inputs = _acquired_inputs(observed, expected, trust, plan)
+        (fixed_expected, fixed_trust, fixed_plan), fingerprint = _freeze_acquisition_pins(expected, trust, plan)
         with tempfile.TemporaryDirectory(prefix="rc6-configured-promote-acquire-") as tmp:
             root = Path(tmp)
             with tempfile.TemporaryFile(dir=root, mode="w+b") as snapshot:
-                client.download_zip_into(trust["artifact_id"], snapshot,
-                    expected_size=trust["artifact_size_bytes"], max_bytes=max_archive_bytes)
-                observation = _measure_download(snapshot, trust)
-                result = _verify_snapshot(snapshot, root / "release", repository, max_extracted_bytes,
-                                          observation, expected, trust, inputs)
-        # Reobserve every authenticated REST row after byte verification, with
-        # mutable run, attempt and current main last. No silent stale fallback.
-        final = [path for path in by_path if path not in {paths["run"], paths["attempt"], paths["main"]}]
-        final.extend((paths["attempt"], paths["run"], paths["main"]))
-        _require(all(topology.canonical_digest(client.get_json(path)) == fingerprints[path]
-                     for path in final), "REST_RACE")
+                result, fingerprints, final = _acquire_verified_snapshot(
+                    client=client, repository=repository, max_archive_bytes=max_archive_bytes,
+                    max_extracted_bytes=max_extracted_bytes, expected=fixed_expected, trust=fixed_trust,
+                    plan=fixed_plan, snapshot=snapshot, destination=root / "release")
+                _reobserve_acquisition(client, fingerprints, final)
+                _measure_download(snapshot, fixed_trust)
+                _check_acquisition_pins(expected, trust, plan, fingerprint)
         return result
     except PromoteEvidenceHold:
         raise
     except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
             RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile):
         raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ACQUISITION_REJECTED") from None
+
+
+def _stage_identity(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid)
+
+
+def _open_private_stage(directory):
+    """Anchor every absolute path component, no symlink following or mkdir."""
+    try:
+        path = Path(directory)
+        _require(path.is_absolute() and path.parts[0] == "/" and len(path.parts) > 1
+                 and all(part not in (".", "..") for part in path.parts[1:]),
+                 "STAGING_PATH")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open("/", flags)
+        try:
+            for part in path.parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            observed = os.fstat(fd)
+            _require(stat.S_ISDIR(observed.st_mode) and stat.S_IMODE(observed.st_mode) == 0o700
+                     and observed.st_uid == os.getuid() == os.geteuid(),
+                     "STAGING_DIRECTORY")
+            return path, fd, _stage_identity(observed)
+        except BaseException:
+            os.close(fd)
+            raise
+    except PromoteEvidenceHold:
+        raise
+    except (OSError, TypeError, ValueError, AttributeError, NotImplementedError):
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_PATH") from None
+
+
+def _check_private_stage(path, fd, identity):
+    """Bind the original descriptor to the still-current private path."""
+    current = os.fstat(fd)
+    _require(_stage_identity(current) == identity and stat.S_ISDIR(current.st_mode)
+             and stat.S_IMODE(current.st_mode) == 0o700, "STAGING_DIRECTORY_DRIFT")
+    _, check_fd, check_identity = _open_private_stage(path)
+    try:
+        _require(check_identity == identity, "STAGING_DIRECTORY_DRIFT")
+    finally:
+        os.close(check_fd)
+
+
+def _stage_file_values(info, identity, mode, size):
+    return (stat.S_ISREG(info.st_mode) and _stage_identity(info) == identity
+            and stat.S_IMODE(info.st_mode) == mode and info.st_nlink == 1
+            and info.st_uid == os.getuid() == os.geteuid() and info.st_size == size)
+
+
+def _stage_file_clock(info):
+    # Ignore atime: the verifier itself reads the file. The check cannot
+    # substitute for custody against another process with this same UID.
+    return (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _check_stage_file(directory_fd, name, identity, mode, size, retained=None, sealed_clock=None):
+    try:
+        named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        _require(_stage_file_values(named, identity, mode, size), "STAGING_FILE_IDENTITY")
+        if sealed_clock is not None:
+            _require(_stage_file_clock(named) == sealed_clock, "STAGING_FILE_DRIFT")
+        if retained is not None:
+            fd_info = os.fstat(retained.fileno())
+            _require(_stage_file_values(fd_info, identity, mode, size), "STAGING_FILE_IDENTITY")
+            if sealed_clock is not None:
+                _require(_stage_file_clock(fd_info) == sealed_clock, "STAGING_FILE_DRIFT")
+        return named
+    except OSError:
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_FILE_IDENTITY") from None
+
+
+def _remove_owned_stage_file(directory_fd, name, identity):
+    """Remove only an observed still-named own inode; do not search/recurse.
+
+    POSIX does not offer an atomic compare-inode-and-unlink. The private
+    directory is a cooperative, same-caller staging boundary, not isolation
+    from an adversarial process with that UID. Detected replacements HOLD.
+    """
+    try:
+        named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        # A same-UID caller could have removed/moved it; do not hunt for files.
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_CLEANUP_UNVERIFIED") from None
+    except OSError:
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_CLEANUP_UNVERIFIED") from None
+    _require(stat.S_ISREG(named.st_mode) and _stage_identity(named) == identity,
+             "STAGING_CLEANUP_UNVERIFIED")
+    try:
+        os.unlink(name, dir_fd=directory_fd)
+    except OSError:
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_CLEANUP_UNVERIFIED") from None
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    # A newly substituted name is not ours to remove again.
+    raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_CLEANUP_UNVERIFIED")
+
+
+def _copy_verified_snapshot(snapshot, retained, trust):
+    """One bounded local byte copy, not a second download or rebuild."""
+    snapshot.seek(0)
+    remaining = trust["artifact_size_bytes"]
+    digest = hashlib.sha256()
+    while remaining:
+        block = snapshot.read(min(remaining, 1024 * 1024))
+        _require(bool(block) and len(block) <= remaining, "ARCHIVE_SIZE")
+        _require(retained.write(block) == len(block), "ARCHIVE_SIZE")
+        digest.update(block)
+        remaining -= len(block)
+    _require(not snapshot.read(1), "ARCHIVE_SIZE")
+    _require("sha256:" + digest.hexdigest() == trust["artifact_digest"], "ARCHIVE_DIGEST")
+    return _measure_download(retained, trust)
+
+
+def retain_configured_promote_archive(*, client, repository, max_archive_bytes, max_extracted_bytes,
+                                      expected, trust, plan, staging_directory):
+    """Retain exact verified ZIP bytes in an existing caller-owned private directory.
+
+    Same held V2 verifier and the same single REST download. No staging file
+    exists until the anonymous ZIP/member verification passes. The exact byte
+    copy is independently measured, and the existing REST reobservation is
+    performed after the copy, before returning the sealed basename. The
+    directory must be absolute, no symlink components, mode 0700 and owned by
+    the effective caller; it is not created, searched or removed here.
+
+    Mode 0400 is an accidental-write guard only, not OS-enforced immutability
+    or independent custody against a same-UID caller. No verified retention
+    is returned after any mismatch. A substituted/moved file is not chased or
+    deleted as unrelated data; inability to prove cleanup remains HOLD.
+    Future use requires independent revalidation of all external pins and
+    current file bytes. No workflow, guest, install, runtime or release route.
+    """
+    directory_fd = None
+    raw_fd = None
+    created_name = None
+    created_identity = None
+    retained_success = False
+    try:
+        (fixed_expected, fixed_trust, fixed_plan), fingerprint = _freeze_acquisition_pins(expected, trust, plan)
+        path, directory_fd, directory_identity = _open_private_stage(staging_directory)
+        with tempfile.TemporaryDirectory(prefix="rc6-configured-promote-retain-") as tmp:
+            root = Path(tmp)
+            with tempfile.TemporaryFile(dir=root, mode="w+b") as snapshot:
+                result, fingerprints, final = _acquire_verified_snapshot(
+                    client=client, repository=repository, max_archive_bytes=max_archive_bytes,
+                    max_extracted_bytes=max_extracted_bytes, expected=fixed_expected, trust=fixed_trust,
+                    plan=fixed_plan, snapshot=snapshot, destination=root / "release")
+                _check_acquisition_pins(expected, trust, plan, fingerprint)
+                _check_private_stage(path, directory_fd, directory_identity)
+                name = (f"rc6-configured-promote-held-{fixed_expected['run_id']}-"
+                        f"{fixed_trust['artifact_id']}-{os.urandom(16).hex()}.zip")
+                try:
+                    raw_fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                     0o600, dir_fd=directory_fd)
+                except OSError:
+                    raise PromoteEvidenceHold("CONFIGURED_PROMOTE_STAGING_EXCLUSIVE_CREATE") from None
+                created_name = name
+                created_identity = _stage_identity(os.fstat(raw_fd))
+                with os.fdopen(raw_fd, "w+b") as retained:
+                    raw_fd = None
+                    _check_stage_file(directory_fd, name, created_identity, 0o600, 0, retained)
+                    observation = _copy_verified_snapshot(snapshot, retained, fixed_trust)
+                    _reobserve_acquisition(client, fingerprints, final)
+                    _check_acquisition_pins(expected, trust, plan, fingerprint)
+                    _check_private_stage(path, directory_fd, directory_identity)
+                    size = fixed_trust["artifact_size_bytes"]
+                    _check_stage_file(directory_fd, name, created_identity, 0o600, size, retained)
+                    _require(_measure_download(retained, fixed_trust) == observation, "ARCHIVE_DIGEST")
+                    retained.flush()
+                    os.fsync(retained.fileno())
+                    os.fchmod(retained.fileno(), 0o400)
+                    os.fsync(retained.fileno())
+                    # Hash the sealed FD again and preserve its observed
+                    # modification/status clock through handoff. No guarantee
+                    # is made after this caller-owned path is returned.
+                    before_seal_measure = _check_stage_file(
+                        directory_fd, name, created_identity, 0o400, size, retained)
+                    sealed_clock = _stage_file_clock(before_seal_measure)
+                    _require(_measure_download(retained, fixed_trust) == observation, "ARCHIVE_DIGEST")
+                    _check_stage_file(directory_fd, name, created_identity, 0o400, size,
+                                      retained, sealed_clock)
+                _check_stage_file(directory_fd, name, created_identity, 0o400, size,
+                                  sealed_clock=sealed_clock)
+                os.fsync(directory_fd)
+        _check_private_stage(path, directory_fd, directory_identity)
+        _check_stage_file(directory_fd, name, created_identity, 0o400, size, sealed_clock=sealed_clock)
+        _check_acquisition_pins(expected, trust, plan, fingerprint)
+        receipt = {**result, "status":"CONFIGURED_PROMOTE_ARCHIVE_RETAINED_HOLD_ONLY",
+                   "retention_requires_revalidation":True,
+                   "retained_archive":{"basename":name, "size_in_bytes":observation["size_in_bytes"],
+                                       "digest":observation["digest"],
+                                       "release_sha256":fixed_trust["release_sha256"]}}
+        os.close(directory_fd)
+        directory_fd = None
+        retained_success = True
+        return receipt
+    except PromoteEvidenceHold:
+        raise
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
+            RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile):
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_RETENTION_REJECTED") from None
+    finally:
+        try:
+            try:
+                if raw_fd is not None:
+                    os.close(raw_fd)
+            finally:
+                if directory_fd is not None and created_name is not None and not retained_success:
+                    _require(created_identity is not None, "STAGING_CLEANUP_UNVERIFIED")
+                    _remove_owned_stage_file(directory_fd, created_name, created_identity)
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
