@@ -30,7 +30,7 @@ def repo(tmp_path):
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
     for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES,
-                 *guard.LOCAL_BINDING_FILES):
+                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
@@ -60,7 +60,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 10
+    assert evidence["catalog_size"] == 11
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"
@@ -724,7 +724,7 @@ def test_source_only_production_role_migration_preserves_historical_pins():
     assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
     actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
     retired = {Path(r["path"]).name for r in manifest["retired"]}
-    assert len(actual) == 10 and not actual & (retired | set(expected))
+    assert len(actual) == 11 and not actual & (retired | set(expected))
     for old, new in expected.items():
         assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
         previous = manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old]
@@ -990,3 +990,29 @@ def test_p0ab_successor_preserves_previous_pins_and_hold(repo, mutation):
         code = "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"
     path.write_text(json.dumps(data))
     check_red(repo, code)
+
+@pytest.mark.parametrize('mutate', [
+    lambda d: d['on'].update(push={'branches':['main']}),
+    lambda d: d['concurrency'].update({'cancel-in-progress': True}),
+    lambda d: d['jobs']['metadata'].update(environment='production'),
+    lambda d: d['jobs']['new-key-probe'].update({'if': True}),
+    lambda d: d['jobs']['new-key-probe']['steps'][2]['env'].update(RC6_PRODUCTION_SSH_KEY='${{ secrets.DO_SSH_KEY }}'),
+    lambda d: d['jobs']['new-key-probe']['steps'][2]['env'].update(GH_TOKEN='${{ github.token }}'),
+    lambda d: d['jobs']['new-key-probe']['permissions'].update(contents='write'),
+    lambda d: d['jobs']['new-key-probe']['steps'][2].update(run='ssh user@host arbitrary'),
+    lambda d: d['jobs']['new-key-probe']['steps'][1]['env'].update(RC6_PRODUCTION_SSH_KEY='${{ secrets.RC6_PRODUCTION_SSH_KEY }}'),
+    lambda d: d['jobs']['new-key-probe']['steps'][2].update({'if': True}),
+    lambda d: d['jobs']['report']['steps'][-1].update(run='exit 0'),
+])
+def test_new_key_observation_workflow_contract_mutation_is_red(repo, mutate):
+    edit(repo, guard.NEW_KEY_PROBE_NAME, mutate)
+    check_red(repo, 'NEW_KEY_PROBE_WORKFLOW_CONTRACT')
+
+
+def test_new_key_observation_not_a_release_workflow(repo):
+    manifest = json.loads((repo / 'ops/policy/retired-workflows.json').read_text())
+    assert guard.NEW_KEY_PROBE_NAME not in manifest['operating_workflows']
+    assert guard.NEW_KEY_PROBE_NAME not in manifest['workflow_catalog']
+    assert guard.verify(repo)['automatic_go'] is False
+    (repo / guard.NEW_KEY_PROBE_SCRIPT).write_text('# changed source; no access\n')
+    check_red(repo, 'NEW_KEY_PROBE_BYTES_DRIFT')

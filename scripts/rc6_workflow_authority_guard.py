@@ -185,6 +185,23 @@ LOCAL_BINDING_FILES = (
 SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "49db99db927e6707b7b5c15785cbe3ffc64c67e0d69cdbdbe45feb7c3b13d21d"
 LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c"
 
+# The independent new-key read-only probe is a source-HOLD predecessor, not
+# a legacy reactivation or production release role. Earlier pins stay fixed.
+NEW_KEY_PROBE_EXTENSION = "source_hold_new_key_probe_revision_20261228"
+NEW_KEY_PROBE_NAME = "rc6-security-new-key-probe-readonly.yml"
+NEW_KEY_PROBE_SCRIPT = "scripts/rc6_rotation_new_environment_probe.py"
+NEW_KEY_PROBE_FILES = (
+    f"{WORKFLOWS}/{NEW_KEY_PROBE_NAME}", NEW_KEY_PROBE_SCRIPT,
+    "tests/test_rc6_rotation_new_environment_probe.py",
+    "scripts/porota_actions_host.py", "scripts/rc6_droplet_identity_guard.py",
+    "scripts/rc6_rotation_guest_inventory.py", "scripts/rc6_rotation_local_binding.py",
+    "scripts/rc6_rotation_metadata_observer.py", "scripts/rc6_rotation_security_precheck.py",
+    "scripts/rc6_host_credential_rotation.py", "scripts/rc6_genesis_launcher_authority.py",
+    "ops/policy/rc6-rotation-provider-pin-v1.json",
+)
+NEW_KEY_PROBE_REVISION_SHA256 = "0aca09d6d148008981bb91872168724ddb6863328771af83cff24febb390a9e7"
+NEW_KEY_PROBE_CATALOG_TEST = "tests/test_rc6_control_provenance_canary.py"
+
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
@@ -847,6 +864,58 @@ def _control_custody_observation_contract(doc):
             "CONTROL_RESOLUTE_OBSERVATION_BOUNDARY")
 
 
+def _new_key_probe_contract(doc):
+    """Only one bounded, fixed read-only transport; no authority escalations."""
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main'"
+            " && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023'"
+            " && github.event_name == 'workflow_dispatch' && github.ref_protected == true"
+            " && github.repository_id == '1338680554' && github.actor_id == '151845499'"
+            " && github.run_attempt == 1")
+    expression = lambda value: "${{ " + value + " }}"
+    checkout = {"name": "Checkout protected main exact run SHA",
+                "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "with": {"ref": expression("github.sha"), "persist-credentials": False, "fetch-depth": 1}}
+    base = {"runs-on": "ubuntu-24.04", "timeout-minutes": 5}
+    metadata_permissions = {"actions": "read", "contents": "read", "issues": "read"}
+    lease = {"RC6_NEW_PROBE_LEASE_COMMENT_ID": expression("inputs.lease_comment_id")}
+    metadata = {"GH_TOKEN": expression("github.token"), **lease}
+    predecessor = {"RC6_NEW_PROBE_METADATA_JSON": expression("needs.metadata.outputs.metadata_json")}
+    probe = dict(lease, RC6_NEW_PROBE_METADATA_JSON=expression("steps.refresh.outputs.metadata_json"))
+    for name in ("HOST", "USER", "SSH_KEY", "KNOWN_HOSTS", "EXPECTED_DO_ID", "EXPECTED_DO_REGION"):
+        key = "RC6_PRODUCTION_" + name
+        probe[key] = expression("secrets." + key)
+    command = "/usr/bin/python3 -I -B " + NEW_KEY_PROBE_SCRIPT + " "
+    prior = gate + " && needs.metadata.result == 'success' && needs.metadata.outputs.metadata_json != ''"
+    report_gate = ("!(" + prior + " && needs.new-key-probe.result == 'success'"
+                   " && needs.new-key-probe.outputs.probe_json != '')")
+    expected = {"name": "RC6 security new production key probe only (HOLD)",
+                "on": {"workflow_dispatch": {"inputs": {"lease_comment_id": {
+                    "description": "Active independently checked deployment owner lease comment ID (non-secret)",
+                    "type": "string", "required": True}}}},
+                "permissions": {}, "concurrency": {"group": "rc6-unified-paper-deploy", "cancel-in-progress": False},
+                "jobs": {
+                    "metadata": {"if": expression(gate), **base, "permissions": metadata_permissions,
+                                 "outputs": {"metadata_json": expression("steps.metadata.outputs.metadata_json")},
+                                 "steps": [checkout, {"name": "Verify staged owner receipt and active exclusive probe lease",
+                                     "id": "metadata", "env": metadata, "run": command + "metadata"}]},
+                    "new-key-probe": {"needs": "metadata", "if": expression(prior), "environment": "production", **base,
+                                      "permissions": metadata_permissions,
+                                      "outputs": {"probe_json": expression("steps.probe.outputs.probe_json")},
+                                      "steps": [checkout, {"name": "Refresh exclusive probe lease without production credentials",
+                                          "id": "refresh", "env": dict(metadata, **predecessor), "run": command + "refresh"},
+                                          {"name": "Authenticate new key and read fixed guest identity and authorization digests",
+                                          "id": "probe", "if": expression("success() && steps.refresh.outputs.metadata_json != ''"),
+                                          "env": probe, "run": command + "probe"}]},
+                    "report": {"needs": ["metadata", "new-key-probe"], "if": expression("always()"), **base,
+                               "permissions": metadata_permissions,
+                               "steps": [{"name": "Reject wrong context or incomplete predecessors", "if": expression(report_gate), "run": "exit 79"},
+                                         checkout, {"name": "Reobserve metadata and report digest only, remain HOLD",
+                                             "env": dict(metadata, **predecessor, RC6_NEW_PROBE_RESULT_JSON=expression("needs.new-key-probe.outputs.probe_json")),
+                                             "run": command + "report"},
+                                         {"name": "Terminal HOLD, never release authority", "if": expression("always()"), "run": "exit 79"}]}}}
+    require(_digest_rows(doc) == _digest_rows(expected), "NEW_KEY_PROBE_WORKFLOW_CONTRACT")
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(stage == "SOURCE_BRIDGE_HOLD" and ref is None, "COMPACT_ACTIVATION_NOT_ADMITTED")
     version_updates = _yaml(root / ".github/dependabot.yml")
@@ -908,8 +977,18 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                     ("automatic_go", "rotation_authority", "release_authority", "guest_access"))
             and set(binding.get("files_sha256", {})) == set(LOCAL_BINDING_FILES),
             "LOCAL_PROVIDER_BINDING_EXTENSION_INVALID")
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME},
+    new_probe = manifest.get(NEW_KEY_PROBE_EXTENSION)
+    require(isinstance(new_probe, dict) and _digest_rows(new_probe) == NEW_KEY_PROBE_REVISION_SHA256
+            and new_probe.get("schema") == "rc6.hold-new-production-key-probe-extension.v1"
+            and new_probe.get("role") == "NEW_PRODUCTION_KEY_READ_ONLY_PROBE_HOLD"
+            and new_probe.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and all(new_probe.get(key) is False for key in ("automatic_go", "release_authority", "rotation_authority", "mutation_authority"))
+            and set(new_probe.get("files_sha256", {})) == set(NEW_KEY_PROBE_FILES)
+            and new_probe.get("previous_hosted_revision_sha256") == SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256,
+            "NEW_KEY_PROBE_EXTENSION_INVALID")
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME},
             "CATALOG_EXACT_MISMATCH")
+    _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
     hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
@@ -928,6 +1007,9 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 "CONTROL_CANARY_HOSTED_EXTENSION_INVALID")
         hosted_pins = _p0ab_effective_pins(manifest, hosted["files_sha256"], "hosted",
                                           P0AB_HOSTED_PATHS, SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256)
+        require(new_probe.get("previous_catalog_test_sha256") == hosted_pins[NEW_KEY_PROBE_CATALOG_TEST]
+                and isinstance(new_probe.get("current_catalog_test_sha256"), str), "NEW_KEY_PROBE_EXTENSION_INVALID")
+        hosted_pins[NEW_KEY_PROBE_CATALOG_TEST] = new_probe["current_catalog_test_sha256"]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1010,6 +1092,9 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             _toolchain_measurement_contract(_yaml(path))
             _control_custody_observation_contract(_yaml(path))
         require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in new_probe["files_sha256"].items()), "NEW_KEY_PROBE_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,
             "physical_monitor":"NO_VERIFICADO","remote_exclusivity":"NO_VERIFICADO",

@@ -1,0 +1,109 @@
+name: RC6 security new production key probe only (HOLD)
+'on':
+  workflow_dispatch:
+    inputs:
+      lease_comment_id:
+        description: Active independently checked deployment owner lease comment ID (non-secret)
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  metadata:
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id
+      == '151845499' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      metadata_json: ${{ steps.metadata.outputs.metadata_json }}
+    steps:
+    - name: Checkout protected main exact run SHA
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Verify staged owner receipt and active exclusive probe lease
+      id: metadata
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RC6_NEW_PROBE_LEASE_COMMENT_ID: ${{ inputs.lease_comment_id }}
+      run: /usr/bin/python3 -I -B scripts/rc6_rotation_new_environment_probe.py metadata
+  new-key-probe:
+    needs: metadata
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id
+      == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.metadata.outputs.metadata_json != '' }}
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      probe_json: ${{ steps.probe.outputs.probe_json }}
+    steps:
+    - name: Checkout protected main exact run SHA
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Refresh exclusive probe lease without production credentials
+      id: refresh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RC6_NEW_PROBE_LEASE_COMMENT_ID: ${{ inputs.lease_comment_id }}
+        RC6_NEW_PROBE_METADATA_JSON: ${{ needs.metadata.outputs.metadata_json }}
+      run: /usr/bin/python3 -I -B scripts/rc6_rotation_new_environment_probe.py refresh
+    - name: Authenticate new key and read fixed guest identity and authorization digests
+      id: probe
+      if: ${{ success() && steps.refresh.outputs.metadata_json != '' }}
+      env:
+        RC6_NEW_PROBE_LEASE_COMMENT_ID: ${{ inputs.lease_comment_id }}
+        RC6_NEW_PROBE_METADATA_JSON: ${{ steps.refresh.outputs.metadata_json }}
+        RC6_PRODUCTION_HOST: ${{ secrets.RC6_PRODUCTION_HOST }}
+        RC6_PRODUCTION_USER: ${{ secrets.RC6_PRODUCTION_USER }}
+        RC6_PRODUCTION_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
+        RC6_PRODUCTION_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+        RC6_PRODUCTION_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+        RC6_PRODUCTION_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
+      run: /usr/bin/python3 -I -B scripts/rc6_rotation_new_environment_probe.py probe
+  report:
+    needs:
+    - metadata
+    - new-key-probe
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    steps:
+    - name: Reject wrong context or incomplete predecessors
+      if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id
+        == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.metadata.outputs.metadata_json != '' && needs.new-key-probe.result == 'success' && needs.new-key-probe.outputs.probe_json != '') }}
+      run: exit 79
+    - name: Checkout protected main exact run SHA
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Reobserve metadata and report digest only, remain HOLD
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RC6_NEW_PROBE_LEASE_COMMENT_ID: ${{ inputs.lease_comment_id }}
+        RC6_NEW_PROBE_METADATA_JSON: ${{ needs.metadata.outputs.metadata_json }}
+        RC6_NEW_PROBE_RESULT_JSON: ${{ needs.new-key-probe.outputs.probe_json }}
+      run: /usr/bin/python3 -I -B scripts/rc6_rotation_new_environment_probe.py report
+    - name: Terminal HOLD, never release authority
+      if: ${{ always() }}
+      run: exit 79

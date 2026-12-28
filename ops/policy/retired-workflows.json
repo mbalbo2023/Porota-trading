@@ -3153,5 +3153,31 @@
         "tests/test_rc6_resolute_signed_toolchain_observation.py": "310c10dc73b0d1373e6dc3735115d1bc009c31a4f24efd3c84daec585626bc11"
       }
     }
+  },
+  "source_hold_new_key_probe_revision_20261228": {
+    "schema": "rc6.hold-new-production-key-probe-extension.v1",
+    "role": "NEW_PRODUCTION_KEY_READ_ONLY_PROBE_HOLD",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "rotation_authority": false,
+    "mutation_authority": false,
+    "previous_hosted_revision_sha256": "01dd7d705d4349825e026732ecb86f054612a1cdf6bc13091e9ea6fb14585fae",
+    "previous_catalog_test_sha256": "f301d4fed1e45023f01525fa3c754b599335fa1538a0a69631a21ee9178564b2",
+    "current_catalog_test_sha256": "a140c2b44c941c1c8c4bea7ae21039d5e673bf6b01e31a4ce742d90e8a1354e3",
+    "files_sha256": {
+      ".github/workflows/rc6-security-new-key-probe-readonly.yml": "e219e676f513f898f0bfc74e08f799dfb318a6b4709ab690bb425550c67add76",
+      "scripts/rc6_rotation_new_environment_probe.py": "0230e10eee3eb6e9144f1cbecbcb1b8e2998a3ff12a4f6ec5c2e483b792f27c3",
+      "tests/test_rc6_rotation_new_environment_probe.py": "5a72c891b9877e4bc82a28e7f8b41b5e7764ce22d383649206a27183f75e0ea5",
+      "scripts/porota_actions_host.py": "d54df147f526db74c1be11b923d35b5bf8a198be7d1e5d4f82f47dfa3c0e5606",
+      "scripts/rc6_droplet_identity_guard.py": "b5be41ce88e21f9b11c2d130385a148159c90609ca8a58dd71b320926bfa0ccc",
+      "scripts/rc6_rotation_guest_inventory.py": "9133b7ae1e8379fcd9aea6375363beaf439980e399c81be3a78ca59be0274af9",
+      "scripts/rc6_rotation_local_binding.py": "933382114f559c7350492f3951bd18ed6280c2f677426347a6cf596042477383",
+      "scripts/rc6_rotation_metadata_observer.py": "b3d4d90c8e71a981153c383352c9faaa7b4d01f3e4871dd3170a7da394909085",
+      "scripts/rc6_rotation_security_precheck.py": "66ca73bd16234ae002fc78d78f1381858a99d9f10e46c49b12d9c70265971009",
+      "scripts/rc6_host_credential_rotation.py": "3aad1543bb200b14c5baffe87a282d09db73650511c4b7027f09f0f88d0c13a9",
+      "scripts/rc6_genesis_launcher_authority.py": "488942e92b6ce85c4547891d614dab6f3eefaa9bc0dbdad79ab1ff4122eebe7b",
+      "ops/policy/rc6-rotation-provider-pin-v1.json": "3cbfe4606d701f20fd6ca95cb635e9680aee4f53e0703bb4b2aa6f8eafe4cefe"
+    }
   }
 }
