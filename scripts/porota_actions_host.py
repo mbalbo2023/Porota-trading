@@ -558,6 +558,155 @@ def _observation_timer_verified(receipt, scheduler):
                     for item in (_evidence_row(timers.get(old_timer)), _evidence_row(services.get(old_service)))))
 
 
+
+_BOUNDED_CASES_KEY = 'trader_bounded_postflight_cases'
+_BOUNDED_TRANSPORT_KEY = 'trader_bounded_postflight_transport'
+_BOUNDED_CASE_SCOPE = 'SEPARATE_BOUNDED_SQL_RENDER_CAPTURES_ONLY'
+_BOUNDED_CASE_COUNTS = (0, 6, 12, 18, 22)
+_BOUNDED_UNKNOWN_FIELDS = ('universal_sql_state', 'browser_same_document_state', 'runtime_binding_state')
+_BOUNDED_TRANSPORT_FIELDS = {
+    'schema', 'state', 'reason', 'read_only', 'verified_sessions', 'case_count',
+    *RELEASE_COORDINATES, 'dashboard_cid', 'browser_same_document_state',
+    'runtime_binding_state', 'admission_authority',
+}
+_BOUNDED_AGGREGATE_FIELDS = {
+    'schema', 'scope', 'state', 'source_sha', 'source_tree', 'release_identity_scope',
+    'expected_case_count', 'observed_case_count', 'missing_case_count', 'invalid_case_count',
+    'duplicate_case_or_digest_count', 'incomplete_component_case_count', 'case_states',
+    'global_snapshot', 'source_scope_complete', 'admission_authority', *_BOUNDED_UNKNOWN_FIELDS,
+}
+
+
+def _bounded_case_contract():
+    # This validator imports the lightweight case/schema contract, not the
+    # capture/render modules. Older receipts need no optional import at all.
+    from scripts import rc6_trader_bounded_postflight as bounded
+    return bounded.CASE_IDS, bounded.aggregate_cases
+
+
+def _bounded_transport_valid(transport, cases, receipt, dashboard):
+    if (type(transport) is not dict or set(transport) != _BOUNDED_TRANSPORT_FIELDS
+            or transport['schema'] != 'rc6.trader-bounded-postflight-transport.v1'
+            or type(cases) is not list
+            or transport['read_only'] is not True or transport['admission_authority'] is not False
+            or any(transport[field] != 'NO_VERIFICADO' for field in _BOUNDED_UNKNOWN_FIELDS[1:])):
+        return False
+    sessions, count = transport['verified_sessions'], transport['case_count']
+    if (type(sessions) is not int or not 0 <= sessions < len(_BOUNDED_CASE_COUNTS)
+            or type(count) is not int or count != len(cases) or count != _BOUNDED_CASE_COUNTS[sessions]):
+        return False
+    complete = sessions == len(_BOUNDED_CASE_COUNTS) - 1
+    if complete:
+        if transport['state'] != 'OBSERVED' or transport['reason'] is not None:
+            return False
+    elif (transport['state'] != 'NO_VERIFICADO'
+          or transport['reason'] not in ('DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE',
+                                         'DASHBOARD_POSTFLIGHT_RECEIPT_BOUND')):
+        return False
+    expected = {key: receipt.get(key) for key in RELEASE_COORDINATES}
+    expected['dashboard_cid'] = _evidence_row(receipt.get('roles')).get('dashboard')
+    for key, pattern in (
+            ('source_sha', r'[0-9a-f]{40}'), ('source_tree', r'[0-9a-f]{40}'),
+            ('image_id', r'sha256:[0-9a-f]{64}'), ('attempt', r'[1-9][0-9]*-[1-9][0-9]*'),
+            ('dashboard_cid', r'[0-9a-f]{64}')):
+        value = expected[key]
+        if (type(value) is not str or len(value) > 128 or not re.fullmatch(pattern, value)
+                or (key != 'attempt' and not value.removeprefix('sha256:').strip('0'))
+                or transport[key] != value or (key in dashboard and dashboard[key] != value)):
+            return False
+    return (type(receipt.get('real_orders_sent')) is int and receipt['real_orders_sent'] == 0
+            and ('read_only' not in dashboard or dashboard['read_only'] is True)
+            and ('real_orders_sent' not in dashboard or
+                 type(dashboard['real_orders_sent']) is int and dashboard['real_orders_sent'] == 0))
+
+
+
+def _bounded_aggregate_valid(aggregate, ids, receipt, count):
+    if (type(aggregate) is not dict or set(aggregate) != _BOUNDED_AGGREGATE_FIELDS
+            or aggregate['schema'] != 'rc6.trader-bounded-postflight.v1'
+            or aggregate['scope'] != _BOUNDED_CASE_SCOPE
+            or aggregate['release_identity_scope'] != 'CONTAINER_ENV_COMPARISON_NOT_RUNTIME_ATTESTATION'
+            or aggregate['source_sha'] != receipt['source_sha'] or aggregate['source_tree'] != receipt['source_tree']
+            or any(aggregate[key] is not False for key in ('global_snapshot', 'source_scope_complete',
+                                                           'admission_authority'))
+            or any(aggregate[key] != 'NO_VERIFICADO' for key in _BOUNDED_UNKNOWN_FIELDS)
+            or any(type(aggregate[key]) is not int or aggregate[key] < 0 for key in (
+                'expected_case_count', 'observed_case_count', 'missing_case_count', 'invalid_case_count',
+                'duplicate_case_or_digest_count', 'incomplete_component_case_count'))):
+        return False
+    states = aggregate['case_states']
+    if (type(states) is not dict or set(states) != set(ids)
+            or any(value not in ('OBSERVED', 'NO_VERIFICADO', 'BLOQUEADO') for value in states.values())
+            or any(states[key] != 'NO_VERIFICADO' for key in ids[count:])):
+        return False
+    observed, invalid, duplicates, incomplete = (aggregate[key] for key in (
+        'observed_case_count', 'invalid_case_count', 'duplicate_case_or_digest_count',
+        'incomplete_component_case_count'))
+    # The validator counts a receipt's original OBSERVED state before marking
+    # any replayed cut digest BLOQUEADO. Retain that measured RED rather than
+    # treating the duplicate-adjusted count as a malformed aggregate.
+    observed_states = sum(value == 'OBSERVED' for value in states.values())
+    blocked_states = sum(value == 'BLOQUEADO' for value in states.values())
+    if (aggregate['expected_case_count'] != len(ids)
+            or aggregate['missing_case_count'] != len(ids) - count
+            or not observed_states <= observed <= count
+            or observed - observed_states > min(duplicates, blocked_states)
+            or invalid > count or invalid > blocked_states
+            or duplicates > 3 * count or incomplete > observed):
+        return False
+    red = bool(invalid or duplicates or blocked_states)
+    expected_state = ('BLOQUEADO' if red else 'OBSERVED'
+                      if observed == len(ids) and incomplete == 0 else 'NO_VERIFICADO')
+    return aggregate['state'] == expected_state
+
+
+def _bounded_case_audit(receipt, dashboard):
+    """Re-aggregate only completed transport sessions; never trust a caller verdict."""
+    result = {'schema': 'rc6.trader-bounded-postflight-host-audit.v1',
+              'scope': _BOUNDED_CASE_SCOPE, 'state': 'NO_VERIFICADO',
+              'reason': 'BOUNDED_TRADER_POSTFLIGHT_NOT_PROVIDED',
+              'transport_state': 'NO_VERIFICADO', 'verified_sessions': None, 'case_count': None,
+              'aggregate': None, 'global_snapshot': False, 'source_scope_complete': False,
+              'admission_authority': False, **dict.fromkeys(_BOUNDED_UNKNOWN_FIELDS, 'NO_VERIFICADO')}
+
+    def blocked(reason):
+        return {**result, 'state': 'BLOQUEADO', 'reason': reason}
+
+    if _BOUNDED_CASES_KEY not in dashboard and _BOUNDED_TRANSPORT_KEY not in dashboard:
+        return result
+    transport, cases = dashboard.get(_BOUNDED_TRANSPORT_KEY), dashboard.get(_BOUNDED_CASES_KEY)
+    if not _bounded_transport_valid(transport, cases, receipt, dashboard):
+        return blocked('BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID')
+    try:
+        ids, validate = _bounded_case_contract()
+        if (type(ids) is not tuple or len(ids) != _BOUNDED_CASE_COUNTS[-1]
+                or any(type(key) is not str or not key for key in ids)
+                or len(set(ids)) != len(ids) or not callable(validate)):
+            return blocked('BOUNDED_TRADER_POSTFLIGHT_VALIDATOR_UNAVAILABLE')
+    except Exception:
+        # Do not serialize dependency failures or uncontrolled exception text.
+        return blocked('BOUNDED_TRADER_POSTFLIGHT_VALIDATOR_UNAVAILABLE')
+    count = transport['case_count']
+    if (any(type(case) is not dict for case in cases)
+            or tuple(case.get('case') for case in cases) != ids[:count]):
+        return blocked('BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID')
+    result.update(transport_state=transport['state'], verified_sessions=transport['verified_sessions'],
+                  case_count=count)
+    try:
+        aggregate = validate(cases, expected_release_sha=receipt['source_sha'],
+                             expected_release_tree=receipt['source_tree'])
+        if not _bounded_aggregate_valid(aggregate, ids, receipt, count):
+            return blocked('BOUNDED_TRADER_POSTFLIGHT_AGGREGATE_INVALID')
+    except Exception:
+        return blocked('BOUNDED_TRADER_POSTFLIGHT_AGGREGATE_INVALID')
+    # The exact, bounded aggregate schema contains no raw case rows, hashes,
+    # private values or authority. It cannot establish a global/browser cut.
+    state = aggregate['state']
+    return {**result, 'state': state, 'aggregate': aggregate,
+            'reason': ('BOUNDED_TRADER_POSTFLIGHT_CASE_BLOCKED' if state == 'BLOQUEADO'
+                       else 'BOUNDED_TRADER_POSTFLIGHT_INCOMPLETE' if state == 'NO_VERIFICADO' else None)}
+
+
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
@@ -627,7 +776,11 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
         else:
             bounded_state = 'BLOQUEADO'
             state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
+    bounded_cases = _bounded_case_audit(receipt, dashboard)
+    if operation == 'deploy' and bounded_cases['state'] == 'BLOQUEADO':
+        state, reason = 'BLOQUEADO', 'BOUNDED_TRADER_POSTFLIGHT_BLOCKED'
     phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
+                                'trader_bounded_postflight': bounded_cases,
                                 'bounded_postflight_state': bounded_state,
                                 'trader_sql_reconciliation_state': 'NO_VERIFICADO',
                                 'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}

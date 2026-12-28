@@ -228,6 +228,8 @@ PROVIDER_ELF_UNION = "ops/policy/rc6-cp311-static-requirements-union-20261228.js
 PROVIDER_ELF_FILES = (PROVIDER_ELF_SCRIPT, PROVIDER_ELF_TEST, PROVIDER_ELF_UNION)
 PROVIDER_ELF_RAW_TAG_SUCCESSOR = "source_hold_cp311_provider_raw_tags_successor_20261228"
 PROVIDER_ELF_RAW_TAG_SUCCESSOR_SHA256 = "8d4f6ade26be84a1804b922eec2f7d175e98a3313e6f4d40e67f56a10a0df2cf"
+PROVIDER_ELF_PLT_SUCCESSOR = "source_hold_cp311_provider_plt_coordinates_successor_20261228"
+PROVIDER_ELF_PLT_SUCCESSOR_SHA256 = "ddca72cfd087a7d190441f4e8bf4885d00575cc2056c133a76cf98178270cdba"
 
 
 
@@ -267,12 +269,38 @@ NEW_KEY_PROBE_FILES = (
 )
 NEW_KEY_PROBE_REVISION_SHA256 = "0aca09d6d148008981bb91872168724ddb6863328771af83cff24febb390a9e7"
 NEW_KEY_PROBE_CATALOG_TEST = "tests/test_rc6_control_provenance_canary.py"
+# Both read-only roles share the host source; only an exact additive audit
+# successor may update the common source pin.
+BOUNDED_POSTFLIGHT_SUCCESSOR = "source_hold_bounded_postflight_successor_20261228"
+BOUNDED_POSTFLIGHT_SUCCESSOR_SHA256 = "d2ca776fbe1cd34d2ff601b382fcd3b0650468c1d7974a6e61e27684aa4065a4"
+BOUNDED_POSTFLIGHT_HOST = "scripts/porota_actions_host.py"
+BOUNDED_POSTFLIGHT_FILES = (
+    BOUNDED_POSTFLIGHT_HOST,
+    "scripts/rc6_trader_bounded_postflight.py",
+    "scripts/rc6_dashboard_playwright_postdeploy.py",
+    "tests/test_porota_actions_host.py",
+    "tests/test_rc6_trader_bounded_postflight.py",
+    "tests/test_rc6_302_dashboard_volume.py",
+)
+FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_page_successor_20261228"
+FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
+FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
+    "scripts/rc6_dashboard_playwright_postdeploy.py", "tests/test_rc6_302_dashboard_volume.py",
+)
+SHARED_CATALOG_FIXTURE_SUCCESSOR = "source_hold_shared_catalog_fixture_successor_20261228"
+SHARED_CATALOG_FIXTURE_SUCCESSOR_SHA256 = "8b5da1919b6e8174b25b4a9381d034e66678107c04ee01d8878112604e03021d"
 POST_PROBE_EXTENSION = "source_hold_post_probe_revision_20261228"
 POST_PROBE_REVISION_SHA256 = "563a6b8cd2ac14a7a3a1c17584eeeedcc7f16094e8c1abe7ddfb6b44160a69cb"
 DIRECT_NAMESPACE_NAME = "rc6-provider-direct-namespace-observation-readonly.yml"
 DIRECT_NAMESPACE_SCRIPT = "scripts/rc6_provider_direct_namespace_observation.py"
 DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPACE_SCRIPT,
                           "tests/test_rc6_provider_direct_namespace_observation.py")
+# The two independent synthetic catalog fixtures must copy the identical
+# reviewed source inventory. A new pin may never silently omit test inputs.
+SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
+    *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
+    *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
+    *BOUNDED_POSTFLIGHT_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -1188,6 +1216,37 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and set(new_probe.get("files_sha256", {})) == set(NEW_KEY_PROBE_FILES)
             and new_probe.get("previous_hosted_revision_sha256") == SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256,
             "NEW_KEY_PROBE_EXTENSION_INVALID")
+    bounded = manifest.get(BOUNDED_POSTFLIGHT_SUCCESSOR)
+    require(type(bounded) is dict and _digest_rows(bounded) == BOUNDED_POSTFLIGHT_SUCCESSOR_SHA256
+            and bounded.get("schema") == "rc6.hold-bounded-postflight-source-successor.v1"
+            and bounded.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and bounded.get("role") == "BOUNDED_TRADER_AUDIT_SOURCE_ONLY_HOLD"
+            and bounded.get("previous_local_binding_revision_sha256") == SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256
+            and bounded.get("previous_new_key_probe_revision_sha256") == NEW_KEY_PROBE_REVISION_SHA256
+            and bounded.get("prior_host_sha256") == binding["files_sha256"][BOUNDED_POSTFLIGHT_HOST]
+            == new_probe["files_sha256"][BOUNDED_POSTFLIGHT_HOST]
+            and set(bounded.get("current_files_sha256", {})) == set(BOUNDED_POSTFLIGHT_FILES)
+            and all(bounded.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority")),
+            "BOUNDED_POSTFLIGHT_SUCCESSOR_INVALID")
+    family_pages = manifest.get(FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR)
+    require(type(family_pages) is dict and _digest_rows(family_pages) == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+            and family_pages.get("schema") == "rc6.hold-family-historical-first-page-successor.v1"
+            and family_pages.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and family_pages.get("role") == "HISTORICAL_FAMILY_BROWSER_BOUNDED_SOURCE_ONLY_HOLD"
+            and family_pages.get("previous_bounded_postflight_successor_sha256") == BOUNDED_POSTFLIGHT_SUCCESSOR_SHA256
+            and family_pages.get("prior_files_sha256") == {p: bounded["current_files_sha256"][p]
+                                                          for p in FAMILY_HISTORICAL_FIRST_PAGE_FILES}
+            and set(family_pages.get("current_files_sha256", {})) == set(FAMILY_HISTORICAL_FIRST_PAGE_FILES)
+            and family_pages.get("families") == 10 and family_pages.get("first_page_inline_details_per_viewport") == 46
+            and all(family_pages.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority",
+                "live_readiness_authority")), "FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID")
+    bounded_pins = {**bounded["current_files_sha256"], **family_pages["current_files_sha256"]}
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
+    binding_pins = {**binding["files_sha256"], BOUNDED_POSTFLIGHT_HOST: bounded_pins[BOUNDED_POSTFLIGHT_HOST]}
     post_probe = manifest.get(POST_PROBE_EXTENSION)
     require(isinstance(post_probe, dict) and _digest_rows(post_probe) == POST_PROBE_REVISION_SHA256
             and post_probe.get("schema") == "rc6.hold-post-probe-source-successor.v1"
@@ -1268,7 +1327,26 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and all(raw_tags.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
                     "guest_access", "physical_custody", "artifact_admission", "network_access", "payload_execution",
                     "loader_compatibility")), "PROVIDER_ELF_RAW_TAG_SUCCESSOR_INVALID")
-    provider_elf_pins = {**provider_elf["files_sha256"], **raw_tags["current_files_sha256"]}
+    plt_coordinates = manifest.get(PROVIDER_ELF_PLT_SUCCESSOR)
+    require(type(plt_coordinates) is dict and _digest_rows(plt_coordinates) == PROVIDER_ELF_PLT_SUCCESSOR_SHA256
+            and plt_coordinates.get("schema") == "rc6.hold-cp311-provider-plt-coordinates-successor.v1"
+            and plt_coordinates.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and plt_coordinates.get("role") == "STATIC_FILE_BACKED_EXECUTABLE_PLT_COORDINATES_ONLY_HOLD"
+            and plt_coordinates.get("previous_raw_tag_successor_sha256") == PROVIDER_ELF_RAW_TAG_SUCCESSOR_SHA256
+            and plt_coordinates.get("physical_observation_run_id") == 52334033079
+            and plt_coordinates.get("physical_observation_attempt") == 1
+            and plt_coordinates.get("physical_observation_artifact_id") == 18065188746
+            and plt_coordinates.get("physical_observation_json_sha256") == "0c191965e130c1a1656d27d8dffd5c3739151c0ce8deece7725dad34d3161ae3"
+            and plt_coordinates.get("released_source_sha") == "2c6b698ba92ae0c8f6c2067d58f10c857172734a"
+            and plt_coordinates.get("released_source_tree") == "d259b1e8aee705f568699d041ca2bbd62b19ad06"
+            and plt_coordinates.get("prior_files_sha256") == raw_tags["current_files_sha256"]
+            and set(plt_coordinates.get("current_files_sha256", {})) == raw_tag_paths
+            and all(plt_coordinates.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "guest_access", "physical_custody", "artifact_admission", "network_access", "payload_execution",
+                    "loader_compatibility", "symbol_binding", "relocation_binding", "plt_contents_semantics")),
+            "PROVIDER_ELF_PLT_SUCCESSOR_INVALID")
+    provider_elf_pins = {**provider_elf["files_sha256"], **raw_tags["current_files_sha256"],
+                         **plt_coordinates["current_files_sha256"]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in provider_elf_pins.items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
@@ -1288,6 +1366,17 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 for path, sha in direct_pins.items()), "DIRECT_NAMESPACE_BYTES_DRIFT")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
+    fixture_revision = manifest.get(SHARED_CATALOG_FIXTURE_SUCCESSOR)
+    require(type(fixture_revision) is dict and _digest_rows(fixture_revision) == SHARED_CATALOG_FIXTURE_SUCCESSOR_SHA256
+            and fixture_revision.get("schema") == "rc6.hold-shared-catalog-fixture-successor.v1"
+            and fixture_revision.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and fixture_revision.get("role") == "SYNTHETIC_TEST_FIXTURE_COMPLETE_SOURCE_ONLY_HOLD"
+            and fixture_revision.get("previous_family_historical_successor_sha256") == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+            and fixture_revision.get("previous_provider_elf_successor_sha256") == PROVIDER_ELF_SUCCESSOR_SHA256
+            and fixture_revision.get("canary_test_path") == ATTESTED_KEY_HOSTED_TEST
+            and fixture_revision.get("previous_canary_test_sha256") == provider_elf["current_hosted_canary_test_sha256"]
+            and all(fixture_revision.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "artifact_admission", "runtime_authority")), "SHARED_CATALOG_FIXTURE_SUCCESSOR_INVALID")
     hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
     if hosted is None:
         _control_canary_inert(_yaml(canary_workflow))
@@ -1315,7 +1404,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
         require(provider_elf.get("previous_hosted_canary_test_sha256") == hosted_pins[ATTESTED_KEY_HOSTED_TEST]
                 and type(provider_elf.get("current_hosted_canary_test_sha256")) is str,
                 "PROVIDER_ELF_SUCCESSOR_INVALID")
-        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = provider_elf["current_hosted_canary_test_sha256"]
+        hosted_pins[ATTESTED_KEY_HOSTED_TEST] = fixture_revision["current_canary_test_sha256"]
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1329,7 +1418,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             "SECURITY_METADATA_BYTES_DRIFT")
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in binding["files_sha256"].items()),
+                for path, sha in binding_pins.items()),
             "LOCAL_PROVIDER_BINDING_BYTES_DRIFT")
     from scripts import rc6_rotation_local_binding as local_binding
     try:
@@ -1453,7 +1542,8 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             _toolchain_measurement_contract(_yaml(path))
             _control_custody_observation_contract(_yaml(path))
         require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
-    probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"]}
+    probe_pins = {**new_probe["files_sha256"], **post_probe["current_probe_sha256"],
+                  BOUNDED_POSTFLIGHT_HOST: bounded_pins[BOUNDED_POSTFLIGHT_HOST]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in probe_pins.items()), "NEW_KEY_PROBE_BYTES_DRIFT")

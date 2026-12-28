@@ -28,9 +28,7 @@ def repo(tmp_path):
     for name in ("retired-workflows.json", "porota-policy.yaml"):
         shutil.copyfile(ROOT / "ops/policy" / name, policy / name)
     (tmp_path / "scripts").mkdir()
-    shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
-    for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.LIVE_RCA_NEW_MEASUREMENT_FILES,
-                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES, *guard.ATTESTED_KEY_FILES, *guard.PROVIDER_ELF_FILES):
+    for path in guard.SOURCE_HOLD_FIXTURE_FILES:
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
@@ -1332,3 +1330,81 @@ def test_provider_elf_successor_preserves_previous_pins(repo,defect):
         code="ATTESTED_KEY_SUCCESSOR_INVALID"
     p.write_text(json.dumps(doc))
     check_red(repo,code)
+
+
+@pytest.mark.parametrize('defect', ['missing', 'prior_pin', 'loader_admit', 'relocation_admit', 'plt_semantics', 'source_bytes'])
+def test_provider_plt_successor_preserves_prior_evidence_and_denies_authority(repo, defect):
+    path = repo / 'ops/policy/retired-workflows.json'
+    manifest = json.loads(path.read_text()); name = guard.PROVIDER_ELF_PLT_SUCCESSOR
+    row = manifest[name]
+    assert row['prior_files_sha256'] == manifest[guard.PROVIDER_ELF_RAW_TAG_SUCCESSOR]['current_files_sha256']
+    assert row['loader_compatibility'] is row['relocation_binding'] is row['plt_contents_semantics'] is False
+    assert guard.verify(repo)['automatic_go'] is False
+    if defect == 'missing': del manifest[name]
+    elif defect == 'prior_pin': row['prior_files_sha256'][guard.PROVIDER_ELF_SCRIPT] = '0'*64
+    elif defect == 'loader_admit': row['loader_compatibility'] = True
+    elif defect == 'relocation_admit': row['relocation_binding'] = True
+    elif defect == 'plt_semantics': row['plt_contents_semantics'] = True
+    else:
+        p = repo / guard.PROVIDER_ELF_SCRIPT
+        p.write_bytes(p.read_bytes()+b'\n# unreviewed\n')
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match='PROVIDER_ELF_(PLT_SUCCESSOR_INVALID|SOURCE_BYTES_DRIFT)'):
+        guard.verify(repo)
+
+
+@pytest.mark.parametrize("defect", ["missing", "prior_host", "runtime", "universal", "same_document", "host_bytes", "case_bytes", "transport_bytes"])
+def test_bounded_postflight_successor_preserves_both_prior_roles(repo, defect):
+    p = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(p.read_text()); row = manifest[guard.BOUNDED_POSTFLIGHT_SUCCESSOR]
+    assert row["prior_host_sha256"] == manifest[guard.LOCAL_BINDING_EXTENSION]["files_sha256"][guard.BOUNDED_POSTFLIGHT_HOST]
+    assert row["prior_host_sha256"] == manifest[guard.NEW_KEY_PROBE_EXTENSION]["files_sha256"][guard.BOUNDED_POSTFLIGHT_HOST]
+    assert guard.verify(repo)["automatic_go"] is False
+    if defect == "missing": del manifest[guard.BOUNDED_POSTFLIGHT_SUCCESSOR]
+    elif defect == "prior_host": row["prior_host_sha256"] = "0" * 64
+    elif defect in {"runtime", "universal", "same_document"}:
+        key = {"runtime": "runtime_authority", "universal": "universal_sql_authority", "same_document": "same_document_authority"}[defect]
+        row[key] = True
+    else:
+        path = repo / {"host_bytes": guard.BOUNDED_POSTFLIGHT_HOST,
+                       "case_bytes": "scripts/rc6_trader_bounded_postflight.py",
+                       "transport_bytes": "scripts/rc6_dashboard_playwright_postdeploy.py"}[defect]
+        path.write_bytes(path.read_bytes() + b"\n# drift\n")
+    p.write_text(json.dumps(manifest))
+    check_red(repo, "BOUNDED_POSTFLIGHT_(SUCCESSOR_INVALID|SOURCE_BYTES_DRIFT)")
+
+
+@pytest.mark.parametrize("defect", ["missing", "prior", "runtime", "live_readiness", "universal", "test_bytes"])
+def test_family_historical_successor_remains_bounded_source_only(repo, defect):
+    p = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(p.read_text()); row = manifest[guard.FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR]
+    prior = manifest[guard.BOUNDED_POSTFLIGHT_SUCCESSOR]["current_files_sha256"]
+    assert row["prior_files_sha256"] == {name: prior[name] for name in guard.FAMILY_HISTORICAL_FIRST_PAGE_FILES}
+    assert guard.verify(repo)["automatic_go"] is False
+    if defect == "missing": del manifest[guard.FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR]
+    elif defect == "prior": row["prior_files_sha256"][guard.FAMILY_HISTORICAL_FIRST_PAGE_FILES[0]] = "0" * 64
+    elif defect in {"runtime", "live_readiness", "universal"}:
+        key = {"runtime": "runtime_authority", "live_readiness": "live_readiness_authority", "universal": "universal_sql_authority"}[defect]
+        row[key] = True
+    else:
+        path = repo / guard.FAMILY_HISTORICAL_FIRST_PAGE_FILES[1]
+        path.write_bytes(path.read_bytes() + b"\n# drift\n")
+    p.write_text(json.dumps(manifest))
+    check_red(repo, "(FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID|BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT)")
+
+
+@pytest.mark.parametrize("defect", ["missing", "prior", "release", "test_bytes"])
+def test_shared_catalog_fixture_cannot_drop_reviewed_pins(repo, defect):
+    p = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(p.read_text()); row = manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
+    assert set(guard.BOUNDED_POSTFLIGHT_FILES) <= set(guard.SOURCE_HOLD_FIXTURE_FILES)
+    assert row["previous_canary_test_sha256"] == manifest[guard.PROVIDER_ELF_SUCCESSOR]["current_hosted_canary_test_sha256"]
+    assert guard.verify(repo)["automatic_go"] is False
+    if defect == "missing": del manifest[guard.SHARED_CATALOG_FIXTURE_SUCCESSOR]
+    elif defect == "prior": row["previous_canary_test_sha256"] = "0" * 64
+    elif defect == "release": row["release_authority"] = True
+    else:
+        path = repo / guard.ATTESTED_KEY_HOSTED_TEST
+        path.write_bytes(path.read_bytes() + b"\n# drift\n")
+    p.write_text(json.dumps(manifest))
+    check_red(repo, "(SHARED_CATALOG_FIXTURE_SUCCESSOR_INVALID|CONTROL_CANARY_HOSTED_BYTES_DRIFT)")

@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import hashlib
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -35,6 +35,7 @@ from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, UNFIL
 from bs_instrument_contracts import FAMILIES
 from scripts.porota_actions_host import (DASHBOARD_RECEIPT_ERRORS, DASHBOARD_RECEIPT_SCHEMA,
     DASHBOARD_DETAIL_CHECKS, DASHBOARD_DETAIL_COMPARISON, DASHBOARD_EXPLAINED_SCOPE,
+    DASHBOARD_RECEIPT_MAX_BYTES, _decode_receipt_object,
     connection, dashboard_detail_coverage_complete, decode_receipt, encode_dashboard_receipt,
     require, validate_runtime_receipt)
 
@@ -54,6 +55,11 @@ FCI_SOURCE_FIELDS = ("source", "nav_valuation_date", "nav_value", "nav_provider_
 DAILY_RISK_WORKER_ROUTES = frozenset(("/sistema", "/sistema/salud", "/sistema/workers", "/en-vivo/workers"))
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
+POSTFLIGHT_KIND = "bounded_postflight_case"
+POSTFLIGHT_CASE_LIMIT = 32 * 1024
+POSTFLIGHT_CHUNK = 6
+POSTFLIGHT_CASE_COUNT = 22
+POSTFLIGHT_SCHEMA = "rc6.trader-bounded-postflight-transport.v1"
 RELEASE_REPORTS = {
     "paper_retrospective": ("rc6_paper_retrospective_latest.json", "rc6.paper-retrospective.v1", "NATIVE_PAPER_WAL", "dataset_id"),
     "scalping": ("scalping_retrospective_latest.json", "rc6.scalping-retrospective.v1", "RETAINED_NATIVE_PAPER_SQLITE", "paper_dataset_id"),
@@ -70,10 +76,16 @@ elif sys.argv[1]=='daily_hold_plan':
 elif sys.argv[1]=='trader_sql_audit':
  from scripts.rc6_trader_sql_audit import audit_trader_sql
  print(json.dumps(audit_trader_sql(database_path()),separators=(',',':'),allow_nan=False))
-else:
+elif sys.argv[1]=='bounded_postflight_case':
+ from scripts.rc6_dashboard_playwright_postdeploy import local_bounded_postflight_case
+ if len(sys.argv)!=5: raise ValueError('DASHBOARD_POSTFLIGHT_CASE_SCOPE')
+ print(local_bounded_postflight_case(database_path(),sys.argv[2],expected_sha=sys.argv[3],expected_tree=sys.argv[4]))
+elif sys.argv[1]=='fci':
  with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
   db.execute('PRAGMA query_only=ON')
   print(json.dumps(fci_source_receipt(db,sys.argv[2]),separators=(',',':')))
+else:
+ raise ValueError('DASHBOARD_SOURCE_REQUEST_SCOPE')
 """
 
 
@@ -135,13 +147,105 @@ def fci_source_receipt(db, evaluated_at):
 
 def semantic_request(target):
     query = parse_qs(target.query, keep_blank_values=True)
-    require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme
+    require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme and not target.fragment
             and all(len(values) == 1 for values in query.values()), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     kind, stamp = query.get("kind", [""])[0], query.get("at", [""])[0]
+    if kind == POSTFLIGHT_KIND:
+        case = query.get("case_id", [""])[0]
+        require(set(query) == {"kind", "case_id"} and case in _postflight_case_ids(), "DASHBOARD_SOURCE_REQUEST_SCOPE")
+        return kind, case
     require(kind in {"fci", "daily_hold_plan", "trader_sql_audit", *RELEASE_REPORTS}
             and set(query) == ({"kind", "at"} if kind == "fci" else {"kind"})
             and (kind != "fci" or re.fullmatch(r"[0-9T:.+Z-]{20,40}", stamp)), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     return kind, stamp
+
+
+def _postflight_api():
+    # Only loaded in the separate diagnostic, never in the browser traversal.
+    from importlib import import_module
+    return import_module("scripts.rc6_trader_bounded_postflight")
+
+
+def _postflight_case_ids():
+    cases = _postflight_api().CASE_IDS
+    require(type(cases) is tuple and len(cases) == POSTFLIGHT_CASE_COUNT
+            and all(type(case) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", case) for case in cases)
+            and len(set(cases)) == len(cases), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    return cases
+
+
+def _postflight_chunk(cases):
+    require(type(cases) in (tuple, list) and 1 <= len(cases) <= POSTFLIGHT_CHUNK
+            and all(type(case) is str and case in _postflight_case_ids() for case in cases)
+            and len(set(cases)) == len(cases), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    return tuple(cases)
+
+
+class BoundedPostflightSession:
+    """Only one successful response per exact, ordered case in this session."""
+    def __init__(self, cases):
+        self.cases = _postflight_chunk(cases)
+        self.attempted = 0
+        self.completed = 0
+
+    def authorize(self, kind, case):
+        require(kind == POSTFLIGHT_KIND and self.completed == self.attempted < len(self.cases)
+                and case == self.cases[self.attempted], "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+        self.attempted += 1
+
+    def complete(self, case):
+        require(self.completed < self.attempted == self.completed + 1
+                and case == self.cases[self.completed], "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+        self.completed += 1
+
+    def finish(self):
+        require(self.completed == self.attempted == len(self.cases), "DASHBOARD_POSTFLIGHT_SESSION_UNVERIFIED")
+
+
+def semantic_session_request(target, session):
+    kind, stamp = semantic_request(target)
+    if session is None:
+        require(kind != POSTFLIGHT_KIND, "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    else:
+        session.authorize(kind, stamp)
+    return kind, stamp
+
+
+def _case_json(value, case, expected_sha, expected_tree):
+    require(case in _postflight_case_ids() and all(type(pin) is str and re.fullmatch(r"[0-9a-f]{40}", pin)
+            for pin in (expected_sha, expected_tree)), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    require(_postflight_api().validate_case(value, case, expected_release_sha=expected_sha,
+                expected_release_tree=expected_tree) is True, "DASHBOARD_POSTFLIGHT_CASE_UNVERIFIED")
+    # Match the eventual browser aggregate's JSON whitespace/escaping bound;
+    # the helper's strict per-case schema forbids raw HTML or arbitrary payload.
+    raw = json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
+    require(0 < len(raw) <= POSTFLIGHT_CASE_LIMIT, "DASHBOARD_POSTFLIGHT_CASE_SIZE")
+    return raw
+
+
+def _decode_case(raw, case, expected):
+    require(type(raw) is bytes and 0 < len(raw) <= POSTFLIGHT_CASE_LIMIT, "DASHBOARD_POSTFLIGHT_CASE_SIZE")
+    value = _decode_receipt_object(raw, limit=POSTFLIGHT_CASE_LIMIT, prefix="DASHBOARD_POSTFLIGHT_CASE")
+    _case_json(value, case, expected["source_sha"], expected["source_tree"])
+    return value
+
+
+def local_bounded_postflight_case(database, case, *, expected_sha, expected_tree):
+    require(case in _postflight_case_ids() and all(type(pin) is str and re.fullmatch(r"[0-9a-f]{40}", pin)
+            for pin in (expected_sha, expected_tree)), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    value = _postflight_api().capture_case(database, case, expected_release_sha=expected_sha,
+                                           expected_release_tree=expected_tree)
+    return _case_json(value, case, expected_sha, expected_tree).decode("utf-8")
+
+
+def bounded_postflight_case_bytes(docker, current, expected, case):
+    require(case in _postflight_case_ids() and coordinates(current) == expected,
+            "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    raw = docker.call("container", "exec", expected["dashboard_cid"], "python", "-B", "-c", SOURCE_PROBE,
+                      POSTFLIGHT_KIND, case, expected["source_sha"], expected["source_tree"], timeout=12)
+    require(type(raw) is str and 0 < len(raw) <= POSTFLIGHT_CASE_LIMIT, "DASHBOARD_POSTFLIGHT_CASE_SIZE")
+    value = _decode_case(raw.encode("utf-8"), case, expected)
+    return _case_json(value, case, expected["source_sha"], expected["source_tree"])
 
 
 def validate_release_report(raw, kind, *, expected_sha, dataset=None, known_at=None, now=None):
@@ -296,22 +400,29 @@ def coordinates(receipt):
     return result
 
 
-def serve(expected, socket_path):
+def serve(expected, socket_path, *, postflight_cases=None):
     from scripts.porota_rootless_host import DB_RELATIVE, Hold, Identity, database_snapshot, parse_env
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
 
     root = Path("/opt/porota-trading")
     identity = Identity.current()
     directory = socket_path.parent
+    session = None if postflight_cases is None else BoundedPostflightSession(postflight_cases)
     require(re.fullmatch(r"porota-rc6-visual-[0-9a-f]{32}", directory.name) and
             directory.parent == Path("/tmp") and socket_path.name == "dashboard.sock", "DASHBOARD_SOCKET_SCOPE")
     with scheduler_lock(identity):
         manager, current, _ = verified_host(root, identity)
         require(coordinates(current) == expected, "DASHBOARD_RUNTIME_MISMATCH")
         item = manager.check_role(current, "dashboard")
-        environment = parse_env("\n".join(item["Config"]["Env"]))
-        token = environment.get("DASHBOARD_ACCESS_TOKEN", "")
-        require(bool(token) and "\n" not in token and "\r" not in token, "DASHBOARD_AUTH_UNAVAILABLE")
+        token = None
+        if session is None:
+            environment = parse_env("\n".join(item["Config"]["Env"]))
+            token = environment.get("DASHBOARD_ACCESS_TOKEN", "")
+            require(bool(token) and "\n" not in token and "\r" not in token, "DASHBOARD_AUTH_UNAVAILABLE")
+        else:
+            # A case-only tunnel neither reads the dashboard bearer token nor
+            # serves arbitrary routes. The scheduler lock spans start/finish.
+            require(database_snapshot(root / DB_RELATIVE) == current["database"], "DASHBOARD_DATABASE_IDENTITY_CHANGED")
 
         class Proxy(BaseHTTPRequestHandler):
             def setup(self):
@@ -325,13 +436,17 @@ def serve(expected, socket_path):
                 target = urlsplit(self.path)
                 if target.path == SEMANTIC_PATH and not target.netloc and not target.scheme:
                     try:
-                        kind, stamp = semantic_request(target)
-                    except ValueError:
+                        kind, stamp = semantic_session_request(target, session)
+                    except (ValueError, ImportError):
                         self.send_error(404)
                         return
                     try:
                         report = kind in RELEASE_REPORTS
-                        if report:
+                        if session is not None:
+                            require(manager.check_role(current, "dashboard")["State"].get("Running") is True,
+                                    "DASHBOARD_RUNTIME_CHANGED")
+                            body = bounded_postflight_case_bytes(manager.docker, current, expected, stamp)
+                        elif report:
                             body = container_report_bytes(manager.docker, current, kind)
                         else:
                             raw = manager.docker.call("container", "exec", current["roles"]["dashboard"],
@@ -344,8 +459,13 @@ def serve(expected, socket_path):
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
-                    except (Hold, OSError, ValueError, TypeError, subprocess.SubprocessError):
+                        if session is not None:
+                            session.complete(stamp)
+                    except (Hold, OSError, ValueError, TypeError, ImportError, RecursionError, subprocess.SubprocessError):
                         self.send_error(502)
+                    return
+                if session is not None:
+                    self.send_error(404)
                     return
                 if (target.netloc or target.scheme or "token" in parse_qs(target.query, keep_blank_values=True) or
                         (target.path not in CANONICAL_PATHS.keys() | {"/health", "/favicon.ico"}
@@ -385,6 +505,8 @@ def serve(expected, socket_path):
                     for key, _mask in selector.select(max(0, deadline - time.monotonic())):
                         if key.data == "control":
                             require(sys.stdin.readline() == "finish\n", "DASHBOARD_PROXY_INTERRUPTED")
+                            if session is not None:
+                                session.finish()
                             require(manager.check_role(current, "dashboard")["State"].get("Running") is True,
                                     "DASHBOARD_RUNTIME_CHANGED")
                             require(database_snapshot(root / DB_RELATIVE) == current["database"],
@@ -405,15 +527,19 @@ def read_signal(stream, expected):
 
 
 @contextmanager
-def dashboard_tunnel(expected, env):
+def dashboard_tunnel(expected, env, *, postflight_cases=None):
+    cases = None if postflight_cases is None else _postflight_chunk(postflight_cases)
     with connection(env) as (ssh, _, target):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         remote_socket = f"/tmp/porota-rc6-visual-{uuid4().hex}/dashboard.sock"
         forward = f"127.0.0.1:{port}:{remote_socket}"
-        command = shlex.join(["/usr/bin/python3", "-I", "-B", "-c", REMOTE_INIT,
-                             expected["source_sha"], json.dumps(expected), remote_socket])
+        argv = ["/usr/bin/python3", "-I", "-B", "-c", REMOTE_INIT,
+                expected["source_sha"], json.dumps(expected), remote_socket]
+        if cases is not None:
+            argv.extend(["--postflight-cases", json.dumps(cases, separators=(",", ":"))])
+        command = shlex.join(argv)
         with subprocess.Popen([*ssh[:-1], "-o", "ExitOnForwardFailure=yes", "-L", forward, target, command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             try:
@@ -1076,20 +1202,243 @@ def audit_cash_receipts(page, base_url, receipt):
     observations["receipt_clocks_visible"] = True
 
 
-def audit_family_sources(page, base_url):
+# The historical source menu is not the current catalogue or a SQL ledger.
+# This independent plan uses the pinned record's row grain, selected direct
+# source fields and source URLs, never the renderer's _references generator.
+FAMILY_SOURCE_TARGET = "/trading?family_view=fuentes"
+FAMILY_SOURCE_LABELS = {"ACCIONES":"Acciones","CEDEARS":"CEDEARs","BONOS":"Bonos","LETRAS":"Letras",
+    "OBLIGACIONES":"Obligaciones negociables","ETFS":"ETFs","OPCIONES":"Opciones","FUTUROS":"Futuros",
+    "CAUCIONES":"Cauciones","FCI":"FCI"}
+FAMILY_SOURCE_FIRST_PAGE_SECONDS = 30
+
+
+def family_source_plan():
+    from rc6_multisource_discovery import (FAMILY_SOURCE_RECORD, FAMILY_SOURCE_RECORD_SHA256,
+                                           dated_family_source_record)
+    record=dated_family_source_record(FAMILY_SOURCE_RECORD,FAMILY_SOURCE_RECORD_SHA256)
+    data=record["families"]
+    require(set(data)==set(FAMILIES)==set(FAMILY_SOURCE_LABELS),"DASHBOARD_FAMILY_SOURCE_RECORD")
+    plan={family:[] for family in FAMILY_SOURCE_LABELS}
+
+    def add(family,name,fact,detail=(),links=()):
+        require(type(name) is str and bool(name.strip()) and
+                all(type(part) is str and bool(part.strip()) for part in (*fact,*detail,*links)),
+                "DASHBOARD_FAMILY_SOURCE_RECORD")
+        plan[family].append((name,tuple(fact),tuple(detail),tuple(links)))
+
+    def quote(family,identity,facts,source_urls,detail=()):
+        symbol,contract,venue,currency,term=identity
+        require(contract==family,"DASHBOARD_FAMILY_SOURCE_RECORD")
+        add(family,f"{symbol} · {term}",(venue,currency,*facts),detail,source_urls)
+
+    a=data["ACCIONES"]
+    quote("ACCIONES",a["variant_sample"],(f"{a['quote']['display_units_per_lot']} por lote",),
+          (record["runtime_wheel_receipt"]["url"],),("sin publicar la hora nativa del libro",))
+    programs=data["CEDEARS"]["programs"]
+    issuers={r[0]:r for r in programs["issuer_exact_symbol_matches"]}
+    for symbol,market,ratio in programs["venue_exact_symbol_matches"]:
+        parts=[programs["venue_listed_pdf_date"]];links=[programs["venue_listed_pdf"]]
+        if symbol in issuers:
+            parts.append(issuers[symbol][2]);links.append(programs["issuer_source"])
+        add("CEDEARS",symbol,(ratio,market),parts,links)
+    for symbol,item in programs["supplemented_exact_tickers"].items():
+        link=item.get("venue_source") or item.get("issuer_notice") or item["issuer_source"]
+        add("CEDEARS",symbol,(item["ratio"],item["underlying_market"]),(),(link,))
+    for family in ("BONOS","LETRAS","OBLIGACIONES","ETFS"):
+        d=data[family]
+        for variant in d["variants"]:
+            facts=[f"{variant['quote']['display_units_per_lot']} por lote"]
+            details=["sin publicar la hora nativa del libro"]
+            if family=="ETFS":
+                links=(d["broker_product"],d["published_broker_tariffs"])
+            else:
+                facts.append(variant["issuer_maturity_date"]);links=(variant["issuer_source"],)
+            quote(family,variant["identity"],facts,links,details)
+    options=data["OPCIONES"]["reference"]
+    for symbol,underlying,right,strike,_expiry,_paired,bulletin in options["series_observations"]:
+        links=[options["listing_and_clearing"]]
+        if bulletin:
+            links.append(options["venue_series_listings"][bulletin]["url"])
+        add("OPCIONES",symbol,(underlying,right,f"ejercicio {strike}"),
+            (options["venue_premium_settlement"],options["provider_settlement_label"]),links)
+    contract=data["FUTUROS"]["public_contract"]
+    add("FUTUROS",contract["code"],(contract["market"],f"{contract['notional_usd']:,}".replace(",",".")),
+        (contract["quote_and_settlement_currency"],),(contract["source"],))
+    d=data["CAUCIONES"]
+    for currency,terms in d["reference_terms"].items():
+        for item in terms:
+            day="día" if item["days"]==1 else "días"
+            add("CAUCIONES",f"{currency} · {item['days']} {day}",
+                (str(item["min_amount"]),currency),(item["due_date"][:10],),(d["venue"],))
+    d=data["FCI"];ref=d["public_class_reference"]
+    for item in ref["sample"]:
+        add("FCI",item["class_name"],(str(item["cafci_class_id"]),item["nav_per_unit"],item["nav_effective_date"]),
+            (f"{item['settlement_days_reported']} días",),(ref["official_class_page"],))
+    # Optional dated IOL+CAFCI comparison narratives use another receipt.
+    # The base file only supports the exact symbol, description and currency.
+    for item in d["iol_catalog"]:
+        add("FCI",item["asset"],(item["description"],item["currency"]))
+    require(all(0<len(rows)<=10000 and len({row[0] for row in rows})==len(rows) for rows in plan.values()),
+            "DASHBOARD_FAMILY_SOURCE_RECORD")
+    return plan
+
+
+def _family_source_href(family,offset=None):
+    require(family in FAMILY_SOURCE_LABELS,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+    query=FAMILY_SOURCE_TARGET+"&family="+family
+    return query if offset is None else query+"&offset="+str(offset)
+
+
+def verify_family_inline_page(snapshot,family,specs):
+    """Private DOM-versus-record subset; emit only aggregate coverage counts."""
+    reason="DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH"
+    total=len(specs);n=min(10,total)
+    require(family in FAMILY_SOURCE_LABELS and type(snapshot) is dict and
+            all(type(snapshot.get(k)) is int and snapshot[k]==1 for k in
+                ("section_count","table_count","body_count","pager_count")) and
+            snapshot.get("family_heading")==FAMILY_SOURCE_LABELS[family] and
+            snapshot.get("headers")==["Instrumento o plazo","Dato comprobado","Detalle y fuente"] and
+            type(snapshot.get("row_count")) is int and snapshot["row_count"]==n and n>0 and
+            type(snapshot.get("rows")) is list and len(snapshot["rows"])==n,reason)
+    pager=snapshot.get("pager_links")
+    require(snapshot.get("pager_text")==f"1–{n} de {total:,}".replace(",",".") and
+            type(pager) is list and len(pager)==int(total>10),reason)
+    if pager:
+        link=pager[0]
+        require(type(link) is dict and link.get("text")=="Mostrar 10 más"
+                and link.get("controls")=="referencias por familia" and type(link.get("href")) is str,reason)
+        parsed=urlsplit(link["href"])
+        require(parsed.path=="/trading" and not (parsed.netloc or parsed.scheme or parsed.fragment)
+                and parse_qs(parsed.query,keep_blank_values=True)=={"family":[family],"family_view":["fuentes"],"offset":["10"]},reason)
+    detail_anchors=linked=0
+    def norm(value):
+        return " ".join(value.split()) if type(value) is str else ""
+    for rendered,(name,facts,details,links) in zip(snapshot["rows"],specs[:n]):
+        require(type(rendered) is dict and type(rendered.get("cells")) is int and rendered["cells"]==3 and rendered.get("visible") is True and
+                rendered.get("labels")==["row","Dato comprobado","Detalle y fuente"] and
+                type(rendered.get("dialogs")) is int and rendered["dialogs"]==0 and
+                norm(rendered.get("name"))==norm(name) and bool(norm(rendered.get("fact"))) and
+                bool(norm(rendered.get("detail"))) and type(rendered.get("links")) is list and
+                type(rendered.get("link_count")) is int and rendered["link_count"]==len(rendered["links"])<=32 and
+                all(type(link) is str for link in rendered["links"]),reason)
+        require(all(norm(v) in norm(rendered["fact"]) for v in facts) and
+                all(norm(v) in norm(rendered["detail"]) for v in details) and
+                all(rendered["links"].count(v)==1 for v in links),reason)
+        detail_anchors+=bool(details);linked+=bool(links)
+    return {"state":"OBSERVED","total":total,"sampled":n,"identity_matches":n,"inline_details_checked":n,
+            "source_fact_anchor_rows":n,"source_detail_anchor_rows":detail_anchors,
+            "source_link_anchor_rows":linked,"detail_mode":"INLINE_HISTORICAL_REFERENCE",
+            "full_source_field_parity":"NO_VERIFICADO","sql_reconciliation_state":"NO_VERIFICADO",
+            "admission_authority":False}
+
+
+FAMILY_INLINE_SNAPSHOT = r"""() => {
+    const text = el => {
+        const t=(el?.textContent || '').replace(/\s+/g,' ').trim();
+        return t.length <= 8192 ? t : null;
+    };
+    const panels=[...document.querySelectorAll('#terminal-content section.panel')]
+        .filter(p=>text(p.querySelector(':scope > h2'))==='Fuentes por familia · evidencia histórica');
+    const result={section_count:panels.length};
+    if(panels.length!==1) return result;
+    const panel=panels[0], tables=[...panel.querySelectorAll(':scope > table')];
+    result.table_count=tables.length;
+    if(tables.length!==1) return result;
+    const table=tables[0], bodies=[...table.tBodies], rows=[...table.querySelectorAll(':scope > tbody > tr')];
+    const pagers=[...panel.querySelectorAll(':scope > nav[aria-label="Paginación de referencias por familia"]')];
+    const visible=el=>!!el && el.getClientRects().length>0 && getComputedStyle(el).visibility==='visible';
+    Object.assign(result,{family_heading:text(panel.querySelector(':scope > h3')),
+        headers:[...table.querySelectorAll(':scope > thead th')].slice(0,4).map(text),
+        body_count:bodies.length,row_count:rows.length,pager_count:pagers.length,
+        pager_text:text(pagers[0]?.querySelector(':scope > span')),
+        pager_links:[...(pagers[0]?.querySelectorAll(':scope > a') || [])].slice(0,3).map(a=>({
+            text:text(a),href:a.getAttribute('href'),controls:a.getAttribute('aria-controls')
+        })),rows:rows.slice(0,11).map(r=>{
+            const c=[...r.cells];
+            return {cells:c.length,name:text(c[0]),fact:text(c[1]),detail:text(c[2]),
+                labels:[c[0]?.getAttribute('scope'),...c.slice(1,4).map(x=>x.getAttribute('data-label'))],
+                link_count:c[2]?.querySelectorAll('a').length || 0,
+                links:[...(c[2]?.querySelectorAll('a') || [])].slice(0,32).map(a=>a.getAttribute('href')),
+                visible:c.length===3 && c[0].tagName==='TH' && c[1].tagName==='TD' && c[2].tagName==='TD'
+                    && c.every(visible),
+                dialogs:r.querySelectorAll('dialog,button[data-detail-dialog]').length};
+        })});
+    return result;
+}"""
+
+
+def _family_remaining_ms(deadline,maximum=8000):
+    available=int((deadline-time.monotonic())*1000)
+    if available<=0:
+        raise TimeoutError("DASHBOARD_FAMILY_SOURCE_BUDGET")
+    return min(maximum,available)
+
+
+def audit_family_first_pages(sample,base_url,destinations,deadline):
+    """Bound extra read-only family observations within the existing session."""
+    from playwright.sync_api import Error as BrowserError
+    from rc6_multisource_discovery import FAMILY_SOURCE_RECORD_SHA256
+    result={"schema":"rc6.family-historical-first-page-browser.v1","state":"NO_VERIFICADO",
+            "reason":"DASHBOARD_FAMILY_SOURCE_BUDGET","source_kind":"IMMUTABLE_HISTORICAL_FILE",
+            "source_record_sha256":FAMILY_SOURCE_RECORD_SHA256,"expected_families":len(FAMILIES),
+            "observed_families":0,"sql_reconciliation_state":"NO_VERIFICADO",
+            "full_source_field_parity":"NO_VERIFICADO","admission_authority":False,
+            "families":{family:{"state":"NO_VERIFICADO"} for family in FAMILY_SOURCE_LABELS}}
+    try:
+        plan=family_source_plan()
+    except (ValueError,OSError,KeyError,TypeError):
+        result["reason"]="DASHBOARD_FAMILY_SOURCE_RECORD"
+        return result
+    deadline=min(deadline,time.monotonic()+FAMILY_SOURCE_FIRST_PAGE_SECONDS)
+    for family,label in FAMILY_SOURCE_LABELS.items():
+        view=result["families"][family]
+        try:
+            href=destinations.get(label)
+            require(href==_family_source_href(family),"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+            url=base_url+href
+            response=sample.goto(url,wait_until="domcontentloaded",timeout=_family_remaining_ms(deadline))
+            if not response or not response.ok:
+                result["reason"]="DASHBOARD_FAMILY_SOURCE_UNAVAILABLE"
+                break
+            require(sample.url==url,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+            for viewport,size in (("desktop",{"width":1440,"height":900}),("tablet",{"width":800,"height":1100})):
+                _family_remaining_ms(deadline)
+                sample.set_viewport_size(size)
+                measured=verify_family_inline_page(sample.evaluate(FAMILY_INLINE_SNAPSHOT),family,plan[family])
+                require(sample.url==url,"DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
+                _family_remaining_ms(deadline)
+                view[viewport]=measured
+            view["state"]="OBSERVED"
+            result["observed_families"]+=1
+        except (TimeoutError,BrowserError):
+            result["reason"]="DASHBOARD_FAMILY_SOURCE_BUDGET_OR_UNAVAILABLE"
+            break
+        except (ValueError,TypeError,KeyError):
+            view["state"]="BLOQUEADO"
+            result.update(state="BLOQUEADO",reason="DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH")
+            break
+    if result["observed_families"]==len(FAMILIES):
+        result.update(state="OBSERVED",reason=None)
+    return result
+
+
+def audit_family_sources(page, base_url, *, deadline):
     from playwright.sync_api import expect
 
     menu = page.get_by_role("link", name="Fuentes por familia", exact=True)
     target = "/trading?family_view=fuentes"
-    expect(menu).to_have_attribute("href", target)
+    expect(menu).to_have_attribute("href", target, timeout=_family_remaining_ms(deadline,5000))
     checks = {}
     sample = page.context.new_page()
     try:
-        response = sample.goto(base_url + target, wait_until="domcontentloaded", timeout=8_000)
+        response = sample.goto(base_url + target, wait_until="domcontentloaded", timeout=_family_remaining_ms(deadline))
         require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCES_UNAVAILABLE")
         choices = sample.get_by_role("navigation", name="Elegir familia", exact=True).get_by_role("link")
-        destinations = {link.inner_text(): link.get_attribute("href") for link in choices.all()}
-        require(len(destinations) == len(FAMILIES), "DASHBOARD_FAMILY_SOURCE_MENU_INCOMPLETE")
+        links=choices.all()
+        destinations = {link.inner_text(timeout=_family_remaining_ms(deadline,5000)):
+                        link.get_attribute("href",timeout=_family_remaining_ms(deadline,5000)) for link in links}
+        require(len(links)==len(FAMILIES) and destinations=={label:_family_source_href(family)
+                for family,label in FAMILY_SOURCE_LABELS.items()}, "DASHBOARD_FAMILY_SOURCE_MENU_INCOMPLETE")
         for label, family, query, key, fact, source in (
             ("CEDEARs", "CEDEARS", "XLU", "XLU", "15:1 CEDEARs por subyacente", "Fuente del programa"),
             ("Opciones", "OPCIONES", "GFGC2400DI", "GFGC2400DI", "ejercicio 2400", "Aviso BYMA 19046"),
@@ -1097,20 +1446,21 @@ def audit_family_sources(page, base_url):
         ):
             href = destinations.get(label)
             require(href == target + "&family=" + family, "DASHBOARD_FAMILY_SOURCE_LINK_INVALID")
-            response = sample.goto(base_url + href + "&q=" + query, wait_until="domcontentloaded", timeout=8_000)
+            response = sample.goto(base_url + href + "&q=" + query, wait_until="domcontentloaded", timeout=_family_remaining_ms(deadline))
             require(response is not None and response.ok, "DASHBOARD_FAMILY_SOURCE_SEARCH_FAILED")
             row = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name=key, exact=True))
-            expect(row).to_contain_text(fact)
-            expect(row.get_by_role("link", name=source, exact=True)).to_be_visible()
+            expect(row).to_contain_text(fact,timeout=_family_remaining_ms(deadline,5000))
+            expect(row.get_by_role("link", name=source, exact=True)).to_be_visible(timeout=_family_remaining_ms(deadline,5000))
             checks[family] = key
             if family == "FCI":
                 candidate = sample.locator("tr").filter(has=sample.get_by_role("rowheader", name="IOLCAMA", exact=True))
-                expect(candidate).to_contain_text("Dos cierres coinciden con IOL Cash Management - Clase A")
-                expect(candidate).to_contain_text("CAFCI 3697")
-                expect(candidate).to_contain_text("12.769453 el 2026-12-03")
-                expect(candidate).to_contain_text("12.815083 el 2026-12-04")
-                expect(candidate.get_by_role("link", name="Conciliación IOL y CAFCI", exact=True)).to_be_visible()
+                expect(candidate).to_contain_text("Dos cierres coinciden con IOL Cash Management - Clase A",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("CAFCI 3697",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("12.769453 el 2026-12-03",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate).to_contain_text("12.815083 el 2026-12-04",timeout=_family_remaining_ms(deadline,5000))
+                expect(candidate.get_by_role("link", name="Conciliación IOL y CAFCI", exact=True)).to_be_visible(timeout=_family_remaining_ms(deadline,5000))
                 checks["IOLCAMA"] = "CAFCI_3697_TWO_DATED_NAVS"
+        checks["canonical_first_pages"]=audit_family_first_pages(sample,base_url,destinations,deadline)
     finally:
         sample.close()
     return checks
@@ -1160,6 +1510,89 @@ def source_evidence(page, base_url, kind, stamp=""):
     value = reply.json()
     require(isinstance(value, dict) and bool(value), "DASHBOARD_DIRECT_SOURCE_RECEIPT_MISSING")
     return value
+
+
+def read_bounded_postflight_case(base_url, case, expected):
+    require(case in _postflight_case_ids(), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    origin = urlsplit(base_url)
+    require(origin.scheme == "http" and type(origin.port) is int and 0 < origin.port <= 65535
+            and origin.netloc == f"127.0.0.1:{origin.port}" and not origin.path
+            and not origin.query and not origin.fragment, "DASHBOARD_POSTFLIGHT_TUNNEL_REQUIRED")
+    target = SEMANTIC_PATH + "?" + urlencode({"kind": POSTFLIGHT_KIND, "case_id": case})
+    conn = HTTPConnection("127.0.0.1", origin.port, timeout=15)
+    try:
+        conn.request("GET", target, headers={"Cache-Control": "no-cache"})
+        reply = conn.getresponse()
+        headers = reply.getheaders()
+        lengths = [value for name, value in headers if name.lower() == "content-length"]
+        types = [value for name, value in headers if name.lower() == "content-type"]
+        size = lengths[0] if len(lengths) == 1 else ""
+        require(reply.status == 200 and types == ["application/json"]
+                and not any(name.lower() == "transfer-encoding" for name, _ in headers)
+                and re.fullmatch(r"[1-9][0-9]{0,5}", size) and int(size) <= POSTFLIGHT_CASE_LIMIT,
+                "DASHBOARD_POSTFLIGHT_CASE_UNVERIFIED")
+        raw = reply.read(POSTFLIGHT_CASE_LIMIT + 1)
+        require(len(raw) == int(size), "DASHBOARD_POSTFLIGHT_CASE_SIZE")
+        return _decode_case(raw, case, expected)
+    finally:
+        conn.close()
+
+
+def attach_bounded_postflight(receipt, expected, env):
+    """Separate read-only sessions: keep only each completed verified chunk.
+
+    No changes to browser traversal or SQL scope claims. Partial verified
+    case receipts (including financial RED) survive a later failed session.
+    The independent host consumer must validate the exact prefix and cases.
+    """
+    cases_key, transport_key = "trader_bounded_postflight_cases", "trader_bounded_postflight_transport"
+    require(cases_key not in receipt and transport_key not in receipt
+            and coordinates({**expected, "roles": {"dashboard": expected["dashboard_cid"]}}) == expected
+            and all(receipt.get(key) == value for key, value in expected.items())
+            and receipt.get("read_only") is True and type(receipt.get("real_orders_sent")) is int
+            and receipt["real_orders_sent"] == 0, "DASHBOARD_POSTFLIGHT_COORDINATES")
+    rows = []
+    transport = {"schema": POSTFLIGHT_SCHEMA, "state": "NO_VERIFICADO",
+        "reason": "DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE", "read_only": True,
+        "verified_sessions": 0, "case_count": 0, **expected,
+        "browser_same_document_state": "NO_VERIFICADO", "runtime_binding_state": "NO_VERIFICADO", "admission_authority": False}
+    # If the existing browser aggregate has no room even for transport status,
+    # leave its contract untouched; absence is an unverified diagnostic.
+    try:
+        initial = encode_dashboard_receipt({**receipt, cases_key: rows, transport_key: transport})
+    except ValueError:
+        return
+    receipt.update({cases_key: rows, transport_key: transport})
+    size = len(initial)
+    try:
+        all_cases = _postflight_case_ids()
+        for offset in range(0, len(all_cases), POSTFLIGHT_CHUNK):
+            chunk = all_cases[offset:offset + POSTFLIGHT_CHUNK]
+            # Reserve the maximum encoded size of the whole next chunk before
+            # starting it, plus JSON delimiters and fixed metadata growth.
+            if size + len(chunk) * (POSTFLIGHT_CASE_LIMIT + 4) + 1024 > DASHBOARD_RECEIPT_MAX_BYTES:
+                transport["reason"] = "DASHBOARD_POSTFLIGHT_RECEIPT_BOUND"
+                return
+            pending=[]
+            with dashboard_tunnel(expected, env, postflight_cases=chunk) as base_url:
+                for case in chunk:
+                    value = read_bounded_postflight_case(base_url, case, expected)
+                    _case_json(value, case, expected["source_sha"], expected["source_tree"])
+                    pending.append(value)
+            # Exiting the tunnel successfully requires the host's verified
+            # finish signal, matching CID and immutable DB identity. Never
+            # commit any portion of a failed/incomplete session.
+            next_transport = {**transport, "verified_sessions": transport["verified_sessions"] + 1,
+                              "case_count": len(rows) + len(pending)}
+            size = len(encode_dashboard_receipt({**receipt, cases_key: [*rows, *pending],
+                                                  transport_key: next_transport}))
+            rows.extend(pending)
+            transport.update(next_transport)
+        transport.update(state="OBSERVED", reason=None)
+    except Exception:
+        # The diagnostic cannot amend the earlier browser observation or expose
+        # an exception payload. Keep verified cases and their contradictions.
+        transport["reason"] = "DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE"
 
 
 def export_release_reports(base_url, runtime, destination):
@@ -1332,7 +1765,9 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
                             row["paper_family_coverage"] = sorted(labels)
                             if trading:
                                 expect(families.get_by_role("columnheader", name="Motivo observado del corte", exact=True)).to_be_visible()
-                                row["family_source_queries"] = audit_family_sources(page, base_url)
+                                row["family_source_queries"] = audit_family_sources(page, base_url, deadline=deadline - 30)
+                                require(row["family_source_queries"]["canonical_first_pages"]["state"] != "BLOQUEADO",
+                                        "DASHBOARD_FAMILY_FIRST_PAGE_MISMATCH")
                                 receipt["paper_only_navigation"] = audit_paper_only_navigation(page, base_url)
                             else:
                                 for label in ("Variantes en catálogo", "Variantes en el registro de aptitud", "Aptas en el registro de catálogo",
@@ -1509,13 +1944,17 @@ def main():
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--require-explained", action="store_true", help="Require full coverage and zero visible generic labels.")
     parser.add_argument("--serve", nargs=2, help=argparse.SUPPRESS)
+    parser.add_argument("--postflight-cases", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
         try:
-            serve(json.loads(args.serve[0]), Path(args.serve[1]))
+            cases = None if args.postflight_cases is None else _postflight_chunk(json.loads(args.postflight_cases))
+            serve(json.loads(args.serve[0]), Path(args.serve[1]), postflight_cases=cases)
         except Exception:
             return 1
         return 0
+    if args.postflight_cases is not None:
+        parser.error("--postflight-cases is only supported in the verified tunnel server")
     if args.receipt is None or args.runtime_receipt is None:
         parser.error("--receipt and --runtime-receipt are required")
     receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "routes": [],
@@ -1532,6 +1971,7 @@ def main():
         if args.require_explained:
             require_full_coverage(receipt)
         receipt.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)
+        attach_bounded_postflight(receipt, expected, os.environ)
     except Exception as error:
         receipt["reason"] = (str(error) if isinstance(error, ValueError) and
                              re.fullmatch(r"[A-Z0-9_]{1,80}", str(error)) else "DASHBOARD_PLAYWRIGHT_UNVERIFIED")

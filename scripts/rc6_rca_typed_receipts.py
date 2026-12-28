@@ -47,6 +47,71 @@ KNOWN_DEPLOY_PHASES = frozenset({key[0] for key in DEPLOY_SIGNATURES} | {"COMPLE
 INTEGRAL_CHECKS = frozenset({"physical_and_initial_health", "installed_inventory",
                              "critical_scheduler_bindings", "isolated_replay",
                              "dashboard_playwright", "release_evidence"})
+# Keep the original six-key receipt format readable; the current host adds
+# an independent observation-timer predicate, not an alias for scheduler health.
+CURRENT_INTEGRAL_CHECKS = INTEGRAL_CHECKS | {"unique_observation_timer"}
+UNIVERSAL_SQL_GAP = "UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED"
+BOUNDED_TRADER_RED = "BOUNDED_TRADER_POSTFLIGHT_BLOCKED"
+BOUNDED_TRADER_REASONS = frozenset({"BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID",
+    "BOUNDED_TRADER_POSTFLIGHT_VALIDATOR_UNAVAILABLE", "BOUNDED_TRADER_POSTFLIGHT_AGGREGATE_INVALID",
+    "BOUNDED_TRADER_POSTFLIGHT_CASE_BLOCKED"})
+
+
+def _universal_gap(receipt, row, checks):
+    return (set(checks) in (INTEGRAL_CHECKS, CURRENT_INTEGRAL_CHECKS)
+            and all(checks[key] is True for key in checks)
+            and receipt.get("state") == "VALIDADO_RUNTIME"
+            and row.get("scope") == "DEPLOY_V2_POSTFLIGHT"
+            and row.get("bounded_postflight_state") == "VALIDADO_RUNTIME"
+            and row.get("trader_sql_reconciliation_state") == "NO_VERIFICADO"
+            and ((row.get("state") == "NO_VERIFICADO" and row.get("reason") == UNIVERSAL_SQL_GAP)
+                 or (row.get("state") == "BLOQUEADO" and row.get("reason") == BOUNDED_TRADER_RED)))
+
+
+def _bounded_red_reason(receipt, row):
+    """Validate only the host's public bounded RED summary, never raw cases."""
+    if row.get("reason") != BOUNDED_TRADER_RED:
+        return None
+    # Reuse the same pure structural validator and fixed case set as the host
+    # consumer; old receipts do not even need this optional import.
+    from scripts import porota_actions_host as host
+    bounded = row.get("trader_bounded_postflight")
+    fields = {"schema", "scope", "state", "reason", "transport_state", "verified_sessions",
+              "case_count", "aggregate", "global_snapshot", "source_scope_complete", "admission_authority",
+              *host._BOUNDED_UNKNOWN_FIELDS}
+    if (row.get("state") != "BLOQUEADO" or row.get("scope") != "DEPLOY_V2_POSTFLIGHT"
+            or row.get("trader_sql_reconciliation_state") != "NO_VERIFICADO"
+            or type(bounded) is not dict or set(bounded) != fields
+            or bounded["schema"] != "rc6.trader-bounded-postflight-host-audit.v1"
+            or bounded["scope"] != host._BOUNDED_CASE_SCOPE or bounded["state"] != "BLOQUEADO"
+            or type(bounded["reason"]) is not str or bounded["reason"] not in BOUNDED_TRADER_REASONS
+            or any(bounded[key] is not False for key in ("global_snapshot", "source_scope_complete", "admission_authority"))
+            or any(bounded[key] != "NO_VERIFICADO" for key in host._BOUNDED_UNKNOWN_FIELDS)):
+        rca._reject()
+    reason, sessions, count = bounded["reason"], bounded["verified_sessions"], bounded["case_count"]
+    if reason in ("BOUNDED_TRADER_POSTFLIGHT_TRANSPORT_INVALID", "BOUNDED_TRADER_POSTFLIGHT_VALIDATOR_UNAVAILABLE"):
+        if (sessions is not None or count is not None or bounded["aggregate"] is not None
+                or bounded["transport_state"] != "NO_VERIFICADO"):
+            rca._reject()
+    else:
+        if (type(sessions) is not int or not 0 <= sessions < len(host._BOUNDED_CASE_COUNTS)
+                or type(count) is not int or count != host._BOUNDED_CASE_COUNTS[sessions]
+                or bounded["transport_state"] != ("OBSERVED" if count == host._BOUNDED_CASE_COUNTS[-1] else "NO_VERIFICADO")):
+            rca._reject()
+        aggregate = bounded["aggregate"]
+        if reason == "BOUNDED_TRADER_POSTFLIGHT_AGGREGATE_INVALID":
+            if aggregate is not None:
+                rca._reject()
+        else:
+            try:
+                ids, _ = host._bounded_case_contract()
+                valid = host._bounded_aggregate_valid(aggregate, ids, receipt, count)
+            except (ValueError, TypeError, KeyError, ImportError, RecursionError):
+                rca._reject()
+            if (not valid or aggregate["state"] != "BLOQUEADO"
+                    or type(receipt.get("real_orders_sent")) is not int or receipt["real_orders_sent"] != 0):
+                rca._reject()
+    return reason
 
 
 def _object(pairs):
@@ -94,19 +159,21 @@ def integral_audit(receipt: dict) -> tuple[str, tuple[str, ...]]:
         rca._reject()
     checks = row.get("checks", {})
     if not isinstance(checks, dict) or any(
-            type(checks[k]) is not bool for k in checks if k in INTEGRAL_CHECKS):
+            type(checks[k]) is not bool for k in checks if k in CURRENT_INTEGRAL_CHECKS):
         rca._reject()
-    failed = tuple(sorted(k for k in INTEGRAL_CHECKS if checks.get(k) is False))
-    # audit_promotion emits exactly these six predicates and a validated
-    # physical receipt before it can claim VALIDADO_RUNTIME. A partial
-    # positive map is not a successful integral observation. Keep partial
-    # non-success evidence observable without promoting it to a causal code.
-    complete_success = set(checks) == INTEGRAL_CHECKS and all(
-        checks[k] is True for k in INTEGRAL_CHECKS)
+    failed = tuple(sorted(k for k in CURRENT_INTEGRAL_CHECKS if checks.get(k) is False))
+    # The older six-predicate success is historical evidence only. Current
+    # full technical checks are not universal SQL reconciliation, and a valid
+    # independent bounded RED may coexist with every technical check True.
+    full = set(checks) in (INTEGRAL_CHECKS, CURRENT_INTEGRAL_CHECKS) and all(checks.values())
+    _bounded_red_reason(receipt, row)
     if state == "VALIDADO_RUNTIME":
-        if not complete_success or receipt.get("state") != "VALIDADO_RUNTIME":
+        if (not full or set(checks) != INTEGRAL_CHECKS or receipt.get("state") != "VALIDADO_RUNTIME"
+                or "trader_bounded_postflight" in row):
             rca._reject()
-    elif complete_success:
+    elif full and not _universal_gap(receipt, row, checks):
+        rca._reject()
+    if row.get("reason") == UNIVERSAL_SQL_GAP and not _universal_gap(receipt, row, checks):
         rca._reject()
     return state, failed
 
@@ -317,12 +384,17 @@ def normalize(receipt_bytes: bytes, metadata: object, *, expected_schema: str | 
         # audit of a physically installed release must never disappear into
         # an empty RCA report. A host failure propagated into the final audit
         # without independent failed checks is already represented above.
+        audit = receipt.get("deployment_phases", {}).get("integral_audit", {})
+        bounded_red = _bounded_red_reason(receipt, audit)
         if integral_state == "BLOQUEADO":
-            if failed:
-                for check in failed:
-                    events.append(event("integral_" + check, "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
-            elif state in ("VALIDADO_RUNTIME", "DESPLEGADO"):
+            for check in failed:
+                events.append(event("integral_" + check, "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
+            if bounded_red:
+                events.append(event("integral_trader_bounded_postflight", "INTEGRAL_POSTFLIGHT", "BLOQUEADO", bounded_red))
+            elif not failed and state in ("VALIDADO_RUNTIME", "DESPLEGADO"):
                 events.append(event("deploy_integral_audit", "INTEGRAL_POSTFLIGHT", "BLOQUEADO"))
+        if _universal_gap(receipt, audit, audit.get("checks", {})):
+            events.append(event("integral_trader_sql_reconciliation", "INTEGRAL_POSTFLIGHT", "NO_VERIFICADO", UNIVERSAL_SQL_GAP))
     return {"schema_version": 1, "events": events}
 
 

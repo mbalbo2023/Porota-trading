@@ -145,7 +145,7 @@ def catalog(tmp_path):
         shutil.copyfile(root/"ops/policy"/name,tmp_path/"ops/policy"/name)
     (tmp_path/"scripts").mkdir()
     from scripts import rc6_workflow_authority_guard as guard
-    for name in (guard.SECURITY_METADATA_SCRIPT, *guard.CONTROL_HOSTED_FILES, *guard.LOCAL_BINDING_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.LIVE_RCA_NEW_MEASUREMENT_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES, *guard.ATTESTED_KEY_FILES, *guard.PROVIDER_ELF_FILES):
+    for name in guard.SOURCE_HOLD_FIXTURE_FILES:
         destination = tmp_path / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, destination)
