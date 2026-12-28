@@ -26,6 +26,7 @@ import urllib.request
 
 from scripts import rc6_cp311_release_asset_metadata as metadata
 from scripts import rc6_hosted_toolchain_measurement as measurement
+from scripts import rc6_runner_apparmor_observation as runner_capability
 
 SCHEMA = "rc6.cp311-public-asset-observation.v1"
 RELEASE_URL = f"{metadata.API}/tags/{metadata.TAG}"
@@ -42,16 +43,44 @@ REASONS = {"CONTEXT", "PRIVATE_SCRATCH", "DEADLINE", "HTTP_IDENTITY", "METADATA_
            "PRIVATE_FILE", "UNAVAILABLE"}
 
 
+HTTP_STAGES = frozenset(("RELEASE_BEFORE", "ASSET_BEFORE", "DOWNLOAD_ORIGIN", "DOWNLOAD_CDN",
+                         "RELEASE_AFTER", "ASSET_AFTER"))
+_DUPLICATE = {"Content-Encoding": "CONTENT_ENCODING_DUPLICATE",
+              "Content-Length": "CONTENT_LENGTH_DUPLICATE", "Location": "LOCATION_DUPLICATE"}
+HTTP_CONDITIONS = frozenset(("HTTP_ERROR", "HTTP_ERROR_URL_MISMATCH", "STATUS_MISMATCH",
+                            "URL_MISMATCH", "CONTENT_ENCODING_MISMATCH",
+                            "REDIRECT_STATUS_MISMATCH", "REDIRECT_URL_MISMATCH",
+                            "REDIRECT_LOCATION_UNAPPROVED", *_DUPLICATE.values()))
+
+
 class ObservationHold(ValueError):
-    """Fixed category only; no exception text, signed URLs or raw bytes."""
-    def __init__(self, reason):
+    """Fixed categories and bounded numeric status only; no remote text."""
+    def __init__(self, reason, *, stage=None, status=None, condition=None):
         self.reason = reason if reason in REASONS else "UNAVAILABLE"
+        self.http_diagnostic = None
+        if (type(stage) is str and stage in HTTP_STAGES and type(condition) is str
+                and condition in HTTP_CONDITIONS):
+            self.http_diagnostic = {"stage": stage, "condition": condition,
+                                    "status": status if type(status) is int and 100 <= status <= 599 else None}
         super().__init__("RC6_CP311_PUBLIC_OBSERVATION_" + self.reason)
 
 
 def require(ok, reason):
     if not ok:
         raise ObservationHold(reason)
+
+
+def _http_require(ok, reason, stage, status, condition):
+    if not ok:
+        raise ObservationHold(reason, stage=stage, status=status, condition=condition) from None
+
+
+def _http_error(exc, url, stage, reason):
+    # urllib reports ordinary non-200 HTTP responses as HTTPError. Keep the
+    # actual bounded status and whether origin identity matched, never the URL
+    # or exception text (which can include a signed CDN query).
+    return ObservationHold(reason, stage=stage, status=exc.code,
+                           condition="HTTP_ERROR" if exc.geturl() == url else "HTTP_ERROR_URL_MISMATCH")
 
 
 def allowed_release_redirect(url):
@@ -109,30 +138,36 @@ def _request(url, *, api=False):
     return urllib.request.Request(url, headers=headers, method="GET")
 
 
-def _header(response, name):
+def _header(response, name, *, stage, status):
     values = response.headers
     if hasattr(values, "get_all"):
         all_values = values.get_all(name, [])
-        require(len(all_values) <= 1, "HTTP_IDENTITY")
+        _http_require(len(all_values) <= 1, "HTTP_IDENTITY", stage, status, _DUPLICATE[name])
         return all_values[0] if all_values else None
     return values.get(name)
 
 
-def _identity(response, url):
-    require(response.status == 200 and response.geturl() == url
-            and _header(response, "Content-Encoding") in (None, "identity"), "HTTP_IDENTITY")
+def _identity(response, url, *, stage):
+    status = response.status
+    _http_require(type(status) is int and status == 200, "HTTP_IDENTITY", stage, status, "STATUS_MISMATCH")
+    _http_require(response.geturl() == url, "HTTP_IDENTITY", stage, status, "URL_MISMATCH")
+    _http_require(_header(response, "Content-Encoding", stage=stage, status=status) in (None, "identity"),
+                  "HTTP_IDENTITY", stage, status, "CONTENT_ENCODING_MISMATCH")
 
 
-def _get_json(opener, url):
+def _get_json(opener, url, *, stage):
     try:
         with opener.open(_request(url, api=True), timeout=HTTP_TIMEOUT) as response:
-            _identity(response, url)
+            _identity(response, url, stage=stage)
             raw = response.read(metadata.MAX_METADATA_BYTES + 1)
             require(type(raw) is bytes and 0 < len(raw) <= metadata.MAX_METADATA_BYTES, "METADATA_BOUND")
             return raw
     except urllib.error.HTTPError as exc:
-        exc.close()
-        raise ObservationHold("HTTP_IDENTITY") from None
+        try:
+            hold = _http_error(exc, url, stage, "HTTP_IDENTITY")
+        finally:
+            exc.close()
+        raise hold from None
 
 
 def _select(release_raw):
@@ -145,9 +180,9 @@ def _select(release_raw):
     return selected_id, metadata._release(row, selected_id)
 
 
-def _stream(response, url, path, *, size, digest):
-    _identity(response, url)
-    declared = _header(response, "Content-Length")
+def _stream(response, url, path, *, size, digest, stage):
+    _identity(response, url, stage=stage)
+    declared = _header(response, "Content-Length", stage=stage, status=response.status)
     require(declared is None or (type(declared) is str and declared == str(size)), "DOWNLOAD_BOUND")
     h, total = hashlib.sha256(), 0
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -185,25 +220,33 @@ def _stream(response, url, path, *, size, digest):
 
 def _download(opener, path, pin):
     url = metadata.DOWNLOAD_URL
+    stage = "DOWNLOAD_ORIGIN"
     try:
         response = opener.open(_request(url), timeout=HTTP_TIMEOUT)
     except urllib.error.HTTPError as exc:
         try:
-            require(exc.code == 302 and exc.geturl() == url, "REDIRECT")
-            location = _header(exc, "Location")
-            require(allowed_release_redirect(location), "REDIRECT")
+            _http_require(type(exc.code) is int and exc.code == 302, "REDIRECT", stage, exc.code,
+                          "REDIRECT_STATUS_MISMATCH")
+            _http_require(exc.geturl() == url, "REDIRECT", stage, exc.code, "REDIRECT_URL_MISMATCH")
+            location = _header(exc, "Location", stage=stage, status=exc.code)
+            _http_require(allowed_release_redirect(location), "REDIRECT", stage, exc.code,
+                          "REDIRECT_LOCATION_UNAPPROVED")
         finally:
             exc.close()
         # Exactly one new token-free request to reviewed release CDN; every
         # further redirect is HOLD. Never print the signed query.
         url = location
+        stage = "DOWNLOAD_CDN"
         try:
             response = opener.open(_request(url), timeout=HTTP_TIMEOUT)
         except urllib.error.HTTPError as redirect:
-            redirect.close()
-            raise ObservationHold("REDIRECT") from None
+            try:
+                hold = _http_error(redirect, url, stage, "REDIRECT")
+            finally:
+                redirect.close()
+            raise hold from None
     with response:
-        return _stream(response, url, path, size=pin["size"], digest=pin["digest"])
+        return _stream(response, url, path, size=pin["size"], digest=pin["digest"], stage=stage)
 
 
 def observe_public_cp311_asset(*, private_parent, opener=None):
@@ -221,15 +264,15 @@ def observe_public_cp311_asset(*, private_parent, opener=None):
                 "PRIVATE_SCRATCH")
         client = opener if synthetic else _public_opener()
         with _deadline(), tempfile.TemporaryDirectory(prefix="rc6-cp311-download-", dir=parent) as directory:
-            release_before = _get_json(client, RELEASE_URL)
+            release_before = _get_json(client, RELEASE_URL, stage="RELEASE_BEFORE")
             asset_id, before = _select(release_before)
             asset_url = f"{metadata.API}/assets/{asset_id}"
-            asset_before = _get_json(client, asset_url)
+            asset_before = _get_json(client, asset_url, stage="ASSET_BEFORE")
             pin = metadata._asset(metadata._raw(asset_before), asset_id)
             require(before["target"] == pin, "METADATA_IDENTITY")
             downloaded = _download(client, Path(directory) / "asset.tar.gz", pin)
-            release_after = _get_json(client, RELEASE_URL)
-            asset_after = _get_json(client, asset_url)
+            release_after = _get_json(client, RELEASE_URL, stage="RELEASE_AFTER")
+            asset_after = _get_json(client, asset_url, stage="ASSET_AFTER")
             try:
                 matched = metadata.validate_cp311_release_asset_metadata(
                     release_before=release_before, asset_before=asset_before,
@@ -271,12 +314,18 @@ def main(argv=None, *, env=os.environ, opener=None):
     except (OSError, ValueError, TypeError, KeyError):
         return 2
     coords = {}
+    capability = None
     try:
         _require_system_python()
         coords = measurement.context(env)
         with tempfile.TemporaryDirectory(prefix="rc6-cp311-observe-", dir=runner_temp) as directory:
             work = Path(directory)
             measurement.gate_host(work, coords)
+            # Same hosted read-only observation job: collect fixed capability
+            # fields even if the independent public asset request is rejected.
+            # No profile, kernel, or runner setting is modified.
+            if opener is None:
+                capability = runner_capability.observe()
             result = observe_public_cp311_asset(private_parent=work, opener=opener)
         result["protected_main_context_gate_passed"] = opener is None
         # Local environment/checkout gates are not independent REST identity.
@@ -290,7 +339,11 @@ def main(argv=None, *, env=os.environ, opener=None):
                   "inventory_complete_authenticated": False, "asset_bytes_verified": False,
                   "runtime_verified": False, "hosted_identity_verified": False,
                   "protected_main_context_gate_passed": False, "physical_custody_certified": False, "release_authority": False, "automatic_go": False}
+        if isinstance(exc, ObservationHold) and exc.http_diagnostic is not None:
+            result["http_diagnostic"] = exc.http_diagnostic
         code = 2
+    if capability is not None:
+        result["runner_namespace_observation"] = capability
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump({**result, **coords}, file, sort_keys=True, separators=(",", ":"), allow_nan=False)

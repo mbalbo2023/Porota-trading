@@ -75,6 +75,8 @@ jobs:
           DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
           DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
           OPERATION: ${{ inputs.operation }}
           GH_TOKEN: ${{ github.token }}
           ADMIN_FI_TARGET: ${{ inputs.admin_fi_target_sha256 }}
@@ -118,6 +120,8 @@ jobs:
           DO_USER: ${{ secrets.RC6_PRODUCTION_USER }}
           DO_SSH_KEY: ${{ secrets.RC6_PRODUCTION_SSH_KEY }}
           DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
         shell: bash
         run: |
           "$RUNNER_TEMP/porota/playwright-venv/bin/python" -B -m scripts.rc6_dashboard_playwright_postdeploy \

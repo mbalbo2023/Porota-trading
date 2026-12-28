@@ -179,3 +179,25 @@ Log hosted de control conservado SHA256
 Plan repinado `23198f0af9ecad5a29886643c2498c989edcabcf7ebe16cd2ce56d9fa9e119d6`,
 sin activar exclusiones ni autoridad. Se deja completar producto del SHA
 `e60d3c26` antes de publicar el fix, para no cancelar y perder evidencia.
+
+### 28 Dec 02:08 ART — held Promote identity pin mapping
+
+RCA: `porota_actions_host.connection` requires both RC6_EXPECTED_DO_ID and
+RC6_EXPECTED_DO_REGION; held Promote runtime_host and dashboard passed only
+four SSH aliases. This would deterministically fail the deployment/read-only
+connection contract when eventually authorized. Fix only maps the two exact
+production-environment aliases step-locally, no values, no activation.
+Guard admits the two keys only at compact PROMOTE named host steps, exact
+production secret references, rejects missing/wrong/global/job/nonhost/other
+writer. Additive pinned held revision bb77c1f289006851e1937f036eb385a3eacf6c4cf09a5acf17c00a324e2da238
+preserves original migration/credential hashes and literal false/mutex. Local
+original RED then mapping tests 4 GREEN; SHA256
+4cf1b9f3b5633e5b569d982b57233e11dd3483bef3159b1ebb7b46e80faa59ba.
+Integrated RED existing scope/pin guard plus missing extension; first source
+stage 245 JUnit 1 failure due older current-bytes assertion pointing only to
+historical migration. Fixed assertion preserves historical pin and demands
+exact successor digest. Final 245/245 JUnit 0 F/E/S,
+SHA256 0c00eaac22a1534d8d68e87899280866ceee15ab30c81f074f822c9bf230212f.
+Plan c274e6d080442d25f46d181e486f42fdee9d6843a6adc83e1ac6c7c27c8f92d7
+78/19/95 unchanged. No admin, environment secret values, credential rotation,
+guest, release or runtime authority verified. Optional 80-route policy excluded.

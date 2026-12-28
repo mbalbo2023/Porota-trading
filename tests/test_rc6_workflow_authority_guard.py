@@ -465,6 +465,31 @@ def test_compact_host_credentials_are_parked_in_exclusive_production_environment
         assert {k:step['env'][k] for k in guard.HOST_KEYS} == {
             k:'${{ secrets.RC6_PRODUCTION_'+k.removeprefix('DO_')+' }}' for k in guard.HOST_KEYS}
 
+def test_promote_droplet_identity_pins_are_exact_step_local_production_aliases():
+    doc = guard._yaml(ROOT / guard.WORKFLOWS / PROMOTE)
+    job = doc["jobs"]["promote"]
+    assert job["if"] is False
+    assert job["environment"] == "production"
+    assert doc["concurrency"] == {"group": "rc6-unified-paper-deploy", "cancel-in-progress": False}
+    expected = {
+        "RC6_EXPECTED_DO_ID": "${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}",
+        "RC6_EXPECTED_DO_REGION": "${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}",
+    }
+    host_step_ids = {"runtime_host", "dashboard"}
+    assert not set(expected) & set(doc.get("env", {}))
+    assert not set(expected) & set(job.get("env", {}))
+    observed = []
+    for step in job["steps"]:
+        env = step.get("env", {})
+        pins = {key: env[key] for key in expected if key in env}
+        if step.get("id") in host_step_ids:
+            assert pins == expected
+            observed.append(step["id"])
+        else:
+            assert not pins
+    assert len(observed) == len(host_step_ids) and set(observed) == host_step_ids
+
+
 @pytest.mark.parametrize('mutation', ['missing-environment','wrong-environment','legacy-key','repository-fallback-variable'])
 def test_credential_scope_credentials_cannot_escape_production_even_within_held_writer(repo,mutation):
     def mutate(doc):
@@ -702,8 +727,15 @@ def test_source_only_production_role_migration_preserves_historical_pins():
     assert len(actual) == 10 and not actual & (retired | set(expected))
     for old, new in expected.items():
         assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
-        assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == (
-            manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old])
+        previous = manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old]
+        assert extension["paths"][old]["sha256"] == previous
+        pin = previous
+        if old == "porota-deploy-v2-promote.yml":
+            successor = manifest["source_hold_promote_identity_pin_revision_20261228"]
+            assert successor["previous_sha256"] == previous and successor["path"] == new
+            assert successor["release_authority"] is False and successor["automatic_go"] is False
+            pin = successor["current_sha256"]
+        assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == pin
     assert guard.verify(ROOT)["automatic_go"] is False
 
 
@@ -850,3 +882,29 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
         doc["jobs"]["application"]["needs"].append("control-custody-observation")
     with pytest.raises(guard.WorkflowAuthorityRed, match="CONTROL_CUSTODY_OBSERVATION_"):
         guard._control_custody_observation_contract(doc)
+
+
+@pytest.mark.parametrize('mutation', ['missing','legacy','vars','global','job','nonhost','otherwriter'])
+def test_held_promote_identity_pins_cannot_escape_exact_steps(mutation):
+    name = ROOTLESS if mutation == 'otherwriter' else PROMOTE
+    doc = guard._yaml(ROOT / guard.WORKFLOWS / name)
+    role, jobid = ('HOST_MAINTENANCE','host') if mutation == 'otherwriter' else ('PROMOTE','promote')
+    job = doc['jobs'][jobid]
+    step = next(s for s in job['steps'] if guard.HOST_KEYS <= set(s.get('env',{})))
+    key='RC6_EXPECTED_DO_ID'; approved='${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}'
+    if mutation == 'missing': step['env'].pop(key)
+    elif mutation == 'legacy': step['env'][key] = '${{ secrets.RC6_EXPECTED_DO_ID }}'
+    elif mutation == 'vars': step['env'][key] = '${{ vars.RC6_PRODUCTION_EXPECTED_DO_ID }}'
+    elif mutation == 'global': doc.setdefault('env',{})[key] = '123'
+    elif mutation == 'job': job.setdefault('env',{})[key] = '123'
+    elif mutation == 'nonhost': job['steps'][0].setdefault('env',{})[key] = '123'
+    else: step['env'][key] = approved
+    with pytest.raises(guard.WorkflowAuthorityRed, match='CREDENTIAL_SCOPE_DENIED|HOST_STEP_SCOPE_INVALID'):
+        guard._compact_role(role,doc)
+
+
+def test_promote_identity_revision_cannot_self_repin_or_activate(repo):
+    path=repo/'ops/policy/retired-workflows.json';data=json.loads(path.read_text())
+    data['source_hold_promote_identity_pin_revision_20261228']['automatic_go']=True
+    path.write_text(json.dumps(data))
+    check_red(repo,'PROMOTE_IDENTITY_REVISION_INVALID')
