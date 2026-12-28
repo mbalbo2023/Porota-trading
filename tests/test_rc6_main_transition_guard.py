@@ -425,6 +425,10 @@ class SourceBridgeControlTests(unittest.TestCase):
                     target = base / path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.touch()
+            # Match the real reviewed source stage when copying its exact product fixture.
+            policy = active / "ops/policy/porota-policy.yaml"
+            policy.parent.mkdir(parents=True, exist_ok=True)
+            policy.write_bytes((root / "ops/policy/porota-policy.yaml").read_bytes())
             for name in scope._RESTORED_PRODUCT_BLOBS:
                 target = active / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -459,6 +463,10 @@ class SourceBridgeControlTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as scratch:
             active, old = Path(scratch) / "current", Path(scratch) / "old"
+            # Match the real reviewed source stage when copying its exact product fixture.
+            policy = active / "ops/policy/porota-policy.yaml"
+            policy.parent.mkdir(parents=True, exist_ok=True)
+            policy.write_bytes((root / "ops/policy/porota-policy.yaml").read_bytes())
             for name in scope._RESTORED_PRODUCT_BLOBS:
                 target = active / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -469,6 +477,22 @@ class SourceBridgeControlTests(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text("original historical test")
             scope.verify_collision_source(active, old)
+            # New source fixture is allowed only in the exact managed stage,
+            # never by removing the old historical pin or omitting the policy.
+            import yaml
+            active_pin = scope.restored_product_blobs(active)
+            if active_pin != scope._RESTORED_PRODUCT_BLOBS:
+                policy_raw = policy.read_bytes()
+                document = yaml.safe_load(policy_raw)
+                document["deployment"].update(release_authority_state="SOURCE_BRIDGE_HOLD",
+                                              canonical_release_ref=None)
+                document["deployment"].pop("release_provenance_mode", None)
+                policy.write_text(yaml.safe_dump(document))
+                self.assertEqual(scope.restored_product_blobs(active), scope._RESTORED_PRODUCT_BLOBS)
+                with self.assertRaisesRegex(ValueError, "RESTORED_PRODUCT_BLOB_DRIFT"):
+                    scope.verify_collision_source(active, old)
+                policy.write_bytes(policy_raw)
+                scope.verify_collision_source(active, old)
             product = active / next(iter(scope._RESTORED_PRODUCT_BLOBS))
             before = product.read_bytes()
             product.write_bytes(before + b"# drift")

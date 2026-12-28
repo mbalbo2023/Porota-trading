@@ -264,9 +264,32 @@ def _git_blob_sha(raw: bytes) -> str:
     return hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
 
 
+def restored_product_blobs(root):
+    """A reviewed current fixture can differ only in the explicit managed stage.
+
+    The immutable historical collision still runs separately, and the old
+    product pins remain mandatory in HOLD or synthetic legacy fixtures.
+    """
+    import yaml
+    root = Path(root)
+    pins = dict(_RESTORED_PRODUCT_BLOBS)
+    policy = root / "ops/policy/porota-policy.yaml"
+    if not policy.exists():
+        return pins
+    try:
+        if policy.is_symlink() or not policy.is_file() or policy.stat().st_size > 65536:
+            raise ValueError
+        deployment = yaml.safe_load(policy.read_text())["deployment"]
+        if (deployment["release_authority_state"], deployment["canonical_release_ref"],
+                deployment.get("release_provenance_mode")) == ("CONFIGURED_MAIN", "main", "GITHUB_MANAGED_V1"):
+            pins["tests/test_rc6_ci_release_required_guard.py"] = "98fbf5cc621d02a58162d708c7070d7047c123e7"
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+        raise ScopeError("CI_CONTROL_RESTORED_PRODUCT_POLICY_INVALID") from None
+    return pins
+
 def verify_collision_source(root, historical_root):
     """Never delegate new current code under the label of a legacy module."""
-    for name, expected in _RESTORED_PRODUCT_BLOBS.items():
+    for name, expected in restored_product_blobs(root).items():
         path = root / name
         if not path.is_file() or path.is_symlink() or _git_blob_sha(path.read_bytes()) != expected:
             raise ScopeError("CI_CONTROL_RESTORED_PRODUCT_BLOB_DRIFT")

@@ -213,7 +213,7 @@ def _source_bound_plan(root):
                      "declared_selector_sha256": canonical_digest(definitions),
                      "whole_historical": path in historical,
                      "historical_exact_nodes": delegated})
-    for name, expected in scope._RESTORED_PRODUCT_BLOBS.items():
+    for name, expected in scope.restored_product_blobs(root).items():
         _require(scope._git_blob_sha(_read_regular(root, name)) == expected,
                  "DUAL_SUITE_RESTORED_PRODUCT_BLOB_DRIFT")
     return {"schema": "rc6.dual-suite-plan.v4", "state": "SOURCE_BRIDGE_HOLD_PROPOSAL",

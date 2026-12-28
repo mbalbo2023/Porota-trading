@@ -140,6 +140,35 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
 - Mantener `group: rc6-unified-paper-deploy` y `cancel-in-progress: false`.
   Los frentes convergen en un candidato y una promoción final coherente.
 
+## Reutilización y no duplicación (regla permanente)
+
+- Antes de crear o extender una capacidad, buscar sus contratos, semántica,
+  implementaciones, consumidores, tests y cambios en GitHub (PR/branches).
+  Identificar owner, fuente canónica, interfaces y alcance. Elegir y justificar:
+  reutilizar, extender, reemplazar con equivalencia demostrada o crear sólo lo
+  faltante. No repetir trabajos válidos ni crear otro productor de la misma
+  autoridad en paralelo para resolver una limitación local.
+- Criterio de aceptación: no introducir duplicación injustificada de reglas de
+  negocio, servicios, timers, writers, políticas, workflows ni suites; respetar
+  los límites del [ADR modular](docs/adr/0001-modular-monolith-capabilities-authority.md)
+  y el [guard de arquitectura](scripts/rc6_architecture_guard.py).
+  Reutilizar lógica pura semánticamente equivalente; conservar seguridad y
+  comportamiento con regresiones al sustituir código. No borrar historia,
+  fixtures, pruebas o ramas por coincidencia de nombre/AST, ni rebaselinar
+  deuda para obtener verde.
+- Excepciones acotadas: oráculos de auditoría independientes que no compartan
+  la ruta de error del productor; adaptadores de contratos realmente distintos;
+  fixtures, replay y evidencia histórica custodiada; estructuras repetidas
+  exigidas por un contrato. Registrar paths/owners, diferencia semántica o
+  razón de independencia, evidencia/regresión y criterio de conservación o
+  retiro. Una coincidencia heurística no prueba redundancia ni autoriza borrar.
+- La detección incremental automatizada de clones semánticos, con baseline
+  comparable, huellas, excepciones revisadas y ratchet de nueva deuda, sigue
+  PROPUESTA: implementación y CI NO_VERIFICADO. Aplicar la regla por revisión
+  mientras tanto. No crear otro workflow/owner ni afirmar que el guard actual
+  detecta todos los clones. El [antecedente de diseño](docs/audit/RC6_323_CI_CD_LESSONS_20261228.md)
+  es evidencia histórica, no otro gate operativo.
+
 ## Pruebas y despliegue
 
 - Elegir pruebas por comportamiento cambiado, consumidores y riesgo. Agregar una
@@ -194,6 +223,22 @@ Usar `PROPUESTO`, `DESARROLLADO`, `COMMITTEADO`, `EN_GITHUB`,
 GitHub/SHA prueba código; Actions prueba pipeline; manifest/digest prueba paquete;
 runtime prueba instalación; DB/logs/APIs prueban comportamiento. El chat no es
 fuente de verdad operacional. Workflow SUCCESS no equivale a runtime correcto.
+
+La regla anti-alucinación es permanente: cada afirmación de implementación,
+prueba, despliegue, estado financiero u operativo debe distinguir observación,
+hipótesis, RCA y propuesta. Identificar alcance, fuente y corte UTC/ART;
+vincular el SHA/árbol, run/intento/job, ID/digest de artefacto, identidad
+instalada y recibo DB/log/API según la capa que se afirma. Incluir denominador,
+resultado, excepciones y límite material; un ensayo sintético no certifica
+una ejecución física, ni un checkout afirma qué está instalado. No inventar
+permisos, errores, tiempos, métricas, órdenes, causas, identidades o resultados.
+Si no existe evidencia suficiente, marcar NO_VERIFICADO; una contradicción
+o rechazo medido se registra BLOQUEADO cuando afecta la acción correspondiente.
+No convertir falta de evidencia en PASS, ni omitir/reescribir un RED previo.
+Ninguna afirmación asciende de estado por inferencia, consenso, resumen de chat
+o un recibo de otra capa. Antes de aceptar un cambio, comprobar estos vínculos
+y la evidencia pertinente; las pruebas del alcance no se suman como casos
+únicos si se solapan.
 
 Cerrar incidentes significativos con `ERROR → RCA → FIX → GUARD → TEST → EVIDENCIA`;
 dejar defensa permanente cuando sea técnicamente posible y explicar cualquier

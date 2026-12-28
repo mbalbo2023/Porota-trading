@@ -221,7 +221,8 @@ def test_required_job_fails_closed_even_when_artifact_gate_is_skipped():
 def _live_required_shell(**changes):
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     command = workflow["jobs"]["release-evidence-required"]["steps"][0]["run"]
-    env = {"PATH": os.environ["PATH"], "RESULT": "success", "SOURCE_SHA": SHA,
+    env = {"PATH": os.environ["PATH"], "ADMISSION_RESULT": "success",
+           "RESULT": "success", "SOURCE_SHA": SHA,
            "EXPECTED_SHA": SHA, "BASE_SHA": "c"*40, "EXPECTED_BASE_SHA": "c"*40,
            "CLASSIFICATION": "APPLICATION_RELEASE", "DOCUMENTATION_VALIDATED": "false",
            "ARTIFACT_ID": "1234", "ARTIFACT_DIGEST": "sha256:" + "b"*64}
@@ -231,6 +232,9 @@ def _live_required_shell(**changes):
 
 
 @pytest.mark.parametrize("changes", [
+    {"ADMISSION_RESULT": "failure"}, {"ADMISSION_RESULT": "cancelled"},
+    {"ADMISSION_RESULT": "skipped"}, {"ADMISSION_RESULT": ""},
+    {"ADMISSION_RESULT": "SUCCESS"},
     {"RESULT": "failure"}, {"RESULT": "cancelled"}, {"RESULT": "skipped"},
     {"RESULT": ""}, {"RESULT": "SUCCESS"},
     {"SOURCE_SHA": "d"*40}, {"BASE_SHA": "d"*40},

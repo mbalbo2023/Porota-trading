@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -36,7 +37,7 @@ from bs_instrument_contracts import FAMILIES
 from scripts.porota_actions_host import (DASHBOARD_RECEIPT_ERRORS, DASHBOARD_RECEIPT_SCHEMA,
     DASHBOARD_DETAIL_CHECKS, DASHBOARD_DETAIL_COMPARISON, DASHBOARD_EXPLAINED_SCOPE,
     DASHBOARD_RECEIPT_MAX_BYTES, _decode_receipt_object,
-    connection, dashboard_detail_coverage_complete, decode_receipt, encode_dashboard_receipt,
+    connection, dashboard_detail_coverage_complete, dashboard_table_details_complete, decode_receipt, encode_dashboard_receipt,
     require, validate_runtime_receipt)
 
 
@@ -56,6 +57,10 @@ DAILY_RISK_WORKER_ROUTES = frozenset(("/sistema", "/sistema/salud", "/sistema/wo
 SEMANTIC_PATH = "/__rc6_readonly_source_evidence"
 REPORT_LIMIT = 16 * 1024 * 1024
 POSTFLIGHT_KIND = "bounded_postflight_case"
+SAME_DOCUMENT_KIND = "bounded_postflight_document_case"
+SAME_DOCUMENT_URL = "https://rc6-same-document.invalid/"
+SAME_DOCUMENT_SCHEMA = "rc6.trader-same-document-browser.v1"
+SAME_DOCUMENT_WIRE_SCHEMA = "rc6.trader-same-document-wire.v1"
 POSTFLIGHT_CASE_LIMIT = 32 * 1024
 POSTFLIGHT_CHUNK = 6
 POSTFLIGHT_CASE_COUNT = 22
@@ -80,6 +85,10 @@ elif sys.argv[1]=='bounded_postflight_case':
  from scripts.rc6_dashboard_playwright_postdeploy import local_bounded_postflight_case
  if len(sys.argv)!=5: raise ValueError('DASHBOARD_POSTFLIGHT_CASE_SCOPE')
  print(local_bounded_postflight_case(database_path(),sys.argv[2],expected_sha=sys.argv[3],expected_tree=sys.argv[4]))
+elif sys.argv[1]=='bounded_postflight_document_case':
+ from scripts.rc6_dashboard_playwright_postdeploy import local_same_document_case
+ if len(sys.argv)!=5: raise ValueError('DASHBOARD_POSTFLIGHT_CASE_SCOPE')
+ print(local_same_document_case(database_path(),sys.argv[2],expected_sha=sys.argv[3],expected_tree=sys.argv[4]))
 elif sys.argv[1]=='fci':
  with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
   db.execute('PRAGMA query_only=ON')
@@ -150,7 +159,7 @@ def semantic_request(target):
     require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme and not target.fragment
             and all(len(values) == 1 for values in query.values()), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     kind, stamp = query.get("kind", [""])[0], query.get("at", [""])[0]
-    if kind == POSTFLIGHT_KIND:
+    if kind in (POSTFLIGHT_KIND, SAME_DOCUMENT_KIND):
         case = query.get("case_id", [""])[0]
         require(set(query) == {"kind", "case_id"} and case in _postflight_case_ids(), "DASHBOARD_SOURCE_REQUEST_SCOPE")
         return kind, case
@@ -183,13 +192,15 @@ def _postflight_chunk(cases):
 
 class BoundedPostflightSession:
     """Only one successful response per exact, ordered case in this session."""
-    def __init__(self, cases):
+    def __init__(self, cases, *, kind=POSTFLIGHT_KIND):
+        require(kind in (POSTFLIGHT_KIND, SAME_DOCUMENT_KIND), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+        self.kind = kind
         self.cases = _postflight_chunk(cases)
         self.attempted = 0
         self.completed = 0
 
     def authorize(self, kind, case):
-        require(kind == POSTFLIGHT_KIND and self.completed == self.attempted < len(self.cases)
+        require(kind == self.kind and self.completed == self.attempted < len(self.cases)
                 and case == self.cases[self.attempted], "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
         self.attempted += 1
 
@@ -205,7 +216,7 @@ class BoundedPostflightSession:
 def semantic_session_request(target, session):
     kind, stamp = semantic_request(target)
     if session is None:
-        require(kind != POSTFLIGHT_KIND, "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+        require(kind not in (POSTFLIGHT_KIND, SAME_DOCUMENT_KIND), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
     else:
         session.authorize(kind, stamp)
     return kind, stamp
@@ -246,6 +257,77 @@ def bounded_postflight_case_bytes(docker, current, expected, case):
     require(type(raw) is str and 0 < len(raw) <= POSTFLIGHT_CASE_LIMIT, "DASHBOARD_POSTFLIGHT_CASE_SIZE")
     value = _decode_case(raw.encode("utf-8"), case, expected)
     return _case_json(value, case, expected["source_sha"], expected["source_tree"])
+
+
+def _same_document_wire(case, receipt, document, private_tables, expected):
+    _case_json(receipt, case, expected["source_sha"], expected["source_tree"])
+    observed = receipt["state"] == "OBSERVED"
+    require((observed and type(document) is bytes and 0 < len(document) <= BODY_LIMIT and
+             hashlib.sha256(document).hexdigest() == receipt["digests"]["document_sha256"]) or
+            (not observed and document is None and private_tables is None),
+            "DASHBOARD_SAME_DOCUMENT_DIGEST")
+    packet = {"schema": SAME_DOCUMENT_WIRE_SCHEMA, "receipt": receipt,
+              "document_base64": base64.b64encode(document).decode("ascii") if observed else None,
+              "private_tables": private_tables, "document_state": "OBSERVED" if observed else "NO_VERIFICADO"}
+    raw = json.dumps(packet, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(raw) > BODY_LIMIT:
+        # Keep the bounded source receipt without transmitting oversized private
+        # content. Do not increase the existing tunnel body budget.
+        packet.update(document_base64=None, private_tables=None, document_state="NO_VERIFICADO")
+        raw = json.dumps(packet, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    require(0 < len(raw) <= BODY_LIMIT, "DASHBOARD_SAME_DOCUMENT_WIRE_BOUND")
+    return raw
+
+
+def _decode_same_document_wire(raw, case, expected):
+    packet = _decode_receipt_object(raw, limit=BODY_LIMIT, prefix="DASHBOARD_SAME_DOCUMENT")
+    require(set(packet) == {"schema", "receipt", "document_base64", "private_tables", "document_state"} and
+            packet["schema"] == SAME_DOCUMENT_WIRE_SCHEMA and
+            packet["document_state"] in ("OBSERVED", "NO_VERIFICADO"),
+            "DASHBOARD_SAME_DOCUMENT_WIRE")
+    receipt = packet["receipt"]
+    _case_json(receipt, case, expected["source_sha"], expected["source_tree"])
+    private_tables = packet["private_tables"]
+    if packet["document_state"] == "NO_VERIFICADO":
+        require(packet["document_base64"] is None and private_tables is None, "DASHBOARD_SAME_DOCUMENT_WIRE")
+        return receipt, None, None
+    require(receipt["state"] == "OBSERVED" and type(packet["document_base64"]) is str,
+            "DASHBOARD_SAME_DOCUMENT_WIRE")
+    document = base64.b64decode(packet["document_base64"], validate=True)
+    require(0 < len(document) <= BODY_LIMIT and base64.b64encode(document).decode("ascii") == packet["document_base64"] and
+            hashlib.sha256(document).hexdigest() == receipt["digests"]["document_sha256"],
+            "DASHBOARD_SAME_DOCUMENT_DIGEST")
+    if private_tables is not None:
+        require(case == "positions", "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        plan = _same_document_plan(case)
+        samples = {s["sample_id"]:s for s in receipt["samples"] if s["sample_kind"] == "TABLE_ROW_DIALOG"}
+        _private_source_facts(private_tables, samples, plan["sample_tables"])
+    return receipt, document, private_tables
+
+
+def local_same_document_case(database, case, *, expected_sha, expected_tree):
+    require(case in _postflight_case_ids() and all(type(pin) is str and re.fullmatch(r"[0-9a-f]{40}", pin)
+            for pin in (expected_sha, expected_tree)), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    private = []
+    receipt, document = _same_document_api().capture_same_document(
+        database, case, expected_release_sha=expected_sha, expected_release_tree=expected_tree,
+        private_fields_sink=private.append)
+    require(len(private) <= 1 and (not private or case == "positions"), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+    expected = {"source_sha":expected_sha, "source_tree":expected_tree}
+    raw = _same_document_wire(case, receipt, document, private[0] if private else None, expected)
+    _decode_same_document_wire(raw, case, expected)
+    return raw.decode("utf-8")
+
+
+def same_document_case_bytes(docker, current, expected, case):
+    require(case in _postflight_case_ids() and coordinates(current) == expected,
+            "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    raw = docker.call("container", "exec", expected["dashboard_cid"], "python", "-B", "-c", SOURCE_PROBE,
+                      SAME_DOCUMENT_KIND, case, expected["source_sha"], expected["source_tree"], timeout=12)
+    require(type(raw) is str and 0 < len(raw) <= BODY_LIMIT, "DASHBOARD_SAME_DOCUMENT_WIRE_BOUND")
+    body = raw.encode("utf-8")
+    _decode_same_document_wire(body, case, expected)
+    return body
 
 
 def validate_release_report(raw, kind, *, expected_sha, dataset=None, known_at=None, now=None):
@@ -400,14 +482,16 @@ def coordinates(receipt):
     return result
 
 
-def serve(expected, socket_path, *, postflight_cases=None):
+def serve(expected, socket_path, *, postflight_cases=None, same_document_cases=False):
     from scripts.porota_rootless_host import DB_RELATIVE, Hold, Identity, database_snapshot, parse_env
     from scripts.porota_rootless_jobs import scheduler_lock, verified_host
 
     root = Path("/opt/porota-trading")
     identity = Identity.current()
     directory = socket_path.parent
-    session = None if postflight_cases is None else BoundedPostflightSession(postflight_cases)
+    require(not same_document_cases or postflight_cases is not None, "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    session = None if postflight_cases is None else BoundedPostflightSession(
+        postflight_cases, kind=SAME_DOCUMENT_KIND if same_document_cases else POSTFLIGHT_KIND)
     require(re.fullmatch(r"porota-rc6-visual-[0-9a-f]{32}", directory.name) and
             directory.parent == Path("/tmp") and socket_path.name == "dashboard.sock", "DASHBOARD_SOCKET_SCOPE")
     with scheduler_lock(identity):
@@ -445,7 +529,8 @@ def serve(expected, socket_path, *, postflight_cases=None):
                         if session is not None:
                             require(manager.check_role(current, "dashboard")["State"].get("Running") is True,
                                     "DASHBOARD_RUNTIME_CHANGED")
-                            body = bounded_postflight_case_bytes(manager.docker, current, expected, stamp)
+                            read_case = same_document_case_bytes if kind == SAME_DOCUMENT_KIND else bounded_postflight_case_bytes
+                            body = read_case(manager.docker, current, expected, stamp)
                         elif report:
                             body = container_report_bytes(manager.docker, current, kind)
                         else:
@@ -527,7 +612,8 @@ def read_signal(stream, expected):
 
 
 @contextmanager
-def dashboard_tunnel(expected, env, *, postflight_cases=None):
+def dashboard_tunnel(expected, env, *, postflight_cases=None, same_document_cases=False):
+    require(not same_document_cases or postflight_cases is not None, "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
     cases = None if postflight_cases is None else _postflight_chunk(postflight_cases)
     with connection(env) as (ssh, _, target):
         with socket.socket() as reservation:
@@ -539,6 +625,8 @@ def dashboard_tunnel(expected, env, *, postflight_cases=None):
                 expected["source_sha"], json.dumps(expected), remote_socket]
         if cases is not None:
             argv.extend(["--postflight-cases", json.dumps(cases, separators=(",", ":"))])
+            if same_document_cases:
+                argv.append("--same-document-cases")
         command = shlex.join(argv)
         with subprocess.Popen([*ssh[:-1], "-o", "ExitOnForwardFailure=yes", "-L", forward, target, command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
@@ -621,7 +709,7 @@ def daily_risk_detail_matches(dialog):
     }""")
 
 
-def audit_row_details(page, deadline):
+def audit_row_details(page, deadline, *, source_facts=None):
     from playwright.sync_api import Error, TimeoutError as PlaywrightTimeout
 
     buttons = page.locator("#terminal-content tr[data-row='true'] button[data-detail-dialog]")
@@ -662,6 +750,10 @@ def audit_row_details(page, deadline):
     targets = snapshot.pop("targets")
     snapshot["unique_targets"] = len(targets) == len(set(targets))
     observed = {"available": len(targets), **dict.fromkeys(DETAIL_CHECKS, 0), "table_coverage": snapshot}
+    if source_facts is not None:
+        observed.update(source_rows_matched=0, source_row_fields_matched=0, source_dialog_fields_matched=0)
+        require(type(source_facts) is dict and set(source_facts) <= set(targets),
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
     findings = []
 
     def failed(stage, reason):
@@ -705,7 +797,9 @@ def audit_row_details(page, deadline):
             button.click(timeout=1_200, no_wait_after=True)
             stage = "DIALOG"
             # Check the modal and its complete fields against one DOM state.
-            parity = button.evaluate(r"""(button, target) => {
+            private_fact = source_facts.get(target) if source_facts is not None else None
+            parity = button.evaluate(r"""(button, expected) => {
+                const {target, source} = expected;
                 if (button.getAttribute('aria-controls') !== target || button.dataset.detailDialog !== target)
                     return {error: 'TRIGGER_CHANGED'};
                 const matches = document.querySelectorAll('#' + CSS.escape(target));
@@ -724,12 +818,27 @@ def audit_row_details(page, deadline):
                 const facts = [...dialog.querySelectorAll('.dialog-body > dl.facts > div')].map(d => [
                     normalize(d.querySelector(':scope > dt')?.textContent), normalize(d.querySelector(':scope > dd')?.textContent)]);
                 const rows = [...button.closest('tr').querySelectorAll('td[data-label]:not([data-label="Detalle"])')];
-                return {label: !!title && normalize(button.textContent) === normalize(title.textContent),
+                const signature = node => [normalize(node.textContent), [...node.querySelectorAll('*')].flatMap(e =>
+                    ['datetime','value','data-status'].filter(k => e.hasAttribute(k)).map(k => [e.localName,k,e.getAttribute(k)]))];
+                const match = (wanted, actual) => wanted.every(([label, value]) => {
+                    const candidates = actual.filter(([key]) => key === label);
+                    return candidates.length === 1 && JSON.stringify(signature(candidates[0][1])) === JSON.stringify(value);
+                });
+                let independent = null;
+                if (source !== null) {
+                    const actualRows = rows.map(c => [normalize(c.dataset.label), c]);
+                    const actualFacts = [...dialog.querySelectorAll('.dialog-body > dl.facts > div')].map(d => [
+                        normalize(d.querySelector(':scope > dt')?.textContent), d.querySelector(':scope > dd')]);
+                    independent = button.closest('tr').id === source.row_id &&
+                        actualFacts.every(f => f[1]) && match(source.row_fields, actualRows) &&
+                        match(source.detail_fields, actualFacts);
+                }
+                return {independent, label: !!title && normalize(button.textContent) === normalize(title.textContent),
                     dailyRisk: button.innerText.trim().endsWith('· Riesgo diario'),
                     layout: withinViewport(dialog) && withinViewport(dialog.querySelector('.dialog-heading button')),
                     fields: facts.length > 0 && rows.every(cell => facts.some(([field, value]) =>
                         field === normalize(cell.dataset.label) && value === normalize(cell.textContent)))};
-            }""", target)
+            }""", {"target": target, "source": private_fact})
             if "error" in parity:
                 failed(stage, parity["error"])
                 continue
@@ -738,6 +847,13 @@ def audit_row_details(page, deadline):
             observed["labels_match"] += int(parity["label"])
             observed["fields_match"] += int(parity["fields"])
             observed["layout_match"] += int(parity["layout"])
+            if private_fact is not None:
+                if parity.get("independent") is True:
+                    observed["source_rows_matched"] += 1
+                    observed["source_row_fields_matched"] += len(private_fact["row_fields"])
+                    observed["source_dialog_fields_matched"] += len(private_fact["detail_fields"])
+                else:
+                    failed(stage, "SOURCE_FIELD_MISMATCH")
             if not all(parity[field] for field in ("label", "fields", "layout")):
                 failed(stage, "MISMATCH")
             dialog = page.locator("dialog[id=" + json.dumps(target) + "]")
@@ -762,6 +878,218 @@ def audit_row_details(page, deadline):
     observed["unverified_labels"] = unknown_rollup(findings)
     return observed
 
+
+
+def _same_document_api():
+    from importlib import import_module
+    return import_module("scripts.rc6_trader_same_cut_source")
+
+
+def _same_document_plan(case):
+    return _same_document_api().case_plan(case)
+
+
+def _same_document_tables(page):
+    # Transient DOM identity/order and pagination only; no value is exported.
+    return page.locator("#terminal-content .data-panel > table.terminal-table").evaluate_all(r"""tables => {
+        const visible = e => !!e && e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility === 'visible' && getComputedStyle(e).display !== 'none';
+        const normalized = text => (text || '').replace(/\s+/g, ' ').trim();
+        return tables.map(t => ({
+            table_id:t.id, visible:visible(t),
+            rows:[...t.querySelectorAll(':scope > tbody > tr[data-row="true"]')].map(r => ({
+                row_id:r.id, visible:visible(r) && visible(r.querySelector('button[data-detail-dialog]'))
+            })),
+            pager:normalized(t.parentElement.querySelector(':scope > nav.pager > span')?.textContent)
+        }));
+    }""")
+
+
+def _private_source_facts(private_tables, source_samples, table_map):
+    """Validate the partial independent private field plan against source counts."""
+    if private_tables is None:
+        return None
+    require(type(private_tables) is dict and set(private_tables) == set(table_map.values()) and
+            bool(private_tables), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+    result = {}
+    for sample_id, table_id in table_map.items():
+        sample = source_samples[sample_id]
+        records = private_tables[table_id]
+        require(type(records) is list and len(records) == sample["sampled_rows"],
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        field_counts = [0, 0]
+        for record in records:
+            require(type(record) is dict and set(record) == {"row_id", "row_fields", "detail_fields"},
+                    "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+            row_id = record["row_id"]
+            require(type(row_id) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,113}", row_id) is not None and
+                    row_id + "-dialog" not in result, "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+            for i, kind in enumerate(("row_fields", "detail_fields")):
+                fields = record[kind]
+                require(type(fields) is list and 0 < len(fields) <= 100,
+                        "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+                labels = []
+                for field in fields:
+                    require(type(field) is list and len(field) == 2, "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+                    label, sig = field
+                    require(type(label) is str and 0 < len(label) <= 160 and type(sig) is list and len(sig) == 2 and
+                            type(sig[0]) is str and len(sig[0]) <= 8192 and type(sig[1]) is list and len(sig[1]) <= 100,
+                            "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+                    for attr in sig[1]:
+                        require(type(attr) is list and len(attr) == 3 and
+                                all(type(v) is str and 0 < len(v) <= 1024 for v in attr) and
+                                attr[1] in {"datetime", "value", "data-status"},
+                                "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+                    labels.append(label)
+                require(len(labels) == len(set(labels)), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+                field_counts[i] += len(fields)
+            result[row_id + "-dialog"] = record
+        require(field_counts == [sample["row_source_field_matches"], sample["dialog_source_field_matches"]],
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+    return result
+
+
+def _same_document_source_counts(tables, source_samples, table_map, private_tables):
+    require(type(tables) is list and len(tables) <= 64, "DASHBOARD_SAME_DOCUMENT_TABLE_SCOPE")
+    observed = {}
+    for table in tables:
+        require(type(table) is dict and set(table) == {"table_id", "visible", "rows", "pager"} and
+                type(table["table_id"]) is str and table["table_id"] not in observed and
+                table["visible"] is True and type(table["rows"]) is list and len(table["rows"]) <= 10 and
+                type(table["pager"]) is str, "DASHBOARD_SAME_DOCUMENT_TABLE_SCOPE")
+        rows = table["rows"]
+        require(all(type(r) is dict and set(r) == {"row_id", "visible"} and r["visible"] is True and
+                    type(r["row_id"]) is str and bool(r["row_id"]) for r in rows) and
+                len({r["row_id"] for r in rows}) == len(rows), "DASHBOARD_SAME_DOCUMENT_TABLE_SCOPE")
+        observed[table["table_id"]] = table
+    all_ids = [r["row_id"] for t in tables for r in t["rows"]]
+    require(len(all_ids) == len(set(all_ids)), "DASHBOARD_SAME_DOCUMENT_TABLE_SCOPE")
+    samples = 0
+    for sample_id, table_id in table_map.items():
+        sample = source_samples[sample_id]
+        n, total = sample["sampled_rows"], sample["total_rows"]
+        table = observed.get(table_id)
+        require(type(table) is dict and type(n) is int and type(total) is int and
+                0 <= total and n == min(10, total) and n == len(table["rows"]),
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_DENOMINATOR")
+        range_text = f"1–{n}" if n else "0"
+        total_text = f"{total:,}".replace(",", ".")
+        require(table["pager"] == f"{range_text} de {total_text}",
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_DENOMINATOR")
+        if private_tables is not None:
+            require([r["row_id"] for r in table["rows"]] == [r["row_id"] for r in private_tables[table_id]],
+                    "DASHBOARD_SAME_DOCUMENT_SOURCE_IDENTITY")
+        samples += n
+    return len(tables), len(all_ids), samples
+
+
+def audit_same_document(browser, case_receipt, raw, expected, *, private_tables=None, deadline):
+    """Observe the same bounded source-render bytes, not a second live GET.
+
+    Fresh contexts may load exactly one intercepted document each. Existing
+    modal checks are reused. Missing private plans/other tables remain unknown.
+    """
+    case = case_receipt.get("case") if type(case_receipt) is dict else None
+    result = {"schema": SAME_DOCUMENT_SCHEMA, "case": None, "state": "NO_VERIFICADO",
+              "reason": "DASHBOARD_SAME_DOCUMENT_UNAVAILABLE", "viewports": [],
+              "independent_browser_fields_state": "NO_VERIFICADO", "source_scope_complete": False,
+              "universal_sql_state": "NO_VERIFICADO", "runtime_binding_state": "NO_VERIFICADO",
+              "admission_authority": False, "read_only": True}
+    try:
+        require(case in _postflight_case_ids(), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        result["case"] = case
+        _case_json(case_receipt, case, expected["source_sha"], expected["source_tree"])
+        if case_receipt["state"] != "OBSERVED":
+            require(raw is None and private_tables is None, "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+            return result
+        if raw is None and private_tables is None:
+            result["reason"] = "DASHBOARD_SAME_DOCUMENT_WIRE_DOCUMENT_UNAVAILABLE"
+            return result
+        digest = case_receipt["digests"]["document_sha256"]
+        require(type(raw) is bytes and 0 < len(raw) <= BODY_LIMIT and
+                hashlib.sha256(raw).hexdigest() == digest, "DASHBOARD_SAME_DOCUMENT_DIGEST")
+        plan = _same_document_plan(case)
+        require(type(plan) is dict and plan.get("case") == case and plan.get("source_scope_complete") is False
+                and plan.get("route") == case_receipt.get("route") and type(plan.get("sample_tables")) is dict, "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        source_samples = {s["sample_id"]: s for s in case_receipt["samples"]
+                          if s["sample_kind"] == "TABLE_ROW_DIALOG"}
+        table_map = plan["sample_tables"]
+        require(set(table_map) == set(source_samples) and len(set(table_map.values())) == len(table_map),
+                "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        source_facts = _private_source_facts(private_tables, source_samples, table_map)
+        first_snapshot = None
+        result.update(document_sha256=digest, capture_sha256=case_receipt["digests"]["capture_sha256"],
+                      source_sha=expected["source_sha"], source_tree=expected["source_tree"],
+                      route=plan["route"], variant=plan["variant"])
+        for name, viewport in (("desktop", {"width":1440,"height":900}),
+                               ("tablet", {"width":800,"height":1100})):
+            require(time.monotonic() < deadline, "DASHBOARD_SAME_DOCUMENT_DEADLINE")
+            context = browser.new_context(viewport=viewport, service_workers="block", accept_downloads=False)
+            traffic = Counter()
+            def restrict(route):
+                req = route.request
+                if not traffic["served"] and req.method == "GET" and req.url == SAME_DOCUMENT_URL and req.is_navigation_request():
+                    traffic["served"] += 1
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=raw,
+                                  headers={"Cache-Control":"no-store",
+                                           "Content-Security-Policy":"default-src 'none'; script-src 'unsafe-inline'; "
+                                           "style-src 'unsafe-inline'; img-src data:; connect-src 'none'; "
+                                           "base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"})
+                else:
+                    traffic["blocked"] += 1
+                    route.abort()
+            try:
+                context.route("**/*", restrict)
+                context.route_web_socket("**/*", lambda ws: ws.close())
+                page = context.new_page()
+                page.on("pageerror", lambda _error: traffic.update(("errors",)))
+                page.set_default_timeout(1200)
+                timeout = 8000 if deadline == float("inf") else min(8000, max(1, int((deadline-time.monotonic())*1000)))
+                response = page.goto(SAME_DOCUMENT_URL, wait_until="domcontentloaded", timeout=timeout)
+                require(response is not None and response.ok and response.url == page.url == SAME_DOCUMENT_URL and
+                        traffic["served"] == 1 and hashlib.sha256(response.body()).hexdigest() == digest and
+                        not traffic["errors"],
+                        "DASHBOARD_SAME_DOCUMENT_RESPONSE")
+                tables = _same_document_tables(page)
+                count, rows, samples = _same_document_source_counts(tables, source_samples, table_map, private_tables)
+                require(first_snapshot is None or tables == first_snapshot, "DASHBOARD_SAME_DOCUMENT_VIEWPORT_DRIFT")
+                first_snapshot = tables
+                proof = audit_row_details(page, deadline, source_facts=source_facts)
+                require(dashboard_table_details_complete(proof) and proof["available"] == rows and
+                        len(proof["table_coverage"]["tables"]) == count and not traffic["errors"] and
+                        page.url == SAME_DOCUMENT_URL and _same_document_tables(page) == tables,
+                        "DASHBOARD_SAME_DOCUMENT_DETAIL_MISMATCH")
+                value = {"viewport": name, "document_sha256": digest, "table_count": count,
+                         "generic_rows": rows, "details_checked": proof["opened"],
+                         "source_table_count":len(table_map), "source_sample_rows":samples,
+                         "other_table_count":proof["table_coverage"]["other_tables"],
+                         "table_coverage":[{"rows":t["rows"],"details_checked":t["triggers"]}
+                                           for t in proof["table_coverage"]["tables"]],
+                         "source_samples":[{"sample_id":sample_id, "total_rows":source_samples[sample_id]["total_rows"],
+                                            "sampled_rows":source_samples[sample_id]["sampled_rows"]}
+                                           for sample_id in table_map],
+                         "blocked_requests":traffic["blocked"], "independent_rows":0,
+                         "independent_row_fields":0, "independent_dialog_fields":0}
+                if source_facts is not None:
+                    require(proof["source_rows_matched"] == len(source_facts) == samples and
+                            proof["source_row_fields_matched"] == sum(len(f["row_fields"]) for f in source_facts.values()) and
+                            proof["source_dialog_fields_matched"] == sum(len(f["detail_fields"]) for f in source_facts.values()),
+                            "DASHBOARD_SAME_DOCUMENT_SOURCE_FIELDS")
+                    value.update(independent_rows=proof["source_rows_matched"],
+                                 independent_row_fields=proof["source_row_fields_matched"],
+                                 independent_dialog_fields=proof["source_dialog_fields_matched"])
+                result["viewports"].append(value)
+            finally:
+                context.close()
+        result.update(state="OBSERVED", reason=None)
+        if source_facts:
+            result["independent_browser_fields_state"] = "OBSERVED"
+    except Exception as exc:
+        # No private values/selectors, exception payloads or HTML in proof.
+        reason = str(exc) if isinstance(exc, ValueError) else ""
+        result.update(state="BLOQUEADO", reason=reason if re.fullmatch(r"DASHBOARD_SAME_DOCUMENT_[A-Z_]{1,60}", reason)
+                      else "DASHBOARD_SAME_DOCUMENT_UNAVAILABLE")
+    return result
 
 
 def capture_menu_timing(proof, header):
@@ -1512,13 +1840,14 @@ def source_evidence(page, base_url, kind, stamp=""):
     return value
 
 
-def read_bounded_postflight_case(base_url, case, expected):
+def _read_postflight_wire(base_url, case, *, kind, limit):
     require(case in _postflight_case_ids(), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
     origin = urlsplit(base_url)
     require(origin.scheme == "http" and type(origin.port) is int and 0 < origin.port <= 65535
             and origin.netloc == f"127.0.0.1:{origin.port}" and not origin.path
             and not origin.query and not origin.fragment, "DASHBOARD_POSTFLIGHT_TUNNEL_REQUIRED")
-    target = SEMANTIC_PATH + "?" + urlencode({"kind": POSTFLIGHT_KIND, "case_id": case})
+    require(kind in (POSTFLIGHT_KIND, SAME_DOCUMENT_KIND), "DASHBOARD_POSTFLIGHT_CASE_SCOPE")
+    target = SEMANTIC_PATH + "?" + urlencode({"kind": kind, "case_id": case})
     conn = HTTPConnection("127.0.0.1", origin.port, timeout=15)
     try:
         conn.request("GET", target, headers={"Cache-Control": "no-cache"})
@@ -1529,16 +1858,26 @@ def read_bounded_postflight_case(base_url, case, expected):
         size = lengths[0] if len(lengths) == 1 else ""
         require(reply.status == 200 and types == ["application/json"]
                 and not any(name.lower() == "transfer-encoding" for name, _ in headers)
-                and re.fullmatch(r"[1-9][0-9]{0,5}", size) and int(size) <= POSTFLIGHT_CASE_LIMIT,
+                and re.fullmatch(r"[1-9][0-9]{0,6}", size) and int(size) <= limit,
                 "DASHBOARD_POSTFLIGHT_CASE_UNVERIFIED")
-        raw = reply.read(POSTFLIGHT_CASE_LIMIT + 1)
+        raw = reply.read(limit + 1)
         require(len(raw) == int(size), "DASHBOARD_POSTFLIGHT_CASE_SIZE")
-        return _decode_case(raw, case, expected)
+        return raw
     finally:
         conn.close()
 
 
-def attach_bounded_postflight(receipt, expected, env):
+def read_bounded_postflight_case(base_url, case, expected):
+    return _decode_case(_read_postflight_wire(base_url, case, kind=POSTFLIGHT_KIND, limit=POSTFLIGHT_CASE_LIMIT),
+                        case, expected)
+
+
+def read_same_document_case(base_url, case, expected):
+    return _decode_same_document_wire(_read_postflight_wire(base_url, case, kind=SAME_DOCUMENT_KIND, limit=BODY_LIMIT),
+                                      case, expected)
+
+
+def attach_bounded_postflight(receipt, expected, env, *, browser=None):
     """Separate read-only sessions: keep only each completed verified chunk.
 
     No changes to browser traversal or SQL scope claims. Partial verified
@@ -1552,6 +1891,10 @@ def attach_bounded_postflight(receipt, expected, env):
             and receipt.get("read_only") is True and type(receipt.get("real_orders_sent")) is int
             and receipt["real_orders_sent"] == 0, "DASHBOARD_POSTFLIGHT_COORDINATES")
     rows = []
+    document_rows = []
+    document_key = "trader_same_document_cases"
+    require(browser is None or document_key not in receipt, "DASHBOARD_POSTFLIGHT_COORDINATES")
+    document_evidence = {document_key: document_rows} if browser is not None else {}
     transport = {"schema": POSTFLIGHT_SCHEMA, "state": "NO_VERIFICADO",
         "reason": "DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE", "read_only": True,
         "verified_sessions": 0, "case_count": 0, **expected,
@@ -1559,34 +1902,50 @@ def attach_bounded_postflight(receipt, expected, env):
     # If the existing browser aggregate has no room even for transport status,
     # leave its contract untouched; absence is an unverified diagnostic.
     try:
-        initial = encode_dashboard_receipt({**receipt, cases_key: rows, transport_key: transport})
+        initial = encode_dashboard_receipt({**receipt, cases_key: rows, transport_key: transport, **document_evidence})
     except ValueError:
         return
-    receipt.update({cases_key: rows, transport_key: transport})
+    receipt.update({cases_key: rows, transport_key: transport, **document_evidence})
     size = len(initial)
+    browser_deadline = time.monotonic() + PROXY_SECONDS - 25
     try:
         all_cases = _postflight_case_ids()
         for offset in range(0, len(all_cases), POSTFLIGHT_CHUNK):
             chunk = all_cases[offset:offset + POSTFLIGHT_CHUNK]
             # Reserve the maximum encoded size of the whole next chunk before
             # starting it, plus JSON delimiters and fixed metadata growth.
-            if size + len(chunk) * (POSTFLIGHT_CASE_LIMIT + 4) + 1024 > DASHBOARD_RECEIPT_MAX_BYTES:
+            per_case = POSTFLIGHT_CASE_LIMIT + (4096 if browser is not None else 4)
+            if size + len(chunk) * per_case + 1024 > DASHBOARD_RECEIPT_MAX_BYTES:
                 transport["reason"] = "DASHBOARD_POSTFLIGHT_RECEIPT_BOUND"
                 return
-            pending=[]
-            with dashboard_tunnel(expected, env, postflight_cases=chunk) as base_url:
+            pending, packets, pending_documents = [], [], []
+            options = {"same_document_cases": True} if browser is not None else {}
+            with dashboard_tunnel(expected, env, postflight_cases=chunk, **options) as base_url:
                 for case in chunk:
-                    value = read_bounded_postflight_case(base_url, case, expected)
+                    if browser is None:
+                        value = read_bounded_postflight_case(base_url, case, expected)
+                    else:
+                        value, document, private = read_same_document_case(base_url, case, expected)
+                        packets.append((value, document, private))
                     _case_json(value, case, expected["source_sha"], expected["source_tree"])
                     pending.append(value)
+            # All private packets are transient; the scheduler lock/tunnel is
+            # released before browser work and only sanitized proof is retained.
+            if browser is not None:
+                for value, document, private in packets:
+                    pending_documents.append(audit_same_document(browser, value, document, expected,
+                                             private_tables=private, deadline=browser_deadline))
+                packets.clear()
             # Exiting the tunnel successfully requires the host's verified
             # finish signal, matching CID and immutable DB identity. Never
             # commit any portion of a failed/incomplete session.
             next_transport = {**transport, "verified_sessions": transport["verified_sessions"] + 1,
                               "case_count": len(rows) + len(pending)}
+            next_documents = {document_key: [*document_rows, *pending_documents]} if browser is not None else {}
             size = len(encode_dashboard_receipt({**receipt, cases_key: [*rows, *pending],
-                                                  transport_key: next_transport}))
+                                                  transport_key: next_transport, **next_documents}))
             rows.extend(pending)
+            document_rows.extend(pending_documents)
             transport.update(next_transport)
         transport.update(state="OBSERVED", reason=None)
     except Exception:
@@ -1924,6 +2283,28 @@ def require_full_coverage(receipt):
                    trader_sql_reconciliation_state="NO_VERIFICADO")
 
 
+def keep_same_document_red(receipt):
+    """A measured browser/source contradiction must not leave the job GREEN.
+
+    Missing/partial cases remain explicitly unverified; they do not invalidate
+    a separately completed navigation nor certify universal reconciliation.
+    """
+    if "trader_same_document_cases" not in receipt:
+        return
+    rows = receipt["trader_same_document_cases"]
+    if (type(rows) is not list or len(rows) > POSTFLIGHT_CASE_COUNT or any(
+            type(row) is not dict or row.get("schema") != SAME_DOCUMENT_SCHEMA
+            or row.get("case") != _postflight_case_ids()[index]
+            or row.get("state") not in ("OBSERVED", "NO_VERIFICADO")
+            or row.get("universal_sql_state") != "NO_VERIFICADO"
+            or row.get("runtime_binding_state") != "NO_VERIFICADO"
+            or row.get("source_scope_complete") is not False
+            or row.get("admission_authority") is not False or row.get("read_only") is not True
+            for index, row in enumerate(rows))):
+        receipt.update(state="BLOQUEADO", reason="DASHBOARD_SAME_DOCUMENT_EVIDENCE_BLOCKED",
+                       trader_sql_reconciliation_state="NO_VERIFICADO")
+
+
 def write_receipt(path, receipt):
     """Publish the same bounded contract the integral audit will consume."""
     try:
@@ -1945,15 +2326,17 @@ def main():
     parser.add_argument("--require-explained", action="store_true", help="Require full coverage and zero visible generic labels.")
     parser.add_argument("--serve", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--postflight-cases", help=argparse.SUPPRESS)
+    parser.add_argument("--same-document-cases", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve:
         try:
             cases = None if args.postflight_cases is None else _postflight_chunk(json.loads(args.postflight_cases))
-            serve(json.loads(args.serve[0]), Path(args.serve[1]), postflight_cases=cases)
+            serve(json.loads(args.serve[0]), Path(args.serve[1]), postflight_cases=cases,
+                  same_document_cases=args.same_document_cases)
         except Exception:
             return 1
         return 0
-    if args.postflight_cases is not None:
+    if args.postflight_cases is not None or args.same_document_cases:
         parser.error("--postflight-cases is only supported in the verified tunnel server")
     if args.receipt is None or args.runtime_receipt is None:
         parser.error("--receipt and --runtime-receipt are required")
@@ -1971,7 +2354,17 @@ def main():
         if args.require_explained:
             require_full_coverage(receipt)
         receipt.update(state="VERIFICADO", real_orders_sent=0, browser="chromium", read_only=True)
-        attach_bounded_postflight(receipt, expected, os.environ)
+        # Reuse the existing Chromium procedure, not a second live navigation.
+        # If launch alone fails, retain the original bounded source diagnostic.
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as playwright:
+                with playwright.chromium.launch(channel="chrome") as browser:
+                    attach_bounded_postflight(receipt, expected, os.environ, browser=browser)
+        except Exception:
+            if "trader_bounded_postflight_cases" not in receipt:
+                attach_bounded_postflight(receipt, expected, os.environ)
+        keep_same_document_red(receipt)
     except Exception as error:
         receipt["reason"] = (str(error) if isinstance(error, ValueError) and
                              re.fullmatch(r"[A-Z0-9_]{1,80}", str(error)) else "DASHBOARD_PLAYWRIGHT_UNVERIFIED")

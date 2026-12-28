@@ -151,8 +151,27 @@ def test_poll_is_bounded_and_never_retries_rejected_evidence(monkeypatch):
         c.poll_ready(red,seconds=3,clock=clock,sleep=sleep)
 
 
-def test_workflow_exact_scope_and_terminal_hold():
+def test_workflow_exact_scope_and_terminal_hold(tmp_path):
     root=Path(__file__).resolve().parents[1]
+    # Managed-main changes the dual-suite source but cannot repin or activate
+    # the synthetic HOLD canary. Reuse the exact reviewed predecessor fixture.
+    from scripts import rc6_workflow_authority_guard as authority
+    from tests.test_rc6_workflow_authority_guard import restore_exact_hold_fixture, _HOLD_FILES
+    manifest=json.loads((root/"ops/policy/retired-workflows.json").read_text())
+    historical=tmp_path/"exact_hold"
+    for name in _HOLD_FILES:
+        (historical/name).parent.mkdir(parents=True,exist_ok=True)
+    restore_exact_hold_fixture(historical)
+    current_plan="scripts/rc6_dual_suite_plan.py"
+    if authority.MANAGED_REVISION in manifest:
+        revision=authority._managed_revision_row(manifest)
+        assert revision["previous_source_sha256"][current_plan]==c.DEPENDENCIES[current_plan]
+        assert c.sha((root/current_plan).read_bytes())==revision["current_source_sha256"][current_plan]
+        assert revision["current_source_sha256"][current_plan]!=c.DEPENDENCIES[current_plan]
+        assert authority.verify(root)["automatic_go"] is False
+    else:
+        assert c.sha((root/current_plan).read_bytes())==c.DEPENDENCIES[current_plan]
+
     caller=yaml.safe_load((root/c.WORKFLOW_PATH).read_text())
     assert set(caller[True])=={"workflow_dispatch"}
     assert caller["permissions"]=={}
@@ -203,7 +222,8 @@ def test_workflow_exact_scope_and_terminal_hold():
             assert "status --porcelain=v1 --untracked-files=all" in step["run"]
             for dep,pin in c.DEPENDENCIES.items():
                 assert dep in step["run"] and pin in step["run"]
-                assert c.sha((root/dep).read_bytes())==pin
+                pinned_source=historical/dep if dep==current_plan else root/dep
+                assert c.sha(pinned_source.read_bytes())==pin
             assert "/usr/bin/python3.14 -B -E -s -S -m" in step["run"]
         assert steps[-1]["if"]=="${{ always() }}"
         assert "GH_TOKEN" not in steps[-1].get("env",{})

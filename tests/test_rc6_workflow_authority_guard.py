@@ -23,6 +23,10 @@ LOCAL_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 # imported or run. Pin each decoded member independently of fixture metadata.
 _HOLD_FIXTURE = ROOT / "tests/fixtures/rc6_github_managed_predecessor_20261228.json"
 _HOLD_FILES = {
+    "scripts/rc6_trader_bounded_postflight.py": (32708, "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65"),
+    "scripts/rc6_dashboard_playwright_postdeploy.py": (117268, "5255331ff1f7b580e70387fd74f7c0ded84d62b9b96dfe8ddcd2b5944f654dc2"),
+    "tests/test_rc6_302_dashboard_volume.py": (34199, "3fc1bb7a417a6abbd665f5317edae680703e824855fe5e8ee64832640532a5cb"),
+    "tests/test_rc6_control_attested_key_canary.py": (23267, "ab53f0bc33f488698bd4e3ba50009e330cdf6c569180f11b1fa6ea34f1a40880"),
     ".github/workflows/porota-predeploy-v2.yml": (28693, "94e3ff5a844038b6f8a718a270f1d88297f8f44220cf675f725e83e860a50698"),
     ".github/workflows/porota-deploy-v2-promote-production.yml": (8498, "f00b69c972bf1cb19d80fce6ff163bf62360ca991cee4c942bed56bd01d0cd39"),
     "ops/policy/retired-workflows.json": (195526, "d6de0745dc1b8349b47ed595b721ded8002f87bdaa98e951fdd6f6594667579e"),
@@ -34,7 +38,7 @@ _HOLD_FILES = {
 
 def restore_exact_hold_fixture(destination):
     raw = _HOLD_FIXTURE.read_bytes()
-    assert len(raw) <= 128 * 1024
+    assert len(raw) <= 192 * 1024  # exact additional archived bounded source, not a runtime payload limit
     fixture = json.loads(raw)
     assert set(fixture) == {"schema", "commit", "tree", "files"}
     assert fixture["schema"] == "rc6.exact-hold-predecessor-fixture.v1"
@@ -114,6 +118,16 @@ def test_exact_real_source_catalog():
     else:
         assert evidence["stage"] == "SOURCE_BRIDGE_HOLD"
         assert evidence["configured_ref"] is None
+
+
+def test_managed_same_document_pin_cannot_be_bypassed(monkeypatch):
+    evidence = guard.verify(ROOT)
+    if evidence["stage"] != "CONFIGURED_MAIN":
+        assert evidence["automatic_go"] is False
+        return
+    monkeypatch.setattr(guard, "MANAGED_SAME_DOCUMENT_REVISION_SHA256", "0"*64)
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MANAGED_SAME_DOCUMENT_SOURCE_REVISION_INVALID"):
+        guard.verify(ROOT)
 
 
 def test_pinned_hold_fixture_keeps_historical_stage(repo):

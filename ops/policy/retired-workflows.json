@@ -3544,10 +3544,37 @@
       "tests/test_rc6_control_provenance_canary.py": "cfb224e6e067339e119931ce0f650c6f5e2e5665ea1601849acdb45fecfa5be6"
     },
     "current_source_sha256": {
-      "scripts/rc6_dual_suite_plan.py": "c521d407e2368e35c93caf3b47350382404d48463226550d720f930d22c474d5",
+      "scripts/rc6_dual_suite_plan.py": "23383c8ee8df88c4cc330f26919fb68687786d90d52297e61501c2ed5fdcf973",
       "tests/test_rc6_control_provenance_canary.py": "76bd8c442e9d78cbed055cc8c9c1934b5d64003c85a3081ba468b1e890275637"
     },
     "automatic_go": false,
-    "runtime_authority": false
+    "runtime_authority": false,
+    "previous_attested_test_sha256": "ab53f0bc33f488698bd4e3ba50009e330cdf6c569180f11b1fa6ea34f1a40880",
+    "current_attested_test_sha256": "68789da07161cd1fc68e05c24f6358025244ecc0e7c849e1ef467046d971a711"
+  },
+  "github_managed_same_document_revision_20261228": {
+    "schema": "rc6.github-managed-same-document-source-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_managed_revision_sha256": "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3",
+    "previous_family_historical_successor_sha256": "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361",
+    "prior_files_sha256": {
+      "scripts/rc6_trader_bounded_postflight.py": "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65",
+      "scripts/rc6_dashboard_playwright_postdeploy.py": "5255331ff1f7b580e70387fd74f7c0ded84d62b9b96dfe8ddcd2b5944f654dc2",
+      "tests/test_rc6_302_dashboard_volume.py": "3fc1bb7a417a6abbd665f5317edae680703e824855fe5e8ee64832640532a5cb"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_trader_bounded_postflight.py": "dd2557e84f5eadf78ef4a5345c7c71df0097ef7704a54d0d55c76231bdaeabf6",
+      "scripts/rc6_dashboard_playwright_postdeploy.py": "219a12336282ada6f3d0f03e582bdf042a04343e24476bc43ebbb5cb0e536c88",
+      "tests/test_rc6_302_dashboard_volume.py": "c4b0c19c31ef061b6c3fac129d5202fdce24006fb1f79730d36050eb072a7ac1",
+      "scripts/rc6_trader_same_cut_position_render.py": "0e9788771360f2cacf4a8124d4a540e5712639b765aed7a34c734beeecdea2c2",
+      "tests/test_rc6_trader_same_cut_position_render.py": "10ae797470e55e7fe5b0d7f41eb150b4b911aebfa1fbc16529201b311b61c86f",
+      "scripts/rc6_trader_same_cut_source.py": "0a6bbd8e0ed280a43d946c36916e034e13ceee35c9a833af7b9acfcce983be45",
+      "tests/test_rc6_trader_same_cut_source.py": "d8d9d79d5197f1daac01b42af3ecfc1fa6094c8a0ca86c388a3675e3d75bf066"
+    },
+    "automatic_go": false,
+    "runtime_authority": false,
+    "universal_sql_authority": false,
+    "same_document_runtime_authority": false
   }
 }

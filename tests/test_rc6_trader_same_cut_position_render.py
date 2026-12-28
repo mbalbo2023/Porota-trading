@@ -70,8 +70,13 @@ def test_render_and_independent_sql_share_one_pinned_snapshot_even_with_writer(d
                 writer.execute("UPDATE paper_positions SET quantity='999' WHERE paper_id='open-1'")
         return result
     monkeypatch.setattr(Projection, 'positions', positions)
-    proof, document = capture(db)
+    captured = []
+    proof, document = audit.capture_position_render(db, now=fixture.NOW,
+        expected_release_sha='a'*40, expected_release_tree='b'*40,
+        private_fields_sink=captured.append)
     assert proof['state'] == 'OBSERVED' and len(observed) >= 2
+    row, = captured[0]['main-table']
+    assert dict(row['row_fields'])['Cantidad original'] == ['10,00', []]
     assert all(connection is observed[0] for connection in observed)
     assert b'999' not in re.search(rb"<td data-label='Cantidad original'[^>]*>.*?</td>", document).group(0)
     with sqlite3.connect(db) as c:
@@ -400,8 +405,11 @@ def test_projection_and_html_agree_on_wrong_residual_still_blocked(residual_db,m
                 row["remaining_quantity"]="999"
         return page
     monkeypatch.setattr(Projection,"positions",wrong)
-    proof,raw=capture(residual_db)
-    assert proof["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    proof,raw=audit.capture_position_render(residual_db, now=fixture.NOW,
+        expected_release_sha='a'*40, expected_release_tree='b'*40,
+        private_fields_sink=captured.append)
+    assert proof["state"]=="BLOQUEADO" and raw is None and captured==[]
     assert proof["reason"]=="POSITION_RESIDUAL_PROJECTION_MISMATCH"
     assert "999" not in json.dumps(proof)
 
@@ -477,10 +485,19 @@ def test_residual_first_ten_mixed_rows_preserve_per_dialog_coverage(residual_db)
         # contradiction is NOT independently measured and not certified here.
         c.execute("""INSERT INTO paper_fills SELECT 4,'zz-private-11',source,side,filled_at,
                      '-1',price,costs,slippage FROM paper_fills WHERE id=2""")
+    captured=[]
     proof,raw=audit.capture_position_render(residual_db,now=fixture.NOW,
-                  expected_release_sha="a"*40,expected_release_tree="b"*40)
+                  expected_release_sha="a"*40,expected_release_tree="b"*40,
+                  private_fields_sink=captured.append)
     assert proof["state"]=="OBSERVED" and raw is not None
     assert proof["total_rows"]==13 and proof["sampled_rows"]==10
+    rows = captured[0]["main-table"]
+    assert len(rows) == 10
+    assert [row["row_id"] for row in rows] == [
+        "main-table-" + hashlib.sha256(f"{key}:{index}".encode()).hexdigest()[:12]
+        for index,key in enumerate(["open-1"] + [f"zz-private-{n:02d}" for n in range(9)])]
+    assert [len(row["detail_fields"]) for row in rows] == [16,16]+[15]*8
+    assert all(len(row["row_fields"]) == 5 for row in rows)
     assert proof["residual_quantity_render_matches"]==2 and proof["residual_quantity_unverified_rows"]==8
     assert proof["dialog_field_matches"]==152
     details=proof["coverage_source_evidence"][0]["tables"][0]["rows"]
@@ -521,3 +538,80 @@ def test_residual_sql_uses_same_snapshot_as_projection_during_concurrent_fill_up
     assert b"7" in detail and b"6" not in detail
     with sqlite3.connect(residual_db) as c:
         assert c.execute("SELECT quantity FROM paper_fills WHERE id=2").fetchone()[0]=="4"
+
+
+def test_private_sink_contains_only_independently_checked_position_facts(residual_db):
+    captured = []
+    before = hashlib.sha256(residual_db.read_bytes()).hexdigest()
+    proof, raw = audit.capture_position_render(
+        residual_db, now=fixture.NOW, expected_release_sha='a'*40,
+        expected_release_tree='b'*40, private_fields_sink=captured.append)
+    assert proof['state'] == 'OBSERVED' and len(captured) == 1
+    assert proof['document_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert proof['source_scope_complete'] is False
+    assert proof['universal_sql_state'] == proof['browser_same_document_state'] == 'NO_VERIFICADO'
+    assert set(captured[0]) == {'main-table'}
+    row, = captured[0]['main-table']
+    assert set(row) == {'row_id', 'row_fields', 'detail_fields'}
+    assert row['row_id'] == 'main-table-' + hashlib.sha256(b'open-1:0').hexdigest()[:12]
+    assert json.loads(json.dumps(captured[0])) == captured[0]  # exact private wire shape
+    assert len(row['row_fields']) == proof['row_field_matches'] == 5
+    assert len(row['detail_fields']) == proof['dialog_field_matches'] == 16
+    checked_row = dict(row['row_fields'])
+    checked_detail = dict(row['detail_fields'])
+    assert set(checked_row) == {'Instrumento', 'Apertura', 'Cantidad original',
+                               'Precio de entrada', 'Frescura de la marca'}
+    assert checked_row['Instrumento'] == ['T000', []]
+    assert checked_row['Cantidad original'] == ['10,00', []]
+    assert checked_row['Precio de entrada'] == ['100,00 ARS', []]
+    assert checked_row['Apertura'][1] == [['time', 'datetime', '2026-10-05T15:55:00+00:00']]
+    assert checked_detail['Cantidad remanente verificada'] == ['7,00', []]
+    assert checked_detail['Moneda'] == ['ARS', []]
+    assert checked_detail['Marca indicativa'] == ['103,00 ARS', []]
+    assert all(checked_detail[label] == signature for label, signature in row['row_fields'])
+    assert set(checked_detail) - set(checked_row) == {
+        'Familia', 'Mercado', 'Moneda', 'Settlement', 'Costos de entrada pagados',
+        'Marca indicativa', 'Reloj de la marca', 'Registro de la marca',
+        'Versión nativa del motor', 'Fuente', 'Cantidad remanente verificada'}
+    exported = json.dumps(proof)
+    assert all(secret not in exported for secret in (row['row_id'], 'T000', '7,00', '100,00 ARS'))
+    assert hashlib.sha256(residual_db.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize('defect', ('missing_detail', 'extra_detail', 'forged_value', 'rollback', 'no_release'))
+def test_private_sink_never_delivers_unverified_or_ambiguous_render(db, monkeypatch, defect):
+    calls = []
+    real = routes.build_page
+    def tampered(*args, **kwargs):
+        document, headers = real(*args, **kwargs)
+        if defect == 'missing_detail':
+            document = re.sub(r"<div><dt>Moneda</dt><dd>.*?</dd></div>", '', document, count=1)
+        elif defect == 'extra_detail':
+            document = document.replace('<dt>Moneda</dt><dd>ARS</dd>',
+                '<dt>Moneda</dt><dd>ARS</dd></div><div><dt>EXTRA</dt><dd>BAD</dd>', 1)
+        elif defect == 'forged_value':
+            document = re.sub(r"(<td data-label='Cantidad original'[^>]*>).*?</td>", r'\g<1>999</td>', document, count=1)
+        elif defect == 'rollback':
+            kwargs['_store'].connection.rollback()
+        return document, headers
+    monkeypatch.setattr(routes, 'build_page', tampered)
+    release = {} if defect == 'no_release' else {'expected_release_sha':'a'*40, 'expected_release_tree':'b'*40}
+    proof, raw = audit.capture_position_render(db, now=fixture.NOW, private_fields_sink=calls.append, **release)
+    assert proof['state'] != 'OBSERVED' and raw is None and calls == []
+    assert 'BAD' not in json.dumps(proof)
+
+
+def test_private_sink_missing_residual_and_measured_empty_are_distinct(db):
+    captured = []
+    kwargs = {'now': fixture.NOW, 'expected_release_sha': 'a'*40,
+              'expected_release_tree': 'b'*40, 'private_fields_sink': captured.append}
+    proof, raw = audit.capture_position_render(db, **kwargs)
+    assert proof['state'] == 'OBSERVED' and raw
+    row, = captured[0]['main-table']
+    assert len(row['detail_fields']) == proof['dialog_field_matches'] == 15
+    assert 'Cantidad remanente verificada' not in dict(row['detail_fields'])
+    with sqlite3.connect(db) as c:
+        c.execute("DELETE FROM paper_positions WHERE status='OPEN'")
+    proof, raw = audit.capture_position_render(db, **kwargs)
+    assert proof['state'] == 'OBSERVED' and raw and proof['total_rows'] == 0
+    assert captured[1] == {'main-table': []}

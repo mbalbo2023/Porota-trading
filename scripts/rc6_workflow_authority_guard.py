@@ -284,6 +284,10 @@ BOUNDED_POSTFLIGHT_FILES = (
 )
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_page_successor_20261228"
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
+MANAGED_SAME_DOCUMENT_REVISION = "github_managed_same_document_revision_20261228"
+MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "14e80710db60d3288ad54027f20397160081915ee862474581c5a95df839716e"
+MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py')
+MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
     "scripts/rc6_dashboard_playwright_postdeploy.py", "tests/test_rc6_302_dashboard_volume.py",
 )
@@ -300,7 +304,7 @@ DIRECT_NAMESPACE_FILES = (f"{WORKFLOWS}/{DIRECT_NAMESPACE_NAME}", DIRECT_NAMESPA
 SOURCE_HOLD_FIXTURE_FILES = tuple(sorted({SECURITY_METADATA_SCRIPT, *CONTROL_HOSTED_FILES,
     *LOCAL_BINDING_FILES, *TOOLCHAIN_MEASUREMENT_FILES, *LIVE_RCA_NEW_MEASUREMENT_FILES,
     *NEW_KEY_PROBE_FILES, *DIRECT_NAMESPACE_FILES, *ATTESTED_KEY_FILES, *PROVIDER_ELF_FILES,
-    *BOUNDED_POSTFLIGHT_FILES}))
+    *BOUNDED_POSTFLIGHT_FILES, *MANAGED_SAME_DOCUMENT_FILES}))
 DIRECT_NAMESPACE_CONTRACT_SHA256 = "b6656774e00f5b1adb95d3c87fcdb390a5ce74181d4fe530f97e710998861e26"
 PROBE_REPORT_REVISION_PATHS = (NEW_KEY_PROBE_SCRIPT, "tests/test_rc6_rotation_new_environment_probe.py")
 
@@ -332,7 +336,7 @@ MANAGED_MODE = "GITHUB_MANAGED_V1"
 MANAGED_REVISION = "github_managed_release_revision_20261228"
 # Set by the integration owner after reviewing the two final workflow bytes.
 # The initial source-only implementation cannot activate an unpinned revision.
-MANAGED_REVISION_SHA256 = "c384b0b3d47deff207c81e8e96f89a0ab8743e75fadce93c0c9e22b2ced4ce09"
+MANAGED_REVISION_SHA256 = "40dc47776b5aebe838a577a9d6f8d49ddf30c19e1a5a44586623060b5322cac3"
 MANAGED_PREDEPLOY = "porota-predeploy-v2.yml"
 MANAGED_PROMOTE = "porota-deploy-v2-promote-production.yml"
 MANAGED_MAIN_GATE = (
@@ -1365,7 +1369,7 @@ def _managed_revision_row(manifest):
     revision = manifest.get(MANAGED_REVISION)
     require(type(revision) is dict and set(revision) == {"schema", "source_stage", "provenance_mode",
                 "previous_sha256", "current_sha256", "previous_source_sha256", "current_source_sha256",
-                "automatic_go", "runtime_authority"}
+                "automatic_go", "runtime_authority", "previous_attested_test_sha256", "current_attested_test_sha256"}
             and type(MANAGED_REVISION_SHA256) is str and _digest_rows(revision) == MANAGED_REVISION_SHA256
             and revision["schema"] == "rc6.github-managed-release-workflow-revision.v1"
             and revision["source_stage"] == "CONFIGURED_MAIN" and revision["provenance_mode"] == MANAGED_MODE
@@ -1377,6 +1381,9 @@ def _managed_revision_row(manifest):
             pins = revision[prefix + domain]
             require(type(pins) is dict and set(pins) == names and all(type(value) is str
                     and re.fullmatch(r"[0-9a-f]{64}", value) for value in pins.values()), "MANAGED_REVISION_INVALID")
+    require(all(type(revision[key]) is str and re.fullmatch(r"[0-9a-f]{64}", revision[key])
+                for key in ("previous_attested_test_sha256", "current_attested_test_sha256")),
+            "MANAGED_REVISION_INVALID")
     return revision
 
 
@@ -1487,6 +1494,21 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
                 "artifact_admission", "runtime_authority", "universal_sql_authority", "same_document_authority",
                 "live_readiness_authority")), "FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_INVALID")
     bounded_pins = {**bounded["current_files_sha256"], **family_pages["current_files_sha256"]}
+    require(managed or MANAGED_SAME_DOCUMENT_REVISION not in manifest, "MANAGED_SAME_DOCUMENT_STAGE_DENIED")
+    if managed:
+        same_doc = manifest.get(MANAGED_SAME_DOCUMENT_REVISION)
+        require(type(same_doc) is dict and _digest_rows(same_doc) == MANAGED_SAME_DOCUMENT_REVISION_SHA256
+                and same_doc.get("schema") == "rc6.github-managed-same-document-source-revision.v1"
+                and same_doc.get("source_stage") == "CONFIGURED_MAIN"
+                and same_doc.get("provenance_mode") == MANAGED_MODE
+                and same_doc.get("previous_managed_revision_sha256") == MANAGED_REVISION_SHA256
+                and same_doc.get("previous_family_historical_successor_sha256") == FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256
+                and same_doc.get("prior_files_sha256") == {p: bounded_pins[p] for p in MANAGED_SAME_DOCUMENT_PRIOR}
+                and set(same_doc.get("current_files_sha256", {})) == set(MANAGED_SAME_DOCUMENT_FILES)
+                and all(same_doc.get(k) is False for k in ("automatic_go", "runtime_authority",
+                    "universal_sql_authority", "same_document_runtime_authority")),
+                "MANAGED_SAME_DOCUMENT_SOURCE_REVISION_INVALID")
+        bounded_pins.update(same_doc["current_files_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in bounded_pins.items()), "BOUNDED_POSTFLIGHT_SOURCE_BYTES_DRIFT")
@@ -1599,9 +1621,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog, *, managed=Fals
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG),
             "CATALOG_EXACT_MISMATCH")
     _attested_key_workflow_contract(root)
+    attested_pins = dict(attested["files_sha256"])
+    if managed:
+        revision = _managed_revision_row(manifest)
+        require(revision["previous_attested_test_sha256"] == attested_pins[ATTESTED_KEY_TEST],
+                "MANAGED_REVISION_PREVIOUS_ATTESTED_TEST_PIN")
+        attested_pins[ATTESTED_KEY_TEST] = revision["current_attested_test_sha256"]
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in attested["files_sha256"].items()), "ATTESTED_KEY_SOURCE_BYTES_DRIFT")
+                for path, sha in attested_pins.items()), "ATTESTED_KEY_SOURCE_BYTES_DRIFT")
     _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
     require(_digest_rows(_yaml(root / WORKFLOWS / DIRECT_NAMESPACE_NAME)) == DIRECT_NAMESPACE_CONTRACT_SHA256,
             "DIRECT_NAMESPACE_WORKFLOW_CONTRACT")

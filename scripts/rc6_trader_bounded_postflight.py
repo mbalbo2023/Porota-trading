@@ -137,7 +137,7 @@ def _base(case,at,actual,*,state=UNKNOWN,reason=None):
             "measurements":dict.fromkeys(MEASUREMENT_KEYS[kind],None),"samples":[],"digests":None})
 
 
-def _capture_bridge(database,case,cut,sha,tree):
+def _capture_bridge(database,case,cut,sha,tree,*,private_fields_sink=None):
     """Fixed call graph; no caller-defined route, page, SQL, or private filter."""
     calls={
         "positions":("position","capture_position_render",{"expected_release_sha":sha,"expected_release_tree":tree}),
@@ -149,6 +149,10 @@ def _capture_bridge(database,case,cut,sha,tree):
         **{"family-"+v:("family","capture_family_render",{"family":v}) for v in FAMILIES},
         **{"cash-"+v:("risk","capture_cash_receipts_render",{"currency":v}) for v in CASH_CURRENCIES}}
     module,name,params=calls[case]
+    if private_fields_sink is not None:
+        if case!="positions" or not callable(private_fields_sink):
+            raise ValueError("CASE_SCOPE")
+        params["private_fields_sink"]=private_fields_sink
     fn=getattr(import_module("scripts.rc6_trader_same_cut_"+module+"_render"),name)
     return fn(database,now=cut,**params)
 
@@ -359,18 +363,36 @@ def _observed(case,bridge,raw,receipt):
 
 def capture_case(database,case,*,now=None,expected_release_sha,expected_release_tree):
     """Call one fixed bridge and discard raw HTML; return strict public counts."""
+    receipt,_document=capture_case_with_document(database,case,now=now,
+        expected_release_sha=expected_release_sha,expected_release_tree=expected_release_tree)
+    return receipt
+
+
+def capture_case_with_document(database,case,*,now=None,expected_release_sha,expected_release_tree,
+                               private_fields_sink=None):
+    """Private caller only: exact validated case and transient document.
+
+    Capture and source validation happen once. No raw document is returned on
+    unknown or blocked receipts; never serialize the second value to evidence.
+    """
     if type(case) is not str or case not in CASES:
+        raise ValueError("CASE_SCOPE")
+    if private_fields_sink is not None and not callable(private_fields_sink):
         raise ValueError("CASE_SCOPE")
     cut=now if now is not None else datetime.now(timezone.utc)
     actual=_actual()
     if not isinstance(cut,datetime) or cut.utcoffset() is None or cut>datetime.now(timezone.utc):
-        return _base(case,datetime.now(timezone.utc).isoformat(),actual,reason="CUT_UNVERIFIED")
+        return _base(case,datetime.now(timezone.utc).isoformat(),actual,reason="CUT_UNVERIFIED"),None
     cut=cut.astimezone(timezone.utc);stamp=cut.isoformat()
     expected=(expected_release_sha,expected_release_tree)
     if not _expected(*expected) or actual!=expected:
-        return _base(case,stamp,actual,state=BLOCKED,reason="RELEASE_IDENTITY_MISMATCH")
+        return _base(case,stamp,actual,state=BLOCKED,reason="RELEASE_IDENTITY_MISMATCH"),None
+    private=[]
     try:
-        payload=_capture_bridge(database,case,cut,*expected)
+        if case=="positions" and private_fields_sink is not None:
+            payload=_capture_bridge(database,case,cut,*expected,private_fields_sink=private.append)
+        else:
+            payload=_capture_bridge(database,case,cut,*expected)
     except Exception as error:
         # The existing bridges already preserve measured RED. Fail closed if
         # a domain contradiction escapes before returning its own receipt.
@@ -381,10 +403,10 @@ def capture_case(database,case,*,now=None,expected_release_sha,expected_release_
             pass
         else:
             if isinstance(error,(Mismatch,RenderMismatch)):
-                return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_BLOCKED")
-        return _base(case,stamp,actual,reason="CAPTURE_UNAVAILABLE")
+                return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_BLOCKED"),None
+        return _base(case,stamp,actual,reason="CAPTURE_UNAVAILABLE"),None
     if _actual()!=actual:
-        return _base(case,stamp,actual,state=BLOCKED,reason="RELEASE_IDENTITY_MISMATCH")
+        return _base(case,stamp,actual,state=BLOCKED,reason="RELEASE_IDENTITY_MISMATCH"),None
     try:
         schema,route,kind=CASES[case]
         _check(type(payload) is tuple and len(payload)==2)
@@ -393,7 +415,7 @@ def capture_case(database,case,*,now=None,expected_release_sha,expected_release_
                and bridge.get("state") in STATES and _clock(bridge.get("observed_at"))==cut)
         state=bridge["state"]
         if state==BLOCKED or (type(bridge.get("real_orders_sent")) is int and bridge["real_orders_sent"]!=0):
-            return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_BLOCKED")
+            return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_BLOCKED"),None
         _check(bridge.get("read_only") is True and bridge.get("source_scope_complete") is False
                and bridge.get("universal_sql_state")==bridge.get("browser_same_document_state")==bridge.get("runtime_binding_state")==UNKNOWN
                and (kind=="positions" or "admission_authority" in bridge and "provider_requests" in bridge)
@@ -401,14 +423,20 @@ def capture_case(database,case,*,now=None,expected_release_sha,expected_release_
                and bridge.get("provider_requests",0)==0)
         if state==UNKNOWN:
             _check(raw is None)
-            return _base(case,stamp,actual,reason="BRIDGE_UNVERIFIED")
+            return _base(case,stamp,actual,reason="BRIDGE_UNVERIFIED"),None
         receipt=_base(case,stamp,actual)
         _observed(case,bridge,raw,receipt)
         _seal(receipt)
         _check(validate_case(receipt,case,expected_release_sha=expected[0],expected_release_tree=expected[1]))
-        return receipt
+        _check(len(private)<=1)
+        if private:
+            _check(type(private[0]) is dict and set(private[0])=={"main-table"} and
+                   type(private[0]["main-table"]) is list and
+                   len(private[0]["main-table"])==receipt["samples"][0]["sampled_rows"])
+            private_fields_sink(private[0])
+        return receipt,raw
     except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError,RecursionError):
-        return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_CONTRACT_INVALID")
+        return _base(case,stamp,actual,state=BLOCKED,reason="BRIDGE_CONTRACT_INVALID"),None
 
 
 def _measurements_valid(kind,receipt):
