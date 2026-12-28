@@ -382,6 +382,94 @@ def _provider_loader_tags(raw,elf):
         raise ProviderHold("PROVIDER_RAW_LOADER_TAG_UNVERIFIED") from None
 
 
+# Applied glibc source (ELF_DYNAMIC_AFTER_RELOC, 2024-01):
+# https://sourceware.org/pipermail/glibc-cvs/2024q1/083835.html
+# Defines the three coordinates; its rewrite path checks entry >= 16,
+# total >= entry and integral entry count, then uses bit-mask alignment.
+# Here we only measure a conservative bounded aligned file mapping, not
+# the validity of every ELF PLT or any actual loader rewrite capability.
+PLT_COORDINATE_TAGS=(0x70000000,0x70000001,0x70000003)
+
+
+def _unknown_plt():
+    return {"state":NO,"loader_feature_compatibility":NO,
+            "plt_contents_semantics":NO,"relocation_binding":NO}
+
+
+def _provider_plt_coordinates(raw,elf,tags):
+    """Additional structural observation; leave the raw-tag receipt intact.
+
+    Require the same digest-bound bytes and unique executable file-backed
+    PT_LOAD coordinates. Hash the range without interpreting any instructions
+    or relocations. This neither validates PLT contents nor admits a loader.
+    """
+    from scripts import rc6_control_python_root as root
+    proof=_unknown_plt()
+    if tags.get("state")!= "OBSERVED_RAW_VALUES_ONLY":
+        # The preceding raw diagnostic already reports its failure.
+        return proof
+    require(type(raw) is bytes and 0<len(raw)<=ABI_MAX_ELF_BYTES and
+            elf["sha256"]==tags.get("provider_sha256")==hashlib.sha256(raw).hexdigest()
+            and elf["size"]==len(raw),"PROVIDER_PLT_COORDINATE_PIN_UNVERIFIED")
+    try:
+        # Reuse the existing bounded header, table and unique-mapping
+        # validation rather than introducing a second ELF trust parser.
+        _,_,base=root._dynamic_tables(raw)
+        phoff=struct.unpack_from("<Q",raw,32)[0]
+        phnum=struct.unpack_from("<H",raw,56)[0]
+        loads=[];flags=[];dynamics=[]
+        for index in range(phnum):
+            kind,flag,offset,vaddr,_paddr,filesz,memsz,_align=struct.unpack_from(
+                "<IIQQQQQQ",raw,phoff+index*56)
+            if kind==1:
+                loads.append((vaddr,offset,filesz,memsz))
+                flags.append(flag)
+            elif kind==2:
+                dynamics.append((offset,filesz))
+        require(len(dynamics)==1,"PROVIDER_PLT_MAPPING_UNVERIFIED")
+        begin,table_size=dynamics[0]
+        found={}
+        for pos in range(begin,begin+table_size,16):
+            tag,value=struct.unpack_from("<qQ",raw,pos)
+            if tag==0:
+                break
+            if tag in PLT_COORDINATE_TAGS:
+                require(tag not in found,"PROVIDER_PLT_TAG_SET_UNVERIFIED")
+                found[tag]=value
+        # Re-read only the three numeric values from these same bytes and
+        # independently compare the prior raw diagnostic. Never choose a
+        # substitute value by SONAME or an expected stock provider hash.
+        require(all(tags["dynamic_value_hex"][RAW_LOADER_TAGS[tag]]==
+                    (f"0x{found[tag]:016x}" if tag in found else None)
+                    for tag in PLT_COORDINATE_TAGS),"PROVIDER_PLT_COORDINATE_PIN_UNVERIFIED")
+        if not found:
+            return {**proof,"state":"OBSERVED_ALL_THREE_TAGS_ABSENT","provider_sha256":elf["sha256"]}
+        require(set(found)==set(PLT_COORDINATE_TAGS),"PROVIDER_PLT_TAG_SET_UNVERIFIED")
+        address,size,entry=(found[tag] for tag in PLT_COORDINATE_TAGS)
+        require(address>0 and entry>=16 and entry&(entry-1)==0 and
+                address%entry==0 and size>=entry and size%entry==0 and address+size<=1<<64,
+                "PROVIDER_PLT_GEOMETRY_UNVERIFIED")
+        file_offset=root._mapped_elf_offset(loads,address,size)
+        touching=[flag for (start,_offset,_length,memsize),flag in zip(loads,flags)
+                  if memsize and start<address+size and address<start+memsize]
+        # The existing map primitive rejects even partially overlapping or
+        # BSS-only mappings. Check PF_X of its sole containing load. Refuse
+        # a declared range colliding with already identified ELF metadata.
+        string_start=root._mapped_elf_offset(loads,base[5],base[10])
+        metadata=((0,64),(phoff,phoff+phnum*56),(begin,begin+table_size),
+                  (string_start,string_start+base[10]))
+        require(len(touching)==1 and bool(touching[0]&1) and
+                0<=file_offset<len(raw) and size<=len(raw)-file_offset and
+                all(file_offset+size<=lo or hi<=file_offset for lo,hi in metadata),
+                "PROVIDER_PLT_MAPPING_UNVERIFIED")
+        return {**proof,"state":"OBSERVED_FILE_BACKED_EXECUTABLE_COORDINATES_ONLY",
+                "provider_sha256":elf["sha256"],"file_offset_hex":f"0x{file_offset:016x}",
+                "region_sha256":hashlib.sha256(memoryview(raw)[file_offset:file_offset+size]).hexdigest(),
+                "declared_entry_count":size//entry}
+    except (root.RootHold,struct.error,KeyError,TypeError):
+        raise ProviderHold("PROVIDER_PLT_MAPPING_UNVERIFIED") from None
+
+
 def observe_providers(root,union_bytes,*,expected_union_sha256,strict_root_owned=False):
     """Observe declared SONAME dependencies/versions, never confer GO.
 
@@ -448,6 +536,12 @@ def observe_providers(root,union_bytes,*,expected_union_sha256,strict_root_owned
                     # provisional raw-tag values if this diagnostic fails.
                     providers[name]["loader_tag_observation"]={
                         "state":NO,"loader_feature_compatibility":NO}
+                    _add_hold(output,str(exc),soname=name)
+                try:
+                    providers[name]["plt_coordinate_observation"]=_provider_plt_coordinates(
+                        raw,elf,providers[name]["loader_tag_observation"])
+                except ProviderHold as exc:
+                    providers[name]["plt_coordinate_observation"]=_unknown_plt()
                     _add_hold(output,str(exc),soname=name)
                 if elf["unsupported_loader_features"] or elf["interpreter"] is not None:
                     _add_hold(output,"PROVIDER_LOADER_FEATURE_UNSUPPORTED",soname=name)

@@ -30,7 +30,8 @@ def repo(tmp_path):
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
     for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.LIVE_RCA_NEW_MEASUREMENT_FILES,
-                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES, *guard.ATTESTED_KEY_FILES, *guard.PROVIDER_ELF_FILES):
+                 *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES, *guard.ATTESTED_KEY_FILES, *guard.PROVIDER_ELF_FILES,
+                 *guard.BOUNDED_POSTFLIGHT_FILES):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, destination)
@@ -1332,3 +1333,45 @@ def test_provider_elf_successor_preserves_previous_pins(repo,defect):
         code="ATTESTED_KEY_SUCCESSOR_INVALID"
     p.write_text(json.dumps(doc))
     check_red(repo,code)
+
+
+@pytest.mark.parametrize('defect', ['missing', 'prior_pin', 'loader_admit', 'relocation_admit', 'plt_semantics', 'source_bytes'])
+def test_provider_plt_successor_preserves_prior_evidence_and_denies_authority(repo, defect):
+    path = repo / 'ops/policy/retired-workflows.json'
+    manifest = json.loads(path.read_text()); name = guard.PROVIDER_ELF_PLT_SUCCESSOR
+    row = manifest[name]
+    assert row['prior_files_sha256'] == manifest[guard.PROVIDER_ELF_RAW_TAG_SUCCESSOR]['current_files_sha256']
+    assert row['loader_compatibility'] is row['relocation_binding'] is row['plt_contents_semantics'] is False
+    assert guard.verify(repo)['automatic_go'] is False
+    if defect == 'missing': del manifest[name]
+    elif defect == 'prior_pin': row['prior_files_sha256'][guard.PROVIDER_ELF_SCRIPT] = '0'*64
+    elif defect == 'loader_admit': row['loader_compatibility'] = True
+    elif defect == 'relocation_admit': row['relocation_binding'] = True
+    elif defect == 'plt_semantics': row['plt_contents_semantics'] = True
+    else:
+        p = repo / guard.PROVIDER_ELF_SCRIPT
+        p.write_bytes(p.read_bytes()+b'\n# unreviewed\n')
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match='PROVIDER_ELF_(PLT_SUCCESSOR_INVALID|SOURCE_BYTES_DRIFT)'):
+        guard.verify(repo)
+
+
+@pytest.mark.parametrize("defect", ["missing", "prior_host", "runtime", "universal", "same_document", "host_bytes", "case_bytes", "transport_bytes"])
+def test_bounded_postflight_successor_preserves_both_prior_roles(repo, defect):
+    p = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(p.read_text()); row = manifest[guard.BOUNDED_POSTFLIGHT_SUCCESSOR]
+    assert row["prior_host_sha256"] == manifest[guard.LOCAL_BINDING_EXTENSION]["files_sha256"][guard.BOUNDED_POSTFLIGHT_HOST]
+    assert row["prior_host_sha256"] == manifest[guard.NEW_KEY_PROBE_EXTENSION]["files_sha256"][guard.BOUNDED_POSTFLIGHT_HOST]
+    assert guard.verify(repo)["automatic_go"] is False
+    if defect == "missing": del manifest[guard.BOUNDED_POSTFLIGHT_SUCCESSOR]
+    elif defect == "prior_host": row["prior_host_sha256"] = "0" * 64
+    elif defect in {"runtime", "universal", "same_document"}:
+        key = {"runtime": "runtime_authority", "universal": "universal_sql_authority", "same_document": "same_document_authority"}[defect]
+        row[key] = True
+    else:
+        path = repo / {"host_bytes": guard.BOUNDED_POSTFLIGHT_HOST,
+                       "case_bytes": "scripts/rc6_trader_bounded_postflight.py",
+                       "transport_bytes": "scripts/rc6_dashboard_playwright_postdeploy.py"}[defect]
+        path.write_bytes(path.read_bytes() + b"\n# drift\n")
+    p.write_text(json.dumps(manifest))
+    check_red(repo, "BOUNDED_POSTFLIGHT_(SUCCESSOR_INVALID|SOURCE_BYTES_DRIFT)")

@@ -947,5 +947,268 @@ class HostTransportTests(unittest.TestCase):
                     'ROOTLESS_PREPARATION_FAILED' if exitcode else 'TRANSFER_CLEANUP_INCOMPLETE')
 
 
+    @staticmethod
+    def bounded_case_seam(runtime, dashboard, *, sessions=4, blocked=False, incomplete=False):
+        """Synthetic validator seam only; real aggregate_cases is integration-tested separately."""
+        from bs_instrument_contracts import CASH_CURRENCIES, FAMILIES
+        ids = (('positions', 'risk', 'fci', 'decision', 'capacity', 'budget', 'fixed-income', 'scalping')
+               + tuple('family-'+name for name in sorted(FAMILIES))
+               + tuple('cash-'+name for name in sorted(CASH_CURRENCIES)))
+        count = (0, 6, 12, 18, 22)[sessions]
+        cases = [{'case': name, 'synthetic_input_not_a_case_receipt': True} for name in ids[:count]]
+        states = dict.fromkeys(ids, 'NO_VERIFICADO')
+        states.update(dict.fromkeys(ids[:count], 'OBSERVED'))
+        if blocked:
+            states[ids[0]] = 'BLOQUEADO'
+        aggregate = {
+            'schema': 'rc6.trader-bounded-postflight.v1', 'scope': 'SEPARATE_BOUNDED_SQL_RENDER_CAPTURES_ONLY',
+            'state': 'BLOQUEADO' if blocked else ('OBSERVED' if sessions == 4 and not incomplete else 'NO_VERIFICADO'),
+            'source_sha': runtime['source_sha'], 'source_tree': runtime['source_tree'],
+            'release_identity_scope': 'CONTAINER_ENV_COMPARISON_NOT_RUNTIME_ATTESTATION',
+            'expected_case_count': 22, 'observed_case_count': count-int(blocked),
+            'missing_case_count': 22-count, 'invalid_case_count': 0, 'duplicate_case_or_digest_count': 0,
+            'incomplete_component_case_count': int(incomplete), 'case_states': states,
+            'global_snapshot': False, 'source_scope_complete': False, 'admission_authority': False,
+            'universal_sql_state': 'NO_VERIFICADO', 'browser_same_document_state': 'NO_VERIFICADO',
+            'runtime_binding_state': 'NO_VERIFICADO'}
+        dashboard['trader_bounded_postflight_cases'] = cases
+        dashboard['trader_bounded_postflight_transport'] = {
+            'schema': 'rc6.trader-bounded-postflight-transport.v1',
+            'state': 'OBSERVED' if sessions == 4 else 'NO_VERIFICADO',
+            'reason': None if sessions == 4 else 'DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE',
+            'read_only': True, 'verified_sessions': sessions, 'case_count': count,
+            **{key: runtime[key] for key in host.RELEASE_COORDINATES},
+            'dashboard_cid': runtime['roles']['dashboard'], 'admission_authority': False,
+            'browser_same_document_state': 'NO_VERIFICADO', 'runtime_binding_state': 'NO_VERIFICADO'}
+        return ids, cases, aggregate
+
+    def test_bounded_case_absence_legacy_unknown_never_imports_validator(self):
+        runtime, dashboard = self.promotion_evidence()
+        # A caller-supplied aggregate cannot substitute for either input key.
+        dashboard['trader_bounded_postflight'] = {'state': 'OBSERVED', 'universal_sql_state': 'VERIFICADO'}
+        with patch.object(host, '_bounded_case_contract', create=True,
+                          side_effect=AssertionError('absent optional inputs must not import validator')):
+            self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                                  host_succeeded=True, dashboard_succeeded=True))
+        phase = runtime['deployment_phases']['integral_audit']
+        self.assertEqual(phase['trader_bounded_postflight']['state'], 'NO_VERIFICADO')
+        self.assertEqual(phase['bounded_postflight_state'], 'VALIDADO_RUNTIME')
+        self.assertEqual(len(phase['checks']), 7)
+        self.assertTrue(all(phase['checks'].values()))
+        self.assertEqual(phase['trader_sql_reconciliation_state'], 'NO_VERIFICADO')
+
+    def test_bounded_complete_reaggregates_actual_list_only_without_promoting_technical_scope(self):
+        runtime, dashboard = self.promotion_evidence()
+        ids, cases, aggregate = self.bounded_case_seam(runtime, dashboard)
+        dashboard['trader_bounded_postflight'] = {'state': 'BLOQUEADO', 'PRIVATE': 'do not persist'}
+        with patch.object(host, '_bounded_case_contract', create=True) as load:
+            from unittest.mock import Mock
+            validator=Mock(return_value=aggregate)
+            load.return_value=(ids,validator)
+            before=copy.deepcopy(runtime['deployment_phases']['physical_installation'])
+            self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                  host_succeeded=True,dashboard_succeeded=True))
+            validator.assert_called_once_with(cases,expected_release_sha=runtime['source_sha'],
+                                             expected_release_tree=runtime['source_tree'])
+        phase=runtime['deployment_phases']['integral_audit']
+        bounded=phase['trader_bounded_postflight']
+        self.assertEqual(bounded['state'],'OBSERVED')
+        self.assertEqual(bounded['aggregate'],aggregate)
+        self.assertEqual(bounded['verified_sessions'],4)
+        self.assertEqual(bounded['case_count'],22)
+        self.assertFalse(bounded['admission_authority'])
+        self.assertNotIn('PRIVATE',json.dumps(phase))
+        self.assertNotIn('synthetic_input_not_a_case_receipt',json.dumps(phase))
+        self.assertEqual(len(phase['checks']),7)
+        self.assertTrue(all(phase['checks'].values()))
+        self.assertEqual(phase['state'],'NO_VERIFICADO')
+        self.assertEqual(phase['bounded_postflight_state'],'VALIDADO_RUNTIME')
+        self.assertEqual(phase['trader_sql_reconciliation_state'],'NO_VERIFICADO')
+        self.assertEqual(runtime['deployment_phases']['physical_installation'],before)
+        self.assertEqual(runtime['state'],'VALIDADO_RUNTIME')
+
+    def test_bounded_partial_red_preserves_measured_case_despite_later_failure(self):
+        from unittest.mock import Mock
+        for outer_success in (True,False):
+            with self.subTest(outer_success=outer_success):
+                runtime,dashboard=self.promotion_evidence()
+                ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard,sessions=1,blocked=True)
+                if not outer_success:
+                    dashboard['state']='NO_VERIFICADO'
+                validator=Mock(return_value=aggregate)
+                physical=copy.deepcopy(runtime['deployment_phases']['physical_installation'])
+                with patch.object(host,'_bounded_case_contract',create=True,return_value=(ids,validator)):
+                    self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                         host_succeeded=True,dashboard_succeeded=outer_success))
+                validator.assert_called_once_with(cases,expected_release_sha=runtime['source_sha'],
+                                                 expected_release_tree=runtime['source_tree'])
+                phase=runtime['deployment_phases']['integral_audit']
+                bounded=phase['trader_bounded_postflight']
+                self.assertEqual(bounded['state'],'BLOQUEADO')
+                self.assertEqual(bounded['transport_state'],'NO_VERIFICADO')
+                self.assertEqual(bounded['aggregate']['case_states'][ids[0]],'BLOQUEADO')
+                self.assertEqual(bounded['aggregate']['missing_case_count'],16)
+                self.assertEqual(phase['state'],'BLOQUEADO')
+                self.assertEqual(phase['reason'],'BOUNDED_TRADER_POSTFLIGHT_BLOCKED')
+                self.assertEqual(phase['checks']['dashboard_playwright'],outer_success)
+                self.assertEqual(runtime['deployment_phases']['physical_installation'],physical)
+                self.assertEqual(runtime['state'],'VALIDADO_RUNTIME')
+
+    def test_bounded_partial_complete_but_component_unmeasured_stays_unknown(self):
+        from unittest.mock import Mock
+        for sessions,incomplete in ((0,False),(2,False),(4,True)):
+            with self.subTest(sessions=sessions,incomplete=incomplete):
+                runtime,dashboard=self.promotion_evidence()
+                ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard,sessions=sessions,incomplete=incomplete)
+                validator=Mock(return_value=aggregate)
+                with patch.object(host,'_bounded_case_contract',create=True,return_value=(ids,validator)):
+                    self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                         host_succeeded=True,dashboard_succeeded=True))
+                validator.assert_called_once_with(cases,expected_release_sha=runtime['source_sha'],
+                                                 expected_release_tree=runtime['source_tree'])
+                phase=runtime['deployment_phases']['integral_audit']
+                self.assertEqual(phase['state'],'NO_VERIFICADO')
+                self.assertEqual(phase['trader_bounded_postflight']['state'],'NO_VERIFICADO')
+                self.assertTrue(all(phase['checks'].values()))
+
+    def test_bounded_transport_invalid_claims_block_without_case_authority(self):
+        from unittest.mock import Mock
+        for defect in ('missing_cases','missing_transport','extra','schema','state','reason','count_bool',
+                       'sessions_bool','wrong_chunk','order','duplicate','wrong_sha','wrong_tree',
+                       'wrong_image','wrong_attempt','wrong_cid','read_only','browser','runtime','admit',
+                       'top_cid','top_sha','top_real_orders','bad_cases_type'):
+            with self.subTest(defect=defect):
+                runtime,dashboard=self.promotion_evidence()
+                ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard,sessions=1)
+                transport=dashboard['trader_bounded_postflight_transport']
+                if defect=='missing_cases': del dashboard['trader_bounded_postflight_cases']
+                elif defect=='missing_transport': del dashboard['trader_bounded_postflight_transport']
+                elif defect=='extra': transport['private']='PRIVATE_RAW'
+                elif defect=='schema': transport['schema']='wrong'
+                elif defect=='state': transport['state']='OBSERVED'
+                elif defect=='reason': transport['reason']='PRIVATE_RAW'
+                elif defect=='count_bool': transport['case_count']=True
+                elif defect=='sessions_bool': transport['verified_sessions']=True
+                elif defect=='wrong_chunk': transport['verified_sessions']=2
+                elif defect=='order': cases.reverse()
+                elif defect=='duplicate': cases[1]=cases[0]
+                elif defect=='wrong_sha': transport['source_sha']='f'*40
+                elif defect=='wrong_tree': transport['source_tree']='f'*40
+                elif defect=='wrong_image': transport['image_id']='sha256:'+'f'*64
+                elif defect=='wrong_attempt': transport['attempt']='99-2'
+                elif defect=='wrong_cid': transport['dashboard_cid']='f'*64
+                elif defect=='read_only': transport['read_only']=False
+                elif defect=='browser': transport['browser_same_document_state']='VERIFICADO'
+                elif defect=='runtime': transport['runtime_binding_state']='VERIFICADO'
+                elif defect=='admit': transport['admission_authority']=True
+                elif defect=='top_cid': dashboard['dashboard_cid']='f'*64
+                elif defect=='top_sha': dashboard['source_sha']='f'*40
+                elif defect=='top_real_orders': dashboard['real_orders_sent']=1
+                else: dashboard['trader_bounded_postflight_cases']={'private':'PRIVATE_RAW'}
+                validator=Mock(return_value=aggregate)
+                with patch.object(host,'_bounded_case_contract',create=True,return_value=(ids,validator)):
+                    self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                         host_succeeded=True,dashboard_succeeded=True))
+                validator.assert_not_called()
+                phase=runtime['deployment_phases']['integral_audit']
+                self.assertEqual(phase['state'],'BLOQUEADO')
+                self.assertEqual(phase['trader_bounded_postflight']['state'],'BLOQUEADO')
+                self.assertNotIn('PRIVATE_RAW',json.dumps(phase))
+                self.assertEqual(runtime['state'],'VALIDADO_RUNTIME')
+
+    def test_bounded_validator_invalid_summary_or_unavailable_is_blocking_sanitized(self):
+        from unittest.mock import Mock
+        for defect in ('wrong_scope','promoted','unknown_extra','bad_count','throws','missing_validator'):
+            with self.subTest(defect=defect):
+                runtime,dashboard=self.promotion_evidence()
+                ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard)
+                if defect=='wrong_scope': aggregate['scope']='PRIVATE_RAW'
+                elif defect=='promoted': aggregate['universal_sql_state']='VERIFICADO'
+                elif defect=='unknown_extra': aggregate['private']='PRIVATE_RAW'
+                elif defect=='bad_count': aggregate['observed_case_count']=True
+                validator=Mock(return_value=aggregate)
+                if defect=='throws': validator.side_effect=ValueError('PRIVATE_RAW')
+                cm=(patch.object(host,'_bounded_case_contract',create=True,side_effect=ImportError('PRIVATE_RAW'))
+                    if defect=='missing_validator' else
+                    patch.object(host,'_bounded_case_contract',create=True,return_value=(ids,validator)))
+                with cm:
+                    self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                         host_succeeded=True,dashboard_succeeded=True))
+                phase=runtime['deployment_phases']['integral_audit']
+                self.assertEqual(phase['state'],'BLOQUEADO')
+                self.assertEqual(phase['trader_bounded_postflight']['state'],'BLOQUEADO')
+                self.assertNotIn('PRIVATE_RAW',json.dumps(phase))
+
+    def test_bounded_validator_replay_diagnostic_preserves_original_observed_count(self):
+        from unittest.mock import Mock
+        runtime,dashboard=self.promotion_evidence()
+        ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard,sessions=1,blocked=True)
+        aggregate.update(observed_case_count=6,duplicate_case_or_digest_count=3)
+        with patch.object(host,'_bounded_case_contract',return_value=(ids,Mock(return_value=aggregate))):
+            self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                                 host_succeeded=True,dashboard_succeeded=True))
+        diagnostic=runtime['deployment_phases']['integral_audit']['trader_bounded_postflight']
+        self.assertEqual(diagnostic['aggregate']['duplicate_case_or_digest_count'],3)
+        self.assertEqual(diagnostic['aggregate']['observed_case_count'],6)
+        self.assertEqual(diagnostic['aggregate']['case_states'][ids[0]],'BLOQUEADO')
+
+    def test_bounded_real_receipt_validator_preserves_partial_red_and_rejects_tampering(self):
+        # Actual p0c producer/validator; bridge responses are synthetic, with
+        # no capture, DB access, host or network. Not physical runtime evidence.
+        from datetime import datetime, timezone
+        from scripts import rc6_trader_bounded_postflight as proof
+        runtime,dashboard=self.promotion_evidence()
+        ids,_,_=self.bounded_case_seam(runtime,dashboard,sessions=1)
+        self.assertEqual(ids,proof.CASE_IDS)
+        cut=datetime(2026,12,11,19,50,tzinfo=timezone.utc)
+        expected={'expected_release_sha':runtime['source_sha'],'expected_release_tree':runtime['source_tree']}
+        def bridge(_db,case,stamp,_sha,_tree):
+            if case!=ids[0]:
+                raise OSError('PRIVATE_RAW')
+            schema,route,_=proof.CASES[case]
+            return {'schema':schema,'route':route,'observed_at':stamp.isoformat(),
+                    'state':'BLOQUEADO'},None
+        cases=[]
+        with patch.dict(host.os.environ, {'POROTA_BUILD_SHA':runtime['source_sha'],
+                                           'POROTA_CANDIDATE_TREE_SHA':runtime['source_tree']}), \
+                patch.object(proof,'_capture_bridge',side_effect=bridge):
+            for case in ids[:6]:
+                cases.append(proof.capture_case('/not-read',case,now=cut,**expected))
+        self.assertTrue(all(proof.validate_case(case,case['case'],**expected) for case in cases))
+        self.assertEqual(cases[0]['state'],'BLOQUEADO')
+        self.assertTrue(all(case['state']=='NO_VERIFICADO' for case in cases[1:]))
+        dashboard['trader_bounded_postflight_cases']=cases
+        self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                              host_succeeded=True,dashboard_succeeded=True))
+        phase=runtime['deployment_phases']['integral_audit']
+        result=phase['trader_bounded_postflight']
+        self.assertEqual(result['aggregate'],proof.aggregate_cases(cases,**expected))
+        self.assertEqual(result['aggregate']['invalid_case_count'],0)
+        self.assertEqual(result['aggregate']['case_states'][ids[0]],'BLOQUEADO')
+        self.assertEqual(phase['state'],'BLOQUEADO')
+        cases[1]['receipt_sha256']='f'*64
+        self.assertFalse(host.audit_promotion(runtime,dashboard,operation='deploy',
+                                              host_succeeded=True,dashboard_succeeded=True))
+        result=runtime['deployment_phases']['integral_audit']['trader_bounded_postflight']
+        self.assertEqual(result['aggregate']['invalid_case_count'],1)
+        self.assertEqual(result['aggregate']['case_states'][ids[0]],'BLOQUEADO')
+        self.assertEqual(result['aggregate']['case_states'][ids[1]],'BLOQUEADO')
+        self.assertNotIn('PRIVATE_RAW',json.dumps(result))
+
+    def test_bounded_optional_case_red_does_not_rewrite_physical_only_migration(self):
+        from unittest.mock import Mock
+        runtime,dashboard=self.promotion_evidence()
+        ids,cases,aggregate=self.bounded_case_seam(runtime,dashboard,sessions=1,blocked=True)
+        physical=copy.deepcopy(runtime['deployment_phases']['physical_installation'])
+        with patch.object(host,'_bounded_case_contract',create=True,return_value=(ids,Mock(return_value=aggregate))):
+            self.assertTrue(host.audit_promotion(runtime,dashboard,operation='migrate',
+                                                host_succeeded=True,dashboard_succeeded=True))
+        phase=runtime['deployment_phases']['integral_audit']
+        self.assertEqual(phase['trader_bounded_postflight']['state'],'BLOQUEADO')
+        self.assertEqual(phase['state'],'NO_VERIFICADO')
+        self.assertEqual(phase['reason'],'INTEGRAL_IOL_AUDIT_NOT_APPLIED')
+        self.assertEqual(runtime['deployment_phases']['physical_installation'],physical)
+
+
 if __name__ == '__main__':
     unittest.main()

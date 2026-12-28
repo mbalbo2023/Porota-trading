@@ -194,3 +194,155 @@ def open_phase(*, plan, expected, trusted_plan_sha256, phase, envelope_bytes, is
     except (InvalidTag, UnsupportedAlgorithm, ValueError, TypeError, OSError, AttributeError, KeyError,
             OverflowError, RecursionError):
         raise EnvelopeHold('CONTROL_ENVELOPE_OPEN_UNVERIFIED') from None
+
+
+# V2 distinct executor-to-issuer edge; preserve historical V1.
+EXECUTION_EDGE_MAGIC = b'RC6CEN2\x00'
+EXECUTION_EDGE_SCHEMA = 'rc6.control.execution-edge.v2'
+EXECUTION_CUSTODY_SCHEMA = 'rc6.control.execution-custody.v2'
+# Sender-side coordinates are already materialized. Downstream issuer ID
+# is independently bound at open, never guessed before scheduling.
+EXECUTION_ROLES = ('collector', 'custodian', 'executor')
+
+
+def _edge_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
+                      allow_nan=False).encode('ascii')
+
+
+def _edge_id(value):
+    return type(value) is int and 0 < value < 2**63
+
+
+def _edge_pin(value):
+    return issuer._nonzero_hex(value, dual.DIGEST)
+
+
+def _execution_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                       expected_issuer_public_sha256, expected_collected_sha256):
+    base = _context(plan, expected, trusted_plan_sha256, phase)
+    require(type(expected['run_attempt']) is int and expected['run_attempt'] == 1, 'EXECUTION_EDGE_FIRST_ATTEMPT')
+    require(issuer._exact(role_job_ids, set(EXECUTION_ROLES))
+            and all(_edge_id(value) for value in role_job_ids.values())
+            and len(set(role_job_ids.values())) == len(EXECUTION_ROLES), 'EXECUTION_EDGE_JOB_IDS')
+    require(_edge_pin(expected_issuer_public_sha256) and _edge_pin(expected_collected_sha256),
+            'EXECUTION_EDGE_EXTERNAL_PINS')
+    return {**base, 'schema': EXECUTION_EDGE_SCHEMA, 'edge': 'EXECUTOR_TO_ISSUER',
+            'sender_role': 'EXECUTOR', 'recipient_role': 'ISSUER',
+            'role_job_ids': dict(role_job_ids), 'issuer_public_sha256': expected_issuer_public_sha256,
+            'collected_sha256': expected_collected_sha256}
+
+
+def execution_edge_context_bytes(*, plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                                 expected_issuer_public_sha256, expected_collected_sha256):
+    """Describe the exact known role/collection/key context, never authenticate its source."""
+    try:
+        return _edge_canonical(_execution_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                                                 expected_issuer_public_sha256, expected_collected_sha256))
+    except EnvelopeHold:
+        raise
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+        raise EnvelopeHold('CONTROL_ENVELOPE_EXECUTION_EDGE_CONTEXT_UNVERIFIED') from None
+
+
+def _edge_pinned(raw, pin, limit, reason):
+    require(type(raw) is bytes and 0 < len(raw) <= limit and _edge_pin(pin)
+            and hmac.compare_digest(hashlib.sha256(raw).hexdigest(), pin), reason)
+
+
+def _execution_bound_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                             expected_issuer_public_sha256, expected_collected_sha256,
+                             context_anchor_bytes, expected_context_anchor_sha256):
+    context = _execution_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                                 expected_issuer_public_sha256, expected_collected_sha256)
+    _edge_pinned(context_anchor_bytes, expected_context_anchor_sha256, 4096, 'EXECUTION_EDGE_CONTEXT_PIN')
+    require(hmac.compare_digest(context_anchor_bytes, _edge_canonical(context)), 'EXECUTION_EDGE_CONTEXT_MISMATCH')
+    return {**context, 'context_anchor_sha256': expected_context_anchor_sha256}
+
+
+def seal_execution_edge(*, plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                        expected_issuer_public_sha256, expected_collected_sha256,
+                        context_anchor_bytes, expected_context_anchor_sha256, files,
+                        issuer_public_key, ephemeral_private_key):
+    """Seal three files to a known V2 receiver; external attested key and role pins required.
+
+    No sender authentication, receipt publication, observation or replay ledger.
+    This helper does not establish that the supplied roles ever ran.
+    """
+    try:
+        _crypto_version()
+        context = _execution_bound_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                    expected_issuer_public_sha256, expected_collected_sha256, context_anchor_bytes,
+                    expected_context_anchor_sha256)
+        _public_pin(issuer_public_key, expected_issuer_public_sha256)
+        ephemeral = _raw_public(ephemeral_private_key)
+        require(ephemeral != issuer_public_key, 'EXECUTION_EDGE_EPHEMERAL_KEY_INVALID')
+        plaintext = _pack(files)
+        _edge_pinned(files['collected.json'], expected_collected_sha256,
+                     issuer.SEALED_FILE_LIMITS['collected.json'], 'EXECUTION_EDGE_COLLECTION_PIN')
+        nonce = os.urandom(NONCE_SIZE)
+        header = EXECUTION_EDGE_MAGIC + ephemeral + nonce
+        # Distinct magic and V2 role context enter HKDF info and AEAD AAD;
+        # V1 ciphertext cannot authenticate as V2.
+        aad = _aad(context, header, issuer_public_key)
+        shared = ephemeral_private_key.exchange(X25519PublicKey.from_public_bytes(issuer_public_key))
+        return header + AESGCM(_derive(shared, aad)).encrypt(nonce, plaintext, aad)
+    except EnvelopeHold:
+        raise
+    except (UnsupportedAlgorithm, ValueError, TypeError, OSError, AttributeError, KeyError, OverflowError,
+            RecursionError):
+        raise EnvelopeHold('CONTROL_ENVELOPE_EXECUTION_EDGE_SEAL_UNVERIFIED') from None
+
+
+def open_execution_edge(*, plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                        expected_issuer_public_sha256, expected_collected_sha256,
+                        context_anchor_bytes, expected_context_anchor_sha256, envelope_bytes,
+                        issuer_private_key, issuer_anchor_bytes, expected_issuer_anchor_sha256,
+                        custody_anchor_bytes, expected_custody_anchor_sha256,
+                        expected_artifact_id, expected_artifact_sha256, expected_issuer_job_id):
+    """Match independent context, exact received artifact and plaintext pins; private bytes only.
+
+    Caller must authenticate roles/keys (including exact actual issuer job), acquire immutable archive and observed
+    anchor, and atomically consume an external one-use ledger. Matching digests
+    proves none of those facts. This stateless helper grants no authority.
+    """
+    try:
+        _crypto_version()
+        context = _execution_bound_context(plan, expected, trusted_plan_sha256, phase, role_job_ids,
+                    expected_issuer_public_sha256, expected_collected_sha256, context_anchor_bytes,
+                    expected_context_anchor_sha256)
+        recipient_public = _raw_public(issuer_private_key)
+        _public_pin(recipient_public, expected_issuer_public_sha256)
+        require(type(envelope_bytes) is bytes and MIN_ENVELOPE <= len(envelope_bytes) <= MAX_ENVELOPE
+                and envelope_bytes.startswith(EXECUTION_EDGE_MAGIC), 'EXECUTION_EDGE_FRAMING')
+        require(_edge_id(expected_artifact_id) and _edge_pin(expected_artifact_sha256), 'EXECUTION_EDGE_ARTIFACT_PIN')
+        require(_edge_id(expected_issuer_job_id) and expected_issuer_job_id not in role_job_ids.values(),
+                'EXECUTION_EDGE_ISSUER_JOB_ID')
+        _edge_pinned(issuer_anchor_bytes, expected_issuer_anchor_sha256,
+                     issuer.SEALED_FILE_LIMITS['collected.json'] + 4096, 'EXECUTION_EDGE_ISSUER_ANCHOR_PIN')
+        _edge_pinned(custody_anchor_bytes, expected_custody_anchor_sha256, 4096, 'EXECUTION_EDGE_CUSTODY_PIN')
+        custody = {'schema': EXECUTION_CUSTODY_SCHEMA, 'context_sha256': expected_context_anchor_sha256,
+                   'artifact_id': expected_artifact_id, 'artifact_sha256': expected_artifact_sha256,
+                   'issuer_job_id': expected_issuer_job_id,
+                   'envelope_sha256': hashlib.sha256(envelope_bytes).hexdigest(),
+                   'envelope_size': len(envelope_bytes), 'issuer_anchor_sha256': expected_issuer_anchor_sha256}
+        require(hmac.compare_digest(custody_anchor_bytes, _edge_canonical(custody)), 'EXECUTION_EDGE_CUSTODY_MISMATCH')
+        anchor = dual.strict_json(issuer_anchor_bytes)
+        require(hmac.compare_digest(issuer_anchor_bytes, _edge_canonical(anchor)), 'EXECUTION_EDGE_ISSUER_ANCHOR_CANONICAL')
+        pins = _anchors(anchor, context)
+        require(hmac.compare_digest(pins['collected.json'], expected_collected_sha256), 'EXECUTION_EDGE_COLLECTION_PIN')
+        header = envelope_bytes[:HEADER_SIZE]
+        ephemeral = header[len(EXECUTION_EDGE_MAGIC):len(EXECUTION_EDGE_MAGIC) + KEY_SIZE]
+        nonce = header[-NONCE_SIZE:]
+        require(any(ephemeral) and ephemeral != recipient_public, 'EXECUTION_EDGE_EPHEMERAL_KEY_INVALID')
+        aad = _aad(context, header, recipient_public)
+        shared = issuer_private_key.exchange(X25519PublicKey.from_public_bytes(ephemeral))
+        files = _unpack(AESGCM(_derive(shared, aad)).decrypt(nonce, envelope_bytes[HEADER_SIZE:], aad))
+        require(all(hmac.compare_digest(hashlib.sha256(files[name]).hexdigest(), pins[name])
+                    for name in FILE_NAMES), 'EXECUTION_EDGE_FILE_PIN_MISMATCH')
+        return files
+    except EnvelopeHold:
+        raise
+    except (InvalidTag, UnsupportedAlgorithm, ValueError, TypeError, OSError, AttributeError, KeyError,
+            OverflowError, RecursionError):
+        raise EnvelopeHold('CONTROL_ENVELOPE_EXECUTION_EDGE_OPEN_UNVERIFIED') from None

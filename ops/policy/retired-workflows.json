@@ -3417,5 +3417,67 @@
       "scripts/rc6_resolute_signed_toolchain_observation.py": "c29643f7ff22aafeae4cb96e8156506a8c3df9a8a5cef324c912d4efdf612aa2",
       "tests/test_rc6_resolute_signed_toolchain_observation.py": "b3c1c3adbf7b67a2d355697207ecb91d6934f79582b7939386bd60583dc5337b"
     }
+  },
+  "source_hold_cp311_provider_plt_coordinates_successor_20261228": {
+    "schema": "rc6.hold-cp311-provider-plt-coordinates-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "STATIC_FILE_BACKED_EXECUTABLE_PLT_COORDINATES_ONLY_HOLD",
+    "previous_raw_tag_successor_sha256": "8d4f6ade26be84a1804b922eec2f7d175e98a3313e6f4d40e67f56a10a0df2cf",
+    "physical_observation_run_id": 52334033079,
+    "physical_observation_attempt": 1,
+    "physical_observation_artifact_id": 18065188746,
+    "physical_observation_zip_sha256": "36d7d3d8fb7c639320b16d0faa145408d93d018e9761efaa8c7a857b793fe6c1",
+    "physical_observation_json_sha256": "0c191965e130c1a1656d27d8dffd5c3739151c0ce8deece7725dad34d3161ae3",
+    "released_source_sha": "2c6b698ba92ae0c8f6c2067d58f10c857172734a",
+    "released_source_tree": "d259b1e8aee705f568699d041ca2bbd62b19ad06",
+    "reference": "https://sourceware.org/pipermail/glibc-cvs/2024q1/083835.html",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "physical_custody": false,
+    "artifact_admission": false,
+    "network_access": false,
+    "payload_execution": false,
+    "loader_compatibility": false,
+    "symbol_binding": false,
+    "relocation_binding": false,
+    "plt_contents_semantics": false,
+    "prior_files_sha256": {
+      "scripts/rc6_cp311_provider_elf_observation.py": "8b2fc1c98939563cc08adbc1931be6e01a8bfe5c896dddc7b3ed0e9b0229cac5",
+      "tests/test_rc6_cp311_provider_elf_observation.py": "6f95fe6617da0e100792c3fb69553f51d9d89483eaad8c4f25251a3ba1de2a5f"
+    },
+    "current_files_sha256": {
+      "scripts/rc6_cp311_provider_elf_observation.py": "f88bf895d45f62b6bf67c2363b6240e41d861a2db93190823b3c94259dde2250",
+      "tests/test_rc6_cp311_provider_elf_observation.py": "10e04789d5818a92bf6e3dd6991ef7ac228059b6020d5e3bdd407024fd4ed922"
+    }
+  },
+  "source_hold_bounded_postflight_successor_20261228": {
+    "schema": "rc6.hold-bounded-postflight-source-successor.v1",
+    "role": "BOUNDED_TRADER_AUDIT_SOURCE_ONLY_HOLD",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "previous_local_binding_revision_sha256": "49db99db927e6707b7b5c15785cbe3ffc64c67e0d69cdbdbe45feb7c3b13d21d",
+    "previous_new_key_probe_revision_sha256": "0aca09d6d148008981bb91872168724ddb6863328771af83cff24febb390a9e7",
+    "prior_host_sha256": "d54df147f526db74c1be11b923d35b5bf8a198be7d1e5d4f82f47dfa3c0e5606",
+    "current_files_sha256": {
+      "scripts/porota_actions_host.py": "d9e85d107f3c18df45355f8524200230dc95042fb403050af30fb548b08d64bf",
+      "scripts/rc6_trader_bounded_postflight.py": "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65",
+      "scripts/rc6_dashboard_playwright_postdeploy.py": "e10c7f49057248194a44bcc3414d13115dcde6d6ef9524ad8e061b39b0decf78",
+      "tests/test_porota_actions_host.py": "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948",
+      "tests/test_rc6_trader_bounded_postflight.py": "533712d11d2a10b2ae44c30edc517ac739b7212f1b60dc6145a600b9a4a28186",
+      "tests/test_rc6_302_dashboard_volume.py": "21f762a2aba1f2d922b8561dc34177eeac8da637d8bb0b1dd597947f825e6874"
+    },
+    "host_consumer_commit": "09c8e2e399d6518bf739515e657a3ca1c3084bdc",
+    "case_contract_commit": "979e65f885713fe8ef4de284f98795efc66a0e0b",
+    "transport_commit": "eb224b995ba3009fba5a9a221f0fe596ef439227",
+    "cross_test_count": 619,
+    "cross_test_junit_sha256": "fe5537f2f9ef1e8b2fa0d7d3eeb71b9e1f071f96acc64873beb6008746979db0",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "artifact_admission": false,
+    "runtime_authority": false,
+    "universal_sql_authority": false,
+    "same_document_authority": false
   }
 }

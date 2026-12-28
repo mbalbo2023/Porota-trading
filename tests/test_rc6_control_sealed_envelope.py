@@ -227,3 +227,135 @@ def test_unmodified_runtime_control_pin_gate():
     else:
         with pytest.raises(envelope.EnvelopeHold, match='CRYPTO_VERSION_UNVERIFIED'):
             envelope._crypto_version()
+
+
+# V2 executor-to-issuer edge: synthetic vectors, not a custody claim.
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+
+
+@pytest.fixture
+def execution_edge(specimen):
+    args, key, anchors, files = specimen
+    expected = {**args['expected'], 'run_attempt': 1}
+    anchor = {**anchors['CURRENT'], 'identity': expected}
+    common = {**args, 'expected': expected, 'phase': 'CURRENT',
+              'role_job_ids': {'collector': 1001, 'custodian': 1002, 'executor': 1003},
+              'expected_collected_sha256': sha(files['CURRENT']['collected.json'])}
+    return common, key, anchor, files['CURRENT']
+
+
+def edge_material(fixture):
+    args, key, anchor, files = fixture
+    context = envelope.execution_edge_context_bytes(**args)
+    context_args = {**args, 'context_anchor_bytes': context, 'expected_context_anchor_sha256': sha(context)}
+    raw = envelope.seal_execution_edge(**context_args, files=files, issuer_public_key=public(key),
+                                       ephemeral_private_key=X25519PrivateKey.generate())
+    anchor_bytes = canonical(anchor)
+    custody = {'schema': envelope.EXECUTION_CUSTODY_SCHEMA, 'context_sha256': sha(context),
+               'artifact_id': 7001, 'artifact_sha256': 'c'*64, 'issuer_job_id': 1004, 'envelope_sha256': sha(raw),
+               'envelope_size': len(raw), 'issuer_anchor_sha256': sha(anchor_bytes)}
+    custody_bytes = canonical(custody)
+    open_args = {**context_args, 'envelope_bytes': raw, 'issuer_private_key': key,
+                 'issuer_anchor_bytes': anchor_bytes, 'expected_issuer_anchor_sha256': sha(anchor_bytes),
+                 'custody_anchor_bytes': custody_bytes, 'expected_custody_anchor_sha256': sha(custody_bytes),
+                 'expected_artifact_id': 7001, 'expected_artifact_sha256': 'c'*64, 'expected_issuer_job_id': 1004}
+    return raw, open_args, custody, files
+
+
+def test_execution_edge_v2_roundtrip_and_legacy_ciphertext_rejection(execution_edge, specimen):
+    raw, open_args, _, files = edge_material(execution_edge)
+    assert raw.startswith(envelope.EXECUTION_EDGE_MAGIC) and not raw.startswith(envelope.MAGIC)
+    assert b'test_synthetic_case' not in raw
+    assert envelope.open_execution_edge(**open_args) == files
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.open_execution_edge(**{**open_args, 'envelope_bytes': seal(specimen)})
+
+
+@pytest.mark.parametrize('mutation', ['duplicate_roles', 'unknown_role', 'bool_job', 'retry', 'zero_key', 'zero_collection'])
+def test_execution_edge_context_rejects_invalid_topology(execution_edge, mutation):
+    args, _, _, _ = execution_edge
+    changed = copy.deepcopy(args)
+    if mutation == 'duplicate_roles': changed['role_job_ids']['custodian'] = changed['role_job_ids']['executor']
+    if mutation == 'unknown_role': changed['role_job_ids']['other'] = 888
+    if mutation == 'bool_job': changed['role_job_ids']['custodian'] = True
+    if mutation == 'retry': changed['expected']['run_attempt'] = 2
+    if mutation == 'zero_key': changed['expected_issuer_public_sha256'] = '0'*64
+    if mutation == 'zero_collection': changed['expected_collected_sha256'] = '0'*64
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.execution_edge_context_bytes(**changed)
+
+
+@pytest.mark.parametrize('role', ['collector', 'custodian', 'executor'])
+def test_execution_edge_forged_role_context_cannot_open(execution_edge, role):
+    _, open_args, custody, _ = edge_material(execution_edge)
+    changed = {**open_args['role_job_ids'], role: 9000}
+    new_context = envelope.execution_edge_context_bytes(**({k: v for k, v in open_args.items() if k in execution_edge[0]} | {'role_job_ids': changed}))
+    new_custody = canonical({**custody, 'context_sha256': sha(new_context)})
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.open_execution_edge(**{**open_args, 'role_job_ids': changed,
+             'context_anchor_bytes': new_context, 'expected_context_anchor_sha256': sha(new_context),
+             'custody_anchor_bytes': new_custody, 'expected_custody_anchor_sha256': sha(new_custody)})
+
+
+@pytest.mark.parametrize('mutation', ['artifact_id', 'artifact_sha256', 'issuer_job_id', 'envelope_sha256', 'envelope_size', 'issuer_anchor_sha256', 'context_sha256', 'extra'])
+def test_execution_edge_custody_mutation_rejected_even_with_recomputed_pin(execution_edge, mutation):
+    _, open_args, custody, _ = edge_material(execution_edge)
+    changed = dict(custody)
+    changed[mutation] = 9999 if mutation in ('artifact_id', 'issuer_job_id', 'envelope_size') else 'f'*64
+    raw = canonical(changed)
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.open_execution_edge(**{**open_args, 'custody_anchor_bytes': raw,
+                                        'expected_custody_anchor_sha256': sha(raw)})
+
+
+def test_execution_edge_wrong_collected_file_at_seal(execution_edge):
+    args, key, _, files = execution_edge
+    context = envelope.execution_edge_context_bytes(**args)
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.seal_execution_edge(**args, context_anchor_bytes=context,
+            expected_context_anchor_sha256=sha(context), files={**files, 'collected.json': b'forged'},
+            issuer_public_key=public(key), ephemeral_private_key=X25519PrivateKey.generate())
+
+
+def test_execution_edge_both_phases_feed_existing_held_issuer(specimen):
+    args, key, anchors, files = specimen
+    expected = {**args['expected'], 'run_attempt': 1}
+    opened = {}
+    anchors = {p: {**a, 'identity': expected} for p, a in anchors.items()}
+    for phase in issuer.PHASES:
+        common = {**args, 'expected': expected, 'phase': phase,
+                  'role_job_ids': {'collector': 1001, 'custodian': 1002, 'executor': 1003},
+                  'expected_collected_sha256': sha(files[phase]['collected.json'])}
+        _, open_args, _, _ = edge_material((common, key, anchors[phase], files[phase]))
+        opened[phase] = envelope.open_execution_edge(**open_args)
+    result = issuer.propose_sealed_control_receipt(plan=args['plan'], expected=expected,
+        trusted_plan_sha256=args['trusted_plan_sha256'], anchors=anchors, phase_files=opened)
+    assert result['status'] == 'PROPOSED_SEALED_CONTROL_RECEIPT_CONTENT_MATCH_ONLY'
+    assert result['trusted_provenance'] == 'NO_VERIFICADO'
+    assert not any(result[k] for k in ('physical_custody_certified', 'release_authority', 'automatic_go'))
+
+
+@pytest.mark.parametrize('field', ['executed.json', 'junit.xml'])
+def test_execution_edge_ciphertext_created_by_untrusted_sender_not_enough(execution_edge, field):
+    args, key, anchor, files = execution_edge
+    _, open_args, _, _ = edge_material((args, key, anchor, files))
+    _, forged_args, _, _ = edge_material((args, key, anchor, {**files, field: b'forged'}))
+    # Even with newly matching envelope-level custody and recipient key,
+    # an independently unchanged issuer anchor prohibits forged plaintext.
+    assert forged_args['expected_issuer_anchor_sha256'] == open_args['expected_issuer_anchor_sha256']
+    with pytest.raises(envelope.EnvelopeHold, match='EXECUTION_EDGE_FILE_PIN_MISMATCH'):
+        envelope.open_execution_edge(**forged_args)
+
+
+@pytest.mark.parametrize('invalid', [1001, 1002, 1003, 0, True, None, 5222])
+def test_execution_edge_recipient_id_independently_resolved_at_open(execution_edge, invalid):
+    _, open_args, _, _ = edge_material(execution_edge)
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.open_execution_edge(**{**open_args, 'expected_issuer_job_id': invalid})
+
+
+def test_execution_edge_no_future_issuer_id_or_placeholder_at_seal(execution_edge):
+    args, _, _, _ = execution_edge
+    with pytest.raises(envelope.EnvelopeHold):
+        envelope.execution_edge_context_bytes(**{**args, 'role_job_ids': {**args['role_job_ids'], 'issuer': 0}})

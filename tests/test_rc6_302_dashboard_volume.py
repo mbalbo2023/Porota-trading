@@ -228,3 +228,194 @@ def test_detail_coverage_cannot_stop_at_six_full_tables(monkeypatch, expired):
     assert button.click.call_count == 70
     assert dashboard_table_details_complete(result)
     assert [call.args[0] for call in buttons.nth.call_args_list] == list(range(70))
+
+
+@pytest.fixture
+def postflight_api(monkeypatch):
+    from bs_instrument_contracts import CASH_CURRENCIES,FAMILIES
+    from types import ModuleType
+    module=ModuleType('scripts.rc6_trader_bounded_postflight')
+    module.CASE_IDS=('positions','risk','fci','decision','capacity','budget','fixed-income','scalping',
+        *('family-'+name for name in sorted(FAMILIES)),*('cash-'+name for name in sorted(CASH_CURRENCIES)))
+    def capture(database,case,*,expected_release_sha,expected_release_tree):
+        return {'schema':'rc6.trader-bounded-postflight-case.v1','case_id':case,'state':'OBSERVED',
+            'release_sha':expected_release_sha,'release_tree':expected_release_tree}
+    def validate(value,case,*,expected_release_sha,expected_release_tree):
+        expected=capture(None,case,expected_release_sha=expected_release_sha,expected_release_tree=expected_release_tree)
+        return type(value) is dict and value in (expected,{**expected,'state':'BLOQUEADO'},{**expected,'state':'NO_VERIFICADO'})
+    module.capture_case=capture;module.validate_case=validate
+    monkeypatch.setitem(sys.modules,module.__name__,module)
+    expected={'source_sha':'a'*40,'source_tree':'b'*40,'image_id':'sha256:'+'c'*64,'attempt':'42-1','dashboard_cid':'d'*64}
+    return module,expected
+
+
+def _semantic(case):
+    from urllib.parse import urlencode
+    return visual.SEMANTIC_PATH+'?'+urlencode({'kind':'bounded_postflight_case','case_id':case})
+
+
+def test_postflight_transport_exact_case_whitelist(postflight_api):
+    module,_=postflight_api
+    assert len(module.CASE_IDS)==22
+    for case in module.CASE_IDS:
+        assert visual.semantic_request(urlsplit(_semantic(case)))==('bounded_postflight_case',case)
+    for invalid in ('/riesgo','family-FCIx','cash-EUR','../positions','positions;id','POSITIONS',''):
+        with pytest.raises(ValueError,match='SOURCE_REQUEST_SCOPE'):
+            visual.semantic_request(urlsplit(_semantic(invalid)))
+    for target in (_semantic('risk')+'&sql=select',_semantic('risk')+'&case_id=risk',_semantic('risk')+'&at=now',
+                   'https://example.org'+_semantic('risk'),_semantic('risk')+'#foo',visual.SEMANTIC_PATH+'?kind=bounded_postflight_case'):
+        with pytest.raises(ValueError,match='SOURCE_REQUEST_SCOPE'):
+            visual.semantic_request(urlsplit(target))
+    assert visual.semantic_request(urlsplit(visual.SEMANTIC_PATH+'?kind=trader_sql_audit'))==('trader_sql_audit','')
+
+
+def test_postflight_session_unique_exact_cases_and_completed_finish(postflight_api):
+    module,_=postflight_api
+    session=visual.BoundedPostflightSession(module.CASE_IDS[:2])
+    for kind,case in (('trader_sql_audit',''),('bounded_postflight_case','budget')):
+        with pytest.raises(ValueError):session.authorize(kind,case)
+    session.authorize('bounded_postflight_case','positions')
+    with pytest.raises(ValueError):session.authorize('bounded_postflight_case','positions')
+    with pytest.raises(ValueError):session.finish()
+    session.complete('positions');session.authorize('bounded_postflight_case','risk');session.complete('risk');session.finish()
+    for bad in ([],['risk','risk'],list(module.CASE_IDS[:7]),['/riesgo'],['unknown']):
+        with pytest.raises(ValueError):visual.BoundedPostflightSession(bad)
+
+
+def test_postflight_container_exec_only_exact_cid_case_and_release(postflight_api):
+    module,expected=postflight_api
+    current={key:value for key,value in expected.items() if key!='dashboard_cid'}
+    current['roles']={'dashboard':expected['dashboard_cid']}
+    case='positions';value=module.capture_case(None,case,expected_release_sha=expected['source_sha'],expected_release_tree=expected['source_tree'])
+    docker=Mock();docker.call.return_value=json.dumps(value)
+    assert json.loads(visual.bounded_postflight_case_bytes(docker,current,expected,case))==value
+    docker.call.assert_called_once_with('container','exec',expected['dashboard_cid'],'python','-B','-c',visual.SOURCE_PROBE,
+                                        'bounded_postflight_case',case,expected['source_sha'],expected['source_tree'],timeout=12)
+    for bad in ({**value,'raw_html':'private'}, {**value,'case_id':'risk'}, {**value,'release_sha':'e'*40}):
+        docker.call.return_value=json.dumps(bad)
+        with pytest.raises(ValueError):visual.bounded_postflight_case_bytes(docker,current,expected,case)
+    for bad in ('{"case_id":"positions","case_id":"risk"}','{"x":NaN}','x'*(visual.POSTFLIGHT_CASE_LIMIT+1)):
+        docker.call.return_value=bad
+        with pytest.raises(ValueError):visual.bounded_postflight_case_bytes(docker,current,expected,case)
+    docker.reset_mock()
+    with pytest.raises(ValueError):visual.bounded_postflight_case_bytes(docker,current,expected,'/riesgo')
+    with pytest.raises(ValueError):visual.bounded_postflight_case_bytes(docker,current,{**expected,'dashboard_cid':'f'*64},case)
+    docker.call.assert_not_called()
+
+
+def test_postflight_source_probe_fixed_argv_no_unvalidated_output(postflight_api,monkeypatch,tmp_path,capsys):
+    module,expected=postflight_api
+    import cg_paper_workspace
+    seen=[];original=module.capture_case
+    def capture(*args,**kw):
+        seen.append((args,kw));return original(*args,**kw)
+    monkeypatch.setattr(module,'capture_case',capture)
+    monkeypatch.setattr(cg_paper_workspace,'database_path',lambda:tmp_path/'fixture.db')
+    monkeypatch.setattr(sys,'argv',['-c','bounded_postflight_case','risk',expected['source_sha'],expected['source_tree']])
+    exec(visual.SOURCE_PROBE,{})
+    assert json.loads(capsys.readouterr().out)['case_id']=='risk'
+    assert seen==[((tmp_path/'fixture.db','risk'),{'expected_release_sha':expected['source_sha'],'expected_release_tree':expected['source_tree']})]
+    monkeypatch.setattr(sys,'argv',['-c','bounded_postflight_case','/riesgo',expected['source_sha'],expected['source_tree']])
+    with pytest.raises(ValueError):exec(visual.SOURCE_PROBE,{})
+    assert len(seen)==1 and not capsys.readouterr().out
+
+
+def _browser_receipt(expected):
+    return {'schema':visual.SCHEMA,'state':'VERIFICADO','read_only':True,'real_orders_sent':0,
+            'trader_sql_reconciliation_state':'NO_VERIFICADO',**expected}
+
+
+def test_postflight_transport_only_commits_verified_chunks_preserves_red(postflight_api,monkeypatch):
+    from contextlib import contextmanager
+    module,expected=postflight_api
+    sessions=[]
+    @contextmanager
+    def tunnel(coordinates,env,*,postflight_cases):
+        assert coordinates==expected
+        sessions.append(tuple(postflight_cases));yield 'http://127.0.0.1:12345'
+        if len(sessions)==2:raise ValueError('private fixture failure')
+    def read(base_url,case,coordinates):
+        value=module.capture_case(None,case,expected_release_sha=coordinates['source_sha'],expected_release_tree=coordinates['source_tree'])
+        return {**value,'state':'BLOQUEADO'} if case=='positions' else value
+    monkeypatch.setattr(visual,'dashboard_tunnel',tunnel)
+    monkeypatch.setattr(visual,'read_bounded_postflight_case',read)
+    receipt=_browser_receipt(expected);visual.attach_bounded_postflight(receipt,expected,{})
+    assert sessions==[module.CASE_IDS[:6],module.CASE_IDS[6:12]]
+    transport=receipt['trader_bounded_postflight_transport']
+    assert transport['state']=='NO_VERIFICADO' and transport['verified_sessions']==1 and transport['case_count']==6
+    assert transport['reason']=='DASHBOARD_POSTFLIGHT_TRANSPORT_UNAVAILABLE'
+    assert transport['runtime_binding_state']==transport['browser_same_document_state']=='NO_VERIFICADO'
+    assert not transport['admission_authority'] and transport['read_only']
+    assert [x['case_id'] for x in receipt['trader_bounded_postflight_cases']]==list(module.CASE_IDS[:6])
+    assert receipt['trader_bounded_postflight_cases'][0]['state']=='BLOQUEADO'
+    assert receipt['state']=='VERIFICADO' and receipt['trader_sql_reconciliation_state']=='NO_VERIFICADO'
+    assert 'private fixture failure' not in json.dumps(receipt)
+
+
+def test_postflight_transport_all_chunks_and_no_overflow(postflight_api,monkeypatch):
+    from contextlib import contextmanager
+    module,expected=postflight_api;sessions=[]
+    @contextmanager
+    def tunnel(coordinates,env,*,postflight_cases):
+        sessions.append(tuple(postflight_cases));yield 'http://127.0.0.1:12345'
+    monkeypatch.setattr(visual,'dashboard_tunnel',tunnel)
+    monkeypatch.setattr(visual,'read_bounded_postflight_case',lambda url,case,coord:module.capture_case(None,case,
+        expected_release_sha=coord['source_sha'],expected_release_tree=coord['source_tree']))
+    receipt=_browser_receipt(expected);visual.attach_bounded_postflight(receipt,expected,{})
+    assert list(map(len,sessions))==[6,6,6,4]
+    assert [x['case_id'] for x in receipt['trader_bounded_postflight_cases']]==list(module.CASE_IDS)
+    observed=receipt['trader_bounded_postflight_transport']
+    assert observed['state']=='OBSERVED' and observed['reason'] is None and observed['verified_sessions']==4 and observed['case_count']==22
+    assert all(observed[key]==value for key,value in expected.items())
+    assert visual.encode_dashboard_receipt(receipt)
+    sessions.clear()
+    receipt={**_browser_receipt(expected),'padding':'x'*(visual.DASHBOARD_RECEIPT_MAX_BYTES-4096)}
+    visual.attach_bounded_postflight(receipt,expected,{})
+    assert not sessions and receipt['trader_bounded_postflight_cases']==[]
+    assert receipt['trader_bounded_postflight_transport']['reason']=='DASHBOARD_POSTFLIGHT_RECEIPT_BOUND'
+    assert visual.encode_dashboard_receipt(receipt)
+
+
+def test_postflight_http_client_accepts_only_fixed_loopback_and_strict_json(postflight_api,monkeypatch):
+    module,expected=postflight_api
+    case='risk'
+    raw=json.dumps(module.capture_case(None,case,expected_release_sha=expected['source_sha'],expected_release_tree=expected['source_tree'])).encode()
+    connection=Mock();factory=Mock(return_value=connection)
+    monkeypatch.setattr(visual,'HTTPConnection',factory)
+    reply=connection.getresponse.return_value
+    reply.status=200;reply.read.return_value=raw
+    def headers(items):
+        reply.getheaders.return_value=items
+        reply.getheader.side_effect=lambda name,default=None:next((v for k,v in items if k.lower()==name.lower()),default)
+    good=[('Content-Type','application/json'),('Content-Length',str(len(raw)))]
+    headers(good)
+    assert visual.read_bounded_postflight_case('http://127.0.0.1:12345',case,expected)==json.loads(raw)
+    factory.assert_called_once_with('127.0.0.1',12345,timeout=15)
+    connection.request.assert_called_once_with('GET',_semantic(case),headers={'Cache-Control':'no-cache'})
+    reply.read.assert_called_once_with(visual.POSTFLIGHT_CASE_LIMIT+1)
+    connection.close.assert_called_once_with()
+    for bad in ('https://127.0.0.1:12345','http://localhost:12345','http://user@127.0.0.1:12345',
+                'http://127.0.0.1:12345/','http://127.0.0.1:12345?x=1','http://127.0.0.1:12345#x'):
+        factory.reset_mock()
+        with pytest.raises(ValueError):visual.read_bounded_postflight_case(bad,case,expected)
+        factory.assert_not_called()
+    for bad in ([*good,('content-length','1')],[*good,('Transfer-Encoding','chunked')],
+                [('Content-Type','text/html'),good[1]], [good[0],('Content-Length','999999')]):
+        headers(bad);reply.read.reset_mock()
+        with pytest.raises(ValueError):visual.read_bounded_postflight_case('http://127.0.0.1:12345',case,expected)
+        reply.read.assert_not_called()
+    headers(good);reply.read.return_value=raw[:-1]
+    with pytest.raises(ValueError):visual.read_bounded_postflight_case('http://127.0.0.1:12345',case,expected)
+
+
+def test_postflight_server_separates_case_only_and_browser_scopes(postflight_api):
+    module,_=postflight_api
+    for target in ('/riesgo','/health',visual.SEMANTIC_PATH+'?kind=trader_sql_audit',_semantic('risk')):
+        session=visual.BoundedPostflightSession(module.CASE_IDS[:1])
+        with pytest.raises(ValueError):visual.semantic_session_request(urlsplit(target),session)
+        assert session.attempted==0
+    with pytest.raises(ValueError):visual.semantic_session_request(urlsplit(_semantic('positions')),None)
+    assert visual.semantic_session_request(urlsplit(visual.SEMANTIC_PATH+'?kind=trader_sql_audit'),None)==('trader_sql_audit','')
+    session=visual.BoundedPostflightSession(module.CASE_IDS[:1])
+    assert visual.semantic_session_request(urlsplit(_semantic('positions')),session)==('bounded_postflight_case','positions')
+    with pytest.raises(ValueError):visual.semantic_session_request(urlsplit(_semantic('positions')),session)

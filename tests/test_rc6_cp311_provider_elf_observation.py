@@ -666,3 +666,136 @@ def test_provider_raw_diagnostic_same_snapshot_drift_discards_all(fake,monkeypat
     receipt=observe(fake)
     assert receipt["state"]=="NO_VERIFICADO" and receipt["provider_count"]==0 and receipt["providers"]=={}
     assert receipt["holds"]==[{"reason":"PROVIDER_IDENTITY_CHANGED"}]
+
+
+def plt_elf(*, address=0x3100, size=0x3b0, entry=0x10, flags=5, filesz=0x1000,
+            memsz=0x1000, partial=False, overlap=False, duplicate=False):
+    """A synthetic separate executable PT_LOAD, not a stock libc image."""
+    tags=[(0x70000000,address),(0x70000001,size)]
+    if not partial:
+        tags.append((0x70000003,entry))
+    if duplicate:
+        tags.append((0x70000000,address))
+    raw=bytearray(elf("libB.so.1",definitions=["B_1"],extra_tags=tuple(tags)))
+    # Retain all dynamic/string/version structures in the first nonexec load.
+    struct.pack_into("<IIQQQQQQ",raw,64,1,4,0,0x1000,0,0x1000,0x1000,0x1000)
+    struct.pack_into("<H",raw,56,4 if overlap else 3)
+    struct.pack_into("<IIQQQQQQ",raw,176,1,flags,0x1000,0x3000,0,filesz,memsz,0x1000)
+    if overlap:
+        # Distinct BSS-only segment partially intersects PLT coordinates;
+        # a complete mapping beside it is not unique.
+        struct.pack_into("<IIQQQQQQ",raw,232,1,4,0,0x3120,0,0,0x10,1)
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("size,entries",[(0x3b0,59),(0xb0,11)])
+def test_provider_plt_exact_unique_exec_file_mapping_is_diagnostic_only(fake,size,entries):
+    raw=plt_elf(size=size)
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    receipt=observe(fake)
+    provider=receipt["providers"]["libB.so.1"]
+    diagnostic=provider["plt_coordinate_observation"]
+    assert diagnostic=={
+        "state":"OBSERVED_FILE_BACKED_EXECUTABLE_COORDINATES_ONLY",
+        "provider_sha256":hashlib.sha256(raw).hexdigest(),
+        "file_offset_hex":"0x0000000000001100",
+        "region_sha256":hashlib.sha256(raw[0x1100:0x1100+size]).hexdigest(),
+        "declared_entry_count":entries,
+        "loader_feature_compatibility":"NO_VERIFICADO",
+        "plt_contents_semantics":"NO_VERIFICADO",
+        "relocation_binding":"NO_VERIFICADO"}
+    assert provider["loader_tag_observation"]["dynamic_value_hex"]["DT_0x70000001"]==f"0x{size:016x}"
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL" and receipt["decision"]=="HOLD"
+    assert {"reason":"PROVIDER_LOADER_FEATURE_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+    assert receipt["provider_resolution"]==receipt["transitive_closure"]==receipt["symbol_binding"]=="NO_VERIFICADO"
+    assert not receipt["provider_loaded"] and not receipt["physical_custody_certified"] and not receipt["release_authority"]
+
+
+@pytest.mark.parametrize("kw,reason",[
+    ({"partial":True},"PROVIDER_PLT_TAG_SET_UNVERIFIED"),
+    ({"size":0},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"address":0},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"entry":8},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"entry":24,"size":72,"address":0x3120},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"size":8},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"size":49},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"address":0x3101},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"address":2**64-16,"size":32},"PROVIDER_PLT_GEOMETRY_UNVERIFIED"),
+    ({"address":0x3ff0,"size":32},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+    ({"address":0x5000},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+    ({"address":0x1800},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+    ({"flags":4},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+    ({"filesz":0x100},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+    ({"overlap":True},"PROVIDER_PLT_MAPPING_UNVERIFIED"),
+])
+def test_provider_plt_malformed_or_ambiguous_coordinates_never_get_mapping_proof(fake,kw,reason):
+    raw=plt_elf(**kw)
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    receipt=observe(fake)
+    provider=receipt["providers"]["libB.so.1"]
+    assert provider["loader_tag_observation"]["state"]=="OBSERVED_RAW_VALUES_ONLY"
+    proof=provider["plt_coordinate_observation"]
+    assert proof=={"state":"NO_VERIFICADO","loader_feature_compatibility":"NO_VERIFICADO",
+                   "plt_contents_semantics":"NO_VERIFICADO","relocation_binding":"NO_VERIFICADO"}
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL" and receipt["decision"]=="HOLD"
+    assert {"reason":reason,"soname":"libB.so.1"} in receipt["holds"]
+    assert {"reason":"PROVIDER_LOADER_FEATURE_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+
+
+def test_provider_plt_absence_is_not_mapping_or_compatibility(fake):
+    receipt=observe(fake)
+    proof=receipt["providers"]["libB.so.1"]["plt_coordinate_observation"]
+    assert proof["state"]=="OBSERVED_ALL_THREE_TAGS_ABSENT"
+    assert proof["loader_feature_compatibility"]=="NO_VERIFICADO"
+    assert "region_sha256" not in proof and receipt["decision"]=="HOLD"
+
+
+def test_provider_plt_duplicate_raw_tag_never_gets_absent_or_mapping_result(fake):
+    (fake/DIR/"libB.so.1").write_bytes(plt_elf(duplicate=True))
+    receipt=observe(fake)
+    assert receipt["providers"]["libB.so.1"]["plt_coordinate_observation"]["state"]=="NO_VERIFICADO"
+    assert {"reason":"PROVIDER_RAW_LOADER_TAG_DUPLICATE","soname":"libB.so.1"} in receipt["holds"]
+
+
+def test_provider_plt_mapping_same_snapshot_drift_discards_all(fake,monkeypatch):
+    path=fake/DIR/"libB.so.1"
+    path.write_bytes(plt_elf())
+    real=observer._provider_plt_coordinates
+    def tamper(raw,elf,tags):
+        out=real(raw,elf,tags)
+        if elf["soname"]=="libB.so.1":
+            assert out["state"]=="OBSERVED_FILE_BACKED_EXECUTABLE_COORDINATES_ONLY"
+            changed=bytearray(raw);changed[0x1100]=1
+            path.write_bytes(changed)
+        return out
+    monkeypatch.setattr(observer,"_provider_plt_coordinates",tamper)
+    receipt=observe(fake)
+    assert receipt["state"]=="NO_VERIFICADO" and receipt["provider_count"]==0
+    assert receipt["holds"]==[{"reason":"PROVIDER_IDENTITY_CHANGED"}]
+
+
+def test_provider_plt_declared_range_cannot_overlap_dynamic_metadata_even_if_exec(fake):
+    raw=bytearray(plt_elf(address=0x1200,size=0x40))
+    # Give first load PF_X as well, so mapping alone would succeed, but the
+    # declaration collides with the independently validated PT_DYNAMIC table.
+    struct.pack_into("<I",raw,68,5)
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    receipt=observe(fake)
+    assert receipt["providers"]["libB.so.1"]["plt_coordinate_observation"]["state"]=="NO_VERIFICADO"
+    assert {"reason":"PROVIDER_PLT_MAPPING_UNVERIFIED","soname":"libB.so.1"} in receipt["holds"]
+
+
+def test_provider_plt_never_trusts_conflicting_previous_diagnostic_value(fake,monkeypatch):
+    raw=plt_elf()
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    real=observer._provider_loader_tags
+    def corrupt(raw,elf):
+        out=real(raw,elf)
+        if elf["soname"]=="libB.so.1":
+            out["dynamic_value_hex"]["DT_0x70000000"]="0x0000000000003110"
+        return out
+    monkeypatch.setattr(observer,"_provider_loader_tags",corrupt)
+    receipt=observe(fake)
+    assert receipt["providers"]["libB.so.1"]["plt_coordinate_observation"]["state"]=="NO_VERIFICADO"
+    assert {"reason":"PROVIDER_PLT_COORDINATE_PIN_UNVERIFIED","soname":"libB.so.1"} in receipt["holds"]
+    assert receipt["decision"]=="HOLD"

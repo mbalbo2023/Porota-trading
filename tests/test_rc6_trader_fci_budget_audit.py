@@ -245,3 +245,193 @@ def test_wrong_published_principal_cannot_pass_displayed_budget(book,monkeypatch
     assert found["reserve_projection_state"]=="MISMATCH"
     assert found["budget_projection_state"]=="MISMATCH"
     assert found["ceiling_state"]=="OVER_CEILING"
+
+
+@pytest.fixture
+def render_book(book,tmp_path):
+    # Existing full synthetic dashboard fixture plus the already audited budget
+    # ledger. No real database or provider, and no second source calculation.
+    from tests import test_ws_dash_trader_terminal_08 as fixture
+    path=fixture.database.__wrapped__(tmp_path)
+    with sqlite3.connect(path) as db:
+        db.execute('ATTACH DATABASE ? AS budget',(str(book),))
+        for table in ('paper_family_lifecycle','paper_family_lifecycle_events','paper_daily_risk'):
+            db.execute(f'CREATE TABLE {table} AS SELECT * FROM budget.{table}')
+    return path
+
+
+def capture_budget(book,now=NOW+timedelta(seconds=2)):
+    helper=importlib.import_module('scripts.rc6_trader_same_cut_fci_budget_render')
+    return helper.capture_fci_budget_render(book,now=now)
+
+
+def test_budget_panel_same_cut_thirteen_fields_and_threshold_notice(render_book):
+    import hashlib
+    before=hashlib.sha256(render_book.read_bytes()).hexdigest()
+    proof,raw=capture_budget(render_book)
+    assert proof['state']==proof['render_state']=='OBSERVED' and raw is not None
+    assert proof['query_only'] and proof['snapshot_transaction'] and proof['real_orders_sent']==0
+    assert proof['budget_source']['ceiling_state']=='AT_CEILING'
+    assert proof['reserve_fields_matched']==6 and proof['budget_fields_matched']==7
+    assert proof['threshold_notice_state']=='MATCHED'
+    assert proof['nav_valuation_state']=='NO_VERIFICADO' and proof['source_scope_complete'] is False
+    assert proof['browser_same_document_state']==proof['runtime_binding_state']=='NO_VERIFICADO'
+    assert not proof['admission_authority'] and proof['provider_requests']==0
+    assert 'Riesgo de FCI automáticos' in raw.decode()
+    assert hashlib.sha256(raw).hexdigest()==proof['document_sha256']
+    assert len(proof['capture_sha256'])==len(proof['cut_sha256'])==len(proof['source_revision_sha256'])==64
+    assert hashlib.sha256(render_book.read_bytes()).hexdigest()==before
+    # Random nonce-blinded digests may coincidentally contain digit strings.
+    # Check the actual receipt fields after excluding declared fingerprints.
+    exported=json.dumps({key:value for key,value in proof.items() if not key.endswith('_sha256')})
+    assert not any(value in exported for value in ('synthetic','200000','3000','1000','1250','manual-not-auto'))
+
+
+@pytest.mark.parametrize('mutation',['principal','count','clock','fraction','ceiling','missing','reordered','duplicate_panel','threshold'])
+def test_fci_panel_render_drift_blocks(render_book,monkeypatch,mutation):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard import routes
+    original=routes.build_page
+    def faulty(*args,**kw):
+        document,headers=original(*args,**kw)
+        soup=BeautifulSoup(document,'html.parser')
+        panel=soup.select_one('section[data-fci-risk]')
+        fields=panel.select('dl.facts > div')
+        labels={'principal':'Principal reservado hasta el pago','count':'Suscripciones sin pago de rescate',
+                'clock':'Evaluación de referencia','fraction':'Porción ocupada por FCI','ceiling':'Tope proyectado de principal FCI'}
+        if mutation in labels:
+            target=next(row for row in fields if row.dt.get_text(strip=True)==labels[mutation])
+            if mutation=='principal':
+                target.dd.data['value']='999'  # unchanged visible text, wrong machine-readable amount
+            elif mutation=='clock':
+                target.dd.time['datetime']='2020-01-01T00:00:00Z'
+            else:
+                target.dd.string='999'
+        elif mutation=='missing':
+            fields[-1].decompose()
+        elif mutation=='reordered':
+            fields[0].insert_after(fields[2].extract())
+        elif mutation=='duplicate_panel':
+            panel.insert_after(BeautifulSoup(str(panel),'html.parser'))
+        else:
+            note=panel.find_all('p')[-1]
+            note.string=note.get_text().replace(' El principal ya alcanza o supera el tope para nuevas suscripciones.','')
+        return str(soup),headers
+    monkeypatch.setattr(routes,'build_page',faulty)
+    proof,raw=capture_budget(render_book)
+    assert proof['state']=='BLOQUEADO' and proof['render_state']=='BLOQUEADO' and raw is None
+    assert proof['reserve_fields_matched'] is None and proof['budget_fields_matched'] is None
+    assert proof['document_sha256'] is None
+
+
+def test_budget_visual_no_promotion_of_historical_or_stale_baseline(render_book):
+    with sqlite3.connect(render_book) as db:
+        db.execute("UPDATE paper_daily_risk SET evaluated_at=?",((NOW-timedelta(seconds=181)).isoformat(),))
+    proof,raw=capture_budget(render_book)
+    assert proof['state']==proof['render_state']=='NO_VERIFICADO' and raw is None
+    assert proof['budget_source']['baseline_state']=='NO_VERIFICADO'
+    assert proof['budget_fields_matched'] is None
+
+
+def test_financial_red_stays_red_even_if_render_matches(render_book):
+    proof,raw=capture_budget(render_book,NOW)
+    assert proof['state']=='BLOQUEADO' and proof['render_state']=='OBSERVED' and raw is None
+    assert proof['budget_source']['ceiling_state']=='OVER_CEILING'
+    assert proof['budget_fields_matched']==7 and proof['threshold_notice_state']=='MATCHED'
+    assert not proof['admission_authority']
+
+
+def test_wrong_producer_render_agreement_is_not_a_source_match(render_book,monkeypatch):
+    original=views_risk._fund_budget
+    monkeypatch.setattr(views_risk,'_fund_budget',lambda *args:{**original(*args),'ceiling':Decimal(999)})
+    proof,raw=capture_budget(render_book)
+    assert proof['state']=='BLOQUEADO' and proof['render_state']=='NO_VERIFICADO' and raw is None
+    assert proof['budget_source']['budget_projection_state']=='MISMATCH'
+
+
+def test_fci_budget_panel_sticky_snapshot_prevents_false_pass(render_book,monkeypatch):
+    from rc6_trader_dashboard import routes
+    original=routes.build_page
+    def faulty(*args,**kw):
+        document,headers=original(*args,**kw)
+        try:
+            kw['_store'].connection.rollback()
+        except sqlite3.DatabaseError:
+            pass
+        return document,headers
+    monkeypatch.setattr(routes,'build_page',faulty)
+    proof,raw=capture_budget(render_book)
+    assert proof['state']==proof['render_state']=='NO_VERIFICADO' and raw is None
+    assert not proof['snapshot_transaction'] and proof['real_orders_sent'] is None
+    assert proof['budget_source'] is None and proof['capture_sha256'] is None
+
+
+def test_fci_budget_panel_real_orders_zero_is_pinned(render_book):
+    with sqlite3.connect(render_book) as db:
+        db.execute('UPDATE observer_state SET real_orders_sent=1')
+    proof,raw=capture_budget(render_book)
+    assert proof['state']=='BLOQUEADO' and proof['reason']=='PAPER_LEDGER_ZERO_UNVERIFIED'
+    assert proof['real_orders_sent'] is None and raw is None
+
+
+def test_fci_budget_panel_measured_empty_below_ceiling(render_book):
+    with sqlite3.connect(render_book) as db:
+        db.execute('DELETE FROM paper_family_lifecycle_events')
+        db.execute('DELETE FROM paper_family_lifecycle')
+    proof,raw=capture_budget(render_book)
+    assert proof['state']==proof['render_state']=='OBSERVED' and raw is not None
+    assert proof['budget_source']['active_counts']=={'pending':0,'held':0,'redeeming':0}
+    assert proof['budget_source']['ceiling_state']=='BELOW_CEILING'
+    assert proof['threshold_notice_state']=='MATCHED' and proof['budget_fields_matched']==7
+    assert 'El principal ya alcanza o supera el tope para nuevas suscripciones.' not in raw.decode()
+
+
+def test_fci_budget_false_ceiling_warning_below_ceiling_blocks(render_book,monkeypatch):
+    from bs4 import BeautifulSoup
+    from rc6_trader_dashboard import routes
+    with sqlite3.connect(render_book) as db:
+        db.execute("UPDATE paper_daily_risk SET baseline_equity='900000',loss_budget='22500'")
+    original=routes.build_page
+    def faulty(*args,**kw):
+        document,headers=original(*args,**kw)
+        soup=BeautifulSoup(document,'html.parser')
+        note=soup.select_one('section[data-fci-risk]').find_all('p')[-1]
+        note.string=note.get_text()+' El principal ya alcanza o supera el tope para nuevas suscripciones.'
+        return str(soup),headers
+    monkeypatch.setattr(routes,'build_page',faulty)
+    proof,raw=capture_budget(render_book)
+    assert proof['budget_source']['ceiling_state']=='BELOW_CEILING'
+    assert proof['state']==proof['render_state']=='BLOQUEADO' and raw is None
+
+
+def test_optional_nav_render_explicitly_not_source_certified(render_book,monkeypatch):
+    original=views_risk._reserved_funds
+    monkeypatch.setattr(views_risk,'_reserved_funds',lambda *args:{**original(*args),
+        'marked':Decimal('12345'),'dates':'2026-12-26'})
+    proof,raw=capture_budget(render_book)
+    assert proof['state']=='OBSERVED' and raw is not None
+    assert proof['unverified_nav_fields_rendered']==2 and proof['nav_valuation_state']=='NO_VERIFICADO'
+    assert not proof['source_scope_complete'] and proof['reserve_fields_matched']==6 and proof['budget_fields_matched']==7
+    assert '12345' not in json.dumps({key:value for key,value in proof.items() if not key.endswith('_sha256')})
+
+
+def test_private_render_handoff_does_not_extend_public_sql_receipt(book):
+    helper=importlib.import_module('scripts.rc6_trader_fci_budget_audit')
+    display={'old_private':123}
+    with Store(book,now=NOW+timedelta(seconds=2)) as store:
+        proof=helper.audit_fci_budget(Projection(store),_display=display)
+        assert helper.acceptable_fci_budget(proof) and set(proof)==set(helper.proof())
+        assert 'old_private' not in display and display['principal']==Decimal(2000)
+        assert display['ceiling']==Decimal(2000)
+        assert set(display)=={'currency','cut','count','principal','pending','held','redeeming',
+                              'evaluated','baseline','soft','budget','fraction','maximum','ceiling'}
+        store.connection.rollback()
+        proof=helper.audit_fci_budget(Projection(store),_display=display)
+        assert not display and helper.acceptable_fci_budget(proof) and not proof['snapshot_transaction']
+
+
+@pytest.mark.parametrize('cut',[datetime(2026,12,27,20),0,'private-invalid-clock'])
+def test_budget_render_rejects_non_zoned_cut_without_fabricating_now(render_book,cut):
+    proof,raw=capture_budget(render_book,cut)
+    assert proof['state']==proof['render_state']=='NO_VERIFICADO' and raw is None
+    assert proof['observed_at'] is None and not proof['snapshot_transaction']

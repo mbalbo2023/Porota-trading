@@ -307,9 +307,17 @@ def compare_budget(actual, facts, total):
     return "MATCHED"
 
 
-def audit_fci_budget(projection, *, deadline=None):
+def audit_fci_budget(projection, *, deadline=None, _display=None):
+    """Public receipt unchanged; optional private render handoff, never exported.
+
+    The same validated producer fields are reused for display parity. No second
+    budget or reserve calculation accepts a different cut or policy.
+    """
     from rc6_trader_dashboard import views_risk
     result=proof()
+    if _display is not None:
+        _display.clear()
+    reserve_display=budget_display=None
     db,cut=projection.store.connection,projection.now
     deadline = time.monotonic()+5.0 if deadline is None else deadline
     if db is None or cut.tzinfo is None:
@@ -352,6 +360,11 @@ def audit_fci_budget(projection, *, deadline=None):
                 result["reserve_projection_state"]=compare_reserve(actual,amounts,counts,total,cut)
                 if type(actual) is dict and decimal(actual.get("principal"),comparison=True) is not None:
                     published_principal=actual["principal"]
+                if _display is not None and result["reserve_projection_state"]=="MATCHED":
+                    # Preserve the verified numeric representation (including
+                    # decimal scale) used by the renderer's exact_cash fields.
+                    reserve_display={"currency":"ARS","cut":actual["cut"],"count":actual["count"],
+                        **{key:decimal(actual[key],comparison=True) for key in ("principal","pending","held","redeeming")}}
         except FAILURES:
             pass
         if (facts is not None and published_principal is not None and result["policy_state"]=="OBSERVED"
@@ -363,6 +376,9 @@ def audit_fci_budget(projection, *, deadline=None):
                 actual=views_risk._fund_budget(projection,published_principal)
                 if len(projection.store.errors)==errors and db.in_transaction:
                     result["budget_projection_state"]=compare_budget(actual,facts,total)
+                    if _display is not None and result["budget_projection_state"]=="MATCHED":
+                        budget_display={"evaluated":actual["evaluated"],**{key:decimal(actual[key],comparison=True)
+                            for key in ("baseline","soft","budget","fraction","maximum","ceiling")}}
             except FAILURES:
                 pass
     try:
@@ -379,6 +395,11 @@ def audit_fci_budget(projection, *, deadline=None):
         result["ceiling_state"]=("OVER_CEILING_LOWER_BOUND" if result["ceiling_state"] in
                 {"OVER_CEILING","OVER_CEILING_LOWER_BOUND"} else "NO_VERIFICADO")
     result["state"]=state(result)
+    if (_display is not None and result["snapshot_transaction"] and time.monotonic()<deadline
+            and reserve_display is not None and budget_display is not None
+            and result["reserve_source_state"]==result["policy_state"]==result["baseline_state"]=="OBSERVED"
+            and result["reserve_projection_state"]==result["budget_projection_state"]=="MATCHED"):
+        _display.update(reserve_display,**budget_display)
     return result
 
 
