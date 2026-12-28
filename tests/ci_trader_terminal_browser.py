@@ -290,6 +290,46 @@ def require_daily_volume(page, path, now, proof):
         proof["reconciled"] = True
 
 
+def require_independent_detail_inventory(page):
+    """A missing row button must remain red even when every surviving button works."""
+    from scripts.porota_actions_host import dashboard_table_details_complete
+
+    # Deliberately independent of the renderer: construct a small generic
+    # table and a separate static table with no detail contract.
+    def row(index):
+        return (f'<tr data-row="true" id="row-{index}"><td data-label="Dato">Fixture {index}</td>'
+                f'<td data-label="Detalle"><button aria-controls="detail-{index}" '
+                f'data-detail-dialog="detail-{index}" onclick="document.getElementById(&quot;detail-{index}&quot;).showModal()">'
+                f'Fila {index}</button><dialog id="detail-{index}" aria-labelledby="title-{index}">'
+                f'<div class="dialog-heading"><h3 id="title-{index}">Fila {index}</h3>'
+                '<form method="dialog"><button>Cerrar detalle</button></form></div>'
+                f'<div class="dialog-body"><dl class="facts"><div><dt>Dato</dt><dd>Fixture {index}</dd>'
+                '</div></dl></div></dialog></td></tr>')
+
+    page.set_content('<main id="terminal-content"><section class="data-panel"><table class="terminal-table">'
+                     '<tbody>' + row(1) + row(2) + '</tbody></table></section>'
+                     '<table><tbody><tr><td>Tabla estática</td></tr></tbody></table></main>')
+    complete = visual.audit_row_details(page, float("inf"))
+    assert complete["available"] == 2 and dashboard_table_details_complete(complete), complete
+    assert complete["table_coverage"]["other_tables"] == 1
+    page.locator("#row-2 button[data-detail-dialog]").evaluate("button => button.remove()")
+    incomplete = visual.audit_row_details(page, float("inf"))
+    assert all(incomplete[key] == incomplete["available"] == 1 for key in visual.DETAIL_CHECKS), incomplete
+    assert incomplete["table_coverage"]["tables"] == [{"rows": 2, "triggers": 1, "invalid_rows": 1}]
+    assert not dashboard_table_details_complete(incomplete), incomplete
+    body = page.locator(".data-panel tbody")
+    body.evaluate("tbody => tbody.replaceChildren()")
+    blank = visual.audit_row_details(page, float("inf"))
+    assert blank["available"] == 0 and not dashboard_table_details_complete(blank), blank
+    body.evaluate("""tbody => {const row = tbody.insertRow(); const cell = row.insertCell();
+                   cell.className = 'empty'; cell.textContent = 'Sin registros en este scope.';}""")
+    empty = visual.audit_row_details(page, float("inf"))
+    assert empty["available"] == 0 and dashboard_table_details_complete(empty), empty
+    page.close()
+    return {"complete": True, "missing_trigger_blocked": True, "blank_body_blocked": True,
+            "explicit_empty_observed": True, "non_dialog_table_distinguished": True}
+
+
 def run_exact(output, channel):
     from playwright.sync_api import sync_playwright
 
@@ -302,6 +342,7 @@ def run_exact(output, channel):
             safety_script_sent = Event()
             with serve_fixture(database, slow_navigation=True, safety_script_sent=safety_script_sent) as base_url:
                 with sync_playwright() as playwright, playwright.chromium.launch(channel=channel) as browser:
+                    result["detail_inventory"] = require_independent_detail_inventory(browser.new_page())
                     require_daily_volume(browser.new_page(), Path(temporary) / "volume.db", now,
                                          result.setdefault("daily_volume", {}))
                     result["strategy_profile"] = require_strategy_reason_wrap(browser.new_page(), database, now)

@@ -68,3 +68,42 @@ Actual cutover still requires separately reviewed protected-main security Action
 El nuevo `.github/workflows/rc6-security-rotation-metadata-readonly.yml` es **distinto** del futuro precheck guest: workflow dispatch sin inputs, solo main protegido, ID exacto de repo/actor, checkout SHA y action pin, `contents: read` y `actions: read` únicamente; sin environment, secretos ni transporte guest. El observador usa GET de endpoints fijos con token efímero read-only, revalida refs/run y reporta dos rutas legacy conocidas y sus estados no terminales, sin afirmar inventario exhaustivo. Todo resultado termina HOLD 79. El catálogo/guard fija una extensión de autoridad separada conservando los siete workflows y pines anteriores, y nunca admite un whitelist arbitrario. 296 resultados verdes de 297 en QA local; el selector restante detectó correctamente el plan dual obsoleto tras el cambio de los tests. Integración debe regenerar el plan y comprobar únicamente ese selector invalidado. SHA256 del JUnit inicial `f5947488e8aab890b08df5eca4139c9dffdd9dd91a9ba1c9c33ff517a3f1a98d`.
 
 **Límite:** no se ha despachado este workflow, conectado al guest, provisionado environment/credencial ni congelado rutas. La aprobación independiente, inventario completo, autoridad de rotación, issuer same-run, artifact admission y runtime permanecen NO_VERIFICADO/HOLD. No declarar liberado el deploy por éxito de pruebas locales.
+
+### Continuación 21:17 ART — enlace local con el inventario del proveedor, previo a guest
+
+RCA: el fingerprint registrado por DigitalOcean no demuestra que el secreto
+legacy contenga material **privado utilizable** de esa llave, ni que su endpoint
+coincida con el droplet. No se debe probar mediante un workflow histórico, leer
+valores por interfaz administrativa ni abrir una conexión para deducir el pin.
+
+El helper `observe_legacy_provider_binding` de `rc6_rotation_security_precheck`
+compara los pines independientes del proveedor (ID, región, digest del IPv4
+público, ID/fingerprint de llave pública; schema exacto y pin del documento)
+con las variables legacy del futuro runner protegido. Deriva localmente la
+clave pública Ed25519 desde el secreto privado efímero con OpenSSH, sin
+transportar ni imprimir material de credencial. Reusa la comprobación de host
+pins y el parser de fingerprint; no usa SSH ni prueba el guest. Un documento
+alterado, otro IPv4/ID/región, otro fingerprint, clave pública sola, clave
+inválida, usuario no exacto o known-hosts inválido son HOLD. Devuelve sólo
+metadatos digest-bound y ``LOCAL_BINDING_MATCHED_HOLD``; no autentica la
+procedencia/pin externo, host efectivo, autorización guest, sesiones, rotación
+ni release. Hace falta invocación futura separadamente revisada y sólo desde
+un runner de seguridad de main protegido, después del cierre de rutas legacy.
+
+Fuente externa observada read-only: proveedor cuenta activa, droplet exacto
+594077619/nyc1, una IPv4 pública, una llave pública Ed25519 registrada; el
+fingerprint de blob se contrastó con el MD5 informado por el proveedor.
+Compromiso canónico de pines externos
+`947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c`;
+no asumir que representa los secretos del repo ni `authorized_keys`. El
+navegador interno obtuvo HTTP403 antes de login Google, pero el conector
+DigitalOcean confirmó metadatos. UI GitHub verificó los seis nombres legacy,
+production sin secrets/vars, main-only, sin bypass; no se mutó nada.
+
+RED focal 1 fallo (helper ausente), JUnit SHA256
+`fceabb511afd1324bd9a910eae617ceb2ff8af150c300addab37fe50f649ff38`.
+GREEN suite precheck completa 10 casos, cero fallo/error/skip, JUnit SHA256
+`04a6cc3e3668ad238c93dbe0990c052d6fba65244bd92574c48decd0a0d59662`.
+La nueva prueba genera sólo una llave sintética local y prueba 10 variantes
+adversariales, con conexión guest expresamente prohibida. No se han usado
+credenciales reales en la prueba. El cierre operativo continúa HOLD.

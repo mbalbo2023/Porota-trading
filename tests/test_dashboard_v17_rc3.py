@@ -100,7 +100,7 @@ def test_release_version_and_image_are_consistent(monkeypatch):
     from scripts.rc6_compose_contract_guard import assert_repository_split_contract
     assert_repository_split_contract(root)
     predeploy = root / ".github/workflows/porota-predeploy-v2.yml"
-    promote = root / ".github/workflows/porota-deploy-v2-promote.yml"
+    promote = root / ".github/workflows/porota-deploy-v2-promote-production.yml"
     assert predeploy.is_file() and promote.is_file()
     assert not (root / ".github/workflows/deploy.yml").exists()
     assert not (root / ".github/workflows/rc6-pr69-isolated-transactional-deploy-20260915.yml").exists()

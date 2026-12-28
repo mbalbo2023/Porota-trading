@@ -10,7 +10,11 @@ Never pass a candidate-controlled path as the trusted caller's evidence.
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 
 from scripts import rc6_ci_junit_quorum as junit
 from scripts import rc6_ci_shard_quorum as shards
@@ -22,6 +26,13 @@ IDENTITY_KEYS = {"repository", "workflow_path", "candidate_sha",
                  "candidate_tree_sha", "run_id", "run_attempt"}
 SCOPE_KEYS = {"current_modules", "historical_modules", "historical_exact_nodes",
               "historical_whole_module_nodes"}
+# Match the producer's bounded three-file evidence contract. These are the
+# bytes AFTER acquisition/decryption in the independent issuer trust domain.
+SEALED_FILE_LIMITS = {"collected.json": 16 * 1024 * 1024,
+                      "executed.json": 16 * 1024 * 1024,
+                      "junit.xml": junit.MAX_XML_BYTES}
+SEALED_ANCHOR_KEYS = {"identity", "phase", "scope_sha256", "plan_sha256", "collected_manifest",
+                      "pytest_exit_code", "file_sha256"}
 
 
 class IssuerHold(ValueError):
@@ -239,3 +250,87 @@ def propose_control_receipt(*, plan, expected, trusted_plan_sha256, anchors, obs
             "release_authority": False, "artifact_admission": False,
             "runtime_authority": False, "application_exclusions_activated": False,
             "automatic_go": False, "receipt": receipt, "evidence": evidence}
+
+
+def propose_sealed_control_receipt(*, plan, expected, trusted_plan_sha256,
+                                   anchors, phase_files):
+    """Bounded post-transfer ingress into the existing proposed content issuer.
+
+    Each phase must have exactly the runner's three evidence files, supplied
+    as immutable bytes (NOT paths, ZIP names or mutable producer objects).
+    Its independent collector/custodian supplies an exact phase/run-bound
+    anchor with the approved full collection, observed exit code, and SHA256
+    of every sealed file. The trusted caller must acquire these independently
+    from actually isolated execution and an authenticated private channel.
+    A hash supplied by a producer alongside its own bytes is NOT such proof.
+
+    This code cannot certify acquisition, publisher isolation, channel privacy,
+    runner process termination or the authority of the caller. It does not
+    transport/upload, invoke candidate code or change existing receipt semantics.
+    """
+    try:
+        _identity(expected)
+        _scope(plan, trusted_plan_sha256)
+        require(_exact(anchors, set(PHASES)) and _exact(phase_files, set(PHASES)),
+                "CONTROL_ISSUER_SEALED_PHASE_SCHEMA")
+        existing_anchors, observations, sealed_digests, xml = {}, {}, {}, {}
+        for phase in PHASES:
+            anchor, files = anchors[phase], phase_files[phase]
+            require(_exact(anchor, SEALED_ANCHOR_KEYS)
+                    and _exact(files, set(SEALED_FILE_LIMITS)),
+                    "CONTROL_ISSUER_SEALED_PHASE_SCHEMA")
+            _identity(anchor["identity"])
+            require(anchor["identity"] == expected and anchor["phase"] == phase
+                    and anchor["scope_sha256"] == dual._scope_digest(plan, phase)
+                    and anchor["plan_sha256"] == trusted_plan_sha256
+                    and type(anchor["pytest_exit_code"]) is int and anchor["pytest_exit_code"] == 0,
+                    "CONTROL_ISSUER_SEALED_ANCHOR_UNVERIFIED")
+            pins = anchor["file_sha256"]
+            require(_exact(pins, set(SEALED_FILE_LIMITS)),
+                    "CONTROL_ISSUER_SEALED_FILE_PINS_REQUIRED")
+            verified = {}
+            for name, maximum in SEALED_FILE_LIMITS.items():
+                raw = files[name]
+                require(type(raw) is bytes and 0 < len(raw) <= maximum
+                        and _nonzero_hex(pins[name], dual.DIGEST)
+                        and hashlib.sha256(raw).hexdigest() == pins[name],
+                        "CONTROL_ISSUER_SEALED_FILE_UNVERIFIED")
+                verified[name] = raw
+            sealed_digests[phase] = dict(pins)
+            existing_anchors[phase] = {
+                "collected_manifest": anchor["collected_manifest"],
+                "junit_sha256": pins["junit.xml"],
+            }
+            observations[phase] = {
+                "collected_manifest": dual.strict_json(verified["collected.json"]),
+                "executed_manifest": dual.strict_json(verified["executed.json"]),
+                "pytest_exit_code": anchor["pytest_exit_code"],
+            }
+            xml[phase] = verified["junit.xml"]
+        # The existing quorum uses a file-oriented JUnit API. Materialize the
+        # already verified bytes only in an issuer-created 0700 directory,
+        # using fixed exclusive filenames, never a caller/producer path.
+        # Existing issuer rechecks the exact JUnit digest across both reads.
+        # This remains safe ONLY inside the independent issuer process domain.
+        with tempfile.TemporaryDirectory(prefix="rc6-sealed-issuer-") as scratch:
+            root = Path(scratch)
+            info = root.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700,
+                    "CONTROL_ISSUER_PRIVATE_SCRATCH_REQUIRED")
+            for phase in PHASES:
+                path = root / (phase + ".xml")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    require(stream.write(xml[phase]) == len(xml[phase]),
+                            "CONTROL_ISSUER_SEALED_WRITE_UNVERIFIED")
+                observations[phase]["junit_file"] = path
+            result = propose_control_receipt(
+                plan=plan, expected=expected, trusted_plan_sha256=trusted_plan_sha256,
+                anchors=existing_anchors, observed=observations)
+        return {**result, "status": "PROPOSED_SEALED_CONTROL_RECEIPT_CONTENT_MATCH_ONLY",
+                "sealed_input_sha256": sealed_digests}
+    except IssuerHold:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        raise IssuerHold("CONTROL_ISSUER_SEALED_INPUT_UNVERIFIED") from None

@@ -6,7 +6,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = (ROOT / '.github/workflows/porota-deploy-v2-promote.yml').read_text()
+WORKFLOW = (ROOT / '.github/workflows/porota-deploy-v2-promote-production.yml').read_text()
 MODE = 'CLOSED_A174_PENDING_FIX_FORWARD'
 FLAG = '--adopt-a174-running-pending'
 IMAGE = 'sha256:9ca6e7ca98f11bbb82353434f54ffab15b218ec54319c83ae1661aaf897a40e9'

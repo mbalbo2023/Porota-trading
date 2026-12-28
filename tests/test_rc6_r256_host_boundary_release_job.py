@@ -20,7 +20,7 @@ from scripts.rc6_deploy_legacy_host_guard import (
 )
 
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/porota-deploy-v2-promote.yml"
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/porota-deploy-v2-promote-production.yml"
 
 
 def live_source():

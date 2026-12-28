@@ -74,7 +74,7 @@ desde commits/refs anteriores ni acredita una revocación de credenciales.
 | Workflow | Responsabilidad | Evidencia |
 |---|---|---|
 | [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml) | Clasificar impacto; construir una vez; probar código y comportamiento funcional en la misma imagen; empaquetar | SHA, imagen/digest, manifest, resultados y artefacto inmutable |
-| [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
+| [Promote V2](../.github/workflows/porota-deploy-v2-promote-production.yml) | Verificar el paquete admitido; comprobar precondiciones; promover; validar runtime y limpiar lo propio | Run, identidad instalada, salud, PAPER/0 medido, limpieza o retención justificada |
 
 Los frentes de desarrollo se integran en el candidato vigente. Antes de generar
 el release, revisar su diff, pruebas y dependencias y fijar el SHA final.

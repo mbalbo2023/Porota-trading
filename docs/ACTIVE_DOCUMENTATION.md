@@ -42,7 +42,11 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   En el catálogo de siete workflows, el campo histórico `operating_workflows`
   clasifica cuatro roles de release/mantenimiento/rearm; no dice que ejecuten
   ni concede autoridad. Sus jobs operativos están en HOLD; CI, attestation y
-  canario conservan únicamente sus contratos offhost. El filtro histórico de
+  canario conservan únicamente sus contratos offhost. La extensión de
+  migración de rutas conserva los pins del catálogo histórico y mueve
+  Promote, mantenimiento y rearm a tres rutas nuevas de producción sin
+  modificar sus bytes ni activarlos; el árbol conserva nueve workflows.
+  La revocación y exclusividad remotas siguen sin acreditarse. El filtro histórico de
   PR no concede autoridad. El futuro corte coordinado a
   main requiere CI de ingeniería limpia, custodia, revisión de protección y
   exclusividad remota de rutas/credenciales, además de ambos refs concordantes.
@@ -72,14 +76,18 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   prepara la siguiente cohorte de ingeniería; la CI Stage7 terminó RED por
   contaminación del logging global de un validador histórico local (23/24
   subsets PASS, [RCA/guard](auditoria-rc6/RCA_Y_LECCIONES.md)). El sucesor
-  incorpora el fix sin cambiar la valoración PAPER; su CI propia debe
-  certificar el SHA exacto antes de integrar. Ninguno de estos recibos acredita imagen,
+  `5d3eeae4ef602a66906b776947e070da70394b76` (árbol
+  `2cd2822e9d18dae48087379f54a313df3ea5cf76`) pasó
+  [CI 52191470636](https://github.com/mbalbo2023/Porota-trading/actions/runs/52191470636)
+  con 14.366 entradas de producto + 5.840 controles, 0 fallos/errores/skips,
+  fuente únicamente. El candidato posterior requiere CI propia para su SHA
+  exacto antes de integrar. Ninguno de estos recibos acredita imagen,
   release, runtime, retiro remoto de credenciales o mercado. La autorización
   de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
   y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
   son historia, no pruebas actuales de actividad.
 - Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
-  construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote.yml)
+  construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote-production.yml)
   lo verifica, promueve y acredita física e integralmente. No reconstruir en
   Droplet. FIX-FORWARD ONLY. Mutex `rc6-unified-paper-deploy` con
   `cancel-in-progress: false`. La salud futura no es precondición de
@@ -234,6 +242,10 @@ histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo i
 - [docs/audit/RC6_PERFORMANCE_RETIREMENT_RCA_20261227.md](audit/RC6_PERFORMANCE_RETIREMENT_RCA_20261227.md) — EVIDENCE
 - [docs/audit/RC6_PUBLIC_SNAPSHOT_SCOPE_RCA_20261227.md](audit/RC6_PUBLIC_SNAPSHOT_SCOPE_RCA_20261227.md) — EVIDENCE
 - [docs/audit/RC6_RETIRED_BUDGET_BOOT_BOUNDARY_RCA_20261227.md](audit/RC6_RETIRED_BUDGET_BOOT_BOUNDARY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_ROLE_RESOURCE_POSTFLIGHT_RCA_20261227.md](audit/RC6_323_ROLE_RESOURCE_POSTFLIGHT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md](audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md](audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md](audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md) — EVIDENCE
 <!-- porota:classified-documents:end -->
 
 ## Control de vigencia

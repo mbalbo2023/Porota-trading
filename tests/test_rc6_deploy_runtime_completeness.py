@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PREDEPLOY = ROOT / ".github/workflows/porota-predeploy-v2.yml"
-WORKFLOW = ROOT / ".github/workflows/porota-deploy-v2-promote.yml"
+WORKFLOW = ROOT / ".github/workflows/porota-deploy-v2-promote-production.yml"
 POLICY = ROOT / "ops/policy/porota-policy.yaml"
 DOCKERFILE = Path("Dockerfile")
 

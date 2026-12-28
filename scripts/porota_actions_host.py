@@ -26,6 +26,9 @@ RELEASE_COORDINATES = ('source_sha', 'source_tree', 'image_id', 'attempt')
 SOURCE_CYCLE_WAIT_SECONDS = 200
 SOURCE_CYCLE_WAIT_INTERVAL = 5
 DASHBOARD_RECEIPT_SCHEMA = 'porota.dashboard.playwright.v1'
+DASHBOARD_EXPLAINED_SCOPE = 'EXPLAINED_DOM_POSTFLIGHT'
+DASHBOARD_DETAIL_COMPARISON = 'DOM_ROW_DIALOG_PARITY_ONLY'
+DASHBOARD_DETAIL_CHECKS = ('attempted', 'opened', 'labels_match', 'fields_match', 'layout_match', 'focus_restored')
 # The browser aggregates route summaries and family cases. Its receipt is
 # not a single host-command reply.
 # Keep that aggregate bounded independently; #256 produced 173,567 bytes.
@@ -429,6 +432,54 @@ def _evidence_row(value):
     return value if type(value) is dict else {}
 
 
+def dashboard_table_details_complete(proof):
+    """The independent counts of generic table rows cannot be replaced by button counts."""
+    proof = _evidence_row(proof)
+    coverage = _evidence_row(proof.get('table_coverage'))
+    tables = coverage.get('tables')
+    available = proof.get('available')
+    if (type(available) is not int or available < 0 or not isinstance(tables, list)
+            or type(coverage.get('unscoped_rows')) is not int or coverage['unscoped_rows'] != 0
+            or type(coverage.get('other_tables')) is not int or coverage['other_tables'] < 0
+            or coverage.get('unique_targets') is not True or 'first_failure' in proof):
+        return False
+    for table in tables:
+        if (not isinstance(table, dict) or type(table.get('rows')) is not int or not 0 <= table['rows'] <= 10
+                or type(table.get('triggers')) is not int or table['triggers'] != table['rows']
+                or type(table.get('invalid_rows')) is not int or table['invalid_rows'] != 0):
+            return False
+    return (sum(table['rows'] for table in tables) == available
+            and all(type(proof.get(key)) is int and proof[key] == available for key in DASHBOARD_DETAIL_CHECKS))
+
+
+def dashboard_detail_coverage_complete(dashboard):
+    """Independently reconcile exact views, per-table counts and viewport totals."""
+    from rc6_trader_dashboard.navigation import CANONICAL_PATHS
+
+    routes = dashboard.get('routes')
+    if (not isinstance(routes, list) or len(routes) != len(CANONICAL_PATHS)
+            or any(not isinstance(row, dict) or row.get('verified') is not True
+                   or not isinstance(row.get('path'), str) for row in routes)
+            or {row['path'] for row in routes} != set(CANONICAL_PATHS)):
+        return False
+    keys = ('available', *DASHBOARD_DETAIL_CHECKS)
+    viewports = ('first_page_details', 'tablet_first_page_details')
+    for row in routes:
+        if (not all(dashboard_table_details_complete(row.get(viewport)) for viewport in viewports)
+                or row[viewports[0]]['available'] != row[viewports[1]]['available']
+                or ('later_page_details' in row and not dashboard_table_details_complete(row['later_page_details']))):
+            return False
+    for viewport in viewports:
+        totals = _evidence_row(dashboard.get(viewport))
+        if any(type(totals.get(key)) is not int or totals[key] != sum(row[viewport][key] for row in routes)
+               for key in keys):
+            return False
+    selection = _evidence_row(dashboard.get('selected_identity'))
+    selected = selection.get('routes')
+    return (selection.get('state') == 'CHECKED' and isinstance(selected, list) and len(selected) == 4
+            and all(dashboard_table_details_complete(_evidence_row(row).get('details')) for row in selected))
+
+
 def _complete_sqlite_inventory(inventory):
     """Require the two independent read snapshots, including source breakdowns."""
     from scripts.rc6_iol_installed_inventory import HISTORY_TABLES, OBSERVER_TABLES, SOURCES
@@ -510,6 +561,7 @@ def _observation_timer_verified(receipt, scheduler):
 def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_succeeded):
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
+    from scripts.rc6_installed_runtime_metrics import ROLE_RESOURCE_SCOPE, role_resource_metrics_complete
     phases = deployment_phases(receipt)
     checks = {}
     if not host_succeeded:
@@ -535,6 +587,8 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and isinstance(retired_units, dict)
                 and all(value == 'INACTIVE_OR_ABSENT' for value in retired_units.values())
                 and metrics.get('state') == 'OBSERVED'
+                and metrics.get('scope') == ROLE_RESOURCE_SCOPE
+                and role_resource_metrics_complete(metrics.get('containers'), receipt)
                 and type(metrics.get('real_orders_sent')) is int and metrics['real_orders_sent'] == 0),
             'critical_scheduler_bindings': _evidence_row(scheduler.get('critical_bindings')).get('state') == 'VALIDADO_RUNTIME',
             'unique_observation_timer': _observation_timer_verified(receipt, scheduler),
@@ -548,6 +602,10 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
             'dashboard_playwright': (dashboard_succeeded and _matches_installed(dashboard, receipt)
                 and dashboard.get('state') == 'VERIFICADO' and dashboard.get('schema') == 'porota.dashboard.playwright.v1'
                 and dashboard.get('dashboard_cid') == _evidence_row(receipt.get('roles')).get('dashboard')
+                and dashboard.get('coverage_scope') == DASHBOARD_EXPLAINED_SCOPE
+                and dashboard.get('trader_detail_comparison') == DASHBOARD_DETAIL_COMPARISON
+                and dashboard.get('trader_sql_reconciliation_state') == 'NO_VERIFICADO'
+                and dashboard_detail_coverage_complete(dashboard)
                 and dashboard.get('read_only') is True
                 and type(dashboard.get('real_orders_sent')) is int and dashboard['real_orders_sent'] == 0),
             'release_evidence': (_matches_installed(refreshed, receipt)
@@ -560,6 +618,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
         else:
             state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
     phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
+                                'trader_sql_reconciliation_state': 'NO_VERIFICADO',
                                 'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}
     decode_error = dashboard.get('receipt_decode_error', dashboard.get('reason'))
     if isinstance(decode_error, str) and decode_error in DASHBOARD_RECEIPT_ERRORS:

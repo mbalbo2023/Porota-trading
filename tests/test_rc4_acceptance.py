@@ -408,7 +408,7 @@ def test_deploy_contract_is_split_and_preflight_green():
     from scripts.rc6_compose_contract_guard import assert_repository_split_contract
     assert_repository_split_contract(Path(__file__).resolve().parents[1])
     predeploy=Path('.github/workflows/porota-predeploy-v2.yml').read_text(encoding='utf-8')
-    promote=Path('.github/workflows/porota-deploy-v2-promote.yml').read_text(encoding='utf-8')
+    promote=Path('.github/workflows/porota-deploy-v2-promote-production.yml').read_text(encoding='utf-8')
     # Release identity is now checked behaviorally by test_porota_release and
     # the Actions verifier, rather than historical shell marker strings.
     assert predeploy and promote

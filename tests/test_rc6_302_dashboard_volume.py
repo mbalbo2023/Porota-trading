@@ -98,12 +98,14 @@ def test_detail_failure_stays_red_even_after_modal_opened(monkeypatch, stage):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
     page, buttons, button, dialog = Mock(), Mock(), Mock(), Mock()
     page.locator.side_effect = [buttons, dialog]
-    buttons.evaluate_all.return_value = ["row-1-dialog"]
+    snapshot = {"targets": ["row-1-dialog"], "tables": [{"rows": 1, "triggers": 1, "invalid_rows": 0}],
+                "unscoped_rows": 0, "other_tables": 0}
+    buttons.evaluate_all.return_value = snapshot.copy()
     buttons.nth.return_value = button
     button.evaluate.return_value = True
     if stage == "CLICK":
         button.click.side_effect = TimeoutError("private selector")
-        buttons.evaluate_all.side_effect = [["row-1-dialog"], {"trigger": True, "enabled": False, "modal": False}]
+        buttons.evaluate_all.side_effect = [snapshot.copy(), {"trigger": True, "enabled": False, "modal": False}]
     elif stage == "DIALOG":
         button.evaluate.side_effect = [{"error": "MISSING_TARGET"}, True]
     else:

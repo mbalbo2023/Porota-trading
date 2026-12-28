@@ -11,7 +11,7 @@
     "min_inode_free_percent": 10
   },
   "deploy": {
-    "canonical_workflow": ".github/workflows/porota-deploy-v2-promote.yml",
+    "canonical_workflow": ".github/workflows/porota-deploy-v2-promote-production.yml",
     "pretransfer_guard_required": true,
     "pretransfer_formula": {
       "image_tar_multiplier": 1,

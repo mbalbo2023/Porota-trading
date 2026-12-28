@@ -42,7 +42,7 @@ EVIDENCE_PREFIXES = ("docs/audit/", "docs/auditoria-rc6/", "docs/history/",
                      "docs/evidence/", "docs/releases/")
 POLICY = "ops/policy/porota-policy.yaml"
 PREDEPLOY = ".github/workflows/porota-predeploy-v2.yml"
-PROMOTE = ".github/workflows/porota-deploy-v2-promote.yml"
+PROMOTE = ".github/workflows/porota-deploy-v2-promote-production.yml"
 HISTORICAL_PRODUCT_REF = "deploy/rc6-pr69-isolated-20260915"
 MAX_MARKDOWN = 512 * 1024
 MAX_INDEX = 64 * 1024

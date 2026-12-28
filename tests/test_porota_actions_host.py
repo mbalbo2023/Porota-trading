@@ -11,6 +11,34 @@ from unittest.mock import patch
 from scripts import porota_actions_host as host
 
 
+def detail_counts(rows=3):
+    return {"available": rows, **dict.fromkeys(host.DASHBOARD_DETAIL_CHECKS, rows),
+            "daily_risk_contract": True,
+            "table_coverage": {"tables": [{"rows": rows, "triggers": rows, "invalid_rows": 0}],
+                               "unscoped_rows": 0, "other_tables": 0, "unique_targets": True}}
+
+
+def full_browser_receipt():
+    from scripts import rc6_dashboard_playwright_postdeploy as visual
+    details = detail_counts()
+    controls = {"non_row_dialogs": 0, "dialogs_closed_by_button": 0, "disclosures": 0,
+                "disclosures_checked": 0, "filters": 0, "filters_checked": 0, "pagination": "NO_NEXT_PAGE"}
+    unknown = {"total": 0}
+    menu = dict.fromkeys(("primary_destinations_match", "subview_destinations_match",
+                          "active_primary", "active_subview"), True)
+    paths = list(visual.CANONICAL_PATHS)
+    totals = {key: len(paths) * details[key] for key in ("available", *host.DASHBOARD_DETAIL_CHECKS)}
+    return {"paper_only_navigation": dict(visual.RETIRED_PRESENTATION),
+            "menu_navigation_count": len(paths), "first_page_details": totals,
+            "tablet_first_page_details": totals.copy(), "unverified_labels": unknown,
+            "secondary_unverified_labels": unknown, "tablet_detail_labels": unknown,
+            "routes": [{"path": path, "verified": True, "menus": menu, "controls": controls,
+                        "first_page_details": copy.deepcopy(details), "tablet_first_page_details": copy.deepcopy(details)}
+                       for path in paths],
+            "selected_identity": {"state": "CHECKED", "unverified_labels": unknown,
+                                  "routes": [{"details": copy.deepcopy(details), "controls": controls} for _ in range(4)]}}
+
+
 class HostTransportTests(unittest.TestCase):
     def setUp(self):
         self.release = {'source_sha': 'a'*40, 'source_tree': 'b'*40, 'image_id': 'sha256:'+'c'*64}
@@ -331,7 +359,17 @@ class HostTransportTests(unittest.TestCase):
                        'scheduler': {'state': 'OBSERVED', 'requested_units': 5,
                        'observed_units': 5, 'operational_ppi_units': {}, 'scheduled_t10': {'state': 'NOT_DUE'},
                        'critical_bindings': {'state': 'VALIDADO_RUNTIME'}},
-                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0}},
+                       'runtime_metrics': {**coordinates, 'state': 'OBSERVED', 'real_orders_sent': 0,
+                           'scope': 'BOUNDED_ROLE_RESOURCE_SNAPSHOT',
+                           'containers': {
+                               role: {'state': 'OBSERVED', 'role': role, 'container_id': cid,
+                                      'source_sha': coordinates['source_sha'],
+                                      'source_tree': coordinates['source_tree'],
+                                      'cgroup': {'state': 'OBSERVED', 'memory_current': 1024},
+                                      'sample_window': {'state': 'OBSERVED', 'duration_s': 1.0,
+                                                        'cpu_cores_mean': 0.0}}
+                               for role, cid in self.receipt['roles'].items()
+                           }}},
                    'synthetic_replay': {**coordinates, 'status': 'PASS', 'multi_instrument_replay': {'status': 'PASS'},
                        'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0,
                        'execution_location': 'GITHUB_ACTIONS_RUNNER',
@@ -350,7 +388,10 @@ class HostTransportTests(unittest.TestCase):
                     'porota-iol-shadow-collector-rc6.timer': masks.copy()},
             services={service: {'load': 'loaded'}, 'porota-iol-shadow-collector-rc6.service': masks.copy()})
         dashboard = {**coordinates, 'state': 'VERIFICADO', 'schema': 'porota.dashboard.playwright.v1',
-                     'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0}
+                     'dashboard_cid': runtime['roles']['dashboard'], 'read_only': True, 'real_orders_sent': 0,
+                     'coverage_scope': host.DASHBOARD_EXPLAINED_SCOPE,
+                     'trader_detail_comparison': host.DASHBOARD_DETAIL_COMPARISON,
+                     'trader_sql_reconciliation_state': 'NO_VERIFICADO', **full_browser_receipt()}
         host.deployment_phases(runtime, host_verified=True)
         return runtime, dashboard
 
@@ -534,6 +575,28 @@ class HostTransportTests(unittest.TestCase):
             with self.subTest(name=name, changes=changes):
                 runtime, dashboard = self.promotion_evidence()
                 runtime['installed_inventory']['runtime'][name].update(changes)
+                self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
+                                 host_succeeded=True, dashboard_succeeded=True))
+                phases = runtime['deployment_phases']
+                self.assertFalse(phases['integral_audit']['checks']['installed_inventory'])
+                self.assertEqual(phases['physical_installation']['state'], 'DESPLEGADO')
+
+    def test_metrics_aggregate_claim_does_not_override_missing_role_or_resource_window(self):
+        for altered in ('missing_role', 'no_verified', 'wrong_cid', 'window_not_observed', 'old_aggregate_only'):
+            with self.subTest(altered=altered):
+                runtime, dashboard = self.promotion_evidence()
+                metrics = runtime['installed_inventory']['runtime_metrics']
+                proof = metrics['containers']['dashboard']
+                if altered == 'missing_role':
+                    metrics['containers'].pop('dashboard')
+                elif altered == 'no_verified':
+                    proof['state'] = 'NO_VERIFICADO'
+                elif altered == 'wrong_cid':
+                    proof['container_id'] = runtime['roles']['observer']
+                elif altered == 'window_not_observed':
+                    proof['sample_window']['state'] = 'NO_VERIFICADO'
+                elif altered == 'old_aggregate_only':
+                    metrics.pop('containers')
                 self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy',
                                  host_succeeded=True, dashboard_succeeded=True))
                 phases = runtime['deployment_phases']

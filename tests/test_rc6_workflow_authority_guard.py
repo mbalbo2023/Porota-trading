@@ -10,10 +10,10 @@ import yaml
 from scripts import rc6_workflow_authority_guard as guard
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMOTE = "porota-deploy-v2-promote.yml"
+PROMOTE = "porota-deploy-v2-promote-production.yml"
 PREDEPLOY = "porota-predeploy-v2.yml"
-ROOTLESS = "porota-rootless-host.yml"
-REARM = "rc6-paper-rearm.yml"
+ROOTLESS = "porota-rootless-host-production.yml"
+REARM = "rc6-paper-rearm-production.yml"
 
 
 @pytest.fixture
@@ -679,3 +679,51 @@ def test_metadata_cli_always_hold_and_no_response_text_on_error(monkeypatch, cap
     monkeypatch.setattr(m, "observe", error)
     assert m.main() == m.HOLD
     assert capsys.readouterr().out == "RC6_SECURITY_ROTATION_METADATA=HOLD|reason=METADATA_UNVERIFIED\n"
+
+
+def test_source_only_production_role_migration_preserves_historical_pins():
+    manifest = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    extension = manifest["source_hold_production_paths_revision_20261227"]
+    expected = {
+        "porota-deploy-v2-promote.yml": "porota-deploy-v2-promote-production.yml",
+        "porota-rootless-host.yml": "porota-rootless-host-production.yml",
+        "rc6-paper-rearm.yml": "rc6-paper-rearm-production.yml",
+    }
+    assert {old: row["path"] for old, row in extension["paths"].items()} == expected
+    assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
+    actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
+    retired = {Path(r["path"]).name for r in manifest["retired"]}
+    assert len(actual) == 9 and not actual & (retired | set(expected))
+    for old, new in expected.items():
+        assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
+        assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == (
+            manifest["source_hold_credential_scope_revision_20261227"]["replacement_sha256"][old])
+    assert guard.verify(ROOT)["automatic_go"] is False
+
+
+@pytest.mark.parametrize("mutation", ["missing", "erase-compaction", "old-copy", "swap", "pin", "redirect"])
+def test_production_role_migration_rejects_missing_extension_and_alias_reentry(repo, mutation):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    key = "source_hold_production_paths_revision_20261227"
+    extension = manifest[key]
+    old = "porota-deploy-v2-promote.yml"
+    new = extension["paths"][old]["path"]
+    if mutation == "missing":
+        del manifest[key]
+    elif mutation == "erase-compaction":
+        del manifest[key]
+        del manifest["post_bridge_compaction"]
+    elif mutation == "old-copy":
+        shutil.copyfile(repo / guard.WORKFLOWS / new, repo / guard.WORKFLOWS / old)
+    elif mutation == "swap":
+        extension["paths"][old]["path"] = "porota-rootless-host-production.yml"
+    elif mutation == "pin":
+        extension["paths"][old]["sha256"] = "f" * 64
+    else:
+        doc = guard._yaml(repo / "ops/policy/porota-policy.yaml")
+        doc["deployment"]["canonical_deploy_workflow"] = f"{guard.WORKFLOWS}/{old}"
+        (repo / "ops/policy/porota-policy.yaml").write_text(yaml.safe_dump(doc))
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed):
+        guard.verify(repo)

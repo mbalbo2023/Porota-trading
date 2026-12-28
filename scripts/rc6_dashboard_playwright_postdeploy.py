@@ -34,7 +34,9 @@ from rc6_trader_dashboard import SCHEMA as PROJECTION_SCHEMA
 from rc6_trader_dashboard.navigation import CANONICAL_PATHS, DESTINATIONS, UNFILTERED_DESKS, view_path
 from bs_instrument_contracts import FAMILIES
 from scripts.porota_actions_host import (DASHBOARD_RECEIPT_ERRORS, DASHBOARD_RECEIPT_SCHEMA,
-    connection, decode_receipt, encode_dashboard_receipt, require, validate_runtime_receipt)
+    DASHBOARD_DETAIL_CHECKS, DASHBOARD_DETAIL_COMPARISON, DASHBOARD_EXPLAINED_SCOPE,
+    connection, dashboard_detail_coverage_complete, decode_receipt, encode_dashboard_receipt,
+    require, validate_runtime_receipt)
 
 
 SCHEMA = DASHBOARD_RECEIPT_SCHEMA
@@ -46,7 +48,7 @@ NAVIGATION_LABELS = {item.path: item.label for item in DESTINATIONS} | {
 SUBROUTES = {item.key: tuple(view_path(item, tab) for tab, _ in item.visible_tabs) for item in DESTINATIONS}
 HISTORICAL_ANNUAL_PATH = "/analitica/anual"
 DETAIL_LIMIT = 60
-DETAIL_CHECKS = ("attempted", "opened", "labels_match", "fields_match", "layout_match", "focus_restored")
+DETAIL_CHECKS = DASHBOARD_DETAIL_CHECKS
 FCI_SOURCE_FIELDS = ("source", "nav_valuation_date", "nav_value", "nav_provider_at", "nav_known_at",
                      "last_read_at", "redemption_business_days", "redemption_known_at",
                      "nav_attempt_at", "nav_attempt_stage", "nav_attempt_state", "nav_attempt_reason")
@@ -497,8 +499,41 @@ def audit_row_details(page, deadline):
     buttons = page.locator("#terminal-content tr[data-row='true'] button[data-detail-dialog]")
     # Snapshot the original references once. A real click must still reach
     # that same target on every row, even if a table was replaced meanwhile.
-    targets = buttons.evaluate_all("rows => rows.map(b => b.getAttribute('aria-controls'))")
-    observed = {"available": len(targets), **dict.fromkeys(DETAIL_CHECKS, 0)}
+    snapshot = buttons.evaluate_all("""buttons => {
+        const tables = [...document.querySelectorAll('#terminal-content .data-panel > table.terminal-table')];
+        const known = new Set(tables);
+        return {
+            targets: buttons.map(b => b.getAttribute('aria-controls')),
+            tables: tables.map(table => {
+                let rows = 0, triggers = 0, invalid_rows = 0, empty = 0;
+                for (const row of table.querySelectorAll(':scope > tbody > tr')) {
+                    const detailButtons = [...row.querySelectorAll('button[data-detail-dialog]')]
+                        .filter(b => b.closest('tr') === row);
+                    if (row.dataset.row === 'true') {
+                        rows++;
+                        triggers += detailButtons.length;
+                        if (detailButtons.length !== 1) invalid_rows++;
+                    } else if (row.children.length === 1 && row.firstElementChild.matches('td.empty')
+                            && !detailButtons.length) {
+                        empty++;
+                    } else {
+                        invalid_rows++;
+                    }
+                }
+                // The renderer emits exactly one explained empty row instead
+                // of a blank body. An empty tbody is not a measured zero.
+                if (empty !== (rows === 0 ? 1 : 0)) invalid_rows++;
+                return {rows, triggers, invalid_rows};
+            }),
+            unscoped_rows: [...document.querySelectorAll('#terminal-content tr[data-row="true"]')]
+                .filter(row => !known.has(row.closest('table'))).length,
+            other_tables: [...document.querySelectorAll('#terminal-content table')]
+                .filter(table => !known.has(table)).length
+        };
+    }""")
+    targets = snapshot.pop("targets")
+    snapshot["unique_targets"] = len(targets) == len(set(targets))
+    observed = {"available": len(targets), **dict.fromkeys(DETAIL_CHECKS, 0), "table_coverage": snapshot}
     findings = []
 
     def failed(stage, reason):
@@ -1423,6 +1458,7 @@ def require_full_coverage(receipt):
     for counts in (detail_counts, tablet_details, *first, *later, *(row["details"] for row in selection["routes"])):
         require("first_failure" not in counts and all(counts[key] == counts["available"] for key in DETAIL_CHECKS),
                 "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
+    require(dashboard_detail_coverage_complete(receipt), "DASHBOARD_DETAIL_COVERAGE_INCOMPLETE")
     require(all(row["controls"]["filters"] == 0 for row in receipt["routes"] if row["path"] in UNFILTERED_DESKS),
             "DASHBOARD_RETIRED_SEARCH_CONTROLS_VISIBLE")
     for item in (*receipt["routes"], *selection["routes"]):
@@ -1435,6 +1471,12 @@ def require_full_coverage(receipt):
             + selection["unverified_labels"]["total"]
             == 0,
             "DASHBOARD_GENERIC_LABELS_VISIBLE")
+    # This postflight compares dialog fields against DOM rows, not every
+    # displayed field against a separate SQL query. Specific source checks
+    # remain valid, but they do not certify the complete Trader dataset.
+    receipt.update(coverage_scope=DASHBOARD_EXPLAINED_SCOPE,
+                   trader_detail_comparison=DASHBOARD_DETAIL_COMPARISON,
+                   trader_sql_reconciliation_state="NO_VERIFICADO")
 
 
 def write_receipt(path, receipt):
@@ -1466,7 +1508,9 @@ def main():
         return 0
     if args.receipt is None or args.runtime_receipt is None:
         parser.error("--receipt and --runtime-receipt are required")
-    receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "routes": []}
+    receipt = {"schema": SCHEMA, "state": "NO_VERIFICADO", "routes": [],
+               "coverage_scope": "BROWSER_NAVIGATION_ONLY",
+               "trader_sql_reconciliation_state": "NO_VERIFICADO"}
     try:
         runtime = decode_receipt(args.runtime_receipt.read_bytes())
         expected = coordinates(runtime)

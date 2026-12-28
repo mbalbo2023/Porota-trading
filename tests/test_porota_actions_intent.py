@@ -397,14 +397,14 @@ runpy.run_path(script,run_name='__main__')
         from scripts.rc6_workflow_authority_guard import _yaml
         root = Path(__file__).resolve().parents[1]
         self.assert_intent_workflow_contract(
-            _yaml(root / '.github/workflows/rc6-paper-rearm.yml'),
+            _yaml(root / '.github/workflows/rc6-paper-rearm-production.yml'),
             _yaml(root / 'ops/policy/porota-policy.yaml')['deployment'],
         )
 
     def test_intent_workflow_hold_and_configured_guards_are_not_interchangeable(self):
         from scripts.rc6_workflow_authority_guard import _yaml
         root = Path(__file__).resolve().parents[1]
-        document = _yaml(root / '.github/workflows/rc6-paper-rearm.yml')
+        document = _yaml(root / '.github/workflows/rc6-paper-rearm-production.yml')
         hold = {'release_authority_state': 'SOURCE_BRIDGE_HOLD', 'canonical_release_ref': None}
         configured = {'release_authority_state': 'CONFIGURED_MAIN', 'canonical_release_ref': 'main'}
         owner = ("github.repository == 'mbalbo2023/Porota-trading' && "

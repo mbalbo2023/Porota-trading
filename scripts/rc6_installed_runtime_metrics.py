@@ -3,14 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
+import math
 import os
 from pathlib import Path
 import time
 
-from scripts.porota_rootless_host import DB_RELATIVE, database_snapshot, decode, require
+from scripts.porota_rootless_host import DB_RELATIVE, ROLES, database_snapshot, decode, require
 
 
 SCHEMA = "porota.rc6.installed-runtime-metrics.v1"
+ROLE_RESOURCE_SCOPE = "BOUNDED_ROLE_RESOURCE_SNAPSHOT"
 CONTAINER_PROBE = r'''
 from collections import Counter
 from contextlib import closing
@@ -391,8 +393,37 @@ def _container_metrics(manager, current, role):
                 "METRICS_CONTAINER_RELEASE_MISMATCH")
     except (RuntimeError, OSError, ValueError, TypeError):
         return {"state": "NO_VERIFICADO", "reason": "INSTALLED_CONTAINER_METRICS_UNAVAILABLE"}
-    return {"state": "OBSERVED", "container_id": current["roles"][role],
-            "container_exec_ms": round((time.perf_counter() - started) * 1000, 3), **result}
+    return {**result, "state": "OBSERVED", "container_id": current["roles"][role],
+            "container_exec_ms": round((time.perf_counter() - started) * 1000, 3)}
+
+
+def _numeric(value):
+    return type(value) is int or type(value) is float and math.isfinite(value)
+
+
+def role_resource_metrics_complete(containers, current):
+    """Verify bounded CPU/memory evidence for each exact installed PAPER role."""
+    roles = current.get("roles")
+    if (not isinstance(roles, dict) or set(roles) != set(ROLES)
+            or not isinstance(containers, dict) or set(containers) != set(ROLES)
+            or not all(current.get(key) for key in ("source_sha", "source_tree"))):
+        return False
+    for role in ROLES:
+        cid = roles[role]
+        proof = containers[role]
+        if (not isinstance(cid, str) or not cid or not isinstance(proof, dict)
+                or proof.get("state") != "OBSERVED" or proof.get("role") != role
+                or proof.get("container_id") != cid
+                or any(proof.get(key) != current[key] for key in ("source_sha", "source_tree"))):
+            return False
+        cgroup, window = proof.get("cgroup"), proof.get("sample_window")
+        if (not isinstance(cgroup, dict) or cgroup.get("state") != "OBSERVED"
+                or type(cgroup.get("memory_current")) is not int or cgroup["memory_current"] < 0
+                or not isinstance(window, dict) or window.get("state") != "OBSERVED"
+                or not _numeric(window.get("duration_s")) or window["duration_s"] <= 0
+                or not _numeric(window.get("cpu_cores_mean")) or window["cpu_cores_mean"] < 0):
+            return False
+    return len(set(roles.values())) == len(ROLES)
 
 
 def observe_runtime_metrics(manager, current):
@@ -415,8 +446,10 @@ def observe_runtime_metrics(manager, current):
     observer = containers["observer"]
     hot = observer.get("hot", {})
     require(hot.get("real_orders_sent") in (None, 0), "METRICS_REAL_ORDER_OBSERVED")
-    return {"schema": SCHEMA, "state": "OBSERVED" if observer["state"] == "OBSERVED" else "NO_VERIFICADO",
-            "reason": observer.get("reason"),
+    complete = role_resource_metrics_complete(containers, current)
+    return {"schema": SCHEMA, "state": "OBSERVED" if complete else "NO_VERIFICADO",
+            "reason": None if complete else "INSTALLED_ROLE_RESOURCE_METRICS_INCOMPLETE",
+            "scope": ROLE_RESOURCE_SCOPE, "operational_window_state": "NO_VERIFICADO",
             **{key: current[key] for key in ("source_sha", "source_tree", "image_id", "attempt")},
             "observed_at": datetime.now(timezone.utc).isoformat(), "provider_traffic_generated": 0,
             "read_only": True, "real_orders_sent": after["real_orders_sent"], "host_capacity": capacity,

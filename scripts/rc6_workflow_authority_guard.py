@@ -119,6 +119,16 @@ COMPACT_JOBS = {
 }
 COMPACT_HOST_STEPS = HOST_STEPS
 
+# Historical catalogue and earlier byte pins stay immutable. Only this exact
+# additive successor changes file coordinates; it does not activate a role.
+PRODUCTION_PATHS_EXTENSION = "source_hold_production_paths_revision_20261227"
+SOURCE_HOLD_PRODUCTION_PATHS_REVISION_SHA256 = "d29c83e2f91b84dc820173664e6595c01df46d3b976f8a5d9675257973469f11"
+PRODUCTION_PATH_MIGRATION = {
+    "porota-deploy-v2-promote.yml": ("porota-deploy-v2-promote-production.yml", 367852515),
+    "porota-rootless-host.yml": ("porota-rootless-host-production.yml", 418814242),
+    "rc6-paper-rearm.yml": ("rc6-paper-rearm-production.yml", 401188487),
+}
+
 
 class WorkflowAuthorityRed(ValueError):
     """Fixed codes only; do not leak parsed credentials or expressions."""
@@ -288,6 +298,29 @@ def _check_role(role, doc, stage, ref):
 def _digest_rows(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
+
+
+def _production_path_migration(manifest, catalog):
+    extension = manifest.get(PRODUCTION_PATHS_EXTENSION)
+    require(isinstance(extension, dict)
+            and _digest_rows(extension) == SOURCE_HOLD_PRODUCTION_PATHS_REVISION_SHA256
+            and extension["schema"] == "rc6.hold-production-paths-revision.v1"
+            and extension["baseline_candidate_sha"] == "d99a2eae0dc547ece3c5ca439592569576348ab2",
+            "PRODUCTION_PATH_MIGRATION_INVALID")
+    rows = extension["paths"]
+    require(set(rows) == set(PRODUCTION_PATH_MIGRATION)
+            and set(rows) == {name for name, role in catalog.items() if role in PRODUCTION_HOST_ROLES},
+            "PRODUCTION_PATH_MIGRATION_INVALID")
+    require(all(set(rows[old]) == {"path", "legacy_workflow_id", "sha256"}
+                and rows[old]["path"] == new and rows[old]["legacy_workflow_id"] == old_id
+                and FILENAME.fullmatch(new)
+                for old, (new, old_id) in PRODUCTION_PATH_MIGRATION.items()),
+            "PRODUCTION_PATH_MIGRATION_INVALID")
+    current = {rows[name]["path"] if name in rows else name: role
+               for name, role in catalog.items()}
+    require(len(current) == len(catalog) and not set(current) & set(rows),
+            "PRODUCTION_PATH_MIGRATION_INVALID")
+    return rows, current
 
 
 def require_hold_predeploy(doc):
@@ -593,7 +626,10 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and canary_extension["path"] == f"{WORKFLOWS}/{CONTROL_CANARY_NAME}"
             and canary_extension["script_path"] == CONTROL_CANARY_SCRIPT,
             "CONTROL_CANARY_EXTENSION_INVALID")
-    require(actual == set(catalog) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME},
+    migrated, current = _production_path_migration(manifest, catalog)
+    # The original 193 rows cover all 59 + 77 retired paths, and the
+    # migration's three old names cover the remaining proposed block paths.
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME},
             "CATALOG_EXACT_MISMATCH")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
@@ -635,10 +671,12 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                 for name in paths), "REVIEWED_HOLD_CREDENTIAL_SCOPE_INVALID")
     replacements.update(credential_scope["replacement_sha256"])
     for name, role in catalog.items():
-        path = root / WORKFLOWS / name
+        expected = replacements.get(name, pins[name])
+        if name in migrated:
+            require(migrated[name]["sha256"] == expected, "PRODUCTION_PATH_MIGRATION_INVALID")
+        path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
         _compact_role(role, _yaml(path))
-        require(hashlib.sha256(path.read_bytes()).hexdigest() == replacements.get(name, pins[name]),
-                "RETAINED_BYTES_DRIFT")
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,
             "physical_monitor":"NO_VERIFICADO","remote_exclusivity":"NO_VERIFICADO",
@@ -658,24 +696,30 @@ def verify(root=ROOT):
     require(manifest["schema"] == "porota.retired-workflows.v1", "CATALOG_SCHEMA_INVALID")
     catalog = manifest["workflow_catalog"]
     compact = "post_bridge_compaction" in manifest
+    # A migrated source cannot opt out of the compact custody checks by
+    # deleting the manifest extension and selecting the older verifier.
+    require(compact, "PRODUCTION_PATH_MIGRATION_INVALID")
     if compact:
         require(catalog == COMPACT_CATALOG, "CATALOG_INVALID")
+        migrated, current_catalog = _production_path_migration(manifest, catalog)
     else:
+        migrated, current_catalog = {}, catalog
         require(isinstance(catalog, dict) and set(catalog.values()) == set(ROLE_JOBS)
                 and len(catalog) == len(ROLE_JOBS) and all(FILENAME.fullmatch(k) for k in catalog),
                 "CATALOG_INVALID")
     require(set(manifest["operating_workflows"]) == {k for k, v in catalog.items() if v in OPERATING}
             and len(manifest["operating_workflows"]) == len(OPERATING), "OPERATING_CATALOG_MISMATCH")
     require(deployment["canonical_predeploy_workflow"] == f"{WORKFLOWS}/" +
-            next(k for k,v in catalog.items() if v == "EXACT_PREDEPLOY")
+            next(k for k,v in current_catalog.items() if v == "EXACT_PREDEPLOY")
             and deployment["canonical_deploy_workflow"] == f"{WORKFLOWS}/" +
-            next(k for k,v in catalog.items() if v == "PROMOTE"), "RELEASE_CATALOG_MISMATCH")
+            next(k for k,v in current_catalog.items() if v == "PROMOTE"), "RELEASE_CATALOG_MISMATCH")
     directory = root / WORKFLOWS
     require(directory.is_dir() and not directory.is_symlink(), "WORKFLOW_FILE_INVALID")
     actual = {p.name for p in directory.iterdir() if p.suffix.lower() in {".yml", ".yaml"}}
     retired = [item["path"] for item in manifest["retired"]]
     require(len(set(retired)) == len(retired), "RETIREMENT_DUPLICATE")
-    require(not ({f"{WORKFLOWS}/{name}" for name in actual} & set(retired)), "RETIRED_REINTRODUCED")
+    retired_paths = set(retired) | {f"{WORKFLOWS}/{name}" for name in migrated}
+    require(not ({f"{WORKFLOWS}/{name}" for name in actual} & retired_paths), "RETIRED_REINTRODUCED")
     if compact:
         return _compact_verify(root, manifest, stage, ref, actual, catalog)
     require(actual == set(catalog), "CATALOG_EXACT_MISMATCH")

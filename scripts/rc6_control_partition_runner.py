@@ -24,6 +24,7 @@ from contextlib import suppress
 from scripts import rc6_ci_junit_quorum as junit
 from scripts import rc6_ci_shard_quorum as shards
 from scripts import rc6_control_partition_issuer as issuer
+from scripts import rc6_control_partition_namespace as namespace
 from scripts import rc6_dual_suite_plan as dual
 
 
@@ -181,13 +182,19 @@ def _plugin_root(pins):
     return root
 
 
-def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect):
+def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect, namespace_tool_pins=None):
     home = work / ("collection-home" if collect else "execution-home")
     tmp = work / ("collection-tmp" if collect else "execution-tmp")
     home.mkdir(mode=0o700)
     tmp.mkdir(mode=0o700)
-    manifest = evidence / ("collected.json" if collect else "executed.json")
-    path = evidence / "junit.xml"
+    output = evidence
+    if namespace_tool_pins is not None:
+        output = work / ("collection-output" if collect else "execution-output")
+        output.mkdir(mode=0o700)
+        info = output.lstat()
+        output_identity = (info.st_dev, info.st_ino)
+    manifest = output / ("collected.json" if collect else "executed.json")
+    path = output / "junit.xml"
     env = {
         "PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp),
         "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TZ": "UTC",
@@ -208,10 +215,28 @@ def _run_pytest(root, selected, plugin_root, pins, evidence, work, *, collect):
     encoded = json.dumps(argv)
     require(len(encoded.encode("utf-8")) < 120000,
             "CONTROL_RUNNER_ARGUMENT_BOUND")
+    args = [str(plugin_root), json.dumps(pins), selected["phase"],
+            json.dumps(selected["excluded_exact_nodes"]), encoded]
+    if namespace_tool_pins is not None:
+        code = namespace.run(timeout=TIMEOUT_SECONDS, env=env, pins=namespace_tool_pins,
+                             root=root, plugin_files=[plugin_root / name for name in TRUSTED_PLUGIN_FILES],
+                             writable=[home, tmp, output], python_code=_BOOTSTRAP, args=args)
+        # Namespace PID 1 has exited, killing all descendants. The independent
+        # outer process owns final evidence, never mounted into either stage.
+        _same_directory(output, output_identity)
+        limits = {manifest.name: MAX_MANIFEST_BYTES}
+        if not collect:
+            limits["junit.xml"] = junit.MAX_XML_BYTES
+        require(set(p.name for p in output.iterdir()) == limits.keys(),
+                "CONTROL_NAMESPACE_OUTPUT_UNEXPECTED")
+        for name, maximum in limits.items():
+            raw = _read_regular(output / name, maximum, private=True)
+            fd = os.open(evidence / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                require(stream.write(raw) == len(raw), "CONTROL_NAMESPACE_SEALED_WRITE_UNVERIFIED")
+        return code
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", _BOOTSTRAP, str(plugin_root),
-         json.dumps(pins), selected["phase"],
-         json.dumps(selected["excluded_exact_nodes"]), encoded],
+        [sys.executable, "-I", "-B", "-c", _BOOTSTRAP, *args],
         cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, timeout=TIMEOUT_SECONDS, check=False)
     require(result.returncode == 0, "CONTROL_RUNNER_PYTEST_RED_OR_INCOMPLETE")
@@ -242,12 +267,15 @@ def _directory_mode(path, identity, mode):
 
 def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                           source_root, evidence_parent, trusted_collection,
-                          trusted_plugin_pins):
+                          trusted_plugin_pins, namespace_tool_pins=None):
     """Execute one selected phase in a caller-isolated unprivileged QA runner.
 
     The independent full collection manifest is required before execution.
     Neither this manifest nor any producer evidence authenticates its origin;
     a separate independently authorized issuer must verify actual custody.
+    Explicit independently pinned namespace tools enable strict Linux mode
+    (no fallback), per-launch output isolation, and drain before outer sealing.
+    Omission remains the existing local-only proposal, not hosted authority.
     """
     evidence = None
     evidence_identity = None
@@ -267,18 +295,31 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 and root != parent and root not in parent.parents,
                 "CONTROL_RUNNER_PRIVATE_EVIDENCE_REQUIRED")
         _check_source(root, selected, plan)
+        if namespace_tool_pins is not None:
+            # The exact checkout is mounted readonly, INCLUDING .git for
+            # historical controls. Require a sterile detached clone with no
+            # persisted Git transport or credential config. Check names only;
+            # never read/log possibly sensitive values. Not a secret scanner.
+            config_names = _git(root, "config", "--local", "--no-includes", "--name-only", "--list")
+            require(not any(name.lower().startswith(("http.", "credential.", "url.",
+                                                     "remote.", "include.", "includeif.",
+                                                     "core.sshcommand"))
+                            for name in config_names.splitlines()),
+                    "CONTROL_NAMESPACE_CHECKOUT_CONFIG_UNVERIFIED")
         plugin_root = _plugin_root(trusted_plugin_pins)
         evidence = Path(tempfile.mkdtemp(prefix="rc6-control-proof-", dir=parent))
         initial = evidence.lstat()
         evidence_identity = (initial.st_dev, initial.st_ino)
         with tempfile.TemporaryDirectory(prefix="rc6-control-scratch-", dir=parent) as scratch:
             work = Path(scratch)
-            _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=True)
+            _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=True,
+                        namespace_tool_pins=namespace_tool_pins)
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
             collected = _manifest(evidence / "collected.json")
             require(collected == anchor, "CONTROL_RUNNER_COLLECTION_MISMATCH")
-            exit_code = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=False)
+            exit_code = _run_pytest(root, selected, plugin_root, trusted_plugin_pins, evidence, work, collect=False,
+                                    namespace_tool_pins=namespace_tool_pins)
             _check_source(root, selected, plan)
             _same_directory(evidence, evidence_identity)
             require(_manifest(evidence / "collected.json") == anchor,
@@ -311,6 +352,8 @@ def run_control_partition(*, phase, plan, trusted_plan_sha256, expected,
                 "collection_sha256": anchor["collection_sha256"],
                 "file_sha256": digests, "local_evidence_dir": str(evidence),
                 "trusted_provenance": "NO_VERIFICADO", "physical_custody_certified": False,
+                "namespace_drain_observed": namespace_tool_pins is not None,
+                "isolated_output_sealed": namespace_tool_pins is not None,
                 "network_isolation_certified": False, "release_authority": False,
                 "artifact_admission": False, "runtime_authority": False, "automatic_go": False}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,

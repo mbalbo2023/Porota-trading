@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from xml.etree import ElementTree as ET
 
 from scripts import rc6_ci_pytest_identity as identity
@@ -242,6 +243,135 @@ class TestProposedControlIssuer(unittest.TestCase):
         self.observed["CURRENT"]["extra"] = True
         with self.assertRaises(issuer.IssuerHold):
             self.propose()
+
+
+    def sealed_inputs(self):
+        files, anchors = {}, {}
+        for phase in ("HISTORICAL", "CURRENT"):
+            observed = self.observed[phase]
+            files[phase] = {
+                "collected.json": json.dumps(observed["collected_manifest"]).encode(),
+                "executed.json": json.dumps(observed["executed_manifest"]).encode(),
+                "junit.xml": observed["junit_file"].read_bytes(),
+            }
+            anchors[phase] = {
+                "identity": copy.deepcopy(self.expected), "phase": phase,
+                "scope_sha256": dual._scope_digest(self.plan, phase),
+                "plan_sha256": dual.canonical_digest(self.plan),
+                "collected_manifest": copy.deepcopy(self.anchor[phase]["collected_manifest"]),
+                "pytest_exit_code": 0,
+                "file_sha256": {name: hashlib.sha256(raw).hexdigest()
+                                for name, raw in files[phase].items()},
+            }
+        return anchors, files
+
+    def propose_sealed(self, anchors, phase_files):
+        return issuer.propose_sealed_control_receipt(
+            plan=self.plan, expected=self.expected,
+            trusted_plan_sha256=dual.canonical_digest(self.plan),
+            anchors=anchors, phase_files=phase_files)
+
+    def test_sealed_files_match_existing_wire_receipt_without_path_read(self):
+        anchors, files = self.sealed_inputs()
+        reference = self.propose()
+        for observed in self.observed.values():
+            observed["junit_file"].unlink()
+        result = self.propose_sealed(anchors, files)
+        self.assertEqual(result["status"], "PROPOSED_SEALED_CONTROL_RECEIPT_CONTENT_MATCH_ONLY")
+        self.assertEqual(result["receipt"], reference["receipt"])
+        self.assertEqual(result["evidence"], reference["evidence"])
+        self.assertEqual(result["sealed_input_sha256"], {
+            phase: anchors[phase]["file_sha256"] for phase in ("HISTORICAL", "CURRENT")})
+        self.assertEqual(result["trusted_provenance"], "NO_VERIFICADO")
+        self.assertTrue(all(result[key] is False for key in (
+            "release_authority", "artifact_admission", "physical_custody_certified",
+            "automatic_go", "runtime_authority", "application_exclusions_activated")))
+        self.assertNotIn("synthetic-case", json.dumps(result))
+        self.assertNotIn("test_keep", json.dumps(result))
+
+    def test_sealed_bytes_reject_untrusted_paths_changed_bytes_and_extra_members(self):
+        for name in ("collected.json", "executed.json", "junit.xml"):
+            for mode in ("changed", "mutable", "path", "missing", "unbound"):
+                with self.subTest(name=name, mode=mode):
+                    anchors, files = self.sealed_inputs()
+                    if mode == "changed":
+                        files["CURRENT"][name] += b" "
+                    elif mode == "mutable":
+                        files["CURRENT"][name] = bytearray(files["CURRENT"][name])
+                    elif mode == "path":
+                        files["CURRENT"][name] = str(self.observed["CURRENT"]["junit_file"])
+                    elif mode == "missing":
+                        files["CURRENT"].pop(name)
+                    else:
+                        anchors["CURRENT"]["file_sha256"].pop(name)
+                    with self.assertRaises(issuer.IssuerHold):
+                        self.propose_sealed(anchors, files)
+        anchors, files = self.sealed_inputs()
+        files["CURRENT"]["../unexpected"] = b"sensitive payload"
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
+
+    def test_sealed_byte_bounds_missing_phase_and_anchor_extra_fail_closed(self):
+        anchors, files = self.sealed_inputs()
+        with mock.patch.dict(issuer.SEALED_FILE_LIMITS, {"collected.json": 1}):
+            with self.assertRaisesRegex(issuer.IssuerHold, "CONTROL_ISSUER_SEALED_FILE_UNVERIFIED"):
+                self.propose_sealed(anchors, files)
+        files["CURRENT"]["junit.xml"] = b""
+        anchors["CURRENT"]["file_sha256"]["junit.xml"] = hashlib.sha256(b"").hexdigest()
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
+        anchors, files = self.sealed_inputs()
+        anchors["CURRENT"]["file_sha256"]["junit.xml"] = "0" * 64
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
+        anchors, files = self.sealed_inputs()
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, {"CURRENT": files["CURRENT"]})
+        anchors["CURRENT"]["source_secret"] = "not allowed"
+        with self.assertRaises(issuer.IssuerHold) as error:
+            self.propose_sealed(anchors, files)
+        self.assertNotIn("not allowed", str(error.exception))
+
+    def test_sealed_binding_rejects_wrong_attempt_phase_scope_and_exit(self):
+        for field, value in (
+            ("identity", {**self.expected, "run_attempt": 4}),
+            ("phase", "HISTORICAL"), ("scope_sha256", "0" * 64),
+            ("plan_sha256", "f" * 64),
+            ("pytest_exit_code", True), ("pytest_exit_code", 1),
+        ):
+            with self.subTest(field=field):
+                anchors, files = self.sealed_inputs()
+                anchors["CURRENT"][field] = value
+                with self.assertRaises(issuer.IssuerHold):
+                    self.propose_sealed(anchors, files)
+        anchors, files = self.sealed_inputs()
+        files["HISTORICAL"], files["CURRENT"] = files["CURRENT"], files["HISTORICAL"]
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
+
+    def test_resealed_invalid_manifests_junit_and_independent_collection_remain_red(self):
+        for name, raw in (
+            ("collected.json", b'{"schema_version":1,"schema_version":1}'),
+            ("executed.json", b"NaN"), ("junit.xml", b"not xml"),
+        ):
+            with self.subTest(name=name):
+                anchors, files = self.sealed_inputs()
+                files["CURRENT"][name] = raw
+                anchors["CURRENT"]["file_sha256"][name] = hashlib.sha256(raw).hexdigest()
+                with self.assertRaises(issuer.IssuerHold):
+                    self.propose_sealed(anchors, files)
+        anchors, files = self.sealed_inputs()
+        self.bind("CURRENT", CURRENT_NODES + [CURRENT + "::test_forged"])
+        _, tampered = self.sealed_inputs()
+        files["CURRENT"] = tampered["CURRENT"]
+        anchors["CURRENT"]["file_sha256"] = {
+            name: hashlib.sha256(raw).hexdigest() for name, raw in files["CURRENT"].items()}
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
+        self.bind("CURRENT", CURRENT_NODES, aggregate_errors="1")
+        anchors, files = self.sealed_inputs()
+        with self.assertRaises(issuer.IssuerHold):
+            self.propose_sealed(anchors, files)
 
 
 if __name__ == "__main__":

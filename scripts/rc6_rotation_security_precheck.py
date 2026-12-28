@@ -15,10 +15,13 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import subprocess
+import stat
+import tempfile
 
 from scripts import porota_actions_host as transport
 from scripts import rc6_host_credential_rotation as rotation
@@ -112,6 +115,61 @@ def guest_payload():
             " print(json.dumps(inventory.observe(identity,*sys.argv[1:]),sort_keys=True,allow_nan=False))\n"
             "except Exception:\n"
             " sys.exit(79)\n").encode('ascii')
+
+
+
+def observe_legacy_provider_binding(provider, trusted_provider_sha256, env):
+    """Local-only phase zero: match private-key and endpoint material to provider pins.
+
+    The protected Actions caller must independently obtain/authenticate the
+    provider pins and scope this call. This does not authenticate the caller,
+    inspect a guest, prove host keys from the provider, or authorize a later
+    credential operation. In particular a provider-registered public key is
+    not an effective authorized_keys record. No raw credential leaves this
+    function; only fixed errors or a limited digest-only HOLD result.
+    """
+    try:
+        rotation.exact_keys(provider, {'schema','droplet_id','region','public_ipv4_sha256',
+                                      'provider_key_id','provider_key_fingerprint_sha256'})
+        require(provider['schema'] == 'rc6.rotation.provider-pin.v1'
+                and rotation.positive(provider['droplet_id']) and rotation.positive(provider['provider_key_id'])
+                and all(rotation.hex_digest(provider[k]) for k in ('public_ipv4_sha256','provider_key_fingerprint_sha256'))
+                and rotation.hex_digest(trusted_provider_sha256)
+                and canonical_digest(provider) == trusted_provider_sha256)
+        host, user, private_key, _ = transport.connection_values(env)
+        require(str(ipaddress.IPv4Address(host)) == host and user == 'porotaadmin'
+                and hashlib.sha256(host.encode('ascii')).hexdigest() == provider['public_ipv4_sha256']
+                and env.get('RC6_EXPECTED_DO_ID') == str(provider['droplet_id'])
+                and env.get('RC6_EXPECTED_DO_REGION') == provider['region'])
+        from scripts.rc6_droplet_identity_guard import validate_expected_identity
+        validate_expected_identity(env['RC6_EXPECTED_DO_ID'], env['RC6_EXPECTED_DO_REGION'])
+        target = host_identity_sha256(env)
+        with tempfile.TemporaryDirectory(prefix='rc6-local-provider-binding-') as scratch:
+            root = Path(scratch); info = root.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700)
+            path = root / 'key'
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w', encoding='ascii') as stream:
+                stream.write(private_key.rstrip()+'\n')
+            # Derive the public key from usable *private* material rather than
+            # accepting a supplied public-only key with the same fingerprint.
+            proc = subprocess.run(['/usr/bin/ssh-keygen','-y','-P','','-f',str(path)],
+                                  stdin=subprocess.DEVNULL,capture_output=True,timeout=10,
+                                  env={'PATH':'/usr/bin:/bin','LC_ALL':'C','HOME':str(root)})
+            require(proc.returncode == 0 and type(proc.stdout) is bytes
+                    and 0 < len(proc.stdout) <= 8192 and proc.stdout.startswith(b'ssh-ed25519 '))
+            rows = guest.parse_authorized_keys(proc.stdout)
+            require(len(rows) == 1 and rows[0]['fingerprint_sha256'] == provider['provider_key_fingerprint_sha256'])
+        return {'schema':'rc6.rotation.local-provider-binding.v1','state':'LOCAL_BINDING_MATCHED_HOLD',
+                'provider_pin_sha256':trusted_provider_sha256,'host_identity_sha256':target,
+                'key_fingerprint_sha256':provider['provider_key_fingerprint_sha256'],
+                'effective_host_identity':'NO_VERIFICADO','guest_authorization':'NO_VERIFICADO',
+                'external_authority_authenticated':False,'rotation_authority':False,
+                'release_authority':False,'automatic_go':False}
+    except Exception:
+        # Never propagate parser/subprocess exceptions that may embed input.
+        raise PrecheckHold('SECURITY_LOCAL_PROVIDER_BINDING_UNVERIFIED') from None
 
 
 def run_precheck(req, env, *, now=None):

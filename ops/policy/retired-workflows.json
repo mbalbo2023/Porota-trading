@@ -3016,5 +3016,27 @@
     "workflow_sha256": "02c855e09d43fea04a61f03f1008c3769a02d3fa35179792889ad9229566bc59",
     "script_sha256": "f9cbce421da900531086a64b066c7b6d742ad9e364543bd5e95fbc6c7a60c817",
     "reason": "Inert synthetic transport specimen; all jobs literal false, no permissions, no external observations or authority."
+  },
+  "source_hold_production_paths_revision_20261227": {
+    "schema": "rc6.hold-production-paths-revision.v1",
+    "baseline_candidate_sha": "d99a2eae0dc547ece3c5ca439592569576348ab2",
+    "paths": {
+      "porota-deploy-v2-promote.yml": {
+        "path": "porota-deploy-v2-promote-production.yml",
+        "legacy_workflow_id": 367852515,
+        "sha256": "256aadb0c735cb2b4f834943188ab02ceb55acd1c4de03209c10855146976876"
+      },
+      "porota-rootless-host.yml": {
+        "path": "porota-rootless-host-production.yml",
+        "legacy_workflow_id": 418814242,
+        "sha256": "eb46c512742e721a772b5fa45c595cf75ae65effa9713252b8ec2b069df4d85d"
+      },
+      "rc6-paper-rearm.yml": {
+        "path": "rc6-paper-rearm-production.yml",
+        "legacy_workflow_id": 401188487,
+        "sha256": "32e50ba4ec76ae0207f69e2714f0877d2791414c245285b53a209a5b6dcee515"
+      }
+    },
+    "reason": "Preserve exact literal-HOLD workflow bytes under distinct production paths. Legacy routes not reintroduced; administrative and runtime exclusivity unverified."
   }
 }

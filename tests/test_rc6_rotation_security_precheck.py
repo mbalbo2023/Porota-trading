@@ -175,3 +175,40 @@ def test_cli_never_grants_go_and_suppresses_untrusted_exception(tmp_path,monkeyp
     monkeypatch.setattr(pre,'run_precheck',Mock(return_value={'state':'READ_ONLY_OBSERVATION_MATCHED_HOLD'}))
     assert pre.main(['--approval',str(p)])==79
     assert json.loads(capsys.readouterr().out)['state']=='READ_ONLY_OBSERVATION_MATCHED_HOLD'
+
+
+def test_provider_binding_matches_private_key_without_connecting_or_disclosing(tmp_path, monkeypatch):
+    import subprocess
+    private = tmp_path / 'synthetic-private'
+    subprocess.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'synthetic-fixture', '-f', str(private)],
+                   check=True, stdin=subprocess.DEVNULL, capture_output=True)
+    public = private.with_suffix('.pub').read_bytes()
+    fingerprint = guest.parse_authorized_keys(public)[0]['fingerprint_sha256']
+    host = '192.0.2.8'
+    env = {'DO_HOST': host, 'DO_USER': 'porotaadmin', 'DO_SSH_KEY': private.read_text(),
+           'DO_KNOWN_HOSTS': host + ' ' + public_line(b'Y')[0].decode(),
+           'RC6_EXPECTED_DO_ID': '123456789', 'RC6_EXPECTED_DO_REGION': 'nyc1'}
+    provider = {'schema': 'rc6.rotation.provider-pin.v1', 'droplet_id': 123456789, 'region': 'nyc1',
+                'public_ipv4_sha256': sha(host), 'provider_key_id': 42, 'provider_key_fingerprint_sha256': fingerprint}
+    pin = pre.canonical_digest(provider)
+    forbidden = Mock(side_effect=AssertionError('guest transport forbidden'))
+    monkeypatch.setattr(transport, 'connection', forbidden)
+    result = pre.observe_legacy_provider_binding(provider, pin, env)
+    assert result['state'] == 'LOCAL_BINDING_MATCHED_HOLD'
+    assert result['provider_pin_sha256'] == pin and result['key_fingerprint_sha256'] == fingerprint
+    assert result['host_identity_sha256'] == pre.host_identity_sha256(env)
+    assert result['guest_authorization'] == result['effective_host_identity'] == 'NO_VERIFICADO'
+    assert result['release_authority'] is result['rotation_authority'] is result['automatic_go'] is False
+    assert all(value not in json.dumps(result) for value in (env['DO_HOST'], env['DO_SSH_KEY'], env['DO_KNOWN_HOSTS']))
+    variants = [(provider, '0'*64, env), (provider, pin, env | {'DO_HOST': '192.0.2.9'}),
+                (provider, pin, env | {'DO_USER': 'root'}), (provider, pin, env | {'RC6_EXPECTED_DO_ID': '123456788'}),
+                (provider, pin, env | {'RC6_EXPECTED_DO_REGION': 'nyc2'}),
+                (provider, pin, env | {'DO_SSH_KEY': public.decode()}),
+                (provider, pin, env | {'DO_SSH_KEY': 'not a key'}), (provider, pin, env | {'DO_KNOWN_HOSTS': 'no host keys'}),
+                (provider | {'provider_key_fingerprint_sha256': 'f'*64}, pin, env)]
+    wrong = provider | {'provider_key_fingerprint_sha256': 'f'*64}
+    variants.append((wrong, pre.canonical_digest(wrong), env))
+    for p, digest, e in variants:
+        with pytest.raises(pre.PrecheckHold):
+            pre.observe_legacy_provider_binding(p, digest, e)
+    forbidden.assert_not_called()

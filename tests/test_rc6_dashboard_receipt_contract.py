@@ -29,11 +29,13 @@ def evidence():
     case = host_fixtures.HostTransportTests()
     case.setUp()
     runtime, dashboard = case.promotion_evidence()
-    counts = ("attempted", "available", "fields_match", "focus_restored", "labels_match", "opened")
-    dashboard.update(browser="chromium", javascript_error_count=0, menu_navigation_count=53,
-                     routes=[{"path": f"/fixture/{index}", "verified": True, "menu_click_verified": True,
-                              "first_page_details": {key: 10 if index < 6 else 5 for key in counts}}
-                             for index in range(53)], first_page_details={key: 295 for key in counts})
+    counts = ("available", *host.DASHBOARD_DETAIL_CHECKS)
+    dashboard.update(browser="chromium", javascript_error_count=0)
+    for index, row in enumerate(dashboard["routes"]):
+        row.update(menu_click_verified=True, first_page_details=host_fixtures.detail_counts(10 if index < 6 else 5),
+                   tablet_first_page_details=host_fixtures.detail_counts(10 if index < 6 else 5))
+    for viewport in ("first_page_details", "tablet_first_page_details"):
+        dashboard[viewport] = {key: sum(row[viewport][key] for row in dashboard["routes"]) for key in counts}
     families = {}
     for family in ("BONOS", "CAUCIONES", "FCI", "LETRAS", "OBLIGACIONES"):
         families[family] = []

@@ -7,7 +7,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = (ROOT / '.github/workflows/porota-deploy-v2-promote.yml').read_text()
+WORKFLOW = (ROOT / '.github/workflows/porota-deploy-v2-promote-production.yml').read_text()
 MODE = 'CLOSED_A175_PENDING_FIX_FORWARD'
 OPEN_MODE = 'OPEN_A175_PENDING_FIX_FORWARD'
 SOURCE = '18ba517a846c6798f0d12f39072465fc02fa03b5'

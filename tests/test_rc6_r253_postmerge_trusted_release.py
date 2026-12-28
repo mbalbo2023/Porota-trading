@@ -19,7 +19,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github/workflows/porota-deploy-v2-promote.yml"
+WORKFLOW = ROOT / ".github/workflows/porota-deploy-v2-promote-production.yml"
 PRODUCT_REF = "refs/heads/deploy/rc6-pr69-isolated-20260915"
 PRODUCT_SHA = "a" * 40
 CANDIDATE_SHA = "b" * 40

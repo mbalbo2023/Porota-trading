@@ -72,7 +72,7 @@ def assert_split_contract(legacy, rootless, policy, dockerfile):
     require(deployment['strategy'] == 'FIX_FORWARD_ONLY', 'FIX_FORWARD_REQUIRED')
     require(deployment['rollback_allowed'] is False, 'ROLLBACK_BLOCK_REQUIRED')
     require(deployment['canonical_predeploy_workflow'] == '.github/workflows/porota-predeploy-v2.yml', "CANONICAL_WORKFLOW_REQUIRED")
-    require(deployment['canonical_deploy_workflow'] == '.github/workflows/porota-deploy-v2-promote.yml', "CANONICAL_WORKFLOW_REQUIRED")
+    require(deployment['canonical_deploy_workflow'] == '.github/workflows/porota-deploy-v2-promote-production.yml', "CANONICAL_WORKFLOW_REQUIRED")
 
     # Legacy bot must inherit the image's deliberately denied CMD unchanged.
     # Actual executable denial before I/O is tested separately.

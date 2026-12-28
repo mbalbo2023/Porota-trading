@@ -6,11 +6,13 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from scripts import rc6_ci_shard_quorum as shards
 from scripts import rc6_control_partition_runner as runner
+from scripts import rc6_control_partition_namespace as namespace
 from scripts import rc6_dual_suite_plan as dual
 
 FIRST = "tests/test_first.py"
@@ -162,6 +164,133 @@ class TestPhase(unittest.TestCase):
         with self.assertRaises(runner.RunnerHold):
             self.run_phase()
         self.assertEqual(list(self.evidence.iterdir()), [])
+
+
+    def namespace_pins(self):
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in namespace.TOOLS}
+
+    def namespace_probe(self, pins, **options):
+        out = self.base / "namespace-out"
+        out.mkdir(mode=0o700, exist_ok=True)
+        return namespace.run(
+            pins=pins, root=self.source, plugin_files=[], writable=[out],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(out)}, timeout=options.pop("timeout", 10),
+            python_code=options.pop("python_code", "pass"),
+            args=options.pop("args", []), **options)
+
+    def test_strict_tool_pin_missing_wrong_and_overlap_hold_no_fallback(self):
+        for pins in ({}, {"unshare": "a" * 64}, {"unshare": "a" * 64,
+                      "bwrap": "b" * 64, "setpriv": "c" * 64}):
+            with self.subTest(pins=list(pins)), self.assertRaises(runner.RunnerHold):
+                self.run_phase(namespace_tool_pins=pins)
+            self.assertEqual(list(self.evidence.iterdir()), [])
+        # The existing uncontained path remains a separate local-only proof,
+        # not a fallback if explicitly requested tools fail.
+        self.assertFalse(self.run_phase()["namespace_drain_observed"])
+
+    def test_actual_strict_kernel_canary_or_explicit_hold(self):
+        try:
+            pins = self.namespace_pins()
+            self.namespace_probe(pins)
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+            if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
+                self.fail("actual Linux namespace canary required but setup failed")
+            # Source CI on hosts without this facility establishes only red
+            # behavior; never skip and never treat that as hosted isolation.
+            with self.assertRaises(runner.RunnerHold):
+                self.run_phase(namespace_tool_pins=locals().get("pins", {}))
+            self.assertEqual(list(self.evidence.iterdir()), [])
+            return
+        secret = self.base / "outside-collector-private"
+        secret.write_text("synthetic-private-only")
+        out = self.base / "namespace-out"
+        program = r"""
+from pathlib import Path
+import os, subprocess, sys, time
+outside, readonly, out = map(Path, sys.argv[1:])
+assert not outside.exists()
+assert not Path('/run').exists()
+try:
+    (readonly / 'forbidden').write_text('not allowed')
+except OSError:
+    pass
+else:
+    raise AssertionError('source not readonly')
+assert subprocess.run(['/usr/bin/unshare','--user','/bin/true'],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+assert all(line.strip().split(':')[0] == 'lo' for line in Path('/proc/net/dev').read_text().splitlines()[2:])
+assert len(Path('/proc/net/route').read_text().splitlines()) <= 1
+readfd, writefd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(readfd)
+    os.setsid()
+    if os.fork() != 0:
+        os._exit(0)
+    (out / 'daemon-started').write_text('yes')
+    os.write(writefd, b'1'); os.close(writefd)
+    time.sleep(1.5)
+    (out / 'descendant-escaped').write_text('bad')
+    os._exit(0)
+os.close(writefd)
+assert os.read(readfd, 1) == b'1'
+os.close(readfd)
+"""
+        self.namespace_probe(pins, python_code=program,
+                             args=[str(secret), str(self.source), str(out)])
+        self.assertTrue((out / "daemon-started").is_file())
+        time.sleep(1.8)
+        self.assertFalse((out / "descendant-escaped").exists())
+        self.assertFalse((self.source / "forbidden").exists())
+        self.assertEqual(secret.read_text(), "synthetic-private-only")
+        receipt = self.run_phase(namespace_tool_pins=pins)
+        self.assertTrue(receipt["namespace_drain_observed"])
+        self.assertTrue(receipt["isolated_output_sealed"])
+        self.assertFalse(receipt["physical_custody_certified"])
+        self.assertFalse(receipt["release_authority"])
+        self.assertFalse(receipt["network_isolation_certified"])
+        self.assertEqual((receipt["collected"], receipt["executed"]), (3, 3))
+        for name, digest in receipt["file_sha256"].items():
+            evidence_file = Path(receipt["local_evidence_dir"]) / name
+            self.assertEqual(hashlib.sha256(evidence_file.read_bytes()).hexdigest(), digest)
+            self.assertEqual(stat.S_IMODE(evidence_file.stat().st_mode), 0o400)
+
+
+    def test_strict_checkout_rejects_persisted_transport_configuration(self):
+        self.git("config", "http.https://github.com/.extraheader", "synthetic-not-secret")
+        with self.assertRaisesRegex(runner.RunnerHold, "CONTROL_NAMESPACE_CHECKOUT_CONFIG_UNVERIFIED") as error:
+            self.run_phase(namespace_tool_pins={})
+        self.assertNotIn("synthetic-not-secret", str(error.exception))
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_actual_namespace_timeout_has_no_late_descendant(self):
+        try:
+            pins = self.namespace_pins()
+            self.namespace_probe(pins)
+        except (OSError, namespace.NamespaceHold, subprocess.SubprocessError):
+            if os.environ.get("RC6_REQUIRE_NAMESPACE_CANARY") == "1":
+                self.fail("actual Linux namespace canary required but setup failed")
+            with self.assertRaises(runner.RunnerHold):
+                self.run_phase(namespace_tool_pins=locals().get("pins", {}))
+            return
+        out = self.base / "namespace-out"
+        code = r"""
+import os, sys, time
+from pathlib import Path
+out = Path(sys.argv[1])
+if os.fork() == 0:
+    os.setsid()
+    (out / 'timeout-daemon-started').write_text('yes')
+    time.sleep(2.5)
+    (out / 'timeout-daemon-escaped').write_text('bad')
+    os._exit(0)
+time.sleep(10)
+"""
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.namespace_probe(pins, python_code=code, args=[str(out)], timeout=1.0)
+        self.assertTrue((out / "timeout-daemon-started").is_file())
+        time.sleep(2.7)
+        self.assertFalse((out / "timeout-daemon-escaped").exists())
 
 
 if __name__ == "__main__":
