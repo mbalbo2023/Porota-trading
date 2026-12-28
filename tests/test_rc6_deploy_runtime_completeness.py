@@ -193,6 +193,18 @@ def test_final_image_app_ownership_is_set_at_copy_not_recursive_payload_copy():
     assert "USER botuser" in runtime
 
 
+def test_exact_image_declares_and_verifies_local_ssh_keygen_test_tool_without_server():
+    # The governed suite executes a real synthetic Ed25519 private/public
+    # derivation. Its local CLI must be present in the exact tested image,
+    # without installing a daemon or relaxing the existing integration case.
+    runtime = DOCKERFILE.read_text(encoding="utf-8").rsplit("\nFROM ", 1)[1]
+    packages = re.search(r"(?m)^RUN apt-get update && apt-get install -y --no-install-recommends ([^\\\n]+)\\$", runtime)
+    assert packages, "EXACT_IMAGE_TEST_TOOLS_DECLARATION_MISSING"
+    assert set(packages.group(1).split()) == {"binutils", "git", "openssh-client"}
+    assert "assert shutil.which('ssh-keygen') == '/usr/bin/ssh-keygen'" in runtime
+    assert "assert not Path('/usr/sbin/sshd').exists()" in runtime
+
+
 def test_contract_reconciliation_reuses_the_immutable_candidate_image():
     source = _deploy()
     promote = source[source.index("- name: Promote exact frozen candidate and verify"):]
