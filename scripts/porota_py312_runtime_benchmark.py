@@ -47,6 +47,38 @@ def iol_native_vector():
             "identity_mismatch_rejected": True, "currency_mismatch_depth_rejected": True}
 
 
+# Artifact 17481764120 qualified a *binary snapshot* codec on these values.
+# The current native module is a sizing predicate only; the stdlib canonical
+# ASCII JSON bytes are the content authority (no snapshot codec restoration).
+# This separately versioned contract pins the present representation. The
+# historical fixture and its qualification digest remain unchanged.
+CANONICAL_NATIVE_DOMAIN = "STDLIB_CANONICAL_ASCII_SHA256_V1"
+CANONICAL_NATIVE_DIGESTS = (
+    "9b7c9f71c4b2b2453448c64a1ff320a4948f30b4befcb26ccd7b527d0ad8c67c",
+    "d64f397b7efb31c6144c8404d9fb2319c0afcd7d9642718e6f20b9d44c4895ff",
+    "7d788ab5d1b606041febe130953ae7daafe05ca38538dec4faf898b4238d3474",
+    "49a64717d5d4cb19952e6eac2946415cf6879adacf9908e7d872332d32c6e684",
+)
+CANONICAL_NATIVE_SHA256 = "ec230b5bb514041eb5e4dc3e3bccb431fba1f026656ceb9045fb541100d47002"
+
+
+def canonical_native_inputs():
+    """A fresh instance of each of the four qualified synthetic JSON values."""
+    return [{"actual":1},{"a":"ññ","b":[-10**100,0.0,1.25,True,None,"😀"]},{"nested":[{"x":"same","y":"same"}]*10},[1,2]]
+
+
+def canonical_native_vector():
+    from rc6_json_codec import _native_json_bound as n, FrozenJSONDict, _small_json_tree_python, canonical_ascii_chunks
+    assert n is not None, "NATIVE_FALLBACK_FORBIDDEN"
+    native=[]
+    for value in canonical_native_inputs():
+        assert n.is_small(value,FrozenJSONDict) == _small_json_tree_python(value)
+        encoded=b"".join(canonical_ascii_chunks(value))
+        assert encoded == json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False,default=str).encode("ascii")
+        native.append(hashlib.sha256(encoded).hexdigest())
+    return native
+
+
 def exercise(*, archive_sdk=False):
     import numpy as np
     import pandas as pd
@@ -87,15 +119,7 @@ def exercise(*, archive_sdk=False):
 
     from ta.momentum import RSIIndicator
     from ta.trend import EMAIndicator
-    from rc6_json_codec import _native_json_bound as n, FrozenJSONDict, _small_json_tree_python, canonical_ascii_chunks
-    assert n is not None, "NATIVE_FALLBACK_FORBIDDEN"
-    values=[{"actual":1},{"a":"ññ","b":[-10**100,0.0,1.25,True,None,"😀"]},{"nested":[{"x":"same","y":"same"}]*10},[1,2]]
-    native=[]
-    for v in values:
-        assert n.is_small(v,FrozenJSONDict) == _small_json_tree_python(v)
-        encoded=b"".join(canonical_ascii_chunks(v))
-        assert encoded == json.dumps(v,sort_keys=True,separators=(",",":"),allow_nan=False,default=str).encode("ascii")
-        native.append(hashlib.sha256(encoded).hexdigest())
+    native=canonical_native_vector()
     f=lambda x:float(x).hex()
     def calc():
         finance=[]
@@ -141,6 +165,7 @@ def exercise(*, archive_sdk=False):
         wall.append(time.perf_counter()-w);cpu.append(time.process_time()-c)
     return ({"status":"OFFHOST_SYNTHETIC_VECTOR_PASS","vector":first,
       "strict_finance_sha256":hashlib.sha256(encoded(first["finance"])).hexdigest(),
+      "native_digest_domain":CANONICAL_NATIVE_DOMAIN,
       "native_sha256":hashlib.sha256(encoded(first["native"])).hexdigest(),
       "synthetic_numerical_sha256":hashlib.sha256(encoded(first["numeric_values"])).hexdigest(),
       "wall_median_20_iterations_seconds":statistics.median(wall),"cpu_median_20_iterations_seconds":statistics.median(cpu),
@@ -158,7 +183,13 @@ def verify_semantics(actual, expected, *, archive_sdk=False):
         for name, v in {"ppi-client":"1.3.0", "signalrcoreppi":"0.9.2","requests-toolbelt":"1.0.0"}.items():
             assert importlib.metadata.version(name)==v
     av,ev=actual["vector"],expected["vector"]
-    for k in ("finance","native","broker_wire","aiops_labels","technical_flags"):
+    assert av["finance"]==ev["finance"], "PARITY_MISMATCH:finance"
+    # Historical snapshot hashes have no byte-comparability with canonical
+    # JSON. Both the ordered current values and their aggregate remain exact.
+    assert actual.get("native_digest_domain")==CANONICAL_NATIVE_DOMAIN, "PARITY_MISMATCH:native_domain"
+    assert type(av.get("native")) is list and tuple(av["native"])==CANONICAL_NATIVE_DIGESTS, "PARITY_MISMATCH:native"
+    assert actual.get("native_sha256")==CANONICAL_NATIVE_SHA256, "PARITY_MISMATCH:native_sha256"
+    for k in ("broker_wire","aiops_labels","technical_flags"):
         assert av[k]==ev[k], f"PARITY_MISMATCH:{k}"
     numbers=av["numeric_values"]; frozen=ev["numeric_values"]
     assert len(numbers)==len(frozen)
@@ -208,6 +239,8 @@ def main():
              "performance_scope":"OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY","python":actual["python"],
              "numpy":actual["numpy"],"scipy":actual["scipy"],"sklearn":actual["sklearn"],
              "msgpack_backend":actual["msgpack_backend"],
+             "native_digest_domain":actual["native_digest_domain"],
+             "native_sha256":actual["native_sha256"],
              "numeric_max_abs_delta":delta,
              "resources":{k:actual.get(k) if type(actual.get(k)) in (int,float) and math.isfinite(actual[k]) else None for k in base},
              **performance_diagnostic(actual,base)}

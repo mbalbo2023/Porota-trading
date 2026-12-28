@@ -1,5 +1,6 @@
 """The synthetic parity gate cannot certify or veto live market performance."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,9 +15,12 @@ REFERENCE=json.loads((ROOT / "tests/fixtures/rc6_py312_parity.json").read_text()
 
 
 def qualified(monkeypatch, *, archive_sdk=False):
-    """Same frozen vector in both scopes; only archive verifies SDK versions."""
+    """Historical non-native values and the separately pinned current native domain."""
     expected=REFERENCE["modern"]
     actual=deepcopy(expected)
+    actual["vector"]["native"]=list(benchmark.CANONICAL_NATIVE_DIGESTS)
+    actual["native_digest_domain"]=benchmark.CANONICAL_NATIVE_DOMAIN
+    actual["native_sha256"]=benchmark.CANONICAL_NATIVE_SHA256
     versions={"numpy":"2.5.5","scipy":"1.18.1","scikit-learn":"1.10.0","pandas":"2.3.3",
               "websocket-client":"1.0.0","msgpack":"1.0.2"}
     if archive_sdk:
@@ -27,6 +31,23 @@ def qualified(monkeypatch, *, archive_sdk=False):
         return versions[name]  # Active parity fails if it attempts a retired SDK lookup.
     monkeypatch.setattr(benchmark.importlib.metadata,"version",version)
     return actual,expected,looked_up,versions
+
+
+def test_current_native_inputs_match_canonical_json_contract(monkeypatch):
+    actual,expected,_,_=qualified(monkeypatch)
+    # Independent stdlib authority, not a clone of the historic native digest.
+    digests = [hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                allow_nan=False, default=str).encode("ascii")).hexdigest()
+               for value in benchmark.canonical_native_inputs()]
+    aggregate = hashlib.sha256(json.dumps(digests, separators=(",", ":")).encode("ascii")).hexdigest()
+    assert tuple(digests)==benchmark.CANONICAL_NATIVE_DIGESTS
+    assert aggregate==benchmark.CANONICAL_NATIVE_SHA256
+    assert digests!=expected["vector"]["native"]
+    assert aggregate!=expected["native_sha256"]
+    assert hashlib.sha256(json.dumps(expected["vector"]["native"], separators=(",", ":")).encode("ascii")).hexdigest()==expected["native_sha256"]
+    actual["vector"]["native"] = digests
+    actual["native_sha256"] = aggregate
+    assert benchmark.verify_semantics(actual,expected)==0
 
 
 @pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
@@ -70,6 +91,8 @@ def test_cross_runner_slowness_is_diagnostic_and_never_claims_live_pass(monkeypa
         assert not {"ppi-client","signalrcoreppi"} & set(looked_up)
     assert result["status"]==result["semantic_status"]=="PASS"
     assert result["numeric_max_abs_delta"]==0
+    assert result["native_digest_domain"]==benchmark.CANONICAL_NATIVE_DOMAIN
+    assert result["native_sha256"]==benchmark.CANONICAL_NATIVE_SHA256
     assert result["performance_scope"]=="OFFHOST_HISTORICAL_DIAGNOSTIC_ONLY"
     assert result["performance_diagnostic"]=="OUTSIDE_HISTORICAL_LIMITS"
     assert result["runtime_performance"]=="NO_VERIFICADO"
@@ -93,6 +116,35 @@ def test_semantic_mismatch_still_blocks(monkeypatch,mutate,archive_sdk):
     actual,expected,_,_=qualified(monkeypatch,archive_sdk=archive_sdk)
     mutate(actual)
     with pytest.raises(AssertionError):
+        benchmark.verify_semantics(actual,expected,archive_sdk=archive_sdk)
+
+
+@pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda x:x.pop("native_digest_domain"), "native_domain"),
+    (lambda x:x.update(native_digest_domain="HISTORICAL_BINARY_SNAPSHOT"), "native_domain"),
+    (lambda x:x["vector"].pop("native"), "native"),
+    (lambda x:x["vector"]["native"].pop(), "native"),
+    (lambda x:x["vector"]["native"].reverse(), "native"),
+    (lambda x:x["vector"]["native"].__setitem__(0,"0"*64), "native"),
+    (lambda x:x["vector"]["native"].__setitem__(0,True), "native"),
+    (lambda x:x.pop("native_sha256"), "native_sha256"),
+    (lambda x:x.update(native_sha256="0"*64), "native_sha256"),
+    (lambda x:x.update(native_sha256=None), "native_sha256"),
+])
+def test_current_native_exact_domain_and_hash_mutations_block(monkeypatch,mutate,reason,archive_sdk):
+    actual,expected,_,_=qualified(monkeypatch,archive_sdk=archive_sdk)
+    mutate(actual)
+    with pytest.raises(AssertionError, match="PARITY_MISMATCH:"+reason+"$"):
+        benchmark.verify_semantics(actual,expected,archive_sdk=archive_sdk)
+
+
+@pytest.mark.parametrize("archive_sdk", [False, True], ids=["active-sdk-absent", "archival-overlay"])
+def test_historical_snapshot_vector_is_not_current_canonical_json(monkeypatch,archive_sdk):
+    actual,expected,_,_=qualified(monkeypatch,archive_sdk=archive_sdk)
+    actual["vector"]["native"]=deepcopy(expected["vector"]["native"])
+    actual["native_sha256"]=expected["native_sha256"]
+    with pytest.raises(AssertionError, match="PARITY_MISMATCH:native$"):
         benchmark.verify_semantics(actual,expected,archive_sdk=archive_sdk)
 
 
