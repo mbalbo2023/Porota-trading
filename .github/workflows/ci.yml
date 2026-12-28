@@ -410,7 +410,7 @@ jobs:
         id: cp311-wheel-observation
         timeout-minutes: 6
         continue-on-error: true
-        run: /usr/bin/python3.12 -B -m scripts.rc6_control_ci_wheel_acquisition --output "$RUNNER_TEMP/rc6-cp311-wheel-observation.json"
+        run: /usr/bin/python3.12 -B -m scripts.rc6_control_ci_wheel_acquisition --observe-abi --output "$RUNNER_TEMP/rc6-cp311-wheel-observation.json"
       - name: Preserve non-authorizing CP311 wheel observation
         if: ${{ always() && steps.cp311-wheel-observation.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

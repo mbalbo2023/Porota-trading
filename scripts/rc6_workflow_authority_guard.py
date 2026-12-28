@@ -165,6 +165,15 @@ P0AB_MEASUREMENT_PATHS = (
     "tests/test_rc6_resolute_signed_toolchain_observation.py",
 )
 
+# Immutable successor of the reviewed measurement/source HOLD revisions.
+MEASUREMENT_SUCCESSOR = "source_hold_hosted_measurement_successor_20261228"
+MEASUREMENT_SUCCESSOR_SHA256 = "2f60c3a3bd389d37ade8d8bc6ca6f17bbfe04063bd0349dffba5cf43b81941ef"
+MEASUREMENT_SUCCESSOR_PATHS = (
+    "scripts/rc6_control_ci_wheel_acquisition.py",
+    "scripts/rc6_r163_trusted_postrun_byte_audit.py",
+)
+
+
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 LOCAL_BINDING_NAME = "rc6-security-local-provider-binding-readonly.yml"
 LOCAL_BINDING_ROLE = "LOCAL_PROVIDER_BINDING_ONLY_HOLD"
@@ -812,7 +821,7 @@ def _control_custody_observation_contract(doc):
                  "timeout-minutes": minutes, "continue-on-error": True,
                  **({"env": {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}} if kind == "asset" else {}),
                  "run": '/usr/bin/python3.12 -B -m scripts.' + module +
-                        (' --inspect-archive --archive-layout-v2 --authenticated-metadata' if kind == 'asset' else '') +
+                        (' --inspect-archive --archive-layout-v2 --authenticated-metadata' if kind == 'asset' else ' --observe-abi') +
                         ' --output "$RUNNER_TEMP/' + filename + '"'},
                 {"name": "Preserve non-authorizing CP311 " + kind + " observation",
                  "if": "${{ always() && steps." + stem + ".outcome != 'skipped' }}",
@@ -1095,10 +1104,27 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             "TOOLCHAIN_MEASUREMENT_EXTENSION_INVALID")
     measurement_pins = _p0ab_effective_pins(manifest, toolchain["files_sha256"], "measurement",
                                            P0AB_MEASUREMENT_PATHS, TOOLCHAIN_MEASUREMENT_REVISION_SHA256)
+    measurement_successor = manifest.get(MEASUREMENT_SUCCESSOR)
+    require(isinstance(measurement_successor, dict)
+            and _digest_rows(measurement_successor) == MEASUREMENT_SUCCESSOR_SHA256
+            and measurement_successor.get("schema") == "rc6.hold-hosted-measurement-successor.v1"
+            and measurement_successor.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and measurement_successor.get("role") == "PROTECTED_MAIN_STATIC_WHEEL_ABI_AND_CONFIGURED_ACQUISITION_HOLD"
+            and all(measurement_successor.get(k) is False for k in
+                    ("automatic_go", "release_authority", "guest_access"))
+            and measurement_successor.get("previous_measurement_revision_sha256") == P0AB_SOURCE_REVISION_SHA256
+            and measurement_successor.get("previous_post_probe_revision_sha256") == POST_PROBE_REVISION_SHA256
+            and measurement_successor.get("previous_ci_sha256") == toolchain["current_ci_sha256"]
+            and set(measurement_successor.get("previous_sha256", {})) == set(MEASUREMENT_SUCCESSOR_PATHS)
+            and set(measurement_successor.get("current_sha256", {})) == set(MEASUREMENT_SUCCESSOR_PATHS)
+            and all(measurement_successor["previous_sha256"][p] == measurement_pins[p]
+                    for p in MEASUREMENT_SUCCESSOR_PATHS),
+            "MEASUREMENT_SUCCESSOR_INVALID")
+    measurement_pins.update(measurement_successor["current_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
-    replacements["ci.yml"] = toolchain["current_ci_sha256"]
+    replacements["ci.yml"] = measurement_successor["current_ci_sha256"]
     identity = manifest.get(PROMOTE_IDENTITY_REVISION)
     require(isinstance(identity, dict) and _digest_rows(identity) == PROMOTE_IDENTITY_REVISION_SHA256
             and identity.get("schema") == "rc6.hold-promote-identity-pin-revision.v1"

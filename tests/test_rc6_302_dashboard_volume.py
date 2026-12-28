@@ -199,3 +199,32 @@ def test_301_scale_census_reaches_dashboard_with_exact_counts_and_digest(tmp_pat
             "SELECT prepared_sha256,published_sha256 FROM scalping_audit_publications WHERE run_id=?",
             (report["coverage"]["continuation"]["run_id"],)).fetchone()
     assert prepared == published == result["sha256"] == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_detail_coverage_cannot_stop_at_six_full_tables(monkeypatch, expired):
+    """Seven visible tables with ten rows each; all 70 must be clicked."""
+    api = SimpleNamespace(Error=TimeoutError, TimeoutError=TimeoutError)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+    from scripts.porota_actions_host import dashboard_table_details_complete
+    page, buttons, button, dialog = Mock(), Mock(), Mock(), Mock()
+    page.locator.side_effect = [buttons] + [dialog] * 70
+    targets = [f"row-{i}-dialog" for i in range(70)]
+    buttons.evaluate_all.return_value = {"targets": targets,
+        "tables": [{"rows": 10, "triggers": 10, "invalid_rows": 0} for _ in range(7)],
+        "unscoped_rows": 0, "other_tables": 0}
+    buttons.nth.return_value = button
+    button.evaluate.side_effect = [result for _ in range(70) for result in
+        (dict(layout=True, fields=True, label=True, dailyRisk=False), True)]
+    dialog.evaluate.return_value = {"total": 0, "explained": 0, "unexplained": 0,
+        "reason_types": {}, "unexplained_fields": {}}
+    result = visual.audit_row_details(page, -1 if expired else float("inf"))
+    assert result["available"] == 70
+    if expired:
+        assert button.click.call_count == 0
+        assert result["first_failure"]["reason"] == "DEADLINE"
+        assert not dashboard_table_details_complete(result)
+        return
+    assert button.click.call_count == 70
+    assert dashboard_table_details_complete(result)
+    assert [call.args[0] for call in buttons.nth.call_args_list] == list(range(70))

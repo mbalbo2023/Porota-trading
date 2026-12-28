@@ -862,6 +862,8 @@ def test_control_custody_observation_exact_protected_main_only():
     job = doc["jobs"]["control-custody-observation"]
     assert " --inspect-archive --archive-layout-v2 --authenticated-metadata " in job["steps"][1]["run"]
     assert "--archive-layout-v2" not in job["steps"][3]["run"]
+    assert " --observe-abi " in job["steps"][3]["run"]
+    assert "--observe-abi" not in job["steps"][1]["run"]
 
 
 @pytest.mark.parametrize("mutant", ["unprotected", "new-runner-on-product", "credentials", "run-tool",
@@ -903,7 +905,8 @@ def test_resolute_observation_cannot_expand_source_hold(mutant):
 @pytest.mark.parametrize("mutant", ["unprotected", "credentials", "host-environment",
                                    "upload-directory", "install", "alter-ref", "aggregate-authority",
                                    "metadata-token-on-wheel", "metadata-token-job-wide", "metadata-token-missing",
-                                   "metadata-option-missing", "layout-v2-option-missing", "layout-v2-option-on-wheel", "extra-permission"])
+                                   "metadata-option-missing", "layout-v2-option-missing", "layout-v2-option-on-wheel",
+                                   "abi-option-missing", "abi-option-on-asset", "extra-permission"])
 def test_control_custody_observer_boundary_rejects_mutation(mutant):
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     job = doc["jobs"]["control-custody-observation"]
@@ -931,6 +934,10 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
         job["steps"][1]["run"] = job["steps"][1]["run"].replace(" --archive-layout-v2", "")
     elif mutant == "layout-v2-option-on-wheel":
         job["steps"][3]["run"] = job["steps"][3]["run"] + " --archive-layout-v2"
+    elif mutant == "abi-option-missing":
+        job["steps"][3]["run"] = job["steps"][3]["run"].replace(" --observe-abi", "")
+    elif mutant == "abi-option-on-asset":
+        job["steps"][1]["run"] += " --observe-abi"
     elif mutant == "extra-permission":
         job["permissions"]["actions"] = "write"
     else:
@@ -1036,3 +1043,21 @@ def test_direct_namespace_diagnostic_is_not_release_authority(repo):
     assert guard.verify(repo)['automatic_go'] is False
     (repo / guard.DIRECT_NAMESPACE_SCRIPT).write_text('# changed provider-pinned source\n')
     check_red(repo, 'DIRECT_NAMESPACE_BYTES_DRIFT')
+
+
+@pytest.mark.parametrize("mutant", ["missing", "authority", "previous", "wheel_bytes", "r163_bytes"])
+def test_measurement_successor_preserves_hold_chain(repo, mutant):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    if mutant == "missing":
+        del manifest[guard.MEASUREMENT_SUCCESSOR]
+    elif mutant == "authority":
+        manifest[guard.MEASUREMENT_SUCCESSOR]["release_authority"] = True
+    elif mutant == "previous":
+        manifest[guard.MEASUREMENT_SUCCESSOR]["previous_ci_sha256"] = "0" * 64
+    else:
+        path = repo / guard.MEASUREMENT_SUCCESSOR_PATHS[0 if mutant == "wheel_bytes" else 1]
+        path.write_bytes(path.read_bytes() + b" ")
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match="MEASUREMENT_SUCCESSOR_INVALID|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
+        guard.verify(repo)

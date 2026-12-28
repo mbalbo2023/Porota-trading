@@ -1,16 +1,18 @@
-"""Pure proposed configured-main Promote V2 evidence comparison; never admit.
+"""Proposed configured-main Promote V2 acquisition/comparison; never admit.
 
 The caller must independently acquire protected-main Git/Actions metadata,
 trusted topology and artifact pins; measure the downloaded archive in a
 trusted process; and obtain release.json from those exact bytes with the
 existing release byte verifier. The pure comparison does none of those
 operations; an additive held wrapper can now verify a private local snapshot
-of downloaded bytes. Neither acquires or authenticates external trust pins.
+of downloaded bytes. An additive HOLD-only REST acquisition can observe independently pinned metadata and
+stream the release ZIP once. None acquires or authenticates external trust pins.
 It is intentionally not wired to the held release workflows or the v1 download
 path. Matching supplied observations never establishes authority.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 from pathlib import Path
@@ -136,7 +138,7 @@ def _consumer(workflow_source, jobs, job_id):
     return consumer
 
 
-def _artifact(expected, trust, listing, artifact, observation, consumer):
+def _artifact_metadata(expected, trust, listing, artifact, consumer):
     name = "porota-predeploy-v2-" + expected["candidate_sha"]
     # Existing selector proves complete/unambiguous bounded listing. Unlike
     # the small control receipt, a release ZIP may legitimately exceed 64 MiB;
@@ -165,6 +167,9 @@ def _artifact(expected, trust, listing, artifact, observation, consumer):
     _require(stamp(consumer["started_at"]) < stamp(artifact["created_at"])
              <= stamp(artifact["updated_at"]) <= stamp(consumer["completed_at"]),
              "ARTIFACT_CONSUMER_WINDOW")
+
+
+def _archive_observation(artifact, observation):
     _require(type(observation) is dict and set(observation) == {"size_in_bytes", "digest"}
              and type(observation["size_in_bytes"]) is int
              and observation["size_in_bytes"] == artifact["size_in_bytes"]
@@ -213,7 +218,8 @@ def verify_configured_promote_evidence(*, expected, trust, plan, workflow_source
             run=run, attempt=attempt, jobs=jobs, observation_phase="POST_CONSUMER")
         _main_lineage(expected, trust, main_ref, commits, comparison)
         consumer = _consumer(workflow_source, jobs, observed["role_job_ids"]["CONSUMER"])
-        _artifact(expected, trust, artifact_listing, artifact, archive_observation, consumer)
+        _artifact_metadata(expected, trust, artifact_listing, artifact, consumer)
+        _archive_observation(artifact, archive_observation)
         doc = _release_manifest(release_json, expected, trust)
         return {"schema": SCHEMA, "status": "CONFIGURED_PROMOTE_EVIDENCE_MATCH_ONLY",
                 "dispatch_main_sha": trust["topology"]["main_sha"],
@@ -250,43 +256,100 @@ def _snapshot_archive(source, snapshot, trust):
         _require(observed.st_size == expected_size, "ARCHIVE_SIZE")
         digest = hashlib.sha256()
         remaining = expected_size
-        with snapshot.open("xb") as target:
-            while remaining:
-                block = reader.read(min(remaining, 1024 * 1024))
-                _require(bool(block), "ARCHIVE_SIZE")
-                target.write(block)
-                digest.update(block)
-                remaining -= len(block)
-            _require(not reader.read(1), "ARCHIVE_SIZE")
+        while remaining:
+            block = reader.read(min(remaining, 1024 * 1024))
+            _require(bool(block), "ARCHIVE_SIZE")
+            _require(snapshot.write(block) == len(block), "ARCHIVE_SIZE")
+            digest.update(block)
+            remaining -= len(block)
+        _require(not reader.read(1), "ARCHIVE_SIZE")
     observed_digest = "sha256:" + digest.hexdigest()
     _require(observed_digest == trust["artifact_digest"], "ARCHIVE_DIGEST")
+    snapshot.flush()
+    snapshot.seek(0)
     return {"size_in_bytes": expected_size, "digest": observed_digest}
 
 
-def _inspect_archive_manifest(snapshot, expected, trust, max_extracted_bytes):
+def _measure_download(snapshot, trust):
+    """Independently measure the same private streamed file, never client claims."""
+    snapshot.flush()
+    _require(os.fstat(snapshot.fileno()).st_size == trust["artifact_size_bytes"], "ARCHIVE_SIZE")
+    snapshot.seek(0)
+    digest = hashlib.file_digest(snapshot, "sha256").hexdigest()
+    _require("sha256:" + digest == trust["artifact_digest"], "ARCHIVE_DIGEST")
+    snapshot.seek(0)
+    return {"size_in_bytes": trust["artifact_size_bytes"], "digest": "sha256:" + digest}
+
+
+def _inspect_archive_manifest(zipped, expected, trust, max_extracted_bytes):
     """Bound extraction using the independently pinned exact manifest bytes."""
+    entries = zipped.infolist()
+    _require(len(entries) == len(release.MEMBERS) + 1
+             and {entry.filename for entry in entries} == release.MEMBERS | {"release.json"},
+             "ARCHIVE_MEMBER_SET")
+    for entry in entries:
+        mode = entry.external_attr >> 16
+        _require(entry.orig_filename == entry.filename and not entry.is_dir()
+                 and stat.S_IFMT(mode) in {0, stat.S_IFREG}, "ARCHIVE_MEMBER_TYPE")
+    by_name = {entry.filename: entry for entry in entries}
+    manifest_entry = by_name["release.json"]
+    _require(0 < manifest_entry.file_size <= MAX_RELEASE_JSON, "ARCHIVE_MANIFEST_SIZE")
+    with zipped.open(manifest_entry) as source:
+        raw = source.read(MAX_RELEASE_JSON + 1)
+    _require(len(raw) == manifest_entry.file_size, "ARCHIVE_MANIFEST_SIZE")
+    manifest = _release_manifest(raw, expected, trust)
+    total = len(raw)
+    for name, row in manifest["members"].items():
+        _require(by_name[name].file_size == row["bytes"], "ARCHIVE_MEMBER_SIZE")
+        total += row["bytes"]
+    _require(total <= max_extracted_bytes, "ARCHIVE_EXTRACTION_BUDGET")
+    return raw
+
+
+def _extract_snapshot(zipped, destination):
+    """Extract only the already inspected, fixed regular members of this ZIP."""
+    destination.mkdir(mode=0o700)
+    for entry in zipped.infolist():
+        with zipped.open(entry) as source, (destination / entry.filename).open("xb") as target:
+            remaining = entry.file_size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                _require(bool(chunk) and len(chunk) <= remaining, "ARCHIVE_MEMBER_VERIFICATION")
+                _require(target.write(chunk) == len(chunk), "ARCHIVE_MEMBER_VERIFICATION")
+                remaining -= len(chunk)
+            _require(not source.read(1), "ARCHIVE_MEMBER_VERIFICATION")
+
+
+def _verify_snapshot(snapshot, destination, repository, max_extracted_bytes,
+                     observation, expected, trust, inputs):
+    """Open one private, already measured ZIP once; compare, extract and verify."""
     with zipfile.ZipFile(snapshot) as zipped:
-        entries = zipped.infolist()
-        _require(len(entries) == len(release.MEMBERS) + 1
-                 and {entry.filename for entry in entries} == release.MEMBERS | {"release.json"},
-                 "ARCHIVE_MEMBER_SET")
-        for entry in entries:
-            mode = entry.external_attr >> 16
-            _require(entry.orig_filename == entry.filename and not entry.is_dir()
-                     and stat.S_IFMT(mode) in {0, stat.S_IFREG}, "ARCHIVE_MEMBER_TYPE")
-        by_name = {entry.filename: entry for entry in entries}
-        manifest_entry = by_name["release.json"]
-        _require(0 < manifest_entry.file_size <= MAX_RELEASE_JSON, "ARCHIVE_MANIFEST_SIZE")
-        with zipped.open(manifest_entry) as source:
-            raw = source.read(MAX_RELEASE_JSON + 1)
-        _require(len(raw) == manifest_entry.file_size, "ARCHIVE_MANIFEST_SIZE")
-        manifest = _release_manifest(raw, expected, trust)
-        total = len(raw)
-        for name, row in manifest["members"].items():
-            _require(by_name[name].file_size == row["bytes"], "ARCHIVE_MEMBER_SIZE")
-            total += row["bytes"]
-        _require(total <= max_extracted_bytes, "ARCHIVE_EXTRACTION_BUDGET")
-        return raw
+        raw = _inspect_archive_manifest(zipped, expected, trust, max_extracted_bytes)
+        # Metadata/lineage/manifest pins must agree before extracting large members.
+        result = verify_configured_promote_evidence(expected=expected, trust=trust,
+                    archive_observation=observation, release_json=raw, **inputs)
+        try:
+            _extract_snapshot(zipped, destination)
+            _require((destination / "release.json").read_bytes() == raw, "ARCHIVE_MANIFEST_CHANGED")
+            release.verify_release(destination, expected_sha=expected["candidate_sha"],
+                expected_tree=expected["candidate_tree_sha"], expected_image_id=result["image_id"],
+                repository=repository)
+        except PromoteEvidenceHold:
+            raise
+        except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError,
+                zipfile.BadZipFile, RuntimeError, KeyError, TypeError, OverflowError, EOFError):
+            raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_MEMBER_VERIFICATION") from None
+    # No authority, independent same-run control receipt nor physical custody.
+    return {**result, "status": "CONFIGURED_PROMOTE_ARCHIVE_BYTES_MATCH_ONLY",
+            "archive_bytes_verified": True}
+
+
+def _archive_repository(repository, max_extracted_bytes):
+    _require(_positive(max_extracted_bytes), "ARCHIVE_EXTRACTION_BUDGET")
+    _require(repository is not None, "REPOSITORY_REQUIRED")
+    repository = Path(repository)
+    _require(repository.is_dir() and not repository.is_symlink(), "REPOSITORY_REQUIRED")
+    return repository
 
 
 def verify_configured_promote_archive(*, archive_path, repository, max_extracted_bytes,
@@ -294,54 +357,131 @@ def verify_configured_promote_archive(*, archive_path, repository, max_extracted
                                       jobs, main_ref, commits, comparison, artifact_listing, artifact):
     """Verify actual downloaded ZIP+release bytes against external V2 pins under HOLD.
 
-    `archive_path` is a downloaded, externally authenticated acquisition candidate;
-    `repository` is a trusted local Git object store containing the candidate SHA;
-    `max_extracted_bytes` is an explicit caller-approved resource ceiling. This
-    function acquires no credentials, REST observations, pins, or external custody.
-    It reads a bounded private snapshot and removes all temporary files, never
-    loads a Docker image, extracts a runtime source tree or invokes host operation.
-    The two existing verifiers check the same immutable snapshot and candidate
-    source tree. Archive byte matching is distinct from independent same-run
-    evidence (including authenticated control receipt), which remains unverified.
+    The existing local-file adapter copies exact externally pinned source bytes
+    once into an anonymous private snapshot. The same open ZIP is inspected,
+    extracted and verified. All temporary files are removed. No source/runtime
+    extraction, image load, external authority or host operation.
     """
-    from scripts import porota_actions_release as actions_release
     try:
         _trust(trust)
-        _require(_positive(max_extracted_bytes), "ARCHIVE_EXTRACTION_BUDGET")
-        _require(repository is not None, "REPOSITORY_REQUIRED")
-        repository = Path(repository)
-        _require(repository.is_dir() and not repository.is_symlink(), "REPOSITORY_REQUIRED")
+        repository = _archive_repository(repository, max_extracted_bytes)
+        inputs = dict(plan=plan, workflow_source=workflow_source, run=run, attempt=attempt,
+                      jobs=jobs, main_ref=main_ref, commits=commits, comparison=comparison,
+                      artifact_listing=artifact_listing, artifact=artifact)
         with tempfile.TemporaryDirectory(prefix="rc6-configured-promote-verify-") as tmp:
             root = Path(tmp)
-            snapshot = root / "artifact.zip"
-            observation = _snapshot_archive(archive_path, snapshot, trust)
-            raw = _inspect_archive_manifest(snapshot, expected, trust, max_extracted_bytes)
-            # Compare all external run/role/lineage/manifest pins before unpacking
-            # large members, so stale or unrelated input cannot proceed to extraction.
-            result = verify_configured_promote_evidence(expected=expected, trust=trust, plan=plan,
-                workflow_source=workflow_source, run=run, attempt=attempt, jobs=jobs,
-                main_ref=main_ref, commits=commits, comparison=comparison,
-                artifact_listing=artifact_listing, artifact=artifact,
-                archive_observation=observation, release_json=raw)
-            destination = root / "release"
-            try:
-                actions_release.extract_artifact(snapshot, destination, observation["digest"])
-                _require((destination / "release.json").read_bytes() == raw,
-                         "ARCHIVE_MANIFEST_CHANGED")
-                release.verify_release(destination, expected_sha=expected["candidate_sha"],
-                    expected_tree=expected["candidate_tree_sha"], expected_image_id=result["image_id"],
-                    repository=repository)
-            except PromoteEvidenceHold:
-                raise
-            except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError,
-                    zipfile.BadZipFile, RuntimeError, KeyError, TypeError, OverflowError, EOFError):
-                raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_MEMBER_VERIFICATION") from None
-            # Only the actual byte observation is now true. No operational
-            # authority, trusted provenance or authenticated same-run link is asserted.
-            return {**result, "status": "CONFIGURED_PROMOTE_ARCHIVE_BYTES_MATCH_ONLY",
-                    "archive_bytes_verified": True}
+            with tempfile.TemporaryFile(dir=root, mode="w+b") as snapshot:
+                observation = _snapshot_archive(archive_path, snapshot, trust)
+                return _verify_snapshot(snapshot, root / "release", repository, max_extracted_bytes,
+                                        observation, expected, trust, inputs)
     except PromoteEvidenceHold:
         raise
     except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile):
         raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ARCHIVE_OBSERVATION_REJECTED") from None
+
+
+def _acquisition_paths(expected, trust, plan):
+    """Validate external identity before constructing any authenticated REST path."""
+    pins = trust["topology"]
+    common = {"main_sha", "main_tree_sha", "workflow_id", "workflow_blob_sha",
+              "workflow_sha256", "plan_sha256"}
+    _require(type(pins) is dict and set(pins) == common | {"schema", "identity", "role_job_ids"}
+             and pins["schema"] == topology.CONTROL_TOPOLOGY_V2_TRUST_SCHEMA
+             and type(expected) is dict and pins["identity"] == expected
+             and type(pins["role_job_ids"]) is dict
+             and set(pins["role_job_ids"]) == set(topology.CONTROL_TOPOLOGY_V2_NAMES)
+             and all(_positive(value) for value in pins["role_job_ids"].values())
+             and len(set(pins["role_job_ids"].values())) == len(pins["role_job_ids"]),
+             "EXTERNAL_TOPOLOGY_PIN_REQUIRED")
+    topology._same_run_expected(plan, expected, {**{key: pins[key] for key in common},
+                                "consumer_job_id": pins["role_job_ids"]["CONSUMER"]})
+    _require(expected["run_attempt"] == 1 and _positive(expected["run_id"])
+             and _positive(pins["workflow_id"]), "EXTERNAL_TOPOLOGY_PIN_REQUIRED")
+    prefix = "/repos/" + rest.REPOSITORY
+    candidate, dispatch, promoted = expected["candidate_sha"], pins["main_sha"], trust["promotion_main_sha"]
+    run_path = f"{prefix}/actions/runs/{expected['run_id']}"
+    attempt_path = f"{run_path}/attempts/{expected['run_attempt']}"
+    return {"main": prefix + "/git/ref/heads/main",
+            "dispatch_commit": f"{prefix}/git/commits/{dispatch}",
+            "candidate_commit": f"{prefix}/git/commits/{candidate}",
+            "promotion_commit": f"{prefix}/git/commits/{promoted}",
+            "workflow": f"{prefix}/actions/workflows/{pins['workflow_id']}",
+            "workflow_source": f"{prefix}/contents/{topology.CONTROL_WORKFLOW}?ref={dispatch}",
+            "plan_source": f"{prefix}/contents/{topology.POLICY}?ref={candidate}",
+            "comparison": f"{prefix}/compare/{candidate}...{promoted}",
+            "run": run_path, "attempt": attempt_path, "jobs": attempt_path + "/jobs?per_page=100",
+            "artifact_listing": run_path + "/artifacts?per_page=100",
+            "artifact": f"{prefix}/actions/artifacts/{trust['artifact_id']}"}
+
+
+def _acquired_inputs(observed, expected, trust, plan):
+    pins = trust["topology"]
+    workflow = observed["workflow"]
+    _require(type(workflow) is dict and type(workflow.get("id")) is int
+             and workflow["id"] == pins["workflow_id"] and workflow.get("state") == "active"
+             and workflow.get("name") == topology.CONTROL_WORKFLOW_NAME
+             and workflow.get("path") == topology.CONTROL_WORKFLOW, "WORKFLOW_IDENTITY")
+    workflow_source = topology._contents_bytes(observed["workflow_source"], topology.CONTROL_WORKFLOW)
+    _require(observed["workflow_source"]["sha"] == pins["workflow_blob_sha"]
+             and hashlib.sha256(workflow_source).hexdigest() == pins["workflow_sha256"], "WORKFLOW_PIN")
+    plan_source = topology._contents_bytes(observed["plan_source"], topology.POLICY)
+    _require(topology.canonical_digest(rest.load_unique_json(plan_source)) == pins["plan_sha256"],
+             "PLAN_PIN")
+    inputs = {"plan":plan, "workflow_source":workflow_source, "run":observed["run"],
+              "attempt":observed["attempt"], "jobs":observed["jobs"], "main_ref":observed["main"],
+              "commits": {key:observed[key + "_commit"] for key in ("dispatch","candidate","promotion")},
+              "comparison":observed["comparison"], "artifact_listing":observed["artifact_listing"],
+              "artifact":observed["artifact"]}
+    # Refuse unreviewed topology, changed main, stale/foreign run/artifact BEFORE downloading.
+    matched = topology.verify_same_run_topology_v2(plan=plan, expected=expected, trust=pins,
+                    workflow_source=workflow_source, run=inputs["run"], attempt=inputs["attempt"],
+                    jobs=inputs["jobs"], observation_phase="POST_CONSUMER")
+    _main_lineage(expected, trust, inputs["main_ref"], inputs["commits"], inputs["comparison"])
+    consumer = _consumer(workflow_source, inputs["jobs"], matched["role_job_ids"]["CONSUMER"])
+    _artifact_metadata(expected, trust, inputs["artifact_listing"], inputs["artifact"], consumer)
+    return inputs
+
+
+def acquire_configured_promote_archive(*, client, repository, max_archive_bytes, max_extracted_bytes,
+                                       expected, trust, plan):
+    """Observe configured V2 using R163 REST + one private streamed ZIP, HOLD only.
+
+    The caller must be independently reviewed and provide external trust pins;
+    this function does not authenticate that caller or acquire such pins.
+    No credential handling beyond the supplied R163 client, no v1 download
+    receipt, no source bundle extraction/transfer, no control receipt or GO.
+    """
+    try:
+        _trust(trust)
+        _require(_positive(max_archive_bytes) and trust["artifact_size_bytes"] <= max_archive_bytes,
+                 "ARCHIVE_DOWNLOAD_BUDGET")
+        repository = _archive_repository(repository, max_extracted_bytes)
+        paths = _acquisition_paths(expected, trust, plan)
+        # Deduplicate equal commit paths without conflating role identities.
+        by_path = {path:copy.deepcopy(client.get_json(path)) for path in dict.fromkeys(paths.values())}
+        # A type-sensitive immutable JSON fingerprint also rejects bool/int
+        # equality and prevents shared mutable client objects changing the baseline.
+        fingerprints = {path:topology.canonical_digest(value) for path,value in by_path.items()}
+        observed = {key:by_path[path] for key,path in paths.items()}
+        inputs = _acquired_inputs(observed, expected, trust, plan)
+        with tempfile.TemporaryDirectory(prefix="rc6-configured-promote-acquire-") as tmp:
+            root = Path(tmp)
+            with tempfile.TemporaryFile(dir=root, mode="w+b") as snapshot:
+                client.download_zip_into(trust["artifact_id"], snapshot,
+                    expected_size=trust["artifact_size_bytes"], max_bytes=max_archive_bytes)
+                observation = _measure_download(snapshot, trust)
+                result = _verify_snapshot(snapshot, root / "release", repository, max_extracted_bytes,
+                                          observation, expected, trust, inputs)
+        # Reobserve every authenticated REST row after byte verification, with
+        # mutable run, attempt and current main last. No silent stale fallback.
+        final = [path for path in by_path if path not in {paths["run"], paths["attempt"], paths["main"]}]
+        final.extend((paths["attempt"], paths["run"], paths["main"]))
+        _require(all(topology.canonical_digest(client.get_json(path)) == fingerprints[path]
+                     for path in final), "REST_RACE")
+        return result
+    except PromoteEvidenceHold:
+        raise
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
+            RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile):
+        raise PromoteEvidenceHold("CONFIGURED_PROMOTE_ACQUISITION_REJECTED") from None

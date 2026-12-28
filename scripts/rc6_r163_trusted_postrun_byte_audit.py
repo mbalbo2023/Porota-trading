@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import io
@@ -30,6 +31,7 @@ import stat
 import struct
 import sys
 import tarfile
+import time
 from typing import Any, Mapping
 import urllib.error
 import urllib.parse
@@ -1499,30 +1501,73 @@ class GitHubReadOnlyREST:
             _red("GITHUB_REST_JSON_RED")
         return result
 
-    def get_zip(self, artifact_id: int) -> bytes:
+    @contextmanager
+    def _zip_response(self, artifact_id: int):
+        """One API response or one allowlisted signed redirect; never forward bearer."""
         if not _positive(artifact_id):
             _red("EXPECTED_ARTIFACT_INVALID")
         endpoint = f"/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip"
         try:
-            with self._opener.open(self._api_request(endpoint), timeout=30) as response:
-                # The GitHub REST contract normally returns a 302 to a
-                # temporary authenticated storage URL; direct 200 is safe too.
-                return self._read(response, limit=MAX_ZIP_BYTES)
+            response = self._opener.open(self._api_request(endpoint), timeout=30)
         except urllib.error.HTTPError as redirect:
             if redirect.code != 302:
                 _red("GITHUB_ZIP_HTTP_RED")
             location = redirect.headers.get("Location")
             if not allowed_storage_redirect(location):
                 _red("GITHUB_ZIP_REDIRECT_UNSAFE")
+        else:
+            with response:
+                yield response
+            return
+        # A REST-issued signed URL authorizes bytes but never gets the token.
+        # _NoRedirect blocks further redirections, including token leakage.
+        request = urllib.request.Request(
+            location, headers={"User-Agent": "rc6-r163-trusted-main-readonly"})
+        with self._opener.open(request, timeout=60) as response:
+            yield response
+
+    def get_zip(self, artifact_id: int) -> bytes:
+        """Existing small receipt path remains limited to MAX_ZIP_BYTES."""
+        try:
+            with self._zip_response(artifact_id) as response:
+                return self._read(response, limit=MAX_ZIP_BYTES)
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             raise PostrunEvidenceRed("GITHUB_ZIP_HTTP_RED") from exc
-        # A REST-issued signed URL authorizes bytes, but never receives the
-        # bearer token. All other redirects are blocked by _NoRedirect.
+
+    def download_zip_into(self, artifact_id: int, target, *, expected_size: int,
+                          max_bytes: int, max_seconds: int = 900) -> None:
+        """Stream a large release to a caller-owned private empty file.
+
+        Both byte budget and exact size are independently supplied by the
+        caller. This transport checks length only; caller must independently
+        hash and verify the private snapshot. No filesystem path is opened by
+        this client; no extraction, authorization or custody is implied.
+        """
+        if (not _positive(expected_size) or not _positive(max_bytes)
+                or not 0 < expected_size <= max_bytes < 2**63
+                or not _positive(max_seconds) or max_seconds > 3600):
+            _red("GITHUB_ZIP_STREAM_BUDGET")
         try:
-            request = urllib.request.Request(
-                location, headers={"User-Agent": "rc6-r163-trusted-main-readonly"})
-            with self._opener.open(request, timeout=60) as response:
-                return self._read(response, limit=MAX_ZIP_BYTES)
+            if target.tell() != 0 or target.seek(0, os.SEEK_END) != 0:
+                _red("GITHUB_ZIP_STREAM_TARGET")
+            target.seek(0)
+            deadline = time.monotonic() + max_seconds
+            with self._zip_response(artifact_id) as response:
+                if response.status != 200:
+                    _red("GITHUB_ZIP_HTTP_RED")
+                remaining = expected_size
+                while remaining:
+                    if time.monotonic() >= deadline:
+                        _red("GITHUB_ZIP_STREAM_BUDGET")
+                    block = response.read(min(remaining, 1024 * 1024))
+                    if not block or len(block) > remaining:
+                        _red("GITHUB_ZIP_STREAM_SIZE")
+                    if target.write(block) != len(block):
+                        _red("GITHUB_ZIP_STREAM_TARGET")
+                    remaining -= len(block)
+                if response.read(1) or time.monotonic() >= deadline:
+                    _red("GITHUB_ZIP_STREAM_SIZE")
+                target.flush()
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             raise PostrunEvidenceRed("GITHUB_ZIP_HTTP_RED") from exc
 

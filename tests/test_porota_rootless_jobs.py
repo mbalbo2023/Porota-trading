@@ -229,6 +229,7 @@ class DispatcherTests(unittest.TestCase):
                                              manager=self.manager)
             self.assertEqual(collector["exit_code"], 0)
 
+    @frozen_scheduler_time("2026-12-28T14:10:00+00:00")
     def test_existing_iol_health_revalidates_only_when_technical_retry_is_due(self):
         self.current.update(market_provider="IOL_REST", database={"real_orders_sent": 0})
         source = self.identity.state / "releases" / self.current["source_sha"] / "source"
@@ -264,6 +265,47 @@ class DispatcherTests(unittest.TestCase):
                                      verify_rest=True)
             self.assertNotIn("paper_recovery", reference)
             self.assertEqual(retry.call_count, 2)
+
+    def test_iol_health_reference_window_is_independent_and_manual_probe_never_renews(self):
+        from scripts.rc6_reference_renewal import SCHEMA
+
+        self.current.update(market_provider="IOL_REST", database={"real_orders_sent": 0})
+        source = self.identity.state / "releases" / self.current["source_sha"] / "source"
+        host.private_dir(source)
+        health = {"source": "IOL_REST", "result": "IOL_GATEWAY_HEALTH_TIMEOUT", "exit_code": 2}
+        reference = {"schema": SCHEMA, "status": "UNCHANGED", "source": "CAFCI",
+                     "target": "2026-12-28", "sha256": "a" * 64,
+                     "reference_only": True, "entry_authority": False, "real_orders_sent": 0}
+        calls = []
+
+        def run_reference(command, **kwargs):
+            calls.append(command)
+            self.assertEqual(command[:4], ("/usr/bin/python3", "-B", "-m", "scripts.rc6_reference_renewal"))
+            self.assertEqual(command[-2], "--at")
+            self.assertEqual(kwargs["cwd"], source)
+            self.assertEqual(kwargs["timeout"], 6)
+            self.assertEqual(set(kwargs["env"]), {"PATH", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "LANG"})
+            return subprocess.CompletedProcess(command, 0, stdout="RC6_REFERENCE_RENEWAL=" + json.dumps(reference))
+
+        for stamp, manual, due in (("2026-12-28T12:29:59+00:00", False, False),
+                                   ("2026-12-28T12:30:00+00:00", False, True),
+                                   ("2026-12-28T13:29:59+00:00", False, True),
+                                   ("2026-12-28T13:30:00+00:00", False, False),
+                                   ("2026-12-28T12:45:00+00:00", True, False)):
+            with self.subTest(stamp=stamp, manual=manual), frozen_scheduler_time(stamp), \
+                 patch.object(jobs, "verified_host", return_value=(self.manager, self.current, {})), \
+                 patch.object(jobs, "database_snapshot", return_value=self.current["database"]), \
+                 patch.object(jobs, "run_iol_job", return_value=health) as probe, \
+                 patch.object(jobs, "run_paper_revalidation", return_value=None), \
+                 patch.object(jobs, "refresh_pending_fund_nav", return_value=None):
+                before = len(calls)
+                result = jobs.run_job(jobs.IOL_HEALTH, root=self.root, identity=self.identity,
+                                      verify_rest=manual, run=run_reference)
+                self.assertEqual(result["commands"], [health])
+                self.assertEqual(result["exit_code"], 2)
+                self.assertEqual(probe.call_count, 1)
+                self.assertEqual(len(calls) - before, int(due))
+                self.assertEqual(result.get("public_reference_renewal"), reference if due else None)
 
     def test_release_refresh_uses_installed_producers_and_rechecks_native_database(self):
         from scripts import rc6_source_cycle_dispatch as dispatch
