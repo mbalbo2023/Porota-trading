@@ -359,3 +359,160 @@ def test_deb_missing_is_separate_stage_from_authenticated_catalog(tmp_path):
     assert diagnostics["stage"]=="DEB_IDENTITY" and diagnostics["package"]=="util-linux"
     assert diagnostics["packages"]["util-linux"]["deb_metadata_count"]==0
     assert all(p["exact_metadata_count"]==1 for p in diagnostics["packages"].values())
+
+
+class SnapshotRunner(CatalogRunner):
+    """Synthetic transports only: current catalog misses the reviewed tuples."""
+    versions={**FakeRunner.versions,"util-linux":"2.39.3-9ubuntu6.6",
+              "python3.12-minimal":"3.12.3-1ubuntu0.17"}
+    successors={"util-linux":"2.39.3-9ubuntu6.7","python3.12-minimal":"3.12.3-1ubuntu0.19"}
+
+    def __init__(self,missing=("util-linux","python3.12-minimal"),defect=None):
+        super().__init__(missing=missing)
+        self.defect=defect
+        self.context_calls=[]
+        self.pins={name:{"version":self.versions[name],"candidate":candidate,
+            "filename":f"pool/main/{'u/util-linux' if name=='util-linux' else 'p/python3.12'}/{name}_{self.versions[name]}_amd64.deb",
+            "deb_sha256":h(name.encode()),"deb_size":len(name.encode()),
+            "published_digest_url":f"https://packages.ubuntu.com/noble/amd64/{name}/download"}
+            for name,candidate in self.successors.items()}
+
+    def __call__(self,argv,*,cwd,env,timeout):
+        archive=Path(env["APT_CONFIG"]).parent
+        snap=archive.name=="approved-snapshot"
+        self.context_calls.append((snap,argv))
+        command=Path(argv[0]).name
+        if command=="apt-get" and argv[-1]=="update" and snap:
+            if self.defect=="snapshot-update":
+                raise m.MeasurementHold("HOSTED_TOOLCHAIN_COMMAND_FAILED")
+            assert (archive/"sources.list").read_text().count("signed-by=")==1
+            assert "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z noble-security main\n" in (archive/"sources.list").read_text()
+            for strict in ('Acquire::Check-Valid-Until "true";','Acquire::Check-Date "true";','Acquire::https::AllowRedirect "false";','Acquire::AllowInsecureRepositories "false";'):
+                assert strict in (archive/"apt.conf").read_text()
+            # Synthetic header only; actual signature validation remains APT's responsibility.
+            (archive/"lists"/"snapshot.ubuntu.com_ubuntu_20261001T000000Z_dists_noble-security_InRelease").write_text(
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nOrigin: Ubuntu\nLabel: Ubuntu\nSuite: noble-security\nCodename: noble\nDate: Wed, 30 Sep 2026 20:00:00 UTC\nSHA256:\n  abc fixture\n-----BEGIN PGP SIGNATURE-----\nfixture\n")
+            return ""
+        if command=="apt-cache" and argv[-2] in {"show","policy"}:
+            name=argv[-1].split(":")[0]
+            if name not in self.pins:
+                assert not snap
+                return super().__call__(argv,cwd=cwd,env=env,timeout=timeout)
+            pin=self.pins[name]
+            candidate=self.successors[name] if self.defect!="candidate-drift" else "9.9"
+            if argv[-2]=="policy":
+                assert not snap
+                return f"{name}:\n  Candidate: {candidate}\n"
+            def record(version,filename,sha,size):
+                return f"Package: {name}\nArchitecture: amd64\nVersion: {version}\nFilename: {filename}\nSize: {size}\nSHA256: {sha}\n"
+            exact=record(pin["version"],pin["filename"],pin["deb_sha256"],pin["deb_size"])
+            if snap:
+                if self.defect=="snapshot-missing":return ""
+                if self.defect=="snapshot-digest":return exact.replace(pin["deb_sha256"],"f"*64)
+                if self.defect=="snapshot-filename":return exact.replace(pin["filename"],"pool/main/f/foreign.deb")
+                if self.defect=="snapshot-conflict":return exact+"\n"+exact.replace(pin["deb_sha256"],"f"*64)
+                return exact
+            current=record(candidate,"pool/main/f/current.deb",h(name.encode()),len(name.encode()))
+            if self.defect=="current-malformed":return current.replace("amd64","arm64")
+            return current if name in self.missing else current+"\n"+exact
+        if command=="apt-get" and argv[-2]=="download" and snap:
+            name=argv[-1].split(":")[0]; pin=self.pins[name]
+            assert argv[-1]==f"{name}:amd64={pin['version']}" and cwd.parent==archive
+            (cwd/Path(pin["filename"]).name).write_bytes(b"wrong" if self.defect=="snapshot-bytes" else name.encode())
+            return ""
+        if command=="dpkg-deb" and snap:
+            name=next(name for name,pin in self.pins.items() if Path(argv[2]).name==Path(pin["filename"]).name)
+            if argv[1]=="-f":return f"Package: {name}\nVersion: {self.versions[name]}\nArchitecture: amd64\n"
+            if argv[1]=="-x":
+                for tool,body in self.tools[name].items():
+                    binary=Path(argv[3])/"usr"/"bin"/tool
+                    binary.parent.mkdir(parents=True,exist_ok=True);binary.write_bytes(body)
+                return ""
+        return super().__call__(argv,cwd=cwd,env=env,timeout=timeout)
+
+
+def test_snapshot_exact_pinned_missing_rows_use_separate_catalog_and_download(tmp_path,monkeypatch):
+    work,keyring,installed=setup(tmp_path); fake=SnapshotRunner(); diagnostics={}
+    monkeypatch.setattr(m,"SNAPSHOT_PINS",fake.pins,raising=False)
+    result=m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+        installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert result["state"]=="OBSERVED" and result["automatic_go"] is False and result["release_authority"] is False
+    assert diagnostics["snapshot"]["snapshot_id"]=="20261001T000000Z"
+    assert diagnostics["snapshot"]["state"]=="BYTES_OBSERVED"
+    assert diagnostics["snapshot"]["release"]["date_utc"]=="2026-09-30T20:00:00+00:00"
+    assert diagnostics["snapshot"]["release"]["valid_until_utc"] is None
+    assert diagnostics["snapshot"]["release"]["freshness_override"] is False
+    assert result["archives"][-1]==[m.SNAPSHOT_URL,m.SNAPSHOT_SUITE]
+    for name in fake.pins:
+        row=diagnostics["packages"][name]
+        assert row["exact_metadata_count"]==0 and row["snapshot_exact_metadata_count"]==1
+        assert row["catalog_source"]=="DATED_SNAPSHOT"
+        assert result["packages"][name]["deb_sha256"]==fake.pins[name]["deb_sha256"]
+    for name in ("openssh-client","bubblewrap"):
+        assert diagnostics["packages"][name]["catalog_source"]=="CURRENT_ARCHIVE"
+    assert sorted(argv[-1].split(":")[0] for snap,argv in fake.context_calls if snap and "download" in argv)==sorted(fake.pins)
+    assert sum(snap and argv[-1]=="update" for snap,argv in fake.context_calls)==1
+    assert all("sudo" not in argv and "install" not in argv for _,argv in fake.context_calls)
+
+
+@pytest.mark.parametrize("defect,reason,attempt",[
+    ("candidate-drift","ARCHIVE_EXACT_VERSION_MISSING",False),
+    ("current-malformed","METADATA_INVALID",False),
+    ("snapshot-update","COMMAND_FAILED",True),
+    ("snapshot-missing","SNAPSHOT_EXACT_VERSION_MISSING",True),
+    ("snapshot-digest","SNAPSHOT_PUBLISHED_PIN_MISMATCH",True),
+    ("snapshot-filename","SNAPSHOT_PUBLISHED_PIN_MISMATCH",True),
+    ("snapshot-conflict","METADATA_CONFLICT",True),
+    ("snapshot-bytes","ARCHIVE_DIGEST",True),
+])
+def test_snapshot_rejects_unsupported_or_unverified_source_without_other_fallback(tmp_path,monkeypatch,defect,reason,attempt):
+    work,keyring,installed=setup(tmp_path); fake=SnapshotRunner(defect=defect); diagnostics={}
+    monkeypatch.setattr(m,"SNAPSHOT_PINS",fake.pins)
+    with pytest.raises(m.MeasurementHold,match="HOSTED_TOOLCHAIN_"+reason):
+        m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+            installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert diagnostics["snapshot"]["state"]==("BLOQUEADO" if attempt else "NOT_ATTEMPTED")
+    assert sum(snap and argv[-1]=="update" for snap,argv in fake.context_calls)==int(attempt)
+    if defect!="snapshot-bytes":
+        assert not any("download" in argv for _,argv in fake.context_calls)
+
+
+def test_snapshot_never_used_when_exact_current_metadata_exists(tmp_path,monkeypatch):
+    work,keyring,installed=setup(tmp_path); fake=SnapshotRunner(missing=()); diagnostics={}
+    monkeypatch.setattr(m,"SNAPSHOT_PINS",fake.pins)
+    result=m.measure(work,keyring=keyring,expected_keyring_sha256=h(keyring.read_bytes()),
+        installed_bin=installed,run=fake,diagnostics=diagnostics)
+    assert result["state"]=="OBSERVED"
+    assert diagnostics["snapshot"]["state"]=="NOT_ATTEMPTED"
+    assert not any(snap for snap,_ in fake.context_calls)
+    assert result["archives"]==[list(item) for item in m.ARCHIVES]
+
+
+def test_snapshot_production_pins_match_reviewed_exact_publication_metadata():
+    assert m.SNAPSHOT_ID=="20261001T000000Z" and m.SNAPSHOT_SUITE=="noble-security"
+    assert set(m.SNAPSHOT_PINS)=={"util-linux","python3.12-minimal"}
+    assert m.SNAPSHOT_PINS["util-linux"]=={
+        "version":"2.39.3-9ubuntu6.6","candidate":"2.39.3-9ubuntu6.7",
+        "filename":"pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6.6_amd64.deb",
+        "deb_sha256":"08eb17ba3b83378ed1e73d8335d0ce03b429c0bbeb07e374f536234edab02465",
+        "deb_size":1128326,"published_digest_url":"https://packages.ubuntu.com/en/noble/amd64/util-linux/download"}
+    assert m.SNAPSHOT_PINS["python3.12-minimal"]=={
+        "version":"3.12.3-1ubuntu0.17","candidate":"3.12.3-1ubuntu0.19",
+        "filename":"pool/main/p/python3.12/python3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb",
+        "deb_sha256":"d452689b9660845345a4c3e05e4ad82c082d5474e04031b7aa47f1a6d5610a6e",
+        "deb_size":2334634,"published_digest_url":"https://packages.ubuntu.com/noble/amd64/python3.12-minimal/download"}
+
+
+@pytest.mark.parametrize("mutation",["future","expired","wrong-suite","missing-date","duplicate-date"])
+def test_snapshot_header_fails_closed_without_date_override(tmp_path,mutation):
+    lists=tmp_path/"lists";lists.mkdir()
+    path=lists/"snapshot.ubuntu.com_ubuntu_20261001T000000Z_dists_noble-security_InRelease"
+    date="Wed, 30 Sep 2026 20:00:00 UTC"
+    header=f"Origin: Ubuntu\nLabel: Ubuntu\nSuite: noble-security\nCodename: noble\nDate: {date}\n"
+    if mutation=="future":header=header.replace(date,"Fri, 2 Oct 2026 00:00:00 UTC")
+    elif mutation=="expired":header+="Valid-Until: Tue, 29 Sep 2026 00:00:00 UTC\n"
+    elif mutation=="wrong-suite":header=header.replace("noble-security","noble-updates")
+    elif mutation=="missing-date":header=header.replace(f"Date: {date}\n","")
+    else:header+=f"Date: {date}\n"
+    path.write_text("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"+header+"-----BEGIN PGP SIGNATURE-----\nfixture\n")
+    with pytest.raises(m.MeasurementHold):m.snapshot_header(tmp_path)

@@ -565,7 +565,9 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
     from scripts.rc6_trader_sql_audit import trader_source_audit_acceptable
     phases = deployment_phases(receipt)
     checks = {}
+    bounded_state = 'NO_VERIFICADO'
     if not host_succeeded:
+        bounded_state = 'BLOQUEADO'
         state, reason = 'BLOQUEADO', 'HOST_PROCEDURE_INCOMPLETE'
     elif operation == 'migrate' or receipt.get('market_provider') != 'IOL_REST':
         state, reason = 'NO_VERIFICADO', 'INTEGRAL_IOL_AUDIT_NOT_APPLIED'
@@ -616,16 +618,26 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and release_evidence_valid(refreshed, receipt.get('source_sha'))),
         }
         if all(checks.values()):
-            state, reason = 'VALIDADO_RUNTIME', None
+            bounded_state = 'VALIDADO_RUNTIME'
+            # DOM parity and the explicitly bounded six-check source audit do
+            # not reconcile every Trader table against the same physical SQL
+            # cut. The present producer/consumer cannot certify universal SQL.
+            # Preserve successful technical checks without promoting that gap.
+            state, reason = 'NO_VERIFICADO', 'UNIVERSAL_TRADER_SQL_RECONCILIATION_UNVERIFIED'
         else:
+            bounded_state = 'BLOQUEADO'
             state, reason = 'BLOQUEADO', 'INTEGRAL_POSTFLIGHT_INCOMPLETE'
     phases['integral_audit'] = {'state': state, 'reason': reason, 'scope': 'DEPLOY_V2_POSTFLIGHT',
+                                'bounded_postflight_state': bounded_state,
                                 'trader_sql_reconciliation_state': 'NO_VERIFICADO',
                                 'observed_at': datetime.now(timezone.utc).isoformat(), 'checks': checks}
     decode_error = dashboard.get('receipt_decode_error', dashboard.get('reason'))
     if isinstance(decode_error, str) and decode_error in DASHBOARD_RECEIPT_ERRORS:
         phases['integral_audit']['diagnostics'] = {'dashboard_receipt': decode_error}
-    return state != 'BLOQUEADO'
+    # Migration is an explicitly physical-only transition; a completed final
+    # deploy must not emit a successful audit exit code while SQL is unknown.
+    return state == 'VALIDADO_RUNTIME' or (operation == 'migrate' and
+        state == 'NO_VERIFICADO' and reason == 'INTEGRAL_IOL_AUDIT_NOT_APPLIED')
 
 
 def _verify_key_fingerprint(keypath, expected):

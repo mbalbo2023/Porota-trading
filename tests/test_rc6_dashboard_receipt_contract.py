@@ -83,8 +83,11 @@ def test_large_canonical_aggregate_survives_writer_reader_and_cli_audit(tmp_path
     assert host.read_local_receipt(dashboard_path) == {}  # Reproduces the previous wrong-reader result.
     assert host.read_local_dashboard_receipt(dashboard_path) == dashboard
     code, audited = run_audit(monkeypatch, runtime_path, dashboard_path)
-    assert code == 0
-    assert audited["deployment_phases"]["integral_audit"]["state"] == "VALIDADO_RUNTIME"
+    # CLI must persist physical and bounded postflight evidence, but must fail
+    # final certification when universal SQL remains unverified.
+    assert code == 1
+    assert audited["deployment_phases"]["integral_audit"]["state"] == "NO_VERIFICADO"
+    assert audited["deployment_phases"]["integral_audit"]["bounded_postflight_state"] == "VALIDADO_RUNTIME"
     assert all(audited["deployment_phases"]["integral_audit"]["checks"].values())
     assert audited["deployment_phases"]["physical_installation"] == physical
     assert audited["source_sha"] == runtime["source_sha"]

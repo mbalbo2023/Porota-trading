@@ -339,14 +339,14 @@
   "source_collection_partition_applied": true,
   "source_inventory": [
     {
-      "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 39,
-      "declared_selector_sha256": "00b27947486c7c76004d7036792023a80363650300df7f1447408cca3a1cb3ac",
-      "historical_exact_nodes": [],
       "path": "tests/test_porota_actions_host.py",
-      "source_blob": "d6ccdf8894a0a2e314cbd60741976c9510d4945d",
-      "source_sha256": "ddcb7c56debc4314717b5b696a5e25bab27fe044e67d5d4e137ca63a4d2c6fbb",
-      "whole_historical": true
+      "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
+      "source_blob": "b648557b7e2512d0f10a7b8442eceac8cf6d3d08",
+      "source_sha256": "b6252d1ae1db5dc01e047ade2694611f3ccb60b75d71c4e58330b2c9db287902",
+      "declared_selector_count": 41,
+      "declared_selector_sha256": "73cb54f19b3756d0fdd7e0127e5babcaa3fef40c7680d5536274362149086c8d",
+      "whole_historical": true,
+      "historical_exact_nodes": []
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
@@ -1009,12 +1009,12 @@
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
-      "declared_selector_count": 29,
-      "declared_selector_sha256": "31123962ba25909c42933a8a766b780feb6db04bb72783d058e29f4c3a87beb8",
+      "declared_selector_count": 30,
+      "declared_selector_sha256": "12c46ba01bf15b98389b06491238dc3e592fff5da49a88f474210d446b2fa45e",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_ci_scope.py",
-      "source_blob": "a790b1f71bc240dca90c3113c6173bb086f021f2",
-      "source_sha256": "512f435d2eb39d0baf1ac804c3e82861569bea68830b9fe74c28bcf071f9b762",
+      "source_blob": "468cdbfaa79011f29d6691ccfd5cb9926c2f2fb6",
+      "source_sha256": "61e0deadd213be142bad3ace48052d80e8a3f4b00797bdf6275bb7bb1bcaaad7",
       "whole_historical": false
     },
     {
@@ -1349,14 +1349,14 @@
       "whole_historical": false
     },
     {
-      "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 61,
-      "declared_selector_sha256": "b2a65699a4a0c0eb3fcfd8fa42fa7264ae71d147a2d1316960d26bf215138db8",
-      "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "8396b9b4b51e09bddc07c334870e2fbf439f8ba9",
-      "source_sha256": "9424ee9e4c1c3a17fee388e0e6e45ec7e7cdd5cc6f5bdd657930727b93247fab",
-      "whole_historical": false
+      "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
+      "source_blob": "d152b98de33a9e1ec30e0c620be9a3ee922a7c63",
+      "source_sha256": "aa0d7e80fb6dfd4ef145fe79d4bd3a507b294fc184f76fde3cb77e4ae9083f0b",
+      "declared_selector_count": 61,
+      "declared_selector_sha256": "5699b75b35ca26a5d45738d86def2162ef4a45756bacf39c6f387ac4e6ad3d17",
+      "whole_historical": false,
+      "historical_exact_nodes": []
     },
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",

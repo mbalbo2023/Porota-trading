@@ -739,7 +739,8 @@ def test_production_role_migration_rejects_missing_extension_and_alias_reentry(r
                                       "guest-command", "extra-job", "wrong-pin-file",
                                       "credential-in-isolation", "credential-in-report",
                                       "approval-pin-removal", "permission-escalation",
-                                      "drop-workflow-extension", "drop-extension-only", "helper-drift", "repin"])
+                                      "drop-workflow-extension", "drop-extension-only", "helper-drift",
+                                      "local-only-helper-drift", "repin"])
 def test_local_provider_binding_cannot_expand_authority(repo, mutation):
     manifest_path = repo / "ops/policy/retired-workflows.json"
     manifest = json.loads(manifest_path.read_text())
@@ -772,6 +773,9 @@ def test_local_provider_binding_cannot_expand_authority(repo, mutation):
     elif mutation == "helper-drift":
         p = repo / "scripts/rc6_hosted_binding_toolchain.py"
         p.write_bytes(p.read_bytes() + b" ")
+    elif mutation == "local-only-helper-drift":
+        p = repo / "scripts/rc6_rotation_local_binding.py"
+        p.write_bytes(p.read_bytes() + b" ")
     elif mutation == "drop-workflow-extension":
         manifest.pop(LOCAL_EXTENSION)
         (repo / guard.WORKFLOWS / LOCAL_BINDING).unlink()
@@ -780,7 +784,11 @@ def test_local_provider_binding_cannot_expand_authority(repo, mutation):
     else:
         manifest[LOCAL_EXTENSION]["automatic_go"] = True
     manifest_path.write_text(json.dumps(manifest))
-    check_red(repo, "LOCAL_PROVIDER_BINDING_")
+    # The shared package helper is now pinned by both independent consumers;
+    # the synthetic hosted guard runs first. Local-only drift still fails its
+    # original guard, with neither authority admitted.
+    check_red(repo, "CONTROL_CANARY_HOSTED_BYTES_DRIFT" if mutation == "helper-drift"
+              else "LOCAL_PROVIDER_BINDING_")
 
 
 def test_local_provider_binding_exact_source_only_not_operating():

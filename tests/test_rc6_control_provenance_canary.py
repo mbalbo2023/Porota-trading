@@ -467,3 +467,129 @@ def test_exact_hosted_semantic_guard_rejects_commitment_route_mutation(catalog, 
     mutate(doc)
     with pytest.raises(guard.WorkflowAuthorityRed, match="CONTROL_CANARY_HOSTED"):
         guard._control_canary_hosted(doc)
+
+
+@pytest.mark.parametrize("mutation", [
+    None, "util_version", "util_status", "metadata_version", "archive", "deb_arch",
+    "extracted_binary", "anchor_drift", "existing_bwrap", "namespace_pin",
+])
+def test_hosted_prepare_only_signed_bwrap_no_apt_install(tmp_path, monkeypatch, mutation):
+    """Actual setup wiring with synthetic authenticated-index/DEB fixtures only."""
+    from pathlib import Path
+    from scripts import rc6_control_provenance_hosted as hosted
+    from scripts import rc6_hosted_binding_toolchain as binding
+    from scripts import rc6_hosted_toolchain_measurement as measurement
+
+    binary = b"fixture-extracted-bwrap"
+    archive = b"fixture-signed-bwrap-deb"
+    pin = hosted.digest(binary)
+    sha = hosted.digest(archive)
+    version, util = "0.9.0-1ubuntu0.1", "2.39.3-9ubuntu6.6"
+    env = {"RC6_BWRAP_VERSION": version, "RC6_UTIL_LINUX_VERSION": util,
+           "RC6_UNSHARE_SHA256": "a" * 64, "RC6_BWRAP_SHA256": pin,
+           "RC6_SETPRIV_SHA256": "b" * 64, "RUNNER_TEMP": str(tmp_path)}
+    expected_pins = {"unshare": "a" * 64, "bwrap": pin, "setpriv": "b" * 64}
+    calls = []
+    work = []
+
+    def context(observed):
+        assert observed == env
+        calls.append("context")
+        return {"main_sha": "c" * 40}
+    monkeypatch.setattr(hosted, "trusted_context", context)
+
+    def gate(directory, coordinates):
+        assert coordinates == {"source_sha": "c" * 40} and calls == ["context"]
+        assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
+        work.append(directory)
+        calls.append("gate")
+    monkeypatch.setattr(measurement, "gate_host", gate)
+
+    def pinned_anchor(directory, req):
+        assert directory == work[0] and req["ubuntu_keyring_sha256"] == measurement.ANCHOR_KEY_SHA256
+        assert calls == ["context", "gate"]
+        path = directory / "ubuntu-pinned-archive-keyring.gpg"
+        path.write_bytes(b"fixture-pinned-anchor")
+        calls.append("anchor")
+        return path
+    monkeypatch.setattr(binding, "pinned_anchor", pinned_anchor)
+    digest_file = measurement.digest_file
+    def observed_digest(path, **kwargs):
+        if Path(path).name == "ubuntu-pinned-archive-keyring.gpg":
+            key_pin = "d" * 64 if mutation == "anchor_drift" else measurement.ANCHOR_KEY_SHA256
+            return key_pin, measurement.ANCHOR_KEY_SIZE
+        return digest_file(path, **kwargs)
+    monkeypatch.setattr(measurement, "digest_file", observed_digest)
+
+    def run(argv, *, cwd, env, timeout):
+        assert env == measurement.clean_env(work[0])
+        assert not any(k in env for k in ("GH_TOKEN", "GITHUB_TOKEN", "DO_SSH_KEY"))
+        assert Path(env["APT_CONFIG"]).is_file()
+        assert f"signed-by={work[0]}/ubuntu-pinned-archive-keyring.gpg" in (work[0] / "sources.list").read_text()
+        calls.append(tuple(argv))
+        if argv == ["/usr/bin/apt-get", "update"]:
+            return ""
+        if argv[0] == "/usr/bin/dpkg-query":
+            assert argv[1:] == ["-W", "-f=${Status}\\t${Architecture}\\t${Version}", "util-linux"]
+            status = "deinstall ok config-files" if mutation == "util_status" else "install ok installed"
+            observed = "0.0" if mutation == "util_version" else util
+            return f"{status}\tamd64\t{observed}"
+        if argv == ["/usr/bin/apt-cache", "show", f"bubblewrap:amd64={version}"]:
+            observed = "0.0" if mutation == "metadata_version" else version
+            return (f"Package: bubblewrap\nVersion: {observed}\nArchitecture: amd64\n"
+                    f"Filename: pool/main/b/bubblewrap/bubblewrap.deb\nSize: {len(archive)}\nSHA256: {sha}\n")
+        if argv == ["/usr/bin/apt-get", "download", f"bubblewrap:amd64={version}"]:
+            (cwd / "bubblewrap.deb").write_bytes(archive + b"x" if mutation == "archive" else archive)
+            return ""
+        if argv[:2] == ["/usr/bin/dpkg-deb", "-f"]:
+            arch = "arm64" if mutation == "deb_arch" else "amd64"
+            return f"Package: bubblewrap\nVersion: {version}\nArchitecture: {arch}\n"
+        if argv[:2] == ["/usr/bin/dpkg-deb", "-x"]:
+            target = Path(argv[-1]) / "usr" / "bin"
+            target.mkdir(parents=True)
+            (target / "bwrap").write_bytes(binary + b"x" if mutation == "extracted_binary" else binary)
+            return ""
+        raise AssertionError(f"unexpected package command: {argv[0:2]}")
+    monkeypatch.setattr(measurement, "_run", run)
+
+    def fixed_install(source, expected, cmd):
+        assert source.read_bytes() == binary and expected == pin
+        assert source.is_relative_to(work[0])
+        calls.append("fixed-install")
+        if mutation == "existing_bwrap":
+            raise binding.ToolchainHold("existing bwrap does not match")
+    monkeypatch.setattr(binding, "install_bwrap_if_absent", fixed_install)
+
+    def verify(pins):
+        assert pins == expected_pins and "fixed-install" in calls
+        calls.append("namespace-verify")
+        if mutation == "namespace_pin":
+            raise hosted.namespace.NamespaceHold("fixture installed binary drift")
+    monkeypatch.setattr(hosted.namespace, "verify_tools", verify)
+
+    def venv_run(argv, **kwargs):
+        calls.append(tuple(argv))
+        assert "namespace-verify" in calls
+        assert not ("sudo" in argv or "apt-get" in argv)
+        if len(argv) > 2 and argv[1:3] == ["-m", "venv"]:
+            return
+        if len(argv) > 3 and argv[1:4] in (["-m", "pip", "install"], ["-m", "pip", "check"]):
+            return
+        raise AssertionError("unexpected bootstrap command")
+    monkeypatch.setattr(hosted.subprocess, "run", venv_run)
+
+    if mutation is None:
+        hosted.prepare(env)
+        assert calls.count("fixed-install") == calls.count("namespace-verify") == 1
+        assert all(entry[0] not in ("sudo", "/usr/bin/sudo")
+                   and not (entry[0] in ("apt-get", "/usr/bin/apt-get") and "install" in entry)
+                   for entry in calls if isinstance(entry, tuple))
+        assert sum(entry[:2] == ("/usr/bin/apt-get", "download")
+                   for entry in calls if isinstance(entry, tuple)) == 1
+    else:
+        with pytest.raises(ValueError):
+            hosted.prepare(env)
+        assert not any(isinstance(entry, tuple) and "-m" in entry for entry in calls)
+        if mutation not in {"existing_bwrap", "namespace_pin"}:
+            assert "fixed-install" not in calls
+    assert work and not work[0].exists()

@@ -19,11 +19,14 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from xml.etree import ElementTree as ET
 
 from scripts import rc6_control_provenance_canary as canary
 from scripts import rc6_control_partition_issuer as issuer
 from scripts import rc6_control_partition_namespace as namespace
+from scripts import rc6_hosted_binding_toolchain as binding_toolchain
+from scripts import rc6_hosted_toolchain_measurement as measurement
 from scripts import rc6_dual_suite_plan as dual
 from scripts import rc6_ci_shard_quorum as shards
 from scripts import rc6_ci_pytest_identity as identity
@@ -125,17 +128,45 @@ def package_version(raw):
 
 
 def prepare(env=os.environ):
-    trusted_context(env)
+    context = trusted_context(env)
     pins = tool_pins(env)
     versions = {"bubblewrap": package_version(env.get("RC6_BWRAP_VERSION")),
                 "util-linux": package_version(env.get("RC6_UTIL_LINUX_VERSION"))}
-    subprocess.run(["sudo", "-n", "apt-get", "update"], check=True, timeout=240)
-    subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends",
-                    *[f"{name}={version}" for name, version in versions.items()]],
-                   check=True, timeout=240)
-    for name, version in versions.items():
-        require(subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", name],
-                                        text=True, timeout=10) == version, "PACKAGE_PIN")
+    # This synthetic canary has independently reviewed dispatch binary/version
+    # pins, not a production-binding approval. Authenticate the exact bwrap
+    # archive with the independently pinned Ubuntu keyring and *current* signed
+    # APT index. Never use a runner keyring, sudo APT, maintainer scripts, or
+    # replace the installed util-linux/system Python to satisfy the pins.
+    with tempfile.TemporaryDirectory(prefix="rc6-synthetic-toolchain-") as directory:
+        work = Path(directory)
+        measurement.gate_host(work, {"source_sha": context["main_sha"]})
+        keyring = binding_toolchain.pinned_anchor(
+            work, {"ubuntu_keyring_sha256": measurement.ANCHOR_KEY_SHA256})
+        expected_keyring = (measurement.ANCHOR_KEY_SHA256, measurement.ANCHOR_KEY_SIZE)
+        measurement.isolated_apt(work, keyring)
+        clean = measurement.clean_env(work)
+
+        def cmd(argv, *, timeout=30, cwd=work):
+            return measurement._run(argv, cwd=cwd, env=clean, timeout=timeout)
+
+        fields = cmd(["/usr/bin/dpkg-query", "-W", "-f=${Status}\\t${Architecture}\\t${Version}",
+                      "util-linux"]).strip().split("\t")
+        require(fields == ["install ok installed", "amd64", versions["util-linux"]], "PACKAGE_PIN")
+        cmd(["/usr/bin/apt-get", "update"], timeout=180)
+        version = versions["bubblewrap"]
+        deb_sha, deb_size = measurement.package_metadata(
+            cmd(["/usr/bin/apt-cache", "show", f"bubblewrap:amd64={version}"]), "bubblewrap", version)
+        # approved_binary independently rechecks the exact metadata row, DEB
+        # bytes/identity and the extracted executable against the dispatch pin.
+        row = {"version": version, "architecture": "amd64",
+               "deb_sha256": deb_sha, "deb_size": deb_size,
+               "binaries": {"bwrap": {"archive_sha256": pins["bwrap"], "installed_sha256": None}}}
+        bwrap = binding_toolchain.approved_binary(work, "bubblewrap", "bwrap", row, cmd)
+        require(measurement.digest_file(keyring, maximum=4*1024*1024) == expected_keyring, "ANCHOR_DRIFT")
+        # Only an absent executable may be installed via the helper's fixed
+        # sudo install command (root:root 0755); mismatched existing bytes HOLD.
+        binding_toolchain.install_bwrap_if_absent(bwrap, pins["bwrap"], cmd)
+        require(measurement.digest_file(keyring, maximum=4*1024*1024) == expected_keyring, "ANCHOR_DRIFT")
     namespace.verify_tools(pins)
     venv = Path(env["RUNNER_TEMP"]) / "rc6-hosted-control-venv"
     require(not venv.exists() and not venv.is_symlink(), "VENV_EXISTS")

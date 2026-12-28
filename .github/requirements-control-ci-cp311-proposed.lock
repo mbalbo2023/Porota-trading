@@ -1,0 +1,32 @@
+# RC6_CONTROL_CI_WHEEL_LOCK_V1
+# state=SOURCE_HOLD_PROPOSED_PUBLISHED_HASHES_ONLY
+# actual_wheel_bytes=NO_VERIFICADO dependency_closure=NO_VERIFICADO
+# automatic_go=false release_authority=false
+# python=CPython-3.11.18 platform=linux-x86_64
+# log_reference=mbalbo2023/Porota-trading/run/52213335220/job/161462208640
+# observed_cache_coordinate=setup-python-Linux-x64-26.04-Ubuntu-python-3.11.18
+# The job log reports cached exact filenames, not hashes of installed bytes.
+# Published SHA256 values are independently observed PyPI release-file metadata;
+# cited URLs are metadata pages, not artifact acquisition URLs.
+# Proposed staged install only: from an independently verified wheel root
+# with exact files under ./wheels/; no index, no deps, require hashes,
+# binary-only, independently validate full dependency closure. Not activated.
+
+# release=https://pypi.org/project/cffi/2.1.1/ provenance=NOT_REPORTED
+./wheels/cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl --hash=sha256:34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632
+# release=https://pypi.org/project/cryptography/50.0.2/ provenance=PYPI_REPORTED
+./wheels/cryptography-50.0.2-cp311-abi3-manylinux_2_34_x86_64.whl --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079
+# release=https://pypi.org/project/iniconfig/2.3.1/ provenance=PYPI_REPORTED
+./wheels/iniconfig-2.3.1-py3-none-any.whl --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
+# release=https://pypi.org/project/packaging/26.4/ provenance=PYPI_REPORTED
+./wheels/packaging-26.4-py3-none-any.whl --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+# release=https://pypi.org/project/pluggy/1.7.0/ provenance=PYPI_REPORTED
+./wheels/pluggy-1.7.0-py3-none-any.whl --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec
+# release=https://pypi.org/project/pycparser/3.12/ provenance=NOT_REPORTED
+./wheels/pycparser-3.12-py3-none-any.whl --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+# release=https://pypi.org/project/Pygments/2.21.1/ provenance=NOT_REPORTED
+./wheels/pygments-2.21.1-py3-none-any.whl --hash=sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6
+# release=https://pypi.org/project/pytest/9.1.1/ provenance=PYPI_REPORTED
+./wheels/pytest-9.1.1-py3-none-any.whl --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
+# release=https://pypi.org/project/PyYAML/6.0.3/ provenance=NOT_REPORTED
+./wheels/pyyaml-6.0.3-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl --hash=sha256:b8bb0864c5a28024fac8a632c443c87c5aa6f215c0b126c449ae1a150412f31d

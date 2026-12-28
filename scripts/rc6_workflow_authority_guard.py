@@ -115,12 +115,14 @@ CONTROL_HOSTED_FILES = (
     "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
     "scripts/rc6_control_partition_issuer.py", "scripts/rc6_dual_suite_plan.py",
     "tests/test_rc6_control_partition_runner.py",
+    "scripts/rc6_hosted_binding_toolchain.py", "scripts/rc6_hosted_toolchain_measurement.py",
+    "tests/test_rc6_control_provenance_canary.py",
 )
-SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "e83d1e52745c6052e8fb4d88eea8ae74ffa2c77758eb98960f0b83b4a2ee90f6"
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "7006e2cacaf2446a5e36fc0e2a9dc5bc7191801c6e009547f87e52b88b6e2c53"
 
 TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
 TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "c541d22c04fb7a3892b78b22b4e68f3e2afe4dbefea6497278b964a836eb959e"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "41e3bbce5054a1016916b88fc1b9234528bcccd76c84cf1d3606faef5217b2c9"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -140,7 +142,7 @@ LOCAL_BINDING_FILES = (
     "scripts/porota_actions_host.py",
     "tests/test_rc6_rotation_local_binding.py",
 )
-SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "3a53724cd12f3485e4dd96081b7801d58aabdb04c0d8e6b963813ba8438ab463"
+SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "7e283ce07d27daf5fb57001c07bcb87956328b2b9f366dfba9062c50e3dd582b"
 LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c"
 
 COMPACT_JOBS = {
