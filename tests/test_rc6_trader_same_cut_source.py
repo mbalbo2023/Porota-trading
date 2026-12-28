@@ -157,3 +157,23 @@ def test_private_plan_count_mismatch_cannot_leave_the_source_capture(tmp_path,mo
     receipt,raw=source.capture_same_document(db,"positions",now=positions.NOW,
                                               private_fields_sink=private.append,**args)
     assert receipt["state"]=="BLOQUEADO" and raw is None and private==[]
+
+
+def test_expanded_case_producers_survive_private_wire_without_exporting_values(tmp_path,monkeypatch):
+    from scripts import rc6_dashboard_playwright_postdeploy as browser
+    from tests import test_rc6_trader_bounded_postflight as integration
+    args=_setup(monkeypatch)
+    coords={"source_sha":args["expected_release_sha"],"source_tree":args["expected_release_tree"]}
+    for case,provider in (("family-ACCIONES",integration.family),("scalping",integration.scalping),
+                          ("decision",integration.decisions),("signals",integration.decisions),("fixed-income",integration.fi)):
+        with monkeypatch.context() as m:
+            folder=tmp_path/case; folder.mkdir()
+            db=provider.db.__wrapped__(folder,m)
+            pending=[]
+            receipt,raw=source.capture_same_document(db,case,now=integration.fixture.NOW,
+                private_fields_sink=pending.append,**args)
+            assert receipt["state"]=="OBSERVED", (case, receipt["reason"])
+            assert len(pending)==1 and len(pending[0]["main-table"])==receipt["samples"][0]["sampled_rows"]
+            assert receipt["source_scope_complete"] is False
+            wire=browser._same_document_wire(case,receipt,raw,pending[0],coords)
+            assert browser._decode_same_document_wire(wire,case,coords)==(receipt,raw,pending[0])

@@ -2810,6 +2810,7 @@ def main(argv=None):
             from scripts.porota_rootless_jobs import scheduler_lock, verified_host
             from scripts.rc6_iol_installed_inventory import run_host_inventory
             from scripts.rc6_installed_runtime_metrics import observe_runtime_metrics
+            from scripts.rc6_telegram_ack_postflight import observe_telegram_postflight
 
             with scheduler_lock(manager.identity):
                 manager, current, release = verified_host(manager.root, manager.identity)
@@ -2818,6 +2819,7 @@ def main(argv=None):
                         "INVENTORY_INSTALLED_RELEASE_MISMATCH")
                 result = run_host_inventory(manager, current)
                 result["runtime_metrics"] = observe_runtime_metrics(manager, current)
+                result["telegram_ack_postflight"] = observe_telegram_postflight(manager, current, host_api=sys.modules[__name__])
         else:
             require(all((args.release_dir, args.source_sha, args.source_tree, args.attempt)), "RELEASE_ARGUMENTS_REQUIRED")
             result = manager.deploy(args.release_dir, args.source_sha, args.source_tree, args.attempt,

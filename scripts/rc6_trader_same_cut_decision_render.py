@@ -5,6 +5,7 @@ or a local PIT hash, is never a current admission/position/order certificate.
 All HTML is ephemeral caller-only. The public receipt contains counts only.
 """
 from datetime import datetime, timezone
+from collections import Counter
 import hashlib
 import json
 import secrets
@@ -14,19 +15,27 @@ import time
 from rc6_paper_causal_decision_receipt import read_verified_freeze
 from rc6_runtime_default_contract import recorded_economics_mode
 from rc6_trader_dashboard import routes
-from rc6_trader_dashboard.components import IDENTITY, number
+from rc6_trader_dashboard.components import EVIDENCE, IDENTITY, fields as display_fields, number
 from rc6_trader_dashboard.projection import Projection, Store
 from rc6_trader_dashboard.view_common import DECISIONS
 from rc6_trader_dashboard.views_live import _decision_detail, _reason_display
 from rc6_workspace_identity_contract import checked_path, exact_paper_ledger_zero
 from scripts.rc6_trader_same_cut_position_render import (
-    TableParser, RenderMismatch, expected_value, normalize, require, sole)
+    TableParser, RenderMismatch, _private_field, _release_sha, expected_value, normalize, require, sole)
 from scripts.rc6_trader_sql_audit import Mismatch, SourceContradiction, clock, match, need, rows
 
 SCHEMA = "rc6.trader-decisions-same-cut-render.v1"
 ROUTE, TABLE_ID = "/en-vivo/decisiones", "main-table"
+SIGNAL_SCHEMA = "rc6.trader-native-signals-same-cut-render.v1"
+SIGNAL_ROUTE = "/analitica/senales"
+# Independently declared public column/field contract; compare against actual
+# renderer rather than selecting the expected fields from the returned DOM.
+SIGNAL_COLUMNS = display_fields("symbol|Ticker;family|Familia;signal|Señal registrada;score|Puntaje|number;"
+                                "final|Resultado PAPER;as_of|Reloj|datetime")
+SIGNAL_DETAIL = display_fields("reason|Motivo;decision_source|Fuente;strategy|Versión de estrategia")
 SOURCES = ("PRODUCTION_PAPER","PAPER","LEGACY_IMPORT")
 SCOPE = "source IN ('PRODUCTION_PAPER','PAPER','LEGACY_IMPORT')"
+NATIVE_SCOPE = "source='PRODUCTION_PAPER'"
 GATE_COUNTS = ("gate_recorded","buy_candidate_without_gate","hold_without_gate","other_no_gate","schema_unverified")
 RAW_FIELDS = ("id","source","strategy_version","decision_key","decided_at","symbol","action","score","reason")
 GATE_FIELDS = ("id","evaluated_at","decision_key","symbol","technical_gate","ai_gate","patrimonial_gate","final_result","reason","paper_id")
@@ -53,16 +62,17 @@ def json_object(raw):
         return {}
 
 
-def source_page(c,offset):
+def source_page(c,offset,*,native_only=False):
+    scope=NATIVE_SCOPE if native_only else SCOPE
     population=dict.fromkeys(SOURCES,0)
-    for source,count in c.execute("SELECT source,COUNT(*) FROM paper_decisions WHERE "+SCOPE+" GROUP BY source"):
+    for source,count in c.execute("SELECT source,COUNT(*) FROM paper_decisions WHERE "+scope+" GROUP BY source"):
         need(source in population and type(count) is int and count>=0,"DECISION_PROVENANCE_DENOMINATOR_UNVERIFIED")
         population[source]=count
     total=sum(population.values())
     page=rows(c,"SELECT "+",".join(RAW_FIELDS)+""",
         CASE WHEN length(CAST(features_json AS BLOB))<=32768 THEN features_json END features_json,
         length(CAST(features_json AS BLOB)) feature_size FROM paper_decisions WHERE """+
-        SCOPE+" ORDER BY id DESC LIMIT 10 OFFSET ?",(offset,))
+        scope+" ORDER BY id DESC LIMIT 10 OFFSET ?",(offset,))
     need(type(total) is int and len(page)==min(10,max(0,total-offset)),"DECISION_DENOMINATOR_UNVERIFIED")
     for row in page:
         key=row["decision_key"]
@@ -270,7 +280,7 @@ def compare_source(c,page,source,total,offset,cut):
         match(target.get("final")==outcome and target.get("result_display")==expected_display and
               target.get("risk")== (gate.get("patrimonial_gate") or ("NOT_EVALUATED" if skipped else MISSING)),
               "DECISION_ADMISSION_STAGE_MISMATCH")
-        fields.update(("result_display","risk"))
+        fields.update(("result_display","final","risk"))
         if raw["action"]!="HOLD" or reason not in SPECIAL_HOLD:
             if not (raw["action"]=="HOLD" and str(reason).startswith("EXIT_")):
                 match(target.get("signal")== (gate.get("technical_gate") or MISSING),"DECISION_SIGNAL_MISMATCH")
@@ -315,14 +325,17 @@ def compare_source(c,page,source,total,offset,cut):
     return measured,source_counts,gate_counts,native_quotes,native_first
 
 
-def compare_render(document,page,measured):
+def compare_render(document,page,measured,*,native_only=False,private_rows=None):
+    route=SIGNAL_ROUTE if native_only else ROUTE
+    visible_columns=SIGNAL_COLUMNS if native_only else DECISIONS
     parser=TableParser(TABLE_ID+"-panel",target_tag="section")
     panel=parser.result(document)
     table=sole(t for t in panel.elements("table") if t.attrs.get("id")==TABLE_ID)
     require(parser.id_counts[TABLE_ID]==1 and "terminal-table" in table.attrs.get("class","").split())
-    require(tuple(s.key for s in DECISIONS)==("decided_at","symbol","result_display","strategy","economics_display","first_filter"))
+    require(tuple(s.key for s in visible_columns)==(("symbol","family","signal","score","final","as_of") if native_only else
+            ("decided_at","symbol","result_display","strategy","economics_display","first_filter")))
     headers=sole(sole(table.elements("thead")).elements("tr")).elements("th")
-    require([normalize(h.text()) for h in headers]==[s.label for s in DECISIONS]+["Detalle"])
+    require([normalize(h.text()) for h in headers]==[s.label for s in visible_columns]+["Detalle"])
     count=len(page.rows)
     pager=sole(nav for nav in panel.elements("nav") if "pager" in nav.attrs.get("class","").split())
     span=f"{page.offset+1}–{page.offset+count}" if count else "0"
@@ -334,7 +347,7 @@ def compare_render(document,page,measured):
     actual_links=pager.elements("a")
     require(len(actual_links)==len(links))
     for link,(offset,label) in zip(actual_links,links):
-        require(link.attrs.get("href")==ROUTE+"?offset="+str(offset) and
+        require(link.attrs.get("href")==route+"?offset="+str(offset) and
                 link.attrs.get("aria-controls")==TABLE_ID and normalize(link.text())==label)
     trs=sole(table.elements("tbody")).elements("tr")
     if count:
@@ -347,7 +360,7 @@ def compare_render(document,page,measured):
     row_source=detail_source=0
     details=[]
     seen=set()
-    identity_specs=tuple(s for s in IDENTITY if s.key not in {x.key for x in DECISIONS})
+    identity_specs=tuple(s for s in IDENTITY if s.key not in {x.key for x in visible_columns})
     for index,(tr,target,fields) in enumerate(zip(trs,page.rows,measured)):
         row={**target,"_dataset":page.source,"_read_reason":page.reason}
         row_id=TABLE_ID+"-"+hashlib.sha256(f"{row['decision_key']}:{page.offset+index}".encode()).hexdigest()[:12]
@@ -356,27 +369,62 @@ def compare_render(document,page,measured):
                 parser.id_counts[row_id]==parser.id_counts[dialog_id]==1)
         seen.add(row_id)
         cells=tr.elements("td")
-        require([c.attrs.get("data-label") for c in cells]==[s.label for s in DECISIONS]+["Detalle"])
+        require([c.attrs.get("data-label") for c in cells]==[s.label for s in visible_columns]+["Detalle"])
         button=sole(b for b in tr.descendants("button") if "data-detail-dialog" in b.attrs)
         dialog=sole(tr.descendants("dialog"))
         require(button.attrs.get("data-detail-dialog")==button.attrs.get("aria-controls")==dialog.attrs.get("id")==dialog_id)
         body=sole(n for n in dialog.elements("div") if "dialog-body" in n.attrs.get("class","").split())
         facts=sole(n for n in body.elements("dl") if "facts" in n.attrs.get("class","").split()).elements("div")
-        specs=tuple(dict.fromkeys((*identity_specs,*DECISIONS,*_decision_detail(row))))
+        specs=tuple(dict.fromkeys((*identity_specs,*visible_columns,*(SIGNAL_DETAIL if native_only else _decision_detail(row)),
+                                   *(EVIDENCE if native_only else ()))))
         require([normalize(sole(f.elements("dt")).text()) for f in facts]==[s.label for s in specs])
-        for cell,spec in zip(cells[:-1],DECISIONS): require(cell.signature()==expected_value(row,spec))
-        for fact,spec in zip(facts,specs): require(sole(fact.elements("dd")).signature()==expected_value(row,spec))
-        row_source+=sum(s.key in fields for s in DECISIONS)
-        detail_source+=sum(s.key in fields for s in specs)
+        # Signals currently present two distinct facts labelled "Fuente".
+        # Static ordinal parity is still checked, but a private browser field
+        # plan keyed by label cannot unambiguously select either. Do not count
+        # these as browser-comparable independent values.
+        detail_labels=Counter(s.label for s in specs)
+        private_row={"row_id":row_id,"row_fields":[],"detail_fields":[]}
+        for cell,spec in zip(cells[:-1],visible_columns):
+            expected=expected_value(row,spec)
+            require(cell.signature()==expected)
+            if private_rows is not None and spec.key in fields:
+                private_row["row_fields"].append(_private_field(spec,expected))
+        for fact,spec in zip(facts,specs):
+            expected=expected_value(row,spec)
+            require(sole(fact.elements("dd")).signature()==expected)
+            if private_rows is not None and spec.key in fields and detail_labels[spec.label]==1:
+                private_row["detail_fields"].append(_private_field(spec,expected))
+        if private_rows is not None:
+            private_rows.append(private_row)
+        row_source+=sum(s.key in fields for s in visible_columns)
+        detail_source+=sum(s.key in fields and detail_labels[s.label]==1 for s in specs)
         details.append(len(specs))
     return {"row_identity_matches":count,"dialog_identity_matches":count,
             "row_source_field_matches":row_source,"dialog_source_field_matches":detail_source,
-            "row_projection_field_matches":count*len(DECISIONS),"dialog_projection_field_matches":sum(details),
+            "row_projection_field_matches":count*len(visible_columns),"dialog_projection_field_matches":sum(details),
             "detail_field_counts":details,"pager_parity":True}
 
 
-def capture_decision_render(database, *, now=None, offset=0):
-    result={"schema":SCHEMA,"route":ROUTE,"table_id":TABLE_ID,"state":MISSING,"reason":None,
+def capture_decision_render(database, *, now=None, offset=0,expected_release_sha=None,
+                            expected_release_tree=None,private_fields_sink=None):
+    """Existing mixed native/historical decision scope; never entry authority."""
+    return _capture(database,now=now,offset=offset,native_only=False,
+                    expected_release_sha=expected_release_sha,expected_release_tree=expected_release_tree,
+                    private_fields_sink=private_fields_sink)
+
+
+def capture_signal_render(database, *, now=None, offset=0,expected_release_sha=None,
+                          expected_release_tree=None,private_fields_sink=None):
+    """Independent native-only factual signal table; one guarded SQL cut."""
+    return _capture(database,now=now,offset=offset,native_only=True,
+                    expected_release_sha=expected_release_sha,expected_release_tree=expected_release_tree,
+                    private_fields_sink=private_fields_sink)
+
+
+def _capture(database, *, now,offset,native_only,expected_release_sha,expected_release_tree,
+             private_fields_sink):
+    route=SIGNAL_ROUTE if native_only else ROUTE
+    result={"schema":SIGNAL_SCHEMA if native_only else SCHEMA,"route":route,"table_id":TABLE_ID,"state":MISSING,"reason":None,
             "source_kind":"SQL","row_grain":"DECISION_KEY_NOT_CONTRACT_IDENTITY",
             "native_quote_scope":"LOCAL_RECEIPT_EXACT_KEY_CAUSAL_OBSERVATION_NOT_EXECUTABLE_BOOK",
             "source_scope_complete":False,"table_source_fields_complete":False,
@@ -392,6 +440,10 @@ def capture_decision_render(database, *, now=None, offset=0):
     cut=now or datetime.now(timezone.utc)
     deadline=time.monotonic()+BUDGET_S
     try:
+        need(not (expected_release_sha is not None or expected_release_tree is not None or private_fields_sink is not None)
+             or (_release_sha(expected_release_sha) and _release_sha(expected_release_tree)),"DECISION_RELEASE_METADATA_UNVERIFIED")
+        need(private_fields_sink is None or callable(private_fields_sink),"DECISION_PRIVATE_FIELDS_UNVERIFIED")
+        private_rows=[] if private_fields_sink is not None else None
         need(type(offset) is int and 0<=offset<=100000 and offset%10==0,"DECISION_OFFSET_UNVERIFIED")
         need(isinstance(cut,datetime) and cut.utcoffset() is not None,"DECISION_CUT_UNVERIFIED")
         result["observed_at"]=cut.astimezone(timezone.utc).isoformat()
@@ -406,17 +458,17 @@ def capture_decision_render(database, *, now=None, offset=0):
                     return {**result,"state":"BLOQUEADO","reason":"PAPER_LEDGER_ZERO_UNVERIFIED"},None
                 need(guard.valid(),"DECISION_CUT_UNVERIFIED")
                 result["real_orders_sent"]=0
-                total,records,population=source_page(c,offset)
+                total,records,population=source_page(c,offset,native_only=native_only)
                 params={"offset":str(offset)}
-                page=Projection(store,params).decisions()
+                page=Projection(store,params).decisions(paper_only=native_only)
                 measured,source_counts,gate_counts,quotes,first=compare_source(c,page,records,total,offset,cut)
                 need(guard.valid() and not store.errors,"DECISION_CUT_UNVERIFIED")
-                document,_=routes.build_page(ROUTE,params,database,_store=store)
+                document,_=routes.build_page(route,params,database,_store=store)
                 need(type(document) is str and len(document)<=MAX_DOCUMENT,"DECISION_DOCUMENT_UNVERIFIED")
                 raw=document.encode()
                 need(len(raw)<=MAX_DOCUMENT and guard.valid() and not store.errors,"DECISION_CUT_UNVERIFIED")
-                visible=_reason_display(page,decision=True)
-                observed=compare_render(document,visible,measured)
+                visible=page if native_only else _reason_display(page,decision=True)
+                observed=compare_render(document,visible,measured,native_only=native_only,private_rows=private_rows)
                 current=checked_path(database).stat()
                 nonce=secrets.token_bytes(32)
                 def digest(domain,value):
@@ -427,11 +479,17 @@ def capture_decision_render(database, *, now=None, offset=0):
                            "page_offset":offset,"population_source_counts":population,"page_source_counts":source_counts,"native_gate_counts":gate_counts,
                            "native_exact_quote_receipts":quotes,"native_first_capture_receipts":first,
                            "document_sha256":hashlib.sha256(raw).hexdigest(),
-                           "cut_sha256":digest(b"decision-cut",[cut.isoformat(),inode.st_dev,inode.st_ino]),
-                           "source_revision_sha256":digest(b"decision-source",[records,page.rows])}
+                           "cut_sha256":digest(b"decision-cut",[cut.isoformat(),inode.st_dev,inode.st_ino,route]),
+                           "source_revision_sha256":digest(b"decision-source",[route,total,records,page.rows])}
                 completed["capture_sha256"]=digest(b"decision-capture",completed)
                 need(guard.valid() and (current.st_dev,current.st_ino)==(inode.st_dev,inode.st_ino),"DECISION_CUT_UNVERIFIED")
-                return completed,raw
+                if private_rows is not None:
+                    require(len(private_rows)==len(records)
+                            and sum(len(row["row_fields"]) for row in private_rows)==observed["row_source_field_matches"]
+                            and sum(len(row["detail_fields"]) for row in private_rows)==observed["dialog_source_field_matches"])
+        if private_rows is not None:
+            private_fields_sink({TABLE_ID:private_rows})
+        return completed,raw
     except (RenderMismatch,Mismatch,SourceContradiction):
         return {**result,"state":"BLOQUEADO","reason":"DECISION_SOURCE_OR_RENDER_MISMATCH"},None
     except Exception:

@@ -340,22 +340,22 @@
   "source_inventory": [
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 50,
-      "declared_selector_sha256": "b5267e5340d1b7ef072ddf480df48a81f1c33bb23849b041cd5f30a9181573f7",
+      "declared_selector_count": 52,
+      "declared_selector_sha256": "493aa129f749f5887dbec733965bc4c030d7a47691a070030642b2d2d4dd8064",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_actions_host.py",
-      "source_blob": "d18eed1f5e679b1bdca07ad13701fd6e86da1d0f",
-      "source_sha256": "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948",
+      "source_blob": "cc6571c17d7de455d626214109be6b24612b5cf8",
+      "source_sha256": "037c8dc5faeb63f6cda6c424e4fdea8b71526762d4af49715865b8b67baaadc3",
       "whole_historical": true
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 26,
-      "declared_selector_sha256": "0bb17a02fe871e89426c61a71cb54ea528673cf91d146bdfba182c4b2c957424",
+      "declared_selector_count": 27,
+      "declared_selector_sha256": "a9c8f384474b82195424114ad39d0adcae7727692d95c25b33e80e115de215a4",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_docs_authority.py",
-      "source_blob": "9b8465bcc765965f78a0de77c3ec731a54e9a03f",
-      "source_sha256": "17fc613f1da427ca026faff89909b0d74a991fd6865a7c762e3c67f75990fcf6",
+      "source_blob": "660bd3bfa5efbe40e5a0c4e5491e4191b2a261bb",
+      "source_sha256": "b08b9a21ac25a9c2b05e8d9d5e545371bdd46ca4ea627ae367585a9ce5b702ff",
       "whole_historical": false
     },
     {
@@ -1354,8 +1354,8 @@
       "declared_selector_sha256": "43be09f70262c0fcc5a1a390f6a9e7436618c9be2d2da67a3d5ad7064de8cc61",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "27a410696af623c18b8cacea06ba24acfd9a1a3e",
-      "source_sha256": "df19e6e39533f6c5f25c1cc50d2fa0864ff1522fc8c37a6eae1cbced0a984bad",
+      "source_blob": "81e275d606eee65ab3151fa58af0acf0aeb1996a",
+      "source_sha256": "bbea2df90cc9c0ffd663ad305a18e9ef2619b2d06f043a0c376e864730e48085",
       "whole_historical": false
     },
     {

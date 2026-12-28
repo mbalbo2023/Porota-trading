@@ -65,11 +65,15 @@ def capture(db,family="ACCIONES",**kw):
 
 @pytest.mark.parametrize("family",sorted(FAMILIES))
 def test_exact_five_key_and_real_dom_for_every_canonical_family(db,family):
-    proof,raw=capture(db,family)
+    captured=[]
+    proof,raw=capture(db,family,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
     count=13 if family=="ACCIONES" else 1
     assert proof["state"]=="OBSERVED" and raw is not None
     assert proof["total_rows"]==count and proof["sampled_rows"]==min(10,count)
     assert proof["row_identity_matches"]==proof["dialog_identity_matches"]==min(10,count)
+    assert len(captured)==1 and len(captured[0]["main-table"])==min(10,count)
+    assert sum(len(r["detail_fields"]) for r in captured[0]["main-table"])==proof["dialog_source_field_matches"]
     assert proof["snapshot_transaction"] and proof["real_orders_sent"]==0 and proof["query_only"]
     assert proof["document_sha256"]==hashlib.sha256(raw).hexdigest()
     assert proof["source_scope_complete"] is False and proof["admission_authority"] is False
@@ -116,8 +120,10 @@ def test_projection_and_render_agree_but_independent_source_must_block(db,monkey
             row[field]=value
         return page
     monkeypatch.setattr(Projection,"catalog",faulty)
-    proof,raw=capture(db)
-    assert proof["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    proof,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert proof["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 @pytest.mark.parametrize("defect",["row","detail","missing","extra","pager","wrong_id"])
@@ -135,8 +141,10 @@ def test_actual_dom_drift_never_observed(db,monkeypatch,defect):
         else: row["id"]="wrong"
         return str(soup),headers
     monkeypatch.setattr(routes,"build_page",faulty)
-    proof,raw=capture(db)
-    assert proof["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    proof,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert proof["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 def test_missing_candidate_is_not_admission_or_measured_ready(db):
@@ -191,8 +199,11 @@ def test_ticker_collision_in_market_or_currency_disables_ambiguous_iol_witness(d
 def test_empty_family_has_zero_not_universal_proof(db):
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM financial_instrument_catalog WHERE instrument_type='FCI'")
-    proof,raw=capture(db,"FCI")
+    captured=[]
+    proof,raw=capture(db,"FCI",expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
     assert proof["state"]=="OBSERVED" and proof["total_rows"]==proof["sampled_rows"]==0
+    assert captured==[{"main-table":[]}]
     assert proof["row_identity_matches"]==proof["dialog_identity_matches"]==0
     assert proof["source_scope_complete"] is False and proof["current_admission_state"]=="NO_VERIFICADO"
 
@@ -227,3 +238,33 @@ def test_projection_cannot_grant_entry_authority(db,monkeypatch):
     monkeypatch.setattr(Projection,"catalog",faulty)
     proof,raw=capture(db)
     assert proof["state"]=="BLOQUEADO" and raw is None
+
+
+def test_private_family_source_first_ten_exact_identity_and_checked_subset(db):
+    captured=[]
+    proof,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert proof["state"]=="OBSERVED" and raw is not None and len(captured)==1
+    private=captured[0]
+    assert set(private)=={"main-table"} and json.loads(json.dumps(private))==private
+    rows=private["main-table"]
+    assert len(rows)==proof["sampled_rows"]==10 and proof["total_rows"]==13
+    assert sum(len(row["row_fields"]) for row in rows)==proof["row_source_field_matches"]
+    assert sum(len(row["detail_fields"]) for row in rows)==proof["dialog_source_field_matches"]
+    assert all(len(row["detail_fields"])<=den for row,den in zip(rows,proof["detail_field_counts"]))
+    first_key=("PRIVATE0","ACCIONES","BYMA","ARS","A-24HS")
+    expected_id="main-table-"+hashlib.sha256((json.dumps(first_key,separators=(",",":"))+":0").encode()).hexdigest()[:12]
+    assert rows[0]["row_id"]==expected_id
+    source=dict(rows[0]["row_fields"])
+    assert source["Ticker"]==["PRIVATE0",[]]
+    assert source["Plazo de liquidación"]==["A-24HS",[]]
+    assert source["Moneda"]==["ARS",[]]
+    assert proof["source_scope_complete"] is False
+    assert all(value not in json.dumps(proof) for value in ("PRIVATE0",expected_id,"private fixture"))
+
+
+@pytest.mark.parametrize("scope",[{},{"expected_release_sha":"a"*40}, {"expected_release_sha":"a"*40,"expected_release_tree":"b"*40,"offset":10}])
+def test_private_family_scope_requires_exact_release_and_first_page(db,scope):
+    captured=[]
+    proof,raw=capture(db,private_fields_sink=captured.append,**scope)
+    assert proof["state"]=="NO_VERIFICADO" and raw is None and captured==[]

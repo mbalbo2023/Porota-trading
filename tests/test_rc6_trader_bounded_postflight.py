@@ -39,8 +39,8 @@ def aggregate(receipts):
 
 
 def test_static_cases_no_arbitrary_route_or_filter():
-    assert len(proof.CASE_IDS)==22 and len(set(proof.CASE_IDS))==22
-    assert set(proof.CASE_IDS)=={"positions","risk","fci","decision","capacity","budget","fixed-income","scalping",
+    assert len(proof.CASE_IDS)==23 and len(set(proof.CASE_IDS))==23
+    assert set(proof.CASE_IDS)=={"positions","risk","fci","decision","capacity","budget","fixed-income","scalping","signals",
         *("family-"+f for f in FAMILIES),*("cash-"+c for c in CASH_CURRENCIES)}
     with pytest.raises(ValueError,match="CASE_SCOPE"):
         capture("/not-read","/riesgo?sql=anything")
@@ -48,7 +48,7 @@ def test_static_cases_no_arbitrary_route_or_filter():
 
 @pytest.mark.parametrize("case,fixture_provider",[
     ("family-ACCIONES",family),("family-ETFS",family),("scalping",scalping),
-    ("decision",decisions),("fixed-income",fi)])
+    ("decision",decisions),("signals",decisions),("fixed-income",fi)])
 def test_real_bridge_receipt_is_bounded_private_and_observed(tmp_path,monkeypatch,case,fixture_provider):
     db=fixture_provider.db.__wrapped__(tmp_path,monkeypatch)
     before=hashlib.sha256(db.read_bytes()).hexdigest()
@@ -119,7 +119,7 @@ def test_missing_duplicate_and_distinct_cuts_are_not_global_snapshot(tmp_path,mo
     assert one["digests"]["cut_sha256"]!=two["digests"]["cut_sha256"]
     result=aggregate([one,two])
     assert result["state"]=="NO_VERIFICADO" and result["observed_case_count"]==2
-    assert result["missing_case_count"]==20 and result["global_snapshot"] is False
+    assert result["missing_case_count"]==21 and result["global_snapshot"] is False
     assert aggregate([one,one])["state"]=="BLOQUEADO"
     reused=deepcopy(two)
     reused["digests"]=one["digests"]
@@ -166,7 +166,7 @@ def test_complete_real_synthetic_case_set_never_universal(tmp_path,monkeypatch):
         for key in sorted(CASH_CURRENCIES):
             collect(db,"cash-"+key)
     collect(pos_fixture.db.__wrapped__(folder("position")),"positions")
-    for case,source in (("scalping",scalping),("decision",decisions),("fixed-income",fi),("capacity",cap_fixture)):
+    for case,source in (("scalping",scalping),("decision",decisions),("signals",decisions),("fixed-income",fi),("capacity",cap_fixture)):
         with monkeypatch.context() as m:
             collect(source.db.__wrapped__(folder(case),m),case)
     with monkeypatch.context() as m:
@@ -179,7 +179,7 @@ def test_complete_real_synthetic_case_set_never_universal(tmp_path,monkeypatch):
 
     complete=aggregate(receipts)
     assert set(complete["case_states"])==set(proof.CASE_IDS)
-    assert complete["expected_case_count"]==complete["observed_case_count"]==22
+    assert complete["expected_case_count"]==complete["observed_case_count"]==23
     assert complete["incomplete_component_case_count"]==complete["missing_case_count"]==0
     assert complete["state"]=="OBSERVED"
     assert complete["global_snapshot"] is False and complete["source_scope_complete"] is False
@@ -268,6 +268,6 @@ def test_consumer_import_is_runtime_dependency_free():
     root=str(Path(__file__).resolve().parents[1])
     code=("import sys;sys.path.insert(0,sys.argv[1]);"
           "from scripts import rc6_trader_bounded_postflight as p;"
-          "assert len(p.CASE_IDS)==22;"
+          "assert len(p.CASE_IDS)==23;"
           "assert not any(k.startswith(('rc6_trader_dashboard','fastapi','playwright')) for k in sys.modules)")
     assert subprocess.run([sys.executable,"-I","-B","-c",code,root],check=False).returncode==0

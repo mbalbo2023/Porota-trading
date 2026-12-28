@@ -63,7 +63,7 @@ SAME_DOCUMENT_SCHEMA = "rc6.trader-same-document-browser.v1"
 SAME_DOCUMENT_WIRE_SCHEMA = "rc6.trader-same-document-wire.v1"
 POSTFLIGHT_CASE_LIMIT = 32 * 1024
 POSTFLIGHT_CHUNK = 6
-POSTFLIGHT_CASE_COUNT = 22
+POSTFLIGHT_CASE_COUNT = 23
 POSTFLIGHT_SCHEMA = "rc6.trader-bounded-postflight-transport.v1"
 RELEASE_REPORTS = {
     "paper_retrospective": ("rc6_paper_retrospective_latest.json", "rc6.paper-retrospective.v1", "NATIVE_PAPER_WAL", "dataset_id"),
@@ -298,7 +298,7 @@ def _decode_same_document_wire(raw, case, expected):
             hashlib.sha256(document).hexdigest() == receipt["digests"]["document_sha256"],
             "DASHBOARD_SAME_DOCUMENT_DIGEST")
     if private_tables is not None:
-        require(case == "positions", "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+        require(case in _postflight_api().PRIVATE_FIELD_CASES, "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
         plan = _same_document_plan(case)
         samples = {s["sample_id"]:s for s in receipt["samples"] if s["sample_kind"] == "TABLE_ROW_DIALOG"}
         _private_source_facts(private_tables, samples, plan["sample_tables"])
@@ -312,7 +312,7 @@ def local_same_document_case(database, case, *, expected_sha, expected_tree):
     receipt, document = _same_document_api().capture_same_document(
         database, case, expected_release_sha=expected_sha, expected_release_tree=expected_tree,
         private_fields_sink=private.append)
-    require(len(private) <= 1 and (not private or case == "positions"), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
+    require(len(private) <= 1 and (not private or case in _postflight_api().PRIVATE_FIELD_CASES), "DASHBOARD_SAME_DOCUMENT_SOURCE_SCOPE")
     expected = {"source_sha":expected_sha, "source_tree":expected_tree}
     raw = _same_document_wire(case, receipt, document, private[0] if private else None, expected)
     _decode_same_document_wire(raw, case, expected)

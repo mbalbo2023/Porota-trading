@@ -17,9 +17,11 @@ from rc6_trader_dashboard.components import Field, number, unknown_value
 from rc6_trader_dashboard.projection import Store
 from rc6_workspace_identity_contract import checked_path, exact_paper_ledger_zero
 from scripts.rc6_family_source_readiness import _key_complete
-from scripts.rc6_trader_same_cut_family_render import KEY, IDENTITY_FIELDS
+from scripts.rc6_trader_same_cut_family_render import (
+    KEY, IDENTITY_FIELDS, private_catalogue_rows, append_private_catalogue_row,
+    verify_private_catalogue_rows)
 from scripts.rc6_trader_same_cut_position_render import (
-    TableParser, RenderMismatch, expected_value, normalize, require, sole)
+    TableParser, RenderMismatch, _private_field, expected_value, normalize, require, sole)
 from scripts.rc6_trader_sql_audit import Mismatch, SourceContradiction, need, rows
 
 SCHEMA="rc6.trader-fixed-income-catalogue-same-cut-render.v1"
@@ -107,7 +109,7 @@ def detail_fact(facts,label):
             if normalize(sole(f.elements("dt")).text())==label]
 
 
-def compare_label(facts,row,spec,value,*,optional=False):
+def compare_label(facts,row,spec,value,*,optional=False,private_fields=None):
     found=detail_fact(facts,spec.label)
     if value is None:
         if optional:
@@ -119,11 +121,14 @@ def compare_label(facts,row,spec,value,*,optional=False):
             unknown_row={**row,spec.key+"_reason":MISSING_LABEL_REASONS[spec.key]}
             require(sole(found).signature()==expected_value(unknown_row,spec))
         return 0
-    require(sole(found).signature()==expected_value(row,spec))
+    expected=expected_value(row,spec)
+    require(sole(found).signature()==expected)
+    if private_fields is not None:
+        private_fields.append(_private_field(spec,expected))
     return 1
 
 
-def compare_render(document,total,source):
+def compare_render(document,total,source,*,private_rows=None):
     parser=TableParser(TABLE+"-panel",target_tag="section")
     panel=parser.result(document)
     table=sole(n for n in panel.elements("table") if n.attrs.get("id")==TABLE)
@@ -152,7 +157,7 @@ def compare_render(document,total,source):
     else:
         require(len(actual)==count)
     settlement=nominal=price=0
-    seen=set()
+    seen=set();detail_counts=[]
     for index,(tr,row) in enumerate(zip(actual,source)):
         rid=TABLE+"-"+hashlib.sha256(f"{row['identity']}:{index}".encode()).hexdigest()[:12]
         did=rid+"-dialog"
@@ -165,32 +170,46 @@ def compare_render(document,total,source):
         dialog=sole(tr.descendants("dialog"))
         require(button.attrs.get("data-detail-dialog")==button.attrs.get("aria-controls")==dialog.attrs.get("id")==did)
         body=sole(n for n in dialog.elements("div") if "dialog-body" in n.attrs.get("class","").split())
-        facts=sole(n for n in body.elements("dl") if "facts" in n.attrs.get("class","").split()).elements("div")
+        facts=sole(n for n in body.elements("dl") if "facts" in n.attrs.get("class","").split()).elements()
+        require(facts and all(f.tag=="div" and [n.tag for n in f.elements()]==["dt","dd"] for f in facts))
+        detail_labels=[normalize(sole(f.elements("dt")).text()) for f in facts]
+        require(all(detail_labels))
+        # Exact observed denominator includes unverified fields, deliberately
+        # not a source assertion or a count inferred from the checked subset.
+        detail_counts.append(len(facts))
+        row_fields=[] if private_rows is not None else None
+        detail_fields=[] if private_rows is not None else None
         # Direct SQL→HTML comparison, including the exact identity in the
         # dialog link. No projection-derived row is a source of truth.
         for spec in IDENTITY_SPECS:
             cell=sole(n for n in cells if n.attrs.get("data-label")==spec.label)
             expected=expected_value(row,spec)
             require(cell.signature()==expected and sole(detail_fact(facts,spec.label)).signature()==expected)
+            if private_rows is not None:
+                row_fields.append(_private_field(spec,expected))
+                detail_fields.append(_private_field(spec,expected))
         anchor=sole(n for n in body.elements("a") if "text-link" in n.attrs.get("class","").split())
         exact_local_link(anchor,"/instrumentos/ficha",[("identity",row["identity"])])
-        settlement+=compare_label(facts,row,SETTLEMENT,row["settlement_source"])
-        nominal+=compare_label(facts,row,NOMINAL,row["metadata"]["nominal_unit"])
-        price+=compare_label(facts,row,PRICE,row["metadata"]["price_convention"],optional=True)
+        settlement+=compare_label(facts,row,SETTLEMENT,row["settlement_source"],private_fields=detail_fields)
+        nominal+=compare_label(facts,row,NOMINAL,row["metadata"]["nominal_unit"],private_fields=detail_fields)
+        price+=compare_label(facts,row,PRICE,row["metadata"]["price_convention"],optional=True,private_fields=detail_fields)
+        append_private_catalogue_row(private_rows,rid,row_fields,detail_fields,list(KEY_LABELS),detail_labels)
     return {"row_identity_matches":count,"dialog_identity_matches":count,
             "row_identity_field_matches":5*count,"dialog_identity_field_matches":5*count,
             "settlement_source_matches":settlement,"settlement_source_unmeasured":count-settlement,
             "nominal_convention_matches":nominal,"nominal_convention_unmeasured":count-nominal,
-            "price_convention_matches":price,"price_convention_unmeasured":count-price,"pager_parity":True}
+            "price_convention_matches":price,"price_convention_unmeasured":count-price,
+            "detail_field_counts":detail_counts,"pager_parity":True}
 
 
-def capture_fixed_income_render(database, *, now=None):
-    """Sanitized counts, private transient HTML only after independent parity."""
+def capture_fixed_income_render(database, *, now=None, expected_release_sha=None,
+                                expected_release_tree=None, private_fields_sink=None):
+    """Sanitized denominators; optional private first-page persisted-label facts."""
     result={"schema":SCHEMA,"route":ROUTE,"table_id":TABLE,"state":NO,"reason":None,"observed_at":None,
             "read_only":True,"query_only":False,"snapshot_transaction":False,"real_orders_sent":None,
             "source_kind":"SQL_PERSISTED_CATALOGUE_LABELS_ONLY","source_scope_complete":False,
             "admission_authority":False,"provider_requests":0,"page_offset":0,"page_limit":10,
-            "total_rows":None,"sampled_rows":None,"visible_rows":None,"pager_parity":False,
+            "total_rows":None,"sampled_rows":None,"visible_rows":None,"pager_parity":False,"detail_field_counts":None,
             "row_identity_matches":None,"dialog_identity_matches":None,
             "row_identity_field_matches":None,"dialog_identity_field_matches":None,
             "settlement_source_matches":None,"settlement_source_unmeasured":None,
@@ -204,6 +223,7 @@ def capture_fixed_income_render(database, *, now=None):
     cut=now or datetime.now(timezone.utc)
     deadline=time.monotonic()+BUDGET_SECONDS
     try:
+        private_rows=private_catalogue_rows(private_fields_sink,expected_release_sha,expected_release_tree)
         need(isinstance(cut,datetime) and cut.utcoffset() is not None,"FI_CATALOG_CUT_UNVERIFIED")
         result["observed_at"]=cut.astimezone(timezone.utc).isoformat()
         database=checked_path(database)
@@ -223,7 +243,7 @@ def capture_fixed_income_render(database, *, now=None):
                 need(type(document) is str and len(document)<=MAX_DOCUMENT,"FI_CATALOG_DOCUMENT_UNVERIFIED")
                 raw=document.encode()
                 need(len(raw)<=MAX_DOCUMENT and guard.valid() and not store.errors,"FI_CATALOG_CUT_UNVERIFIED")
-                measured=compare_render(document,total,source)
+                measured=compare_render(document,total,source,private_rows=private_rows)
                 current=checked_path(database).stat()
                 need(guard.valid() and (current.st_dev,current.st_ino)==(identity.st_dev,identity.st_ino),
                      "FI_CATALOG_CUT_UNVERIFIED")
@@ -238,7 +258,13 @@ def capture_fixed_income_render(database, *, now=None):
                            "source_revision_sha256":digest(b"fi-catalog-source",[total,source])}
                 completed["capture_sha256"]=digest(b"fi-catalog-capture",completed)
                 need(guard.valid(),"FI_CATALOG_CUT_UNVERIFIED")
-                return completed,raw
+                verify_private_catalogue_rows(private_rows,completed["sampled_rows"],
+                    measured["row_identity_field_matches"],measured["dialog_identity_field_matches"]+
+                    measured["settlement_source_matches"]+measured["nominal_convention_matches"]+
+                    measured["price_convention_matches"])
+        if private_rows is not None:
+            private_fields_sink({TABLE:private_rows})
+        return completed,raw
     except (RenderMismatch,Mismatch,SourceContradiction):
         return {**result,"state":"BLOQUEADO","reason":"FI_CATALOG_SOURCE_OR_RENDER_MISMATCH"},None
     except Exception:

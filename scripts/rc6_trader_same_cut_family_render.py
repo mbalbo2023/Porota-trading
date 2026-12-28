@@ -26,7 +26,7 @@ from rc6_workspace_identity_contract import checked_path, exact_paper_ledger_zer
 from scripts.rc6_family_source_readiness import (
     _clock, _fresh, _iol_identity, _market_clock, _key_complete, IOL_STATES, MARKET_STATES)
 from scripts.rc6_trader_same_cut_position_render import (
-    TableParser, RenderMismatch, expected_value, normalize, require, sole)
+    TableParser, RenderMismatch, _private_field, _release_sha, expected_value, normalize, require, sole)
 from scripts.rc6_trader_sql_audit import Mismatch, SourceContradiction, match, need, rows
 
 SCHEMA = "rc6.trader-family-catalogue-same-cut-render.v1"
@@ -212,7 +212,46 @@ def compare_source(c, page, raw_page, total, family, offset, cut):
     return verified_keys, dict.fromkeys(CANDIDATE_CODES,0) | dict(counts), identities, clocks
 
 
-def compare_render(document, page, family, verified_keys):
+# Shared catalogue plan machinery: only independently checked expected display
+# fields enter this private memory sink, never any parsed HTML value.
+CATALOGUE_SOURCE_ALIASES = {"_catalog_inventory_state_display": "status",
+                            "_catalog_capability_display": "capability"}
+
+
+def private_catalogue_rows(sink, sha, tree, offset=0):
+    if sink is None and sha is None and tree is None:
+        return None
+    need(_release_sha(sha) and _release_sha(tree), "PRIVATE_CATALOGUE_RELEASE_UNVERIFIED")
+    if sink is None:
+        return None
+    need(callable(sink) and type(offset) is int and offset == 0,
+         "PRIVATE_CATALOGUE_SCOPE_UNVERIFIED")
+    return []
+
+
+def append_private_catalogue_row(private_rows, row_id, row_fields, detail_fields,
+                                 row_labels, detail_labels):
+    if private_rows is None:
+        return
+    for selected, denominator in ((row_fields, row_labels), (detail_fields, detail_labels)):
+        labels = [field[0] for field in selected]
+        require(len(labels) == len(set(labels)) and all(denominator.count(label) == 1 for label in labels))
+        need(0 < len(selected) <= 100 and all(
+            0 < len(label) <= 160 and len(sig[0]) <= 8192 and len(sig[1]) <= 100
+            and all(0 < len(member) <= 1024 for attr in sig[1] for member in attr)
+            for label, sig in selected), "PRIVATE_CATALOGUE_FACT_BOUND")
+    private_rows.append({"row_id": row_id, "row_fields": row_fields,
+                         "detail_fields": detail_fields})
+
+
+def verify_private_catalogue_rows(private_rows, count, row_matches, detail_matches):
+    if private_rows is not None:
+        require(len(private_rows) == count
+                and sum(len(row["row_fields"]) for row in private_rows) == row_matches
+                and sum(len(row["detail_fields"]) for row in private_rows) == detail_matches)
+
+
+def compare_render(document, page, family, verified_keys, *, private_rows=None):
     parser = TableParser(TABLE_ID+"-panel",target_tag="section")
     panel = parser.result(document)
     table = sole(t for t in panel.elements("table") if t.attrs.get("id")==TABLE_ID)
@@ -246,6 +285,7 @@ def compare_render(document, page, family, verified_keys):
                 and not list(empty.descendants("button")) and not list(empty.descendants("dialog")))
     else:
         require(len(actual)==count)
+    require(len(verified_keys) == count)
     row_source = detail_source = 0
     details = []
     seen = set()
@@ -263,15 +303,26 @@ def compare_render(document, page, family, verified_keys):
         require(button.attrs.get("data-detail-dialog")==button.attrs.get("aria-controls")==dialog.attrs.get("id")==dialog_id)
         body = sole(n for n in dialog.elements("div") if "dialog-body" in n.attrs.get("class","").split())
         facts = sole(n for n in body.elements("dl") if "facts" in n.attrs.get("class","").split()).elements("div")
+        row_fields, detail_fields = [], []
         for cell,spec in zip(cells[:-1],CATALOG):
-            require(cell.signature()==expected_value(row,spec))
+            expected=expected_value(row,spec)
+            require(cell.signature()==expected)
+            if spec.key in verified:
+                row_source += 1
+                if private_rows is not None:
+                    row_fields.append(_private_field(spec, expected))
         specs = tuple(dict.fromkeys((*CATALOG,*catalog_detail(row))))
-        require([normalize(sole(f.elements("dt")).text()) for f in facts]==[s.label for s in specs])
+        detail_labels=[s.label for s in specs]
+        require([normalize(sole(f.elements("dt")).text()) for f in facts]==detail_labels)
         for fact,spec in zip(facts,specs):
-            require(sole(fact.elements("dd")).signature()==expected_value(row,spec))
-        row_source += sum(s.key in verified for s in CATALOG)
-        aliases = {"_catalog_inventory_state_display":"status","_catalog_capability_display":"capability"}
-        detail_source += sum(aliases.get(s.key,s.key) in verified for s in specs)
+            expected=expected_value(row,spec)
+            require(sole(fact.elements("dd")).signature()==expected)
+            if CATALOGUE_SOURCE_ALIASES.get(spec.key,spec.key) in verified:
+                detail_source += 1
+                if private_rows is not None:
+                    detail_fields.append(_private_field(spec,expected))
+        append_private_catalogue_row(private_rows,row_id,row_fields,detail_fields,
+                                     [s.label for s in CATALOG],detail_labels)
         details.append(len(specs))
     return {"row_identity_matches":count,"dialog_identity_matches":count,
             "row_source_field_matches":row_source,"dialog_source_field_matches":detail_source,
@@ -279,8 +330,14 @@ def compare_render(document, page, family, verified_keys):
             "detail_field_counts":details,"pager_parity":True}
 
 
-def capture_family_render(database, *, family, now=None, offset=0):
-    """Return a redacted aggregate receipt plus transient HTML on bounded parity."""
+def capture_family_render(database, *, family, now=None, offset=0,
+                          expected_release_sha=None, expected_release_tree=None,
+                          private_fields_sink=None):
+    """Return redacted bounded proof; optional first-page private source facts.
+
+    The trusted in-memory sink is called only after the guarded Store exits.
+    Release coordinates are caller metadata, not runtime authentication.
+    """
     result = {"schema":SCHEMA,"route":ROUTE,"table_id":TABLE_ID,"family":None,"source_kind":"SQL",
               "state":MISSING,"reason":None,"observed_at":None,"query_only":False,"read_only":True,
               "snapshot_transaction":False,"real_orders_sent":None,"provider_requests":0,
@@ -299,6 +356,7 @@ def capture_family_render(database, *, family, now=None, offset=0):
     cut = now or datetime.now(timezone.utc)
     deadline = time.monotonic()+BUDGET_S
     try:
+        private_rows=private_catalogue_rows(private_fields_sink,expected_release_sha,expected_release_tree,offset)
         need(type(family) is str and family in FAMILIES and type(offset) is int and 0<=offset<=100000
              and offset%10==0, "CATALOG_VARIANT_UNVERIFIED")
         need(isinstance(cut,datetime) and cut.utcoffset() is not None, "CATALOG_CUT_UNVERIFIED")
@@ -325,7 +383,7 @@ def capture_family_render(database, *, family, now=None, offset=0):
                 need(type(document) is str and len(document)<=MAX_DOCUMENT,"CATALOG_DOCUMENT_UNVERIFIED")
                 raw=document.encode()
                 need(len(raw)<=MAX_DOCUMENT and guard.valid() and not store.errors,"CATALOG_CUT_UNVERIFIED")
-                observed=compare_render(document,page,family,verified)
+                observed=compare_render(document,page,family,verified,private_rows=private_rows)
                 current=checked_path(database).stat()
                 nonce=secrets.token_bytes(32)
                 def digest(domain,value):
@@ -341,7 +399,11 @@ def capture_family_render(database, *, family, now=None, offset=0):
                 completed["capture_sha256"]=digest(b"family-capture",completed)
                 need(guard.valid() and (current.st_dev,current.st_ino)==(identity.st_dev,identity.st_ino),
                      "CATALOG_CUT_UNVERIFIED")
-                return completed,raw
+                verify_private_catalogue_rows(private_rows,completed["sampled_rows"],
+                    observed["row_source_field_matches"],observed["dialog_source_field_matches"])
+        if private_rows is not None:
+            private_fields_sink({TABLE_ID:private_rows})
+        return completed,raw
     except (RenderMismatch,Mismatch,SourceContradiction):
         return {**result,"state":"BLOQUEADO","reason":"CATALOG_SOURCE_OR_RENDER_MISMATCH"},None
     except Exception:

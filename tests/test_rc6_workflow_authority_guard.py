@@ -23,6 +23,9 @@ LOCAL_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 # imported or run. Pin each decoded member independently of fixture metadata.
 _HOLD_FIXTURE = ROOT / "tests/fixtures/rc6_github_managed_predecessor_20261228.json"
 _HOLD_FILES = {
+    'scripts/porota_actions_host.py': (85011, "d9e85d107f3c18df45355f8524200230dc95042fb403050af30fb548b08d64bf"),
+    'tests/test_porota_actions_host.py': (86718, "426a7963642317c0199ecabff4dc2d2798bc002bb024964472b907fc86849948"),
+    'tests/test_rc6_trader_bounded_postflight.py': (13273, "533712d11d2a10b2ae44c30edc517ac739b7212f1b60dc6145a600b9a4a28186"),
     "scripts/rc6_trader_bounded_postflight.py": (32708, "29d145d34c2e328091996e1218543c9aeacf0c2a3fbdf092fcc92efb355b0d65"),
     "scripts/rc6_dashboard_playwright_postdeploy.py": (117268, "5255331ff1f7b580e70387fd74f7c0ded84d62b9b96dfe8ddcd2b5944f654dc2"),
     "tests/test_rc6_302_dashboard_volume.py": (34199, "3fc1bb7a417a6abbd665f5317edae680703e824855fe5e8ee64832640532a5cb"),
@@ -38,7 +41,7 @@ _HOLD_FILES = {
 
 def restore_exact_hold_fixture(destination):
     raw = _HOLD_FIXTURE.read_bytes()
-    assert len(raw) <= 192 * 1024  # exact additional archived bounded source, not a runtime payload limit
+    assert len(raw) <= 256 * 1024  # exact additional archived bounded source, not a runtime payload limit
     fixture = json.loads(raw)
     assert set(fixture) == {"schema", "commit", "tree", "files"}
     assert fixture["schema"] == "rc6.exact-hold-predecessor-fixture.v1"

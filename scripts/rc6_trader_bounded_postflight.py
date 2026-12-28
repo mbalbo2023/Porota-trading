@@ -40,8 +40,11 @@ BASE={
     "scalping":("rc6.trader-scalping-same-cut-render.v1","/trading/scalping","scalping"),
 }
 CASES={**BASE,**{"family-"+v:("rc6.trader-family-catalogue-same-cut-render.v1","/instrumentos","family") for v in sorted(FAMILIES)},
-       **{"cash-"+v:("rc6.trader-cash-receipts-same-cut-render.v1","/riesgo","cash") for v in sorted(CASH_CURRENCIES)}}
+       **{"cash-"+v:("rc6.trader-cash-receipts-same-cut-render.v1","/riesgo","cash") for v in sorted(CASH_CURRENCIES)},
+       "signals":("rc6.trader-native-signals-same-cut-render.v1","/analitica/senales","decision")}
 CASE_IDS=tuple(CASES)
+# Explicit source producers, never inferred from DOM or case prefixes at runtime.
+PRIVATE_FIELD_CASES=frozenset({"positions","fixed-income","scalping","decision","signals",*("family-"+v for v in FAMILIES)})
 COMPONENT_KEYS={
     "positions":("bounded_source_render",),
     "risk":("bounded_source_render","financial_reconciliation"),
@@ -142,7 +145,7 @@ def _capture_bridge(database,case,cut,sha,tree,*,private_fields_sink=None):
     calls={
         "positions":("position","capture_position_render",{"expected_release_sha":sha,"expected_release_tree":tree}),
         "risk":("risk","capture_risk_render",{}),"fci":("fci","capture_fci_render",{}),
-        "decision":("decision","capture_decision_render",{}),"capacity":("capacity","capture_capacity_render",{}),
+        "decision":("decision","capture_decision_render",{}),"signals":("decision","capture_signal_render",{}),"capacity":("capacity","capture_capacity_render",{}),
         "budget":("fci_budget","capture_fci_budget_render",{}),
         "fixed-income":("fixed_income","capture_fixed_income_render",{}),
         "scalping":("scalping","capture_scalping_render",{}),
@@ -150,9 +153,9 @@ def _capture_bridge(database,case,cut,sha,tree,*,private_fields_sink=None):
         **{"cash-"+v:("risk","capture_cash_receipts_render",{"currency":v}) for v in CASH_CURRENCIES}}
     module,name,params=calls[case]
     if private_fields_sink is not None:
-        if case!="positions" or not callable(private_fields_sink):
+        if case not in PRIVATE_FIELD_CASES or not callable(private_fields_sink):
             raise ValueError("CASE_SCOPE")
-        params["private_fields_sink"]=private_fields_sink
+        params.update(private_fields_sink=private_fields_sink,expected_release_sha=sha,expected_release_tree=tree)
     fn=getattr(import_module("scripts.rc6_trader_same_cut_"+module+"_render"),name)
     return fn(database,now=cut,**params)
 
@@ -191,7 +194,8 @@ def _sample_valid(sample,kind,name):
     elif not _count(rf,MAX_FIELDS*n) or df<rf or (n and rf<n):
         return False
     if kind=="fixed-income":
-        if counts is not None or rf!=5*n or not 5*n<=df<=8*n: return False
+        if (type(counts) is not list or len(counts)!=n or any(not _count(v,MAX_FIELDS) or v==0 for v in counts)
+                or df>sum(counts) or rf!=5*n or not 5*n<=df<=8*n): return False
     elif (type(counts) is not list or len(counts)!=n
           or any(not _count(v,MAX_FIELDS) or v==0 for v in counts) or df>sum(counts)
           or (n and df<n)):
@@ -316,7 +320,7 @@ def _observed(case,bridge,raw,receipt):
             _check(bridge.get("source_check_state")==OBSERVED and type(metrics["residual_quantity_matches"]) is int
                    and df==15*n+metrics["residual_quantity_matches"])
         elif kind=="fixed-income":
-            rf,df,counts=bridge["row_identity_field_matches"],bridge["dialog_identity_field_matches"],None
+            rf,df,counts=bridge["row_identity_field_matches"],bridge["dialog_identity_field_matches"],bridge["detail_field_counts"]
             _check(type(df) is int and df==5*n)
             for key in MEASUREMENT_KEYS[kind]:
                 value=bridge[key]
@@ -389,7 +393,7 @@ def capture_case_with_document(database,case,*,now=None,expected_release_sha,exp
         return _base(case,stamp,actual,state=BLOCKED,reason="RELEASE_IDENTITY_MISMATCH"),None
     private=[]
     try:
-        if case=="positions" and private_fields_sink is not None:
+        if case in PRIVATE_FIELD_CASES and private_fields_sink is not None:
             payload=_capture_bridge(database,case,cut,*expected,private_fields_sink=private.append)
         else:
             payload=_capture_bridge(database,case,cut,*expected)

@@ -236,7 +236,8 @@ def postflight_api(monkeypatch):
     from types import ModuleType
     module=ModuleType('scripts.rc6_trader_bounded_postflight')
     module.CASE_IDS=('positions','risk','fci','decision','capacity','budget','fixed-income','scalping',
-        *('family-'+name for name in sorted(FAMILIES)),*('cash-'+name for name in sorted(CASH_CURRENCIES)))
+        *('family-'+name for name in sorted(FAMILIES)),*('cash-'+name for name in sorted(CASH_CURRENCIES)),'signals')
+    module.PRIVATE_FIELD_CASES=frozenset({"positions","fixed-income","scalping","decision","signals",*("family-"+v for v in FAMILIES)})
     def capture(database,case,*,expected_release_sha,expected_release_tree):
         return {'schema':'rc6.trader-bounded-postflight-case.v1','case_id':case,'state':'OBSERVED',
             'release_sha':expected_release_sha,'release_tree':expected_release_tree}
@@ -256,7 +257,7 @@ def _semantic(case):
 
 def test_postflight_transport_exact_case_whitelist(postflight_api):
     module,_=postflight_api
-    assert len(module.CASE_IDS)==22
+    assert len(module.CASE_IDS)==23
     for case in module.CASE_IDS:
         assert visual.semantic_request(urlsplit(_semantic(case)))==('bounded_postflight_case',case)
     for invalid in ('/riesgo','family-FCIx','cash-EUR','../positions','positions;id','POSITIONS',''):
@@ -362,10 +363,10 @@ def test_postflight_transport_all_chunks_and_no_overflow(postflight_api,monkeypa
     monkeypatch.setattr(visual,'read_bounded_postflight_case',lambda url,case,coord:module.capture_case(None,case,
         expected_release_sha=coord['source_sha'],expected_release_tree=coord['source_tree']))
     receipt=_browser_receipt(expected);visual.attach_bounded_postflight(receipt,expected,{})
-    assert list(map(len,sessions))==[6,6,6,4]
+    assert list(map(len,sessions))==[6,6,6,5]
     assert [x['case_id'] for x in receipt['trader_bounded_postflight_cases']]==list(module.CASE_IDS)
     observed=receipt['trader_bounded_postflight_transport']
-    assert observed['state']=='OBSERVED' and observed['reason'] is None and observed['verified_sessions']==4 and observed['case_count']==22
+    assert observed['state']=='OBSERVED' and observed['reason'] is None and observed['verified_sessions']==4 and observed['case_count']==23
     assert all(observed[key]==value for key,value in expected.items())
     assert visual.encode_dashboard_receipt(receipt)
     sessions.clear()
@@ -734,7 +735,7 @@ def test_same_document_transport_captures_once_and_never_exports_private_packet(
     receipt=_browser_receipt(expected)
     visual.attach_bounded_postflight(receipt,expected,{},browser=Mock())
     assert reads==proofs==list(module.CASE_IDS)
-    assert len(sessions)==4 and len(receipt["trader_same_document_cases"])==22
+    assert len(sessions)==4 and len(receipt["trader_same_document_cases"])==23
     assert receipt["trader_bounded_postflight_transport"]["browser_same_document_state"]=="NO_VERIFICADO"
     assert receipt["trader_sql_reconciliation_state"]=="NO_VERIFICADO"
     assert "PRIVATE" not in json.dumps(receipt)

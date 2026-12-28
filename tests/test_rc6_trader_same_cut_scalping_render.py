@@ -77,7 +77,7 @@ def test_next_page_and_worker_count_not_inferred_from_catalogue(db):
     assert result["worker_variant_total"]==12 and result["worker_evaluated_count"]==2
 
 
-@pytest.mark.parametrize("change",["row_identity","dialog","pager","worker_card","worker_detail","worker_omission"])
+@pytest.mark.parametrize("change",["row_identity","dialog","pager","worker_card","worker_detail","worker_omission","extra_catalogue_detail","missing_catalogue_detail"])
 def test_dom_drift_blocks_even_same_cut(db,monkeypatch,change):
     original=routes.build_page
     def altered(*a,**kw):
@@ -96,12 +96,18 @@ def test_dom_drift_blocks_even_same_cut(db,monkeypatch,change):
             next(p for p in panel.select(".metric-card") if p.h2.text=="Variantes evaluadas").select_one(".metric-value").string="12"
         elif change=="worker_detail":
             panel.select_one("details li").string="FAKE"
+        elif change=="extra_catalogue_detail":
+            table.select_one("dialog dl.facts").append(BeautifulSoup("<div><dt>EXTRA</dt><dd>FAKE</dd></div>","html.parser"))
+        elif change=="missing_catalogue_detail":
+            table.select_one("dialog dl.facts > div").decompose()
         else:
             panel.select_one("details li").decompose()
         return str(s),headers
     monkeypatch.setattr(routes,"build_page",altered)
-    result,raw=capture(db)
-    assert result["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    result,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert result["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 @pytest.mark.parametrize("change",["missing_worker","stale","cycle_mismatch","duplicate_identity","incomplete","real_orders"])
@@ -138,8 +144,10 @@ def test_catalogue_projection_same_wrong_identity_cannot_pass(db,monkeypatch):
             page.rows[0]["currency"]="FAKE"
         return page
     monkeypatch.setattr(Projection,"catalog",altered)
-    result,raw=capture(db)
-    assert result["state"]=="BLOQUEADO" and raw is None
+    captured=[]
+    result,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert result["state"]=="BLOQUEADO" and raw is None and captured==[]
 
 
 def test_guard_caught_rollback_invalidates(db,monkeypatch):
@@ -152,8 +160,11 @@ def test_guard_caught_rollback_invalidates(db,monkeypatch):
             pass
         return value
     monkeypatch.setattr(routes,"build_page",altered)
-    result,raw=capture(db)
+    captured=[]
+    result,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
     assert result["state"]=="NO_VERIFICADO" and raw is None and not result["snapshot_transaction"]
+    assert captured==[]
 
 
 def test_duplicate_unsampled_catalogue_identity_blocks_full_denominator(db):
@@ -210,3 +221,23 @@ def test_wal_writer_cannot_mix_worker_and_catalogue_cuts(db,monkeypatch):
     monkeypatch.setattr(routes,"build_page",real)
     result,doc=capture(db)
     assert result["state"]=="BLOQUEADO" and doc is None
+
+
+def test_private_scalping_catalogue_exact_source_fields_not_worker_or_receipt_claim(db):
+    captured=[]
+    proof,raw=capture(db,expected_release_sha='a'*40,expected_release_tree='b'*40,
+                      private_fields_sink=captured.append)
+    assert proof["state"]=="OBSERVED" and raw is not None and len(captured)==1
+    private=captured[0]
+    rows=private["main-table"]
+    assert set(private)=={"main-table"} and json.loads(json.dumps(private))==private
+    assert len(rows)==10 and proof["total_rows"]==17 and proof["worker_variant_total"]==12
+    assert sum(len(row["row_fields"]) for row in rows)==proof["row_source_field_matches"]
+    assert sum(len(row["detail_fields"]) for row in rows)==proof["dialog_source_field_matches"]
+    first=("PRIVATE0","ACCIONES","BYMA","ARS","A-24HS")
+    assert rows[0]["row_id"]=="main-table-"+hashlib.sha256((json.dumps(first,separators=(",",":"))+":0").encode()).hexdigest()[:12]
+    assert dict(rows[0]["row_fields"])["Ticker"]==["PRIVATE0",[]]
+    forbidden={"Estrategia y alcance de selección","Evidencia de mercado de la variante","Recibo PAPER de la variante"}
+    assert all(not(forbidden & set(dict(row["detail_fields"]))) for row in rows)
+    assert all(len(row["detail_fields"])<=count for row,count in zip(rows,proof["detail_field_counts"]))
+    assert "PRIVATE0" not in json.dumps(proof) and proof["source_scope_complete"] is False

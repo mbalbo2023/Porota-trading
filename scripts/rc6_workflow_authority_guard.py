@@ -285,9 +285,9 @@ BOUNDED_POSTFLIGHT_FILES = (
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR = "source_hold_family_historical_first_page_successor_20261228"
 FAMILY_HISTORICAL_FIRST_PAGE_SUCCESSOR_SHA256 = "a2056d5fb0edf5bfb628ea688d1fcbf98e59620139c4732d213f99debca35361"
 MANAGED_SAME_DOCUMENT_REVISION = "github_managed_same_document_revision_20261228"
-MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "14e80710db60d3288ad54027f20397160081915ee862474581c5a95df839716e"
-MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py')
-MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py')
+MANAGED_SAME_DOCUMENT_REVISION_SHA256 = "161f38284e1038774a82d8451df7142ea32630ff723dfd04daf0c42317441c56"
+MANAGED_SAME_DOCUMENT_PRIOR = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py')
+MANAGED_SAME_DOCUMENT_FILES = ('scripts/rc6_trader_bounded_postflight.py', 'scripts/rc6_dashboard_playwright_postdeploy.py', 'tests/test_rc6_302_dashboard_volume.py', 'scripts/rc6_trader_same_cut_position_render.py', 'tests/test_rc6_trader_same_cut_position_render.py', 'scripts/rc6_trader_same_cut_source.py', 'tests/test_rc6_trader_same_cut_source.py', 'scripts/porota_actions_host.py', 'tests/test_porota_actions_host.py', 'tests/test_rc6_trader_bounded_postflight.py', 'scripts/porota_rootless_host.py', 'scripts/rc6_trader_same_cut_family_render.py', 'scripts/rc6_trader_same_cut_scalping_render.py', 'scripts/rc6_trader_same_cut_fixed_income_render.py', 'tests/test_rc6_trader_same_cut_family_render.py', 'tests/test_rc6_trader_same_cut_scalping_render.py', 'tests/test_rc6_trader_same_cut_fixed_income_render.py', 'scripts/rc6_trader_same_cut_decision_render.py', 'tests/test_rc6_trader_same_cut_decision_render.py', 'scripts/rc6_telegram_ack_postflight.py', 'tests/test_rc6_telegram_ack_postflight.py')
 FAMILY_HISTORICAL_FIRST_PAGE_FILES = (
     "scripts/rc6_dashboard_playwright_postdeploy.py", "tests/test_rc6_302_dashboard_volume.py",
 )

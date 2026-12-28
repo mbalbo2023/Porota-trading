@@ -23,6 +23,7 @@ def repository(tmp_path):
                                              "ops/policy/retired-workflows.json",
                                              "ops/policy/test-policy.yaml",
                                              "scripts/porota_docs_authority.py",
+                                             "scripts/rc6_architecture_guard.py",
                                              "scripts/rc6_branch_hygiene_readonly.py"}:
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +73,16 @@ def test_actual_repository_vigency_guard_is_green_and_does_not_assert_runtime():
 
 def test_historical_and_audit_records_never_become_active_scope(repository):
     assert authority.verify(repository)["evidence_or_history"] == 4
+
+
+def test_permanent_quality_guard_requires_a_tracked_architecture_source(repository):
+    path = "scripts/rc6_architecture_guard.py"
+    # The policy is active, so its canonical guard must be tracked. An
+    # untracked file or copied documentation cannot satisfy the contract.
+    subprocess.run(["git", "-C", str(repository), "rm", "--cached", "-f", path], check=True)
+    assert (repository / path).is_file()
+    with pytest.raises(authority.AuthorityError, match="DOC_AUTHORITY_SOURCE_LINK_MISSING:AGENTS.md:" + path):
+        authority.verify(repository)
 
 
 @pytest.mark.parametrize("text,rule", [

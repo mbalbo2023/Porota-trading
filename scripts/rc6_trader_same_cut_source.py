@@ -46,6 +46,7 @@ CASE_VIEWS = {
     **{"family-"+name:("/instrumentos","family") for name in
        ("ACCIONES","BONOS","CAUCIONES","CEDEARS","ETFS","FCI","FUTUROS","LETRAS","OBLIGACIONES","OPCIONES")},
     **{"cash-"+name:("/riesgo","cash") for name in ("ARS","USD","USD_CCL","USD_MEP")},
+    "signals":("/analitica/senales","decision"),
 }
 
 
@@ -73,7 +74,7 @@ def source_inventory():
     if tuple(bounded.CASE_IDS)!=tuple(CASE_VIEWS) or tuple(bounded.CASES)!=tuple(CASE_VIEWS):
         raise ValueError("SOURCE_CASE_INVENTORY_DRIFT")
     plans=tuple(case_plan(case) for case in CASE_VIEWS)
-    if len(plans)!=22 or len({plan["case"] for plan in plans})!=22 or any(
+    if len(plans)!=23 or len({plan["case"] for plan in plans})!=23 or any(
             plan["route"] not in CANONICAL_VIEWS for plan in plans):
         raise ValueError("SOURCE_CASE_INVENTORY_DRIFT")
     return {
@@ -99,7 +100,7 @@ def capture_same_document(database,case,*,expected_release_sha,expected_release_
         raise ValueError("CASE_SCOPE")
     captured=[]
     private_kw=({"private_fields_sink":captured.append} if private_fields_sink is not None
-                and case=="positions" else {})
+                and case in bounded.PRIVATE_FIELD_CASES else {})
     receipt,raw=bounded.capture_case_with_document(database,case,now=now,
         expected_release_sha=expected_release_sha,expected_release_tree=expected_release_tree,**private_kw)
     if not bounded.validate_case(receipt,case,expected_release_sha=expected_release_sha,
