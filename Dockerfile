@@ -130,7 +130,7 @@ import stat
 REQUIRED_CONTEXT_PAYLOADS = (
     "requirements.txt", "requirements.lock.txt",
     "docs/evidence/rc6-fi-paper-sale-sources.json",
-    "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
+    "bg_paper_dashboard.py", "rc6_trader_dashboard/routes.py", "da_dashboard_ux_hf6.py",
     "rc6_annual_instrument_analysis.py",
     "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
     "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",

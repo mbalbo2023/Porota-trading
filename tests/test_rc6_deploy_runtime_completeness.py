@@ -82,15 +82,47 @@ def test_all_verified_dashboard_modules_are_explicit_image_inputs():
     modules = (
         "requirements.txt", "requirements.lock.txt",
         "docs/evidence/rc6-fi-paper-sale-sources.json",
-        "bg_paper_dashboard.py", "zz_wave8_dashboard_live_rc6.py", "da_dashboard_ux_hf6.py",
+        "bg_paper_dashboard.py", "rc6_trader_dashboard/routes.py", "da_dashboard_ux_hf6.py",
         "rc6_annual_instrument_analysis.py",
         "cr_pending_settlement_diagnostics_hf6.py", "eq_dashboard_table_layout_rc6.py",
         "rc6_dashboard_responsive_ux.py", "rc6_family_readiness.py", "o_dashboard.py",
         "cf_intraday_scalping.py",
     )
-    # The frozen context and the installed image bytes must independently
-    # agree for each explicit source. Do not duplicate those COPY payloads.
+    # Fail in product-source CI before Docker build if a required input is
+    # removed or aliased. This observes the actual checkout, not a fixture
+    # manufactured from the required list. Predeploy can mount docs from the
+    # runner with a different UID; BuildKit retains its own strict ownership
+    # and byte verification against the independent filtered context.
+    import stat
+    import subprocess
+    required = verifier["REQUIRED_CONTEXT_PAYLOADS"]
+    for relative in required:
+        path = ROOT / relative
+        assert not path.is_symlink()
+        assert stat.S_ISREG(path.lstat().st_mode), relative
+        assert path.resolve() == path, relative
+    if (ROOT / ".git").exists():
+        raw = subprocess.check_output(
+            ["git", "-C", str(ROOT), "ls-tree", "-rz", "HEAD", "--", *required],
+            timeout=10,
+        )
+        tracked = {}
+        for item in raw.split(b"\0"):
+            if item:
+                metadata, path = item.split(b"\t", 1)
+                mode, kind, _oid = metadata.split()
+                tracked[path.decode("utf-8")] = (mode, kind)
+        assert set(tracked) == set(required), "REQUIRED_CONTEXT_PAYLOAD_NOT_TRACKED"
+        assert all(mode in (b"100644", b"100755") and kind == b"blob"
+                   for mode, kind in tracked.values()), "REQUIRED_CONTEXT_PAYLOAD_GIT_ALIAS"
+    # BuildKit independently compares the filtered context with the installed
+    # image bytes. Do not duplicate COPY payloads or reimplement .dockerignore.
     assert verifier["REQUIRED_CONTEXT_PAYLOADS"] == modules
+    # The canonical Trader route installer replaces the retired Wave8 wrapper.
+    assert "from rc6_trader_dashboard.routes import install as install_trader_terminal" in (
+        ROOT / "o_dashboard.py"
+    ).read_text(encoding="utf-8")
+    assert not (ROOT / "zz_wave8_dashboard_live_rc6.py").exists()
     assert source.index("COPY --chown=1000:1000 . .") < source.index("verify_context_payloads(Path(")
     for module in (*modules, "bd_ppi_readonly_guard.py", "c_ppi_client.py"):
         assert not re.search(rf"(?m)^COPY(?: +--[^ ]+)* +{re.escape(module)} +/app/{re.escape(module)}$", source)
