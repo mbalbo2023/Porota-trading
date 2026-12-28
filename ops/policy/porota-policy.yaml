@@ -81,8 +81,11 @@ deployment:
   artifact_hashes_required: true
   manual_partial_runtime_file_lists_allowed: false
   # Source configuration only; remote exclusivity and runtime require independent evidence.
-  release_authority_state: SOURCE_BRIDGE_HOLD
-  canonical_release_ref: null
+  # Reviewed-main and GitHub managed runner/API are the authority boundary.
+  # Custom six-role CP311 custody remains historical HOLD, not claimed verified.
+  release_authority_state: CONFIGURED_MAIN
+  release_provenance_mode: GITHUB_MANAGED_V1
+  canonical_release_ref: main
   canonical_predeploy_workflow: .github/workflows/porota-predeploy-v2.yml
   canonical_deploy_workflow: .github/workflows/porota-deploy-v2-promote-production.yml
   concurrency_group: rc6-unified-paper-deploy

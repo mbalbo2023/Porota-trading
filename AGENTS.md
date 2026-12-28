@@ -125,13 +125,14 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
   activo, otro trabajo no despliega, reinicia, modifica systemd/DB ni limpia Docker.
 - No escribir desarrollo directamente en `main` ni en la rama productiva.
   Usar branches y PRs, reconciliados contra HEAD real.
-- Objetivo aprobado: `main` como único release canónico, mediante corte
-  comprobado de contratos de workflow, protección, historial y custodia.
-  Este árbol está en `SOURCE_BRIDGE_HOLD`: no admite ref de release,
-  Predeploy/Promote, mantenimiento host, rearm ni observación de mercado.
-  Conservar los contratos bloqueados y la observación GitHub-only acotada.
-  No restaurar rutas legacy ni presumir que HOLD revoca permisos de refs
-  históricos; acreditar exclusividad remota antes de habilitar el corte.
+- Política de fuente: `CONFIGURED_MAIN / GITHUB_MANAGED_V1`, único ref
+  canónico `main`. El catálogo exacto define el límite de GitHub Actions
+  administrado: CI independiente de control/producto, propietario en main
+  protegido, primer intento, SHA/árbol y recibo/artefacto vinculados mediante
+  API. No presume protección ni exclusividad remotas, ejecución aprobada o
+  estado físico. Conservá los contratos de mantenimiento/rearm en HOLD y la
+  observación GitHub-only acotada. No restaures rutas legacy ni exijas que
+  la custodia histórica CP311 de seis roles sea una autoridad actual.
   Ver [índice vigente](docs/ACTIVE_DOCUMENTATION.md) y
   [antecedentes de convergencia](docs/audit/RC6_REPOSITORY_HYGIENE_20261226.md).
 - Integrar en el candidato vigente; conservar historia y heads con evidencia
@@ -146,10 +147,10 @@ el código, Actions y los recibos prueban lo que realmente existe o se ejecutó.
   dependencia concreta o un contrato vigente; explicar la selección.
 - Reusar evidencia aplicable. Un cambio sólo documental no invalida pruebas de
   código inalterado; no construir ni desplegar documentación.
-- Predeploy y Promote son los dos workflows de release, suspendidos por el
-  puente hasta la habilitación posterior comprobada. El bootstrap rootless
-  es una preparación separada; nunca instalar permisos ni migrar datos como
-  efecto implícito de una promoción.
+- Predeploy y Promote son los dos workflows de release manuales y sujetos
+  a sus gates; CI verde no es una autorización de ejecución. El bootstrap
+  rootless es una preparación separada; nunca instalar permisos ni migrar
+  datos como efecto implícito de una promoción.
 - Construir una sola imagen del SHA final. Probar código y comportamiento
   funcional en esa misma imagen, identificarla con manifest/digest y promoverla
   sin reconstruir en el Droplet.

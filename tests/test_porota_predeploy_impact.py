@@ -119,11 +119,13 @@ class RequiredEvidenceBranchTests(unittest.TestCase):
         cls.command = cls.workflow['jobs']['release-evidence-required']['steps'][0]['run']
 
     def execute(self, **changes):
-        environment = dict(os.environ, RESULT='success', SOURCE_SHA='a' * 40,
+        environment = dict(os.environ, ADMISSION_RESULT='success', RESULT='success', SOURCE_SHA='a' * 40,
                            EXPECTED_SHA='a' * 40, BASE_SHA='b' * 40, EXPECTED_BASE_SHA='b' * 40,
                            CLASSIFICATION='DOCUMENTATION_ONLY', DOCUMENTATION_VALIDATED='true',
                            ARTIFACT_ID='', ARTIFACT_DIGEST='')
         environment.update(changes)
+        # None denotes an absent environment variable, not a blank success.
+        environment = {key: value for key, value in environment.items() if value is not None}
         return subprocess.run(['bash', '-c', self.command], env=environment,
                               capture_output=True, text=True, timeout=5)
 
@@ -150,7 +152,9 @@ class RequiredEvidenceBranchTests(unittest.TestCase):
 
     def test_unproven_documentation_or_unknown_classification_cannot_pass(self):
         for change in ({'DOCUMENTATION_VALIDATED': 'false'}, {'ARTIFACT_ID': '123'},
-                       {'BASE_SHA': 'c' * 40}, {'CLASSIFICATION': ''}, {'RESULT': 'failure'}):
+                       {'BASE_SHA': 'c' * 40}, {'CLASSIFICATION': ''}, {'RESULT': 'failure'},
+                       {'ADMISSION_RESULT': 'failure'}, {'ADMISSION_RESULT': 'skipped'},
+                       {'ADMISSION_RESULT': ''}, {'ADMISSION_RESULT': None}):
             with self.subTest(change=change):
                 self.assertNotEqual(self.execute(**change).returncode, 0)
 
@@ -160,6 +164,12 @@ class RequiredEvidenceBranchTests(unittest.TestCase):
         result = self.execute(**release, ARTIFACT_ID='123', ARTIFACT_DIGEST='d' * 64)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('RELEASE_VALIDATED=', result.stdout)
+        for admission in ('failure', 'skipped', '', None):
+            with self.subTest(admission=admission):
+                rejected = self.execute(**release, ARTIFACT_ID='123', ARTIFACT_DIGEST='d' * 64,
+                                        ADMISSION_RESULT=admission)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertNotIn('RELEASE_VALIDATED=', rejected.stdout)
 
     def test_all_shell_blocks_parse(self):
         for job in self.workflow['jobs'].values():

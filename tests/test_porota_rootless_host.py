@@ -1390,9 +1390,13 @@ class DeploymentFailureTests(unittest.TestCase):
                 "CREATE TABLE paper_family_lifecycle(family TEXT NOT NULL,state TEXT NOT NULL);")
         manifest = b'{"schema_version":1,"status":"GREEN","files":[]}'
         (self.root / "porota-deploy-bundle-v2-manifest.json").write_bytes(manifest)
+        # Mocked verifier still models the legacy code-test member consumed by Host.deploy.
+        code_tests = b'{"schema":"porota.code-tests.v1","status":"PASS"}'
+        (self.root / "code-tests.json").write_bytes(code_tests)
         self.release = {"source_sha": SHA, "source_tree": TREE, "image_id": IMAGE, "image_size_bytes": 1,
             "members": {"porota-predeploy-image.tar.gz": {"bytes": 1, "sha256": "e" * 64},
                         "porota-deploy-bundle-v2.tgz": {"bytes": 1},
+                        "code-tests.json": {"bytes": len(code_tests), "sha256": hashlib.sha256(code_tests).hexdigest()},
                         "porota-deploy-bundle-v2-manifest.json": {"sha256": hashlib.sha256(manifest).hexdigest()}}}
         # Patch only the one dependency; patch.dict(sys.modules) restores
         # the entire registry, evicting unrelated lazy imports and leaving

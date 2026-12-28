@@ -155,8 +155,9 @@ def catalog(tmp_path):
 def test_hosted_synthetic_canary_separate_ninth_pin(catalog):
     from scripts import rc6_workflow_authority_guard as guard
     evidence = guard.verify(catalog)
-    assert evidence["catalog_size"] == 15 and evidence["stage"] == "SOURCE_BRIDGE_HOLD"
-    assert evidence["automatic_go"] is False
+    assert evidence["catalog_size"] == 15 and evidence["stage"] == "CONFIGURED_MAIN"
+    assert evidence["configured_ref"] == "main" and evidence["provenance_mode"] == "GITHUB_MANAGED_V1"
+    assert evidence["automatic_go"] is False and evidence["release_admission"] is False
     manifest = json.loads((catalog/"ops/policy/retired-workflows.json").read_text())
     assert manifest["post_bridge_compaction"]["retained_workflow_count"] == 7
     assert guard.CONTROL_CANARY_NAME not in manifest["workflow_catalog"]

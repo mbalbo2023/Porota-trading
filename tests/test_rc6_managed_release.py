@@ -1,0 +1,258 @@
+"""Synthetic authenticated REST boundary tests; no actual GitHub/host requests."""
+import pytest
+
+from scripts import rc6_managed_release as managed
+
+
+def test_managed_contract_exports_exact_primary_jobs_and_receipt():
+    assert set(managed.CI_REQUIRED) == {
+        'Infrastructure preflight', 'Isolated source product regression (no release artifact)',
+        'Independent current and historical control regression', 'Repository tests / application when present'}
+    assert set(managed.PREDEPLOY_REQUIRED) == {
+        'Managed protected-main CI admission', 'Exact artifact predeploy gate',
+        'RC6 required release evidence (offhost)'}
+
+import base64, copy, hashlib, io, json, zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tests import test_porota_release as release_fixture
+from scripts import rc6_ci_shard_quorum as shard_quorum
+
+CI, PD, ART, PROMOTE = 701, 702, 703, 704
+OWNER = {'login': managed.OWNER, 'id': managed.OWNER_ID}
+REPO = {'full_name': managed.REPO, 'id': managed.REPO_ID}
+
+
+def stamp(minutes):
+    return (datetime(2026,12,28,12,tzinfo=timezone.utc) + timedelta(minutes=minutes)).isoformat().replace('+00:00','Z')
+
+
+class REST:
+    def __init__(self, rows, raw):
+        self.rows, self.raw = rows, raw
+        self.calls, self.downloads = [], []
+        self.drift = None
+
+    def get_json(self, path):
+        assert path.startswith(managed.PREFIX)
+        key = path.removeprefix(managed.PREFIX)
+        self.calls.append(key)
+        row = copy.deepcopy(self.rows.get(key, {}))
+        if self.drift == key and self.calls.count(key) > 1:
+            row['drift'] = True
+        return row
+
+    def download_zip_into(self, artifact_id, target, *, expected_size, max_bytes):
+        self.downloads.append(artifact_id)
+        assert artifact_id == ART and expected_size <= max_bytes
+        target.write(self.raw)
+
+
+def make_job(name, steps, run, source, start, end, job_id, conclusion='success'):
+    return dict(name=name,id=job_id,run_id=run,run_attempt=1,head_sha=source,status='completed',
+                conclusion=conclusion,started_at=stamp(start),completed_at=stamp(end),
+                steps=[dict(name=s,number=i+1,status='completed',conclusion='success',
+                            started_at=stamp(start+i+1),completed_at=stamp(start+i+2)) for i,s in enumerate(steps)])
+
+
+def make_run(run, workflow, source, path, name, event, start, end):
+    return dict(id=run,run_attempt=1,workflow_id=workflow,head_sha=source,head_branch='main',
+                path=path+'@refs/heads/main',name=name,event=event,status='completed',
+                conclusion='success',repository=REPO,head_repository=REPO,
+                actor=OWNER,triggering_actor=OWNER,created_at=stamp(start-1),run_started_at=stamp(start),updated_at=stamp(end))
+
+
+@pytest.fixture
+def fixture():
+    sample = release_fixture.ReleaseTests()
+    sample.setUp()
+    repo = sample.repo
+    root = Path(__file__).resolve().parents[1]
+    for path in (managed.CI_PATH, managed.PREDEPLOY_PATH, managed.PROMOTION_PATH,
+                 "ops/policy/porota-policy.yaml", "ops/policy/sdk-archive-tests.json"):
+        target=repo/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes((root/path).read_bytes())
+    sample.git('add','.');sample.git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','workflow source')
+    source,tree=sample.git('rev-parse','HEAD'),sample.git('rev-parse','HEAD^{tree}')
+    config=json.dumps({'config':{'User':'botuser','Env':['POROTA_BUILD_SHA='+source,'POROTA_CANDIDATE_TREE_SHA='+tree]}}).encode()
+    digest=hashlib.sha256(config).hexdigest();sample.image_id='sha256:'+digest
+    release_fixture._tar(sample.output/'porota-predeploy-image.tar.gz', {'manifest.json':json.dumps([{'Config':digest+'.json','RepoTags':['fixture:ci'],'Layers':[]}]).encode(),digest+'.json':config})
+    release_fixture.build_bundle(repo,sample.output/'porota-deploy-bundle-v2.tgz',sample.output/'porota-deploy-bundle-v2-manifest.json')
+    for name in ('code-tests.json','functional.json'):
+        doc=json.loads((sample.output/name).read_bytes());doc.update(source_sha=source,source_tree=tree,image_id=sample.image_id);sample.write(name,doc)
+    rows = {'/branches/main':dict(name='main',protected=True,commit={'sha':source}),
+            '/git/commits/'+source:dict(sha=source,tree={'sha':tree})}
+    for path, name, workflow in ((managed.CI_PATH,managed.CI_NAME,61),(managed.PREDEPLOY_PATH,managed.PREDEPLOY_NAME,62),(managed.PROMOTION_PATH,managed.PROMOTION_NAME,63)):
+        raw=(repo/path).read_bytes()
+        rows['/actions/workflows/'+path.rsplit('/',1)[-1]]=dict(id=workflow,name=name,path=path,state='active')
+        rows['/contents/'+path+'?ref='+source]=dict(type='file',path=path,name=path.rsplit('/',1)[-1],encoding='base64',
+            sha=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest(),size=len(raw),content=base64.b64encode(raw).decode())
+    ci = make_run(CI,61,source,managed.CI_PATH,managed.CI_NAME,'push',0,40)
+    pd = make_run(PD,62,source,managed.PREDEPLOY_PATH,managed.PREDEPLOY_NAME,'workflow_dispatch',41,80)
+    promotion=make_run(PROMOTE,63,source,managed.PROMOTION_PATH,managed.PROMOTION_NAME,'workflow_dispatch',81,85)
+    promotion.update(status='in_progress',conclusion=None)
+    for run,row in ((CI,ci),(PD,pd),(PROMOTE,promotion)):
+        rows[f'/actions/runs/{run}'] = row
+        rows[f'/actions/runs/{run}/attempts/1'] = copy.deepcopy(row)
+    ci_jobs=[]
+    for i,(name,steps) in enumerate(managed.CI_REQUIRED.items()):
+        start,end = [(1,6),(7,15),(7,22),(23,26)][i]
+        ci_jobs.append(make_job(name,steps,CI,source,start,end,800+i))
+    for i,name in enumerate(sorted(managed.CI_OBSERVATIONS)):
+        ci_jobs.append(make_job(name,(),CI,source,1,28,810+i,conclusion='skipped' if i else 'success'))
+    rows[f'/actions/runs/{CI}/attempts/1/jobs?per_page=100']=dict(total_count=len(ci_jobs),jobs=ci_jobs)
+    pd_jobs=[]
+    for i,(name,steps) in enumerate(managed.PREDEPLOY_REQUIRED.items()):
+        start,end=[(42,45),(46,65),(66,69)][i]
+        pd_jobs.append(make_job(name,steps,PD,source,start,end,900+i))
+    rows[f'/actions/runs/{PD}/attempts/1/jobs?per_page=100']=dict(total_count=len(pd_jobs),jobs=pd_jobs)
+    expected=dict(schema='rc6.managed-ci.v1',repository=managed.REPO,source_sha=source,source_tree=tree,
+        ci_run_id=CI,ci_run_attempt=1,control_job_id=802,product_job_id=801,predeploy_run_id=PD,predeploy_run_attempt=1)
+    # Source-bound governed proof fixture. The two policy files are exact
+    # tracked bytes from the combined managed candidate, present in the real
+    # Git tree and bundle. Counts/nodeids are deliberately synthetic and
+    # digests are computed from those fixture collections, not runner claims.
+    assert managed.release.managed_ci_policy((repo/'ops/policy/porota-policy.yaml').read_bytes()) is True
+    sdk_hash=hashlib.sha256((repo/'ops/policy/sdk-archive-tests.json').read_bytes()).hexdigest()
+    active_nodes=[f'tests/test_synthetic_active.py::test_case_{i}' for i in range(12)]
+    archive_nodes=[f'tests/test_synthetic_archive.py::test_case_{i}' for i in range(4)]
+    def collection_pin(nodes):
+        return shard_quorum.manifest(source,tree,nodes)['collection_sha256']
+    sdk_proof={"schema":"rc6.ci.sdk-partition.v1", "policy_sha256":sdk_hash,
+               "active_collection_sha256":collection_pin(active_nodes),
+               "archive_collection_sha256":collection_pin(archive_nodes),
+               "focused_archive_sha256":collection_pin(archive_nodes[:3]),
+               "active_collected_executed":12, "archive_collected_executed":4,
+               "focused_archive_collected_executed":3,
+               "discovery_scope_verified":"ARCHIVE_DISCOVERY_ONLY",
+               "active_scope_verified":"SDK_ABSENT",
+               "archive_scope_verified":"PINNED_OFFHOST_OVERLAY_ONLY"}
+    def package(managed_ci=expected):
+        code=json.loads((sample.output/'code-tests.json').read_bytes())
+        code.update(managed_ci=managed_ci,runner_mode="GOVERNED_EXACT_SERIAL_SHARDS",
+                    collection_sha256=collection_pin(active_nodes+archive_nodes),
+                    shards=16,execution_workers=1,globally_discovered=16,retired_testcases=0,
+                    retired=[],automatic_deploy=False,collected=16,executed=16,
+                    sdk_partition=sdk_proof)
+        sample.write('code-tests.json',code)
+        (sample.output/'release.json').unlink(missing_ok=True)
+        sample.api().create_release(sample.output,repo,image_id=sample.image_id,image_size_bytes=12345,run_id=PD,run_attempt=1)
+        raw=io.BytesIO()
+        with zipfile.ZipFile(raw,'w',compression=zipfile.ZIP_STORED) as zipped:
+            for path in sorted(sample.output.iterdir()): zipped.writestr(path.name,path.read_bytes())
+        payload=raw.getvalue()
+        artifact=dict(id=ART,name='porota-predeploy-v2-'+source,expired=False,size_in_bytes=len(payload),
+            digest='sha256:'+hashlib.sha256(payload).hexdigest(),created_at=stamp(50),updated_at=stamp(51),
+            workflow_run=dict(id=PD,head_sha=source,head_branch='main',repository_id=managed.REPO_ID,head_repository_id=managed.REPO_ID))
+        rows['/actions/artifacts/'+str(ART)]=artifact
+        rows[f'/actions/runs/{PD}/artifacts?per_page=100']=dict(total_count=1,artifacts=[copy.deepcopy(artifact)])
+        return REST(rows,payload)
+    try:
+        yield repo,expected,package
+    finally:
+        sample.doCleanups()
+
+
+def common(fixture, *, in_progress=False):
+    repo,expected,package=fixture;client=package()
+    if in_progress:
+        for path in (f'/actions/runs/{PD}', f'/actions/runs/{PD}/attempts/1'):
+            client.rows[path].update(status='in_progress',conclusion=None)
+    return dict(client=client,repository=repo,candidate_sha=expected['source_sha'],ci_run_id=CI,predeploy_run_id=PD)
+
+
+def acquire_args(fixture,tmp_path):
+    kwargs=common(fixture);client=kwargs['client']
+    return {**kwargs,'directory':tmp_path/'promote'/'release','artifact_id':ART,
+            'artifact_digest':client.rows['/actions/artifacts/'+str(ART)]['digest'],
+            'promotion_run_id':PROMOTE,'promotion_run_attempt':1}
+
+
+def test_control_exact_receipt_and_no_download(fixture):
+    kwargs=common(fixture,in_progress=True)
+    assert managed.control(**kwargs)==fixture[1]
+    assert not kwargs['client'].downloads
+    assert kwargs['client'].calls.count('/branches/main') == 2
+
+
+@pytest.mark.parametrize('defect',['unprotected','moved','tree','foreign_repo','push_event','retry','workflow_id',
+        'workflow_bytes','dispatch_actor','ci_summary','job_duplicate','step_skipped','step_missing','observer_failed','drift'])
+def test_control_fails_closed(fixture,defect):
+    kwargs=common(fixture,in_progress=True);client=kwargs['client'];rows=client.rows
+    ci=rows[f'/actions/runs/{CI}'];pd=rows[f'/actions/runs/{PD}']
+    jobs=rows[f'/actions/runs/{CI}/attempts/1/jobs?per_page=100']['jobs']
+    if defect=='unprotected': rows['/branches/main']['protected']=False
+    elif defect=='moved': rows['/branches/main']['commit']['sha']='a'*40
+    elif defect=='tree': rows['/git/commits/'+kwargs['candidate_sha']]['tree']['sha']='a'*40
+    elif defect=='foreign_repo': ci['head_repository']={'full_name':managed.REPO,'id':1}
+    elif defect=='push_event': ci['event']='pull_request'
+    elif defect=='retry': ci['run_attempt']=2
+    elif defect=='workflow_id': ci['workflow_id']=99
+    elif defect=='workflow_bytes': rows['/contents/'+managed.CI_PATH+'?ref='+kwargs['candidate_sha']]['content']='AAAA'
+    elif defect=='dispatch_actor': pd['actor']={'login':'other','id':2}
+    elif defect=='ci_summary': jobs[3]['started_at']=stamp(3)
+    elif defect=='job_duplicate': jobs[1]['id']=jobs[0]['id']
+    elif defect=='step_skipped': jobs[2]['steps'][-1]['conclusion']='skipped'
+    elif defect=='step_missing': jobs[1]['steps'].pop()
+    elif defect=='observer_failed': jobs[-1]['conclusion']='failure'
+    elif defect=='drift': client.drift='/branches/main'
+    with pytest.raises(managed.ManagedHold): managed.control(**kwargs)
+    assert not client.downloads
+
+
+def test_acquire_actual_zip_release_tree_and_control_receipt(fixture,tmp_path):
+    kwargs=acquire_args(fixture,tmp_path)
+    receipt=managed.acquire(**kwargs)
+    assert receipt['managed_ci']==fixture[1] and receipt['artifact_id']==ART
+    assert receipt['promotion_run_id']==PROMOTE and receipt['promotion_run_attempt']==1
+    assert receipt['artifact_digest']==kwargs['artifact_digest']
+    assert receipt['release_sha256']==hashlib.sha256((kwargs['directory']/'release.json').read_bytes()).hexdigest()
+    assert kwargs['client'].downloads==[ART]
+    assert json.loads((kwargs['directory'].parent/'download.json').read_bytes())==receipt
+    assert (kwargs['directory'].parent/'source'/'app.py').read_text()=='answer = 42\n'
+
+
+@pytest.mark.parametrize('defect',['artifact_digest','artifact_id','artifact_expired','artifact_window','artifact_list',
+    'artifact_repo','skipped_admit','failed_upload','duplicate_predeploy','bytes','receipt_drift','remote_drift','destination','promotion_retry','promotion_foreign','promotion_before_predeploy'])
+def test_acquisition_rejects_negative_evidence(fixture,tmp_path,defect):
+    kwargs=acquire_args(fixture,tmp_path);client=kwargs['client'];rows=client.rows
+    artifact=rows['/actions/artifacts/'+str(ART)];listing=rows[f'/actions/runs/{PD}/artifacts?per_page=100']
+    jobs=rows[f'/actions/runs/{PD}/attempts/1/jobs?per_page=100']['jobs']
+    if defect=='artifact_digest': kwargs['artifact_digest']='sha256:'+'a'*64
+    elif defect=='artifact_id': kwargs['artifact_id']=ART+1
+    elif defect=='artifact_expired': artifact['expired']=True;listing['artifacts'][0]['expired']=True
+    elif defect=='artifact_window': artifact['created_at']=stamp(44);listing['artifacts'][0]['created_at']=stamp(44)
+    elif defect=='artifact_list': listing['total_count']=3
+    elif defect=='artifact_repo': artifact['workflow_run']['repository_id']=1;listing['artifacts'][0]['workflow_run']['repository_id']=1
+    elif defect=='skipped_admit': jobs[0]['conclusion']='skipped'
+    elif defect=='failed_upload': jobs[1]['steps'][3]['conclusion']='failure'
+    elif defect=='duplicate_predeploy': jobs[1]['id']=jobs[0]['id']
+    elif defect=='bytes': client.raw=client.raw[:-1]+b'X'
+    elif defect=='receipt_drift':
+        altered={**fixture[1],'ci_run_id':CI+100}
+        client=fixture[2](altered);kwargs['client']=client
+        kwargs['artifact_digest']=client.rows['/actions/artifacts/'+str(ART)]['digest']
+    elif defect=='remote_drift': client.drift='/actions/artifacts/'+str(ART)
+    elif defect=='destination': kwargs['directory'].mkdir(parents=True)
+    elif defect=='promotion_retry': kwargs['promotion_run_attempt']=2
+    elif defect=='promotion_foreign': rows[f'/actions/runs/{PROMOTE}']['head_branch']='topic'
+    elif defect=='promotion_before_predeploy':
+        for path in (f'/actions/runs/{PROMOTE}',f'/actions/runs/{PROMOTE}/attempts/1'):
+            rows[path].update(created_at=stamp(69),run_started_at=stamp(70))
+    with pytest.raises(managed.ManagedHold): managed.acquire(**kwargs)
+    assert not (kwargs['directory'].parent/'download.json').exists()
+
+
+def test_cli_context_requires_exact_main_actor_job_and_attempt():
+    env={'GITHUB_REPOSITORY':managed.REPO,'GITHUB_REPOSITORY_ID':str(managed.REPO_ID),'GITHUB_REF':'refs/heads/main',
+         'GITHUB_REF_PROTECTED':'true','GITHUB_SHA':'a'*40,'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_RUN_ATTEMPT':'1',
+         'GITHUB_ACTOR':managed.OWNER,'GITHUB_TRIGGERING_ACTOR':managed.OWNER,'GITHUB_ACTOR_ID':str(managed.OWNER_ID),
+         'GITHUB_JOB':'admit','GITHUB_RUN_ID':str(PD),'GITHUB_WORKFLOW_REF':managed.REPO+'/'+managed.PREDEPLOY_PATH+'@refs/heads/main',
+         'GITHUB_WORKFLOW_SHA':'a'*40}
+    managed._context(env,candidate='a'*40,operation='control',predeploy_run_id=PD)
+    for key in env:
+        with pytest.raises(managed.ManagedHold):
+            managed._context({**env,key:'wrong'},candidate='a'*40,operation='control',predeploy_run_id=PD)
+    for job in ('admit','promote'):
+        managed._context({**env,'GITHUB_JOB':job,'GITHUB_WORKFLOW_REF':managed.REPO+'/'+managed.PROMOTION_PATH+'@refs/heads/main'},
+                         candidate='a'*40,operation='acquire')
+    with pytest.raises(managed.ManagedHold): managed._context(env,candidate='a'*40,operation='acquire')

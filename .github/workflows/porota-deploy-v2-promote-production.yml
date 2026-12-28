@@ -11,24 +11,18 @@ on:
         description: Successful Predeploy run containing the immutable release
         type: string
         required: true
-      operation:
-        description: Use migrate once for the initial rootless transition, then deploy
-        type: choice
-        options: [deploy, migrate]
-        default: deploy
+      ci_run_id:
+        description: Exact successful primary CI run used by Predeploy
+        type: string
         required: true
-      admin_fi_target_sha256:
-        description: Optional explicit PAPER FI cancellation target digest (no raw identity)
+      artifact_id:
+        description: Exact immutable artifact ID recorded by Predeploy
         type: string
-        required: false
-      admin_fi_approval_comment:
-        description: Exact repository-owner comment authorizing the target and candidate
+        required: true
+      artifact_digest:
+        description: Exact SHA256 ZIP digest recorded by GitHub Actions
         type: string
-        required: false
-      admin_fi_plan_sha256:
-        description: Exact independently observed read-only FI cancellation plan digest
-        type: string
-        required: false
+        required: true
 
 permissions:
   contents: read
@@ -40,33 +34,74 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  admit:
+    name: Managed exact artifact admission
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.candidate_sha == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout exact reviewed main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact immutable Predeploy artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          PREDEPLOY_RUN_ID: ${{ inputs.predeploy_run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          python3 -B -m scripts.rc6_managed_release acquire \
+            --directory "$RUNNER_TEMP/porota/release" --candidate-sha "$CANDIDATE_SHA" \
+            --ci-run-id "$CI_RUN_ID" --predeploy-run-id "$PREDEPLOY_RUN_ID" \
+            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
+
   promote:
     environment: production
     name: Promote the tested artifact and verify runtime
-    if: false
+    needs: admit
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.candidate_sha == github.sha && needs.admit.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Checkout exact product revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        timeout-minutes: 5
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Verify and download the exact tested release
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
           PREDEPLOY_RUN_ID: ${{ inputs.predeploy_run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$PREDEPLOY_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          python3 -B -m scripts.porota_actions_release \
-            --directory "$RUNNER_TEMP/porota/release" \
-            --candidate-sha "$CANDIDATE_SHA" --run-id "$PREDEPLOY_RUN_ID"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          python3 -B -m scripts.rc6_managed_release acquire \
+            --directory "$RUNNER_TEMP/porota/release" --candidate-sha "$CANDIDATE_SHA" \
+            --ci-run-id "$CI_RUN_ID" --predeploy-run-id "$PREDEPLOY_RUN_ID" \
+            --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST"
 
       - name: Execute rootless procedure and verify physical receipt
         id: runtime_host
@@ -77,21 +112,15 @@ jobs:
           DO_KNOWN_HOSTS: ${{ secrets.RC6_PRODUCTION_KNOWN_HOSTS }}
           RC6_EXPECTED_DO_ID: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_ID }}
           RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_PRODUCTION_EXPECTED_DO_REGION }}
-          OPERATION: ${{ inputs.operation }}
+          OPERATION: deploy
           GH_TOKEN: ${{ github.token }}
-          ADMIN_FI_TARGET: ${{ inputs.admin_fi_target_sha256 }}
-          ADMIN_FI_APPROVAL: ${{ inputs.admin_fi_approval_comment }}
-          ADMIN_FI_PLAN: ${{ inputs.admin_fi_plan_sha256 }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          [[ "$OPERATION" == deploy || "$OPERATION" == migrate ]]
+          test "$OPERATION" = deploy
           python3 -B -m scripts.porota_actions_host "$OPERATION" \
             --release-dir "$RUNNER_TEMP/porota/release" \
-            --receipt "$RUNNER_TEMP/porota/runtime.json" \
-            --admin-fi-target-sha256 "$ADMIN_FI_TARGET" \
-            --admin-fi-approval-comment "$ADMIN_FI_APPROVAL" \
-            --admin-fi-plan-sha256 "$ADMIN_FI_PLAN"
+            --receipt "$RUNNER_TEMP/porota/runtime.json"
 
       - name: Identify the installed IOL release
         id: iol
@@ -132,7 +161,7 @@ jobs:
       - name: Record the integral audit verdict
         if: always()
         env:
-          OPERATION: ${{ inputs.operation }}
+          OPERATION: deploy
           HOST_OUTCOME: ${{ steps.runtime_host.outcome }}
           DASHBOARD_OUTCOME: ${{ steps.dashboard.outcome }}
         shell: bash
@@ -145,7 +174,7 @@ jobs:
 
       - name: Preserve physical evidence, including failures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: porota-runtime-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -186,7 +215,7 @@ jobs:
       - name: Preserve sanitized runtime RCA diagnostic (not a release artifact)
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rc6-deploy-rca-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-rca-observation/rca.json

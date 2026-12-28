@@ -526,7 +526,10 @@ class SourceBridgeControlTests(unittest.TestCase):
                 blocked = porota_ci.run_code_tests(fixture, receipt_path, identity)
             execute.assert_not_called()
             self.assertEqual(blocked["status"], "FAIL")
-            self.assertEqual(blocked["runner_phase"], "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
+            deployment = yaml.safe_load((root / "ops/policy/porota-policy.yaml").read_text())["deployment"]
+            managed = deployment.get("release_provenance_mode") == "GITHUB_MANAGED_V1"
+            self.assertEqual(blocked["runner_phase"], "MANAGED_CI_RECEIPT_UNVERIFIED" if managed
+                             else "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
             # Not even exact source planning can self-admit the release runner.
             self.assertEqual(json.loads(receipt_path.read_text()), blocked)
             path = fixture / "tests/test_rc6_main_pr_governance.py"
@@ -664,16 +667,25 @@ class SourceBridgeControlTests(unittest.TestCase):
                 g.validate_workflow(raw, jobs, path)
             return
         policy = yaml.safe_load((root / g.POLICY_PATH).read_text())["deployment"]
-        self.assertEqual(policy["release_authority_state"], "SOURCE_BRIDGE_HOLD",
-                         "CONFIGURED_MAIN requires an explicitly reviewed test migration")
-        self.assertIsNone(policy["canonical_release_ref"])
         # The original bridge admission fixture still checks 36 exact paths;
-        # this later source-only compaction has its own reviewed catalogue.
+        # the later compaction and explicit managed revision are separately
+        # reviewed. A mere policy flip remains denied by source authority.
         from scripts import rc6_workflow_authority_guard as authority
         manifest = json.loads((root / "ops/policy/retired-workflows.json").read_text())
+        managed = authority.MANAGED_REVISION in manifest
+        expected_stage = "CONFIGURED_MAIN" if managed else "SOURCE_BRIDGE_HOLD"
+        self.assertEqual(policy["release_authority_state"], expected_stage)
+        self.assertEqual(policy["canonical_release_ref"], "main" if managed else None)
+        self.assertEqual(policy.get("release_provenance_mode"), "GITHUB_MANAGED_V1" if managed else None)
         if "post_bridge_compaction" in manifest:
             receipt = authority.verify(root)
-            self.assertEqual(receipt["stage"], "SOURCE_BRIDGE_HOLD")
+            self.assertEqual(receipt["stage"], expected_stage)
+            if managed:
+                self.assertEqual(receipt["configured_ref"], "main")
+                self.assertEqual(receipt["provenance_mode"], "GITHUB_MANAGED_V1")
+                self.assertEqual(receipt["scope"], "SOURCE_ONLY")
+                self.assertFalse(receipt["release_admission"])
+                self.assertEqual(receipt["runtime"], "NO_VERIFICADO")
             self.assertEqual(receipt["catalog_size"], 15)
             self.assertEqual(receipt["compacted"], 29)
             self.assertEqual(len(authority.COMPACT_CATALOG), 7)

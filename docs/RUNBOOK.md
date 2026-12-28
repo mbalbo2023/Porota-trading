@@ -11,9 +11,8 @@ se convierten en puertas automáticas de una tarea nueva.
 
 1. Identificar objetivo, criterio de éxito, componentes afectados y exclusiones.
 2. Consultar HEAD de las ramas relevantes, candidato, runs y ownership vigentes.
-   `main` es la rama por defecto. El objetivo del corte aprobado es que sea la
-   única rama canónica de release. Este árbol está en `SOURCE_BRIDGE_HOLD`,
-   sin ref de release admitido, aunque conserve un filtro histórico de rama.
+   La política de fuente selecciona `CONFIGURED_MAIN / GITHUB_MANAGED_V1`
+   con `main` como ref canónico. No inferir release ni runtime de esa etiqueta.
    Consultar el [índice vigente](ACTIVE_DOCUMENTATION.md) y los
    [antecedentes de convergencia](audit/RC6_REPOSITORY_HYGIENE_20261226.md);
    ninguna rama prueba por sí sola el runtime.
@@ -62,14 +61,13 @@ entorno y falta de evidencia. No borrar una regresión útil para obtener verde.
 
 ## 3. Un candidato, dos workflows de release
 
-**Estado de fuente: SOURCE_BRIDGE_HOLD.** Esta sección describe el
-procedimiento de release *después* de la transición verificada; no autoriza
-construir, promover, rearmar ni tocar host durante el puente. Ninguna rama
-está admitida en esta configuración. Antes de configurar main: CI offhost
-y catálogo convergidos, protección y custodia verificadas, refs concordantes,
-exclusividad remota de routes/secretos históricos demostrada, sin otra
-autoridad de release concurrente. El contenido HOLD no revoca ejecuciones
-desde commits/refs anteriores ni acredita una revocación de credenciales.
+**Estado de fuente: CONFIGURED_MAIN / GITHUB_MANAGED_V1.** El catálogo
+exacto admite sólo la forma de release administrado por GitHub; no sustituye
+evidencia de protección efectiva, ownership, exclusividad de escritor,
+autorización ni identidad instalada. La antigua ruta de seis roles CP311
+se conserva como antecedente HOLD, no se afirma cumplida. No se habilitan
+otros escritores: mantenimiento y rearm continúan retenidos. No circunvalar
+gates mediante refs antiguos o SSH; comprobar autoridad efectiva por acción.
 
 | Workflow | Responsabilidad | Evidencia |
 |---|---|---|
@@ -81,12 +79,17 @@ el release, revisar su diff, pruebas y dependencias y fijar el SHA final.
 No reconstruir en el Droplet ni cambiar el contenido después de probarlo.
 El manifest debe derivarse del checkout y describir el paquete real.
 
-Cuando el ref canónico futuro esté admitido, Predeploy corre al actualizar
-el PR. Tras fusionar el mismo árbol probado, ejecutar Promote por
-`workflow_dispatch` solamente desde ese ref autorizado, indicando SHA y run
-de Predeploy. Usar `migrate` una sola vez para la transición inicial
-rootless y `deploy` para las siguientes. Fusionar documentación o abrir un chat
-no inicia automáticamente un deploy.
+Después de fusionar el candidato mediante PR protegido, obtener CI exitosa
+exacta del push de main (control independiente y producto). Predeploy
+`workflow_dispatch` sólo desde main protegido, por el propietario y primer
+intento, con `candidate_sha`, `base_sha` y `ci_run_id` exactos. El gate
+comprueba GitHub API, identidad checkout y resultados; si requiere release,
+construye una sola imagen y la prueba allí. El cambio documental no genera
+artefacto. Promote `workflow_dispatch` solamente en ese main protegido,
+primer intento, con `candidate_sha`, `ci_run_id`, `predeploy_run_id`,
+`artifact_id` y `artifact_digest`. Comprueba CI y paquete exactos nuevamente;
+sin ownership exclusivo y preflight bloqueante no hay cambio físico.
+Fusionar documentación o abrir un chat no inicia automáticamente un deploy.
 
 Las pruebas funcionales deben ejercer el recorrido afectado con datos
 controlados y órdenes reales bloqueadas. Un import o un mock aislado no acredita
@@ -100,9 +103,9 @@ regresiones equivalentes. La documentación no acredita por sí sola ese retiro.
 
 ## 4. Preparación rootless separada
 
-Durante SOURCE_BRIDGE_HOLD tampoco se ejecutan bootstrap ni operaciones de
-mantenimiento/inspección de host por el flujo retenido; no reactivar
-procedimientos anteriores sin contrato actual.
+Los flujos retenidos de mantenimiento/inspección y rearm no se ejecutan
+en el contrato administrado; no reactivar procedimientos anteriores sin
+un contrato actual autorizado.
 
 El bootstrap prepara el daemon y las rutas rootless exclusivos de Porota bajo
 la cuenta SSH destinada a operarlo, su transporte de Actions y configuración
@@ -124,7 +127,7 @@ Porota; un recibo de no intervención no demuestra por sí solo ausencia física
 
 ## 5. Promover y verificar
 
-Sólo tras el corte de autoridad comprobado de la sección 3:
+Sólo tras comprobar la autoridad efectiva y los recibos de la sección 3:
 
 1. Reconciliar el release autorizado y tomar `DEPLOY_OWNER` antes del primer
    cambio host. Mantenerlo hasta terminar la verificación y limpieza.

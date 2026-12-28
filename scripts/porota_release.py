@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 
 try:
@@ -29,6 +30,15 @@ FIELDS = frozenset({"schema", "source_sha", "source_tree", "image_id", "image_si
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+MANAGED_POLICY_PATH = "ops/policy/porota-policy.yaml"
+MANAGED_CI_SCHEMA = "rc6.managed-ci.v1"
+MANAGED_CI_REPOSITORY = "mbalbo2023/Porota-trading"
+MANAGED_CI_FIELDS = frozenset({
+    "schema", "repository", "source_sha", "source_tree", "ci_run_id", "ci_run_attempt",
+    "control_job_id", "product_job_id", "predeploy_run_id", "predeploy_run_attempt",
+})
+MANAGED_CI_MAX_BYTES = 4096
+MANAGED_POLICY_MAX_BYTES = 128 * 1024
 # The Actions host command allows for image loading, startup and receipts.
 ROOTLESS_DEPLOY_COMMAND_TIMEOUT_SECONDS = 2400
 
@@ -70,6 +80,104 @@ def _read_json(path):
     result = _json(path.read_bytes())
     _require(isinstance(result, dict), "JSON_OBJECT_REQUIRED")
     return result
+
+
+def managed_ci_policy(raw):
+    """Read the canonical source selector, not general YAML at the guest.
+
+    The GitHub source-policy guard authenticates and parses the full policy.
+    This stdlib-only release verifier consumes its two plain deployment keys
+    from the *verified* bundle bytes. Reject noncanonical mapping syntax or
+    duplicate keys rather than allowing a hidden managed→legacy downgrade.
+    History without a policy or provenance selector remains legacy.
+    """
+    if raw is None:
+        return False
+    _require(type(raw) is bytes and 0 < len(raw) <= MANAGED_POLICY_MAX_BYTES,
+             "MANAGED_CI_POLICY_UNVERIFIED")
+    try:
+        source = raw.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("MANAGED_CI_POLICY_UNVERIFIED") from None
+    _require(not any(c in source for c in ("\r", "\x00", "\t", "\ufeff")), "MANAGED_CI_POLICY_UNVERIFIED")
+    root_keys, deployment = set(), {}
+    section = None
+    for line in source.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            match = re.fullmatch(r"([a-z][a-z0-9_]*):(?: *(.*))?", line)
+            _require(match is not None and match[1] not in root_keys, "MANAGED_CI_POLICY_UNVERIFIED")
+            section = match[1]
+            root_keys.add(section)
+            if section == "deployment":
+                _require(line == "deployment:", "MANAGED_CI_POLICY_UNVERIFIED")
+        elif section == "deployment" and not line.startswith("   "):
+            match = re.fullmatch(r"  ([a-z][a-z0-9_]*):(?: (.*))?", line)
+            _require(match is not None and match[1] not in deployment, "MANAGED_CI_POLICY_UNVERIFIED")
+            deployment[match[1]] = match[2]
+        elif section == "deployment" and not deployment:
+            raise ValueError("MANAGED_CI_POLICY_UNVERIFIED")
+    if "release_provenance_mode" not in deployment:
+        _require("release_provenance_mode" not in source, "MANAGED_CI_POLICY_UNVERIFIED")
+        return False
+    _require(deployment["release_provenance_mode"] == "GITHUB_MANAGED_V1"
+             and deployment.get("release_authority_state") == "CONFIGURED_MAIN"
+             and source.count("release_provenance_mode") == source.count("release_authority_state") == 1
+             and "  release_provenance_mode: GITHUB_MANAGED_V1" in source.split("\n")
+             and "  release_authority_state: CONFIGURED_MAIN" in source.split("\n"),
+             "MANAGED_CI_POLICY_UNVERIFIED")
+    return True
+
+
+def verify_managed_ci_receipt(value, *, expected_sha, expected_tree,
+                              expected_predeploy_run_id=None, expected_predeploy_run_attempt=None):
+    """Validate supplied coordinates; their GitHub provenance is external.
+
+    Neither the image nor this offline verifier can authenticate a run/job ID.
+    The protected-main workflow and promotion verifier must independently
+    obtain the identical object using GitHub Actions metadata.
+    """
+    def positive_id(item):
+        return type(item) is int and 0 < item < 2**63
+
+    _require(type(value) is dict and set(value) == MANAGED_CI_FIELDS
+             and value["schema"] == MANAGED_CI_SCHEMA
+             and value["repository"] == MANAGED_CI_REPOSITORY
+             and all(type(wanted) is str and SHA.fullmatch(wanted) is not None and wanted != "0"*40
+                     and value[key] == wanted
+                     for key, wanted in (("source_sha", expected_sha), ("source_tree", expected_tree)))
+             and all(positive_id(value[k]) for k in
+                     ("ci_run_id", "control_job_id", "product_job_id", "predeploy_run_id"))
+             and value["control_job_id"] != value["product_job_id"]
+             and value["ci_run_id"] != value["predeploy_run_id"]
+             and all(type(value[key]) is int and value[key] == 1 for key in
+                     ("ci_run_attempt", "predeploy_run_attempt"))
+             and (expected_predeploy_run_id is None or
+                  positive_id(expected_predeploy_run_id) and value["predeploy_run_id"] == expected_predeploy_run_id)
+             and (expected_predeploy_run_attempt is None or
+                  type(expected_predeploy_run_attempt) is int
+                  and value["predeploy_run_attempt"] == expected_predeploy_run_attempt),
+             "MANAGED_CI_RECEIPT_UNVERIFIED")
+    return dict(value)
+
+
+def read_managed_ci_receipt(path, *, expected_sha, expected_tree):
+    try:
+        path = Path(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            def signature(info):
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            before = os.fstat(stream.fileno())
+            _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                     and 0 < before.st_size <= MANAGED_CI_MAX_BYTES, "MANAGED_CI_RECEIPT_UNVERIFIED")
+            raw = stream.read(MANAGED_CI_MAX_BYTES + 1)
+            _require(len(raw) == before.st_size and signature(os.fstat(stream.fileno())) == signature(before)
+                     and signature(path.lstat()) == signature(before), "MANAGED_CI_RECEIPT_UNVERIFIED")
+        return verify_managed_ci_receipt(_json(raw), expected_sha=expected_sha, expected_tree=expected_tree)
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ValueError("MANAGED_CI_RECEIPT_UNVERIFIED") from None
 
 
 def _git(repository, *arguments):
@@ -137,6 +245,7 @@ def _verify_bundle(directory, release, repository):
         _require(set(source) == set(expected), "SOURCE_MEMBERS")
     seen = set()
     total = 0
+    managed_selected = False
     embedded_name = "POROTA_DEPLOY_BUNDLE_MANIFEST.json"
     with tarfile.open(directory / "porota-deploy-bundle-v2.tgz", "r:gz") as archive:
         for member in archive:
@@ -156,8 +265,10 @@ def _verify_bundle(directory, release, repository):
             if source is not None:
                 blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
                 _require(blob == source[member.name], "SOURCE_BYTES_MISMATCH")
+            if member.name == MANAGED_POLICY_PATH:
+                managed_selected = managed_ci_policy(data)
     _require(seen == {*expected, embedded_name}, "BUNDLE_MEMBERS")
-    return expected
+    return expected, managed_selected
 
 
 def _verify_image(directory, release):
@@ -184,7 +295,7 @@ def _verify_image(directory, release):
                  observed.get("POROTA_CANDIDATE_TREE_SHA") == release["source_tree"], "IMAGE_SOURCE_MISMATCH")
 
 
-def _verify_receipts(directory, release, *, sdk_policy_sha=None):
+def _verify_receipts(directory, release, *, sdk_policy_sha=None, managed_selected=False):
     for name, schema in (("code-tests.json", "porota.code-tests.v1"), ("functional.json", "porota.functional.v1")):
         receipt = _read_json(directory / name)
         _require(receipt.get("schema") == schema and receipt.get("status") == "PASS" and
@@ -195,6 +306,29 @@ def _verify_receipts(directory, release, *, sdk_policy_sha=None):
                      type(receipt.get("executed")) is int and receipt["executed"] == receipt["collected"] and
                      all(type(receipt.get(key)) is int and receipt[key] == 0 for key in ("failed", "errors", "skipped")),
                      "CODE_TESTS_INCOMPLETE")
+            if managed_selected:
+                _require(sdk_policy_sha is not None
+                         and receipt.get("runner_mode") == "GOVERNED_EXACT_SERIAL_SHARDS"
+                         and type(receipt.get("shards")) is int and receipt["shards"] == 16
+                         and type(receipt.get("execution_workers")) is int and receipt["execution_workers"] == 1
+                         and receipt.get("automatic_deploy") is False
+                         and type(receipt.get("collection_sha256")) is str
+                         and DIGEST.fullmatch(receipt["collection_sha256"])
+                         and receipt["collection_sha256"] != "0"*64
+                         and type(receipt.get("globally_discovered")) is int
+                         and type(receipt.get("retired_testcases")) is int
+                         and type(receipt.get("retired")) is list
+                         and all(type(node) is str for node in receipt["retired"])
+                         and receipt["retired"] == sorted(set(receipt["retired"]))
+                         and receipt["retired_testcases"] >= len(receipt["retired"])
+                         and receipt["globally_discovered"] == receipt["collected"] + receipt["retired_testcases"],
+                         "MANAGED_CI_PRODUCT_QUORUM_UNVERIFIED")
+                verify_managed_ci_receipt(receipt.get("managed_ci"),
+                    expected_sha=release["source_sha"], expected_tree=release["source_tree"],
+                    expected_predeploy_run_id=release["build_run_id"],
+                    expected_predeploy_run_attempt=release["build_run_attempt"])
+            else:
+                _require("managed_ci" not in receipt, "MANAGED_CI_POLICY_UNVERIFIED")
             if sdk_policy_sha is not None:
                 proof = receipt.get("sdk_partition")
                 _require(isinstance(proof, dict) and proof.get("schema") == "rc6.ci.sdk-partition.v1"
@@ -211,6 +345,7 @@ def _verify_receipts(directory, release, *, sdk_policy_sha=None):
                                  ("active_collection_sha256", "archive_collection_sha256", "focused_archive_sha256")),
                          "SDK_PARTITION_PROOF_INCOMPLETE")
         else:
+            _require("managed_ci" not in receipt, "MANAGED_CI_POLICY_UNVERIFIED")
             _require(receipt.get("paper_mode") == "PRODUCTION_PAPER" and
                      type(receipt.get("real_orders_sent")) is int and receipt["real_orders_sent"] == 0 and
                      receipt.get("order_routes_blocked") is True and receipt.get("sqlite_integrity") == "ok" and
@@ -244,11 +379,12 @@ def verify_release(directory, *, expected_sha, expected_tree, expected_image_id=
         path = directory / name
         _require(_regular(path) == item["bytes"] and _hash(path) == item["sha256"], "MEMBER_DIGEST_MISMATCH")
     _verify_image(directory, release)
-    bundle_members = _verify_bundle(directory, release, repository)
+    bundle_members, managed_selected = _verify_bundle(directory, release, repository)
     sdk_policy = bundle_members.get("ops/policy/sdk-archive-tests.json")
     # Legacy release receipts are still verifiable. A candidate containing the
     # reviewed split policy must include the bound exact JUnit partition proof.
-    _verify_receipts(directory, release, sdk_policy_sha=sdk_policy["sha256"] if sdk_policy else None)
+    _verify_receipts(directory, release, sdk_policy_sha=sdk_policy["sha256"] if sdk_policy else None,
+                     managed_selected=managed_selected)
     return release
 
 

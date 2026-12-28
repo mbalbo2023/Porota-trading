@@ -35,27 +35,23 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   conservados para fixtures, evidencia y compatibilidad no son rutas
   operativas autorizadas: no ejecutarlos. No inferir desaparición de todas
   las rutas directas del código ni borrar fixtures sin auditar consumidores.
-- Rama objetivo: `main`. Estado de configuración: `SOURCE_BRIDGE_HOLD`.
-  Este árbol de convergencia sólo conserva código e historias. Ningún ref
-  de release se admite en esta configuración: policy `canonical_release_ref: null`,
-  jobs canónicos y rutas de host/observación de mercado bloqueados literalmente.
-  En el catálogo de siete workflows, el campo histórico `operating_workflows`
-  clasifica cuatro roles de release/mantenimiento/rearm; no dice que ejecuten
-  ni concede autoridad. Sus jobs operativos están en HOLD; CI, attestation y
-  canario conservan únicamente sus contratos offhost. La extensión de
-  migración de rutas conserva los pins del catálogo histórico y mueve
-  Promote, mantenimiento y rearm a tres rutas nuevas de producción sin
-  modificar sus bytes ni activarlos; el árbol fusionado de #1456 conserva nueve
-  workflows. El sucesor propuesto añade un décimo workflow de observación local
-  de identidad del proveedor (HOLD), separado en metadata, aislamiento y reporte,
-  sin autoridad de rotación, promoción ni acceso al host; revisa además el
-  canario sintético hosted, sin secretos ni recibo de release.
-  La revocación y exclusividad remotas siguen sin acreditarse. El filtro histórico de
-  PR no concede autoridad. El futuro corte coordinado a
-  main requiere CI de ingeniería limpia, custodia, revisión de protección y
-  exclusividad remota de rutas/credenciales, además de ambos refs concordantes.
-  HOLD en source no revoca rutas de refs antiguos, ejecuciones históricas
-  ni credenciales ya disponibles, ni prueba estado instalado.
+- Rama objetivo: `main`. Estado de configuración: `CONFIGURED_MAIN`.
+  La política de fuente selecciona `release_provenance_mode: GITHUB_MANAGED_V1`
+  y `canonical_release_ref: main`. La autoridad estructural se verifica contra
+  el catálogo exacto de workflows, no contra una aprobación en Markdown.
+  El límite de confianza es GitHub Actions administrado (runner/API y evidencia
+  del main protegido), no un emisor externo simulado ni la autocertificación
+  de Python, wheels o providers del runner. El contrato anterior de seis roles
+  de custodia CP311 permanece histórico en HOLD; no se declara validado.
+  Predeploy y Promote se despachan manualmente por el propietario, en main
+  protegido, primer intento, SHA exacto, tras CI independiente de control
+  y producto del mismo SHA/árbol. Promote reobserva el recibo de CI y el
+  artefacto inmutable mediante GitHub API antes de tocar el host.
+  Mantenimiento host y rearm siguen retenidos literalmente; los canarios y
+  observadores conservan únicamente su alcance. No reactivar rutas retiradas.
+  La configuración de fuente no acredita exclusividad o revocación remota,
+  ni protección efectiva, aprobación de un run, artefacto ni estado instalado:
+  cada ejecución requiere sus propios recibos y ownership. Ningún GO automático.
 - El catálogo compacto de este árbol conserva el
   [canario A386](../.github/workflows/rc6-a386-schedule-canary-readonly.yml):
   observa metadatos del scheduler nativo de GitHub sin host; no acredita
@@ -89,10 +85,10 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   y [liberación del WRITE_OWNER](https://github.com/mbalbo2023/Porota-trading/issues/980#issuecomment-8135043683).
   La cohorte sucesora requiere su propia CI y receipt exacto. Ninguno de estos
   recibos acredita imagen, release, runtime, retiro remoto de credenciales o
-  mercado. La autorización de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
+  mercado. Esos recibos pertenecen al puente histórico y no autorizan este release. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
   y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
   son historia, no pruebas actuales de actividad.
-- Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
+- Release condicionado a evidencia y ownership vigentes: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
   construye una vez y prueba el artefacto; [Promote V2](../.github/workflows/porota-deploy-v2-promote-production.yml)
   lo verifica, promueve y acredita física e integralmente. No reconstruir en
   Droplet. FIX-FORWARD ONLY. Mutex `rc6-unified-paper-deploy` con
@@ -286,10 +282,9 @@ son citas/ejemplos, no mecanismos para introducir reglas vigentes.
 
 El guard no entiende toda paráfrasis libre ni acredita políticas remotas,
 ownership, readiness o runtime. Revisar cualquier nuevo texto normativo por
-significado y mantener los tests de regresión. Cuando los refs de ambos
-workflows pasen a main, la política confirme el ref y los jobs de release
-salgan de HOLD en una transición separada, la configuración documental será
-`CONFIGURED_MAIN`. Esa etiqueta no significa que la protección/custodia remota
-o el despliegue físico estén comprobados. Durante `SOURCE_BRIDGE_HOLD` no hay
-ref de release autorizado en este árbol; la restauración de autoridad no es
-un cambio de texto ni una habilitación automática.
+significado y mantener los tests de regresión. La configuración gestionada requiere la comprobación exacta del catálogo y el
+selector versionado de la política; el guard no activa release por aceptar
+esa forma. En `SOURCE_BRIDGE_HOLD` histórico no hay ref de release autorizado.
+La comparación hipotética del contrato V2 de seis roles tampoco concede
+autoridad. La etiqueta `CONFIGURED_MAIN` es sólo configuración de fuente,
+no una afirmación de protección/custodia remota, artefacto o despliegue físico.

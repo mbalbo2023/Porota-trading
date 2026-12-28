@@ -350,12 +350,12 @@
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 24,
-      "declared_selector_sha256": "b9640812254d6bb9815f86ff3c89ff59968d3316065c85c90d19155a76b11177",
+      "declared_selector_count": 26,
+      "declared_selector_sha256": "0bb17a02fe871e89426c61a71cb54ea528673cf91d146bdfba182c4b2c957424",
       "historical_exact_nodes": [],
       "path": "tests/test_porota_docs_authority.py",
-      "source_blob": "dfe97c047743f700122d6e9e6b27d7106a881e9f",
-      "source_sha256": "ec36d87ddc630cd3446e27944815c874e085f2842f8dd1f65fee4bdb998cfa70",
+      "source_blob": "9b8465bcc765965f78a0de77c3ec731a54e9a03f",
+      "source_sha256": "17fc613f1da427ca026faff89909b0d74a991fd6865a7c762e3c67f75990fcf6",
       "whole_historical": false
     },
     {
@@ -1030,11 +1030,11 @@
     {
       "classification": "CONTROL_ONLY_SOURCE_BOUND",
       "declared_selector_count": 51,
-      "declared_selector_sha256": "a0eca11f78fa9220859235f72a6365b703a5f826445aee44da30ee723bb4ecdf",
+      "declared_selector_sha256": "d684b9c8415b5a56d14a6d620bd54ddb5f1844a3a0004b08fc9df48cd8f3e853",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_main_transition_guard.py",
-      "source_blob": "70b54c14cce7ec9b5ac638b867581befd4dc41cf",
-      "source_sha256": "1290a4cfccd1afb9304c17d6ae3acabf5520ad2a0da9939d4d9fc5806070b81b",
+      "source_blob": "5939b7eef7281cf8e815685c77ae66f6de44ed01",
+      "source_sha256": "4c0e4c14f9750c6035653730a3803e01e5457bab59074c30a915980ccb3edb3b",
       "whole_historical": false
     },
     {
@@ -1350,12 +1350,12 @@
     },
     {
       "classification": "PRODUCT_APPLICATION_DISCOVERY_PRESERVED",
-      "declared_selector_count": 88,
-      "declared_selector_sha256": "a507da81e5de8114b74459089f9454931c3fd75e94a7ab8f495e8c37d0f3cbda",
+      "declared_selector_count": 89,
+      "declared_selector_sha256": "016cc21b9998b50aa61d216a4ce632c90c22f3a93e544aa1f686956287ef7c6d",
       "historical_exact_nodes": [],
       "path": "tests/test_rc6_workflow_authority_guard.py",
-      "source_blob": "c40fc7ad19f753f155bfe3fdcc1dc2ae54f92b63",
-      "source_sha256": "0e21465ec44e1d59d465697454a0e7aa43619a0088741999232fc305d3a07457",
+      "source_blob": "29cc1fc51399d2580f45ab28c47da09f7923c5f7",
+      "source_sha256": "0e67b7534f5ba2f8a4bfa6a376c2c7ea962c96fbb198fc1803d30fea3d96adfc",
       "whole_historical": false
     },
     {

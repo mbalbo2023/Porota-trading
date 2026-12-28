@@ -32,9 +32,10 @@ siguiente acción y plazo. Ningún PR queda sin responsable ni se elimina por ed
 Indicar qué se verificó, con su SHA y resultado, y qué sigue NO_VERIFICADO.
 Explicar limitaciones y riesgos que afecten la revisión. Distinguir SHA/árbol,
 CI de control y aplicación, paquete/manifest/digest exactos, y evidencia física
-de instalación, salud y comportamiento. No inferir uno de otro. Durante
-SOURCE_BRIDGE_HOLD no se autoriza construir, promover ni tocar el host; la
-restauración de autoridad de release requiere su revisión y evidencia propias.
+de instalación, salud y comportamiento. No inferir uno de otro. La configuración
+`CONFIGURED_MAIN / GITHUB_MANAGED_V1` exige CI exacta de main protegido y
+Predeploy/Promote manuales con vinculación GitHub API. No acredita release,
+protección remota efectiva ni runtime por sí sola. Otros escritores siguen HOLD.
 Un cambio puramente Markdown no construye ni despliega.
 
 Si corrige un incidente: ERROR → RCA → FIX → GUARD → TEST/CI/PREFLIGHT →

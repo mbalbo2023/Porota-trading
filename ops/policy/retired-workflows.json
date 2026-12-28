@@ -3526,5 +3526,28 @@
     "mutation_authority": false,
     "artifact_admission": false,
     "runtime_authority": false
+  },
+  "github_managed_release_revision_20261228": {
+    "schema": "rc6.github-managed-release-workflow-revision.v1",
+    "source_stage": "CONFIGURED_MAIN",
+    "provenance_mode": "GITHUB_MANAGED_V1",
+    "previous_sha256": {
+      "porota-predeploy-v2.yml": "94e3ff5a844038b6f8a718a270f1d88297f8f44220cf675f725e83e860a50698",
+      "porota-deploy-v2-promote-production.yml": "f00b69c972bf1cb19d80fce6ff163bf62360ca991cee4c942bed56bd01d0cd39"
+    },
+    "current_sha256": {
+      "porota-predeploy-v2.yml": "c7458f0e0b9e897794bfafd8f46cb62793f03dcb95152d55d6e0313c27664f84",
+      "porota-deploy-v2-promote-production.yml": "54035e52457ef813955d539a17cfc5e65ba192074ae312eec6a08b9e8672b5a9"
+    },
+    "previous_source_sha256": {
+      "scripts/rc6_dual_suite_plan.py": "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b",
+      "tests/test_rc6_control_provenance_canary.py": "cfb224e6e067339e119931ce0f650c6f5e2e5665ea1601849acdb45fecfa5be6"
+    },
+    "current_source_sha256": {
+      "scripts/rc6_dual_suite_plan.py": "c521d407e2368e35c93caf3b47350382404d48463226550d720f930d22c474d5",
+      "tests/test_rc6_control_provenance_canary.py": "76bd8c442e9d78cbed055cc8c9c1934b5d64003c85a3081ba468b1e890275637"
+    },
+    "automatic_go": false,
+    "runtime_authority": false
   }
 }

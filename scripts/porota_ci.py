@@ -205,6 +205,7 @@ def _failclosed_start_receipt(output, identity, phase, *, process_exit=None, pro
                      "PYTEST_FINAL_RECEIPT_ABSENT", "PYTEST_IN_PROGRESS",
                      "GOVERNED_SHARD_QUORUM_REJECTED",
                      "GOVERNED_SHARD_IN_PROGRESS",
+                     "MANAGED_CI_RECEIPT_UNVERIFIED",
                      "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED"}:
         raise ValueError("CI_RECEIPT_PHASE_INVALID")
     safe = {}
@@ -283,7 +284,7 @@ def _cgroup_oom_kills():
         return None
 
 
-def _governed_serial_shard_tests(root, output, identity, retirement):
+def _governed_serial_shard_tests(root, output, identity, retirement, *, managed_ci=None):
     """Elevate an EXACT image JUnit quorum, never a pilot label by itself.
 
     Existing runner auto-collects all nodeids, verifies each retirement against
@@ -443,6 +444,10 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         and proof.get("globally_discovered") ==
             proof["discovered"] + proof["retired_testcases"]
         and proof.get("retired") == sorted(retirement)
+        and (managed_ci is None or
+             type(proof.get("collection_sha256")) is str
+             and re.fullmatch(r"[0-9a-f]{64}", proof["collection_sha256"]) is not None
+             and proof["collection_sha256"] != "0"*64)
     )
     if not valid:
         return _failclosed_start_receipt(
@@ -464,16 +469,53 @@ def _governed_serial_shard_tests(root, output, identity, retirement):
         "automatic_deploy": False,
         "sdk_partition": sdk_proof,
     }
+    if managed_ci is not None:
+        # Only the completed exact product quorum may carry the upstream
+        # managed coordinates, never an in-progress/RED or generic harness.
+        # Authentication remains an outer GitHub Actions responsibility.
+        from scripts.porota_release import verify_managed_ci_receipt
+        receipt["managed_ci"] = verify_managed_ci_receipt(
+            managed_ci, expected_sha=identity["source_sha"], expected_tree=identity["source_tree"])
     output.write_text(json.dumps(receipt, sort_keys=True) + "\n")
     return receipt
 
 
-def run_code_tests(root, output, identity):
+def run_code_tests(root, output, identity, *, managed_ci_receipt=None):
     root, output = Path(root).resolve(), Path(output).resolve()
     _failclosed_start_receipt(output, identity, "PYTEST_PRECHECK_PENDING")
-    arguments, retirement = _policy(root)
     from scripts import rc6_dual_suite_plan as dual
-    if dual.release_receipt_blocked(root):
+    from scripts import porota_release as release
+    image_branch = (root == Path(__file__).resolve().parents[1]
+                    and os.environ.get("POROTA_BUILD_SHA") == identity.get("source_sha")
+                    and os.environ.get("POROTA_CANDIDATE_TREE_SHA") == identity.get("source_tree"))
+    managed_ci = None
+    try:
+        policy_path = root / release.MANAGED_POLICY_PATH
+        policy_raw = None
+        if policy_path.exists() or policy_path.is_symlink():
+            if not 0 < release._regular(policy_path) <= release.MANAGED_POLICY_MAX_BYTES:
+                raise ValueError("MANAGED_CI_POLICY_UNVERIFIED")
+            with policy_path.open("rb") as stream:
+                policy_raw = stream.read(release.MANAGED_POLICY_MAX_BYTES + 1)
+        selected = release.managed_ci_policy(policy_raw)
+        if selected:
+            import yaml
+            try:
+                deployment = yaml.safe_load(policy_raw)["deployment"]
+            except yaml.YAMLError:
+                raise ValueError("MANAGED_CI_POLICY_UNVERIFIED") from None
+            if (deployment["release_authority_state"] != "CONFIGURED_MAIN"
+                    or deployment["release_provenance_mode"] != "GITHUB_MANAGED_V1"
+                    or not image_branch or managed_ci_receipt is None):
+                raise ValueError("MANAGED_CI_RECEIPT_UNVERIFIED")
+            managed_ci = release.read_managed_ci_receipt(
+                managed_ci_receipt, expected_sha=identity["source_sha"], expected_tree=identity["source_tree"])
+        elif managed_ci_receipt is not None:
+            raise ValueError("MANAGED_CI_RECEIPT_UNVERIFIED")
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return _failclosed_start_receipt(output, identity, "MANAGED_CI_RECEIPT_UNVERIFIED")
+    arguments, retirement = _policy(root)
+    if managed_ci is None and dual.release_receipt_blocked(root):
         # Source engineering can run the exact pilot partition separately,
         # but this governing code-test receipt cannot claim success until
         # same-run control proof has a trusted issuer and is enforced.
@@ -481,10 +523,9 @@ def run_code_tests(root, output, identity):
                                          "DUAL_SUITE_RELEASE_CONTROL_RECEIPT_REQUIRED")
     # The source identity was already verified by main(). Miniature fixture
     # roots still use the historical single-process test harness unchanged.
-    if (root == Path(__file__).resolve().parents[1]
-            and os.environ.get("POROTA_BUILD_SHA") == identity.get("source_sha")
-            and os.environ.get("POROTA_CANDIDATE_TREE_SHA") ==
-                identity.get("source_tree")):
+    if image_branch:
+        if managed_ci is not None:
+            return _governed_serial_shard_tests(root, output, identity, retirement, managed_ci=managed_ci)
         return _governed_serial_shard_tests(root, output, identity, retirement)
     environment = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                        POROTA_CI_RECEIPT_PATH=str(output), POROTA_CI_IDENTITY=json.dumps(identity),
@@ -532,6 +573,8 @@ def main():
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--source-tree", required=True)
     parser.add_argument("--image-id", required=True)
+    parser.add_argument("--managed-ci-receipt", type=Path,
+                        help="Read-only outer GitHub managed-CI coordinate receipt; never authenticates GitHub locally")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
@@ -540,7 +583,7 @@ def main():
     _failclosed_start_receipt(args.output, identity, "SOURCE_PRECHECK_PENDING")
     from scripts.porota_image_source_identity import verify_source_identity
     verify_source_identity(args.source_sha, args.source_tree)
-    receipt = run_code_tests(root, args.output, identity)
+    receipt = run_code_tests(root, args.output, identity, managed_ci_receipt=args.managed_ci_receipt)
     print(json.dumps(receipt, sort_keys=True))
     return 0 if receipt["status"] == "PASS" else 1
 
