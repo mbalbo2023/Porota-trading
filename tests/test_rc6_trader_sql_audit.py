@@ -463,3 +463,134 @@ def test_fci_budget_entire_principal_outer_gate(database, monkeypatch, mutant):
     elif mutant=="missing-safety":
         result["real_orders_sent"]=None
     assert audit.trader_source_audit_acceptable(result,result)==(mutant=="valid-unknown")
+
+
+@pytest.mark.parametrize("drift", ["rollback_rebegin", "query_only_toggle", "replace_restore",
+                                  "authorizer_clear", "savepoint", "attach", "isolation", "close"])
+def test_caught_transient_snapshot_drift_invalidates_audit_checks(database, monkeypatch, drift):
+    with sqlite3.connect(database) as c:
+        c.execute("UPDATE paper_equity_by_currency SET equity='14' WHERE id=3")
+    original = Projection.positions
+
+    def attempted(self, *args, **kwargs):
+        page = original(self, *args, **kwargs)
+        c = self.store.connection
+        try:
+            if drift == "rollback_rebegin":
+                c.rollback()
+                c.execute("BEGIN")
+            elif drift == "query_only_toggle":
+                c.execute("PRAGMA query_only=OFF")
+                c.execute("PRAGMA query_only=ON")
+            elif drift == "replace_restore":
+                with Store(database, now=fixture.NOW) as replacement:
+                    try:
+                        self.store.connection = replacement.connection
+                    finally:
+                        self.store.connection = c
+            elif drift == "authorizer_clear":
+                c.set_authorizer(None)
+            elif drift == "savepoint":
+                c.execute("SAVEPOINT transient_cut")
+            elif drift == "attach":
+                c.execute("ATTACH DATABASE ':memory:' AS transient_cut")
+            elif drift == "isolation":
+                c.execute("PRAGMA read_uncommitted=ON")
+            else:
+                c.close()
+        except sqlite3.Error:
+            pass
+        return page
+
+    monkeypatch.setattr(Projection, "positions", attempted)
+    proof = audit.audit_trader_sql(database, now=fixture.NOW)
+    assert proof["snapshot_transaction"] is False
+    assert proof["state"] != "OBSERVED"
+    assert not any(check["state"] == "OBSERVED" for check in proof["checks"].values())
+
+
+@pytest.mark.parametrize("phase", ["child_active", "child_cleared", "child_interrupted"])
+def test_snapshot_deadline_survives_nested_progress_handler(database, monkeypatch, phase):
+    # The dashboard's book-window reader installs its own callback and clears
+    # it in finally. An audit-wide budget must survive both operations.
+    import time
+    ticks = [100.]
+    monkeypatch.setattr(time, "monotonic", lambda: ticks[0])
+    expensive = """WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL
+        SELECT x+1 FROM n WHERE x<10000) SELECT SUM(x) FROM n"""
+    with Store(database, now=fixture.NOW) as store:
+        c = store.connection
+        with store.guard_snapshot(101.) as guard:
+            if phase == "child_interrupted":
+                c.set_progress_handler(lambda: 1, 100)
+                with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                    c.execute(expensive).fetchone()
+                c.set_progress_handler(None, 0)
+                # A shorter producer-local budget alone didn't break the cut.
+                assert guard.valid()
+                assert c.execute(expensive).fetchone()[0] == 50005000
+            else:
+                c.set_progress_handler(lambda: 0, 100)
+                if phase == "child_cleared":
+                    c.set_progress_handler(None, 0)
+            ticks[0] = 102.
+            with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                c.execute(expensive).fetchone()
+            assert not guard.valid()
+        # No persistent callback or authorizer leaks outside the audit.
+        assert c.execute(expensive).fetchone()[0] == 50005000
+        c.rollback()
+
+
+def test_known_independent_financial_red_survives_snapshot_violation(database, monkeypatch):
+    original = Projection.balances
+
+    def attempted(self, *args, **kwargs):
+        page = original(self, *args, **kwargs)
+        try:
+            self.store.connection.rollback()
+            self.store.connection.execute("BEGIN")
+        except sqlite3.Error:
+            pass
+        return page
+
+    monkeypatch.setattr(Projection, "balances", attempted)
+    proof = audit.audit_trader_sql(database, now=fixture.NOW)
+    assert proof["state"] == "BLOQUEADO"
+    assert proof["snapshot_transaction"] is False
+    assert proof["checks"]["latest_currency_balances"]["state"] == "BLOQUEADO"
+    assert not any(check["state"] == "OBSERVED" for check in proof["checks"].values())
+
+
+def test_failed_second_paper_safety_read_invalidates_snapshot(database, monkeypatch):
+    original = audit.rows
+
+    def attempted(c, sql, *args):
+        if sql == "SELECT id,mode,real_orders_sent FROM observer_state LIMIT 2":
+            c.rollback()
+        return original(c, sql, *args)
+
+    monkeypatch.setattr(audit, "rows", attempted)
+    proof = audit.audit_trader_sql(database, now=fixture.NOW)
+    assert proof["snapshot_transaction"] is False
+    assert proof["real_orders_sent"] is None
+    assert all(check["state"] == "NO_VERIFICADO" for check in proof["checks"].values())
+
+
+def test_check_finishing_past_parent_deadline_cannot_publish_observed(database, monkeypatch):
+    import time
+    ticks = [100.]
+    monkeypatch.setattr(time, "monotonic", lambda: ticks[0])
+    original = audit.audit_open_positions
+
+    def late(projection):
+        proof = original(projection)
+        ticks[0] += audit.QUERY_BUDGET_S + 1
+        return proof
+
+    monkeypatch.setattr(audit, "audit_open_positions", late)
+    proof = audit.audit_trader_sql(database, now=fixture.NOW)
+    assert proof["state"] == "NO_VERIFICADO"
+    assert proof["checks"]["open_positions_first_page"] == {
+        "state": "NO_VERIFICADO", "reason": "TRADER_SOURCE_QUERY_BUDGET"}
+    assert not any(check["state"] == "OBSERVED" for check in proof["checks"].values())

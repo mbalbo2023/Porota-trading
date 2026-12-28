@@ -173,6 +173,17 @@ MEASUREMENT_SUCCESSOR_PATHS = (
     "scripts/rc6_r163_trusted_postrun_byte_audit.py",
 )
 
+LIVE_RCA_SUCCESSOR = "source_hold_live_evidence_rca_successor_20261228"
+LIVE_RCA_SUCCESSOR_SHA256 = "a3bbef46aaf0fcc7dbd0ff3d9f099c264adda8836373935e61fde255eb832738"
+LIVE_RCA_HOSTED_PATHS = ("scripts/rc6_dual_suite_plan.py", "tests/test_rc6_control_provenance_canary.py")
+LIVE_RCA_DIRECT_PATHS = ("scripts/rc6_provider_direct_namespace_observation.py", "tests/test_rc6_provider_direct_namespace_observation.py")
+LIVE_RCA_MEASUREMENT_PATHS = ("scripts/rc6_control_ci_wheel_acquisition.py",)
+LIVE_RCA_NEW_MEASUREMENT_FILES = (
+    "scripts/rc6_cp311_metadata_lineage_observation.py",
+    "tests/test_rc6_cp311_metadata_lineage_observation.py",
+)
+
+
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 LOCAL_BINDING_NAME = "rc6-security-local-provider-binding-readonly.yml"
@@ -433,6 +444,17 @@ def _p0ab_effective_pins(manifest, prior, domain, changed_paths, previous_revisi
             and set(rows.get("current_sha256", {})) == set(changed_paths)
             and all(rows["previous_sha256"][path] == prior[path] for path in changed_paths),
             "P0AB_SOURCE_REVISION_INVALID")
+    return dict(prior, **rows["current_sha256"])
+
+
+def _live_rca_effective_pins(revision, prior, domain, paths):
+    rows = revision.get(domain)
+    require(isinstance(rows, dict)
+            and set(rows) == {"previous_sha256", "current_sha256"}
+            and set(rows["previous_sha256"]) == set(paths)
+            and set(rows["current_sha256"]) == set(paths)
+            and all(rows["previous_sha256"][path] == prior[path] for path in paths),
+            "LIVE_RCA_SUCCESSOR_PIN_CHAIN")
     return dict(prior, **rows["current_sha256"])
 
 
@@ -829,11 +851,24 @@ def _control_custody_observation_contract(doc):
                  "with": {"name": "rc6-" + stem + "-${{ github.run_id }}-${{ github.run_attempt }}",
                           "path": "${{ runner.temp }}/" + filename, "if-no-files-found": "warn",
                           "retention-days": 1, "overwrite": False}, "continue-on-error": True}]
+    lineage = [
+        {"name": "Observe exact CP311 upstream metadata lineage only (HOLD)",
+         "id": "cp311-metadata-lineage-observation", "timeout-minutes": 2,
+         "continue-on-error": True, "env": {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"},
+         "run": '/usr/bin/python3.12 -B -m scripts.rc6_cp311_metadata_lineage_observation --output "$RUNNER_TEMP/rc6-cp311-metadata-lineage-observation.json"'},
+        {"name": "Preserve non-authorizing CP311 metadata lineage observation",
+         "if": "${{ always() && steps.cp311-metadata-lineage-observation.outcome != 'skipped' }}",
+         "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+         "with": {"name": "rc6-cp311-metadata-lineage-observation-${{ github.run_id }}-${{ github.run_attempt }}",
+                  "path": "${{ runner.temp }}/rc6-cp311-metadata-lineage-observation.json",
+                  "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
+         "continue-on-error": True}]
     expected = {"name": "Observe control dependency bytes only (HOLD)",
-                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-24.04", "timeout-minutes": 18,
+                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-24.04", "timeout-minutes": 20,
                 "permissions": {"contents": "read"},
                 "steps": [checkout, *pair("asset", "release asset", "rc6_cp311_public_observation", 9),
-                          *pair("wheel", "control wheel", "rc6_control_ci_wheel_acquisition", 6)]}
+                          *pair("wheel", "control wheel", "rc6_control_ci_wheel_acquisition", 6),
+                          *lineage]}
     require(doc.get("jobs", {}).get("control-custody-observation") == expected
             and doc.get("permissions") == {"contents": "read"}, "CONTROL_CUSTODY_OBSERVATION_BOUNDARY")
     require(doc["jobs"].get("application", {}).get("needs") == ["infrastructure", "product-source", "control-source"],
@@ -1017,6 +1052,21 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and post_probe.get("previous_probe_sha256") == {p: new_probe["files_sha256"][p] for p in PROBE_REPORT_REVISION_PATHS}
             and post_probe.get("previous_catalog_test_sha256") == new_probe["current_catalog_test_sha256"],
             "POST_PROBE_EXTENSION_INVALID")
+    live_rca = manifest.get(LIVE_RCA_SUCCESSOR)
+    require(isinstance(live_rca, dict) and _digest_rows(live_rca) == LIVE_RCA_SUCCESSOR_SHA256
+            and live_rca.get("schema") == "rc6.hold-live-evidence-rca-successor.v1"
+            and live_rca.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and live_rca.get("role") == "PROTECTED_MAIN_LIVE_DIAGNOSTIC_FIXFORWARD_HOLD"
+            and live_rca.get("previous_measurement_successor_sha256") == MEASUREMENT_SUCCESSOR_SHA256
+            and live_rca.get("previous_post_probe_sha256") == POST_PROBE_REVISION_SHA256
+            and live_rca.get("previous_p0ab_sha256") == P0AB_SOURCE_REVISION_SHA256
+            and live_rca.get("wheel_observation_run_id") == 52304975986
+            and live_rca.get("direct_diagnostic_run_id") == 52305392557
+            and all(live_rca.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority", "guest_access"))
+            and set(live_rca.get("new_measurement_sha256", {})) == set(LIVE_RCA_NEW_MEASUREMENT_FILES),
+            "LIVE_RCA_SUCCESSOR_INVALID")
+    direct_pins = _live_rca_effective_pins(live_rca, post_probe["direct_files_sha256"],
+                                           "direct", LIVE_RCA_DIRECT_PATHS)
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME},
             "CATALOG_EXACT_MISMATCH")
     _new_key_probe_contract(_yaml(root / WORKFLOWS / NEW_KEY_PROBE_NAME))
@@ -1024,7 +1074,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             "DIRECT_NAMESPACE_WORKFLOW_CONTRACT")
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in post_probe["direct_files_sha256"].items()), "DIRECT_NAMESPACE_BYTES_DRIFT")
+                for path, sha in direct_pins.items()), "DIRECT_NAMESPACE_BYTES_DRIFT")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
     hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
@@ -1046,6 +1096,7 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
         require(new_probe.get("previous_catalog_test_sha256") == hosted_pins[NEW_KEY_PROBE_CATALOG_TEST]
                 and isinstance(new_probe.get("current_catalog_test_sha256"), str), "NEW_KEY_PROBE_EXTENSION_INVALID")
         hosted_pins[NEW_KEY_PROBE_CATALOG_TEST] = post_probe["current_catalog_test_sha256"]
+        hosted_pins = _live_rca_effective_pins(live_rca, hosted_pins, "hosted", LIVE_RCA_HOSTED_PATHS)
         require(all((root / path).is_file() and not (root / path).is_symlink()
                     and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                     for path, sha in hosted_pins.items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
@@ -1121,10 +1172,15 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                     for p in MEASUREMENT_SUCCESSOR_PATHS),
             "MEASUREMENT_SUCCESSOR_INVALID")
     measurement_pins.update(measurement_successor["current_sha256"])
+    measurement_pins = _live_rca_effective_pins(live_rca, measurement_pins, "measurement", LIVE_RCA_MEASUREMENT_PATHS)
+    require(live_rca.get("previous_ci_sha256") == measurement_successor["current_ci_sha256"]
+            and not set(live_rca["new_measurement_sha256"]) & set(measurement_pins),
+            "LIVE_RCA_SUCCESSOR_PIN_CHAIN")
+    measurement_pins.update(live_rca["new_measurement_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
-    replacements["ci.yml"] = measurement_successor["current_ci_sha256"]
+    replacements["ci.yml"] = live_rca["current_ci_sha256"]
     identity = manifest.get(PROMOTE_IDENTITY_REVISION)
     require(isinstance(identity, dict) and _digest_rows(identity) == PROMOTE_IDENTITY_REVISION_SHA256
             and identity.get("schema") == "rc6.hold-promote-identity-pin-revision.v1"

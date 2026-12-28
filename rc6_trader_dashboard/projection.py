@@ -233,11 +233,121 @@ TABLE_FIELDS = {
 }
 
 
+class _SnapshotConnection(sqlite3.Connection):
+    """Ordinary SQLite connection unless an audit pins a shared cut.
+
+    Dashboard readers can install/clear their own shorter progress callback.
+    While pinned, their callback is combined with the audit deadline instead
+    of replacing it. No query timeout or authorizer changes outside the pin.
+    """
+    _snapshot_guard = None
+    _progress_config = (None, 0)
+    _authorizer = None
+
+    def set_progress_handler(self, progress_handler, n):
+        if self._snapshot_guard is None:
+            super().set_progress_handler(progress_handler, n)
+        else:
+            if progress_handler is not None and not callable(progress_handler):
+                raise TypeError("progress_handler must be callable")
+            guard = self._snapshot_guard
+            child = progress_handler if n > 0 else None
+            interval = min(n, 1000) if child else 1000
+            super().set_progress_handler(
+                lambda: int(guard.expired() or bool(child and child())), interval)
+        self._progress_config = (progress_handler, n)
+
+    def set_authorizer(self, authorizer_callback):
+        if self._snapshot_guard is not None:
+            self._snapshot_guard.violated = True
+            raise sqlite3.DatabaseError("SNAPSHOT_AUTHORIZER_PINNED")
+        super().set_authorizer(authorizer_callback)
+        self._authorizer = authorizer_callback
+
+    def close(self):
+        if self._snapshot_guard is not None:
+            self._snapshot_guard.violated = True
+            raise sqlite3.DatabaseError("SNAPSHOT_CONNECTION_PINNED")
+        super().close()
+
+    def _pin(self, guard):
+        if self._snapshot_guard is not None or self._authorizer is not None:
+            raise sqlite3.DatabaseError("SNAPSHOT_GUARD_UNAVAILABLE")
+        previous = self._progress_config
+        self._snapshot_guard = guard
+        try:
+            super().set_authorizer(guard.authorize)
+            self.set_progress_handler(*previous)
+        except BaseException:
+            self._unpin(previous)
+            raise
+        return previous
+
+    def _unpin(self, previous):
+        self._snapshot_guard = None
+        super().set_authorizer(None)
+        self.set_progress_handler(*previous)
+
+
+class SnapshotGuard(AbstractContextManager):
+    """Sticky, bounded read-only snapshot shared by independent audit and UI."""
+    _read_pragmas = frozenset(("table_info", "table_xinfo", "index_info", "index_xinfo",
+                              "index_list", "foreign_key_list"))
+
+    def __init__(self, store, deadline):
+        self.store = store
+        self.connection = store.connection
+        self.deadline = deadline
+        self.violated = False
+
+    def __enter__(self):
+        c = self.connection
+        if (not isinstance(c, _SnapshotConnection) or self.store._snapshot_guard is not None
+                or not c.in_transaction or c.execute("PRAGMA query_only").fetchone()[0] != 1):
+            raise sqlite3.DatabaseError("SNAPSHOT_GUARD_UNAVAILABLE")
+        self._previous_progress = c._pin(self)
+        self.store._snapshot_guard = self
+        return self
+
+    def __exit__(self, *args):
+        try:
+            self.connection._unpin(self._previous_progress)
+        finally:
+            self.store._snapshot_guard = None
+
+    def authorize(self, action, arg1, arg2, _database, _trigger):
+        pragma = str(arg1).lower()
+        if (action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+                       sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
+                or (action == sqlite3.SQLITE_PRAGMA and not (
+                    pragma in self._read_pragmas or (pragma == "query_only" and arg2 is None)))):
+            self.violated = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def expired(self):
+        return time.monotonic() >= self.deadline
+
+    def intact(self):
+        """A budget expiry doesn't erase independent facts already measured."""
+        c = self.connection
+        try:
+            return (not self.violated and self.store.connection is c
+                    and self.store._snapshot_guard is self and c._snapshot_guard is self
+                    and c.in_transaction and c.execute("PRAGMA query_only").fetchone()[0] == 1)
+        except sqlite3.Error:
+            return False
+
+    def valid(self):
+        return not self.expired() and self.intact()
+
+
 class Store(AbstractContextManager):
     def __init__(self, path, *, now=None, trace=None):
         self.path = Path(path)
         self.live_clock = now is None
         self.now = now or datetime.now(timezone.utc)
+        self._snapshot_guard = None
         self.connection = None
         self.schema = {}
         self.errors = []
@@ -245,9 +355,24 @@ class Store(AbstractContextManager):
         self.query_seconds = 0.0
         self.trace = trace
 
+    @property
+    def connection(self):
+        return self._connection
+
+    @connection.setter
+    def connection(self, value):
+        if self._snapshot_guard is not None and value is not self._connection:
+            self._snapshot_guard.violated = True
+            raise sqlite3.DatabaseError("SNAPSHOT_CONNECTION_PINNED")
+        self._connection = value
+
+    def guard_snapshot(self, deadline):
+        return SnapshotGuard(self, deadline)
+
     def __enter__(self):
         try:
-            self.connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)
+            self.connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro",
+                                              uri=True, timeout=0.15, factory=_SnapshotConnection)
             self.connection.row_factory = sqlite3.Row
             self.connection.create_aggregate("decimal_sum", 1, DecimalSum)
             self.connection.create_function("decimal_add", 2, decimal_add, deterministic=True)

@@ -975,6 +975,102 @@ def _same_run_receipt_bytes(raw, expected_size, expected_digest):
         raise PartitionHold("DUAL_SUITE_PROVENANCE_ZIP_REJECTED") from None
 
 
+def _same_run_rest_observations(client, *, expected, trust):
+    """Shared V1/V2 exact repository/run/source acquisition, no trust grant."""
+    from copy import deepcopy
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    prefix = f"/repos/{REPO}"
+    run_path = f"{prefix}/actions/runs/{expected['run_id']}"
+    attempt_path = f"{run_path}/attempts/{expected['run_attempt']}"
+    paths = {
+        "main": prefix + "/git/ref/heads/main",
+        "main_commit": f"{prefix}/git/commits/{trust['main_sha']}",
+        "candidate_commit": f"{prefix}/git/commits/{expected['candidate_sha']}",
+        "workflow": f"{prefix}/actions/workflows/{trust['workflow_id']}",
+        "workflow_source": f"{prefix}/contents/{CONTROL_WORKFLOW}?ref={trust['main_sha']}",
+        "plan_source": f"{prefix}/contents/{POLICY}?ref={expected['candidate_sha']}",
+        "run": run_path, "attempt": attempt_path, "jobs": attempt_path + "/jobs?per_page=100",
+        "listing": run_path + "/artifacts?per_page=100",
+    }
+    # Snapshot each distinct endpoint exactly once; never retain mutable
+    # aliases supplied by a client (including equal main/candidate SHAs).
+    by_path = {path: deepcopy(client.get_json(path)) for path in dict.fromkeys(paths.values())}
+    obs = {key: by_path[path] for key, path in paths.items()}
+    main = obs["main"]
+    _require(type(main) is dict and main.get("ref") == "refs/heads/main"
+             and type(main.get("object")) is dict and main["object"].get("type") == "commit"
+             and main["object"].get("sha") == trust["main_sha"], "DUAL_SUITE_PROVENANCE_MAIN_DRIFT")
+    for key, sha, tree in (
+        ("main_commit", trust["main_sha"], trust["main_tree_sha"]),
+        ("candidate_commit", expected["candidate_sha"], expected["candidate_tree_sha"]),
+    ):
+        row = obs[key]
+        _require(type(row) is dict and row.get("sha") == sha and type(row.get("tree")) is dict
+                 and row["tree"].get("sha") == tree, "DUAL_SUITE_PROVENANCE_TREE")
+    workflow = obs["workflow"]
+    _require(type(workflow) is dict and _positive_int(workflow.get("id"))
+             and workflow["id"] == trust["workflow_id"] and workflow.get("name") == CONTROL_WORKFLOW_NAME
+             and workflow.get("path") == CONTROL_WORKFLOW and workflow.get("state") == "active",
+             "DUAL_SUITE_PROVENANCE_WORKFLOW")
+    raw_workflow = _contents_bytes(obs["workflow_source"], CONTROL_WORKFLOW)
+    _require(obs["workflow_source"]["sha"] == trust["workflow_blob_sha"]
+             and digest(raw_workflow) == trust["workflow_sha256"], "DUAL_SUITE_PROVENANCE_WORKFLOW_PIN")
+    raw_plan = _contents_bytes(obs["plan_source"], POLICY)
+    _require(canonical_digest(rest.load_unique_json(raw_plan)) == trust["plan_sha256"],
+             "DUAL_SUITE_PROVENANCE_PLAN_PIN")
+    return paths, obs, raw_workflow
+
+
+def _same_run_artifact_metadata(client, paths, obs, *, expected, trust, issuer_window, artifact_pins=None):
+    """Resolve the unique immutable receipt artifact, using R163's identity."""
+    from copy import deepcopy
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    prefix = f"/repos/{REPO}"
+    name = f"rc6-control-ci-partition-{expected['run_id']}-{expected['run_attempt']}-{expected['candidate_sha']}"
+    artifact_id = rest._select_attempt_artifact(obs["listing"], name)["id"]
+    if artifact_pins is not None:
+        _require(artifact_id == artifact_pins["artifact_id"], "DUAL_SUITE_PROVENANCE_ARTIFACT_PIN")
+    paths["artifact"] = f"{prefix}/actions/artifacts/{artifact_id}"
+    obs["artifact"] = deepcopy(client.get_json(paths["artifact"]))
+    _require(type(obs["artifact"]) is dict and _positive_int(obs["artifact"].get("id"))
+             and obs["artifact"]["id"] == artifact_id, "DUAL_SUITE_PROVENANCE_ARTIFACT_ID")
+    # For dispatch on main, GitHub links artifact metadata to the run's
+    # main SHA, NOT necessarily the candidate input. Bind candidate below.
+    artifact_id, zip_digest, size = rest._artifact_identity(
+        obs["listing"], obs["artifact"], name=name, sha=trust["main_sha"],
+        run_id=expected["run_id"], attempt_window=issuer_window)
+    _require(0 < size <= MAX_CONTROL_RECEIPT, "DUAL_SUITE_PROVENANCE_ZIP_LIMIT")
+    if artifact_pins is not None:
+        # R163 validates detail identity and temporal window. V2 additionally
+        # refuses differing typed projections (including the list run link)
+        # and binds the external immutable issuer pins before downloading.
+        listed, detail = rest._select_attempt_artifact(obs["listing"], name), obs["artifact"]
+        fields = ("id", "name", "expired", "size_in_bytes", "digest", "workflow_run",
+                  "created_at", "updated_at")
+        _require(all(key in listed and key in detail
+                     and canonical_digest(listed[key]) == canonical_digest(detail[key])
+                     for key in fields)
+                 and all(type(row["workflow_run"].get("id")) is int
+                         and row["workflow_run"]["id"] == expected["run_id"]
+                         and row["workflow_run"].get("head_sha") == trust["main_sha"]
+                         for row in (listed, detail)), "DUAL_SUITE_PROVENANCE_ARTIFACT_PROJECTION")
+        _require(artifact_id == artifact_pins["artifact_id"]
+                 and size == artifact_pins["artifact_size_bytes"]
+                 and "sha256:" + zip_digest == artifact_pins["artifact_digest"],
+                 "DUAL_SUITE_PROVENANCE_ARTIFACT_PIN")
+    return artifact_id, zip_digest, size
+
+
+def _same_run_reobserve(client, paths, obs):
+    # Canonical fingerprints preserve JSON types (True != 1) and snapshot
+    # identity. Recheck every distinct endpoint, with attempt/run/main last.
+    baseline = {paths[key]: canonical_digest(obs[key]) for key in paths}
+    last = (paths["attempt"], paths["run"], paths["main"])
+    final = [path for path in baseline if path not in last] + list(last)
+    _require(all(canonical_digest(client.get_json(path)) == baseline[path] for path in final),
+             "DUAL_SUITE_PROVENANCE_REST_RACE")
+
+
 def verify_same_run_control_provenance(client, *, plan, expected, trust):
     """Independent protected-main exact-Predeploy REST/ZIP proposed contract.
 
@@ -991,65 +1087,13 @@ def verify_same_run_control_provenance(client, *, plan, expected, trust):
     from scripts import rc6_r163_trusted_postrun_byte_audit as rest
     try:
         _same_run_expected(plan, expected, trust)
-        prefix = f"/repos/{REPO}"
-        run_path = f"{prefix}/actions/runs/{expected['run_id']}"
-        attempt_path = f"{run_path}/attempts/{expected['run_attempt']}"
-        paths = {
-            "main": prefix + "/git/ref/heads/main",
-            "main_commit": f"{prefix}/git/commits/{trust['main_sha']}",
-            "candidate_commit": f"{prefix}/git/commits/{expected['candidate_sha']}",
-            "workflow": f"{prefix}/actions/workflows/{trust['workflow_id']}",
-            "workflow_source": f"{prefix}/contents/{CONTROL_WORKFLOW}?ref={trust['main_sha']}",
-            "plan_source": f"{prefix}/contents/{POLICY}?ref={expected['candidate_sha']}",
-            "run": run_path, "attempt": attempt_path, "jobs": attempt_path + "/jobs?per_page=100",
-            "listing": run_path + "/artifacts?per_page=100",
-        }
-        obs = {key: client.get_json(path) for key, path in paths.items()}
-        main = obs["main"]
-        _require(type(main) is dict and main.get("ref") == "refs/heads/main"
-                 and type(main.get("object")) is dict and main["object"].get("type") == "commit"
-                 and main["object"].get("sha") == trust["main_sha"], "DUAL_SUITE_PROVENANCE_MAIN_DRIFT")
-        for key, sha, tree in (
-            ("main_commit", trust["main_sha"], trust["main_tree_sha"]),
-            ("candidate_commit", expected["candidate_sha"], expected["candidate_tree_sha"]),
-        ):
-            row = obs[key]
-            _require(type(row) is dict and row.get("sha") == sha and type(row.get("tree")) is dict
-                     and row["tree"].get("sha") == tree, "DUAL_SUITE_PROVENANCE_TREE")
-        workflow = obs["workflow"]
-        _require(type(workflow) is dict and _positive_int(workflow.get("id"))
-                 and workflow["id"] == trust["workflow_id"] and workflow.get("name") == CONTROL_WORKFLOW_NAME
-                 and workflow.get("path") == CONTROL_WORKFLOW and workflow.get("state") == "active",
-                 "DUAL_SUITE_PROVENANCE_WORKFLOW")
-        raw_workflow = _contents_bytes(obs["workflow_source"], CONTROL_WORKFLOW)
-        _require(obs["workflow_source"]["sha"] == trust["workflow_blob_sha"]
-                 and digest(raw_workflow) == trust["workflow_sha256"], "DUAL_SUITE_PROVENANCE_WORKFLOW_PIN")
-        raw_plan = _contents_bytes(obs["plan_source"], POLICY)
-        _require(canonical_digest(rest.load_unique_json(raw_plan)) == trust["plan_sha256"],
-                 "DUAL_SUITE_PROVENANCE_PLAN_PIN")
+        paths, obs, _ = _same_run_rest_observations(client, expected=expected, trust=trust)
         job_ids, issuer_window = _verify_same_run_rows(obs["run"], obs["attempt"], obs["jobs"], expected, trust)
-        name = f"rc6-control-ci-partition-{expected['run_id']}-{expected['run_attempt']}-{expected['candidate_sha']}"
-        artifact_id = rest._select_attempt_artifact(obs["listing"], name)["id"]
-        paths["artifact"] = f"{prefix}/actions/artifacts/{artifact_id}"
-        obs["artifact"] = client.get_json(paths["artifact"])
-        _require(type(obs["artifact"]) is dict and _positive_int(obs["artifact"].get("id"))
-                 and obs["artifact"]["id"] == artifact_id, "DUAL_SUITE_PROVENANCE_ARTIFACT_ID")
-        # For dispatch on main, GitHub links artifact metadata to the run's
-        # main SHA, NOT necessarily the candidate input. Bind candidate below.
-        artifact_id, zip_digest, size = rest._artifact_identity(
-            obs["listing"], obs["artifact"], name=name, sha=trust["main_sha"],
-            run_id=expected["run_id"], attempt_window=issuer_window)
-        _require(0 < size <= MAX_CONTROL_RECEIPT, "DUAL_SUITE_PROVENANCE_ZIP_LIMIT")
+        artifact_id, zip_digest, size = _same_run_artifact_metadata(
+            client, paths, obs, expected=expected, trust=trust, issuer_window=issuer_window)
         receipt, receipt_digest = _same_run_receipt_bytes(client.get_zip(artifact_id), size, zip_digest)
         shape = validate_receipt_shape(plan, receipt, expected)
-        # Rerun, moved main, changed source, artifact or jobs during fetch:
-        # refuse stale evidence (including transient API inconsistency).
-        # Recheck mutable run/attempt and main ref last, so a slow contents
-        # request does not leave their final read unnecessarily stale.
-        final_keys = [key for key in paths if key not in {"run", "attempt", "main"}]
-        final_keys.extend(("attempt", "run", "main"))
-        _require(all(client.get_json(paths[key]) == obs[key] for key in final_keys),
-                 "DUAL_SUITE_PROVENANCE_REST_RACE")
+        _same_run_reobserve(client, paths, obs)
         return {**shape, "status": "SAME_RUN_REST_AND_BYTES_MATCH_ONLY",
                 "run_id": expected["run_id"], "run_attempt": expected["run_attempt"],
                 "control_job_ids": job_ids, "artifact_id": artifact_id,
@@ -1060,6 +1104,88 @@ def verify_same_run_control_provenance(client, *, plan, expected, trust):
     except (rest.PostrunEvidenceRed, ValueError, KeyError, TypeError, OSError, AttributeError,
             OverflowError, RecursionError):
         raise PartitionHold("DUAL_SUITE_PROVENANCE_REST_OR_BYTES_REJECTED") from None
+
+
+def _preconsumer_trust(plan, expected, trust):
+    # Distinct envelope; no legacy fallback, no pins obtained from the receipt
+    # itself. Topology owns role/phase validation. Validate enough here to
+    # construct the exact bounded REST URLs before any I/O.
+    common = {"main_sha", "main_tree_sha", "workflow_id", "workflow_blob_sha",
+              "workflow_sha256", "plan_sha256"}
+    _require(type(trust) is dict and set(trust) == {"schema", "topology", "issuer_artifact"}
+             and trust["schema"] == "rc6.control-preconsumer-trust.v2", "DUAL_SUITE_PRECONSUMER_TRUST")
+    topology, artifact = trust["topology"], trust["issuer_artifact"]
+    _require(type(topology) is dict and set(topology) == common | {"schema", "identity", "role_job_ids"}
+             and topology["schema"] == CONTROL_TOPOLOGY_V2_TRUST_SCHEMA
+             and type(topology["role_job_ids"]) is dict
+             and type(expected) is dict and type(expected.get("run_attempt")) is int
+             and expected["run_attempt"] == 1
+             and _positive_int(expected.get("run_id")) and expected["run_id"] < 2**63,
+             "DUAL_SUITE_PRECONSUMER_TOPOLOGY_PIN")
+    _same_run_expected(plan, expected, {**{key: topology[key] for key in common},
+                                       "consumer_job_id": topology["role_job_ids"]["CONSUMER"]})
+    _require(type(artifact) is dict
+             and set(artifact) == {"artifact_id", "artifact_size_bytes", "artifact_digest", "receipt_sha256"}
+             and _positive_int(artifact["artifact_id"]) and artifact["artifact_id"] < 2**63
+             and _positive_int(artifact["artifact_size_bytes"])
+             and artifact["artifact_size_bytes"] <= MAX_CONTROL_RECEIPT
+             and type(artifact["artifact_digest"]) is str and artifact["artifact_digest"].startswith("sha256:")
+             and _nonzero_sha(artifact["artifact_digest"][7:], DIGEST)
+             and _nonzero_sha(artifact["receipt_sha256"], DIGEST), "DUAL_SUITE_PRECONSUMER_ARTIFACT_PIN")
+    return topology, artifact
+
+
+def verify_same_run_control_provenance_v2(client, *, plan, expected, trust):
+    """Observe exact first-attempt PRE_CONSUMER topology and issuer ZIP, HOLD.
+
+    Independently reviewed protected-main caller/receiver must supply all
+    external pins: topology (including role IDs), immutable issuer artifact ID,
+    ZIP size/SHA256 and raw receipt SHA256. Pins cannot be self-derived from
+    the candidate, workflow inputs or receipt bytes being checked. R163 is the
+    intended bounded read-only transport; it does not certify the caller,
+    runtime runner identity, independent custody or actual uploader. The
+    artifact's observed window is the ISSUER job, not uploader authentication.
+    No current workflow invokes this, and it never authorizes build, release,
+    deployment or application exclusions. Existing unconditional HOLD remains.
+    """
+    from copy import deepcopy
+    import tempfile
+    from scripts import rc6_r163_trusted_postrun_byte_audit as rest
+    try:
+        plan, expected, trust = deepcopy(plan), deepcopy(expected), deepcopy(trust)
+        pins, artifact_pins = _preconsumer_trust(plan, expected, trust)
+        paths, obs, raw_workflow = _same_run_rest_observations(client, expected=expected, trust=pins)
+        topology = verify_same_run_topology_v2(
+            plan=plan, expected=expected, trust=pins, workflow_source=raw_workflow,
+            run=obs["run"], attempt=obs["attempt"], jobs=obs["jobs"], observation_phase="PRE_CONSUMER")
+        issuer_window = tuple(rest._utc_timestamp(value, "DUAL_SUITE_PRECONSUMER_ISSUER_TIME")
+                              for value in topology["issuer_window"])
+        artifact_id, zip_digest, size = _same_run_artifact_metadata(
+            client, paths, obs, expected=expected, trust=pins, issuer_window=issuer_window,
+            artifact_pins=artifact_pins)
+        # Existing R163 bounded stream; actual response cannot exceed receipt
+        # budget, even if metadata understated its size. Never extract paths.
+        with tempfile.TemporaryFile(mode="w+b") as target:
+            client.download_zip_into(artifact_id, target, expected_size=size, max_bytes=MAX_CONTROL_RECEIPT)
+            target.seek(0)
+            receipt, receipt_digest = _same_run_receipt_bytes(target.read(MAX_CONTROL_RECEIPT + 1),
+                                                             size, zip_digest)
+        _require(receipt_digest == artifact_pins["receipt_sha256"], "DUAL_SUITE_PRECONSUMER_RECEIPT_PIN")
+        shape = validate_receipt_shape(plan, receipt, expected)
+        _same_run_reobserve(client, paths, obs)
+        return {**topology, **shape, "schema": "rc6.control-preconsumer-provenance.v2",
+                "status": "SAME_RUN_TOPOLOGY_V2_REST_AND_RECEIPT_BYTES_MATCH_ONLY",
+                "archive_bytes_verified": True, "receipt_bytes_verified": True,
+                "artifact_id": artifact_id, "artifact_digest": "sha256:" + zip_digest,
+                "artifact_size_bytes": size, "receipt_sha256": receipt_digest,
+                "same_run_artifact_verified": False, "physical_custody_certified": False,
+                "release_authority": False, "artifact_admission": False,
+                "application_exclusions_activated": False, "runtime_authority": False, "automatic_go": False}
+    except PartitionHold:
+        raise
+    except (rest.PostrunEvidenceRed, ValueError, KeyError, TypeError, OSError, AttributeError,
+            OverflowError, RecursionError):
+        raise PartitionHold("DUAL_SUITE_PRECONSUMER_REST_OR_BYTES_REJECTED") from None
 
 
 def main(argv=None):

@@ -270,3 +270,88 @@ def test_query_only_switch_even_if_caught_blocks_capture(db, monkeypatch):
         db, now=fixture.NOW, expected_release_sha="a"*40, expected_release_tree="b"*40)
     assert proof["state"] == "NO_VERIFICADO" and document is None
     assert proof["coverage_source_evidence"] is None
+
+
+@pytest.mark.parametrize("drift", ["replace_restore", "authorizer_clear", "isolation_toggle"])
+def test_shared_guard_blocks_caught_transient_render_drift(db, monkeypatch, drift):
+    from rc6_trader_dashboard.projection import Store
+
+    real = routes.build_page
+    def attempted(*args, **kwargs):
+        document, headers = real(*args, **kwargs)
+        store = kwargs["_store"]
+        c = store.connection
+        try:
+            if drift == "replace_restore":
+                with Store(db, now=fixture.NOW) as replacement:
+                    try:
+                        store.connection = replacement.connection
+                    finally:
+                        store.connection = c
+            elif drift == "authorizer_clear":
+                c.set_authorizer(None)
+            else:
+                c.execute("PRAGMA read_uncommitted=ON")
+                c.execute("PRAGMA read_uncommitted=OFF")
+        except sqlite3.Error:
+            pass
+        return document, headers
+    monkeypatch.setattr(routes, "build_page", attempted)
+    proof, document = audit.capture_position_render(
+        db, now=fixture.NOW, expected_release_sha="a"*40, expected_release_tree="b"*40)
+    assert proof["state"] == "NO_VERIFICADO" and document is None
+    assert proof["snapshot_transaction"] is False
+    assert proof["coverage_source_evidence"] is None
+
+
+@pytest.mark.parametrize("phase", ["child_active", "child_cleared"])
+def test_position_render_parent_deadline_interrupts_nested_sql(db, monkeypatch, phase):
+    import time
+
+    ticks = [100.]
+    monkeypatch.setattr(time, "monotonic", lambda: ticks[0])
+    real = routes.build_page
+    def attempted(*args, **kwargs):
+        output = real(*args, **kwargs)
+        c = kwargs["_store"].connection
+        c.set_progress_handler(lambda: 0, 100)
+        if phase == "child_cleared":
+            c.set_progress_handler(None, 0)
+        try:
+            ticks[0] += audit.BUDGET_S + 1
+            with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                c.execute("""WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL
+                    SELECT x+1 FROM n WHERE x<10000) SELECT SUM(x) FROM n""").fetchone()
+        finally:
+            c.set_progress_handler(None, 0)
+        return output
+    monkeypatch.setattr(routes, "build_page", attempted)
+    proof, document = audit.capture_position_render(
+        db, now=fixture.NOW, expected_release_sha="a"*40, expected_release_tree="b"*40)
+    assert proof["state"] == "NO_VERIFICADO" and document is None
+    assert proof["snapshot_transaction"] is False
+    assert proof["coverage_source_evidence"] is None
+
+
+def test_shorter_child_progress_interrupt_and_clear_still_allows_exact_parent_cut(db, monkeypatch):
+    real = routes.build_page
+    def measured(*args, **kwargs):
+        output = real(*args, **kwargs)
+        c = kwargs["_store"].connection
+        query = """WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL
+            SELECT x+1 FROM n WHERE x<10000) SELECT SUM(x) FROM n"""
+        c.set_progress_handler(lambda: 1, 100)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                c.execute(query).fetchone()
+        finally:
+            c.set_progress_handler(None, 0)
+        assert c.execute(query).fetchone()[0] == 50005000
+        return output
+    monkeypatch.setattr(routes, "build_page", measured)
+    proof, document = audit.capture_position_render(
+        db, now=fixture.NOW, expected_release_sha="a"*40, expected_release_tree="b"*40)
+    assert proof["state"] == "OBSERVED" and document is not None
+    assert proof["snapshot_transaction"] is True
+    assert proof["document_sha256"] == hashlib.sha256(document).hexdigest()
+    assert proof["source_scope_complete"] is False

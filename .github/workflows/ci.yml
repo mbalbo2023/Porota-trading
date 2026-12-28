@@ -379,7 +379,7 @@ jobs:
     name: Observe control dependency bytes only (HOLD)
     if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -417,6 +417,24 @@ jobs:
         with:
           name: rc6-cp311-wheel-observation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rc6-cp311-wheel-observation.json
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: false
+        continue-on-error: true
+
+      - name: Observe exact CP311 upstream metadata lineage only (HOLD)
+        id: cp311-metadata-lineage-observation
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          RC6_PUBLIC_METADATA_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3.12 -B -m scripts.rc6_cp311_metadata_lineage_observation --output "$RUNNER_TEMP/rc6-cp311-metadata-lineage-observation.json"
+      - name: Preserve non-authorizing CP311 metadata lineage observation
+        if: ${{ always() && steps.cp311-metadata-lineage-observation.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-cp311-metadata-lineage-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-cp311-metadata-lineage-observation.json
           if-no-files-found: warn
           retention-days: 1
           overwrite: false

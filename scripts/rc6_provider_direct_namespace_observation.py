@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import select
 import signal
 import subprocess
 import sys
@@ -32,7 +33,7 @@ REPO = "mbalbo2023/Porota-trading"
 WORKFLOW_PATH = ".github/workflows/rc6-provider-direct-namespace-observation-readonly.yml"
 WORKFLOW_REF = f"{REPO}/{WORKFLOW_PATH}@refs/heads/main"
 JOB = "probe"
-SCHEMA = "rc6.runner.resolute-direct-bwrap-probe.v1"
+SCHEMA = "rc6.runner.resolute-direct-bwrap-probe.v2"
 HOLD = 79
 # Independently published actions/runner-images release ubuntu26/20261214.36,
 # commit 8faf3b715938201a1f0c4dbacac8f4d5a848b875, release 483113529, asset
@@ -296,84 +297,259 @@ def command(stage,parent,ids):
 
 
 @dataclass(frozen=True)
+class ProcessIdentity:
+    pid: int
+    ppid: int
+    start_ticks: int
+    uid: tuple[int, ...]
+    nspid: tuple[int, ...]
+    pid_namespace: str
+
+
+@dataclass(frozen=True)
+class NamespaceTarget:
+    fd: int
+    child: ProcessIdentity
+    monitor: ProcessIdentity
+
+
+def _proc_identity(pid):
+    """Read only the exact owned process; no enumeration or exported PID."""
+    require(type(pid) is int and 0 < pid < 2**31, "PROCESS")
+    base = Path("/proc") / str(pid)
+    with (base / "stat").open("rb") as stream:
+        raw = stream.read(4097)
+    # comm can contain spaces and parentheses; use the final delimiter.
+    _, sep, rest = raw.rpartition(b") ")
+    require(sep == b") " and raw.startswith(str(pid).encode()+b" (")
+            and len(raw) <= 4096, "PROCESS")
+    parts = rest.split()
+    require(len(parts) >= 20, "PROCESS")
+    ppid, start_ticks = int(parts[1]), int(parts[19])
+    with (base / "status").open("rb") as stream:
+        raw = stream.read(65537)
+    require(len(raw) <= 65536, "PROCESS")
+    def field(name):
+        rows = [line.split()[1:] for line in raw.splitlines() if line.startswith(name+b":")]
+        require(len(rows) == 1 and rows[0], "PROCESS")
+        return tuple(int(value) for value in rows[0])
+    uid, nspid = field(b"Uid"), field(b"NSpid")
+    require(field(b"PPid") == (ppid,) and len(uid) == 4 and nspid[0] == pid
+            and 0 < start_ticks and all(0 < value < 2**31 for value in nspid), "PROCESS")
+    label = os.readlink(str(base / "ns" / "pid"))
+    require(re.fullmatch(r"pid:\[[1-9][0-9]{0,19}\]", label) is not None, "PROCESS")
+    return ProcessIdentity(pid, ppid, start_ticks, uid, nspid, label)
+
+
+def _pidfd_ready(fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP)
+    events = poller.poll(0)
+    return bool(events and all(event & (select.POLLIN | select.POLLHUP)
+                               and not event & (select.POLLERR | select.POLLNVAL)
+                               for _, event in events))
+
+
+def _info_document(raw):
+    # Ubuntu Resolute bwrap 0.11.1-1ubuntu0.3 manpage documents --info-fd:
+    # JSON child-pid in caller's PID namespace and optional namespace IDs.
+    # Require its pid-namespace ID in addition to corroborating procfs.
+    # https://manpages.ubuntu.com/manpages/resolute/man1/bwrap.1.html
+    def pairs(rows):
+        result = {}
+        for key, value in rows:
+            require(key not in result, "PROCESS")
+            result[key] = value
+        return result
+    require(type(raw) is bytes and 0 < len(raw) <= MAX_OUTPUT, "PROCESS")
+    def nonfinite(_):
+        raise Hold("PROCESS")
+    row = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=nonfinite)
+    require(type(row) is dict and type(row.get("child-pid")) is int
+            and 0 < row["child-pid"] < 2**31
+            and type(row.get("pid-namespace")) is int and 0 < row["pid-namespace"] < 2**64,
+            "PROCESS")
+    return row["child-pid"], "pid:[%d]" % row["pid-namespace"]
+
+
+def _owned_monitor(proc, monitor, parent):
+    require(proc.poll() is None and monitor == _proc_identity(proc.pid)
+            and monitor.pid == proc.pid and monitor.ppid == os.getpid()
+            and monitor.nspid == (proc.pid,) and monitor.pid_namespace == parent["pid"]
+            and monitor.uid == (os.getuid(),)*4, "PROCESS")
+
+
+def _owned_child(child, monitor, expected_namespace):
+    require(child.pid != monitor.pid and child.ppid == monitor.pid
+            and child.start_ticks >= monitor.start_ticks and child.uid == monitor.uid
+            and child.nspid == (child.pid, 1)
+            and child.pid_namespace == expected_namespace
+            and child.pid_namespace != monitor.pid_namespace, "PROCESS")
+
+
+def _bind_namespace_target(raw, proc, monitor, parent):
+    """Acquire a stable pidfd only for the proven direct namespace init."""
+    pid, expected_namespace = _info_document(raw)
+    _owned_monitor(proc, monitor, parent)
+    child = _proc_identity(pid)
+    _owned_child(child, monitor, expected_namespace)
+    fd = os.pidfd_open(pid, 0)
+    try:
+        # Repeat after opening: handle cannot signal a recycled PID, and
+        # pre/post live identities must be the original child and monitor.
+        require(not _pidfd_ready(fd) and child == _proc_identity(pid), "PROCESS")
+        _owned_monitor(proc, monitor, parent)
+        _owned_child(child, monitor, expected_namespace)
+        return NamespaceTarget(fd, child, monitor)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _signal_namespace_target(target, proc, parent):
+    # No numeric PID kill. Reconfirm the exact start identity and parent
+    # just before signalling through the already-bound kernel handle.
+    _owned_monitor(proc, target.monitor, parent)
+    require(not _pidfd_ready(target.fd) and target.child == _proc_identity(target.child.pid), "PROCESS")
+    _owned_child(target.child, target.monitor, target.child.pid_namespace)
+    signal.pidfd_send_signal(target.fd, signal.SIGKILL, None, 0)
+
+
+@dataclass(frozen=True)
 class Execution:
     code: int
     stdout: bytes | None
     stderr: bytes | None
     timed_out: bool
     eof: bool
+    timeout_identity_verified: bool = False
+    timeout_signal_sent: bool = False
+    timeout_pidfd_exit_observed: bool = False
 
 
-def run_bounded(argv,*,timeout):
-    """Internal fixed subprocess runner; retain at most 4096 bytes per pipe.
+def run_bounded(argv,*,timeout,namespace_parent=None):
+    """Bounded fixed child runner with optional owned namespace-init pidfd.
 
-    On timeout, kill the new process group and continue draining until EOF
-    within a second fixed deadline; inability to reap/EOF is not a success.
-    No child-controlled path, output, exception or process ID is exported.
+    The direct bwrap monitor's group is not the detached namespace session.
+    On timeout signal only an independently corroborated, live owned PID1
+    through its pidfd. Otherwise kill only the original launcher group and
+    HOLD; EOF alone or launcher -SIGKILL does not prove namespace drain.
     """
-    proc=subprocess.Popen(argv,cwd="/",env=dict(CLEAN_ENV),stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,stderr=subprocess.PIPE,close_fds=True,start_new_session=True)
+    info_r = info_w = None
+    target = None
+    monitor = None
+    info_raw = bytearray()
+    if namespace_parent is not None:
+        require(argv[0] == "/usr/bin/bwrap" and "--info-fd" not in argv, "PROCESS")
+        info_r, info_w = os.pipe2(os.O_CLOEXEC)
+        argv = [argv[0], "--info-fd", str(info_w), *argv[1:]]
+    try:
+        proc = subprocess.Popen(argv,cwd="/",env=dict(CLEAN_ENV),stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,close_fds=True,start_new_session=True,
+            pass_fds=() if info_w is None else (info_w,))
+    except BaseException:
+        if info_r is not None: os.close(info_r)
+        raise
+    finally:
+        if info_w is not None: os.close(info_w)
     data={"stdout":bytearray(),"stderr":bytearray()}
     over=set()
     timed=False
     eof=False
+    verified=False
+    signalled=False
+    pidfd_exit=False
     deadline=time.monotonic()+timeout
     def kill_group():
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid,signal.SIGKILL)
+        # Never signal a recycled group after Popen has reaped its leader.
+        if proc.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid,signal.SIGKILL)
+    def signal_target():
+        nonlocal verified, signalled
+        if target is None or signalled:
+            return
+        try:
+            _signal_namespace_target(target,proc,namespace_parent)
+            verified=signalled=True
+        except (Hold, OSError, ValueError, AttributeError):
+            pass
     try:
+        if info_r is not None:
+            with suppress(Hold,OSError,ValueError,AttributeError):
+                monitor=_proc_identity(proc.pid)
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stdout,selectors.EVENT_READ,"stdout")
             sel.register(proc.stderr,selectors.EVENT_READ,"stderr")
-            while sel.get_map() or proc.poll() is None:
+            if info_r is not None:
+                sel.register(info_r,selectors.EVENT_READ,"info")
+            while sel.get_map() or proc.poll() is None or (signalled and not pidfd_exit):
+                if signalled:
+                    pidfd_exit=_pidfd_ready(target.fd)
                 remaining=deadline-time.monotonic()
                 if remaining<=0:
                     if timed:
                         break
                     timed=True
-                    kill_group()
+                    signal_target()
+                    if not signalled:
+                        kill_group()
                     deadline=time.monotonic()+CLEANUP_TIMEOUT
                     continue
                 for key,_ in sel.select(min(0.05,remaining)):
-                    chunk=os.read(key.fileobj.fileno(),MAX_OUTPUT)
+                    fd=key.fd
+                    chunk=os.read(fd,MAX_OUTPUT)
                     if not chunk:
                         sel.unregister(key.fileobj)
+                        if key.data=="info" and monitor is not None and "info" not in over:
+                            with suppress(Hold,OSError,ValueError,AttributeError):
+                                target=_bind_namespace_target(bytes(info_raw),proc,monitor,namespace_parent)
                         continue
-                    target=data[key.data]
-                    available=MAX_OUTPUT-len(target)
+                    dest=info_raw if key.data=="info" else data[key.data]
+                    available=MAX_OUTPUT-len(dest)
                     if len(chunk)>available:
                         over.add(key.data)
-                    target.extend(chunk[:available])
+                    dest.extend(chunk[:available])
+            # Require EOF on all registered pipes, not just the info fd.
             eof=not sel.get_map()
         if proc.poll() is None:
             kill_group()
         code=proc.wait(timeout=CLEANUP_TIMEOUT)
+        if signalled:
+            pidfd_exit=_pidfd_ready(target.fd)
         return Execution(code, None if "stdout" in over else bytes(data["stdout"]),
-                         None if "stderr" in over else bytes(data["stderr"]),timed,eof)
+                         None if "stderr" in over else bytes(data["stderr"]),timed,eof,
+                         verified,signalled,pidfd_exit)
     except BaseException:
+        signal_target()
         kill_group()
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=CLEANUP_TIMEOUT)
         raise
     finally:
+        if target is not None: os.close(target.fd)
+        if info_r is not None: os.close(info_r)
         proc.stdout.close()
         proc.stderr.close()
 
 
 def execute_fixed(stage,parent,ids):
-    return run_bounded(command(stage,parent,ids),timeout=PROBE_TIMEOUT)
+    return run_bounded(command(stage,parent,ids),timeout=PROBE_TIMEOUT,namespace_parent=parent)
 
 
 def result_category(stage,result):
     require(type(result) is Execution and type(result.code) is int and
-            type(result.timed_out) is type(result.eof) is bool,"PROCESS")
+            type(result.timed_out) is type(result.eof) is bool and
+            all(type(value) is bool for value in (result.timeout_identity_verified,
+                result.timeout_signal_sent,result.timeout_pidfd_exit_observed)),"PROCESS")
     if not result.eof:
         return "PIPE_DRAIN_UNVERIFIED"
     if result.stdout is None or result.stderr is None:
         return "OUTPUT_BOUND_EXCEEDED"
     if stage=="timeout":
-        return ("TIMEOUT_KERNEL_DRAIN_OBSERVED" if result.code==-signal.SIGKILL and result.timed_out
-                and result.stdout==STRICT_MARKER+DAEMON_MARKER and result.stderr==b""
+        return ("TIMEOUT_KERNEL_DRAIN_OBSERVED" if result.code==128+signal.SIGKILL and result.timed_out
+                and result.timeout_identity_verified and result.timeout_signal_sent
+                and result.timeout_pidfd_exit_observed and result.stdout==STRICT_MARKER+DAEMON_MARKER and result.stderr==b""
                 else "TIMEOUT_DRAIN_UNVERIFIED")
     if result.timed_out:
         return "UNEXPECTED_TIMEOUT"
@@ -424,7 +600,10 @@ def observe(env):
             category=result_category(stage,result)
             report["stage_results"][stage]=category
             report["stage_observations"][stage]={"exit_code":result.code if -128<=result.code<=255 else None,
-                "timed_out":result.timed_out,"pipe_eof_observed":result.eof}
+                "timed_out":result.timed_out,"pipe_eof_observed":result.eof,
+                "timeout_identity_verified":result.timeout_identity_verified,
+                "timeout_signal_sent":result.timeout_signal_sent,
+                "timeout_pidfd_exit_observed":result.timeout_pidfd_exit_observed}
             # Independently reobserve fixed bytes/host state after every
             # subprocess, even a red one, before accepting any observation.
             require(host_snapshot(env)==original,"PROVIDER_IDENTITY")
