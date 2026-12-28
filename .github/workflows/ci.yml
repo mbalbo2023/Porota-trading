@@ -24,8 +24,8 @@ concurrency:
 jobs:
   infrastructure:
     name: Infrastructure preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,6 +54,24 @@ jobs:
           esac
 
           echo "Infrastructure preflight: OK"
+
+      - name: Observe signed Ubuntu toolchain bytes only (HOLD)
+        id: hosted-toolchain-observation
+        if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1 }}
+        timeout-minutes: 8
+        continue-on-error: true
+        run: /usr/bin/python3.12 -B -m scripts.rc6_hosted_toolchain_measurement --output "$RUNNER_TEMP/rc6-hosted-toolchain.json"
+
+      - name: Preserve non-authorizing toolchain observation
+        if: ${{ always() && github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1 && steps.hosted-toolchain-observation.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-hosted-toolchain-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-hosted-toolchain.json
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: false
+        continue-on-error: true
 
       - name: Verify exact tracked source credential policy
         env:

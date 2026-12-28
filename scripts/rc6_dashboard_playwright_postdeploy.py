@@ -68,6 +68,9 @@ if sys.argv[1] in {'paper_retrospective','scalping'}:
 elif sys.argv[1]=='daily_hold_plan':
  from scripts.rc6_dashboard_playwright_postdeploy import daily_hold_plan
  print(json.dumps(daily_hold_plan(database_path()),separators=(',',':')))
+elif sys.argv[1]=='trader_sql_audit':
+ from scripts.rc6_trader_sql_audit import audit_trader_sql
+ print(json.dumps(audit_trader_sql(database_path()),separators=(',',':'),allow_nan=False))
 else:
  with sqlite3.connect(database_path().as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
   db.execute('PRAGMA query_only=ON')
@@ -136,7 +139,7 @@ def semantic_request(target):
     require(target.path == SEMANTIC_PATH and not target.netloc and not target.scheme
             and all(len(values) == 1 for values in query.values()), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     kind, stamp = query.get("kind", [""])[0], query.get("at", [""])[0]
-    require(kind in {"fci", "daily_hold_plan", *RELEASE_REPORTS}
+    require(kind in {"fci", "daily_hold_plan", "trader_sql_audit", *RELEASE_REPORTS}
             and set(query) == ({"kind", "at"} if kind == "fci" else {"kind"})
             and (kind != "fci" or re.fullmatch(r"[0-9T:.+Z-]{20,40}", stamp)), "DASHBOARD_SOURCE_REQUEST_SCOPE")
     return kind, stamp
@@ -1298,6 +1301,10 @@ def navigate(base_url, receipt, *, channel="chrome", installed=False):
             require(health is not None and health.ok and health.json().get("status") == "ok", "DASHBOARD_HEALTH_FAILED")
             if installed:
                 receipt["daily_hold_plan"] = source_evidence(page, base_url, "daily_hold_plan")
+                from scripts.rc6_trader_sql_audit import trader_source_audit_acceptable
+                receipt["trader_source_sql_audit"] = source_evidence(page, base_url, "trader_sql_audit")
+                require(trader_source_audit_acceptable(receipt["trader_source_sql_audit"], receipt),
+                        "DASHBOARD_TRADER_SOURCE_AUDIT_INCONSISTENT")
             page.goto(base_url + "/", wait_until="domcontentloaded", timeout=8_000)
             for path, view in CANONICAL_PATHS.items():
                 started = time.monotonic()

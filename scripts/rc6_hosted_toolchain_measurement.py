@@ -1,0 +1,298 @@
+"""Observe signed Ubuntu packages and installed tool bytes; never install or authorize."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import stat
+import subprocess
+import tempfile
+
+SCHEMA = "rc6.hosted-toolchain-measurement.v1"
+KEYRING = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+ARCHIVES = (("https://archive.ubuntu.com/ubuntu", "noble"),
+            ("https://archive.ubuntu.com/ubuntu", "noble-updates"),
+            ("https://security.ubuntu.com/ubuntu", "noble-security"))
+TARGETS = {"util-linux": ("unshare", "setpriv"), "python3.12-minimal": ("python3.12",),
+           "bubblewrap": ("bwrap",)}
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+VERSION = re.compile(r"[0-9][A-Za-z0-9.+:~_-]{0,127}\Z")
+MAX_DEB = 64 * 1024 * 1024
+MAX_OUTPUT = 1024 * 1024
+
+
+class MeasurementHold(ValueError):
+    pass
+
+
+def require(ok, code):
+    if not ok:
+        raise MeasurementHold("HOSTED_TOOLCHAIN_" + code)
+
+
+def context(env):
+    expected = {"GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted",
+                "RUNNER_OS":"Linux","RUNNER_ARCH":"X64","GITHUB_REPOSITORY":"mbalbo2023/Porota-trading",
+                "GITHUB_REPOSITORY_ID":"1338680554","GITHUB_REF":"refs/heads/main",
+                "GITHUB_REF_PROTECTED":"true","GITHUB_EVENT_NAME":"push","GITHUB_RUN_ATTEMPT":"1"}
+    require(all(env.get(k)==v for k,v in expected.items()),"CONTEXT")
+    sha=env.get("GITHUB_SHA","")
+    run=env.get("GITHUB_RUN_ID","")
+    require(re.fullmatch(r"[0-9a-f]{40}",sha) is not None and sha!="0"*40
+            and env.get("GITHUB_WORKFLOW_SHA")==sha
+            and re.fullmatch(r"[1-9][0-9]{0,18}",run) is not None,"COORDINATES")
+    return {"source_sha":sha,"run_id":int(run),"run_attempt":1}
+
+
+def clean_env(work):
+    return {"PATH":"/usr/bin:/bin","LANG":"C","LC_ALL":"C","HOME":str(work),
+            "TMPDIR":str(work),"APT_CONFIG":str(work/"apt.conf"),"GIT_OPTIONAL_LOCKS":"0"}
+
+
+def _run(argv, *, cwd, env, timeout):
+    # Do not export package manager stdout/stderr. Terminate the command's
+    # process group on timeout, including apt's fetch workers.
+    with tempfile.TemporaryFile(dir=cwd) as output:
+        proc=subprocess.Popen(argv,cwd=cwd,env=env,stdin=subprocess.DEVNULL,
+                              stdout=output,stderr=subprocess.DEVNULL,start_new_session=True)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise MeasurementHold("HOSTED_TOOLCHAIN_COMMAND_TIMEOUT") from None
+        require(proc.returncode==0,"COMMAND_FAILED")
+        require(output.tell()<=MAX_OUTPUT,"COMMAND_OUTPUT_BOUND")
+        output.seek(0)
+        return output.read(MAX_OUTPUT+1).decode("utf-8",errors="strict")
+
+
+def digest_file(path, *, maximum=MAX_DEB):
+    # Reject symlinks, device files and changes during read.
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as file:
+        before=os.fstat(file.fileno())
+        require(stat.S_ISREG(before.st_mode) and 0<before.st_size<=maximum,"FILE_TYPE_OR_SIZE")
+        digest=hashlib.sha256()
+        remaining=before.st_size
+        while remaining:
+            block=file.read(min(1024*1024,remaining))
+            require(bool(block),"FILE_CHANGED")
+            remaining-=len(block)
+            digest.update(block)
+        require(not file.read(1),"FILE_CHANGED")
+        after=os.fstat(file.fileno())
+        require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)
+                ==(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns),"FILE_CHANGED")
+        return digest.hexdigest(),before.st_size
+
+
+def _path_literal(path):
+    value=str(path)
+    require(re.fullmatch(r"/[A-Za-z0-9_./-]+",value) is not None,"TEMP_PATH")
+    return value
+
+
+def isolated_apt(work,keyring):
+    work=work.resolve(strict=True)
+    keyring=_path_literal(keyring)
+    root=_path_literal(work)
+    for directory in ("empty","lists","lists/partial","cache","cache/archives","cache/archives/partial"):
+        (work/directory).mkdir(mode=0o700)
+    (work/"status").touch(mode=0o600)
+    (work/"sources.list").write_text("".join(f"deb [arch=amd64 signed-by={keyring}] {url} {suite} main universe\n"
+                                             for url,suite in ARCHIVES))
+    # APT_CONFIG is read before system fragments. Disable those fragments and
+    # status/cache/sources from the host; only the signed-by archive is trusted.
+    config=f"""
+Dir::Etc::main "/dev/null";
+Dir::Etc::parts "{root}/empty";
+Dir::Etc::sourcelist "{root}/sources.list";
+Dir::Etc::sourceparts "{root}/empty";
+Dir::Etc::trusted "/dev/null";
+Dir::Etc::trustedparts "{root}/empty";
+Dir::Etc::preferences "/dev/null";
+Dir::Etc::preferencesparts "{root}/empty";
+Dir::State "{root}";
+Dir::State::status "{root}/status";
+Dir::State::lists "{root}/lists";
+Dir::Cache "{root}/cache";
+Dir::Cache::archives "{root}/cache/archives";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+Dir::Log "{root}";
+APT::Architecture "amd64";
+APT::Architectures {{ "amd64"; }};
+APT::Update::Error-Mode "any";
+APT::Get::AllowUnauthenticated "false";
+Acquire::AllowInsecureRepositories "false";
+Acquire::AllowDowngradeToInsecureRepositories "false";
+Acquire::Check-Valid-Until "true";
+Acquire::Check-Date "true";
+Acquire::Languages "none";
+Acquire::Retries "0";
+Acquire::http::Timeout "20";
+Acquire::https::Timeout "20";
+Acquire::http::AllowRedirect "false";
+Acquire::https::AllowRedirect "false";
+Acquire::https::Verify-Peer "true";
+Acquire::https::Verify-Host "true";
+Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";
+Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";
+"""
+    (work/"apt.conf").write_text(config)
+
+
+def _records(raw, keys):
+    require(isinstance(raw,str) and len(raw)<=MAX_OUTPUT,"METADATA_BOUND")
+    records=[]
+    for stanza in re.split(r"\n\s*\n",raw.strip()):
+        record={}
+        for line in stanza.splitlines():
+            if line.startswith((" ","\t")):
+                continue
+            field,sep,value=line.partition(":")
+            if sep and field in keys:
+                require(field not in record,"METADATA_DUPLICATE_FIELD")
+                record[field]=value.strip()
+        if record:
+            require(set(record)==set(keys),"METADATA_FIELDS")
+            records.append(record)
+    require(bool(records),"METADATA_MISSING")
+    return records
+
+
+def package_metadata(raw,name,version):
+    keys=("Package","Architecture","Version","Filename","Size","SHA256")
+    records=_records(raw,keys)
+    first=records[0]
+    for record in records:
+        require(record==first,"METADATA_CONFLICT")
+    require((first["Package"],first["Architecture"],first["Version"])==(name,"amd64",version)
+            and HEX.fullmatch(first["SHA256"]) and first["SHA256"]!="0"*64
+            and re.fullmatch(r"pool/[A-Za-z0-9_./+~-]+\.deb",first["Filename"]) is not None
+            and ".." not in Path(first["Filename"]).parts and re.fullmatch(r"[1-9][0-9]{0,8}",first["Size"])
+            and int(first["Size"])<=MAX_DEB,"METADATA_INVALID")
+    return first["SHA256"],int(first["Size"])
+
+
+def _extracted_binary(root,name):
+    for directory in (root, root/"usr",root/"usr"/"bin"):
+        require(directory.is_dir() and not directory.is_symlink(),"EXTRACTION_PATH")
+    path=root/"usr"/"bin"/name
+    require(not path.is_symlink(),"EXTRACTION_SYMLINK")
+    return path
+
+
+def measure(work, *, keyring=KEYRING, installed_bin=Path("/usr/bin"), run=_run):
+    """No install, no sudo, no execution of the candidate package binaries."""
+    try:
+        work=work.resolve(strict=True)
+        keyring_sha,_=digest_file(keyring,maximum=4*1024*1024)
+        isolated_apt(work,keyring)
+        env=clean_env(work)
+        def cmd(argv,timeout=30,cwd=work):
+            return run(argv,cwd=cwd,env=env,timeout=timeout)
+        cmd(["/usr/bin/apt-get","update"],timeout=180)
+        packages={}
+        def installed_version(name):
+            fields=cmd(["/usr/bin/dpkg-query","-W","-f=${Status}\t${Architecture}\t${Version}",name]).strip().split("\t")
+            require(len(fields)==3 and fields[:2]==["install ok installed","amd64"],"INSTALLED_PACKAGE")
+            return fields[2]
+        for name,binaries in TARGETS.items():
+            if name=="bubblewrap":
+                policy=cmd(["/usr/bin/apt-cache","policy","bubblewrap:amd64"])
+                candidates=re.findall(r"^\s+Candidate:\s+(\S+)\s*$",policy,re.M)
+                require(len(candidates)==1,"PACKAGE_CANDIDATE")
+                version=candidates[0]
+            else:
+                version=installed_version(name)
+            require(VERSION.fullmatch(version) is not None,"PACKAGE_VERSION")
+            selector=f"{name}:amd64={version}"
+            expected,size=package_metadata(cmd(["/usr/bin/apt-cache","show",selector]),name,version)
+            package_dir=work/name;package_dir.mkdir(mode=0o700)
+            cmd(["/usr/bin/apt-get","download",selector],timeout=60,cwd=package_dir)
+            members=list(package_dir.iterdir())
+            require(len(members)==1 and members[0].suffix==".deb" and not members[0].is_symlink(),"DOWNLOADED_DEB")
+            deb=members[0]
+            require(digest_file(deb)==(expected,size),"ARCHIVE_DIGEST")
+            metadata=_records(cmd(["/usr/bin/dpkg-deb","-f",str(deb),"Package","Version","Architecture"]),
+                              ("Package","Version","Architecture"))
+            require(metadata==[{"Package":name,"Version":version,"Architecture":"amd64"}],"DEB_IDENTITY")
+            extracted=package_dir/"extracted"
+            extracted.mkdir(mode=0o700)
+            cmd(["/usr/bin/dpkg-deb","-x",str(deb),str(extracted)],timeout=60)
+            measured={}
+            for binary in binaries:
+                archive_hash,_=digest_file(_extracted_binary(extracted,binary))
+                installed_hash=None
+                if name!="bubblewrap":
+                    installed_hash,_=digest_file(installed_bin/binary)
+                    require(installed_hash==archive_hash,"INSTALLED_BINARY_DRIFT")
+                measured[binary]={"archive_sha256":archive_hash,"installed_sha256":installed_hash}
+            packages[name]={"version":version,"architecture":"amd64","deb_sha256":expected,
+                            "binaries":measured}
+        require(digest_file(keyring,maximum=4*1024*1024)[0]==keyring_sha,"KEYRING_DRIFT")
+        for name in ("util-linux","python3.12-minimal"):
+            require(installed_version(name)==packages[name]["version"],"INSTALLED_PACKAGE_DRIFT")
+            for binary, measured in packages[name]["binaries"].items():
+                require(digest_file(installed_bin/binary)[0]==measured["installed_sha256"],"INSTALLED_BINARY_DRIFT")
+        return {"schema":SCHEMA,"state":"OBSERVED","automatic_go":False,"release_authority":False,
+                "ubuntu_keyring_sha256":keyring_sha,"archives":[list(item) for item in ARCHIVES],
+                "packages":packages}
+    except MeasurementHold:
+        raise
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        raise MeasurementHold("HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE") from None
+
+
+def gate_host(work,coordinates):
+    # Runner's provisioned trusted keyring is the explicit trust anchor, not
+    # an assertion that the host itself was cryptographically attested.
+    os_release=Path("/etc/os-release").read_text()
+    require(re.search(r'^ID="?ubuntu"?$',os_release,re.M) is not None
+            and re.search(r'^VERSION_ID="?24\.04"?$',os_release,re.M) is not None
+            and platform.machine()=="x86_64" and os.getuid()==os.geteuid()!=0
+            and os.getgid()==os.getegid()!=0 and 0 not in os.getgroups(),"RUNNER_PLATFORM")
+    keyring=KEYRING.lstat()
+    require(stat.S_ISREG(keyring.st_mode) and keyring.st_uid==0 and not keyring.st_mode&0o022,"KEYRING_PERMISSIONS")
+    env=clean_env(work)
+    require(_run(["/usr/bin/dpkg","--print-architecture"],cwd=work,env=env,timeout=10).strip()=="amd64","ARCH")
+    root=Path(__file__).resolve().parents[1]
+    require(_run(["/usr/bin/git","-C",str(root),"rev-parse","HEAD"],cwd=work,env=env,timeout=10).strip()
+            ==coordinates["source_sha"],"CHECKOUT_SHA")
+    _run(["/usr/bin/git","-C",str(root),"diff","--quiet","HEAD","--"],cwd=work,env=env,timeout=10)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output",type=Path,required=True)
+    args=parser.parse_args()
+    coordinates={}
+    try:
+        coordinates=context(os.environ)
+        with tempfile.TemporaryDirectory(prefix="rc6-toolchain-") as directory:
+            work=Path(directory)
+            gate_host(work,coordinates)
+            result=measure(work)
+        code=0
+    except (MeasurementHold,OSError,ValueError,subprocess.SubprocessError) as exc:
+        reason=str(exc) if isinstance(exc,MeasurementHold) else "HOSTED_TOOLCHAIN_MEASUREMENT_UNAVAILABLE"
+        result={"schema":SCHEMA,"state":"BLOQUEADO","reason":reason,"automatic_go":False,"release_authority":False}
+        code=2
+    result.update(coordinates)
+    try:
+        with args.output.open("x",encoding="utf-8") as file:
+            json.dump(result,file,sort_keys=True,separators=(",",":"));file.write("\n")
+    except OSError:
+        raise SystemExit(2) from None
+    raise SystemExit(code)
+
+
+if __name__=="__main__":
+    main()

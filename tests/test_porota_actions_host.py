@@ -374,6 +374,8 @@ class HostTransportTests(unittest.TestCase):
                        'network': 'NONE', 'operational_mounts': 0, 'real_orders_sent': 0,
                        'execution_location': 'GITHUB_ACTIONS_RUNNER',
                        'fixture_storage': {'kind': 'ANONYMOUS_LOCAL_VOLUME', 'mounted': 1, 'remaining': 0}}}
+        from tests.test_rc6_installed_runtime_metrics import synthetic_worker_metrics
+        runtime['installed_inventory']['runtime_metrics']['containers']['observer'].update(synthetic_worker_metrics())
         timer = 'porota-iol-observation-rc6.timer'
         service = 'porota-iol-observation-rc6.service'
         transition = {'timer': timer, 'archive_sha256': 'a' * 64, 'old_masked': True,
@@ -392,6 +394,15 @@ class HostTransportTests(unittest.TestCase):
                      'coverage_scope': host.DASHBOARD_EXPLAINED_SCOPE,
                      'trader_detail_comparison': host.DASHBOARD_DETAIL_COMPARISON,
                      'trader_sql_reconciliation_state': 'NO_VERIFICADO', **full_browser_receipt()}
+        from scripts.rc6_trader_sql_audit import SCHEMA, SCOPE, CHECK_NAMES, GAP_NAMES
+        dashboard['trader_source_sql_audit'] = {
+            'schema': SCHEMA, 'scope': SCOPE, 'state': 'NO_VERIFICADO',
+            'universal_sql_state': 'NO_VERIFICADO', 'source_sha': coordinates['source_sha'],
+            'source_tree': coordinates['source_tree'], 'observed_at': stamp,
+            'read_only': True, 'query_only': True, 'snapshot_transaction': True,
+            'provider_requests': 0, 'real_orders_sent': 0,
+            'checks': {name: {'state': 'NO_VERIFICADO', 'reason': 'TRADER_SOURCE_SAFETY_UNVERIFIED'}
+                       for name in CHECK_NAMES}, 'gaps': list(GAP_NAMES)}
         host.deployment_phases(runtime, host_verified=True)
         return runtime, dashboard
 
@@ -494,6 +505,14 @@ class HostTransportTests(unittest.TestCase):
         self.assertEqual(phases['integral_audit']['state'], 'VALIDADO_RUNTIME')
         self.assertTrue(all(phases['integral_audit']['checks'].values()))
         self.assertEqual(runtime['installed_inventory']['scheduler']['scheduled_t10']['state'], 'NOT_DUE')
+
+    def test_missing_worker_resource_metrics_blocks_integral_audit_even_closed(self):
+        runtime, dashboard = self.promotion_evidence()
+        runtime['installed_inventory']['runtime_metrics']['containers']['observer'].pop('worker_resources')
+        self.assertFalse(host.audit_promotion(runtime, dashboard, operation='deploy', host_succeeded=True,
+                                              dashboard_succeeded=True))
+        self.assertFalse(runtime['deployment_phases']['integral_audit']['checks']['installed_inventory'])
+        self.assertEqual(runtime['deployment_phases']['integral_audit']['state'], 'BLOQUEADO')
 
     def test_observation_timer_drift_blocks_integral_audit(self):
         for change in ('old_active', 'archive_drift', 'new_inactive', 'binding_drift'):

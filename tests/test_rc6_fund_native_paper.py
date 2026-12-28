@@ -1592,3 +1592,23 @@ def test_treasury_explains_native_window_without_placing_a_subscription(tmp_path
         assert f"data-fci-reason='{expected}'" in html and wording in html
         assert "Pasó el corte de suscripción de la clase" not in html
         assert not reader.errors
+
+
+def test_independent_native_fci_first_page_reconciles_actual_lifecycle_producer(native):
+    """Synthetic source only, real native writer and actual read-only producer."""
+    from rc6_trader_dashboard.projection import Store
+    from scripts.rc6_trader_fci_source_audit import audit_fci_source, acceptable_fci_source
+
+    store, _, clock, _, publish, tick, _ = native
+    assert tick()["state"] == "SUBSCRIBE_REQUESTED"
+    clock[0] = "2026-12-09T19:10:00-03:00"
+    publish("2026-12-09", "12.8302711234567890")
+    clock[0] = "2026-12-09T19:15:00-03:00"
+    assert tick()["state"] == "SETTLED"
+    cut = datetime.fromisoformat(clock[0])
+    with Store(Path(store.path), now=cut) as reader:
+        proof = audit_fci_source(reader.connection, cut)
+        assert proof["state"] == "OBSERVED", proof
+        assert proof["active"]["total"] == proof["active"]["matched"] == 1
+        assert proof["full_fci_ledger_state"] == "NO_VERIFICADO"
+        assert acceptable_fci_source(proof)

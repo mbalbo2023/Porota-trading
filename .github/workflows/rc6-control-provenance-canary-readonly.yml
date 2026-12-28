@@ -1,49 +1,166 @@
 name: RC6 synthetic control provenance canary (HOLD)
 
+# POST-MERGE MANUAL SYNTHETIC CANARY PROPOSAL ONLY. Never a release gate.
 on:
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Independently reviewed protected-main commit (40 hex)
+        required: true
+        type: string
+      workflow_sha256:
+        description: Independently reviewed workflow SHA256
+        required: true
+        type: string
+      workflow_id:
+        description: Independently reviewed workflow ID
+        required: true
+        type: string
+      bubblewrap_version:
+        description: Approved exact Ubuntu bubblewrap package version
+        required: true
+        type: string
+      util_linux_version:
+        description: Approved exact Ubuntu util-linux package version
+        required: true
+        type: string
+      unshare_sha256:
+        description: Approved /usr/bin/unshare bytes SHA256
+        required: true
+        type: string
+      bwrap_sha256:
+        description: Approved /usr/bin/bwrap bytes SHA256
+        required: true
+        type: string
+      setpriv_sha256:
+        description: Approved /usr/bin/setpriv bytes SHA256
+        required: true
+        type: string
+      python_sha256:
+        description: Approved system Python 3.12 executable SHA256
+        required: true
+        type: string
 
 permissions: {}
-
 concurrency:
   group: rc6-synthetic-control-provenance-canary-hold
   cancel-in-progress: false
 
-# Inert source specimen only. No tokens, checkout, uploads, candidate tests,
-# production environment, release bytes or guest access. Never dispatch as proof.
+env:
+  RC6_EXPECTED_SHA: ${{ inputs.expected_sha }}
+  RC6_WORKFLOW_SHA256: ${{ inputs.workflow_sha256 }}
+  RC6_WORKFLOW_ID: ${{ inputs.workflow_id }}
+  RC6_BWRAP_VERSION: ${{ inputs.bubblewrap_version }}
+  RC6_UTIL_LINUX_VERSION: ${{ inputs.util_linux_version }}
+  RC6_UNSHARE_SHA256: ${{ inputs.unshare_sha256 }}
+  RC6_BWRAP_SHA256: ${{ inputs.bwrap_sha256 }}
+  RC6_SETPRIV_SHA256: ${{ inputs.setpriv_sha256 }}
+  RC6_PYTHON_SHA256: ${{ inputs.python_sha256 }}
+  RC6_REQUIRE_NAMESPACE_CANARY: '1'
+
 jobs:
   synthetic-historical:
     name: Synthetic historical transport
-    if: false
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.expected_sha == github.sha }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - name: Synthetic historical transport placeholder
-        run: exit 79
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Require actual hosted namespace kernel canary
+        run: |
+          set -euo pipefail
+          /usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted prepare
+          "$RUNNER_TEMP/rc6-hosted-control-venv/bin/python" -B -m pytest -q -p no:cacheprovider tests/test_rc6_control_partition_runner.py -k 'actual_strict_kernel_canary_or_explicit_hold or actual_namespace_timeout_has_no_late_descendant'
   synthetic-current:
     name: Synthetic current transport
     needs: synthetic-historical
-    if: false
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.expected_sha == github.sha }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      fixture: ${{ steps.collect.outputs.fixture }}
+      fixture_sha256: ${{ steps.collect.outputs.fixture_sha256 }}
     steps:
-      - name: Synthetic current transport placeholder
-        run: exit 79
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Prepare independently pinned synthetic collector
+        run: /usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted prepare
+      - name: Collect and seal actual synthetic namespace fixture
+        id: collect
+        run: '"$RUNNER_TEMP/rc6-hosted-control-venv/bin/python" -B -m scripts.rc6_control_provenance_hosted produce'
   synthetic-issuer:
     name: Synthetic receipt transport issuer
     needs: [synthetic-historical, synthetic-current]
-    if: false
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.expected_sha == github.sha }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      issuer_receipt_sha256: ${{ steps.issue.outputs.issuer_receipt_sha256 }}
+      wire_sha256: ${{ steps.issue.outputs.wire_sha256 }}
     steps:
-      - name: Synthetic issuer transport placeholder
-        run: exit 79
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify sealed synthetic fixture independently
+        id: issue
+        env:
+          RC6_SYNTHETIC_FIXTURE: ${{ needs.synthetic-current.outputs.fixture }}
+          RC6_SYNTHETIC_FIXTURE_SHA256: ${{ needs.synthetic-current.outputs.fixture_sha256 }}
+        run: /usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted issue
+      - name: Upload only immutable synthetic transport envelope
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc6-synthetic-control-transport-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rc6-synthetic-control-transport.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+      - name: Separate issuer completion from immutable upload
+        run: sleep 2
   synthetic-consumer:
     name: Synthetic transport consumer HOLD
-    needs: synthetic-issuer
-    if: false
+    needs: [synthetic-historical, synthetic-current, synthetic-issuer]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: Synthetic consumer HOLD placeholder
+      - name: Reject wrong actor ref SHA attempt or incomplete predecessors
+        if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && github.run_attempt == 1 && inputs.expected_sha == github.sha && needs.synthetic-historical.result == 'success' && needs.synthetic-current.result == 'success' && needs.synthetic-issuer.result == 'success') }}
+        run: exit 79
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Observe same-run synthetic metadata and raw immutable ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC6_SYNTHETIC_FIXTURE_SHA256: ${{ needs.synthetic-current.outputs.fixture_sha256 }}
+          RC6_SYNTHETIC_ISSUER_RECEIPT_SHA256: ${{ needs.synthetic-issuer.outputs.issuer_receipt_sha256 }}
+          RC6_SYNTHETIC_WIRE_SHA256: ${{ needs.synthetic-issuer.outputs.wire_sha256 }}
+        run: /usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted consume
+      - name: Synthetic transport consumer HOLD placeholder
+        if: ${{ always() }}
         run: exit 79
