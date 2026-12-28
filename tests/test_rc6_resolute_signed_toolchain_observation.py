@@ -300,3 +300,193 @@ def test_provider_installed_drift_is_observed_and_still_hold(tmp_path, monkeypat
     assert not result["all_installed_match_provider"] and result["provider_rows_matching_installed"] == 4
     assert result["members"]["/usr/bin/bwrap"]["provider_matches_installed"] is False
     assert result["automatic_go"] is False and result["release_authority"] is False
+
+
+# Static ELF fixtures: never launch, rely on ELF declarations, or read real tools.
+def _elf_fixture(*, text=b'ABCD', debug=b'DEBUG', build=b'B'*20):
+    import struct
+    names=b'\0.note.gnu.build-id\0.text\0.debug_info\0.shstrtab\0.bss\0'
+    raw=bytearray(0x200+6*64)
+    ident=b'\x7fELF\x02\x01\x01'+b'\0'*9
+    struct.pack_into('<16sHHIQQQIHHHHHH',raw,0,ident,3,62,1,0x140,64,0x200,0,64,56,2,64,6,4)
+    struct.pack_into('<IIQQQQQQ',raw,64,1,5,0,0,0,0x160,0x180,0x1000)
+    note=struct.pack('<III',4,len(build),3)+b'GNU\0'+build
+    struct.pack_into('<IIQQQQQQ',raw,120,4,4,0x100,0x100,0x100,len(note),len(note),4)
+    raw[0x100:0x100+len(note)]=note
+    raw[0x140:0x140+len(text)]=text
+    raw[0x180:0x180+len(names)]=names
+    raw[0x1c0:0x1c0+len(debug)]=debug
+    sections=[(b'.note.gnu.build-id',7,2,0x100,0x100,len(note),4),
+              (b'.text',1,6,0x140,0x140,len(text),4),
+              (b'.debug_info',1,0,0,0x1c0,len(debug),1),
+              (b'.shstrtab',3,0,0,0x180,len(names),1),
+              (b'.bss',8,3,0x160,0x160,0x20,8)]
+    for index,(name,kind,flags,addr,offset,size,align) in enumerate(sections,1):
+        struct.pack_into('<IIQQQQIIQQ',raw,0x200+index*64,names.index(name),kind,flags,addr,offset,size,0,0,align,0)
+    return bytes(raw)
+
+
+def test_static_elf_discriminates_load_and_nonload_bytes_without_execution():
+    orig=r._static_tool_elf(_elf_fixture())
+    debug=r._static_tool_elf(_elf_fixture(debug=b'OTHER'))
+    code=r._static_tool_elf(_elf_fixture(text=b'WXYZ'))
+    note=r._static_tool_elf(_elf_fixture(build=b'C'*20))
+    assert orig['gnu_build_id']=='42'*20 and note['gnu_build_id']=='43'*20
+    assert orig['fixed_section_sha256']['.text']==sha(b'ABCD')
+    assert orig['load_payload_sha256']==debug['load_payload_sha256']
+    assert orig['section_payload_sha256']!=debug['section_payload_sha256']
+    assert orig['load_layout_sha256']==code['load_layout_sha256']
+    assert orig['load_payload_sha256']!=code['load_payload_sha256']
+    assert orig['all_segment_payload_sha256']!=note['all_segment_payload_sha256']
+    assert orig['file_sha256']==sha(_elf_fixture())
+    assert 'DEBUG' not in str(orig) and 'ABCD' not in str(orig)
+
+
+@pytest.mark.parametrize('defect', ['class','phnum','shnum','shoff','overlap','name_offset','note_type',
+                                    'note_duplicate','note_outside_segment','load_bounds','missing_load'])
+def test_static_elf_rejects_ambiguous_or_unbounded_shapes(defect):
+    import struct
+    raw=bytearray(_elf_fixture())
+    changes={'class':(4,'<B',1),'phnum':(56,'<H',0xffff),'shnum':(60,'<H',0xffff),
+             'shoff':(40,'<Q',len(raw)-10),'overlap':(0x200+3*64+24,'<Q',0x140),
+             'name_offset':(0x200+3*64,'<I',0xffffffff),'note_type':(0x108,'<I',2),
+             'note_duplicate':(0x200+3*64,'<I',1),'note_outside_segment':(120+8,'<Q',0x140),
+             'load_bounds':(64+32,'<Q',len(raw)+1),'missing_load':(64,'<I',6)}
+    offset,fmt,value=changes[defect]
+    struct.pack_into(fmt,raw,offset,value)
+    with pytest.raises(r.measurement.MeasurementHold):
+        r._static_tool_elf(bytes(raw))
+
+
+def _elf_inputs(inputs):
+    work,blobs,values=inputs
+    installed={}
+    for package,paths in r.MEMBERS.items():
+        for path,pin in paths.items():
+            if path not in r.capability.TOOL_PACKAGES:
+                continue
+            values[path]=_elf_fixture()
+            installed[path]=_elf_fixture(debug=b'OTHER')
+            # Prior observation is not an approval and deliberately differs from the signed member.
+            pin.update(sha256=sha(installed[path]),size=len(installed[path]))
+    def read(path):
+        raw=installed[path]
+        return {'state':'FILESYSTEM_OBSERVED_ONLY','owner_uid':0,'mode':'0755',
+                'sha256':sha(raw),'size':len(raw)},raw
+    return work,blobs,values,installed,read
+
+
+def test_signed_elf_differential_reuses_one_archive_pass_preserving_hold(inputs):
+    work,blobs,values,installed,read=_elf_inputs(inputs)
+    fake=Fake(blobs,values)
+    seen=[];archives=[]
+    def archive(deb,**kw):
+        archives.append(deb.parent.name)
+        return fake.data(deb,**kw)
+    def fixed(path):
+        seen.append(path)
+        return read(path)
+    result=r.measure(work,run=fake.run,prepare_anchor=fake.anchor,read_data_tar=archive,read_installed_elf=fixed)
+    assert sorted(archives)==sorted(r.PINS)
+    assert result['all_signed_package_bytes_match'] and not result['all_prior_member_bytes_match']
+    assert result['state']=='BLOQUEADO'
+    diff=result['elf_differential']
+    assert diff['all_fixed_elf_pairs_observed'] and diff['state']=='STATIC_DIFFERENTIAL_OBSERVED_ONLY_HOLD'
+    assert set(diff['members'])==set(r.capability.TOOL_PACKAGES)==set(seen) and len(seen)==4
+    for path,row in diff['members'].items():
+        assert row['state']=='STATIC_DIFFERENTIAL_OBSERVED_ONLY'
+        assert row['installed']['file_sha256']==sha(installed[path])
+        assert row['signed_member']['file_sha256']==sha(values[path])
+        assert row['same_gnu_build_id'] and row['same_load_payload'] and not row['same_section_payload']
+    assert diff['binary_transformation_cause']==diff['loaded_policy_byte_identity']==diff['runner_custody']=='NO_VERIFICADO'
+    assert not result['namespace_execution_attempted'] and not result['automatic_go'] and not result['release_authority']
+    assert sum(argv[:2]==['/usr/bin/apt-get','download'] for argv in fake.calls)==len(r.PINS)
+    assert len(str(result))<r.MAX_RECEIPT
+
+
+@pytest.mark.parametrize('defect',['installed_drift','installed_metadata','installed_bad_elf','signed_bad_elf','archive_drift'])
+def test_differential_no_pair_on_drift_or_malformed_elf(inputs,defect):
+    work,blobs,values,installed,read=_elf_inputs(inputs)
+    path='/usr/bin/bwrap'
+    if defect=='installed_bad_elf':
+        installed[path]=b'not ELF';r.MEMBERS['bubblewrap'][path].update(sha256=sha(installed[path]),size=len(installed[path]))
+    elif defect=='signed_bad_elf':
+        values[path]=b'not ELF'
+    fake=Fake(blobs,values);seen=[]
+    def fixed(target):
+        seen.append(target)
+        row,body=read(target)
+        if target==path and defect=='installed_drift':
+            body=_elf_fixture(text=b'WXYZ');row.update(sha256=sha(body),size=len(body))
+        elif target==path and defect=='installed_metadata':
+            row['sha256']='a'*64
+        return row,body
+    def archive(deb,**kw):
+        data=fake.data(deb,**kw)
+        if defect=='archive_drift' and deb.parent.name=='bubblewrap':
+            deb.write_bytes(b'changed')
+        return data
+    result=r.measure(work,run=fake.run,prepare_anchor=fake.anchor,read_data_tar=archive,read_installed_elf=fixed)
+    diff=result['elf_differential']
+    assert not diff['all_fixed_elf_pairs_observed'] and diff['state']=='BLOQUEADO'
+    assert diff['members'][path]['state']=='BLOQUEADO' and 'signed_member' not in diff['members'][path]
+    assert not result['release_authority'] and not result['automatic_go']
+    assert diff['binary_transformation_cause']=='NO_VERIFICADO'
+    if defect=='archive_drift':
+        assert not result['all_signed_package_bytes_match']
+        assert path not in seen
+    else:
+        assert result['all_signed_package_bytes_match']
+
+
+def test_static_elf_prohibits_overlapping_hash_amplification_before_hashing(monkeypatch):
+    import struct
+    original=_elf_fixture()
+    # Enlarge the file and give .text/.debug_info the same large in-file bytes.
+    # The second declared payload exceeds the cumulative file-size budget.
+    shoff=0x2000;payload_size=shoff-0x200
+    raw=bytearray(original[:0x200]+b'x'*payload_size+original[0x200:])
+    struct.pack_into('<Q',raw,40,shoff)
+    for section in (2,3):
+        struct.pack_into('<QQ',raw,shoff+section*64+24,0x200,payload_size)
+    seen=[];real_sha=hashlib.sha256
+    def spy(data=b''):
+        if len(data)>=payload_size:
+            seen.append(len(data))
+        return real_sha(data)
+    monkeypatch.setattr(r.hashlib,'sha256',spy)
+    with pytest.raises(r.measurement.MeasurementHold):
+        r._static_tool_elf(bytes(raw))
+    assert seen==[payload_size]
+
+
+def test_static_elf_segment_hash_budget_rejected_before_second_segment(monkeypatch):
+    seen=[];real_sha=hashlib.sha256
+    def spy(data=b''):
+        seen.append(len(data))
+        return real_sha(data)
+    monkeypatch.setattr(r.hashlib,'sha256',spy)
+    monkeypatch.setattr(r,'MAX_ELF_SEGMENT_HASH_BYTES',0x160)
+    with pytest.raises(r.measurement.MeasurementHold):
+        r._static_tool_elf(_elf_fixture())
+    assert seen==[0x160]
+
+
+def test_main_only_exact_image_uses_fixed_reader_without_new_acquisition(monkeypatch,capsys):
+    import json
+    observed=[]
+    def fake_measure(work,**kw):
+        observed.append(kw)
+        return r._base()
+    monkeypatch.setattr(r,'checked_context',lambda env:{'run_id':1,'run_attempt':1})
+    monkeypatch.setattr(r,'measure',fake_measure)
+    monkeypatch.setenv('ImageVersion','20261214.36.1')
+    assert r.main([])==79
+    assert observed[-1]=={'read_installed_elf':r.capability._fixed_file}
+    assert not json.loads(capsys.readouterr().out)['release_authority']
+    monkeypatch.setenv('ImageVersion','20261215.36.1')
+    assert r.main([])==79
+    report=json.loads(capsys.readouterr().out)
+    assert observed[-1]=={'read_installed_elf':None}
+    assert report['elf_differential']['reason']=='EXACT_IMAGE_NOT_OBSERVED'
+    assert not report['elf_differential']['all_fixed_elf_pairs_observed']

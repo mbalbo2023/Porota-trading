@@ -164,6 +164,8 @@ P0AB_MEASUREMENT_PATHS = (
     "scripts/rc6_resolute_signed_toolchain_observation.py",
     "tests/test_rc6_resolute_signed_toolchain_observation.py",
 )
+SIGNED_ELF_DIFFERENTIAL_SUCCESSOR = "source_hold_signed_toolchain_elf_differential_successor_20261228"
+SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_SHA256 = "0c30ac9165902c4cd16113084bfc134b11205e8d77ebafa7f2df412fd4201b7e"
 
 # Immutable successor of the reviewed measurement/source HOLD revisions.
 MEASUREMENT_SUCCESSOR = "source_hold_hosted_measurement_successor_20261228"
@@ -224,6 +226,8 @@ PROVIDER_ELF_SCRIPT = "scripts/rc6_cp311_provider_elf_observation.py"
 PROVIDER_ELF_TEST = "tests/test_rc6_cp311_provider_elf_observation.py"
 PROVIDER_ELF_UNION = "ops/policy/rc6-cp311-static-requirements-union-20261228.json"
 PROVIDER_ELF_FILES = (PROVIDER_ELF_SCRIPT, PROVIDER_ELF_TEST, PROVIDER_ELF_UNION)
+PROVIDER_ELF_RAW_TAG_SUCCESSOR = "source_hold_cp311_provider_raw_tags_successor_20261228"
+PROVIDER_ELF_RAW_TAG_SUCCESSOR_SHA256 = "8d4f6ade26be84a1804b922eec2f7d175e98a3313e6f4d40e67f56a10a0df2cf"
 
 
 
@@ -1247,9 +1251,27 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
                                                           "guest_access", "physical_custody", "artifact_admission",
                                                           "network_access", "payload_execution")),
             "PROVIDER_ELF_SUCCESSOR_INVALID")
+    raw_tags = manifest.get(PROVIDER_ELF_RAW_TAG_SUCCESSOR)
+    raw_tag_paths = {PROVIDER_ELF_SCRIPT, PROVIDER_ELF_TEST}
+    require(type(raw_tags) is dict and _digest_rows(raw_tags) == PROVIDER_ELF_RAW_TAG_SUCCESSOR_SHA256
+            and raw_tags.get("schema") == "rc6.hold-cp311-provider-raw-tags-successor.v1"
+            and raw_tags.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and raw_tags.get("role") == "STATIC_RAW_PROVIDER_LOADER_TAG_VALUES_ONLY_HOLD"
+            and raw_tags.get("previous_provider_elf_successor_sha256") == PROVIDER_ELF_SUCCESSOR_SHA256
+            and raw_tags.get("physical_observation_run_id") == 52325404586
+            and raw_tags.get("physical_observation_attempt") == 1
+            and raw_tags.get("physical_observation_artifact_id") == 18062442654
+            and raw_tags.get("released_source_sha") == "cbf7560fe883b2eaa10aaba555ae07d9a5647e08"
+            and raw_tags.get("released_source_tree") == "286aec860c3bf806bf04f29260d041db7aaa4401"
+            and raw_tags.get("prior_files_sha256") == {p: provider_elf["files_sha256"][p] for p in raw_tag_paths}
+            and set(raw_tags.get("current_files_sha256", {})) == raw_tag_paths
+            and all(raw_tags.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "guest_access", "physical_custody", "artifact_admission", "network_access", "payload_execution",
+                    "loader_compatibility")), "PROVIDER_ELF_RAW_TAG_SUCCESSOR_INVALID")
+    provider_elf_pins = {**provider_elf["files_sha256"], **raw_tags["current_files_sha256"]}
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
-                for path, sha in provider_elf["files_sha256"].items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
+                for path, sha in provider_elf_pins.items()), "PROVIDER_ELF_SOURCE_BYTES_DRIFT")
     require(not set(ATTESTED_KEY_CATALOG) & (set(current) | set(catalog) | set(manifest["operating_workflows"])),
             "ATTESTED_KEY_SUCCESSOR_INVALID")
     require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME, NEW_KEY_PROBE_NAME, DIRECT_NAMESPACE_NAME} | set(ATTESTED_KEY_CATALOG),
@@ -1388,6 +1410,25 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and all(verneed.get(k) is False for k in ("automatic_go", "release_authority", "guest_access", "mutation_authority")),
             "VERNEED_LAYOUT_SUCCESSOR_INVALID")
     measurement_pins[VERNEED_LAYOUT_PATH] = verneed["current_sha256"]
+    differential = manifest.get(SIGNED_ELF_DIFFERENTIAL_SUCCESSOR)
+    differential_paths = set(P0AB_MEASUREMENT_PATHS)
+    require(type(differential) is dict and _digest_rows(differential) == SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_SHA256
+            and differential.get("schema") == "rc6.hold-signed-toolchain-elf-differential-successor.v1"
+            and differential.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and differential.get("role") == "STATIC_SIGNED_MEMBER_VS_STOCK_DIFFERENTIAL_ONLY_HOLD"
+            and differential.get("previous_p0ab_sha256") == P0AB_SOURCE_REVISION_SHA256
+            and differential.get("previous_verneed_layout_sha256") == VERNEED_LAYOUT_SUCCESSOR_SHA256
+            and differential.get("signed_observation_run_id") == 52316761446
+            and differential.get("signed_observation_artifact_id") == 18058828225
+            and differential.get("provider_listing_artifact_id") == 18063815158
+            and differential.get("released_source_sha") == "684bc1ff6df62f02558f4cd2567daf441f221af0"
+            and differential.get("released_source_tree") == "7a315b83c1a2ae1b0890a0a886797982ed990ee9"
+            and differential.get("prior_files_sha256") == {p: measurement_pins[p] for p in differential_paths}
+            and set(differential.get("current_files_sha256", {})) == differential_paths
+            and all(differential.get(k) is False for k in ("automatic_go", "release_authority", "mutation_authority",
+                    "guest_access", "physical_custody", "artifact_admission", "payload_execution",
+                    "additional_download", "transformation_cause_verified")), "SIGNED_ELF_DIFFERENTIAL_SUCCESSOR_INVALID")
+    measurement_pins.update(differential["current_files_sha256"])
     require(all((root / path).is_file() and not (root / path).is_symlink()
                 and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
                 for path, sha in measurement_pins.items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")

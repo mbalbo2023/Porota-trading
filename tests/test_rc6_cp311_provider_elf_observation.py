@@ -14,7 +14,7 @@ DIR="usr/lib/x86_64-linux-gnu"
 LOADER="ld-linux-x86-64.so.2"
 
 
-def elf(soname, *, needed=None, definitions=(), unsupported=False, interpreter=False):
+def elf(soname, *, needed=None, definitions=(), unsupported=False, interpreter=False, extra_tags=()):
     needed=needed or {}
     raw=bytearray(8192)
     raw[:16]=bytes.fromhex("7f454c46020101")+bytes(9)
@@ -37,11 +37,12 @@ def elf(soname, *, needed=None, definitions=(), unsupported=False, interpreter=F
         tags.extend(((0x6ffffffc,0x1c00),(0x6ffffffd,len(definitions))))
     if unsupported:
         tags.append((0x7ffffffd,1))
+    tags.extend(extra_tags)
     tags.append((0,0))
     struct.pack_into("<IIQQQQQQ",raw,64,1,4,0,0x1000,0,len(raw),len(raw),0x1000)
     struct.pack_into("<IIQQQQQQ",raw,120,2,4,0x200,0x1200,0,len(tags)*16,len(tags)*16,8)
     if interpreter:
-        interp=b"/lib64/ld-linux-x86-64.so.2\0"
+        interp=(interpreter if isinstance(interpreter,str) else "/lib64/ld-linux-x86-64.so.2").encode()+b"\0"
         raw[0x500:0x500+len(interp)]=interp
         struct.pack_into("<IIQQQQQQ",raw,176,3,4,0x500,0x1500,0,len(interp),len(interp),1)
     for i,(tag,value) in enumerate(tags):
@@ -580,3 +581,88 @@ def test_strict_root_owned_special_file_still_rejected_before_open(stock,monkeyp
 def test_strict_policy_requires_literal_boolean(fake):
     proof=observe(fake,strict_root_owned=1)
     assert proof["state"]=="NO_VERIFICADO" and proof["provider_count"]==0
+
+
+def test_provider_raw_feature_observation_keeps_wheel_holds(fake):
+    # Deliberately synthetic numbers, not inferred from any stock runner.
+    tags=((30,0x8000000000000002),(0x6ffffffb,0x8000000000000000),
+          (0x70000000,0x2222),(0x70000001,0x3333),(0x70000003,0x4444))
+    raw=elf("libB.so.1",definitions=["B_1"],interpreter=True,extra_tags=tags)
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    wheel=observer._static_wheel_elf(raw)
+    receipt=observe(fake)
+    provider=receipt["providers"]["libB.so.1"]
+    proof=provider["loader_tag_observation"]
+    assert proof=={
+        "state":"OBSERVED_RAW_VALUES_ONLY","provider_sha256":hashlib.sha256(raw).hexdigest(),
+        "pt_interp":"EXPECTED_FIXED_ALIAS",
+        "dynamic_value_hex":{
+            "DT_FLAGS":"0x8000000000000002","DT_FLAGS_1":"0x8000000000000000",
+            "DT_0x70000000":"0x0000000000002222","DT_0x70000001":"0x0000000000003333",
+            "DT_0x70000003":"0x0000000000004444"},
+        "loader_feature_compatibility":"NO_VERIFICADO"}
+    assert provider["sha256"]==proof["provider_sha256"]
+    assert set(provider["unsupported_loader_features"])==set(wheel["unsupported_loader_features"])=={
+        "DT_0x70000000","DT_0x70000001","DT_0x70000003","DT_FLAGS_UNSUPPORTED",
+        "DT_FLAGS_1_UNSUPPORTED","WHEEL_INTERPRETER_OR_EXECUTABLE"}
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL"
+    assert {"reason":"PROVIDER_LOADER_FEATURE_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+    assert receipt["decision"]=="HOLD" and receipt["provider_resolution"]==receipt["transitive_closure"]==receipt["symbol_binding"]=="NO_VERIFICADO"
+    assert not receipt["physical_custody_certified"] and not receipt["release_authority"]
+
+
+def test_provider_raw_tag_zero_is_distinct_from_absence(fake):
+    (fake/DIR/"libB.so.1").write_bytes(elf("libB.so.1",definitions=["B_1"],extra_tags=((30,0),)))
+    receipt=observe(fake)
+    proof=receipt["providers"]["libB.so.1"]["loader_tag_observation"]
+    assert proof["dynamic_value_hex"]=={"DT_FLAGS":"0x0000000000000000","DT_FLAGS_1":None,
+        "DT_0x70000000":None,"DT_0x70000001":None,"DT_0x70000003":None}
+    assert proof["pt_interp"]=="ABSENT" and proof["loader_feature_compatibility"]=="NO_VERIFICADO"
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_COMPLETE" and receipt["decision"]=="HOLD"
+
+
+@pytest.mark.parametrize("tag",[0x70000000,0x70000001,0x70000003])
+def test_provider_duplicate_processor_tag_never_reports_a_raw_value(fake,tag):
+    (fake/DIR/"libB.so.1").write_bytes(elf("libB.so.1",definitions=["B_1"],extra_tags=((tag,1),(tag,2))))
+    receipt=observe(fake)
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL" and receipt["decision"]=="HOLD"
+    assert receipt["providers"]["libB.so.1"]["loader_tag_observation"]=={
+        "state":"NO_VERIFICADO","loader_feature_compatibility":"NO_VERIFICADO"}
+    assert {"reason":"PROVIDER_RAW_LOADER_TAG_DUPLICATE","soname":"libB.so.1"} in receipt["holds"]
+    assert {"reason":"PROVIDER_LOADER_FEATURE_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+
+
+@pytest.mark.parametrize("tag",[30,0x6ffffffb])
+def test_duplicate_flags_still_rejected_by_strict_wheel_parser(fake,tag):
+    (fake/DIR/"libB.so.1").write_bytes(elf("libB.so.1",definitions=["B_1"],extra_tags=((tag,0),(tag,0))))
+    receipt=observe(fake)
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL"
+    assert "libB.so.1" not in receipt["providers"]
+    assert {"reason":"PROVIDER_ELF_PARSER_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+
+
+def test_other_interpreter_is_not_disclosed_or_accepted(fake):
+    raw=elf("libB.so.1",definitions=["B_1"],interpreter="/PRIVATE_INTERPRETER_UNKNOWN")
+    (fake/DIR/"libB.so.1").write_bytes(raw)
+    receipt=observe(fake)
+    proof=receipt["providers"]["libB.so.1"]["loader_tag_observation"]
+    assert proof["pt_interp"]=="OTHER_ABSOLUTE_PATH"
+    assert "PRIVATE_INTERPRETER_UNKNOWN" not in json.dumps(receipt)
+    assert receipt["state"]=="STATIC_DIRECTORY_OBSERVATION_PARTIAL" and receipt["decision"]=="HOLD"
+    assert {"reason":"PROVIDER_LOADER_FEATURE_UNSUPPORTED","soname":"libB.so.1"} in receipt["holds"]
+
+
+def test_provider_raw_diagnostic_same_snapshot_drift_discards_all(fake,monkeypatch):
+    path=fake/DIR/"libB.so.1"
+    real=observer._provider_loader_tags
+    def tamper(raw,elf):
+        out=real(raw,elf)
+        if elf["soname"]=="libB.so.1":
+            assert out["provider_sha256"]==hashlib.sha256(raw).hexdigest()
+            mutated=bytearray(raw);mutated[-1]=1
+            path.write_bytes(mutated)
+        return out
+    monkeypatch.setattr(observer,"_provider_loader_tags",tamper)
+    receipt=observe(fake)
+    assert receipt["state"]=="NO_VERIFICADO" and receipt["provider_count"]==0 and receipt["providers"]=={}
+    assert receipt["holds"]==[{"reason":"PROVIDER_IDENTITY_CHANGED"}]

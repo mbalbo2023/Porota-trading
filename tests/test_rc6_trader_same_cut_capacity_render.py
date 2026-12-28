@@ -203,3 +203,43 @@ def test_unknown_non_sql_limits_and_admission_never_become_authority(db,monkeypa
     assert receipt["cap_configuration_state"]=="NO_VERIFICADO"
     assert receipt["admission_card_source_state"]=="NO_VERIFICADO" and not receipt["admission_authority"]
     assert "9999" not in json.dumps(receipt)
+
+
+def test_admin_cancelled_spot_is_terminal_and_does_not_consume_occupancy(db):
+    # Native cd_spot_ledger.cancel_open_paper_position writes terminal
+    # CANCELLED_ADMIN plus closed_at, explicitly without market execution.
+    # Synthetic row only: this test neither performs nor approves cancellation.
+    with sqlite3.connect(db) as c:
+        c.execute("""UPDATE paper_positions SET status='CANCELLED_ADMIN',closed_at=?,
+            close_reason='ADMIN_CANCEL_NO_MARKET_EXECUTION',
+            exit_price=NULL,exit_cost=NULL,gross_pnl=NULL,net_pnl=NULL
+            WHERE paper_id='open-1'""", (AT.isoformat(),))
+    receipt,raw=capture(db)
+    assert receipt["state"]=="OBSERVED" and raw is not None
+    assert receipt["global_inventory"]=={"spot":0,"futures":1,"funds":2,"total":3}
+    assert receipt["global_source_state"]==receipt["global_render_state"]=="OBSERVED"
+    assert receipt["sector_render_state"]=="OBSERVED" and receipt["sector_blocks"]==3
+    assert receipt["global_sql_render_matches"]==5
+    assert receipt["real_orders_sent"]==0 and not receipt["admission_authority"]
+
+
+@pytest.mark.parametrize("closed", [None, AT+timedelta(microseconds=1), AT-timedelta(microseconds=1)])
+def test_admin_cancelled_spot_requires_terminal_clock_at_or_before_cut(db,closed):
+    with sqlite3.connect(db) as c:
+        c.execute("""UPDATE paper_positions SET status='CANCELLED_ADMIN',closed_at=?
+            WHERE paper_id='open-1'""", (closed.isoformat() if closed is not None else None,))
+    receipt,raw=capture(db)
+    assert receipt["state"]=="BLOQUEADO" and raw is None
+    assert receipt["global_source_state"]=="NO_VERIFICADO" and receipt["global_inventory"] is None
+
+
+@pytest.mark.parametrize("table,ident,value,status", [
+    ("paper_positions","paper_id","open-1","CANCELLED_OTHER"),
+    ("paper_future_positions","lifecycle_id","future-a","CANCELLED_ADMIN"),
+])
+def test_unknown_terminal_status_or_spot_cancel_in_future_domain_blocks(db,table,ident,value,status):
+    with sqlite3.connect(db) as c:
+        c.execute(f"UPDATE {table} SET status=?,closed_at=? WHERE {ident}=?", (status,AT.isoformat(),value))
+    receipt,raw=capture(db)
+    assert receipt["state"]=="BLOQUEADO" and raw is None
+    assert receipt["global_source_state"]=="NO_VERIFICADO"

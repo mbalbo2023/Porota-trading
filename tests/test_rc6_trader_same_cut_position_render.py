@@ -355,3 +355,169 @@ def test_shorter_child_progress_interrupt_and_clear_still_allows_exact_parent_cu
     assert proof["snapshot_transaction"] is True
     assert proof["document_sha256"] == hashlib.sha256(document).hexdigest()
     assert proof["source_scope_complete"] is False
+
+
+@pytest.fixture
+def residual_db(db):
+    from datetime import timedelta
+    start = (fixture.NOW - timedelta(minutes=5)).isoformat()
+    with sqlite3.connect(db) as c:
+        c.executescript("""CREATE TABLE paper_fills(id INTEGER PRIMARY KEY,paper_id TEXT,source TEXT,
+            side TEXT,filled_at TEXT,quantity TEXT,price TEXT,costs TEXT,slippage TEXT);
+            CREATE INDEX idx_spot_fills_position_side ON paper_fills(paper_id,side);
+            CREATE TABLE paper_spot_sales(fill_id INTEGER PRIMARY KEY,paper_id TEXT,entry_cost TEXT,
+            gross_pnl TEXT,net_pnl TEXT,net_proceeds TEXT,available_at TEXT,basis TEXT,reason TEXT);
+            CREATE INDEX idx_spot_sales_position ON paper_spot_sales(paper_id);""")
+        c.execute("UPDATE paper_positions SET opened_at=? WHERE paper_id='open-1'", (start,))
+        c.execute("INSERT INTO paper_fills VALUES(1,'open-1','PRODUCTION_PAPER','BUY_SIMULATED',?,'10','100','1','0')", (start,))
+        c.execute("INSERT INTO paper_fills VALUES(2,'open-1','PRODUCTION_PAPER','SELL_SIMULATED',?,'3','105','0.1','0')", (fixture.STAMP,))
+        c.execute("""INSERT INTO paper_spot_sales VALUES(2,'open-1','0.3','15','14.6','314.9',?,
+            'fixture','fixture')""", (fixture.STAMP,))
+    return db
+
+
+def test_residual_quantity_independent_sql_and_detail_only_in_same_cut(residual_db):
+    proof, raw = audit.capture_position_render(residual_db, now=fixture.NOW,
+                expected_release_sha='a'*40, expected_release_tree='b'*40)
+    assert proof["state"] == "OBSERVED" and raw is not None
+    assert proof["residual_quantity_state"] == "OBSERVED"
+    assert proof["residual_quantity_source_rows"] == proof["residual_quantity_render_matches"] == 1
+    assert proof["residual_quantity_unverified_rows"] == 0
+    assert proof["row_field_matches"] == 5 and proof["dialog_field_matches"] == 16
+    assert proof["financial_lots_exit_pnl_state"] == proof["universal_sql_state"] == "NO_VERIFICADO"
+    assert proof["coverage_source_evidence"][0]["tables"][0]["rows"] == [
+        {"ordinal":0,"row_fields":5,"detail_fields":16}]
+    assert proof["source_scope_complete"] is False and b"Cantidad remanente verificada" in raw
+    assert "open-1" not in json.dumps(proof)
+
+
+def test_projection_and_html_agree_on_wrong_residual_still_blocked(residual_db,monkeypatch):
+    real=Projection.positions
+    def wrong(self,*a,**kw):
+        page=real(self,*a,**kw)
+        for row in page.rows:
+            if row["paper_id"]=="open-1":
+                row["remaining_quantity"]="999"
+        return page
+    monkeypatch.setattr(Projection,"positions",wrong)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="BLOQUEADO" and raw is None
+    assert proof["reason"]=="POSITION_RESIDUAL_PROJECTION_MISMATCH"
+    assert "999" not in json.dumps(proof)
+
+
+@pytest.mark.parametrize("sql",[
+    "DELETE FROM paper_spot_sales WHERE fill_id=2",
+    "UPDATE paper_spot_sales SET paper_id='other' WHERE fill_id=2",
+    "INSERT INTO paper_spot_sales VALUES(99,'open-1','0','0','0','0',NULL,'fixture','fixture')",
+    "UPDATE paper_fills SET source='PAPER' WHERE id=2",
+    "UPDATE paper_fills SET quantity='-3' WHERE id=2",
+    "UPDATE paper_fills SET quantity='10' WHERE id=2",
+    "UPDATE paper_fills SET filled_at='2026-10-05T10:00:00Z' WHERE id=2",
+    "UPDATE paper_fills SET quantity='11' WHERE id=1",
+])
+def test_residual_source_contradiction_not_promoted_even_when_projection_refuses(residual_db,sql):
+    with sqlite3.connect(residual_db) as c:c.executescript(sql)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="BLOQUEADO" and raw is None
+    assert proof["reason"]=="POSITION_RESIDUAL_SOURCE_CONTRADICTION"
+
+
+@pytest.mark.parametrize("sql",[
+    "DELETE FROM paper_fills WHERE id=1",
+    "DROP TABLE paper_spot_sales",
+    "UPDATE paper_positions SET asset_class='OPCIONES' WHERE paper_id='open-1'",
+])
+def test_absent_opening_sidecar_or_outside_scope_does_not_infer_residual(residual_db,sql):
+    with sqlite3.connect(residual_db) as c:c.executescript(sql)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="OBSERVED" and raw is not None
+    assert proof["residual_quantity_state"]=="NO_VERIFICADO"
+    assert proof["residual_quantity_source_rows"]==proof["residual_quantity_render_matches"]==0
+    assert proof["residual_quantity_unverified_rows"]==1 and proof["dialog_field_matches"]==15
+
+
+def test_future_sale_is_not_subtracted_from_historical_cut(residual_db):
+    from datetime import timedelta
+    future=(fixture.NOW+timedelta(microseconds=1)).isoformat()
+    with sqlite3.connect(residual_db) as c:c.execute("UPDATE paper_fills SET filled_at=? WHERE id=2",(future,))
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="OBSERVED" and raw is not None
+    assert proof["residual_quantity_render_matches"]==1
+    # Production projection and independent SQL see the historical quantity.
+    detail=re.search(rb"<dt>Cantidad remanente verificada</dt><dd>(.*?)</dd>",raw).group(1)
+    assert b"10" in detail and b"7" not in detail
+
+
+def test_missing_projection_residual_is_not_counted_as_sql_render_match(residual_db,monkeypatch):
+    real=Projection.positions
+    def unavailable(self,*a,**kw):
+        page=real(self,*a,**kw)
+        for row in page.rows:row["remaining_quantity"]=None
+        return page
+    monkeypatch.setattr(Projection,"positions",unavailable)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="OBSERVED" and raw is not None
+    assert proof["residual_quantity_source_rows"]==1
+    assert proof["residual_quantity_render_matches"]==0
+    assert proof["residual_quantity_state"]=="NO_VERIFICADO" and proof["dialog_field_matches"]==15
+
+
+def test_residual_first_ten_mixed_rows_preserve_per_dialog_coverage(residual_db):
+    with sqlite3.connect(residual_db) as c:
+        for n in range(12):
+            key=f"zz-private-{n:02d}"
+            c.execute("""INSERT INTO paper_positions SELECT ?,?,asset_class,market,currency,settlement,
+                source,strategy_version,status,quantity,entry_price,entry_cost,stop_price,target_price,
+                opened_at,closed_at,exit_price,exit_cost,gross_pnl,net_pnl,close_reason,features_json,
+                max_favorable,max_adverse FROM paper_positions WHERE paper_id='open-1'""", (key,key))
+        c.execute("""INSERT INTO paper_fills SELECT 3,'zz-private-00',source,side,filled_at,
+                     quantity,price,costs,slippage FROM paper_fills WHERE id=1""")
+        # The thirteenth parent is outside the requested visible page. This
+        # contradiction is NOT independently measured and not certified here.
+        c.execute("""INSERT INTO paper_fills SELECT 4,'zz-private-11',source,side,filled_at,
+                     '-1',price,costs,slippage FROM paper_fills WHERE id=2""")
+    proof,raw=audit.capture_position_render(residual_db,now=fixture.NOW,
+                  expected_release_sha="a"*40,expected_release_tree="b"*40)
+    assert proof["state"]=="OBSERVED" and raw is not None
+    assert proof["total_rows"]==13 and proof["sampled_rows"]==10
+    assert proof["residual_quantity_render_matches"]==2 and proof["residual_quantity_unverified_rows"]==8
+    assert proof["dialog_field_matches"]==152
+    details=proof["coverage_source_evidence"][0]["tables"][0]["rows"]
+    assert [row["detail_fields"] for row in details]==[16,16]+[15]*8
+    assert proof["source_scope_complete"] is False and proof["universal_sql_state"]=="NO_VERIFICADO"
+    assert "zz-private" not in json.dumps(proof)
+
+
+@pytest.mark.parametrize("sql",[
+    "UPDATE paper_fills SET filled_at='missing',quantity='-3' WHERE id=2",
+    "UPDATE paper_fills SET filled_at='missing',quantity='11' WHERE id=1",
+])
+def test_measured_residual_quantity_contradiction_not_hidden_by_missing_clock(residual_db,sql):
+    with sqlite3.connect(residual_db) as c:c.execute(sql)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="BLOQUEADO" and raw is None
+    assert proof["reason"]=="POSITION_RESIDUAL_SOURCE_CONTRADICTION"
+
+
+def test_residual_sql_uses_same_snapshot_as_projection_during_concurrent_fill_update(residual_db,monkeypatch):
+    with sqlite3.connect(residual_db) as c:c.execute("PRAGMA journal_mode=WAL")
+    real=Projection.positions
+    observations=[]
+    def positions(self,*a,**kw):
+        page=real(self,*a,**kw)
+        observations.append(self.store.connection)
+        if len(observations)==1:
+            with sqlite3.connect(residual_db) as writer:
+                writer.execute("UPDATE paper_fills SET quantity='4' WHERE id=2")
+                writer.execute("""UPDATE paper_spot_sales SET entry_cost='0.4',
+                    gross_pnl='20',net_pnl='19.5',net_proceeds='419.9' WHERE fill_id=2""")
+        return page
+    monkeypatch.setattr(Projection,"positions",positions)
+    proof,raw=capture(residual_db)
+    assert proof["state"]=="OBSERVED" and proof["residual_quantity_render_matches"]==1
+    assert raw is not None and len(observations)>=2 and all(c is observations[0] for c in observations)
+    detail=re.search(rb"<dt>Cantidad remanente verificada</dt><dd>(.*?)</dd>",raw).group(1)
+    assert b"7" in detail and b"6" not in detail
+    with sqlite3.connect(residual_db) as c:
+        assert c.execute("SELECT quantity FROM paper_fills WHERE id=2").fetchone()[0]=="4"

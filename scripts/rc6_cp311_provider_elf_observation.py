@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import time
 
@@ -327,6 +328,60 @@ def _add_hold(result,reason,*,soname=None,version=None,diagnostic=None):
     result["holds"].append(entry)
 
 
+# Diagnostics only: the exact observed numeric tags responsible for the
+# stock-provider HOLD. Do not infer their ABI semantics, accept specific
+# flag bits, or modify the strict wheel parser's unsupported feature mask.
+RAW_LOADER_TAGS={
+    30:"DT_FLAGS",0x6ffffffb:"DT_FLAGS_1",0x70000000:"DT_0x70000000",
+    0x70000001:"DT_0x70000001",0x70000003:"DT_0x70000003"}
+
+
+def _provider_loader_tags(raw,elf):
+    """Measure only five raw d_un values from the same bounded ELF bytes.
+
+    Explicit null means absent; fixed-width hex preserves all 64 bits even
+    in JSON consumers whose integer precision is smaller. No addresses
+    are followed, flags interpreted, or interpreter path resolved here.
+    """
+    from scripts import rc6_control_python_root as root
+    try:
+        require(type(raw) is bytes and 0<len(raw)<=ABI_MAX_ELF_BYTES and
+                elf["sha256"]==hashlib.sha256(raw).hexdigest() and elf["size"]==len(raw),
+                "PROVIDER_RAW_LOADER_TAG_UNVERIFIED")
+        # Reuse the root reader's exact header, unique PT_LOAD mapping,
+        # bounded PT_DYNAMIC table, and null padding validation. Read
+        # only the fixed tags, after the unchanged wheel parser succeeds.
+        root._dynamic_tables(raw)
+        phoff=struct.unpack_from("<Q",raw,32)[0]
+        phnum=struct.unpack_from("<H",raw,56)[0]
+        dynamics=[]
+        for index in range(phnum):
+            kind,_flags,offset,_vaddr,_paddr,filesz,_memsz,_align=struct.unpack_from(
+                "<IIQQQQQQ",raw,phoff+index*56)
+            if kind==2:
+                dynamics.append((offset,filesz))
+        require(len(dynamics)==1,"PROVIDER_RAW_LOADER_TAG_UNVERIFIED")
+        begin,size=dynamics[0]
+        found={}
+        for pos in range(begin,begin+size,16):
+            tag,value=struct.unpack_from("<qQ",raw,pos)
+            if tag==0:
+                break
+            if tag in RAW_LOADER_TAGS:
+                require(tag not in found,"PROVIDER_RAW_LOADER_TAG_DUPLICATE")
+                found[tag]=value
+        interpreter=elf["interpreter"]
+        require(interpreter is None or type(interpreter) is str,"PROVIDER_RAW_LOADER_TAG_UNVERIFIED")
+        return {"state":"OBSERVED_RAW_VALUES_ONLY","provider_sha256":elf["sha256"],
+                "pt_interp":"ABSENT" if interpreter is None else (
+                    "EXPECTED_FIXED_ALIAS" if interpreter==_virtual(LOADER_ALIAS) else "OTHER_ABSOLUTE_PATH"),
+                "dynamic_value_hex":{name:f"0x{found[tag]:016x}" if tag in found else None
+                    for tag,name in RAW_LOADER_TAGS.items()},
+                "loader_feature_compatibility":NO}
+    except (root.RootHold,struct.error,KeyError,TypeError):
+        raise ProviderHold("PROVIDER_RAW_LOADER_TAG_UNVERIFIED") from None
+
+
 def observe_providers(root,union_bytes,*,expected_union_sha256,strict_root_owned=False):
     """Observe declared SONAME dependencies/versions, never confer GO.
 
@@ -386,6 +441,14 @@ def observe_providers(root,union_bytes,*,expected_union_sha256,strict_root_owned
                     "requested_path":_virtual(requested),"canonical_path":_virtual(canonical),
                     "alias_chain":aliases,"interpreter_observed":elf["interpreter"] is not None,
                     "rpath_count":len(elf["rpath"]),"runpath_count":len(elf["runpath"])}
+                try:
+                    providers[name]["loader_tag_observation"]=_provider_loader_tags(raw,elf)
+                except ProviderHold as exc:
+                    # Preserve the independent declarations but discard all
+                    # provisional raw-tag values if this diagnostic fails.
+                    providers[name]["loader_tag_observation"]={
+                        "state":NO,"loader_feature_compatibility":NO}
+                    _add_hold(output,str(exc),soname=name)
                 if elf["unsupported_loader_features"] or elf["interpreter"] is not None:
                     _add_hold(output,"PROVIDER_LOADER_FEATURE_UNSUPPORTED",soname=name)
                 if elf["rpath"] or elf["runpath"]:

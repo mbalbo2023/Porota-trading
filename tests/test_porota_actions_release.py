@@ -585,6 +585,208 @@ class ConfiguredPromoteEvidenceTests(unittest.TestCase):
         self.assertFalse(client.reads or client.downloads)
 
 
+    def retention_fixture(self):
+        fixture, f, records, client, args = self.acquisition_fixture()
+        stage = fixture.root / "private-retention"
+        stage.mkdir(mode=0o700)
+        sentinel = stage / "unrelated.txt"
+        sentinel.write_bytes(b"do not touch")
+        args["staging_directory"] = stage
+        return fixture, f, records, client, args, stage, sentinel
+
+    def test_configured_retention_one_download_exact_bytes_no_authority(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, f, records, client, args, stage, sentinel = self.retention_fixture()
+        real_zip = zipfile.ZipFile
+        original_download = client.download_zip_into
+        def download(*a, **kw):
+            # Unverified archive never exists in the caller-owned stage.
+            self.assertEqual(list(stage.iterdir()), [sentinel])
+            return original_download(*a, **kw)
+        client.download_zip_into = download
+        with mock.patch.object(promote, "_snapshot_archive", side_effect=AssertionError("recopy source")):
+            with mock.patch.object(promote.zipfile, "ZipFile", wraps=real_zip) as opened:
+                result = promote.retain_configured_promote_archive(**args)
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(client.downloads, [(f["artifact"]["id"], len(client.raw), args["max_archive_bytes"])])
+        self.assertEqual(set(client.reads), set(records))
+        self.assertTrue(all(client.reads.count(path) == 2 for path in records))
+        self.assertTrue(client.reads[-1].endswith("/git/ref/heads/main"))
+        self.assertEqual(result["status"], "CONFIGURED_PROMOTE_ARCHIVE_RETAINED_HOLD_ONLY")
+        self.assertIs(result["archive_bytes_verified"], True)
+        self.assertIs(result["retention_requires_revalidation"], True)
+        receipt = result["retained_archive"]
+        self.assertEqual(set(receipt), {"basename", "size_in_bytes", "digest", "release_sha256"})
+        self.assertEqual(Path(receipt["basename"]).name, receipt["basename"])
+        path = stage / receipt["basename"]
+        self.assertEqual(path.read_bytes(), client.raw)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(path.stat().st_nlink, 1)
+        self.assertEqual(receipt["size_in_bytes"], f["trust"]["artifact_size_bytes"])
+        self.assertEqual(receipt["digest"], f["trust"]["artifact_digest"])
+        self.assertEqual(receipt["release_sha256"], f["trust"]["release_sha256"])
+        self.assertEqual(result["run_id"], f["expected"]["run_id"])
+        self.assertEqual(result["run_attempt"], f["expected"]["run_attempt"])
+        self.assertEqual(result["candidate_sha"], f["expected"]["candidate_sha"])
+        self.assertEqual(result["source_tree"], f["expected"]["candidate_tree_sha"])
+        self.assertEqual(result["trusted_provenance"], "NO_VERIFICADO")
+        for key in ("physical_custody_certified", "same_run_artifact_verified", "artifact_admission",
+                    "release_authority", "runtime_authority", "runtime_verified", "automatic_go"):
+            self.assertIs(result[key], False)
+        self.assertEqual(set(stage.iterdir()), {sentinel, path})
+        self.assertEqual(sentinel.read_bytes(), b"do not touch")
+
+    def test_configured_retention_rejects_unsafe_stage_before_rest(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        for defect in ("missing", "symlink", "ancestor_symlink", "regular", "relative", "dotdot", "public", "group"):
+            with self.subTest(defect=defect):
+                fixture, _, _, client, args, stage, sentinel = self.retention_fixture()
+                if defect == "missing": args["staging_directory"] = stage / "missing"
+                elif defect == "symlink":
+                    path = fixture.root / "link"; path.symlink_to(stage, target_is_directory=True)
+                    args["staging_directory"] = path
+                elif defect == "ancestor_symlink":
+                    path = fixture.root / "parent-link"; path.symlink_to(fixture.root, target_is_directory=True)
+                    args["staging_directory"] = path / stage.name
+                elif defect == "regular": args["staging_directory"] = sentinel
+                elif defect == "relative": args["staging_directory"] = Path(stage.name)
+                elif defect == "dotdot": args["staging_directory"] = stage / ".." / stage.name
+                elif defect == "public": stage.chmod(0o755)
+                elif defect == "group": stage.chmod(0o770)
+                with self.assertRaisesRegex(ValueError, "STAGING_"):
+                    promote.retain_configured_promote_archive(**args)
+                self.assertFalse(client.reads or client.downloads)
+                self.assertEqual(set(stage.iterdir()), {sentinel})
+                self.assertEqual(sentinel.read_bytes(), b"do not touch")
+
+    def test_configured_retention_never_keeps_archive_on_bad_pins_bytes_or_rest_race(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        for defect in ("outer_digest", "release_pin", "main_ref", "artifact_race", "budget",
+                       "run_id", "run_attempt", "candidate_sha", "candidate_tree", "promotion_tree",
+                       "artifact_id", "artifact_size", "workflow_pin", "plan_pin",
+                       "trust_mutation", "expected_mutation", "plan_mutation"):
+            with self.subTest(defect=defect):
+                _, f, records, client, args, stage, sentinel = self.retention_fixture()
+                if defect == "outer_digest": client.raw = bytes([client.raw[0] ^ 1]) + client.raw[1:]
+                elif defect == "release_pin": args["trust"]["release_sha256"] = "d"*64
+                elif defect == "main_ref":
+                    next(records[p] for p in records if p.endswith("/git/ref/heads/main"))["object"]["sha"] = "d"*40
+                elif defect == "artifact_race":
+                    path = next(p for p in records if p.endswith("/actions/artifacts/7102"))
+                    client.final_change = path, lambda row: row.update(expired=True)
+                elif defect == "budget": args["max_archive_bytes"] = 1
+                elif defect == "run_id": args["expected"]["run_id"] += 1
+                elif defect == "run_attempt": args["expected"]["run_attempt"] = 2
+                elif defect == "candidate_sha": args["expected"]["candidate_sha"] = "d"*40
+                elif defect == "candidate_tree": args["expected"]["candidate_tree_sha"] = "d"*40
+                elif defect == "promotion_tree": args["trust"]["promotion_main_tree_sha"] = "d"*40
+                elif defect == "artifact_id": args["trust"]["artifact_id"] += 1
+                elif defect == "artifact_size": args["trust"]["artifact_size_bytes"] += 1
+                elif defect == "workflow_pin": args["trust"]["topology"]["workflow_sha256"] = "d"*64
+                elif defect == "plan_pin": args["trust"]["topology"]["plan_sha256"] = "d"*64
+                elif defect in ("trust_mutation", "expected_mutation", "plan_mutation"):
+                    old = client.download_zip_into
+                    def mutate(*a, **kw):
+                        if defect == "trust_mutation": args["trust"]["release_sha256"] = "d"*64
+                        elif defect == "expected_mutation": args["expected"]["run_attempt"] = 2
+                        elif defect == "plan_mutation": args["plan"]["automatic_go"] = True
+                        return old(*a, **kw)
+                    client.download_zip_into = mutate
+                with self.assertRaises(ValueError):
+                    promote.retain_configured_promote_archive(**args)
+                self.assertEqual(set(stage.iterdir()), {sentinel})
+                if defect in {"main_ref", "budget", "run_id", "run_attempt", "candidate_sha",
+                              "candidate_tree", "promotion_tree", "artifact_id", "artifact_size",
+                              "workflow_pin", "plan_pin"}:
+                    self.assertEqual(client.downloads, [])
+                self.assertEqual(sentinel.read_bytes(), b"do not touch")
+
+    def test_configured_retention_remeasures_exact_stage_after_last_rest(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, _, records, client, args, stage, sentinel = self.retention_fixture()
+        def tamper(row):
+            retained, = set(stage.iterdir()) - {sentinel}
+            raw = retained.read_bytes()
+            retained.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        path = next(p for p in records if p.endswith("/git/ref/heads/main"))
+        client.final_change = path, tamper
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_DIGEST"):
+            promote.retain_configured_promote_archive(**args)
+        self.assertEqual(set(stage.iterdir()), {sentinel})
+
+    def test_configured_retention_detects_stage_path_replacement_and_keeps_foreign_entry(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        fixture, _, records, client, args, stage, sentinel = self.retention_fixture()
+        renamed = fixture.root / "previous-stage"
+        def replace(row):
+            stage.rename(renamed)
+            stage.mkdir(mode=0o700)
+            (stage / "foreign.txt").write_bytes(b"foreign stage, untouched")
+        path = next(p for p in records if p.endswith("/git/ref/heads/main"))
+        client.final_change = path, replace
+        with self.assertRaisesRegex(ValueError, "STAGING_"):
+            promote.retain_configured_promote_archive(**args)
+        self.assertEqual({p.name for p in renamed.iterdir()}, {sentinel.name})
+        self.assertEqual((renamed / sentinel.name).read_bytes(), b"do not touch")
+        self.assertEqual({p.name for p in stage.iterdir()}, {"foreign.txt"})
+        self.assertEqual((stage / "foreign.txt").read_bytes(), b"foreign stage, untouched")
+
+    def test_configured_retention_detects_file_substitution_without_deleting_unrelated(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        fixture, _, records, client, args, stage, sentinel = self.retention_fixture()
+        swapped = []
+        moved = fixture.root / "foreign-moved.zip"
+        def replace(row):
+            target, = set(stage.iterdir()) - {sentinel}
+            target.rename(moved)
+            target.write_bytes(b"unrelated replacement")
+            swapped.append(target)
+        path = next(p for p in records if p.endswith("/git/ref/heads/main"))
+        client.final_change = path, replace
+        with self.assertRaisesRegex(ValueError, "STAGING_"):
+            promote.retain_configured_promote_archive(**args)
+        self.assertEqual(set(stage.iterdir()), {sentinel, swapped[0]})
+        self.assertEqual(swapped[0].read_bytes(), b"unrelated replacement")
+        # The helper cannot seize a file deliberately moved by its same-UID
+        # caller. No successful retention is returned and no unrelated path is
+        # cleaned; custody/physical immutability are never asserted.
+        self.assertEqual(moved.read_bytes(), client.raw)
+
+    def test_configured_retention_exclusive_creation_and_seal_error(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, f, _, client, args, stage, sentinel = self.retention_fixture()
+        basename = f"rc6-configured-promote-held-{f['expected']['run_id']}-{f['trust']['artifact_id']}-" + "ab"*16 + ".zip"
+        collision = stage / basename
+        collision.write_bytes(b"existing user file")
+        with mock.patch.object(promote.os, "urandom", return_value=b"\xab"*16):
+            with self.assertRaisesRegex(ValueError, "STAGING_"):
+                promote.retain_configured_promote_archive(**args)
+        self.assertEqual(collision.read_bytes(), b"existing user file")
+        self.assertEqual(set(stage.iterdir()), {sentinel, collision})
+        # Separate fresh transaction: failure to seal is HOLD and cleans only
+        # the file it created.
+        _, _, _, _, args, stage, sentinel = self.retention_fixture()
+        with mock.patch.object(promote.os, "fchmod", side_effect=OSError("synthetic")):
+            with self.assertRaises(ValueError):
+                promote.retain_configured_promote_archive(**args)
+        self.assertEqual(set(stage.iterdir()), {sentinel})
+
+
+    def test_configured_retention_mutation_during_readonly_seal_cannot_pass(self):
+        from scripts import rc6_configured_promote_evidence as promote
+        _, _, _, client, args, stage, sentinel = self.retention_fixture()
+        actual_chmod = promote.os.fchmod
+        def change_during_seal(fd, mode):
+            actual_chmod(fd, mode)
+            # Caller-owned writeable FD remains writeable after chmod; model
+            # the exact same-size race before the final handoff measurement.
+            promote.os.pwrite(fd, bytes([client.raw[0] ^ 1]), 0)
+        with mock.patch.object(promote.os, "fchmod", side_effect=change_during_seal):
+            with self.assertRaisesRegex(ValueError, "ARCHIVE_DIGEST"):
+                promote.retain_configured_promote_archive(**args)
+        self.assertEqual(set(stage.iterdir()), {sentinel})
+
+
 class R163StreamingTransportTests(unittest.TestCase):
     def run_transport(self, data, *, expected, max_bytes=100, redirect=None):
         from scripts.rc6_r163_trusted_postrun_byte_audit import GitHubReadOnlyREST
