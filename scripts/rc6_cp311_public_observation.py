@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 
 from scripts import rc6_cp311_release_asset_metadata as metadata
+from scripts import rc6_cp311_archive_observation as archive_observation
 from scripts import rc6_hosted_toolchain_measurement as measurement
 from scripts import rc6_runner_apparmor_observation as runner_capability
 
@@ -34,13 +35,17 @@ CHUNK = 1024 * 1024
 WALL_SECONDS = 240
 HTTP_TIMEOUT = 45
 USER_AGENT = "rc6-cp311-public-asset-observation"
+# Prior protected-main byte-match observation: run 52234244812, artifact
+# 18025356834, exact release + asset identity. This is a byte pin, not
+# upstream provenance, layout approval or release authority.
+ARCHIVE_OBSERVATION_PIN = (423814510, *metadata.OBSERVED_PARAMETERIZED_LABEL[:3])
 CDN_PATHS = {
     "release-assets.githubusercontent.com": "github-production-release-asset",
     "objects.githubusercontent.com": "github-production-release-asset-2e65be",
 }
 REASONS = {"CONTEXT", "PRIVATE_SCRATCH", "DEADLINE", "HTTP_IDENTITY", "METADATA_BOUND",
            "METADATA_IDENTITY", "METADATA_RECHECK", "REDIRECT", "DOWNLOAD_BOUND", "DOWNLOAD_DIGEST",
-           "PRIVATE_FILE", "UNAVAILABLE"}
+           "PRIVATE_FILE", "ARCHIVE_PRIOR_PIN", "UNAVAILABLE"}
 
 
 HTTP_STAGES = frozenset(("RELEASE_BEFORE", "ASSET_BEFORE", "DOWNLOAD_ORIGIN", "DOWNLOAD_CDN",
@@ -201,8 +206,8 @@ def _stream(response, url, path, *, size, digest, stage):
         require(stat.S_ISREG(info.st_mode) and info.st_size == size and info.st_uid == os.getuid()
                 and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, "PRIVATE_FILE")
         os.fchmod(file.fileno(), 0o400)
-    # Verify the actual private sealed file before discarding it; never
-    # extract, parse the archive, execute or return candidate bytes.
+    # Verify the actual private sealed file before any optional read-only
+    # candidate inspection/disposal. Never extract, execute or return bytes.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
         current = os.fstat(file.fileno())
@@ -249,7 +254,7 @@ def _download(opener, path, pin):
         return _stream(response, url, path, size=pin["size"], digest=pin["digest"], stage=stage)
 
 
-def observe_public_cp311_asset(*, private_parent, opener=None):
+def observe_public_cp311_asset(*, private_parent, opener=None, inspect_archive=False):
     """Read public HTTPS metadata and one exact asset; never qualifies CP311.
 
     Real transport is used only when no opener is supplied. An injected
@@ -270,7 +275,11 @@ def observe_public_cp311_asset(*, private_parent, opener=None):
             asset_before = _get_json(client, asset_url, stage="ASSET_BEFORE")
             pin = metadata._asset(metadata._raw(asset_before), asset_id)
             require(before["target"] == pin, "METADATA_IDENTITY")
-            downloaded = _download(client, Path(directory) / "asset.tar.gz", pin)
+            if inspect_archive:
+                require((before["release_id"], asset_id, pin["size"], pin["digest"])
+                        == ARCHIVE_OBSERVATION_PIN, "ARCHIVE_PRIOR_PIN")
+            path = Path(directory) / (metadata.FILENAME if inspect_archive else "asset.tar.gz")
+            downloaded = _download(client, path, pin)
             release_after = _get_json(client, RELEASE_URL, stage="RELEASE_AFTER")
             asset_after = _get_json(client, asset_url, stage="ASSET_AFTER")
             try:
@@ -279,7 +288,14 @@ def observe_public_cp311_asset(*, private_parent, opener=None):
                     release_after=release_after, asset_after=asset_after, requested_asset_id=asset_id)
             except metadata.AssetMetadataHold:
                 raise ObservationHold("METADATA_RECHECK") from None
-        return {**matched, **downloaded, "schema": SCHEMA,
+            extra = {}
+            if inspect_archive:
+                # Inside the exact disposable private stage, only after both
+                # metadata observations and sealed byte match.
+                extra["archive_observation"] = archive_observation.observe_candidate_archive(
+                    asset_path=path, expected_asset_sha256=ARCHIVE_OBSERVATION_PIN[3][7:],
+                    expected_asset_size=ARCHIVE_OBSERVATION_PIN[2])
+        return {**matched, **downloaded, **extra, "schema": SCHEMA,
                 "status": ("SYNTHETIC_CP311_PUBLIC_BYTE_MATCH_ONLY" if synthetic
                            else "PUBLIC_CP311_ASSET_BYTE_MATCH_ONLY"),
                 "local_byte_match": True, "actual_github_observed": not synthetic,
@@ -302,6 +318,8 @@ def _require_system_python():
 def main(argv=None, *, env=os.environ, opener=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--inspect-archive", action="store_true",
+                        help="Read-only candidate layout/inventory/ELF of prior exact observed asset")
     args = parser.parse_args(argv)
     # Reserve the exact new output before any network work. Never overwrite
     # an earlier result or place even sanitized output outside runner temp.
@@ -326,11 +344,14 @@ def main(argv=None, *, env=os.environ, opener=None):
             # No profile, kernel, or runner setting is modified.
             if opener is None:
                 capability = runner_capability.observe()
-            result = observe_public_cp311_asset(private_parent=work, opener=opener)
+            result = observe_public_cp311_asset(private_parent=work, opener=opener,
+                                                 **({"inspect_archive": True} if args.inspect_archive else {}))
         result["protected_main_context_gate_passed"] = opener is None
         # Local environment/checkout gates are not independent REST identity.
         result["hosted_identity_verified"] = False
-        code = 0 if result["actual_github_observed"] is True else 2
+        code = 0 if (result["actual_github_observed"] is True and
+                     (not args.inspect_archive or result["archive_observation"]["status"] ==
+                      archive_observation.SUCCESS)) else 2
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, ObservationHold) else "RC6_CP311_PUBLIC_OBSERVATION_CONTEXT"
         result = {"schema": SCHEMA, "status": "BLOQUEADO", "reason": reason,

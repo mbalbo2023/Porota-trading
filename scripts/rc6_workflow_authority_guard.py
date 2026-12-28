@@ -130,18 +130,23 @@ TOOLCHAIN_MEASUREMENT_FILES = (
     '.github/requirements-control-ci-cp311-proposed.lock',
     'scripts/rc6_control_ci_wheel_acquisition.py',
     'scripts/rc6_control_ci_wheelhouse.py',
+    'scripts/rc6_control_python_root.py',
+    'scripts/rc6_cp311_archive_inventory.py',
+    'scripts/rc6_cp311_archive_observation.py',
     'scripts/rc6_cp311_public_observation.py',
     'scripts/rc6_cp311_release_asset_metadata.py',
     'scripts/rc6_hosted_toolchain_measurement.py',
     'scripts/rc6_runner_apparmor_observation.py',
+    'scripts/rc6_runner_resolute_observation.py',
     'scripts/rc6_r163_trusted_postrun_byte_audit.py',
     'tests/test_rc6_cp311_public_observation.py',
     'tests/test_rc6_cp311_release_asset_metadata.py',
     'tests/test_rc6_hosted_toolchain_measurement.py',
     'tests/test_rc6_runner_apparmor_observation.py',
+    'tests/test_rc6_runner_resolute_observation.py',
     'tests/test_rc6_main_ci_scope.py',
 )
-TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "9e420af8c0027ab6e36eb057a76ec75aaaefa99464bc40c45b7b7a30b9e68cf3"
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "31273edf58fca5b53d5a266ec51a402d88b0d3859c9f665811a30b937bcc2ce2"
 TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
 
 LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
@@ -167,7 +172,8 @@ LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
-    "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "control-custody-observation", "application"},
+    "CI_OFFHOST": {"infrastructure", "product-source", "control-source", "control-custody-observation",
+                   "control-resolute-observation", "application"},
     "EXACT_PREDEPLOY": {"artifact-gate", "release-evidence-required"},
     "PROMOTE": {"promote"},
     "HOST_MAINTENANCE": {"host"},
@@ -290,7 +296,9 @@ def _inspect_jobs(role, document, *, compact=False):
         if compact:
             scoped = (job.get("environment") == "production" if role in PRODUCTION_HOST_ROLES
                       else "environment" not in job)
-            require(scoped and job.get("runs-on") in {"ubuntu-latest", "ubuntu-24.04"},
+            runners = ({"ubuntu-26.04"} if role == "CI_OFFHOST" and job_id == "control-resolute-observation"
+                       else {"ubuntu-latest", "ubuntu-24.04"})
+            require(scoped and job.get("runs-on") in runners,
                     "SOURCE_HOLD_ENVIRONMENT_OR_RUNNER_DENIED")
         if "permissions" in job:
             _permissions(job["permissions"])
@@ -742,7 +750,9 @@ def _control_custody_observation_contract(doc):
         filename = "rc6-cp311-public-asset-observation.json" if kind == "asset" else "rc6-" + stem + ".json"
         return [{"name": "Observe exact CP311 " + label + " bytes (HOLD)", "id": stem,
                  "timeout-minutes": minutes, "continue-on-error": True,
-                 "run": '/usr/bin/python3.12 -B -m scripts.' + module + ' --output "$RUNNER_TEMP/' + filename + '"'},
+                 "run": '/usr/bin/python3.12 -B -m scripts.' + module +
+                        (' --inspect-archive' if kind == 'asset' else '') +
+                        ' --output "$RUNNER_TEMP/' + filename + '"'},
                 {"name": "Preserve non-authorizing CP311 " + kind + " observation",
                  "if": "${{ always() && steps." + stem + ".outcome != 'skipped' }}",
                  "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
@@ -758,6 +768,35 @@ def _control_custody_observation_contract(doc):
             and doc.get("permissions") == {"contents": "read"}, "CONTROL_CUSTODY_OBSERVATION_BOUNDARY")
     require(doc["jobs"].get("application", {}).get("needs") == ["infrastructure", "product-source", "control-source"],
             "CONTROL_CUSTODY_OBSERVATION_QUORUM_DENIED")
+
+    resolute_run = '\n'.join((
+        'set -Eeuo pipefail', 'umask 077', 'set -o noclobber',
+        'test "$(/usr/bin/git rev-parse HEAD)" = "$GITHUB_SHA"',
+        '/usr/bin/env -i LC_ALL=C.UTF-8 \\',
+        '  GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \\',
+        '  RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" \\',
+        '  GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_ID="$GITHUB_REPOSITORY_ID" \\',
+        '  GITHUB_REF="$GITHUB_REF" GITHUB_REF_PROTECTED="$GITHUB_REF_PROTECTED" \\',
+        '  GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \\',
+        '  GITHUB_SHA="$GITHUB_SHA" GITHUB_WORKFLOW_SHA="$GITHUB_WORKFLOW_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \\',
+        '  ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \\',
+        '  /usr/bin/python3.14 -B -E -s -S -m scripts.rc6_runner_resolute_observation \\',
+        '  > "$RUNNER_TEMP/rc6-resolute-capability-observation.json"', ''))
+    resolute = {"name": "Observe stock Ubuntu 26.04 runner capabilities only (HOLD)",
+                "if": "${{ " + gate + " }}", "runs-on": "ubuntu-26.04", "timeout-minutes": 5,
+                "permissions": {"contents": "read"}, "steps": [checkout,
+                    {"name": "Observe fixed stock profile and tool bytes without execution (HOLD)",
+                     "id": "resolute-observation", "timeout-minutes": 2, "continue-on-error": True,
+                     "shell": "bash", "run": resolute_run},
+                    {"name": "Preserve non-authorizing Ubuntu 26.04 runner observation",
+                     "if": "${{ always() && steps.resolute-observation.outcome != 'skipped' }}",
+                     "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                     "with": {"name": "rc6-resolute-capability-observation-${{ github.run_id }}-${{ github.run_attempt }}",
+                              "path": "${{ runner.temp }}/rc6-resolute-capability-observation.json",
+                              "if-no-files-found": "warn", "retention-days": 1, "overwrite": False},
+                     "continue-on-error": True}]}
+    require(doc.get("jobs", {}).get("control-resolute-observation") == resolute,
+            "CONTROL_RESOLUTE_OBSERVATION_BOUNDARY")
 
 
 def _compact_verify(root, manifest, stage, ref, actual, catalog):
