@@ -1,0 +1,106 @@
+name: RC6 security local provider binding only (HOLD)
+on:
+  workflow_dispatch:
+    inputs:
+      approval_json:
+        description: Independently approved exact one-run local-binding plan (non-secret)
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: rc6-unified-paper-deploy
+  cancel-in-progress: false
+jobs:
+  metadata:
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id == '151845499' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    outputs:
+      metadata_json: ${{ steps.metadata.outputs.metadata_json }}
+    steps:
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify administrative approval and read-only metadata before production job
+        id: metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC6_LOCAL_APPROVAL_JSON: ${{ inputs.approval_json }}
+          RC6_LOCAL_APPROVAL_SHA256: ${{ vars.RC6_LOCAL_BINDING_APPROVAL_SHA256 }}
+        run: /usr/bin/python3 -I -B scripts/rc6_rotation_local_binding.py metadata
+  local-provider-binding:
+    needs: metadata
+    if: ${{ github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.metadata.outputs.metadata_json != '' }}
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      binding_json: ${{ steps.binding.outputs.binding_json }}
+    steps:
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify actual local network namespace before injecting legacy values
+        id: isolation
+        env:
+          RC6_LOCAL_APPROVAL_JSON: ${{ inputs.approval_json }}
+          RC6_LOCAL_APPROVAL_SHA256: ${{ vars.RC6_LOCAL_BINDING_APPROVAL_SHA256 }}
+          RC6_LOCAL_METADATA_JSON: ${{ needs.metadata.outputs.metadata_json }}
+        run: /usr/bin/python3 -I -B scripts/rc6_rotation_local_binding.py isolation
+      - name: Derive digest only inside verified local namespace
+        id: binding
+        if: ${{ success() && steps.isolation.outputs.isolation_sha256 != '' }}
+        env:
+          RC6_LOCAL_APPROVAL_JSON: ${{ inputs.approval_json }}
+          RC6_LOCAL_APPROVAL_SHA256: ${{ vars.RC6_LOCAL_BINDING_APPROVAL_SHA256 }}
+          RC6_LOCAL_METADATA_JSON: ${{ needs.metadata.outputs.metadata_json }}
+          RC6_LOCAL_ISOLATION_SHA256: ${{ steps.isolation.outputs.isolation_sha256 }}
+          DO_HOST: ${{ secrets.DO_HOST }}
+          DO_USER: ${{ secrets.DO_USER }}
+          DO_SSH_KEY: ${{ secrets.DO_SSH_KEY }}
+          DO_KNOWN_HOSTS: ${{ secrets.DO_KNOWN_HOSTS }}
+          RC6_EXPECTED_DO_ID: ${{ secrets.RC6_EXPECTED_DO_ID }}
+          RC6_EXPECTED_DO_REGION: ${{ secrets.RC6_EXPECTED_DO_REGION }}
+        run: /usr/bin/python3 -I -B scripts/rc6_rotation_local_binding.py binding
+  report:
+    needs: [metadata, local-provider-binding]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    steps:
+      - name: Reject wrong context or incomplete predecessors
+        if: ${{ !(github.repository == 'mbalbo2023/Porota-trading' && github.ref == 'refs/heads/main' && github.actor == 'mbalbo2023' && github.triggering_actor == 'mbalbo2023' && github.event_name == 'workflow_dispatch' && github.ref_protected == true && github.repository_id == '1338680554' && github.actor_id == '151845499' && github.run_attempt == 1 && needs.metadata.result == 'success' && needs.local-provider-binding.result == 'success' && needs.local-provider-binding.outputs.binding_json != '') }}
+        run: exit 79
+      - name: Checkout protected main exact run SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Reobserve metadata and report digest only, remain HOLD
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC6_LOCAL_APPROVAL_JSON: ${{ inputs.approval_json }}
+          RC6_LOCAL_APPROVAL_SHA256: ${{ vars.RC6_LOCAL_BINDING_APPROVAL_SHA256 }}
+          RC6_LOCAL_METADATA_JSON: ${{ needs.metadata.outputs.metadata_json }}
+          RC6_LOCAL_BINDING_JSON: ${{ needs.local-provider-binding.outputs.binding_json }}
+        run: /usr/bin/python3 -I -B scripts/rc6_rotation_local_binding.py report
+      - name: Terminal HOLD, never release authority
+        if: ${{ always() }}
+        run: exit 79

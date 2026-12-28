@@ -14,6 +14,8 @@ PROMOTE = "porota-deploy-v2-promote-production.yml"
 PREDEPLOY = "porota-predeploy-v2.yml"
 ROOTLESS = "porota-rootless-host-production.yml"
 REARM = "rc6-paper-rearm-production.yml"
+LOCAL_BINDING = "rc6-security-local-provider-binding-readonly.yml"
+LOCAL_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
 
 
 @pytest.fixture
@@ -27,7 +29,18 @@ def repo(tmp_path):
         shutil.copyfile(ROOT / "ops/policy" / name, policy / name)
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
-    shutil.copyfile(ROOT / guard.CONTROL_CANARY_SCRIPT, tmp_path / guard.CONTROL_CANARY_SCRIPT)
+    for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES,
+                 "ops/policy/rc6-rotation-provider-pin-v1.json",
+                 "scripts/rc6_rotation_local_binding.py",
+                 "scripts/rc6_rotation_security_precheck.py",
+                 "scripts/rc6_rotation_guest_inventory.py",
+                 "scripts/rc6_host_credential_rotation.py",
+                 "scripts/rc6_genesis_launcher_authority.py",
+                 "scripts/porota_actions_host.py",
+                 "tests/test_rc6_rotation_local_binding.py"):
+        destination = tmp_path / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, destination)
     # Exact reviewed compact source HOLD, not simulated active authority.
     return tmp_path
 
@@ -54,7 +67,7 @@ def check_red(repo, code):
 
 def test_exact_real_source_catalog():
     evidence = guard.verify(ROOT)
-    assert evidence["catalog_size"] == 9
+    assert evidence["catalog_size"] == 10
     assert len(guard.COMPACT_CATALOG) == 7
     assert evidence["compacted"] == 29
     assert evidence["physical_monitor"] == "NO_VERIFICADO"
@@ -693,7 +706,7 @@ def test_source_only_production_role_migration_preserves_historical_pins():
     assert guard._digest_rows(manifest["post_bridge_compaction"]["retained_sha256"]) == guard.COMPACT_RETAINED_PINS_SHA256
     actual = {p.name for p in (ROOT / guard.WORKFLOWS).glob("*.yml")}
     retired = {Path(r["path"]).name for r in manifest["retired"]}
-    assert len(actual) == 9 and not actual & (retired | set(expected))
+    assert len(actual) == 10 and not actual & (retired | set(expected))
     for old, new in expected.items():
         assert manifest["workflow_catalog"][old] in guard.PRODUCTION_HOST_ROLES
         assert hashlib.sha256((ROOT / guard.WORKFLOWS / new).read_bytes()).hexdigest() == (
@@ -725,5 +738,82 @@ def test_production_role_migration_rejects_missing_extension_and_alias_reentry(r
         doc["deployment"]["canonical_deploy_workflow"] = f"{guard.WORKFLOWS}/{old}"
         (repo / "ops/policy/porota-policy.yaml").write_text(yaml.safe_dump(doc))
     manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed):
+        guard.verify(repo)
+
+
+@pytest.mark.parametrize("mutation", ["extra-secret", "credential-in-metadata", "unprotected-ref",
+                                      "guest-command", "extra-job", "wrong-pin-file",
+                                      "credential-in-isolation", "credential-in-report",
+                                      "approval-pin-removal", "permission-escalation",
+                                      "drop-workflow-extension", "drop-extension-only", "repin"])
+def test_local_provider_binding_cannot_expand_authority(repo, mutation):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    if mutation == "extra-secret":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"]["local-provider-binding"]["steps"][2]["env"].update(
+            EXTRA="${{ secrets.EXTRA }}"))
+    elif mutation in {"credential-in-metadata", "credential-in-isolation", "credential-in-report"}:
+        job, step = {"credential-in-metadata": ("metadata", 1),
+                     "credential-in-isolation": ("local-provider-binding", 1),
+                     "credential-in-report": ("report", 2)}[mutation]
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"][job]["steps"][step]["env"].update(
+            DO_SSH_KEY="${{ secrets.DO_SSH_KEY }}"))
+    elif mutation == "approval-pin-removal":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"]["metadata"]["steps"][1]["env"].pop(
+            "RC6_LOCAL_APPROVAL_SHA256"))
+    elif mutation == "permission-escalation":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"]["local-provider-binding"]["permissions"].update(
+            issues="write"))
+    elif mutation == "unprotected-ref":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"]["local-provider-binding"].update(
+            {"if": "${{ github.actor == 'mbalbo2023' }}"}))
+    elif mutation == "guest-command":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"]["local-provider-binding"]["steps"][2].update(
+            {"run": "echo unexpected-command"}))
+    elif mutation == "extra-job":
+        edit(repo, LOCAL_BINDING, lambda d: d["jobs"].update({"unknown": {}}))
+    elif mutation == "wrong-pin-file":
+        p = repo / "ops/policy/rc6-rotation-provider-pin-v1.json"
+        p.write_bytes(p.read_bytes() + b" ")
+    elif mutation == "drop-workflow-extension":
+        manifest.pop(LOCAL_EXTENSION)
+        (repo / guard.WORKFLOWS / LOCAL_BINDING).unlink()
+    elif mutation == "drop-extension-only":
+        manifest.pop(LOCAL_EXTENSION)
+    else:
+        manifest[LOCAL_EXTENSION]["automatic_go"] = True
+    manifest_path.write_text(json.dumps(manifest))
+    check_red(repo, "LOCAL_PROVIDER_BINDING_")
+
+
+def test_local_provider_binding_exact_source_only_not_operating():
+    manifest = json.loads((ROOT / "ops/policy/retired-workflows.json").read_text())
+    assert LOCAL_BINDING not in manifest["workflow_catalog"]
+    assert LOCAL_BINDING not in manifest["operating_workflows"]
+    assert guard.verify(ROOT)["automatic_go"] is False
+
+
+@pytest.mark.parametrize("mutant", ["pr-trigger", "secrets", "install", "upload-full-dir", "output-overwrite", "missing-extension", "helper-drift"])
+def test_toolchain_measurement_cannot_expand_authority(repo, mutant):
+    manifest_path = repo / 'ops/policy/retired-workflows.json'
+    manifest = json.loads(manifest_path.read_text())
+    steps = lambda doc: doc["jobs"]["infrastructure"]["steps"]
+    if mutant == "pr-trigger":
+        edit(repo, "ci.yml", lambda doc: steps(doc)[2].update({"if": "${{ always() }}"}))
+    elif mutant == "secrets":
+        edit(repo, "ci.yml", lambda doc: steps(doc)[2].update({"env": {"EXTRA": "${{ secrets.DO_SSH_KEY }}"}}))
+    elif mutant == "install":
+        edit(repo, "ci.yml", lambda doc: steps(doc)[2].update(run="echo altered"))
+    elif mutant == "upload-full-dir":
+        edit(repo, "ci.yml", lambda doc: steps(doc)[3]["with"].update(path="${{ runner.temp }}"))
+    elif mutant == "output-overwrite":
+        edit(repo, "ci.yml", lambda doc: steps(doc)[3]["with"].update(overwrite=True))
+    elif mutant == "missing-extension":
+        del manifest[guard.TOOLCHAIN_MEASUREMENT_EXTENSION]
+        manifest_path.write_text(json.dumps(manifest))
+    else:
+        p = repo / guard.TOOLCHAIN_MEASUREMENT_FILES[0]
+        p.write_bytes(p.read_bytes()+b' ')
     with pytest.raises(guard.WorkflowAuthorityRed):
         guard.verify(repo)

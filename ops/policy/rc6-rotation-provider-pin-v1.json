@@ -1,0 +1,8 @@
+{
+  "droplet_id": 594077619,
+  "provider_key_fingerprint_sha256": "53f60e734cdf1f0837603e37e8553c478b233962c1ce8e3b9a9070352d49db13",
+  "provider_key_id": 58652081,
+  "public_ipv4_sha256": "38e4ed3a401c92ef5ed164ef9b646cde198bc69c46b5cfc5fef25fb969f6abd0",
+  "region": "nyc1",
+  "schema": "rc6.rotation.provider-pin.v1"
+}

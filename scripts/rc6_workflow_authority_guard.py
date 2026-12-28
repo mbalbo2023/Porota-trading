@@ -107,6 +107,39 @@ CONTROL_CANARY_NAME = "rc6-control-provenance-canary-readonly.yml"
 CONTROL_CANARY_SCRIPT = "scripts/rc6_control_provenance_canary.py"
 CONTROL_CANARY_ROLE = "SYNTHETIC_CONTROL_PROVENANCE_CANARY"
 SOURCE_HOLD_CONTROL_CANARY_REVISION_SHA256 = "fb2e13c5595ba5482c46f4bd5b1e1d566ca283cf6996bf816c3bc0eb8f2f0040"
+CONTROL_HOSTED_EXTENSION = "source_hold_hosted_control_canary_revision_20261227"
+CONTROL_HOSTED_ROLE = "SYNTHETIC_HOSTED_CONTROL_CANARY_ONLY"
+CONTROL_HOSTED_FILES = (
+    f"{WORKFLOWS}/{CONTROL_CANARY_NAME}", CONTROL_CANARY_SCRIPT,
+    "scripts/rc6_control_provenance_hosted.py", ".github/requirements-control-canary.txt",
+    "scripts/rc6_control_partition_runner.py", "scripts/rc6_control_partition_namespace.py",
+    "scripts/rc6_control_partition_issuer.py", "tests/test_rc6_control_partition_runner.py",
+)
+SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256 = "0008d287bb6b3697545fb686a73350b3ea6b2c33318ff062ba35ebf48fe5015c"
+
+TOOLCHAIN_MEASUREMENT_EXTENSION = "source_hold_hosted_toolchain_measurement_revision_20261227"
+TOOLCHAIN_MEASUREMENT_FILES = ("scripts/rc6_hosted_toolchain_measurement.py", "tests/test_rc6_hosted_toolchain_measurement.py")
+TOOLCHAIN_MEASUREMENT_REVISION_SHA256 = "13b91789f1b8a4b4237e0da61624afcb3ed19a189763b6e8e6d2b0199c59ef5e"
+TOOLCHAIN_MEASUREMENT_ROLE = "PROTECTED_MAIN_TOOLCHAIN_MEASUREMENT_ONLY_HOLD"
+
+LOCAL_BINDING_EXTENSION = "source_hold_local_provider_binding_revision_20261227"
+LOCAL_BINDING_NAME = "rc6-security-local-provider-binding-readonly.yml"
+LOCAL_BINDING_ROLE = "LOCAL_PROVIDER_BINDING_ONLY_HOLD"
+LOCAL_BINDING_FILES = (
+    ".github/workflows/rc6-security-local-provider-binding-readonly.yml",
+    "ops/policy/rc6-rotation-provider-pin-v1.json",
+    "scripts/rc6_rotation_local_binding.py",
+    "scripts/rc6_rotation_metadata_observer.py",
+    "scripts/rc6_rotation_security_precheck.py",
+    "scripts/rc6_rotation_guest_inventory.py",
+    "scripts/rc6_host_credential_rotation.py",
+    "scripts/rc6_genesis_launcher_authority.py",
+    "scripts/porota_actions_host.py",
+    "tests/test_rc6_rotation_local_binding.py",
+)
+SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256 = "81d857c91eabc4125870133876aabf631f3cbd86d554aa72d4063b190ea2bddd"
+LOCAL_BINDING_PROVIDER_PIN_SHA256 = "947d7e1c05c706458713f7cd15164c778b946bae7aa87c28c03011abb223705c"
+
 COMPACT_JOBS = {
     SECURITY_METADATA_ROLE: {"observe-metadata"},
     "CHECKPOINT_ATTESTATION": {"checkpoint-attestation"},
@@ -580,6 +613,97 @@ def _control_canary_inert(doc):
                     for j in doc["jobs"].values()), "CONTROL_CANARY_INERT_REQUIRED")
 
 
+
+def _control_canary_hosted(doc):
+    """Manual protected-main synthetic successor, never a release role."""
+    keys = {"expected_sha", "workflow_sha256", "workflow_id", "bubblewrap_version",
+            "util_linux_version", "unshare_sha256", "bwrap_sha256", "setpriv_sha256", "python_sha256"}
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
+            "github.ref == 'refs/heads/main' && github.ref_protected == true && "
+            "github.event_name == 'workflow_dispatch' && github.actor == 'mbalbo2023' && "
+            "github.triggering_actor == 'mbalbo2023' && github.actor_id == '151845499' && "
+            "github.run_attempt == 1 && inputs.expected_sha == github.sha")
+    require(set(doc) == {"name", "on", "permissions", "concurrency", "env", "jobs"}
+            and doc["name"] == "RC6 synthetic control provenance canary (HOLD)"
+            and doc["permissions"] == {} and set(doc["on"]) == {"workflow_dispatch"}
+            and set(doc["on"]["workflow_dispatch"]) == {"inputs"}
+            and set(doc["on"]["workflow_dispatch"]["inputs"]) == keys
+            and all(set(row) == {"description", "required", "type"} and row["required"] is True
+                    and row["type"] == "string" for row in doc["on"]["workflow_dispatch"]["inputs"].values())
+            and doc["concurrency"] == {"group": "rc6-synthetic-control-provenance-canary-hold",
+                                       "cancel-in-progress": False}
+            and doc["concurrency"]["cancel-in-progress"] is False
+            and doc["env"].get("RC6_REQUIRE_NAMESPACE_CANARY") == "1", "CONTROL_CANARY_HOSTED_SCOPE")
+    names = ("synthetic-historical", "synthetic-current", "synthetic-issuer", "synthetic-consumer")
+    jobs = doc["jobs"]
+    require(set(jobs) == set(names), "CONTROL_CANARY_HOSTED_JOBS")
+    checkout = {"name": "Checkout protected main exact run SHA", "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                "with": {"ref": "${{ github.sha }}", "persist-credentials": False, "fetch-depth": 1}}
+    for i, name in enumerate(names):
+        job = jobs[name]
+        need = (None, names[0], [names[0], names[1]], list(names[:3]))[i]
+        require(job.get("needs") == need and job.get("runs-on") == "ubuntu-24.04"
+                and type(job.get("timeout-minutes")) is int and job["timeout-minutes"] == (15 if i < 2 else 5)
+                and job.get("permissions") == ({"contents": "read"} if i < 3 else {"contents": "read", "actions": "read"})
+                and _expression(job.get("if")) == (gate if i < 3 else "always()")
+                and not any(key in job for key in ("environment", "secrets", "continue-on-error", "container", "services"))
+                and job["steps"][0 if i < 3 else 1] == checkout,
+                "CONTROL_CANARY_HOSTED_JOB_BOUNDARY")
+    require(jobs[names[1]]["outputs"] == {
+                "fixture": "${{ steps.collect.outputs.fixture }}",
+                "fixture_sha256": "${{ steps.collect.outputs.fixture_sha256 }}"}
+            and jobs[names[2]]["outputs"] == {
+                "issuer_receipt_sha256": "${{ steps.issue.outputs.issuer_receipt_sha256 }}",
+                "wire_sha256": "${{ steps.issue.outputs.wire_sha256 }}"}
+            and jobs[names[2]]["steps"][1]["id"] == "issue"
+            and jobs[names[2]]["steps"][1]["run"] == "/usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted issue"
+            and jobs[names[2]]["steps"][1]["env"] == {
+                "RC6_SYNTHETIC_FIXTURE": "${{ needs.synthetic-current.outputs.fixture }}",
+                "RC6_SYNTHETIC_FIXTURE_SHA256": "${{ needs.synthetic-current.outputs.fixture_sha256 }}"}
+            and jobs[names[2]]["steps"][2] == {
+                "name": "Upload only immutable synthetic transport envelope",
+                "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                "with": {"name":"rc6-synthetic-control-transport-${{ github.run_id }}-${{ github.run_attempt }}",
+                         "path": "${{ runner.temp }}/rc6-synthetic-control-transport.json",
+                         "if-no-files-found":"error", "retention-days":1, "overwrite":False}}
+            and jobs[names[2]]["steps"][2]["with"]["overwrite"] is False,
+            "CONTROL_CANARY_HOSTED_SYNTHETIC_ARTIFACT")
+    consumer = jobs[names[-1]]["steps"]
+    reject = "!(" + gate + " && " + " && ".join(f"needs.{n}.result == 'success'" for n in names[:3]) + ")"
+    require(len(consumer) == 4 and consumer[0]["run"] == "exit 79"
+            and _expression(consumer[0]["if"]) == reject
+            and consumer[2]["env"] == {
+                "GH_TOKEN": "${{ github.token }}",
+                "RC6_SYNTHETIC_FIXTURE_SHA256": "${{ needs.synthetic-current.outputs.fixture_sha256 }}",
+                "RC6_SYNTHETIC_ISSUER_RECEIPT_SHA256": "${{ needs.synthetic-issuer.outputs.issuer_receipt_sha256 }}",
+                "RC6_SYNTHETIC_WIRE_SHA256": "${{ needs.synthetic-issuer.outputs.wire_sha256 }}"}
+            and consumer[2]["run"] == "/usr/bin/python3.12 -B -m scripts.rc6_control_provenance_hosted consume"
+            and consumer[-1] == {"name":"Synthetic transport consumer HOLD placeholder", "if":"${{ always() }}", "run":"exit 79"},
+            "CONTROL_CANARY_HOSTED_TERMINAL_HOLD")
+
+
+def _toolchain_measurement_contract(doc):
+    gate = ("github.repository == 'mbalbo2023/Porota-trading' && github.repository_id == '1338680554' && "
+            "github.ref == 'refs/heads/main' && github.ref_protected == true && github.event_name == 'push' && github.run_attempt == 1")
+    job = doc["jobs"]["infrastructure"]
+    require(job.get("runs-on") == "ubuntu-24.04" and job.get("timeout-minutes") == 12
+            and doc.get("permissions") == {"contents": "read"}
+            and not any(k in job for k in ("environment", "secrets", "continue-on-error"))
+            and len(job["steps"]) == 5, "TOOLCHAIN_MEASUREMENT_SCOPE")
+    measure, upload = job["steps"][2:4]
+    require(measure == {"name": "Observe signed Ubuntu toolchain bytes only (HOLD)",
+                        "id": "hosted-toolchain-observation", "if": "${{ " + gate + " }}",
+                        "timeout-minutes": 8, "continue-on-error": True,
+                        "run": '/usr/bin/python3.12 -B -m scripts.rc6_hosted_toolchain_measurement --output "$RUNNER_TEMP/rc6-hosted-toolchain.json"'}
+            and upload == {"name": "Preserve non-authorizing toolchain observation",
+                "if": "${{ always() && " + gate + " && steps.hosted-toolchain-observation.outcome != 'skipped' }}",
+                "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                "with": {"name": "rc6-hosted-toolchain-observation-${{ github.run_id }}-${{ github.run_attempt }}",
+                         "path": "${{ runner.temp }}/rc6-hosted-toolchain.json", "if-no-files-found": "warn",
+                         "retention-days": 1, "overwrite": False}, "continue-on-error": True},
+            "TOOLCHAIN_MEASUREMENT_BOUNDARY")
+
+
 def _compact_verify(root, manifest, stage, ref, actual, catalog):
     require(stage == "SOURCE_BRIDGE_HOLD" and ref is None, "COMPACT_ACTIVATION_NOT_ADMITTED")
     version_updates = _yaml(root / ".github/dependabot.yml")
@@ -629,15 +753,40 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
     migrated, current = _production_path_migration(manifest, catalog)
     # The original 193 rows cover all 59 + 77 retired paths, and the
     # migration's three old names cover the remaining proposed block paths.
-    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME},
+    binding = manifest.get(LOCAL_BINDING_EXTENSION)
+    require(isinstance(binding, dict)
+            and _digest_rows(binding) == SOURCE_HOLD_LOCAL_BINDING_REVISION_SHA256
+            and binding.get("schema") == "rc6.hold-local-provider-binding-extension.v1"
+            and binding.get("role") == LOCAL_BINDING_ROLE
+            and binding.get("path") == f"{WORKFLOWS}/{LOCAL_BINDING_NAME}"
+            and binding.get("source_stage") == "SOURCE_BRIDGE_HOLD"
+            and binding.get("provider_pin_sha256") == LOCAL_BINDING_PROVIDER_PIN_SHA256
+            and all(binding.get(key) is False for key in
+                    ("automatic_go", "rotation_authority", "release_authority", "guest_access"))
+            and set(binding.get("files_sha256", {})) == set(LOCAL_BINDING_FILES),
+            "LOCAL_PROVIDER_BINDING_EXTENSION_INVALID")
+    require(actual == set(current) | {SECURITY_METADATA_NAME, CONTROL_CANARY_NAME, LOCAL_BINDING_NAME},
             "CATALOG_EXACT_MISMATCH")
     canary_workflow = root / WORKFLOWS / CONTROL_CANARY_NAME
     canary_script = root / CONTROL_CANARY_SCRIPT
-    _control_canary_inert(_yaml(canary_workflow))
-    require(canary_script.is_file() and not canary_script.is_symlink()
-            and hashlib.sha256(canary_script.read_bytes()).hexdigest() == canary_extension["script_sha256"]
-            and hashlib.sha256(canary_workflow.read_bytes()).hexdigest() == canary_extension["workflow_sha256"],
-            "CONTROL_CANARY_BYTES_DRIFT")
+    hosted = manifest.get(CONTROL_HOSTED_EXTENSION)
+    if hosted is None:
+        _control_canary_inert(_yaml(canary_workflow))
+        require(canary_script.is_file() and not canary_script.is_symlink()
+                and hashlib.sha256(canary_script.read_bytes()).hexdigest() == canary_extension["script_sha256"]
+                and hashlib.sha256(canary_workflow.read_bytes()).hexdigest() == canary_extension["workflow_sha256"],
+                "CONTROL_CANARY_BYTES_DRIFT")
+    else:
+        require(isinstance(hosted, dict)
+                and _digest_rows(hosted) == SOURCE_HOLD_CONTROL_HOSTED_REVISION_SHA256
+                and hosted.get("role") == CONTROL_HOSTED_ROLE
+                and hosted.get("previous_revision_sha256") == SOURCE_HOLD_CONTROL_CANARY_REVISION_SHA256
+                and set(hosted.get("files_sha256", {})) == set(CONTROL_HOSTED_FILES),
+                "CONTROL_CANARY_HOSTED_EXTENSION_INVALID")
+        require(all((root / path).is_file() and not (root / path).is_symlink()
+                    and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                    for path, sha in hosted["files_sha256"].items()), "CONTROL_CANARY_HOSTED_BYTES_DRIFT")
+        _control_canary_hosted(_yaml(canary_workflow))
     observer = root / SECURITY_METADATA_SCRIPT
     workflow = root / WORKFLOWS / SECURITY_METADATA_NAME
     _compact_role(SECURITY_METADATA_ROLE, _yaml(workflow))
@@ -645,6 +794,18 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             and hashlib.sha256(observer.read_bytes()).hexdigest() == extension["observer_sha256"]
             and hashlib.sha256(workflow.read_bytes()).hexdigest() == extension["workflow_sha256"],
             "SECURITY_METADATA_BYTES_DRIFT")
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in binding["files_sha256"].items()),
+            "LOCAL_PROVIDER_BINDING_BYTES_DRIFT")
+    from scripts import rc6_rotation_local_binding as local_binding
+    try:
+        local_binding.validate_workflow_contract(_yaml(root / WORKFLOWS / LOCAL_BINDING_NAME))
+        require(_digest_rows(json.loads((root / local_binding.PROVIDER_PIN_PATH).read_text(),
+                                       object_pairs_hook=_json_map)) == LOCAL_BINDING_PROVIDER_PIN_SHA256,
+                "LOCAL_PROVIDER_BINDING_PROVIDER_PIN_INVALID")
+    except (OSError, ValueError, TypeError, KeyError):
+        raise WorkflowAuthorityRed("WORKFLOW_AUTHORITY_LOCAL_PROVIDER_BINDING_CONTRACT_INVALID") from None
     pins = metadata["retained_sha256"]
     require(set(pins) == set(catalog) and _digest_rows(pins) == COMPACT_RETAINED_PINS_SHA256,
             "RETAINED_PIN_SET_INVALID")
@@ -670,12 +831,26 @@ def _compact_verify(root, manifest, stage, ref, actual, catalog):
             all(credential_scope["previous_sha256"][name] == replacements.get(name, pins[name])
                 for name in paths), "REVIEWED_HOLD_CREDENTIAL_SCOPE_INVALID")
     replacements.update(credential_scope["replacement_sha256"])
+    toolchain = manifest.get(TOOLCHAIN_MEASUREMENT_EXTENSION)
+    require(isinstance(toolchain, dict) and _digest_rows(toolchain) == TOOLCHAIN_MEASUREMENT_REVISION_SHA256
+            and toolchain.get("schema") == "rc6.hold-hosted-toolchain-measurement-extension.v1"
+            and toolchain.get("role") == TOOLCHAIN_MEASUREMENT_ROLE
+            and toolchain.get("previous_ci_sha256") == replacements["ci.yml"]
+            and toolchain.get("automatic_go") is False and toolchain.get("release_authority") is False
+            and set(toolchain.get("files_sha256", {})) == set(TOOLCHAIN_MEASUREMENT_FILES),
+            "TOOLCHAIN_MEASUREMENT_EXTENSION_INVALID")
+    require(all((root / path).is_file() and not (root / path).is_symlink()
+                and hashlib.sha256((root / path).read_bytes()).hexdigest() == sha
+                for path, sha in toolchain["files_sha256"].items()), "TOOLCHAIN_MEASUREMENT_BYTES_DRIFT")
+    replacements["ci.yml"] = toolchain["current_ci_sha256"]
     for name, role in catalog.items():
         expected = replacements.get(name, pins[name])
         if name in migrated:
             require(migrated[name]["sha256"] == expected, "PRODUCTION_PATH_MIGRATION_INVALID")
         path = root / WORKFLOWS / (migrated[name]["path"] if name in migrated else name)
         _compact_role(role, _yaml(path))
+        if role == "CI_OFFHOST":
+            _toolchain_measurement_contract(_yaml(path))
         require(hashlib.sha256(path.read_bytes()).hexdigest() == expected, "RETAINED_BYTES_DRIFT")
     return {"scope":"SOURCE_ONLY", "stage":stage,"configured_ref":None,
             "catalog_size":len(actual),"retired_count":len(rows),"compacted":29,

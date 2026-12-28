@@ -19,18 +19,19 @@ from scripts import rc6_r163_trusted_postrun_byte_audit as rest
 REPO = "mbalbo2023/Porota-trading"
 WORKFLOW_PATH = ".github/workflows/rc6-control-provenance-canary-readonly.yml"
 WORKFLOW_NAME = "RC6 synthetic control provenance canary (HOLD)"
-PAYLOAD_SCHEMA = "rc6.synthetic-control-transport.v1"
+PAYLOAD_SCHEMA = "rc6.synthetic-control-transport.v2"
 FILENAME = "rc6-synthetic-control-transport.json"
 NAMESPACE = "rc6-synthetic-control-transport"
 JOB_IDS = ("synthetic-historical", "synthetic-current", "synthetic-issuer", "synthetic-consumer")
 JOB_NAMES = ("Synthetic historical transport", "Synthetic current transport",
              "Synthetic receipt transport issuer", "Synthetic transport consumer HOLD")
-STEPS = ("Synthetic historical transport placeholder", "Synthetic current transport placeholder",
-         "Synthetic issuer transport placeholder", "Synthetic consumer HOLD placeholder")
+STEPS = ("Require actual hosted namespace kernel canary", "Collect and seal actual synthetic namespace fixture",
+         "Upload only immutable synthetic transport envelope", "Synthetic consumer HOLD placeholder")
 MAX_ZIP = 16 * 1024
 MAX_JSON = 2048
 MAX_SNAPSHOT_BYTES = 128 * 1024
-EXPECTED_FIELDS = {"workflow_id", "main_sha", "run_id", "run_attempt", "consumer_job_id"}
+COMMITMENT_FIELDS = {"fixture_sha256", "issuer_receipt_sha256", "wire_sha256"}
+EXPECTED_FIELDS = {"workflow_id", "main_sha", "run_id", "run_attempt", "consumer_job_id"} | COMMITMENT_FIELDS
 OBS_FIELDS = {"workflow", "run", "attempt", "jobs", "listing", "artifact"}
 
 
@@ -53,7 +54,9 @@ def artifact_name(expected):
 
 def _validate_expected(expected):
     require(type(expected) is dict and set(expected) == EXPECTED_FIELDS
-            and all(positive(expected[k]) for k in EXPECTED_FIELDS - {"main_sha"})
+            and all(positive(expected[k]) for k in EXPECTED_FIELDS - {"main_sha"} - COMMITMENT_FIELDS)
+            and all(type(expected[k]) is str and re.fullmatch("[0-9a-f]{64}", expected[k])
+                    and expected[k] != "0" * 64 for k in COMMITMENT_FIELDS)
             and type(expected["main_sha"]) is str
             and re.fullmatch("[0-9a-f]{40}", expected["main_sha"])
             and expected["main_sha"] != "0" * 40, "IDENTITY")
@@ -144,11 +147,15 @@ def _payload(raw, size, digest, expected):
     payload = rest.load_unique_json(data)
     wanted = {"schema": PAYLOAD_SCHEMA, "purpose": "SYNTHETIC_TRANSPORT_ONLY",
               "run_id": expected["run_id"], "run_attempt": expected["run_attempt"],
+              "fixture_sha256": expected["fixture_sha256"],
+              "issuer_receipt_sha256": expected["issuer_receipt_sha256"],
               "automatic_go": False}
     require(type(payload) is dict and set(payload) == set(wanted)
             and all(type(payload[k]) is type(v) and payload[k] == v for k, v in wanted.items()),
             "PAYLOAD")
-    return hashlib.sha256(data).hexdigest()
+    wire_digest = hashlib.sha256(data).hexdigest()
+    require(wire_digest == expected["wire_sha256"], "ISSUER_WIRE_COMMITMENT")
+    return wire_digest
 
 
 def _snapshot_bytes(value):
@@ -202,6 +209,9 @@ def verify_injected_transport(*, expected, observed, reobserved, raw_zip):
         require(final == initial, "SNAPSHOT_RACE")
         return {"status": "SYNTHETIC_TRANSPORT_MATCH_ONLY", "trusted_provenance": "NO_VERIFICADO",
                 "artifact_id": aid, "artifact_sha256": digest, "payload_sha256": payload_digest,
+                "fixture_sha256": expected["fixture_sha256"],
+                "issuer_receipt_sha256": expected["issuer_receipt_sha256"],
+                "wire_sha256": expected["wire_sha256"],
                 "artifact_admission": False, "runtime_authority": False, "release_authority": False,
                 "physical_custody_certified": False, "automatic_go": False, "real_github_observed": False}
     except CanaryHold:

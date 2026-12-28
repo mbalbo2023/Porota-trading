@@ -562,6 +562,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
     """Record Actions' integral verdict without rewriting the physical result."""
     from scripts.porota_rootless_jobs import release_evidence_valid
     from scripts.rc6_installed_runtime_metrics import ROLE_RESOURCE_SCOPE, role_resource_metrics_complete
+    from scripts.rc6_trader_sql_audit import trader_source_audit_acceptable
     phases = deployment_phases(receipt)
     checks = {}
     if not host_succeeded:
@@ -605,6 +606,7 @@ def audit_promotion(receipt, dashboard, *, operation, host_succeeded, dashboard_
                 and dashboard.get('coverage_scope') == DASHBOARD_EXPLAINED_SCOPE
                 and dashboard.get('trader_detail_comparison') == DASHBOARD_DETAIL_COMPARISON
                 and dashboard.get('trader_sql_reconciliation_state') == 'NO_VERIFICADO'
+                and trader_source_audit_acceptable(dashboard.get('trader_source_sql_audit'), receipt)
                 and dashboard_detail_coverage_complete(dashboard)
                 and dashboard.get('read_only') is True
                 and type(dashboard.get('real_orders_sent')) is int and dashboard['real_orders_sent'] == 0),

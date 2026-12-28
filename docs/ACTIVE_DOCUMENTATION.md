@@ -45,7 +45,11 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   canario conservan únicamente sus contratos offhost. La extensión de
   migración de rutas conserva los pins del catálogo histórico y mueve
   Promote, mantenimiento y rearm a tres rutas nuevas de producción sin
-  modificar sus bytes ni activarlos; el árbol conserva nueve workflows.
+  modificar sus bytes ni activarlos; el árbol fusionado de #1456 conserva nueve
+  workflows. El sucesor propuesto añade un décimo workflow de observación local
+  de identidad del proveedor (HOLD), separado en metadata, aislamiento y reporte,
+  sin autoridad de rotación, promoción ni acceso al host; revisa además el
+  canario sintético hosted, sin secretos ni recibo de release.
   La revocación y exclusividad remotas siguen sin acreditarse. El filtro histórico de
   PR no concede autoridad. El futuro corte coordinado a
   main requiere CI de ingeniería limpia, custodia, revisión de protección y
@@ -73,17 +77,19 @@ código/SHA, Actions, artefacto y runtime prueban cada capa por separado.
   árbol `e1eb2ef78a3d97bf17900512eccf944ba3e84f69`; [CI de fuente main](https://github.com/mbalbo2023/Porota-trading/actions/runs/52106392832)
   verde (14.883 producto, 5.660 controles históricos/actuales, cero fallos/skips).
   El [PR #1456](https://github.com/mbalbo2023/Porota-trading/pull/1456)
-  prepara la siguiente cohorte de ingeniería; la CI Stage7 terminó RED por
-  contaminación del logging global de un validador histórico local (23/24
-  subsets PASS, [RCA/guard](auditoria-rc6/RCA_Y_LECCIONES.md)). El sucesor
-  `5d3eeae4ef602a66906b776947e070da70394b76` (árbol
-  `2cd2822e9d18dae48087379f54a313df3ea5cf76`) pasó
-  [CI 52191470636](https://github.com/mbalbo2023/Porota-trading/actions/runs/52191470636)
-  con 14.366 entradas de producto + 5.840 controles, 0 fallos/errores/skips,
-  fuente únicamente. El candidato posterior requiere CI propia para su SHA
-  exacto antes de integrar. Ninguno de estos recibos acredita imagen,
-  release, runtime, retiro remoto de credenciales o mercado. La autorización
-  de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
+  fue fusionado mediante PR normal protegido (sin bypass) el 27/12/2026 ART:
+  merge `e2fc2aa1451ae327ae8bd77698d95e4cabafeaf3`, árbol exacto
+  `24c2cb458dfcbc056de10c71e78287ddf95263e9`, head probado
+  `88a7761ae2101bda8a18a073209c9202c83cdbec`.
+  [CI 52196977218](https://github.com/mbalbo2023/Porota-trading/actions/runs/52196977218)
+  cuatro jobs verdes: 14.414 entradas producto (14.155 activas y 259 archivadas,
+  cero fallos/errores/skips), 2.059 casos de control + 1.722 subtests y control
+  histórico exacto separado. [Ownership 52199213924](https://github.com/mbalbo2023/Porota-trading/actions/runs/52199213924)
+  posterior a ready verde; [checkpoint de merge](https://github.com/mbalbo2023/Porota-trading/issues/1093#issuecomment-8135043393)
+  y [liberación del WRITE_OWNER](https://github.com/mbalbo2023/Porota-trading/issues/980#issuecomment-8135043683).
+  La cohorte sucesora requiere su propia CI y receipt exacto. Ninguno de estos
+  recibos acredita imagen, release, runtime, retiro remoto de credenciales o
+  mercado. La autorización de release continúa en HOLD. [Recibo previo de puente #1435](https://github.com/mbalbo2023/Porota-trading/pull/1435)
   y [A358 #95](https://github.com/mbalbo2023/Porota-trading/actions/runs/52047184558)
   son historia, no pruebas actuales de actividad.
 - Release futuro, una vez admitido el corte: [Predeploy V2](../.github/workflows/porota-predeploy-v2.yml)
@@ -246,6 +252,18 @@ histórica, nunca una orden de repetir acciones, restaurar PPI ni modificar lo i
 - [docs/audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md](audit/RC6_323_SEALED_CONTROL_ISSUER_INGRESS_RCA_20261227.md) — EVIDENCE
 - [docs/audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md](audit/RC6_323_TRADER_DETAIL_COVERAGE_RCA_20261227.md) — EVIDENCE
 - [docs/audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md](audit/RC6_323_CONTROL_COLLECTOR_NAMESPACE_DRAIN_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_CANONICAL_FAMILY_SOURCE_READINESS_20261227.md](audit/RC6_323_CANONICAL_FAMILY_SOURCE_READINESS_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_GUEST_KEY_TRANSITION_ATOMIC_REVIEW_FIX_RCA_20261227.md](audit/RC6_323_GUEST_KEY_TRANSITION_ATOMIC_REVIEW_FIX_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_GUEST_LOCAL_KEY_TRANSITION_RCA_20261227.md](audit/RC6_323_GUEST_LOCAL_KEY_TRANSITION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_HOSTED_SYNTHETIC_COLLECTOR_ISSUER_CANARY_RCA_20261227.md](audit/RC6_323_HOSTED_SYNTHETIC_COLLECTOR_ISSUER_CANARY_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_HOSTED_TOOLCHAIN_MEASUREMENT_RCA_20261227.md](audit/RC6_323_HOSTED_TOOLCHAIN_MEASUREMENT_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_LOCAL_PROVIDER_BINDING_SPLIT_APPROVAL_ISOLATION_RCA_20261227.md](audit/RC6_323_LOCAL_PROVIDER_BINDING_SPLIT_APPROVAL_ISOLATION_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_NATIVE_FCI_TRADER_SOURCE_AUDIT_20261227.md](audit/RC6_323_NATIVE_FCI_TRADER_SOURCE_AUDIT_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_PORTFOLIO_ALLOCATION_STRATEGY_REVIEW_20261227.md](audit/RC6_323_PORTFOLIO_ALLOCATION_STRATEGY_REVIEW_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_PROVIDER_BINDING_CATALOG_INTEGRATION_20261227.md](audit/RC6_323_PROVIDER_BINDING_CATALOG_INTEGRATION_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_TRADER_FCI_CAPITAL_BUDGET_RCA_20261227.md](audit/RC6_323_TRADER_FCI_CAPITAL_BUDGET_RCA_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_TRADER_SOURCE_SQL_RECONCILIATION_20261227.md](audit/RC6_323_TRADER_SOURCE_SQL_RECONCILIATION_20261227.md) — EVIDENCE
+- [docs/audit/RC6_323_WORKER_RESOURCE_METRICS_OFFHOST_20261227.md](audit/RC6_323_WORKER_RESOURCE_METRICS_OFFHOST_20261227.md) — EVIDENCE
 <!-- porota:classified-documents:end -->
 
 ## Control de vigencia
