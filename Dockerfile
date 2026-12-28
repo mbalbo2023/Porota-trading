@@ -59,8 +59,10 @@ RUN /usr/bin/timeout --version | grep -q "GNU coreutils" && /usr/bin/timeout --s
 
 # Code and artifact provenance tests run in this exact image; Git is required
 # by their real checkout fixtures. Native ABI checks also require readelf.
+# The governed synthetic Ed25519 provider binding test uses ssh-keygen; the
+# client package supplies that local tool, not an SSH server or active service.
 # Neither a compiler nor a second test-only image is needed at runtime.
-RUN apt-get update && apt-get install -y --no-install-recommends binutils git \
+RUN apt-get update && apt-get install -y --no-install-recommends binutils git openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 # Identity travels inside the frozen image to every runtime child. Labels
@@ -96,6 +98,8 @@ assert sys.version_info[:3] == (3, 12, 16), 'RUNTIME_PYTHON_VERSION_MISMATCH'
 assert sysconfig.get_config_var('SOABI') == 'cpython-312-x86_64-linux-gnu', 'RUNTIME_SOABI_MISMATCH'
 assert shutil.which('gcc') is None, 'RUNTIME_COMPILER_PRESENT'
 assert shutil.which('readelf') is not None, 'NATIVE_ABI_INSPECTOR_MISSING'
+assert shutil.which('ssh-keygen') == '/usr/bin/ssh-keygen', 'EXACT_IMAGE_LOCAL_KEYGEN_MISSING'
+assert not Path('/usr/sbin/sshd').exists(), 'EXACT_IMAGE_SSH_SERVER_PRESENT'
 root = Path('/usr/local/lib/python3.12/site-packages')
 assert not any(root.rglob('*.pyc')), 'RUNTIME_BYTECODE_PRESENT'
 for package in ('chromadb', 'numpy', 'pandas', 'scipy', 'pytest'):
