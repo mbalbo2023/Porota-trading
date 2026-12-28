@@ -68,7 +68,7 @@ def execution(stage):
     if stage == "drain":
         return p.Execution(0, p.STRICT_MARKER+p.DAEMON_MARKER, b"", False, True)
     if stage == "timeout":
-        return p.Execution(-9, p.STRICT_MARKER+p.DAEMON_MARKER, b"", True, True)
+        return p.Execution(137, p.STRICT_MARKER+p.DAEMON_MARKER, b"", True, True, True, True, True)
     raise AssertionError(stage)
 
 
@@ -134,6 +134,7 @@ def test_three_inert_stages_are_held_not_authority(fixed,monkeypatch):
     monkeypatch.setattr(p,"execute_fixed",run)
     result=p.observe(EXPECTED_ENV)
     assert seen == ["transition","drain","timeout"]
+    assert result["schema"] == "rc6.runner.resolute-direct-bwrap-probe.v2"
     assert result["state"] == "DIRECT_NAMESPACE_OBSERVATION_ONLY_HOLD"
     assert result["reason"] == "INERT_PROBES_OBSERVED"
     assert result["loaded_enforcing_transition"] == "OBSERVED"
@@ -142,7 +143,8 @@ def test_three_inert_stages_are_held_not_authority(fixed,monkeypatch):
     assert result["loaded_policy_byte_identity"] == result["runner_custody"] == "NO_VERIFICADO"
     assert result["release_authority"] is result["automatic_go"] is False
     assert result["provider_pre_post_match"] is True
-    assert result["stage_observations"]["timeout"]=={"exit_code":-9,"timed_out":True,"pipe_eof_observed":True}
+    assert result["stage_observations"]["timeout"]=={"exit_code":137,"timed_out":True,"pipe_eof_observed":True,
+        "timeout_identity_verified":True,"timeout_signal_sent":True,"timeout_pidfd_exit_observed":True}
     assert result["host_settings_unchanged_observed"] is True
     assert result["source_sha"] == SHA and result["source_tree"] == TREE
     assert result["workflow_sha256"] == WF and result["run_id"] == 1234
@@ -372,3 +374,158 @@ def test_workflow_contract_rejects_scope_escape(defect):
     if defect=="extra_env":steps[2]["run"]=steps[2]["run"].replace("LC_ALL=C.UTF-8","LC_ALL=C.UTF-8 LD_PRELOAD=synthetic")
     with pytest.raises(AssertionError):
         assert_workflow_contract(doc)
+
+
+def test_timeout_launcher_kill_is_not_namespace_drain_even_with_eof():
+    old = p.Execution(-9, p.STRICT_MARKER+p.DAEMON_MARKER,b"",True,True)
+    assert p.result_category("timeout", old) == "TIMEOUT_DRAIN_UNVERIFIED"
+
+
+def test_escaped_session_keeps_pipe_open_after_launcher_group_kill(monkeypatch):
+    # Toy direct child self-terminates on its own after the bounded observation.
+    # No bwrap, actual namespace, process scan or host PID signal.
+    import time
+    monkeypatch.setattr(p,"CLEANUP_TIMEOUT",0.2)
+    code = ("import os,time\n"
+            "if os.fork()==0:\n"
+            " os.setsid(); os.write(1,b'READY\\n'); time.sleep(0.8); os._exit(0)\n"
+            "time.sleep(0.8)\n")
+    try:
+        result=p.run_bounded([sys.executable,"-I","-B","-c",code],timeout=0.15)
+        assert result.timed_out and result.code < 0 and not result.eof
+        assert result.stdout == b"READY\n"
+    finally:
+        time.sleep(0.85)
+
+
+@pytest.mark.parametrize("raw", [b"", b"{}", b'{"child-pid":true,"pid-namespace":1}',
+    b'{"child-pid":7,"child-pid":8,"pid-namespace":1}',
+    b'{"child-pid":7,"pid-namespace":"8"}', b'{"child-pid":7,"pid-namespace":0}',
+    b'{"child-pid":7,"pid-namespace":8}{"child-pid":8}',
+    b'{"child-pid":7,"pid-namespace":8,"other":NaN}', b"x"*(p.MAX_OUTPUT+1)])
+def test_info_document_rejects_ambiguous_or_unbounded_identity(raw):
+    with pytest.raises((p.Hold,ValueError)):
+        p._info_document(raw)
+
+
+@pytest.mark.parametrize("defect", ["parent","start","uid","host_pidns","pid_not_one","recycled","monitor_drift",
+                                     "monitor_reaped","status_namespace","pidfd_ready"])
+def test_namespace_identity_defect_never_signals(monkeypatch,defect):
+    from dataclasses import replace
+    import os
+    monitor=p.ProcessIdentity(111,os.getpid(),100,(os.getuid(),)*4,(111,),"pid:[100]")
+    child=p.ProcessIdentity(112,111,101,monitor.uid,(112,1),"pid:[101]")
+    initial_monitor,initial_child=monitor,child
+    if defect=="parent": child=replace(child,ppid=99)
+    elif defect=="start": child=replace(child,start_ticks=99)
+    elif defect=="uid": child=replace(child,uid=(998,)*4)
+    elif defect=="host_pidns": child=replace(child,pid_namespace=monitor.pid_namespace)
+    elif defect=="pid_not_one": child=replace(child,nspid=(112,2))
+    elif defect=="monitor_drift": monitor=replace(monitor,start_ticks=101)
+    elif defect=="status_namespace": child=replace(child,pid_namespace="pid:[102]")
+    class Monitor:
+        pid=111
+        def poll(self): return 0 if defect=="monitor_reaped" else None
+    counts={111:0,112:0}
+    def identity(pid):
+        counts[pid]+=1
+        if pid==111:return monitor
+        if defect=="recycled" and counts[pid]>1:return replace(initial_child,start_ticks=102)
+        return child
+    monkeypatch.setattr(p,"_proc_identity",identity)
+    r,w=os.pipe()
+    opened=[]
+    def open_fd(pid,flags):
+        assert pid==112 and flags==0
+        fd=os.dup(r)
+        opened.append(fd)
+        return fd
+    monkeypatch.setattr(p.os,"pidfd_open",open_fd)
+    monkeypatch.setattr(p,"_pidfd_ready",lambda fd: defect=="pidfd_ready")
+    sent=[]
+    monkeypatch.setattr(p.signal,"pidfd_send_signal",lambda *args: sent.append(args))
+    try:
+        with pytest.raises(p.Hold):
+            p._bind_namespace_target(b'{"child-pid":112,"pid-namespace":101}',Monitor(),initial_monitor,{"pid":"pid:[100]"})
+        assert not sent
+        for fd in opened:
+            with pytest.raises(OSError): os.fstat(fd)
+    finally:
+        os.close(r);os.close(w)
+
+
+def test_pidfd_signal_rechecks_original_child_start_and_monitor(monkeypatch):
+    from dataclasses import replace
+    import os
+    monitor=p.ProcessIdentity(111,os.getpid(),100,(os.getuid(),)*4,(111,),"pid:[100]")
+    child=p.ProcessIdentity(112,111,101,monitor.uid,(112,1),"pid:[101]")
+    class Monitor:
+        pid=111
+        def poll(self): return None
+    now={111:monitor,112:child}
+    monkeypatch.setattr(p,"_proc_identity",lambda pid:now[pid])
+    monkeypatch.setattr(p,"_pidfd_ready",lambda fd:False)
+    sent=[]
+    monkeypatch.setattr(p.signal,"pidfd_send_signal",lambda *args:sent.append(args))
+    target=p.NamespaceTarget(123,child,monitor)
+    p._signal_namespace_target(target,Monitor(),{"pid":"pid:[100]"})
+    assert sent==[(123,p.signal.SIGKILL,None,0)]
+    now[112]=replace(child,start_ticks=999)
+    with pytest.raises(p.Hold):
+        p._signal_namespace_target(target,Monitor(),{"pid":"pid:[100]"})
+    assert len(sent)==1
+
+
+@pytest.mark.skipif(not hasattr(p.os,"pidfd_open") or not hasattr(p.signal,"pidfd_send_signal"),
+                    reason="local kernel/Python lacks pidfd support")
+def test_hermetic_owned_child_pidfd_drains_detached_session(monkeypatch):
+    # Real local pidfd signal, but only a toy owned direct child with a
+    # self-terminating fallback. Mock namespace identity only (no namespace,
+    # actual bwrap, provider, credentials, arbitrary PID or process scan).
+    from dataclasses import replace
+    import os
+    import subprocess
+    import time
+    real_spawn=subprocess.Popen
+    real_identity=p._proc_identity
+    monitor_pid=[]
+    parent_ns=os.readlink("/proc/self/ns/pid")
+    synthetic_ns=99999999999
+    assert parent_ns!=f"pid:[{synthetic_ns}]"
+    # The mock bwrap monitor reports exactly its own direct-child identity
+    # from the parent side of fork. Child creates another session and retains
+    # the stdout pipe. It self-terminates if signalling fails.
+    code=("import os,time,json,sys\n"
+          "fd=int(sys.argv[1]); ns=int(sys.argv[2]); child=os.fork()\n"
+          "if child==0:\n"
+          " os.close(fd); os.setsid(); os.write(1,b'READY\\n'); time.sleep(1.5); os._exit(0)\n"
+          "os.write(fd,json.dumps({'child-pid':child,'pid-namespace':ns}).encode()); os.close(fd)\n"
+          "_,status=os.waitpid(child,0); sys.exit(128+os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))\n")
+    def spawn(argv,**kw):
+        assert argv[:2]==["/usr/bin/bwrap","--info-fd"] and kw["pass_fds"]==(int(argv[2]),)
+        proc=real_spawn([sys.executable,"-I","-B","-c",code,argv[2],str(synthetic_ns)],**kw)
+        monitor_pid.append(proc.pid)
+        return proc
+    def identity(pid):
+        actual=real_identity(pid)
+        if monitor_pid and actual.ppid==monitor_pid[0]:
+            return replace(actual,nspid=(pid,1),pid_namespace=f"pid:[{synthetic_ns}]")
+        return actual
+    monkeypatch.setattr(p.subprocess,"Popen",spawn)
+    monkeypatch.setattr(p,"_proc_identity",identity)
+    monkeypatch.setattr(p,"CLEANUP_TIMEOUT",0.6)
+    result=p.run_bounded(["/usr/bin/bwrap","fixed-fixture-only"],timeout=0.35,
+                         namespace_parent={"pid":parent_ns})
+    try:
+        assert result.code==137 and result.timed_out and result.eof
+        assert result.stdout==b"READY\n" and result.stderr==b""
+        assert result.timeout_identity_verified and result.timeout_signal_sent and result.timeout_pidfd_exit_observed
+    finally:
+        if not result.eof:
+            time.sleep(1.6)
+
+
+@pytest.mark.parametrize("proof", [(False,True,True),(True,False,True),(True,True,False)])
+def test_137_and_eof_without_full_pidfd_proof_stays_hold(proof):
+    result=p.Execution(137,p.STRICT_MARKER+p.DAEMON_MARKER,b"",True,True,*proof)
+    assert p.result_category("timeout",result)=="TIMEOUT_DRAIN_UNVERIFIED"

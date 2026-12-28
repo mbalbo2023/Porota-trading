@@ -321,67 +321,52 @@ def capture_position_render(database, *, now=None, expected_release_sha=None, ex
             c = store.connection
             if c is None or not c.in_transaction or store.errors:
                 raise ValueError("SNAPSHOT_UNVERIFIED")
-            result["query_only"] = c.execute("PRAGMA query_only").fetchone()[0] == 1
-            if not result["query_only"]:
-                raise ValueError("SNAPSHOT_UNVERIFIED")
-            c.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            guard_violated = False
-
-            def snapshot_guard(action, arg1, arg2, _database, _trigger):
-                nonlocal guard_violated
-                # in_transaction + final PRAGMA alone cannot distinguish
-                # rollback/re-BEGIN or query_only OFF/ON between the two reads.
-                if (action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
-                               sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
-                        or (action == sqlite3.SQLITE_PRAGMA
-                            and str(arg1).lower() == "query_only" and arg2 is not None)):
-                    guard_violated = True
-                    return sqlite3.SQLITE_DENY
-                return sqlite3.SQLITE_OK
-
-            c.set_authorizer(snapshot_guard)
-            if not exact_paper_ledger_zero(c):
-                return {**result, "state": "BLOQUEADO", "reason": "PAPER_LEDGER_ZERO_UNVERIFIED"}, None
-            result["snapshot_transaction"], result["real_orders_sent"] = True, 0
-            projection = CapturingProjection(store)
-            measured = run_check(projection, audit_open_positions)
-            if guard_violated or store.connection is not c or not c.in_transaction:
-                raise ValueError("SNAPSHOT_UNVERIFIED")
-            result["source_check_state"] = measured["state"]
-            if measured["state"] != "OBSERVED" or projection.checked_page is None:
-                return {**result, "state": measured["state"], "reason": "POSITION_SOURCE_CHECK_INCOMPLETE"}, None
-            page = projection.checked_page
-            errors_before_render = len(store.errors)
-            document, _headers = routes.build_page(ROUTE, {}, database, _store=store)
-            if type(document) is not str or len(document) > MAX_DOCUMENT:
-                raise ValueError("DOCUMENT_UNVERIFIED")
-            raw = document.encode("utf-8")
-            if (len(raw) > MAX_DOCUMENT or guard_violated or store.connection is not c
-                    or not c.in_transaction or time.monotonic() >= deadline
-                    or c.execute("PRAGMA query_only").fetchone()[0] != 1
-                    or len(store.errors) != errors_before_render):
-                raise ValueError("SNAPSHOT_UNVERIFIED")
-            current_path = checked_path(database)
-            current = current_path.stat()
-            if current_path != database or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
-                raise ValueError("SNAPSHOT_UNVERIFIED")
-            observed = compare_render(document, page)
-            if expected_release_sha is not None:
-                source_evidence = _partial_source_records(page, observed, raw, cut, identity,
-                                                           expected_release_sha, expected_release_tree)
-            else:
-                source_evidence = None
-            final_path = checked_path(database)
-            final_identity = final_path.stat()
-            if (guard_violated or store.connection is not c or not c.in_transaction
-                    or c.execute("PRAGMA query_only").fetchone()[0] != 1
-                    or final_path != database
-                    or (final_identity.st_dev, final_identity.st_ino) != (identity.st_dev, identity.st_ino)
-                    or time.monotonic() >= deadline):
-                raise ValueError("AUDIT_BUDGET_UNVERIFIED")
-            return {**result, **observed, "coverage_source_evidence": source_evidence,
-                    "state": "OBSERVED", "total_rows": measured["total_rows"],
-                    "sampled_rows": measured["sampled_rows"], "document_sha256": hashlib.sha256(raw).hexdigest()}, raw
+            # The shared Store guard owns the authorizer, sticky connection
+            # binding, and encompassing deadline. Local producer callbacks
+            # can no longer clear the audit-wide SQLite progress handler.
+            with store.guard_snapshot(deadline) as guard:
+                result["query_only"] = True
+                if not exact_paper_ledger_zero(c):
+                    return {**result, "state": "BLOQUEADO", "reason": "PAPER_LEDGER_ZERO_UNVERIFIED"}, None
+                if not guard.valid():
+                    raise ValueError("SNAPSHOT_UNVERIFIED")
+                result["snapshot_transaction"], result["real_orders_sent"] = True, 0
+                projection = CapturingProjection(store)
+                measured = run_check(projection, audit_open_positions)
+                if not guard.intact():
+                    raise ValueError("SNAPSHOT_UNVERIFIED")
+                result["source_check_state"] = measured["state"]
+                if measured["state"] != "OBSERVED" or projection.checked_page is None:
+                    return {**result, "state": measured["state"], "reason": "POSITION_SOURCE_CHECK_INCOMPLETE"}, None
+                if not guard.valid():
+                    raise ValueError("AUDIT_BUDGET_UNVERIFIED")
+                page = projection.checked_page
+                errors_before_render = len(store.errors)
+                document, _headers = routes.build_page(ROUTE, {}, database, _store=store)
+                if type(document) is not str or len(document) > MAX_DOCUMENT:
+                    raise ValueError("DOCUMENT_UNVERIFIED")
+                raw = document.encode("utf-8")
+                if (len(raw) > MAX_DOCUMENT or not guard.valid()
+                        or len(store.errors) != errors_before_render):
+                    raise ValueError("SNAPSHOT_UNVERIFIED")
+                current_path = checked_path(database)
+                current = current_path.stat()
+                if current_path != database or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                    raise ValueError("SNAPSHOT_UNVERIFIED")
+                observed = compare_render(document, page)
+                if expected_release_sha is not None:
+                    source_evidence = _partial_source_records(page, observed, raw, cut, identity,
+                                                               expected_release_sha, expected_release_tree)
+                else:
+                    source_evidence = None
+                final_path = checked_path(database)
+                final_identity = final_path.stat()
+                if (not guard.valid() or final_path != database
+                        or (final_identity.st_dev, final_identity.st_ino) != (identity.st_dev, identity.st_ino)):
+                    raise ValueError("AUDIT_BUDGET_UNVERIFIED")
+                return {**result, **observed, "coverage_source_evidence": source_evidence,
+                        "state": "OBSERVED", "total_rows": measured["total_rows"],
+                        "sampled_rows": measured["sampled_rows"], "document_sha256": hashlib.sha256(raw).hexdigest()}, raw
     except RenderMismatch:
         return {**result, "state": "BLOQUEADO", "reason": "POSITION_RENDER_PARITY_MISMATCH"}, None
     except (OSError, sqlite3.Error, ValueError, TypeError, ArithmeticError, KeyError, RecursionError):

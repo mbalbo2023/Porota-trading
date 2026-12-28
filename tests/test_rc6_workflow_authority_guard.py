@@ -29,7 +29,7 @@ def repo(tmp_path):
         shutil.copyfile(ROOT / "ops/policy" / name, policy / name)
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(ROOT / guard.SECURITY_METADATA_SCRIPT, tmp_path / guard.SECURITY_METADATA_SCRIPT)
-    for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES,
+    for path in (*guard.CONTROL_HOSTED_FILES, *guard.TOOLCHAIN_MEASUREMENT_FILES, *guard.LIVE_RCA_NEW_MEASUREMENT_FILES,
                  *guard.LOCAL_BINDING_FILES, *guard.NEW_KEY_PROBE_FILES, *guard.DIRECT_NAMESPACE_FILES):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -864,6 +864,10 @@ def test_control_custody_observation_exact_protected_main_only():
     assert "--archive-layout-v2" not in job["steps"][3]["run"]
     assert " --observe-abi " in job["steps"][3]["run"]
     assert "--observe-abi" not in job["steps"][1]["run"]
+    assert job["steps"][5]["run"].endswith('scripts.rc6_cp311_metadata_lineage_observation --output "$RUNNER_TEMP/rc6-cp311-metadata-lineage-observation.json"')
+    assert job["steps"][5]["env"] == {"RC6_PUBLIC_METADATA_TOKEN": "${{ github.token }}"}
+    assert "asset" not in job["steps"][5]["run"]
+
 
 
 @pytest.mark.parametrize("mutant", ["unprotected", "new-runner-on-product", "credentials", "run-tool",
@@ -906,7 +910,8 @@ def test_resolute_observation_cannot_expand_source_hold(mutant):
                                    "upload-directory", "install", "alter-ref", "aggregate-authority",
                                    "metadata-token-on-wheel", "metadata-token-job-wide", "metadata-token-missing",
                                    "metadata-option-missing", "layout-v2-option-missing", "layout-v2-option-on-wheel",
-                                   "abi-option-missing", "abi-option-on-asset", "extra-permission"])
+                                   "abi-option-missing", "abi-option-on-asset", "lineage-token-missing",
+                                   "lineage-asset-command", "lineage-upload-directory", "extra-permission"])
 def test_control_custody_observer_boundary_rejects_mutation(mutant):
     doc = guard._yaml(ROOT / guard.WORKFLOWS / "ci.yml")
     job = doc["jobs"]["control-custody-observation"]
@@ -938,6 +943,12 @@ def test_control_custody_observer_boundary_rejects_mutation(mutant):
         job["steps"][3]["run"] = job["steps"][3]["run"].replace(" --observe-abi", "")
     elif mutant == "abi-option-on-asset":
         job["steps"][1]["run"] += " --observe-abi"
+    elif mutant == "lineage-token-missing":
+        job["steps"][5].pop("env")
+    elif mutant == "lineage-asset-command":
+        job["steps"][5]["run"] = job["steps"][1]["run"]
+    elif mutant == "lineage-upload-directory":
+        job["steps"][6]["with"]["path"] = "${{ runner.temp }}"
     elif mutant == "extra-permission":
         job["permissions"]["actions"] = "write"
     else:
@@ -1060,4 +1071,25 @@ def test_measurement_successor_preserves_hold_chain(repo, mutant):
         path.write_bytes(path.read_bytes() + b" ")
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(guard.WorkflowAuthorityRed, match="MEASUREMENT_SUCCESSOR_INVALID|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
+        guard.verify(repo)
+
+@pytest.mark.parametrize("mutant", ["missing", "authority", "chain", "hosted", "direct", "wheel", "new_metadata"])
+def test_live_rca_successor_is_exact_and_non_authorizing(repo, mutant):
+    manifest_path = repo / "ops/policy/retired-workflows.json"
+    manifest = json.loads(manifest_path.read_text())
+    if mutant == "missing":
+        del manifest[guard.LIVE_RCA_SUCCESSOR]
+    elif mutant == "authority":
+        manifest[guard.LIVE_RCA_SUCCESSOR]["release_authority"] = True
+    elif mutant == "chain":
+        manifest[guard.LIVE_RCA_SUCCESSOR]["previous_measurement_successor_sha256"] = "0" * 64
+    else:
+        path = {"hosted": guard.LIVE_RCA_HOSTED_PATHS[0],
+                "direct": guard.LIVE_RCA_DIRECT_PATHS[0],
+                "wheel": guard.LIVE_RCA_MEASUREMENT_PATHS[0],
+                "new_metadata": guard.LIVE_RCA_NEW_MEASUREMENT_FILES[0]}[mutant]
+        f = repo / path
+        f.write_bytes(f.read_bytes() + b" ")
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(guard.WorkflowAuthorityRed, match="LIVE_RCA_SUCCESSOR_INVALID|CONTROL_CANARY_HOSTED_BYTES_DRIFT|DIRECT_NAMESPACE_BYTES_DRIFT|TOOLCHAIN_MEASUREMENT_BYTES_DRIFT"):
         guard.verify(repo)

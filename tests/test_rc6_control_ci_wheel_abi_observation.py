@@ -63,8 +63,8 @@ def payload(soname="libfixture.so.1", defect=None):
                      0 if defect == "version-hash" else elf_hash(b"GLIBC_2.34"), 0, 2,
                      names["GLIBC_2.34"], 0 if defect != "aux-next" else 16)
     struct.pack_into("<HHHHIII", data, 0x580, 1, 0, 3, 1,
-                     elf_hash(b"FIXTURE_1.0"), 20, 0)
-    struct.pack_into("<II", data, 0x594, names["FIXTURE_1.0"], 0)
+                     elf_hash(b"FIXTURE_1.0"), 20, 28 if defect == "def-next" else 0)
+    struct.pack_into("<II", data, 0x594, names["FIXTURE_1.0"], 8 if defect == "defaux-next" else 0)
     if defect == "machine":
         struct.pack_into("<H", data, 18, 183)
     return bytes(data)
@@ -92,6 +92,73 @@ def test_malformed_extended_elf_tables_fail_closed(defect):
         acquisition._static_wheel_elf(payload(defect=defect))
 
 
+@pytest.mark.parametrize("defect,phase", [("need-next","VERNEED"), ("aux-next","VERNAUX"),
+                                           ("def-next","VERDEF"), ("defaux-next","VERDAUX")])
+def test_chain_final_nonzero_is_distinguished_without_change_in_hold(defect, phase):
+    with pytest.raises(wheelhouse.WheelhouseHold,match="^CONTROL_WHEELHOUSE_ACQUISITION_ABI_VERSION_CHAIN$") as exc:
+        acquisition._static_wheel_elf(payload(defect=defect))
+    assert exc.value.diagnostic == {"phase":phase,"invariant":"FINAL_NEXT_NONZERO"}
+
+
+def multi_record_payload(*, defect=None):
+    # Offset-linked GNU records: two needs with gaps, count >1 for the first
+    # auxiliary chain; the base definition plus a definition with a parent.
+    data=bytearray(payload())
+    size=struct.unpack_from("<Q",data,0x228)[0]; strings=bytes(data[0x400:0x400+size])
+    def name(value):
+        nonlocal size
+        off=size; value=value.encode()+b"\0"
+        data[0x400+off:0x400+off+len(value)]=value; size+=len(value)
+        return off
+    libc=strings.index(b"libc.so.6\0")
+    version1=strings.index(b"GLIBC_2.34\0")
+    fixture=strings.index(b"FIXTURE_1.0\0")
+    soname=strings.index(b"libfixture.so.1\0")
+    libm=name("libm.so.6"); version2=name("GLIBC_2.2.5"); parent=name("FIXTURE_0.9")
+    struct.pack_into("<Q",data,0x228,size)
+    struct.pack_into("<Q",data,0x268,2) # DT_VERNEEDNUM
+    struct.pack_into("<Q",data,0x288,3) # DT_VERDEFNUM
+    struct.pack_into("<qQ",data,0x290,1,libm)
+    struct.pack_into("<qQ",data,0x2a0,0,0)
+    struct.pack_into("<QQ",data,120+32,11*16,11*16)
+    step={"VERNAUX-zero":0,"VERNAUX-overlap":8}.get(defect,24)
+    group_step={"VERNEED-zero":0,"VERNEED-overlap":48}.get(defect,80)
+    struct.pack_into("<HHIII",data,0x500,1,2,libc,24,group_step)
+    struct.pack_into("<IHHII",data,0x518,elf_hash(b"GLIBC_2.34"),0,2,version1,step)
+    struct.pack_into("<IHHII",data,0x530,elf_hash(b"GLIBC_2.2.5"),2,4,version2,0)
+    struct.pack_into("<HHIII",data,0x550,1,1,libm,16,0)
+    struct.pack_into("<IHHII",data,0x560,elf_hash(b"GLIBC_2.2.5"),0,5,version2,0)
+    group_step={"VERDEF-zero":0,"VERDEF-overlap":24}.get(defect,40)
+    struct.pack_into("<HHHHIII",data,0x580,1,1,1,1,elf_hash(b"libfixture.so.1"),24,group_step)
+    struct.pack_into("<II",data,0x598,soname,0)
+    struct.pack_into("<HHHHIII",data,0x5a8,1,0,6,1,elf_hash(b"FIXTURE_0.9"),20,32)
+    struct.pack_into("<II",data,0x5bc,parent,0)
+    struct.pack_into("<HHHHIII",data,0x5c8,1,0,3,2,elf_hash(b"FIXTURE_1.0"),20,0)
+    step={"VERDAUX-zero":0,"VERDAUX-overlap":4}.get(defect,16)
+    struct.pack_into("<II",data,0x5dc,fixture,step)
+    struct.pack_into("<II",data,0x5ec,parent,0)
+    return bytes(data)
+
+
+def test_gnu_offset_chains_with_padding_base_and_parent_are_valid():
+    out=acquisition._static_wheel_elf(multi_record_payload())
+    assert out["needed"]=={"libc.so.6":{"versions":["GLIBC_2.2.5","GLIBC_2.34"]},
+                            "libm.so.6":{"versions":["GLIBC_2.2.5"]}}
+    assert out["version_definition_rows"]==[
+        {"name":"libfixture.so.1","index":1,"base":True,"weak":False,"parents":[]},
+        {"name":"FIXTURE_0.9","index":6,"base":False,"weak":False,"parents":[]},
+        {"name":"FIXTURE_1.0","index":3,"base":False,"weak":False,"parents":["FIXTURE_0.9"]}]
+    assert out["defined_versions"]==["FIXTURE_0.9","FIXTURE_1.0"]
+
+
+@pytest.mark.parametrize("phase",["VERNEED","VERNAUX","VERDEF","VERDAUX"])
+@pytest.mark.parametrize("which,invariant",[("zero","NONFINAL_NEXT_ZERO"),("overlap","NEXT_BEFORE_CHAIN_END")])
+def test_chain_nonfinal_invalid_offsets_remain_blocked(phase,which,invariant):
+    with pytest.raises(wheelhouse.WheelhouseHold,match="^CONTROL_WHEELHOUSE_ACQUISITION_ABI_VERSION_CHAIN$") as exc:
+        acquisition._static_wheel_elf(multi_record_payload(defect=phase+"-"+which))
+    assert exc.value.diagnostic == {"phase":phase,"invariant":invariant}
+
+
 def test_loader_alteration_is_observed_but_never_approved():
     out = acquisition._static_wheel_elf(payload(defect="unknown-loader-tag"))
     assert out["unsupported_loader_features"]
@@ -115,7 +182,10 @@ def wheels(tmp_path, monkeypatch, defect=None):
             body = payload("libduplicate.so.1" if defect == "duplicate-soname" else "lib"+name+".so.1")
             if name == "cffi" and defect == "native-not-elf":
                 body = b"not an ELF"
-            members[f"{name}/_native.so"] = body
+            if name == "cffi" and defect in {"abi-chain-diagnostic","abi-chain-unsafe-member"}:
+                body=payload(defect="aux-next")
+            member=f"{name}/_native.so" if not (name=="cffi" and defect=="abi-chain-unsafe-member") else "cffi/unsafe name.so"
+            members[member] = body
         if name == "pytest" and defect == "pure-elf-hidden":
             members["pytest/hidden.dat"] = payload()
         if name == "cffi" and defect == "hidden-elf":
@@ -228,6 +298,32 @@ def test_cli_opt_in_emits_actual_observation_then_discards_private_stage(tmp_pat
     assert receipt["stage_discarded"] is True
     assert receipt["wheel_abi_observation"]["elf_count"] == 3
     assert receipt["wheel_abi_observation"]["decision"] == "HOLD"
+
+
+@pytest.mark.parametrize("defect,member",[("abi-chain-diagnostic","cffi/_native.so"),
+                                            ("abi-chain-unsafe-member",None)])
+def test_cli_chain_diagnostic_only_public_bounded_context_and_cleanup(tmp_path,monkeypatch,defect,member):
+    from scripts import rc6_hosted_toolchain_measurement as measurement
+    calls=wheels(tmp_path,monkeypatch,defect)
+    stages=[]
+    real=acquisition.acquire_proposed_control_wheels
+    def acquire(stage,*,observe_abi=False):
+        stages.append(stage)
+        return real(stage,policy_root=tmp_path,observe_abi=observe_abi)
+    monkeypatch.setattr(acquisition,"acquire_proposed_control_wheels",acquire)
+    monkeypatch.setattr(measurement,"context",lambda env:{"run_id":42})
+    monkeypatch.setattr(measurement,"gate_host",lambda stage,coords:None)
+    out=tmp_path/"receipt.json"
+    monkeypatch.setattr(sys,"argv",["observe","--observe-abi","--output",str(out)])
+    assert acquisition.main()==79
+    assert len(calls)==18 and len(stages)==1 and not stages[0].parent.exists()
+    receipt=json.loads(out.read_text())
+    filename=next(name for name in wheelhouse.load_proposed_lock(tmp_path) if name.startswith("cffi-"))
+    assert receipt["abi_chain_diagnostic"]=={"phase":"VERNAUX","invariant":"FINAL_NEXT_NONZERO",
+                                            "wheel_filename":filename,"member":member}
+    assert receipt["status"]=="BLOQUEADO" and receipt["reason"]=="CONTROL_WHEELHOUSE_ACQUISITION_ABI_VERSION_CHAIN"
+    assert receipt["automatic_go"] is False and receipt["release_authority"] is False
+    assert str(tmp_path) not in out.read_text() and "unsafe name.so" not in out.read_text()
 
 
 def test_non_boolean_opt_in_fails_before_network(tmp_path, monkeypatch):

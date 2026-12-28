@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+from contextlib import ExitStack
 import time
 
 from bs_instrument_contracts import CASH_CURRENCIES
@@ -381,6 +382,25 @@ def run_check(projection, function):
         return {"state": "NO_VERIFICADO", "reason": "TRADER_SOURCE_QUERY_UNAVAILABLE"}
 
 
+def invalidate_snapshot(result):
+    # No observed parity survives loss of the shared cut. Preserve already
+    # measured independent contradictions, including financial RED.
+    result["snapshot_transaction"] = False
+    for key, proof in result["checks"].items():
+        if proof.get("financial_reconciliation_state") == "BLOQUEADO":
+            result["checks"][key] = {"state": "BLOQUEADO",
+                "reason": "TRADER_SOURCE_EQUITY_RECONCILIATION_DIFFERENCE"}
+        elif proof["state"] == "BLOQUEADO" and "fci_budget" in proof:
+            result["checks"][key] = {"state": "BLOQUEADO", "reason": proof["reason"]}
+        elif (proof["state"] == "OBSERVED" or
+              proof.get("reason") == "TRADER_SOURCE_SAFETY_UNVERIFIED" or
+              any(field in proof for field in ("native_fci", "fci_budget", "family_readiness"))):
+            result["checks"][key] = {"state": "NO_VERIFICADO",
+                "reason": "TRADER_SOURCE_SNAPSHOT_UNVERIFIED"}
+    if result["state"] == "OBSERVED":
+        result.update(state="NO_VERIFICADO", reason="TRADER_SOURCE_SNAPSHOT_UNVERIFIED")
+
+
 def audit_trader_sql(database, *, now=None):
     """One bounded RO transaction; publish findings, never the compared values."""
     from rc6_trader_dashboard.projection import Projection, Store
@@ -396,19 +416,21 @@ def audit_trader_sql(database, *, now=None):
         "gaps": list(GAP_NAMES),
     }
     deadline = time.monotonic() + QUERY_BUDGET_S
-    with Store(database, now=cut) as store:
+    with Store(database, now=cut) as store, ExitStack() as scope:
         c = store.connection
         if c is None:
             return result
+        guard = None
         try:
             result["query_only"] = c.execute("PRAGMA query_only").fetchone()[0] == 1
             need(result["query_only"], "TRADER_SOURCE_QUERY_ONLY_UNVERIFIED")
             need(c.in_transaction and not store.errors, "TRADER_SOURCE_SNAPSHOT_UNVERIFIED")
-            c.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            guard = scope.enter_context(store.guard_snapshot(deadline))
             # Inspect the authoritative id=1 even if the table cardinality has
             # drifted. A known real order or mode contradiction remains RED.
             owners = rows(c, "SELECT id,mode,real_orders_sent FROM observer_state WHERE id=1 LIMIT 2")
-            result["snapshot_transaction"] = c.in_transaction
+            need(guard.intact(), "TRADER_SOURCE_SNAPSHOT_UNVERIFIED")
+            result["snapshot_transaction"] = True
             for row in owners:
                 count = row["real_orders_sent"]
                 if type(count) is int and count > 0:
@@ -419,6 +441,7 @@ def audit_trader_sql(database, *, now=None):
                     result.update(state="BLOQUEADO", reason="TRADER_SOURCE_PAPER_SAFETY_CONTRADICTION")
                     return result
             state = rows(c, "SELECT id,mode,real_orders_sent FROM observer_state LIMIT 2")
+            need(guard.intact(), "TRADER_SOURCE_SNAPSHOT_UNVERIFIED")
             need(len(state) == len(owners) == 1 and type(state[0]["id"]) is int and state[0]["id"] == 1,
                  "TRADER_SOURCE_SAFETY_UNVERIFIED")
             result["real_orders_sent"] = 0
@@ -426,23 +449,17 @@ def audit_trader_sql(database, *, now=None):
             for key, function in zip(CHECK_NAMES, (audit_open_positions, audit_currency_balances, audit_global_capacity, lambda p: audit_native_fci_pages(p, deadline=deadline),
                                                    lambda p: audit_fci_capital_budget(p, deadline=deadline),
                                                    lambda p: audit_family_census(p, deadline=deadline))):
-                if time.monotonic() >= deadline:
+                if not guard.intact():
+                    break
+                if guard.expired():
                     result["checks"][key] = {"state": "NO_VERIFICADO", "reason": "TRADER_SOURCE_QUERY_BUDGET"}
                 else:
                     result["checks"][key] = run_check(projection, function)
-            if not c.in_transaction:
-                result["snapshot_transaction"] = False
-                # No observed parity survives loss of the shared cut. Keep a
-                # known independent contradiction, including financial RED.
-                for key, proof in result["checks"].items():
-                    if proof.get("financial_reconciliation_state") == "BLOQUEADO":
-                        result["checks"][key] = {"state": "BLOQUEADO",
-                            "reason": "TRADER_SOURCE_EQUITY_RECONCILIATION_DIFFERENCE"}
-                    elif proof["state"] == "BLOQUEADO" and "fci_budget" in proof:
-                        result["checks"][key] = {"state": "BLOQUEADO", "reason": proof["reason"]}
-                    elif proof["state"] == "OBSERVED" or any(field in proof for field in ("native_fci", "fci_budget", "family_readiness")):
-                        result["checks"][key] = {"state": "NO_VERIFICADO",
-                            "reason": "TRADER_SOURCE_SNAPSHOT_UNVERIFIED"}
+                    if (guard.expired() and result["checks"][key]["state"] == "OBSERVED"
+                            and result["checks"][key].get("financial_reconciliation_state") != "BLOQUEADO"):
+                        result["checks"][key] = {"state": "NO_VERIFICADO", "reason": "TRADER_SOURCE_QUERY_BUDGET"}
+            if not guard.intact():
+                invalidate_snapshot(result)
             statuses = {proof["state"] for proof in result["checks"].values()}
             if c.total_changes:
                 result.update(state="BLOQUEADO", reason="TRADER_SOURCE_READ_ONLY_CONTRADICTION")
@@ -459,7 +476,8 @@ def audit_trader_sql(database, *, now=None):
         except (sqlite3.Error, OSError):
             result["reason"] = "TRADER_SOURCE_SAFETY_UNVERIFIED"
         finally:
-            c.set_progress_handler(None, 0)
+            if guard is not None and not guard.intact():
+                invalidate_snapshot(result)
     return result
 
 

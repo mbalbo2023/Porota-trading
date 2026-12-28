@@ -1369,3 +1369,258 @@ class SameRunControlTopologyV2Tests(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 f=self.post_fixture();f["jobs"]["jobs"][-1].update(mutation)
                 with self.assertRaises(dual.PartitionHold):self.verify(f)
+
+
+# PRE_CONSUMER V2 immutable issuer receipt regressions; existing independent control scope.
+import io
+import stat
+import zipfile
+import pytest
+from scripts import rc6_dual_suite_plan as dual
+
+def preconsumer_content(path, raw):
+    return {"type": "file", "name": path.rsplit("/", 1)[-1], "path": path,
+            "encoding": "base64", "size": len(raw), "sha": g.git_blob_sha(raw),
+            "content": base64.b64encode(raw).decode()}
+
+
+def preconsumer_fixture(*, summary=True, same_main=False, exact_plan=False):
+    # Reuse the established synthetic V1 receipt and V2 six-role topology,
+    # not a second set of hand-written role/scope expectations.
+    kwargs = {}
+    if exact_plan:
+        raw = (Path(__file__).resolve().parents[1] / dual.POLICY).read_bytes()
+        plan = dual.strict_json(raw)
+        current, historical, moved, whole = dual.control_scope(plan, dual.canonical_digest(plan))
+        covered = {dual.control_scope_node_parts(node)[0] for node in moved | whole}
+        kwargs = dict(plan=plan, plan_bytes=raw,
+                      counts={"HISTORICAL": len(moved | whole) + len(historical - covered),
+                              "CURRENT": len(current)})
+    plan, _, _, client, rp, old_ap, prefix = SameRunControlProvenanceTests().fixture(**kwargs)
+    topo = SameRunControlTopologyV2Tests().fixture()
+    expected, pins = topo["expected"], topo["trust"]
+    pins["plan_sha256"] = dual.canonical_digest(plan)
+    if same_main:
+        expected.update(candidate_sha=pins["main_sha"], candidate_tree_sha=pins["main_tree_sha"])
+        pins["identity"] = deepcopy(expected)
+    if not summary:
+        topo["jobs"]["jobs"].pop()
+        topo["jobs"]["total_count"] -= 1
+        del pins["role_job_ids"]["SUMMARY"]
+    with zipfile.ZipFile(io.BytesIO(client.raw)) as z:
+        receipt = json.loads(z.read(dual.CONTROL_RECEIPT_FILENAME))
+    receipt.update(expected)
+    for part in receipt["partitions"]:
+        if part["phase"] == "CURRENT":
+            part.update(source_sha=expected["candidate_sha"], source_tree_sha=expected["candidate_tree_sha"])
+    ap = rp + "/attempts/1"
+    listing_path = rp + "/artifacts?per_page=100"
+    artifact_path = prefix + "/actions/artifacts/991"
+    client.data[rp] = topo["run"]
+    client.data[ap] = topo["attempt"]
+    client.data[ap + "/jobs?per_page=100"] = topo["jobs"]
+    del client.data[old_ap], client.data[old_ap + "/jobs?per_page=100"]
+    client.data[prefix + "/contents/" + dual.CONTROL_WORKFLOW + "?ref=" + pins["main_sha"]] = preconsumer_content(
+        dual.CONTROL_WORKFLOW, topo["workflow_source"])
+    client.data[prefix + "/contents/" + dual.POLICY + "?ref=" + expected["candidate_sha"]] = preconsumer_content(
+        dual.POLICY, json.dumps(plan).encode())
+    art = client.data[artifact_path]
+    art.update(name=f"rc6-control-ci-partition-712-1-{expected['candidate_sha']}",
+               created_at="2026-12-27T20:08:20Z", updated_at="2026-12-27T20:08:40Z")
+    trust = {"schema": "rc6.control-preconsumer-trust.v2", "topology": pins,
+             "issuer_artifact": {"artifact_id": 991}}
+    def reseal(raw=None, *, members=None):
+        raw = json.dumps(receipt).encode() if raw is None else raw
+        target = io.BytesIO()
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            if members is None:
+                z.writestr(dual.CONTROL_RECEIPT_FILENAME, raw)
+            else:
+                members(z, raw)
+        client.raw = target.getvalue()
+        art.update(size_in_bytes=len(client.raw), digest="sha256:" + hashlib.sha256(client.raw).hexdigest())
+        client.data[listing_path] = {"total_count": 1, "artifacts": [deepcopy(art)]}
+        trust["issuer_artifact"].update(artifact_size_bytes=len(client.raw), artifact_digest=art["digest"],
+                                        receipt_sha256=hashlib.sha256(raw).hexdigest())
+    reseal()
+    stream_calls = []
+    def stream(identity, target, *, expected_size, max_bytes):
+        stream_calls.append((identity, expected_size, max_bytes))
+        target.write(client.get_zip(identity))
+    client.download_zip_into = stream
+    return dict(plan=plan, expected=expected, trust=trust, client=client, rp=rp, ap=ap, prefix=prefix,
+                listing_path=listing_path, artifact_path=artifact_path, receipt=receipt, reseal=reseal,
+                stream_calls=stream_calls)
+
+
+def preconsumer_verify(f):
+    return dual.verify_same_run_control_provenance_v2(
+        f["client"], plan=f["plan"], expected=f["expected"], trust=f["trust"])
+
+
+@pytest.mark.parametrize("summary,same_main", [(True,False), (False,False), (True,True)])
+def test_v2_exact_preconsumer_bytes_only(summary,same_main):
+    f = preconsumer_fixture(summary=summary, same_main=same_main)
+    result = preconsumer_verify(f)
+    assert result["schema"] == "rc6.control-preconsumer-provenance.v2"
+    assert result["status"] == "SAME_RUN_TOPOLOGY_V2_REST_AND_RECEIPT_BYTES_MATCH_ONLY"
+    assert result["archive_bytes_verified"] is True
+    assert result["receipt_bytes_verified"] is True
+    assert result["role_job_ids"] == f["trust"]["topology"]["role_job_ids"]
+    assert result["summary_state"] == ("QUEUED_NOT_STARTED" if summary else "NOT_YET_MATERIALIZED")
+    assert result["trusted_provenance"] == "NO_VERIFICADO"
+    assert result["receipt_sha256"] == f["trust"]["issuer_artifact"]["receipt_sha256"]
+    for key in ("same_run_artifact_verified", "hosted_identity_verified", "source_workflow_origin_authenticated",
+                "physical_custody_certified", "release_authority", "artifact_admission",
+                "application_exclusions_activated", "runtime_authority", "automatic_go"):
+        assert result[key] is False
+    assert f["stream_calls"] == [(991, len(f["client"].raw), dual.MAX_CONTROL_RECEIPT)]
+    assert f["client"].zip_calls == [991]
+    assert f["client"].calls[-3:] == [f["ap"], f["rp"], f["prefix"] + "/git/ref/heads/main"]
+
+
+@pytest.mark.parametrize("mutation", ["issuer_pin", "role_pin", "digest_zero", "size_bool", "raw_sha_zero",
+                                      "role_alias", "trust_extra", "attempt_two"])
+def test_v2_external_pins_fail_before_zip(mutation):
+    f = preconsumer_fixture()
+    issuer = f["trust"]["issuer_artifact"]
+    topo = f["trust"]["topology"]
+    if mutation == "issuer_pin": issuer["artifact_id"] = 992
+    elif mutation == "role_pin": topo["role_job_ids"]["ISSUER"] += 10
+    elif mutation == "digest_zero": issuer["artifact_digest"] = "sha256:" + "0"*64
+    elif mutation == "size_bool": issuer["artifact_size_bytes"] = True
+    elif mutation == "raw_sha_zero": issuer["receipt_sha256"] = "0"*64
+    elif mutation == "role_alias": topo["role_job_ids"]["CUSTODIAN"] = topo["role_job_ids"]["ISSUER"]
+    elif mutation == "trust_extra": f["trust"]["other"] = True
+    elif mutation == "attempt_two":
+        f["expected"]["run_attempt"] = 2
+        topo["identity"] = deepcopy(f["expected"])
+    with pytest.raises(dual.PartitionHold):
+        preconsumer_verify(f)
+    assert not f["stream_calls"]
+
+
+@pytest.mark.parametrize("mutation", ["list_run", "list_size_bool", "detail_head", "wrong_window", "duplicate",
+                                      "expired", "not_active", "wrong_tree", "plan_changed",
+                                      "role_step_skipped", "gate_complete", "main_drift", "workflow_source"])
+def test_v2_rejects_rest_substitutions_before_zip(mutation):
+    f = preconsumer_fixture()
+    data = f["client"].data
+    art, listed = data[f["artifact_path"]], data[f["listing_path"]]["artifacts"][0]
+    jobs = data[f["ap"] + "/jobs?per_page=100"]["jobs"]
+    if mutation == "list_run": listed["workflow_run"]["id"] = 713
+    elif mutation == "list_size_bool": listed["size_in_bytes"] = True
+    elif mutation == "detail_head": art["workflow_run"]["head_sha"] = f["expected"]["candidate_sha"]
+    elif mutation == "wrong_window":
+        art["created_at"] = listed["created_at"] = "2026-12-27T20:07:50Z"
+    elif mutation == "duplicate":
+        duplicate = deepcopy(listed)
+        duplicate["id"] = 992
+        data[f["listing_path"]]["artifacts"].append(duplicate)
+        data[f["listing_path"]]["total_count"] += 1
+    elif mutation == "expired": art["expired"] = listed["expired"] = True
+    elif mutation == "not_active": data[f["prefix"] + "/actions/workflows/18"]["state"] = "disabled_manually"
+    elif mutation == "wrong_tree": data[f["prefix"] + "/git/commits/" + f["expected"]["candidate_sha"]]["tree"]["sha"] = "e"*40
+    elif mutation == "plan_changed":
+        path = dual.POLICY
+        data[f["prefix"] + "/contents/" + path + "?ref=" + f["expected"]["candidate_sha"]] = preconsumer_content(path,b"{}")
+    elif mutation == "role_step_skipped": jobs[3]["steps"][1]["conclusion"] = "skipped"
+    elif mutation == "gate_complete": jobs[4]["steps"][0].update(status="completed", conclusion="success")
+    elif mutation == "main_drift": data[f["prefix"] + "/git/ref/heads/main"]["object"]["sha"] = "d"*40
+    elif mutation == "workflow_source":
+        path = dual.CONTROL_WORKFLOW
+        data[f["prefix"] + "/contents/" + path + "?ref=" + f["trust"]["topology"]["main_sha"]] = preconsumer_content(path,b"{}")
+    with pytest.raises(dual.PartitionHold):
+        preconsumer_verify(f)
+    assert not f["stream_calls"]
+
+
+@pytest.mark.parametrize("mutation", ["bad_zip", "raw_pin", "duplicate_json", "extra_member", "symlink",
+                                      "receipt_identity", "receipt_skips", "receipt_admission"])
+def test_v2_rejects_zip_and_receipt_substitutions(mutation):
+    f = preconsumer_fixture()
+    if mutation == "bad_zip": f["client"].raw = f["client"].raw[:-1] + b"x"
+    elif mutation == "raw_pin": f["trust"]["issuer_artifact"]["receipt_sha256"] = "e"*64
+    elif mutation == "duplicate_json":
+        raw = json.dumps(f["receipt"]).encode()
+        f["reseal"](raw[:-1] + b',"automatic_go":false}')
+    elif mutation == "extra_member":
+        def members(z, raw):
+            z.writestr(dual.CONTROL_RECEIPT_FILENAME,raw)
+            z.writestr("extra.json", b"{}")
+        f["reseal"](members=members)
+    elif mutation == "symlink":
+        def members(z, raw):
+            item = zipfile.ZipInfo(dual.CONTROL_RECEIPT_FILENAME)
+            item.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(item,raw)
+        f["reseal"](members=members)
+    elif mutation == "receipt_identity":
+        f["receipt"]["candidate_sha"] = "a"*40
+        f["reseal"]()
+    elif mutation == "receipt_skips":
+        f["receipt"]["partitions"][0]["skipped"] = 1
+        f["reseal"]()
+    elif mutation == "receipt_admission":
+        f["receipt"]["artifact_admission"] = True
+        f["reseal"]()
+    with pytest.raises(dual.PartitionHold):
+        preconsumer_verify(f)
+    assert len(f["stream_calls"]) == 1
+
+
+@pytest.mark.parametrize("target", ["run", "attempt", "jobs", "artifact", "listing", "main", "type", "alias"])
+def test_v2_reobservation_rejects_drift(target):
+    f = preconsumer_fixture()
+    client = f["client"]
+    paths = {"run": f["rp"], "attempt":f["ap"], "jobs": f["ap"] + "/jobs?per_page=100",
+             "artifact": f["artifact_path"],"listing": f["listing_path"],
+             "main": f["prefix"] + "/git/ref/heads/main"}
+    if target in paths:
+        client.race = paths[target]
+    else:
+        real_get = client.get_json
+        real_stream = client.download_zip_into
+        if target == "alias":
+            # Fake clients can return the same mapping object and mutate it
+            # mid-fetch. Re-observation must compare an immutable snapshot.
+            client.get_json = lambda path: client.data[path]
+        def stream(*a,**kw):
+            real_stream(*a,**kw)
+            if target == "type":
+                client.data[f["rp"]]["run_attempt"] = True
+            else:
+                client.data[f["rp"]]["updated_at"] = "2026-12-27T20:13:00Z"
+        client.download_zip_into = stream
+    with pytest.raises(dual.PartitionHold, match="REST_RACE"):
+        preconsumer_verify(f)
+    assert len(f["stream_calls"]) == 1
+
+
+def test_v2_real_plan_receipt_denominator_shape_only():
+    f = preconsumer_fixture(exact_plan=True)
+    # Exact real scope lower bounds, *not* observed pytest counts or custody.
+    assert preconsumer_verify(f)["physical_custody_certified"] is False
+    f = preconsumer_fixture(exact_plan=True)
+    part = f["receipt"]["partitions"][1]
+    part["collected"] -= 1
+    part["executed"] -= 1
+    f["reseal"]()
+    with pytest.raises(dual.PartitionHold, match="PARTITION_RED"):
+        preconsumer_verify(f)
+
+
+@pytest.mark.parametrize("mutation", ["oversize", "truncated", "no_r163_stream"])
+def test_v2_rejects_stream_size_or_missing_transport(mutation):
+    f = preconsumer_fixture()
+    client = f["client"]
+    if mutation == "no_r163_stream":
+        del client.download_zip_into
+    else:
+        original = client.raw
+        client.raw = original[:1] if mutation == "truncated" else original + b"x"*dual.MAX_CONTROL_RECEIPT
+    with pytest.raises(dual.PartitionHold):
+        preconsumer_verify(f)
+    # V2 must never silently fall back to the V1 get_zip contract.
+    if mutation == "no_r163_stream":
+        assert client.zip_calls == []

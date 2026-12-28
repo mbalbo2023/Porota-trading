@@ -42,6 +42,23 @@ ABI_MAX_RECEIPT=2*1024*1024
 ABI_MAX_VERSIONS=1024
 ABI_MAX_GROUPS=128
 ABI_NAME=re.compile(rb"[A-Za-z0-9_][A-Za-z0-9._+\-]{0,254}")
+ABI_DIAGNOSTIC_COMPONENT=re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+\-]{0,254}",re.ASCII)
+
+
+class VersionChainHold(wheelhouse.WheelhouseHold):
+    """Fixed reason plus bounded structural diagnostic; never archive contents."""
+
+    def __init__(self,phase,invariant):
+        super().__init__("CONTROL_WHEELHOUSE_ACQUISITION_ABI_VERSION_CHAIN")
+        self.diagnostic={"phase":phase,"invariant":invariant}
+
+    def public_member(self,filename,member):
+        # This is called only after exact wheel pin and ELF RECORD checks.
+        # Even then, names are archive-controlled; omit unfamiliar spellings,
+        # dot components, controls, Unicode, or anything with path ambiguity.
+        self.diagnostic["wheel_filename"]=(filename if ABI_DIAGNOSTIC_COMPONENT.fullmatch(filename) else None)
+        self.diagnostic["member"]=(member if len(member)<=512 and all(
+            ABI_DIAGNOSTIC_COMPONENT.fullmatch(part) for part in member.split("/")) else None)
 
 
 def _elf_hash(raw):
@@ -154,8 +171,16 @@ def _static_wheel_elf(raw):
             require((address_tag not in tags and n==0) or
                     (0<n<=ABI_MAX_GROUPS and tags[address_tag]>0),"ABI_VERSION_GROUPS")
             return n
-        def advance(current,step,last,end):
-            require((last and step==0) or (not last and current+step>=end and step>0),"ABI_VERSION_CHAIN")
+        def advance(current,step,last,end,phase):
+            # Preserve the exact existing acceptance predicate, but identify
+            # which terminal/forward invariant failed. No offsets or strings
+            # read from raw ELF records are included in the exception.
+            if last and step!=0:
+                raise VersionChainHold(phase,"FINAL_NEXT_NONZERO")
+            if not last and step==0:
+                raise VersionChainHold(phase,"NONFINAL_NEXT_ZERO")
+            if not last and current+step<end:
+                raise VersionChainHold(phase,"NEXT_BEFORE_CHAIN_END")
             return current+step
         version_indexes=set();seen_providers=set();used=0;need_rows=[]
         at=tags.get(0x6ffffffe,0)
@@ -176,9 +201,9 @@ def _static_wheel_elf(raw):
                 version_indexes.add(other);versions.add(ver);used+=1
                 need_rows.append({"soname":name,"version":ver,"index":other,"weak":flags==2})
                 end=row_at+16
-                row_at=advance(row_at,step,index==entries-1,end)
+                row_at=advance(row_at,step,index==entries-1,end,"VERNAUX")
             needed[name]["versions"]=sorted(versions)
-            at=advance(at,next_,group==n-1,end)
+            at=advance(at,next_,group==n-1,end,"VERNEED")
         definitions=set();definition_names=set();definition_rows=[];at=tags.get(0x6ffffffc,0)
         n=count(0x6ffffffc,0x6ffffffd)
         for group in range(n):
@@ -199,8 +224,8 @@ def _static_wheel_elf(raw):
                 names.append(ver)
                 used+=1
                 end=row_at+8
-                row_at=advance(row_at,step,row_index==entries-1,end)
-            at=advance(at,next_,group==n-1,end)
+                row_at=advance(row_at,step,row_index==entries-1,end,"VERDAUX")
+            at=advance(at,next_,group==n-1,end,"VERDEF")
             definition_rows.append({"name":names[0],"index":index,"base":bool(flags&1),
                                     "weak":bool(flags&2),"parents":names[1:]})
         return {"format":"ELF64_LE_X86_64","kind":"ET_DYN" if kind==3 else "ET_EXEC",
@@ -395,7 +420,11 @@ def _wheel_elf_members(raw,measured):
                 require(len(body)==info.file_size,"ABI_MEMBER_SIZE")
                 expected="sha256="+base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode().rstrip("=")
                 require(hashes.get(info.filename)==[expected,str(len(body))],"ABI_RECORD_CONTENT")
-                result=_static_wheel_elf(body)
+                try:
+                    result=_static_wheel_elf(body)
+                except VersionChainHold as exc:
+                    exc.public_member(measured["filename"],info.filename)
+                    raise
                 elves.append({"path":info.filename,"record_content_match":True,**result})
                 elf_bytes+=len(body)
         require(pure or elves,"ABI_NATIVE_ABSENT")
@@ -547,6 +576,8 @@ def main():
         reason=str(exc) if isinstance(exc,(wheelhouse.WheelhouseHold,measurement.MeasurementHold)) else "CONTROL_WHEELHOUSE_ACQUISITION_UNAVAILABLE"
         result={"schema":"rc6.control-ci-wheel-acquisition.v1","status":"BLOQUEADO","reason":reason,
                 "automatic_go":False,"release_authority":False,**coordinates}
+        if isinstance(exc,VersionChainHold):
+            result["abi_chain_diagnostic"]=exc.diagnostic
         code=79
     raw=json.dumps(result,sort_keys=True,separators=(",",":"))+"\n"
     if args.output is None:

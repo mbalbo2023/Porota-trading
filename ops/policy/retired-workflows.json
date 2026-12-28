@@ -3226,5 +3226,53 @@
     "previous_ci_sha256": "dbccc83decc1dcf1c07e49e44b1a78f81b1f5048ecd4a2f001a8c6e633a46ad1",
     "current_ci_sha256": "cc1a2cf700f0644d41b4c48567cc7ecab2d31bb003b71e8cdcc1370c3111459f",
     "role": "PROTECTED_MAIN_STATIC_WHEEL_ABI_AND_CONFIGURED_ACQUISITION_HOLD"
+  },
+  "source_hold_live_evidence_rca_successor_20261228": {
+    "schema": "rc6.hold-live-evidence-rca-successor.v1",
+    "source_stage": "SOURCE_BRIDGE_HOLD",
+    "role": "PROTECTED_MAIN_LIVE_DIAGNOSTIC_FIXFORWARD_HOLD",
+    "automatic_go": false,
+    "release_authority": false,
+    "mutation_authority": false,
+    "guest_access": false,
+    "previous_measurement_successor_sha256": "2f60c3a3bd389d37ade8d8bc6ca6f17bbfe04063bd0349dffba5cf43b81941ef",
+    "previous_post_probe_sha256": "563a6b8cd2ac14a7a3a1c17584eeeedcc7f16094e8c1abe7ddfb6b44160a69cb",
+    "previous_p0ab_sha256": "428b9c999c0ae9a11e1773524c728d529200261c85272c8f5b98b499242ff0ce",
+    "wheel_observation_run_id": 52304975986,
+    "direct_diagnostic_run_id": 52305392557,
+    "hosted": {
+      "previous_sha256": {
+        "scripts/rc6_dual_suite_plan.py": "e2b8c48cb6bc2b9afbc350785f470a98b74d64860d5dac5ea47074aed588a4ab",
+        "tests/test_rc6_control_provenance_canary.py": "4d298aecf05a1972073bd35516964f7cda22c250a07b3a67e3cfcedb915de03e"
+      },
+      "current_sha256": {
+        "scripts/rc6_dual_suite_plan.py": "9f906591bba956ef089b3ce78a4af5dbcea75baee7912f932406f8be4b97fe4b",
+        "tests/test_rc6_control_provenance_canary.py": "7f53c213574c177ec9879e61fc6cec0bf1642a0ccd62ef6cbcc9570b4a94b2cd"
+      }
+    },
+    "direct": {
+      "previous_sha256": {
+        "scripts/rc6_provider_direct_namespace_observation.py": "93f3907f1639ed3d3670fe18f3a8deb893232189049909135f310935cf129720",
+        "tests/test_rc6_provider_direct_namespace_observation.py": "c9d8873575caabdc6a59000ec3aa2b6c7985a4db85aa08b881b4df1b588f59a5"
+      },
+      "current_sha256": {
+        "scripts/rc6_provider_direct_namespace_observation.py": "d40a180e382e5707caa2e62ee13ea147714ddd483ee01dfbf7253e6b7c00e3d0",
+        "tests/test_rc6_provider_direct_namespace_observation.py": "7ee269fe120be9f288a5472f5216b56935841f93415e75ec4aaa6af582bb0db5"
+      }
+    },
+    "measurement": {
+      "previous_sha256": {
+        "scripts/rc6_control_ci_wheel_acquisition.py": "7873d8dcc9c63c7dedaee57711e97a0a8b6c8c91ba5008a56e60b9232334a459"
+      },
+      "current_sha256": {
+        "scripts/rc6_control_ci_wheel_acquisition.py": "838e6325e9fecf4d82bb831042608da6d3f69b6ad07e3fe56c03736572af20f1"
+      }
+    },
+    "new_measurement_sha256": {
+      "scripts/rc6_cp311_metadata_lineage_observation.py": "5f2e714e9e5e22d3304e4cd8b5c8999d2e720a056e5954d9f7e8d10383457af2",
+      "tests/test_rc6_cp311_metadata_lineage_observation.py": "a4aa59ffa8c1f5547b28af8861686cee70f341303915f6bd2f21c36e5e2068a1"
+    },
+    "previous_ci_sha256": "cc1a2cf700f0644d41b4c48567cc7ecab2d31bb003b71e8cdcc1370c3111459f",
+    "current_ci_sha256": "c98c730e183d42487ae3d73685362069c9d145064e4d554230a98d43a08e0dc3"
   }
 }
